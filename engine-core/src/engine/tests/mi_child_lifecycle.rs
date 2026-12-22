@@ -3,6 +3,7 @@
 //! output mappings.
 use super::*;
 use crate::model::MultiInstance;
+use crate::state::element_index::LiveOwned;
 
 fn mi(sequential: bool) -> MultiInstance {
     MultiInstance {
@@ -438,6 +439,7 @@ fn pinned_canceling_chain_holds_body_after_its_global_listener_is_deleted() {
                 source: GlobalListenerSource::Api,
             },
             distributed: false,
+            revision: 0,
         })
         .unwrap();
     let tasks: Vec<Key> = created
@@ -480,6 +482,7 @@ fn pinned_canceling_chain_holds_body_after_its_global_listener_is_deleted() {
         .apply_command(Command::DeleteGlobalTaskListener {
             id: "gc".to_string(),
             distributed: false,
+            revision: 0,
         })
         .unwrap();
 
@@ -504,4 +507,95 @@ fn pinned_canceling_chain_holds_body_after_its_global_listener_is_deleted() {
     );
     complete_one(&mut engine, "sink-work");
     assert!(engine.is_completed(inst));
+}
+
+/// #3583 review: an at-once (below-cap) cancel of an instance whose user
+/// tasks are already running `canceling` chains (started by a multi-instance
+/// completion condition) cancels those tasks and their listener jobs
+/// outright: none may survive the terminated instance with a pending
+/// transition. Only a chunked cancel retains chains it started itself.
+#[test]
+fn at_once_cancel_cancels_tasks_running_canceling_chains() {
+    let def = ProcessBuilder::new("mi-cancel")
+        .start_event("start")
+        .user_task("review")
+        .with_multi_instance(
+            "review",
+            MultiInstance {
+                completion_condition: Some("=true".to_string()),
+                ..mi(false)
+            },
+        )
+        .with_task_listeners(
+            "review",
+            vec![crate::model::TaskListener {
+                event_type: crate::model::TaskListenerEventType::Canceling,
+                job_type: "on-cancel".to_string(),
+                retries: None,
+            }],
+        )
+        .end_event("end")
+        .connect("start", "review")
+        .connect("review", "end")
+        .build()
+        .unwrap();
+    let (mut engine, inst, created) = start(
+        def,
+        "mi-cancel",
+        vars(&[(
+            "items",
+            Value::List(vec![Value::Int(1), Value::Int(2), Value::Int(3)]),
+        )]),
+    );
+    let tasks: Vec<Key> = created
+        .iter()
+        .filter_map(|e| match e {
+            Event::UserTaskCreated { user_task_key, .. } => Some(*user_task_key),
+            _ => None,
+        })
+        .collect();
+    engine
+        .apply_command(Command::complete_user_task(tasks[0]))
+        .unwrap();
+    let listener_jobs: Vec<Key> = engine
+        .state()
+        .jobs
+        .values()
+        .filter(|j| j.job_type == "on-cancel" && j.is_live())
+        .map(|j| j.key)
+        .collect();
+    assert_eq!(listener_jobs.len(), 2, "both chains are running");
+
+    let events = engine
+        .apply_command(Command::cancel_instance(inst))
+        .unwrap();
+    let mut canceled_tasks: Vec<Key> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::UserTaskCanceled { user_task_key, .. } => Some(*user_task_key),
+            _ => None,
+        })
+        .collect();
+    canceled_tasks.sort();
+    assert_eq!(canceled_tasks, vec![tasks[1], tasks[2]]);
+    let mut canceled_jobs: Vec<Key> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::JobCanceled { job_key, .. } => Some(*job_key),
+            _ => None,
+        })
+        .collect();
+    canceled_jobs.sort();
+    let mut expected = listener_jobs.clone();
+    expected.sort();
+    assert_eq!(canceled_jobs, expected);
+    assert!(events.iter().any(
+        |e| matches!(e, Event::ProcessInstanceTerminated { instance_key } if *instance_key == inst)
+    ));
+    assert!(engine
+        .state()
+        .user_tasks
+        .values()
+        .filter(|t| t.instance_key == inst)
+        .all(|t| t.pending.is_none() || !t.is_live()));
 }

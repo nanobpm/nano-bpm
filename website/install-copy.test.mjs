@@ -102,13 +102,13 @@ const CURL = "curl -fsSL https://nanobpm.io/install.sh | sh";
 const NPM = "npm install -g @nanobpm/nano-coder";
 const BREW = "brew install nanobpm/tap/nano-coder";
 
-// The homepage's controls, in page order: every command of every tested NAGE
+// The agent-graph-engine page's controls, in page order: every command of every tested NAGE
 // host tab (derived from the same facts the page renders), then nano-coder's
-// npm and Homebrew installs, then the distributed Nano Workforce installer.
-const HOME = [...nageFacts().hosts.filter((h) => h.tested).flatMap((h) => h.commands), NPM, BREW, CURL];
+// npm and Homebrew installs. The distributed installer lives on the Workforce page.
+const GRAPH = [...nageFacts().hosts.filter((h) => h.tested).flatMap((h) => h.commands), NPM, BREW];
 
 // `commands` lists, in page order, the install command each control must carry.
-function assertInstallControls(html, commands = HOME) {
+function assertInstallControls(html, commands = GRAPH) {
   const controls = [...html.matchAll(/<div class="install-copy" data-install-copy>\s*<div class="install install-command(?: noprompt)?" role="group" aria-label="([^"]+)"[^>]*>([\s\S]*?)<\/div>\s*<p[^>]*role="status"[^>]*><\/p>\s*<\/div>/g)];
   assert.equal(controls.length, commands.length);
   assert.equal(new Set(controls.map(([, label]) => label)).size, commands.length);
@@ -127,10 +127,13 @@ test("the nano-coder page wires its npm and Homebrew install controls to the shi
   assert.match(html, /bindInstallCopy\(document, navigator\.clipboard\)/);
 });
 
-test("the published homepage wires every install control to the shipped handler", () => {
+test("the published agent-graph-engine page wires every install control to the shipped handler", () => {
   const site = buildSite();
-  const html = site("index.html");
+  const html = site("agent-graph-engine/index.html");
   assertInstallControls(html);
+  const workforce = site("workforce/index.html");
+  assertInstallControls(workforce, [CURL]);
+  assert.match(workforce, /bindInstallCopy\(document, navigator\.clipboard\)/);
   const misplacedStatus = html.replaceAll(
     /(<p class="install-copy-status" role="status"><\/p>)(\s*<\/div>)/g,
     "$2$1",
@@ -152,7 +155,7 @@ test("the published homepage wires every install control to the shipped handler"
 // (`$ nage` showed as `$ nag`). Any fixed flex-basis inside the install box must be
 // mirrored by an explicit width.
 test("fixed-size install-box parts declare an explicit width, not only a flex-basis", () => {
-  const html = buildSite()("index.html");
+  const html = buildSite()("agent-graph-engine/index.html");
   const rules = [...html.matchAll(/(\.install[^{}]*)\{([^}]*)\}/g)];
   assert.ok(rules.length > 0, "install-box CSS not found");
   const fixed = rules.filter(([, , body]) => /flex:\s*0 0 \d+px/.test(body));

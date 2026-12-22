@@ -199,8 +199,7 @@ The harness enforces two ratchets so parity coverage cannot silently erode:
    parity category, a DIVERGE entry
    (`every_divergence_category_has_a_diverge_corpus_entry`) for a divergence.
 2. **Element-family coverage** — `element_kind_family` maps every modelled
-   `ElementKind` (the canonical registry mirrored by `processos`'
-   `ELEMENT_KIND_SPECS`) to a coarse family via an exhaustive, no-wildcard match.
+   `ElementKind` (the canonical registry) to a coarse family via an exhaustive, no-wildcard match.
    Every family must be exercised by an ACCEPT corpus entry or be explicitly
    parked in `BASELINE_UNCOVERED_FAMILIES`. Enforcement is at *family*
    granularity: teaching the engine a new element kind that introduces a new,

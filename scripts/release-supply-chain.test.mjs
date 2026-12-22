@@ -987,7 +987,7 @@ test('provenanceViolations: disabling provenance is flagged', () => {
 test('every binary publish is checksummed, attested, and free of long-lived credentials', () => {
   // Non-vacuous: both binary trains must still be recognised as publishing.
   const publishing = workflows().filter(({ text }) => publishesBinaryAssets(text)).map(({ file }) => file);
-  assert.deepEqual(publishing.sort(), ['publish-c8ctl-binaries.yml', 'publish-processos-binaries.yml']);
+  assert.deepEqual(publishing.sort(), ['publish-c8ctl-binaries.yml']);
   const offenders = workflows().flatMap(({ file, raw }) => binaryViolations(raw).map((w) => `${file}: ${w}`));
   for (const { file, text } of RELEASE_SCRIPTS) {
     if (CLOBBER.test(text)) offenders.push(`${file}: overwrites release assets with --clobber`);
@@ -1032,55 +1032,172 @@ const GNU_ONLY = [
   [new RegExp(String.raw`\bdate\b${ARGS}(?:-[a-zA-Z]*d|--date\b)`), 'date -d'],
   [new RegExp(String.raw`\bgrep\b${ARGS}(?:-[a-zA-Z]*P|--perl-regexp\b)`), 'grep -P'],
 ];
-// Masks literal quoted text so quoted | ; & are not command boundaries, but keeps
-// command substitutions ($(...) and backticks) inside double quotes visible: they
-// execute, so `x="$(find . -printf ...)"` must still be inspected.
-export function maskQuoted(line) {
-  let out = '', i = 0;
-  const n = line.length;
-  // Copies a $(...) substitution starting at j (line[j..j+1] === '$('), masking quotes inside it.
-  const subst = (j) => {
-    let depth = 0, k = j + 1;
-    for (; k < n; k++) {
-      if (line[k] === '(') depth++;
-      else if (line[k] === ')' && --depth === 0) break;
-      else if (line[k] === "'" || line[k] === '"') {
-        const close = line.indexOf(line[k], k + 1);
-        if (close < 0) break;
-        k = close;
-      }
-    }
-    const end = Math.min(k + 1, n);
-    return [line.slice(j, j + 2) + maskQuoted(line.slice(j + 2, end)), end];
+// A small shell lexer for the portability guard (#2658). It works on the WHOLE
+// script, not line by line, so a quoted string or a `$(...)` substitution that
+// spans several lines is handled as one shell word. It returns the script with
+// literal text masked, plus every command substitution body as its own segment:
+// - backslash-newline continuations are removed (unquoted and inside double
+//   quotes, never inside single quotes), as the shell does before splitting words;
+// - literal quoted text is masked, newlines included (a newline inside quotes
+//   is part of the word, not a command boundary): a quoted or escaped
+//   `|`/`;`/`&`/`#`/newline,
+//   or a banned option mentioned only inside a string (`echo 'do not use sed
+//   -i'`), is neither a command boundary nor a finding;
+// - a quoted word in option position keeps its option prefix (`'-P'`, `"-i"`,
+//   `-n'P'`, `'--date=1 day ago'` -> `--date=` + masked value, `"-i$(x)"` ->
+//   `-i` + masked rest), since the shell passes it as that option; any other
+//   quoted word (`'grep'`) stays masked, so printed words never look like a command;
+// - command substitutions (`$(...)`, backticks), also inside double quotes, run:
+//   each body is lexed by this same lexer (so quotes, escapes, comments and
+//   here-documents inside it cannot end it early) and inspected as its own
+//   segment, while the enclosing command sees the expansion as one word;
+// - comments (`#` at a word start, outside quotes) are blanked;
+// - a here-string (`<<<`) is not a here-document;
+// - here-document delimiters are whole shell words (`END-OF-TEXT`, `'EOF'`), and
+//   bodies are kept line by line as code (conservative: a body may be piped to a
+//   shell), with quotes in a body never spanning lines.
+const WORD_BREAK = /[\s;|&()<>]/;
+const EXPANSION = '__'; // what the enclosing command sees for a substitution
+const HEREDOC = /^<<(-?)[ \t]*((?:'[^']*'|"[^"]*"|\\.|[^\s;|&()<>'"\\])+)/;
+// The delimiter a here-document word names: every quoted/escaped fragment, dequoted.
+const heredocDelimiter = (w) => w.replace(/'([^']*)'|"([^"]*)"|\\(.)/g, (_, a, b, c) => a ?? b ?? c);
+const CASE_WORD = /^(case|in|esac)(?=[\s;|&()]|$)/;
+function lexShell(text, start = 0, inSubst = false) {
+  let out = '', i = start, depth = 0;
+  const n = text.length;
+  const heredocs = [], segs = [];
+  // `case` nesting: 'word' (before `in`), 'pattern' (an arm's `)` ends it, not a
+  // substitution) or 'body' (until `;;`/`;&`/`;;&`).
+  const cases = [];
+  // Word starts are judged on the lexed output (continuations already joined),
+  // so `foo\<newline>#bar` is one word; an escaped blank is not a break.
+  let escapedAt = -1;
+  // Output offsets of backslash-escaped characters: an escaped word (`\\if`) is
+  // an ordinary command name, never a reserved word.
+  const escapedChars = new Set();
+  const atWordStart = () => out.length === 0 || (out.length !== escapedAt && /[\s;|&()]/.test(out[out.length - 1]));
+  // Command position: only there is `case`/`esac` a reserved word, not an argument.
+  const atCommandStart = () => {
+    const m = /(?:^|[\n;|&()])[ \t]*((?:[a-z]+|[{!])[ \t]+)?$/.exec(out);
+    if (!m) return false;
+    if (!m[1]) return true;
+    const at = m.index + m[0].length - m[1].length;
+    for (let k = at; k < at + m[1].length; k++) if (escapedChars.has(k)) return false;
+    return /^(then|do|else|elif|if|while|until|[{!])[ \t]/.test(m[1]);
+  };
+  const blank = (s) => s.replace(/[\s\S]/g, '_');
+  // The option prefix a quoted word contributes, given the (already emitted)
+  // unquoted start of its word: `-` + word chars (+ `=`), the rest masked.
+  const optionPrefix = (content) => {
+    let w = out.length;
+    while (w > 0 && !WORD_BREAK.test(out[w - 1])) w--;
+    const word = out.slice(w);
+    const m = word === '' ? /^-[-\w]*=?/.exec(content) : word.startsWith('-') ? /^[-\w]*=?/.exec(content) : null;
+    return m ? m[0] : '';
+  };
+  const quoted = (content) => { const p = optionPrefix(content); return p + blank(content.slice(p.length)); };
+  const keep = (r) => { segs.push(r.out, ...r.segs); };
+  // `$(` at i: lex the body up to its matching `)`.
+  const substitution = () => { const r = lexShell(text, i + 2, true); keep(r); i = r.end; };
+  // A backtick at i: the body runs to the next unescaped backtick.
+  const backtick = () => {
+    let k = i + 1;
+    while (k < n && text[k] !== '`') k += text[k] === '\\' ? 2 : 1;
+    keep(lexShell(text.slice(i + 1, Math.min(k, n))));
+    i = Math.min(k + 1, n);
   };
   while (i < n) {
-    const c = line[i];
-    if (c === "'") {
-      const close = line.indexOf("'", i + 1);
-      if (close < 0) { out += line.slice(i); break; }
-      out += "'" + '_'.repeat(close - i - 1) + "'"; i = close + 1;
+    const c = text[i];
+    if (c === '\\' && text[i + 1] === '\n') i += 2;
+    else if (c === '\\' && i + 1 < n) {
+      // An escaped character is literal: a word character passes through
+      // dequoted (`\-i` is `-i`, `\/` is `/`, `\.` is `.`, `\=` is `=`, so a path
+      // `/usr/bin\/sed` still names `sed` and `--in-place\=.bak` is still an option), anything else (`\;`, `\|`, `\&`, `\#`) is masked
+      // to a single `_`, so it is neither a command boundary nor a word boundary
+      // (`sed\\;` is one word, not the command `sed`).
+      escapedChars.add(out.length);
+      out += /[\w./=-]/.test(text[i + 1]) ? text[i + 1] : '_';
+      i += 2; escapedAt = out.length;
+    }
+    else if (c === "'") {
+      const close = text.indexOf("'", i + 1);
+      if (close < 0) { out += text.slice(i); i = n; break; }
+      out += quoted(text.slice(i + 1, close));
+      i = close + 1;
+      escapedAt = out.length; // even an empty quote starts a word
     } else if (c === '"') {
-      out += '"'; i++;
-      while (i < n && line[i] !== '"') {
-        if (line[i] === '\\' && i + 1 < n) { out += '__'; i += 2; }
-        else if (line[i] === '$' && line[i + 1] === '(') { const [t, e] = subst(i); out += t; i = e; }
-        else if (line[i] === '`') {
-          const close = line.indexOf('`', i + 1);
-          if (close < 0) { out += line.slice(i); i = n; }
-          else { out += '`' + maskQuoted(line.slice(i + 1, close)) + '`'; i = close + 1; }
-        } else { out += '_'; i++; }
+      // `\0` stands for an expansion: not a word character, so it ends an option prefix.
+      let content = '';
+      i++;
+      while (i < n && text[i] !== '"') {
+        if (text[i] === '\\' && text[i + 1] === '\n') i += 2;
+        else if (text[i] === '\\' && i + 1 < n) {
+          content += '$`"\\'.includes(text[i + 1]) ? text[i + 1] : text.slice(i, i + 2);
+          i += 2;
+        } else if (text[i] === '$' && text[i + 1] === '(') { substitution(); content += '\0'; }
+        else if (text[i] === '`') { backtick(); content += '\0'; }
+        else { content += text[i]; i++; }
       }
-      if (i < n) { out += '"'; i++; }
-    } else if (c === '\\' && i + 1 < n) { out += line.slice(i, i + 2); i += 2; }
-    else { out += c; i++; }
+      if (i < n) i++;
+      out += quoted(content);
+      escapedAt = out.length;
+    } else if (c === '$' && text[i + 1] === '(') { substitution(); out += EXPANSION; }
+    else if (c === '`') { backtick(); out += EXPANSION; }
+    else if (c === '#' && atWordStart()) {
+      const nl = text.indexOf('\n', i);
+      const end = nl < 0 ? n : nl;
+      out += ' '.repeat(end - i);
+      i = end;
+    } else if (text.startsWith('<<<', i)) { out += '<<<'; i += 3; }
+    else if (c === '<' && text[i + 1] === '<') {
+      const m = HEREDOC.exec(text.slice(i));
+      if (m) {
+        heredocs.push({ delim: heredocDelimiter(m[2]), tabs: m[1] === '-' });
+        out += m[0];
+        i += m[0].length;
+      } else { out += '<<'; i += 2; }
+    } else if (c === '\n' && heredocs.length) {
+      out += '\n'; i++;
+      while (heredocs.length && i < n) {
+        const nl = text.indexOf('\n', i);
+        const end = nl < 0 ? n : nl;
+        const line = text.slice(i, end);
+        // Exact match; `<<-` strips leading tabs only.
+        if ((heredocs[0].tabs ? line.replace(/^\t+/, '') : line) === heredocs[0].delim) heredocs.shift();
+        const r = lexShell(line);
+        segs.push(...r.segs);
+        out += r.out + (nl < 0 ? '' : '\n');
+        i = nl < 0 ? n : nl + 1;
+      }
+    } else if (/[a-z]/.test(c) && atWordStart() && CASE_WORD.test(text.slice(i, i + 5))) {
+      const w = CASE_WORD.exec(text.slice(i, i + 5))[1];
+      const top = cases.length - 1;
+      if (w === 'case' && cases[top] !== 'pattern' && cases[top] !== 'word' && atCommandStart()) cases.push('word');
+      else if (w === 'in' && cases[top] === 'word') cases[top] = 'pattern';
+      else if (w === 'esac' && (cases[top] === 'pattern' || (cases[top] === 'body' && atCommandStart()))) cases.pop();
+      out += w; i += w.length;
+    } else if (cases.at(-1) === 'pattern' && (c === ')' || c === '(')) {
+      if (c === ')') cases[cases.length - 1] = 'body';
+      out += c; i++;
+    } else if (cases.at(-1) === 'body' && text.startsWith(';;', i) || cases.at(-1) === 'body' && text.startsWith(';&', i)) {
+      const t = text.startsWith(';;&', i) ? 3 : 2;
+      cases[cases.length - 1] = 'pattern';
+      out += text.slice(i, i + t); i += t;
+    } else if (inSubst && c === '(') { depth++; out += c; i++; }
+    else if (inSubst && c === ')') {
+      i++;
+      if (depth === 0) break;
+      depth--; out += c;
+    } else { out += c; i++; }
   }
-  return out;
+  return { out, segs, end: i };
 }
-// Quoted text is masked BEFORE comments are stripped, so a ` #` inside a quoted
-// argument (`grep -e ' #' -P f`) is not mistaken for a comment that hides the rest.
+export function maskQuoted(text) {
+  return lexShell(text).out;
+}
 export function gnuOnlyViolations(text) {
-  const masked = text.split('\n').map((l) => maskQuoted(l).replace(/(^|\s)#.*$/, '')).join('\n');
-  return joinContinuations(masked).split('\n')
+  const { out, segs } = lexShell(text);
+  return [out, ...segs].flatMap((s) => joinContinuations(s).split('\n'))
     .flatMap((l) => GNU_ONLY.filter(([re]) => re.test(l)).map(([, what]) => `${what}: ${l.trim()}`));
 }
 
@@ -1110,6 +1227,84 @@ test('gnuOnlyViolations flags each banned construct and ignores comments', () =>
     assert.equal(gnuOnlyViolations(l).length, 1, l);
   }
   assert.deepEqual(gnuOnlyViolations("# find -printf is banned\nfind . -mindepth 1 -maxdepth 1"), []);
+});
+
+test('gnuOnlyViolations tokenises shell words across quotes and lines (#2658)', () => {
+  for (const l of [
+    // a banned option passed as a quoted argument is still that option
+    "grep '-P' x f", 'sed "-i" s/a/b/ f', "date '--date=now'", "grep -n'P' x f",
+    // a quoted long option whose value has spaces keeps its option prefix (both quote styles)
+    "date '--date=1 day ago'", 'date "--date=1 day ago"',
+    // a literal newline inside a quoted argument is not a command boundary
+    "grep -e 'a\nb' -P file", 'grep -e "a\nb" -P file',
+    // quotes or `)` in a comment inside $(...) do not hide the code after it
+    "x=\"$(\n # don't hide code\n sed -i s/a/b/ f\n)\"", "x=\"$(\n # (a) or b)\n sed -i s/a/b/ f\n)\"",
+    // after a backslash-newline continuation
+    "sed -e 's/a/b/' \\\n  -i f", 'x="$(date \\\n  -d now)"',
+    // in a multiline $(...) substitution, bare and inside double quotes
+    "x=$(\n  find . \\\n    -printf '%f'\n)", 'x="$(\n  find . |\n  grep -n \\\n   -P y\n)"',
+    // after a multiline quoted string has closed
+    "echo 'a\nb'; sed -i s/a/b/ f",
+    // a here-document body may be fed to a shell: it is inspected as code
+    "sh <<'EOF'\nreadlink -f x\nEOF",
+    // a `)` in a here-document body inside $(...) does not close the substitution
+    "x=\"$(cat <<'EOF'\n)\nEOF\nsed -i s/a/b/ f\n)\"",
+    // a `#` inside a continued word is not a comment
+    "echo foo\\\n#bar; sed -i s/a/b/ f",
+    // heredoc terminators must match exactly (leading space is not stripped)
+    "x=\"$(cat <<'EOF'\n EOF\n)\nEOF\nsed -i s/a/b/ f\n)\"",
+    // an unparenthesized case arm's `)` does not close the substitution
+    "x=\"$(case foo in\n foo) sed -i s/a/b/ f;;\nesac)\"",
+    "x=\"$(case foo in\n (foo) echo;;\n bar) sed -i s/a/b/ f;;\nesac)\"",
+    // an escaped double quote does not close the string
+    'x="$(printf \'%s\' "\\"")"\nsed -i s/a/b/ f',
+    // a quoted option keeps its prefix around a substitution
+    'sed "-i$(printf .bak)" s/a/b/ f',
+    // backslash-newline inside an option word, unquoted and double-quoted
+    'grep "-\\\nP" x f', "grep -\\\n'P' x f",
+    // a multiline substitution is one word of its enclosing command
+    'grep "$(\n printf foo\n)" -P file',
+    // empty quotes start a word, so a following `#` is not a comment
+    "printf '%s\\n' ''#marker; sed -i s/a/b/ f", "printf '%s\\n' \"\"#marker; sed -i s/a/b/ f",
+    // reserved words as arguments or patterns do not open or close a case
+    'x="$(echo case in)"\nsed -i s/a/b/ f', "x=\"$(echo esac)\"\nsed -i s/a/b/ f",
+    "x=\"$(case foo in\n case) echo;;\n bar) sed -i s/a/b/ f;;\nesac)\"",
+    // escaped separators are literal, so the command after a real one is still found
+    "echo a \\| x; sed -i s/a/b/ f", "x=\"$(\\if case in)\"\nsed -i s/a/b/ f", "/usr/bin\\/sed -i s/a/b/ f", "/usr/bin/\\sed -i s/a/b/ f", "echo a\\;b; grep -P x f", "sed \\-i s/a/b/ f",
+    "sed --in-place\\=.bak s/a/b/ f", "stat --format\\=%s f", "date --date\\=now",
+    // quoted and `<<-` here-document delimiters: bodies are code and end at the delimiter
+    "sh <<-'EOF'\n\tsed -i s/a/b/ f\n\tEOF", "sh <<\"EOF\"\nreadlink -f x\nEOF",
+    "cat <<\\EOF\nhi\nEOF\nsed -i s/a/b/ f", "cat <<-EOF\n\thi\n\tEOF\nsed -i s/a/b/ f",
+    // nested quotes inside $(...)
+    "x=\"$(printf '%s' \"$(sed -i s/a/b/ f)\")\"", "x=\"$(echo \"a 'b\" ; sed -i s/a/b/ f)\"",
+    "x=$(echo \"it's\"); sed -i s/a/b/ f"]) {
+    assert.equal(gnuOnlyViolations(l).length, 1, l);
+  }
+  for (const l of [
+    // a banned option only inside a string literal is not run
+    "echo 'do not use sed -i here'", 'echo "date -d is GNU-only"', "fail 'grep -P\n  is not portable'",
+    'x="a\nsed -i b"', "msg=\"$(printf '%s' 'stat -c')\"",
+    // an apostrophe in a comment does not open a quote that hides later code
+    "# don't\nfind . -name x",
+    // quoted words that are only printed are not commands
+    "printf '%s\\n' 'grep' '-P'", 'printf "%s" "sed" "-i"',
+    // a here-string is not a here-document: what follows is still lexed as code
+    "cat <<<word\nmsg='do not use\nsed -i\nhere'",
+    // a hyphenated here-document delimiter is the whole word, so the body ends
+    "cat <<END-OF-TEXT\nhi\nEND-OF-TEXT\nmsg='do not use\nsed -i\nhere'",
+    // a delimiter of concatenated fragments is the whole dequoted word
+    "cat <<E'OF'\nhi\nEOF\nmsg='do not use\nsed -i\nhere'", "cat <<-\"E\"OF\nhi\n\tEOF\nmsg='do not use\nsed -i\nhere'",
+    // a case statement's own words are not findings
+    "case x in a) echo;; esac\necho \"$(case y in (b) echo ok;; esac)\"",
+    // an escaped separator is not a command boundary
+    "echo a\\;sed -i", "echo sed\\; -i", "echo grep\\| -P x", "echo date\\& -d now", "echo a\\|grep -P x", "echo a\\&date -d now",
+    // quoted, escaped and `<<-` delimiters end their bodies
+    "cat <<-'EOF'\n\thi\n\tEOF\nmsg='do not use\nsed -i\nhere'", "cat <<\\EOF\nhi\nEOF\nmsg='do not use\nsed -i\nhere'",
+    // nested quotes inside $(...) still mask literal text
+    "x=\"$(printf '%s' \"sed -i\")\"", "x=\"$(echo \"a 'sed -i' b\")\""]) {
+    assert.deepEqual(gnuOnlyViolations(l), [], l);
+  }
+  assert.equal(gnuOnlyViolations("# don't\nsed -i x f").length, 1);
 });
 
 // Behavioural: run publish-release-assets.sh against a fake `gh` backed by a

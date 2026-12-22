@@ -304,7 +304,7 @@ async fn stalled_direct_round_trip_is_a_bounded_503_and_a_late_apply_settles_onc
         let commit = super::run_after_durable(Commit::from_ack(acked), move || {
             counted.fetch_add(1, Ordering::SeqCst);
         });
-        Ok((Arc::new(Vec::new()), commit))
+        nano_server_runtime::deepthi::Admitted::Ran(Ok((Arc::new(Vec::new()), commit)))
     };
     let limit = std::time::Duration::from_secs(1);
     let before = crate::metrics::job_ack_timeouts();
@@ -347,7 +347,7 @@ async fn cancel_after_send_settles_the_queued_commit() {
         let commit = super::run_after_durable(Commit::from_ack(acked), move || {
             counted.fetch_add(1, Ordering::SeqCst);
         });
-        Ok((Arc::new(Vec::new()), commit))
+        nano_server_runtime::deepthi::Admitted::Ran(Ok((Arc::new(Vec::new()), commit)))
     };
     let mut call = Box::pin(super::bound_direct_job_round_trip(
         round_trip,
@@ -374,13 +374,50 @@ async fn cancel_after_send_settles_the_queued_commit() {
 #[tokio::test]
 async fn prompt_direct_round_trip_returns_its_outcome() {
     let outcome = super::bound_direct_job_round_trip(
-        async { Ok((Arc::new(Vec::new()), Commit::ready())) },
+        async {
+            nano_server_runtime::deepthi::Admitted::Ran(Ok((Arc::new(Vec::new()), Commit::ready())))
+        },
         std::time::Duration::from_secs(1),
     )
     .await
     .unwrap();
     let (_, commit) = outcome.unwrap();
     assert!(commit.wait_durable().await);
+}
+
+/// #4020: a round trip that bounded command admission refused or shed (the
+/// command never ran) answers the retryable overload at once, without
+/// waiting out the ack timeout.
+#[tokio::test(start_paused = true)]
+async fn refused_direct_round_trip_answers_the_retryable_overload() {
+    let started = tokio::time::Instant::now();
+    let outcome = super::bound_direct_job_round_trip(
+        async { nano_server_runtime::deepthi::Admitted::Overloaded },
+        std::time::Duration::from_secs(30),
+    )
+    .await;
+    assert_eq!(
+        outcome.err(),
+        Some(nano_server_runtime::command_admission::OVERLOADED_DETAIL)
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+}
+
+/// #4020 review: an actor that died (possibly mid-apply) is NOT an overload —
+/// the overload detail promises the command was not applied, which a dead
+/// actor cannot guarantee — so it answers the generic round-trip failure.
+#[tokio::test(start_paused = true)]
+async fn dead_actor_round_trip_is_not_reported_as_unapplied_overload() {
+    let outcome = super::bound_direct_job_round_trip(
+        async { nano_server_runtime::deepthi::Admitted::Dead },
+        std::time::Duration::from_secs(30),
+    )
+    .await;
+    assert_eq!(outcome.err(), Some(super::JOB_COMMAND_ROUND_TRIP_FAILED));
+    assert_ne!(
+        super::JOB_COMMAND_ROUND_TRIP_FAILED,
+        nano_server_runtime::command_admission::OVERLOADED_DETAIL
+    );
 }
 
 /// #3438 defect class: the raw (unbounded) direct-path actor round-trip is
@@ -399,5 +436,80 @@ fn raw_direct_job_apply_is_only_reached_through_the_bounded_owner() {
         src.matches(call).count(),
         1,
         "the raw direct apply is called outside apply_job_command_direct_bounded"
+    );
+}
+
+/// #3806: a Raft proposal that never completes is reported as the proposal
+/// stage, not as a journal-writer stall.
+#[tokio::test(start_paused = true)]
+async fn stalled_raft_proposal_names_the_proposal_stage() {
+    let stuck = tokio::spawn(std::future::pending::<Result<u8, (u16, String)>>());
+    let _ = crate::falcon::take_last_ack_timeout_stage();
+    let outcome = super::bound_job_proposal(stuck, std::time::Duration::from_secs(1)).await;
+    assert_eq!(outcome.unwrap_err().0, 503);
+    assert_eq!(
+        crate::falcon::take_last_ack_timeout_stage(),
+        Some(crate::falcon::JobAckStage::RaftProposal)
+    );
+}
+
+/// #3806: a blocked direct-path actor round-trip is reported as the actor
+/// stage, not as a journal-writer stall.
+#[tokio::test(start_paused = true)]
+async fn stalled_actor_round_trip_names_the_actor_stage() {
+    let _ = crate::falcon::take_last_ack_timeout_stage();
+    let outcome = super::bound_direct_job_round_trip(
+        std::future::pending(),
+        std::time::Duration::from_secs(1),
+    )
+    .await;
+    assert_eq!(
+        outcome.err(),
+        Some(crate::falcon::JOB_COMMAND_ACK_TIMED_OUT)
+    );
+    assert_eq!(
+        crate::falcon::take_last_ack_timeout_stage(),
+        Some(crate::falcon::JobAckStage::ActorRoundTrip)
+    );
+}
+
+/// #3806: a durable write whose post-durability effects panic still reads as
+/// durable: the reply never depends on the effects.
+#[tokio::test(start_paused = true)]
+async fn panicking_effects_do_not_unmake_a_durable_write() {
+    let (tx, rx) = oneshot::channel::<()>();
+    tx.send(()).unwrap();
+    let reply = super::run_after_durable(Commit::from_ack(rx), || panic!("effects panicked"));
+    assert!(await_job_command_durable(reply).await.is_ok());
+}
+
+/// #4020 defect class: every inbound command path goes through the same
+/// bounded admission. Both ingress points (the REST middleware and the Falcon
+/// frame handler) must mark their work as a client command, or the queues in
+/// front of the engine would treat it as never-shed engine work.
+#[test]
+fn every_ingress_marks_its_work_as_a_client_command() {
+    let rest = include_str!("security_gate.rs");
+    assert!(
+        rest.contains("nano_server_raft::caller::ingress(caller, next.run(req))"),
+        "the REST middleware must run requests as client commands"
+    );
+    let falcon = include_str!("falcon.rs");
+    let frame = concat!(
+        "nano_server_raft::caller::ingress(\n                    caller,\n",
+        "                    handle_client_frame("
+    );
+    assert!(
+        falcon.contains(frame),
+        "the Falcon frame handler must run frames as client commands"
+    );
+    let main = include_str!("main.rs");
+    let owner = concat!("\n    async fn apply_job_command_direct", "_with<");
+    let start = main.find(owner).unwrap();
+    let rest_of = &main[start + owner.len()..];
+    let body = &rest_of[..rest_of.find("\n    async fn ").unwrap()];
+    assert!(
+        body.contains(".try_with_admitted("),
+        "the direct job apply must go through bounded admission"
     );
 }

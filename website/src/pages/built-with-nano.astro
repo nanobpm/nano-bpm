@@ -1,0 +1,16 @@
+---
+import Site from '../layouts/Site.astro';
+import { repo, intro, actions, sequence } from '../../factory.mjs';
+
+---
+<Site title="Built with Nano — Engineering stories" factory>
+<section><Fragment set:html={intro('Built with Nano','We build the tools we work with.',
+    'What happens when a team of coding agents gets faster at writing code? Review, testing and coordination become a bigger part of the job. Here’s how we’ve changed our own tools in response.',
+    actions('/blog/the-bottleneck-moved-from-code-to-coordination/','Read the field notes',repo,'Explore Workforce'))} /></section>
+    <section><h2>Engineering stories</h2><Fragment set:html={sequence([
+      ['Running more workers','Why build a lightweight agent when others already exist? <a href="/blog/a-6mb-coding-agent/">Read the original nano-coder story →</a>'],
+      ['Designing the harness','What belongs in an agent and what belongs in the process? <a href="/blog/borrow-the-best-measure-everything/">Inside the design →</a>'],
+      ['Improving our own tools','We used Workforce to repair its own pipeline monitor. <a href="/built-with-nano/pipeline/">Follow the change from issue to deployment →</a>'],
+    ])} /></section>
+
+</Site>

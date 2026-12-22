@@ -159,7 +159,8 @@ the resource it targets:
 | migrate, set variables, resolve incident, every job command | `PROCESS_DEFINITION` `UPDATE_PROCESS_INSTANCE` on the instance's BPMN process id |
 | suspend/resume process definition | `PROCESS_DEFINITION` `SUSPEND_PROCESS_DEFINITION` |
 | evaluate decision | `DECISION_DEFINITION` `CREATE_DECISION_INSTANCE` on the decision id |
-| publish / correlate message | `MESSAGE` `CREATE` (`*`) |
+| publish message | `MESSAGE` `CREATE` (`*`) |
+| correlate message (`POST /messages/correlation`) | per partition, on what the message matches there: `PROCESS_DEFINITION` `UPDATE_PROCESS_INSTANCE` on each matched subscription's process, else `CREATE_PROCESS_INSTANCE` on each message-start process (a subscription whose instance lives on another partition needs the grant on `*`); nothing matched needs no grant. `MESSAGE` `CREATE` does not authorize a correlation (#3454). While a peer predates this check, a correlation answers `503` whatever the policy (a policy read could race an enforcement change) |
 | cluster variable create / update / delete | `CLUSTER_VARIABLE` `CREATE` / `UPDATE` / `DELETE` on the name |
 | user task complete | `PROCESS_DEFINITION` `COMPLETE_USER_TASK` or `USER_TASK` `COMPLETE` (by key or property), or the update alternatives |
 | user task claim (assign to self) | `CLAIM_USER_TASK` / `USER_TASK` `CLAIM`, or the update alternatives |
@@ -204,24 +205,80 @@ own log like other identity records and folds into `IdentityState::enforcement`.
   `EnforcementPolicySet` record after the `Synced` state
   (`IdentityState::sync_records`), never as a field a previous binary would
   silently drop.
-- **Versioned through `CLUSTER_VERSION`.** An entry carrying the policy (the
-  command, or an install of its record, as `Command::carries_enforcement_policy`
-  derives) is stamped `CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY` (7), so a
-  previous release refuses it on log reload (downgrade refused). The command is
-  refused 503 until every peer advertises `authz-enforcement-policy-v2`, and
-  such an entry never replicates to a peer that does not. `-v2` marks a
-  binary that also enforces the policy per command (#2828); v0.21–v0.23
-  advertise only `-v1` (decode, no checks), so enforcement cannot be enabled,
-  nor a policy-bearing log replicated, while one of them is a peer. This
-  binary still advertises `-v1` for older leaders' admission gates.
-- **Fenced in snapshots too.** Once a partition has applied or staged the
-  policy (`State::enforcement_policy_required`, sticky), its snapshots are
-  written at `SNAPSHOT_FORMAT_VERSION` 8 under the `policy_control` streaming
-  key, so a previous release refuses a snapshot whose policy-bearing entries
-  were compacted away instead of dropping the policy. The host re-derives the
-  `authz-enforcement-policy-v2` peer requirement from the same predicate after
-  a snapshot-only restart, so such a snapshot is never sent to an older peer.
+- **Versioned through `CLUSTER_VERSION`, in two steps (#3455, #3597).** The
+  policy command needs every voter to advertise `authz-enforcement-policy-v2`
+  (a binary that enforces the policy per command, #2828: v0.24.1 and later;
+  v0.21-v0.24.0 advertise only `-v1`, so they block it). This binary
+  advertises `-v2`, `-v3` and `authz-enforcement-policy-fence-v1`. Until the
+  downgrade fence, a policy-bearing
+  entry (`Command::carries_enforcement_policy`) keeps the stamp v0.24.1
+  reads, snapshots keep format 8 (`policy_control`, or 9 with identity
+  revisions), and peers need only `-v2`, so an enforcing v0.24.1 cluster rolls
+  node by node.
+- **Downgrade fence.** Once the policy is in force and every voter advertises
+  the fence capability `authz-enforcement-policy-fence-v1` (which implies
+  `-v3`; `-v3` alone covers only the stamp-17 and format-12 formats: a #3455
+  release reads stamp 17 but cannot decode the fence, so fenced commands and
+  state require the fence capability), the
+  leader commits `Command::FenceEnforcementPolicy`
+  (`Event::EnforcementPolicyFenced`, sticky `State::enforcement_policy_fenced`;
+  a single node records it inline). After the fence, policy-bearing entries
+  are stamped `CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY_V2` (17), decided by
+  the leader from the applied fence state rather than peer readiness;
+  snapshots are written at `SNAPSHOT_FORMAT_VERSION` 12
+  (`enforcement_control`), and every peer must advertise the fence
+  capability. Earlier releases refuse stamp 17 and
+  format 12, and their replay fallback refuses the fence record, so the fence
+  holds after compaction. The host re-derives the peer requirement from the
+  engine after a snapshot-only restart, so a fenced snapshot is never sent to
+  an older peer.
   Install chunk sizing charges the policy stamp to the records that carry it.
 
-The per-command checks above read this policy; seeding it from the config
-flags is slice F.
+The per-command checks above read this policy; the setting below is the one
+way an operator turns it on.
+
+### Turning engine enforcement on (`[security.engine-enforcement]`, #4083)
+
+```toml
+[security.engine-enforcement]
+enabled = true
+```
+
+or `NANOBPMN_ENGINE_AUTHORIZATION_ENFORCEMENT=true` (the environment variable
+overrides the key; `true`/`false`, also `1`/`0`, `yes`/`no`, `on`/`off`; any
+other value refuses to start). It is separate from
+`[security.authorizations] enabled`, which controls the gateway check only.
+
+- **Unset (the default): nothing changes**, on fresh or existing data. An
+  upgrade alone never switches enforcement on.
+- **`true`:** at start-up the node that writes partition 0 submits
+  `SetEnforcementPolicy` with authorizations on (other flags already on are
+  kept), retrying every few seconds until it commits. Every node runs the
+  reconcile, so a leader change or a restart hands it over; once the policy is
+  in force it is a no-op. During a mixed-version rolling upgrade the
+  rolling-upgrade gate (#3958) refuses the command with a retryable `503`
+  until every peer supports it: start-up waits and retries, it does not fail.
+- **It cannot be undone.** The policy only rolls forward. Setting `false` on a
+  cluster that already enforces logs an error saying the policy cannot be
+  switched off, and enforcement stays on.
+- **It refuses to lock everyone out.** It is not enabled while no principal
+  would hold every `AUTHORIZATION` permission on `*` (directly, or through a
+  role it is a member of, a group or a mapping rule, as the built-in `admin`
+  role grants): the node logs an error and re-checks, so enforcement switches
+  on as soon as an administrator exists. A single-user deployment stays
+  possible: make that one user the administrator.
+- Tenant checks are not switched on: command checks supply no target tenant
+  yet.
+
+**Before enabling it:**
+
+1. Make sure identity is initialized with at least one administrator
+   (`[security.initialization] enabled = true` with `admins = [...]`, or a
+   member added to the `admin` role through the `/v2` API).
+2. Grant every other principal (users, clients, groups, mapping rules) the
+   permissions its commands need (table above): once enabled, a client
+   command without a matching grant is refused `403`.
+3. Check that every node runs a release that supports the policy.
+4. Set the key (or variable) on every node and restart them. The policy is
+   cluster state, so after it commits the setting on other nodes no longer
+   matters; keep it set so a restart reports any mismatch.

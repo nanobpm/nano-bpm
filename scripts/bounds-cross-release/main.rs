@@ -1,6 +1,6 @@
 //! Fixture generator for the #2390 cross-release replica test
 //! (`input_bounds_cross_release_events_and_keys_match_previous_release` in
-//! `server/crates/nano-server-raft/src/raft.rs`).
+//! `server/crates/nano-server-raft/src/raft/tests.rs`).
 //!
 //! Compiled by `gen.sh` against the PREVIOUS release's `engine-core` (the
 //! pre-#2390 source, extracted from git), it applies a command log with one

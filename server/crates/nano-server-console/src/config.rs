@@ -13,7 +13,7 @@
 //! * **IDE config** ([`ide_config`]) — the language-pack toolchains and the
 //!   external system dependencies they need. Any missing dependency (e.g. Node
 //!   for embedded workers, or `cargo` for the Rust pack) is surfaced with
-//!   OS-aware install guidance, mirroring what ProcessOS does — so a user whose
+//!   OS-aware install guidance, mirroring what the optimization plane does — so a user whose
 //!   Node is not installed is told exactly what to install and why. Language
 //!   packs can extend this panel with their own config fields
 //!   ([`extensions::ConfigField`]).
@@ -71,6 +71,20 @@ const PARAMS: &[(&str, &str, &str, &str, &str)] = &[
         "Max create queue",
         "adaptive",
         "Create-queue depth rail — a memory-safety guard active in every SLA mode.",
+    ),
+    (
+        "NANOBPMN_COMMAND_MAX_QUEUE_WAIT_MS",
+        "Admission & SLA",
+        "Max command queue wait",
+        "5000",
+        "Longest a client command waits in front of the engine before it is refused with a retryable 503 (0 = off).",
+    ),
+    (
+        "NANOBPMN_COMMAND_MAX_QUEUE_DEPTH",
+        "Admission & SLA",
+        "Max command queue depth",
+        "0 (off)",
+        "Hard per-queue depth cap for client commands; excess is refused with a retryable 503.",
     ),
     (
         "NANOBPMN_WORKER_CONCURRENCY",
@@ -450,7 +464,7 @@ pub fn server_config_json(current: SlaMode) -> serde_json::Value {
 const NODE_INSTALL_URL: &str = "https://nodejs.org/en/download";
 
 /// One external toolchain the IDE needs, and whether it is available — the
-/// deps-preflight shape ProcessOS uses so missing tools come with guidance.
+/// deps-preflight shape the optimization plane uses so missing tools come with guidance.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Dependency {

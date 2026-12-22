@@ -107,6 +107,20 @@ fn wal_checkpoint_keys() -> u64 {
         .unwrap_or(262_144)
 }
 
+/// Bytes of spill/cold payload written between write-driven WAL checkpoints
+/// (#3188). Forget-driven checkpoints never run while a backlog is only being
+/// created, so without this the WAL grows with every spilled payload and each
+/// spill read pays an O(WAL) frame search. The checkpoint is a non-blocking
+/// `PASSIVE` one on the forget worker, off the engine actor. Tunable via
+/// NANOBPMN_VARSPILL_WAL_CKPT_BYTES.
+fn wal_checkpoint_write_bytes() -> u64 {
+    std::env::var("NANOBPMN_VARSPILL_WAL_CKPT_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(64 * 1024 * 1024)
+}
+
 /// Maximum number of pending forget batches the background worker will hold
 /// before [`VarSpillStore::forget_async`] falls back to a synchronous delete. Bounds
 /// the queue's memory so a sustained producer > consumer imbalance degrades
@@ -177,6 +191,9 @@ struct ForgetWorker {
 enum ForgetMsg {
     Keys(Vec<Key>),
     Flush(Sender<()>),
+    /// Run a `PASSIVE` WAL checkpoint (#3188): requested by spill writes once
+    /// they have written `ckpt_write_bytes` since the last request.
+    Checkpoint,
 }
 
 impl Drop for ForgetWorker {
@@ -319,6 +336,11 @@ struct ForgetFaultInjection {
     /// then blocks on `release_rx` until the test lets it proceed.
     gate_parked: Mutex<Option<Sender<()>>>,
     gate_release: Mutex<Option<Receiver<()>>>,
+    /// Signalled after each write-driven `PASSIVE` pass and before the
+    /// tail catch-up, so a test can commit an overlapping write there (#3188).
+    after_passive: Mutex<Option<Sender<()>>>,
+    /// Largest uncheckpointed gap the locked catch-up pass was left to copy.
+    max_locked_gap: std::sync::atomic::AtomicI64,
 }
 
 #[cfg(test)]
@@ -388,6 +410,13 @@ pub(crate) fn decode<T: serde::de::DeserializeOwned>(json: &str) -> rusqlite::Re
 
 pub struct VarSpillStore {
     conn: Arc<Mutex<Connection>>,
+    /// A read-only connection to the same file, used only by snapshot-capture
+    /// reads ([`RowPin`]) (#3807). The off-actor snapshot writer reads every
+    /// captured row; on `conn` it serialised with the engine actor's spills and
+    /// rehydrations, starving the actor for the whole capture. In WAL mode a
+    /// reader never blocks the writer connection. `None` for an in-memory store
+    /// (a second connection cannot see it), which reads through `conn`.
+    reader: Option<Mutex<Connection>>,
     /// Mutation counter shared by [`put`](Self::put) / [`take`](Self::take) /
     /// `forget` / the background forget worker; the reclaim thread treats a stable
     /// count as "idle" and holds off its fsync-heavy vacuum while the store churns.
@@ -415,10 +444,22 @@ pub struct VarSpillStore {
     /// retirements routed through pin releases still bound WAL growth.
     drained_since_ckpt: std::sync::atomic::AtomicU64,
     ckpt_keys: u64,
+    /// Payload bytes written by `put`/`put_cold` since the last write-driven
+    /// checkpoint request, and the budget (`wal_checkpoint_write_bytes`) (#3188).
+    written_since_ckpt: AtomicU64,
+    ckpt_write_bytes: u64,
     /// Test-only fault-injection seam shared with the forget worker.
     #[cfg(test)]
     fault_injection: Arc<ForgetFaultInjection>,
+    /// Test-only seam (#3807): runs in [`RowPin::captured_row`] between the
+    /// live read and the preserved-copy check, with the row's key, so a test
+    /// can land an overwrite in that window.
+    #[cfg(test)]
+    after_live_read: Mutex<Option<AfterLiveRead>>,
 }
+
+#[cfg(test)]
+type AfterLiveRead = Box<dyn Fn(Key) + Send>;
 
 /// The live pins, by generation, plus the deletes deferred while any pin was
 /// alive (#1880).
@@ -687,27 +728,43 @@ impl RowPin {
     }
 
     /// The row of `table` for `key` as of this pin's capture (#1885): the
-    /// preserved copy if it was overwritten since, else the live row. Holds the
-    /// pins lock across both reads so no overwrite slips in between.
+    /// preserved copy if it was overwritten since, else the live row.
+    ///
+    /// Takes neither `pins` nor `conn` (#3807): the live row is read on the
+    /// store's read-only connection, and only then are the preserved copies
+    /// checked. That order makes it safe without a lock spanning both reads:
+    /// an overwrite records its pre-image in the view (under the view's mutex)
+    /// *before* its INSERT commits, so if the live read saw a newer row, the
+    /// later check finds the pre-image and returns it. A delete of a captured
+    /// row is deferred while the pin lives, so the live read cannot miss it.
     fn captured_row(&self, table: GcTable, key: Key) -> rusqlite::Result<Option<String>> {
-        let pins = self.store.pins.lock().unwrap_or_else(|e| e.into_inner());
-        let preserved = self
-            .view
+        // A pre-image, once recorded, stays for the life of the view.
+        if let Some(row) = self.preserved(table, key) {
+            return Ok(row);
+        }
+        let live = self.store.read_live(table, key)?;
+        #[cfg(test)]
+        if let Some(hook) = self
+            .store
+            .after_live_read
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            hook(key);
+        }
+        Ok(self.preserved(table, key).unwrap_or(live))
+    }
+
+    /// The pre-image of `table`'s row for `key` recorded for this capture, if
+    /// it was overwritten since the capture.
+    fn preserved(&self, table: GcTable, key: Key) -> Option<Option<String>> {
+        self.view
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .rows
             .get(&(table, key))
-            .cloned();
-        let row = match preserved {
-            Some(row) => row,
-            None => {
-                let conn = self.store.conn.lock().unwrap_or_else(|e| e.into_inner());
-                self.store.note_activity();
-                VarSpillStore::try_select(&conn, table.select_row_sql(), key)?
-            }
-        };
-        drop(pins);
-        Ok(row)
+            .cloned()
     }
 
     /// [`VarSpillStore::try_get`] as of this pin's capture (#1885).
@@ -840,6 +897,15 @@ impl VarSpillStore {
         // back to the OS instead of plateauing at the high-water mark (a one-time
         // VACUUM on a store that predates the conversion).
         enable_incremental_auto_vacuum(&conn)?;
+        // Opened after the schema and WAL mode are in place (#3807).
+        let reader = match path {
+            Some(p) => Some(Mutex::new(Connection::open_with_flags(
+                p,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?)),
+            None => None,
+        };
         let conn = Arc::new(Mutex::new(conn));
         let activity = Arc::new(AtomicU64::new(0));
         let faults = Arc::new(ForgetFaults::default());
@@ -862,9 +928,16 @@ impl VarSpillStore {
         // (eviction stays synchronous on `forget`). In-memory stores forget inline
         // (see `forget_async`) so tests stay deterministic and there is no
         // cross-actor contention to relieve.
-        let forget = if path.is_some() {
+        let forget = if let Some(p) = path {
+            // A dedicated writable connection for write-driven PASSIVE
+            // checkpoints (#3188), so they never hold `conn`, which the actor
+            // takes to spill and rehydrate. Auto-checkpoint is per connection,
+            // so disable it here too.
+            let checkpointer = Connection::open(p)?;
+            checkpointer.execute_batch("PRAGMA wal_autocheckpoint=0;")?;
             Some(Self::spawn_forget_worker(
                 Arc::clone(&conn),
+                checkpointer,
                 Arc::clone(&activity),
                 Arc::clone(&faults),
                 #[cfg(test)]
@@ -875,6 +948,7 @@ impl VarSpillStore {
         };
         Ok(Self {
             conn,
+            reader,
             activity,
             reclaim,
             forget,
@@ -882,8 +956,12 @@ impl VarSpillStore {
             pins: Arc::default(),
             drained_since_ckpt: std::sync::atomic::AtomicU64::new(0),
             ckpt_keys: wal_checkpoint_keys(),
+            written_since_ckpt: AtomicU64::new(0),
+            ckpt_write_bytes: wal_checkpoint_write_bytes(),
             #[cfg(test)]
             fault_injection,
+            #[cfg(test)]
+            after_live_read: Mutex::new(None),
         })
     }
 
@@ -986,6 +1064,7 @@ impl VarSpillStore {
     )]
     fn spawn_forget_worker(
         conn: Arc<Mutex<Connection>>,
+        checkpointer: Connection,
         activity: Arc<AtomicU64>,
         faults: Arc<ForgetFaults>,
         #[cfg(test)] injection: Arc<ForgetFaultInjection>,
@@ -1074,6 +1153,84 @@ impl VarSpillStore {
                         ForgetMsg::Flush(ack) => {
                             let _ = ack.send(());
                         }
+                        ForgetMsg::Checkpoint => {
+                            // PASSIVE never waits on the actor's writes or a
+                            // capture's reads; frames it cannot copy yet are
+                            // copied by the next one. A failure takes the same
+                            // fault-latch path as the TRUNCATE backstop. It runs on
+                            // the worker's own connection, never under `conn`, so
+                            // foreground spills and rehydrations do not wait on
+                            // its page copy and fsync.
+                            //
+                            // A write that began before PASSIVE finished and
+                            // committed after it leaves an uncheckpointed tail,
+                            // and SQLite only restarts the WAL when it is fully
+                            // backfilled. Overlaps on every pass would grow the
+                            // WAL without bound, so copy that tail with the
+                            // in-process writers excluded: holding `conn` makes
+                            // the backfill complete and lets the next write
+                            // restart the WAL. A bulk gap (a reader still
+                            // pinning it) is deferred to the next checkpoint
+                            // instead of being copied under `conn`.
+                            //
+                            // The gap is measured before `conn` is taken, so a
+                            // large write can commit in between. `data_version`
+                            // is sampled before the last unlocked pass and again
+                            // under the lock: if any other connection committed,
+                            // the measured gap is stale, so the lock is released
+                            // and the unlocked passes rerun (bounded), keeping
+                            // bulk copies off `conn`.
+                            let result = (|| -> rusqlite::Result<()> {
+                                let mut attempt = 0;
+                                loop {
+                                    let version = Self::data_version(&checkpointer)?;
+                                    let (frames, done) = Self::unlocked_passive(&checkpointer)?;
+                                    let measured = wal_index_header(&checkpointer);
+                                    #[cfg(test)]
+                                    if let Some(tx) = injection
+                                        .after_passive
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .as_ref()
+                                    {
+                                        let _ = tx.send(());
+                                    }
+                                    if !locked_catch_up_allowed(frames, done) {
+                                        return Ok(());
+                                    }
+                                    let guard = conn.lock().unwrap_or_else(|e| e.into_inner());
+                                    if Self::data_version(&checkpointer)? != version
+                                        && !short_tail_since(
+                                            measured,
+                                            wal_index_header(&checkpointer),
+                                            done,
+                                        )
+                                    {
+                                        drop(guard);
+                                        attempt += 1;
+                                        if attempt >= LOCKED_CATCH_UP_ATTEMPTS {
+                                            return Ok(());
+                                        }
+                                        continue;
+                                    }
+                                    let (after_frames, _) =
+                                        Self::passive_checkpoint(&checkpointer)?;
+                                    drop(guard);
+                                    #[cfg(test)]
+                                    injection.max_locked_gap.fetch_max(
+                                        after_frames.saturating_sub(done),
+                                        Ordering::Relaxed,
+                                    );
+                                    #[cfg(not(test))]
+                                    let _ = after_frames;
+                                    return Ok(());
+                                }
+                            })();
+                            if let Err(err) = result {
+                                Self::fail_worker(&faults, &rx, &err, Vec::new());
+                                break 'drain;
+                            }
+                        }
                     }
                 }
             })
@@ -1082,6 +1239,39 @@ impl VarSpillStore {
             tx: Some(tx),
             handle: Some(handle),
         }
+    }
+
+    /// `PASSIVE` passes on `checkpointer` without `conn`, rerun while a pass
+    /// makes progress (a snapshot reader on another connection can cap a pass
+    /// and finish moments later), up to [`UNLOCKED_PASSIVE_PASSES`].
+    fn unlocked_passive(checkpointer: &Connection) -> rusqlite::Result<(i64, i64)> {
+        let (mut frames, mut done) = Self::passive_checkpoint(checkpointer)?;
+        let mut passes = 1;
+        while passes < UNLOCKED_PASSIVE_PASSES && done < frames {
+            let (f, d) = Self::passive_checkpoint(checkpointer)?;
+            passes += 1;
+            let progressed = d > done;
+            frames = f;
+            done = d;
+            if !progressed {
+                break;
+            }
+        }
+        Ok((frames, done))
+    }
+
+    /// `PRAGMA data_version` on `checkpointer`: changes whenever another
+    /// connection commits (#3188).
+    fn data_version(checkpointer: &Connection) -> rusqlite::Result<i64> {
+        checkpointer.query_row("PRAGMA data_version", [], |r| r.get(0))
+    }
+
+    /// One `PASSIVE` checkpoint on `checkpointer`, returning the WAL's frame
+    /// count and how many of them are checkpointed (#3188).
+    fn passive_checkpoint(checkpointer: &Connection) -> rusqlite::Result<(i64, i64)> {
+        checkpointer.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
+            Ok((r.get(1)?, r.get(2)?))
+        })
     }
 
     /// The worker's fatal-failure path (#1366): record the fault (which **closes
@@ -1116,6 +1306,7 @@ impl VarSpillStore {
                 ForgetMsg::Flush(ack) => {
                     let _ = ack.send(());
                 }
+                ForgetMsg::Checkpoint => {}
             }
         }
         faults.retain(retained);
@@ -1360,6 +1551,7 @@ impl VarSpillStore {
     pub fn put(&self, key: Key, vars: &BTreeMap<String, Value>) -> rusqlite::Result<()> {
         let json = serde_json::to_string(vars)
             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        let written = json.len() as u64;
         // Hold the pins lock across the INSERT and the undefer (lock order:
         // `pins` then `conn`) so a concurrent pin release cannot take this
         // key's deferred delete and run it against the fresh row (#1880).
@@ -1375,7 +1567,42 @@ impl VarSpillStore {
         pins.undefer(GcTable::Spill, key);
         drop(pins);
         self.note_activity();
+        self.account_written(written);
         Ok(())
+    }
+
+    /// Counts `bytes` of written payload toward the write-driven checkpoint
+    /// budget and, once it is reached, asks the forget worker for a `PASSIVE`
+    /// checkpoint (#3188). Never blocks: if the worker's queue is full the
+    /// budget stays spent and the next write asks again.
+    fn account_written(&self, bytes: u64) {
+        let Some(tx) = self.forget.as_ref().and_then(|w| w.tx.as_ref()) else {
+            return;
+        };
+        let prev = self.written_since_ckpt.fetch_add(bytes, Ordering::Relaxed);
+        if prev.saturating_add(bytes) < self.ckpt_write_bytes {
+            return;
+        }
+        if tx.try_send(ForgetMsg::Checkpoint).is_ok() {
+            self.written_since_ckpt.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// The live row of `table` for `key`, read for a snapshot capture (#3807):
+    /// on the read-only connection when file-backed, so it never waits on
+    /// `conn`, which the engine actor holds to spill and rehydrate.
+    fn read_live(&self, table: GcTable, key: Key) -> rusqlite::Result<Option<String>> {
+        self.note_activity();
+        match &self.reader {
+            Some(reader) => {
+                let reader = reader.lock().unwrap_or_else(|e| e.into_inner());
+                Self::try_select(&reader, table.select_row_sql(), key)
+            }
+            None => {
+                let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+                Self::try_select(&conn, table.select_row_sql(), key)
+            }
+        }
     }
 
     /// Returns the payload for `key` **without removing it** (used to fold
@@ -1410,6 +1637,7 @@ impl VarSpillStore {
     pub fn put_cold(&self, key: Key, snapshot: &InstanceSnapshot) -> rusqlite::Result<()> {
         let json = serde_json::to_string(snapshot)
             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        let written = json.len() as u64;
         // Hold the pins lock across the INSERT and the undefer (lock order:
         // `pins` then `conn`) so a concurrent pin release cannot take this
         // key's deferred delete and run it against the fresh row (#1880).
@@ -1425,6 +1653,7 @@ impl VarSpillStore {
         pins.undefer(GcTable::Cold, key);
         drop(pins);
         self.note_activity();
+        self.account_written(written);
         Ok(())
     }
 
@@ -1788,9 +2017,11 @@ impl VarSpillStore {
                         | Err(TrySendError::Disconnected(ForgetMsg::Keys(k))) => Some(k),
                         // `try_send` returns the msg on error and it is always
                         // `Keys` here; the arms above are exhaustive for this
-                        // path, but cover a `Flush` defensively (unreachable).
+                        // path, but cover `Flush`/`Checkpoint` defensively (unreachable).
                         Err(TrySendError::Full(ForgetMsg::Flush(_)))
-                        | Err(TrySendError::Disconnected(ForgetMsg::Flush(_))) => None,
+                        | Err(TrySendError::Disconnected(ForgetMsg::Flush(_)))
+                        | Err(TrySendError::Full(ForgetMsg::Checkpoint))
+                        | Err(TrySendError::Disconnected(ForgetMsg::Checkpoint)) => None,
                     }
                 }
                 // `admission` (the guard) drops here, before the fallback.
@@ -1876,8 +2107,91 @@ impl VarSpillStore {
     }
 }
 
+/// Unlocked `PASSIVE` passes the forget worker runs per checkpoint before the
+/// locked tail catch-up (#3188).
+const UNLOCKED_PASSIVE_PASSES: u32 = 4;
+
+/// Largest uncheckpointed WAL gap, in frames, the forget worker copies while
+/// holding the actor mutex (#3188). A larger gap is bulk work a reader is still
+/// pinning, and is left to the next checkpoint's unlocked passes.
+const LOCKED_CATCH_UP_MAX_FRAMES: i64 = 256;
+
+/// How many times the locked catch-up retries after another connection
+/// committed between measuring the gap and taking `conn` (#3188).
+const LOCKED_CATCH_UP_ATTEMPTS: u32 = 3;
+
+/// `(salt, mxFrame)` from the WAL-index header in `checkpointer`'s `-shm`
+/// file, or `None` when it cannot be read consistently (#3188). The header
+/// lives at offset 0 in two copies; `mxFrame` is the native-endian `u32` at
+/// offset 16 and the salt the 8 bytes at offset 32. Reading it copies no
+/// pages, so the forget worker can size a tail under `conn` for free.
+fn wal_index_header(checkpointer: &Connection) -> Option<(u64, i64)> {
+    use std::io::Read;
+    let path = checkpointer.path().filter(|p| !p.is_empty())?;
+    let mut file = std::fs::File::open(format!("{path}-shm")).ok()?;
+    let mut buf = [0u8; 96];
+    file.read_exact(&mut buf).ok()?;
+    if buf[..48] != buf[48..] {
+        return None;
+    }
+    let mx = u32::from_ne_bytes([buf[16], buf[17], buf[18], buf[19]]);
+    let salt = u64::from_ne_bytes([
+        buf[32], buf[33], buf[34], buf[35], buf[36], buf[37], buf[38], buf[39],
+    ]);
+    Some((salt, i64::from(mx)))
+}
+
+/// Whether, with `conn` held, the WAL still holds only a short uncopied tail
+/// after another commit landed since the gap was measured (#3188): the WAL
+/// was not restarted (same salt) and `now`'s last frame is within
+/// [`LOCKED_CATCH_UP_MAX_FRAMES`] of `backfilled`. Unknown headers fail
+/// closed, so a bulk write is never copied under `conn`; a short write lets
+/// the catch-up proceed instead of starving behind steady small writes.
+fn short_tail_since(before: Option<(u64, i64)>, now: Option<(u64, i64)>, backfilled: i64) -> bool {
+    match (before, now) {
+        (Some((salt_before, _)), Some((salt_now, mx))) => {
+            salt_before == salt_now && locked_catch_up_allowed(mx, backfilled)
+        }
+        _ => false,
+    }
+}
+
+/// Whether the locked catch-up pass may run after unlocked passes left
+/// `frames - backfilled` frames uncopied (#3188).
+fn locked_catch_up_allowed(frames: i64, backfilled: i64) -> bool {
+    frames.saturating_sub(backfilled) <= LOCKED_CATCH_UP_MAX_FRAMES
+}
+
 #[cfg(test)]
 mod tests {
+    /// A bulk gap left by a reader that capped the unlocked passes is never
+    /// copied under the actor mutex; a short writer tail is (#3188).
+    #[test]
+    fn short_tail_since_fails_closed_on_restart_bulk_or_unknown() {
+        assert!(short_tail_since(Some((7, 10)), Some((7, 20)), 10));
+        assert!(!short_tail_since(Some((7, 10)), Some((8, 5)), 10));
+        assert!(!short_tail_since(
+            Some((7, 10)),
+            Some((7, 10 + LOCKED_CATCH_UP_MAX_FRAMES + 1)),
+            10
+        ));
+        assert!(!short_tail_since(None, Some((7, 10)), 10));
+        assert!(!short_tail_since(Some((7, 10)), None, 10));
+    }
+
+    #[test]
+    fn locked_catch_up_only_copies_a_short_tail() {
+        assert!(locked_catch_up_allowed(0, 0));
+        assert!(locked_catch_up_allowed(100, 100));
+        assert!(locked_catch_up_allowed(LOCKED_CATCH_UP_MAX_FRAMES + 10, 10));
+        assert!(!locked_catch_up_allowed(
+            LOCKED_CATCH_UP_MAX_FRAMES + 11,
+            10
+        ));
+        assert!(!locked_catch_up_allowed(100_000, 0));
+        assert!(locked_catch_up_allowed(i64::MIN, i64::MAX));
+    }
+
     use super::*;
 
     fn vars(payload: &str) -> BTreeMap<String, Value> {
@@ -3025,6 +3339,300 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// Frames in `path`'s WAL that a reader must search, read with a PASSIVE
+    /// checkpoint on a fresh connection (its second column is the WAL size).
+    fn wal_frames(path: &std::path::Path) -> i64 {
+        let probe = Connection::open(path).unwrap();
+        probe
+            .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| r.get(1))
+            .unwrap()
+    }
+
+    #[test]
+    fn spill_writes_alone_keep_the_wal_bounded() {
+        // #3188: with wal_autocheckpoint=0 the only checkpoints were driven by
+        // *forgotten* keys. A backlog pre-create spills hundreds of thousands
+        // of payloads and forgets none, so the WAL grew to gigabytes and every
+        // spill read paid an O(WAL) `walFindFrame` search (59% of the 750k
+        // drain's CPU). Spill writes must bound the WAL on their own.
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("varspill-walbound-{}.sqlite", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut store = VarSpillStore::open_with_params(Some(&path), 1, 100).unwrap();
+        store.ckpt_write_bytes = 256 * 1024;
+        let mut vars = BTreeMap::new();
+        vars.insert("payload".to_string(), Value::Str("x".repeat(10_000)));
+        let rows: u64 = 2_000;
+        for key in 0..rows {
+            store.put(key, &vars).unwrap();
+        }
+        // The flush barrier orders after every checkpoint request queued so far.
+        assert!(store.flush_forgets(), "forget worker alive");
+        // One more write lets SQLite restart the fully checkpointed WAL.
+        store.put(rows, &vars).unwrap();
+        let frames = wal_frames(&path);
+        // ~20 MB of payload is ~5,000 frames unbounded; a 256 KiB budget is
+        // ~64 frames per checkpoint.
+        assert!(
+            frames < 500,
+            "WAL holds {frames} frames after {rows} spill writes with no forgets"
+        );
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Peak WAL size of a spill-only backlog of `rows` payloads: the `-wal`
+    /// file is reused in place after a restart and never shrinks without a
+    /// TRUNCATE checkpoint, so its length is the high-water mark a spill read's
+    /// `walFindFrame` search was exposed to during the whole pre-create.
+    fn peak_wal_bytes_for_backlog(rows: u64, tag: &str) -> u64 {
+        let path = std::env::temp_dir().join(format!(
+            "varspill-walratchet-{tag}-{}.sqlite",
+            std::process::id()
+        ));
+        let wal = path.with_extension("sqlite-wal");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&wal);
+        let mut store = VarSpillStore::open_with_params(Some(&path), 1, 100).unwrap();
+        store.ckpt_write_bytes = 256 * 1024;
+        let mut vars = BTreeMap::new();
+        vars.insert("payload".to_string(), Value::Str("x".repeat(10_000)));
+        // `put` only queues work for the background worker, so without a
+        // barrier the peak would also measure worker scheduling lag (#4070
+        // review). Flush at a fixed write interval (~1 MB, a few checkpoint
+        // budgets) to bound that lag. The barrier requests no checkpoint
+        // itself, so disabled write-driven checkpoints still grow the WAL.
+        for key in 0..rows {
+            store.put(key, &vars).unwrap();
+            if (key + 1) % 100 == 0 {
+                assert!(store.flush_forgets(), "forget worker alive");
+            }
+        }
+        assert!(store.flush_forgets(), "forget worker alive");
+        let peak = std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&wal);
+        peak
+    }
+
+    #[test]
+    fn spill_wal_peak_is_independent_of_backlog_size() {
+        // #4067 cost ratchet: the 750k drain collapse (#3188) came from the
+        // varspill WAL growing with the spilled backlog, which made every spill
+        // read's `walFindFrame` search linear in backlog size, so the drain
+        // cost per instance rose with the backlog (superlinear total cost above
+        // the 600k regime). The backstop-scan ratchet in `journal.rs` cannot see
+        // this mechanism. Pin the cost *shape*: quadrupling the spilled backlog
+        // must not grow the peak WAL a reader searches. Without write-driven
+        // checkpoints the peak scales ~4x here (~20 MB -> ~80 MB).
+        let small = peak_wal_bytes_for_backlog(1_000, "small");
+        let large = peak_wal_bytes_for_backlog(4_000, "large");
+        assert!(
+            small > 0,
+            "the WAL was never written: the ratchet is vacuous"
+        );
+        // A WAL restart can be missed by one budget when a write overlaps a
+        // checkpoint, so allow 2x plus slack; linear growth would be 4x.
+        assert!(
+            large <= 2 * small + 1024 * 1024,
+            "peak WAL grew with the backlog: {small} bytes at 1k rows, {large} bytes at 4k \
+             (spill reads pay an O(WAL) frame search, so drain cost goes superlinear)"
+        );
+    }
+
+    #[test]
+    fn overlapping_writes_do_not_keep_the_wal_from_restarting() {
+        // #3188 review: a write that starts before a PASSIVE checkpoint
+        // finishes and commits after it leaves an uncheckpointed tail, and
+        // SQLite restarts the WAL only once it is fully backfilled. Overlap
+        // every checkpoint and the WAL must still stay bounded.
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("varspill-overlap-{}.sqlite", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut store = VarSpillStore::open_with_params(Some(&path), 0, 100).unwrap();
+        store.ckpt_write_bytes = u64::MAX;
+        let (passed_tx, passed_rx) = std::sync::mpsc::channel();
+        *store.fault_injection.after_passive.lock().unwrap() = Some(passed_tx);
+        let payload = format!("\"{}\"", "x".repeat(10_000));
+        let rounds: i64 = 60;
+        for round in 0..rounds {
+            {
+                let conn = store.conn.lock().unwrap();
+                conn.execute_batch("BEGIN").unwrap();
+                conn.execute(
+                    "INSERT OR REPLACE INTO spill (key, vars) VALUES (?1, ?2)",
+                    params![round, payload],
+                )
+                .unwrap();
+                // Request the checkpoint mid-transaction and commit only
+                // once its PASSIVE pass has finished: a deterministic overlap.
+                store
+                    .forget
+                    .as_ref()
+                    .unwrap()
+                    .tx
+                    .as_ref()
+                    .unwrap()
+                    .send(ForgetMsg::Checkpoint)
+                    .unwrap();
+                passed_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                conn.execute_batch("COMMIT").unwrap();
+            }
+            assert!(store.flush_forgets(), "forget worker alive");
+        }
+        let frames = wal_frames(&path);
+        // Each round writes ~3+ frames; unbounded that is hundreds.
+        assert!(
+            frames < 30,
+            "WAL holds {frames} frames after {rounds} overlapped checkpoints"
+        );
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn writes_overlapping_every_catch_up_attempt_do_not_starve_the_restart() {
+        // #3188 review: a small write committed between measuring the gap and
+        // taking `conn` on EVERY attempt must not make the worker give up the
+        // catch-up, or the WAL never restarts under steady small writes.
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("varspill-starve-{}.sqlite", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut store = VarSpillStore::open_with_params(Some(&path), 0, 100).unwrap();
+        store.ckpt_write_bytes = u64::MAX;
+        let (passed_tx, passed_rx) = std::sync::mpsc::channel();
+        *store.fault_injection.after_passive.lock().unwrap() = Some(passed_tx);
+        let payload = format!("\"{}\"", "x".repeat(10_000));
+        let rounds: i64 = 40;
+        let mut key = 0_i64;
+        for _ in 0..rounds {
+            let mut first = true;
+            // Overlap every attempt: each unlocked pass is followed by a
+            // commit before the worker can take `conn`.
+            for _ in 0..=LOCKED_CATCH_UP_ATTEMPTS {
+                let conn = store.conn.lock().unwrap();
+                conn.execute_batch("BEGIN").unwrap();
+                conn.execute(
+                    "INSERT OR REPLACE INTO spill (key, vars) VALUES (?1, ?2)",
+                    params![key, payload],
+                )
+                .unwrap();
+                key += 1;
+                if first {
+                    store
+                        .forget
+                        .as_ref()
+                        .unwrap()
+                        .tx
+                        .as_ref()
+                        .unwrap()
+                        .send(ForgetMsg::Checkpoint)
+                        .unwrap();
+                    first = false;
+                }
+                let signalled = passed_rx.recv_timeout(Duration::from_millis(500)).is_ok();
+                conn.execute_batch("COMMIT").unwrap();
+                if !signalled {
+                    break;
+                }
+            }
+            assert!(store.flush_forgets(), "forget worker alive");
+        }
+        let frames = wal_frames(&path);
+        assert!(
+            frames < 30,
+            "WAL holds {frames} frames after {rounds} checkpoints overlapped on every attempt"
+        );
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn locked_catch_up_never_copies_a_bulk_write_committed_after_measuring() {
+        // #3188 review: the gap is measured before `conn` is taken, so a write
+        // larger than LOCKED_CATCH_UP_MAX_FRAMES can commit in between. The
+        // locked pass must never be left to copy it.
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!(
+            "varspill-bulkoverlap-{}.sqlite",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let mut store = VarSpillStore::open_with_params(Some(&path), 0, 100).unwrap();
+        store.ckpt_write_bytes = u64::MAX;
+        let (passed_tx, passed_rx) = std::sync::mpsc::channel();
+        *store.fault_injection.after_passive.lock().unwrap() = Some(passed_tx);
+        // ~2 MB in one transaction: far more than 256 4 KiB frames.
+        let payload = format!("\"{}\"", "x".repeat(2_000_000));
+        for round in 0..3_i64 {
+            {
+                let conn = store.conn.lock().unwrap();
+                conn.execute_batch("BEGIN").unwrap();
+                conn.execute(
+                    "INSERT OR REPLACE INTO spill (key, vars) VALUES (?1, ?2)",
+                    params![round, payload],
+                )
+                .unwrap();
+                store
+                    .forget
+                    .as_ref()
+                    .unwrap()
+                    .tx
+                    .as_ref()
+                    .unwrap()
+                    .send(ForgetMsg::Checkpoint)
+                    .unwrap();
+                passed_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                conn.execute_batch("COMMIT").unwrap();
+            }
+            assert!(store.flush_forgets(), "forget worker alive");
+        }
+        let gap = store.fault_injection.max_locked_gap.load(Ordering::Relaxed);
+        assert!(
+            gap <= LOCKED_CATCH_UP_MAX_FRAMES,
+            "locked catch-up copied {gap} frames under the actor mutex"
+        );
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn write_driven_checkpoint_does_not_take_the_actor_connection_mutex() {
+        // #3188 review: the PASSIVE checkpoint must not hold `conn`, the mutex
+        // the engine actor takes to spill (`put`/`put_cold`) and rehydrate
+        // (`try_get`); otherwise foreground access waits on its page copy and
+        // fsync. Hold `conn` across the bulk pass: it must still finish.
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("varspill-ckptlock-{}.sqlite", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut store = VarSpillStore::open_with_params(Some(&path), 0, 100).unwrap();
+        store.ckpt_write_bytes = 1;
+        let mut vars = BTreeMap::new();
+        vars.insert("payload".to_string(), Value::Str("x".repeat(10_000)));
+        for key in 0..50 {
+            store.put(key, &vars).unwrap();
+        }
+        assert!(store.flush_forgets(), "forget worker alive");
+        let (passed_tx, passed_rx) = std::sync::mpsc::channel();
+        *store.fault_injection.after_passive.lock().unwrap() = Some(passed_tx);
+        let guard = store.conn.lock().unwrap();
+        // Queue a checkpoint while the actor's connection is held: the bulk
+        // PASSIVE pass must finish without it. Only the short tail catch-up
+        // after it takes `conn` (#3188 review).
+        store.account_written(1);
+        let passed = passed_rx.recv_timeout(Duration::from_secs(10));
+        drop(guard);
+        assert_eq!(
+            passed,
+            Ok(()),
+            "bulk checkpoint blocked on the actor's connection mutex"
+        );
+        assert!(store.flush_forgets(), "forget worker alive");
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
     #[test]
     fn forget_async_deletes_rows_off_thread_and_flush_makes_them_observable() {
         // A file-backed store spawns the background forget worker; `forget_async`
@@ -3366,5 +3974,89 @@ mod tests {
         let mut snapshot = engine.snapshot_instance(inst).expect("snapshot");
         snapshot.instance.key = key;
         snapshot
+    }
+
+    /// A fresh file-backed store in its own temp dir, for tests that need a
+    /// second connection (an in-memory store has only one).
+    fn file_store(tag: &str) -> (std::path::PathBuf, Arc<VarSpillStore>) {
+        let dir = std::env::temp_dir().join(format!(
+            "nanobpmn-varspill-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = VarSpillStore::open(Some(&dir.join("var-spill.sqlite"))).unwrap();
+        (dir, Arc::new(store))
+    }
+
+    // #3807: the off-actor snapshot writer reads every captured row through
+    // its pin. It must not wait on the locks the engine actor takes to spill
+    // or rehydrate (`conn`, `pins`): the writer used to hold both across each
+    // row's SELECT, so a capture streaming hundreds of thousands of rows
+    // starved the actor to ~10 ms a job and job acks timed out. Holding both
+    // locks here stands in for the actor; a capture read must still finish.
+    #[test]
+    fn capture_reads_never_wait_on_the_actor_side_locks() {
+        let (dir, store) = file_store("pin-locks");
+        store.put(1, &vars("v1")).unwrap();
+        store.put_cold(2, &cold_snapshot(2, "c1")).unwrap();
+        let pin = store.pin_rows([1, 2]);
+        let pins_guard = store.pins.lock().unwrap();
+        let conn_guard = store.conn.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let spill = pin
+                .try_get(1)
+                .map(|v| v.and_then(|m| m.get("data").cloned()));
+            let cold = pin.try_get_cold(2).map(|c| c.is_some());
+            let _ = tx.send((spill, cold));
+            pin
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(5));
+        drop(conn_guard);
+        drop(pins_guard);
+        let pin = reader.join().unwrap();
+        let (spill, cold) = got.expect("capture read blocked on the actor-side locks");
+        assert_eq!(spill.unwrap(), Some(Value::Str("v1".to_string())));
+        assert!(cold.unwrap());
+        drop(pin);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // #3807: with the locks gone, an overwrite can land between the writer's
+    // live read and its check of the pin's preserved copies. The actor
+    // records the pre-image before its INSERT commits, so the preserved copy
+    // must win and the capture still reads the row as of the capture.
+    #[test]
+    fn overwrite_between_live_read_and_preserved_check_reads_as_of_capture() {
+        let data = |v: Option<BTreeMap<String, Value>>| v.and_then(|m| m.get("data").cloned());
+        let (dir, store) = file_store("pin-race");
+        store.put(1, &vars("v1")).unwrap();
+        store.put(2, &vars("w1")).unwrap();
+        let pin = store.pin_rows([1, 2]);
+        // Overwrite AFTER the live read: the live read saw v1, but the check
+        // finds the pre-image (also v1). Overwrite BEFORE the read (key 2):
+        // the live read sees w2, and the pre-image w1 must win.
+        store.put(2, &vars("w2")).unwrap();
+        let hook_store = Arc::clone(&store);
+        *store.after_live_read.lock().unwrap() = Some(Box::new(move |key| {
+            if key == 1 {
+                hook_store.put(1, &vars("v2")).unwrap();
+            }
+        }));
+        assert_eq!(data(pin.try_get(1).unwrap()), Some(Value::Str("v1".into())));
+        assert_eq!(data(pin.try_get(2).unwrap()), Some(Value::Str("w1".into())));
+        *store.after_live_read.lock().unwrap() = None;
+        assert_eq!(
+            data(store.try_get(1).unwrap()),
+            Some(Value::Str("v2".into()))
+        );
+        drop(pin);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

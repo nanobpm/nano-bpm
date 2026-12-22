@@ -202,6 +202,7 @@ async fn publish_message_only_partitions_scopes_the_peer_apply() {
             None,
             None,
             None,
+            false,
         )
         .await
         .expect("scoped publish returns a result");
@@ -226,6 +227,7 @@ async fn publish_message_only_partitions_scopes_the_peer_apply() {
             None,
             None,
             None,
+            false,
         )
         .await
         .expect("unscoped publish returns a result");
@@ -332,6 +334,7 @@ async fn forwarded_publish_persists_operation_reference_on_the_peer() {
             None,
             None,
             None,
+            false,
         )
         .await
         .expect("forwarded publish returns a result");
@@ -609,6 +612,7 @@ fn create_var(name: &str) -> nanobpmn_engine_core::Command {
         kind: Default::default(),
         metadata: Default::default(),
         distributed: false,
+        revision: 0,
     }
 }
 

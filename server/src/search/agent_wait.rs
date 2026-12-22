@@ -1,0 +1,1330 @@
+//! `agent_wait` search family handlers (ADR 0073, epic #3641).
+//!
+//! Moved verbatim out of `main.rs`; `main.rs` (and the generated API trait
+//! impl in `stub_impls.rs`) only dispatch here. A family migration onto the
+//! read-model query layer edits this file, never `main.rs`.
+
+#[allow(
+    unused_imports,
+    reason = "handlers moved verbatim from main.rs share its imports"
+)]
+use crate::*;
+
+/// The largest chunk the keyset wait-states read asks for at once (#3756):
+/// a residual filter that rejects most rows widens the chunks up to this,
+/// so one chunk never holds a read connection for an unbounded scan.
+const WAIT_STATE_MAX_CHUNK: usize = 1_024;
+
+/// The wait-state sources `wants` selects.
+fn wait_kinds(wants: &dyn Fn(models::WaitStateTypeEnum) -> bool) -> readstore::OpenWaitKinds {
+    use models::WaitStateTypeEnum as T;
+    readstore::OpenWaitKinds {
+        job: wants(T::Job),
+        message: wants(T::Message),
+        user_task: wants(T::UserTask),
+        timer: wants(T::Timer),
+        signal: wants(T::Signal),
+        condition: wants(T::Condition),
+    }
+}
+
+/// Whether the keyset read selects exactly the rows `filter` matches (#3756),
+/// so the narrow index count is the exact `totalItems`: no filter, or only a
+/// bare `processInstanceKey` (the instance scope) and a bare
+/// `waitStateType` (the source kinds). Destructured without `..`, so a new
+/// filter field must be classified here.
+fn wait_filter_is_exact(filter: Option<&models::ElementInstanceWaitStateFilter>) -> bool {
+    let Some(models::ElementInstanceWaitStateFilter {
+        element_instance_key,
+        process_instance_key,
+        root_process_instance_key,
+        element_id,
+        element_type,
+        wait_state_type,
+    }) = filter
+    else {
+        return true;
+    };
+    element_instance_key.is_none()
+        && root_process_instance_key.is_none()
+        && element_id.is_none()
+        && element_type.is_none()
+        && match process_instance_key {
+            None => true,
+            // Key scoping parses the key as `u64`, but the residual matcher
+            // compares the original string, so only a canonical decimal key
+            // (no leading zeros, no sign) selects exactly the matches.
+            Some(models::ProcessInstanceKeyFilterProperty::ProcessInstanceKey(k)) => {
+                is_canonical_key(&k.0)
+            }
+            Some(_) => false,
+        }
+        && matches!(
+            wait_state_type,
+            None | Some(models::WaitStateTypeFilterProperty::WaitStateTypeEnum(_))
+        )
+}
+
+/// Whether `key` is the canonical decimal form of a `u64` (#3756): the
+/// string a parsed key renders back to, so a string comparison against it
+/// agrees with the numeric scope.
+fn is_canonical_key(key: &str) -> bool {
+    key.parse::<u64>().is_ok_and(|n| n.to_string() == key)
+}
+
+/// `(totalItems, hasMoreTotalItems)` of a residual-filtered keyset page
+/// (#3756): the matches seen are only a lower bound when rows follow the page
+/// (`more`) or precede it (`after_cursor`, earlier pages were not counted).
+fn residual_page_total(seen: usize, more: bool, after_cursor: bool) -> (i64, bool) {
+    let seen = i64::try_from(seen).unwrap_or(i64::MAX);
+    (seen.saturating_add(i64::from(more)), more || after_cursor)
+}
+
+impl ServerImpl {
+    /// Every open wait state in the read model whose type `wants` accepts —
+    /// the single collector behind `searchElementInstanceWaitStates` (when
+    /// its read cannot be paged in SQL) and
+    /// `getProcessInstanceWaitStateStatistics` (#3206). It scans every job,
+    /// subscription, user task and timer across all instances, or — with
+    /// `instance` set — only that process instance's rows, read through the
+    /// `instance_key` indexes so a per-instance poll never loads the retained
+    /// history of every other instance.
+    pub(crate) fn collect_wait_states(
+        &self,
+        wants: &dyn Fn(models::WaitStateTypeEnum) -> bool,
+        instance: Option<u64>,
+    ) -> Vec<WaitState> {
+        self.collect_wait_states_counted(wants, instance).0
+    }
+
+    /// [`collect_wait_states`](Self::collect_wait_states) plus the number of
+    /// raw source rows read — counted **before** the projection drops rows
+    /// that are not a selected wait state (e.g. event waits of an unselected
+    /// kind, read because any event kind was selected), so a search's
+    /// scanned-row metric reports what was actually read (#3830).
+    pub(crate) fn collect_wait_states_counted(
+        &self,
+        wants: &dyn Fn(models::WaitStateTypeEnum) -> bool,
+        instance: Option<u64>,
+    ) -> (Vec<WaitState>, usize) {
+        let kinds = wait_kinds(wants);
+        let mut rows: Vec<readstore::OpenWait> = Vec::new();
+        // Only open rows are read (the open-row partial indexes, #3634).
+        if kinds.job {
+            rows.extend(
+                self.store
+                    .open_jobs(instance)
+                    .into_iter()
+                    .map(readstore::OpenWait::Job),
+            );
+        }
+        if kinds.message {
+            let subs = match instance {
+                Some(k) => self.store.message_subscriptions_of_instance(k),
+                None => self.store.message_subscriptions(),
+            };
+            rows.extend(subs.into_iter().map(readstore::OpenWait::Message));
+        }
+        if kinds.user_task {
+            rows.extend(
+                self.store
+                    .open_user_tasks(instance)
+                    .into_iter()
+                    .map(readstore::OpenWait::UserTask),
+            );
+        }
+        // Event-wait rows with an unrecognised `wait_type` are dropped by the
+        // reader, so its raw-row count is carried separately (#3830 review).
+        let mut dropped_event_rows = 0usize;
+        if kinds.timer || kinds.signal || kinds.condition {
+            let (waits, raw) = self.store.event_waits_counted(instance);
+            dropped_event_rows = raw.saturating_sub(waits.len());
+            rows.extend(waits.into_iter().map(readstore::OpenWait::Event));
+        }
+        let read = rows.len().saturating_add(dropped_event_rows);
+        let states = rows
+            .into_iter()
+            .filter_map(|row| self.wait_state_of(row, kinds))
+            .collect();
+        (states, read)
+    }
+
+    /// The wait state one open source row projects, or `None` when the row
+    /// is not a wait state of a selected type — the single projection of
+    /// both the in-memory collector and the SQL-paged read (#3756).
+    pub(crate) fn wait_state_of(
+        &self,
+        row: readstore::OpenWait,
+        kinds: readstore::OpenWaitKinds,
+    ) -> Option<WaitState> {
+        // `elementType` and `tenantId` are resolved from the element-instance
+        // read model (the jobs/subscriptions rows do not carry them) by a
+        // primary-key lookup per open wait state (#3634) — never by loading
+        // every element instance into a map, which on a long-lived engine is
+        // the whole retained history.
+        let resolve = |eik: u64, fallback_element_id: &str| -> (String, String, String) {
+            match self.store.element_instance(eik) {
+                Some(ei) => (
+                    ei.element_type,
+                    if ei.tenant_id.is_empty() {
+                        "<default>".to_string()
+                    } else {
+                        ei.tenant_id
+                    },
+                    ei.element_id,
+                ),
+                None => (
+                    "UNKNOWN".to_string(),
+                    "<default>".to_string(),
+                    fallback_element_id.to_string(),
+                ),
+            }
+        };
+        match row {
+            // JOB wait states: an element instance parked on an
+            // activatable/locked job (`Created`/`Activated`). Failed/terminal
+            // jobs are not wait states.
+            readstore::OpenWait::Job(job) => {
+                use nanobpmn_engine_core::JobState;
+                if !kinds.job || !matches!(job.state, JobState::Created | JobState::Activated) {
+                    return None;
+                }
+                let (element_type, tenant_id, element_id) =
+                    resolve(job.element_instance_key, &job.element_id);
+                let (job_kind, listener_event_type_enum) = job_kind_enums(&job.kind);
+                // `listenerEventType` is only meaningful for listener jobs.
+                let listener_event_type = if matches!(job_kind, models::JobKindEnum::BpmnElement) {
+                    types::Nullable::Null
+                } else {
+                    types::Nullable::Present(listener_event_type_enum)
+                };
+                Some(WaitState {
+                    element_instance_key: job.element_instance_key,
+                    source_key: job.key,
+                    process_instance_key: job.instance_key,
+                    element_id,
+                    element_type,
+                    tenant_id,
+                    details: models::JobWaitStateDetails::new(
+                        models::JobKey(job.key.to_string()),
+                        job.job_type.clone(),
+                        job_kind,
+                        listener_event_type,
+                        types::Nullable::Present(job.retries),
+                    )
+                    .into(),
+                })
+            }
+            // MESSAGE wait states: an element instance parked on an open
+            // message subscription. Correlation key is null for start events
+            // (never tracked here) so an empty stored key projects as null.
+            readstore::OpenWait::Message(sub) => {
+                if !kinds.message {
+                    return None;
+                }
+                let (element_type, tenant_id, element_id) =
+                    resolve(sub.element_instance_key, &sub.element_id);
+                let correlation_key = if sub.correlation_key.is_empty() {
+                    types::Nullable::Null
+                } else {
+                    types::Nullable::Present(sub.correlation_key.clone())
+                };
+                Some(WaitState {
+                    element_instance_key: sub.element_instance_key,
+                    source_key: sub.subscription_key,
+                    process_instance_key: sub.instance_key,
+                    element_id,
+                    element_type,
+                    tenant_id,
+                    details: models::MessageWaitStateDetails::new(
+                        sub.message_name.clone(),
+                        correlation_key,
+                    )
+                    .into(),
+                })
+            }
+            // USER_TASK wait states: an element instance parked on an open
+            // (native) user task. Two distinct things share the word "task"
+            // here, so keep them separate: the underlying `user_tasks`
+            // read-model *row* and the derived wait-state *view* projected
+            // from it. Canonical Camunda lifecycle — the row is inserted on
+            // `UserTaskCreated` and transitions to a terminal state
+            // (`COMPLETED`/`CANCELED`) on completion/cancellation; the row is
+            // retained with that terminal state, it is not deleted. The
+            // derived wait-state view exists only while the row is still
+            // `Created`, so an *open* park is exactly a row in `Created` and
+            // terminal rows contribute nothing. The park carries the
+            // user-task element instance's own `elementId`/`elementType:
+            // USER_TASK`, plus `taskKey` (and `dueDate` when the task
+            // declared one).
+            readstore::OpenWait::UserTask(task) => {
+                use nanobpmn_engine_core::UserTaskState;
+                if !kinds.user_task || task.state != UserTaskState::Created {
+                    return None;
+                }
+                let (element_type, tenant_id, element_id) =
+                    resolve(task.element_instance_key, &task.element_id);
+                let due_date = task
+                    .due_date
+                    .as_deref()
+                    .and_then(|s| s.parse::<chrono::DateTime<chrono::Utc>>().ok())
+                    .map(types::Nullable::Present)
+                    .unwrap_or(types::Nullable::Null);
+                let details = models::UserTaskWaitStateDetails::new(
+                    models::UserTaskKey(task.key.to_string()),
+                    due_date,
+                );
+                Some(WaitState {
+                    element_instance_key: task.element_instance_key,
+                    source_key: task.key,
+                    process_instance_key: task.instance_key,
+                    element_id,
+                    element_type,
+                    tenant_id,
+                    details: details.into(),
+                })
+            }
+            // TIMER / SIGNAL / CONDITION wait states: an element instance
+            // parked on (or guarded by a boundary for) an armed timer or an
+            // open signal / conditional subscription. Engine timers are
+            // one-shot (no cycles), so `repetitions` is always null; a
+            // conditional fires on any change to a variable it references,
+            // so `events` is empty (= all events).
+            readstore::OpenWait::Event(wait) => {
+                let details: models::WaitStateDetails = match wait.wait_type {
+                    readstore::EventWaitType::Timer if kinds.timer => {
+                        models::TimerWaitStateDetails::new(
+                            wait.due_at_ms
+                                .map(|d| types::Nullable::Present(d as i64))
+                                .unwrap_or(types::Nullable::Null),
+                            types::Nullable::Null,
+                        )
+                        .into()
+                    }
+                    readstore::EventWaitType::Signal if kinds.signal => {
+                        models::SignalWaitStateDetails::new(wait.detail.clone()).into()
+                    }
+                    readstore::EventWaitType::Condition if kinds.condition => {
+                        models::ConditionWaitStateDetails::new(wait.detail.clone(), Vec::new())
+                            .into()
+                    }
+                    _ => return None,
+                };
+                let (element_type, tenant_id, element_id) =
+                    resolve(wait.element_instance_key, &wait.element_id);
+                Some(WaitState {
+                    element_instance_key: wait.element_instance_key,
+                    source_key: wait.wait_key,
+                    process_instance_key: wait.instance_key,
+                    element_id,
+                    element_type,
+                    tenant_id,
+                    details,
+                })
+            }
+        }
+    }
+
+    /// Searches element-instance wait states: element instances currently parked
+    /// waiting on an external interaction. Three sources feed it — active jobs
+    /// (`JOB`, waiting for a worker) from the jobs read model, open message
+    /// subscriptions (`MESSAGE`, waiting for a correlated message) from the
+    /// message-subscription read model, and open native user tasks (`USER_TASK`,
+    /// waiting for a human) from the user-task read model. A concrete
+    /// `waitStateType` filter skips the sources it excludes (see `wants` below).
+    /// `rootProcessInstanceKey` resolves to the
+    /// top-level ancestor by walking the `parentProcessInstanceKey` chain (issue
+    /// #977) — a top-level instance roots to its own key, a call-activity child
+    /// (issue #808) to the true top-level instance; see `element_instance_result`.
+    /// Local read-model scan, matching the other
+    /// `search*` endpoints.
+    pub(crate) async fn search_element_instance_wait_states_impl(
+        &self,
+        body: &Option<models::ElementInstanceWaitStateQuery>,
+    ) -> Result<apis::element_instance::SearchElementInstanceWaitStatesResponse, ()> {
+        use apis::element_instance::SearchElementInstanceWaitStatesResponse as Resp;
+
+        // Per-route metrics + slow-query WARN (#3641, #3830): every source
+        // row read counts as scanned, the page items as returned. A rejected
+        // request (400) is observed too, with zero rows returned.
+        let started = std::time::Instant::now();
+        let scanned = std::sync::atomic::AtomicUsize::new(0);
+        let observe = |returned: usize| {
+            crate::search::observe_query(
+                "searchElementInstanceWaitStates",
+                &nanobpmn_read_model::query::QueryStats {
+                    rows_scanned: scanned.load(std::sync::atomic::Ordering::Relaxed) as u64,
+                    rows_returned: returned as u64,
+                    ..Default::default()
+                },
+                started.elapsed(),
+            );
+        };
+        let response = self
+            .search_element_instance_wait_states_observed(body, &scanned)
+            .await;
+        let returned = match &response {
+            Ok(Resp::Status200_TheElementInstanceWaitStateSearchResult(r)) => r.items.len(),
+            _ => 0,
+        };
+        observe(returned);
+        response
+    }
+
+    /// The wait-states search body; adds every source row it reads to
+    /// `scanned` for the route's metrics.
+    async fn search_element_instance_wait_states_observed(
+        &self,
+        body: &Option<models::ElementInstanceWaitStateQuery>,
+        scanned: &std::sync::atomic::AtomicUsize,
+    ) -> Result<apis::element_instance::SearchElementInstanceWaitStatesResponse, ()> {
+        use apis::element_instance::SearchElementInstanceWaitStatesResponse as Resp;
+
+        let filter = body.as_ref().and_then(|q| q.filter.as_ref());
+
+        // Whether a wait-state source can contribute any row under the current
+        // `waitStateType` filter. This endpoint is polled, and each source below
+        // performs a full cross-shard read-model scan, so a concrete
+        // `waitStateType` (e.g. `MESSAGE`) would otherwise still scan the jobs and
+        // user-task stores only to discard every row post-collection. The guard
+        // reuses `match_wait_state_type` — the same predicate the post-collection
+        // filter applies — so type matching stays a single source of truth (no
+        // duplicated enum logic to drift), and it short-circuits every source
+        // uniformly rather than special-casing one.
+        let wants = |t: models::WaitStateTypeEnum| {
+            filter.is_none_or(|f| query::match_wait_state_type(&f.wait_state_type, &t.to_string()))
+        };
+
+        // Push the key scope into the read (#3634, #3643): a
+        // `processInstanceKey` / `elementInstanceKey` / `rootProcessInstanceKey`
+        // equality (or `$in`) filter reads only the named instances' (or root
+        // trees') rows through the `instance_key` indexes instead of every
+        // open wait state. The post-collection filter below still applies the
+        // full predicate, so this only narrows what is read, never the result.
+        let scope = wait_state_scope(
+            filter,
+            |eik| self.store.element_instance(eik).map(|ei| ei.instance_key),
+            |pik| self.store.process_instance(pik).is_some(),
+            |pik| self.store.child_process_instance_keys(pik),
+        );
+
+        // One memoised root resolver for both the filter and projection passes,
+        // so a wait state's root chain is walked once even though the two passes
+        // each ask for it.
+        let roots = readstore::RootResolver::new(|k| self.store.process_instance(k));
+        let matches = |ws: &WaitState| match filter {
+            None => true,
+            Some(f) => {
+                query::match_element_instance_key(
+                    &f.element_instance_key,
+                    &ws.element_instance_key.to_string(),
+                ) && query::match_process_instance_key(
+                    &f.process_instance_key,
+                    &ws.process_instance_key.to_string(),
+                ) && (
+                    // Only resolve the (potentially multi-hop, per-row) root
+                    // chain when a `rootProcessInstanceKey` filter is actually
+                    // present — a `None` filter matches every row regardless,
+                    // so resolving here would force a parent-chain lookup for
+                    // every wait state before pagination for nothing (#977
+                    // review). The paged projection below still resolves roots
+                    // for the rows it returns.
+                    f.root_process_instance_key.is_none()
+                        || query::match_process_instance_key(
+                            &f.root_process_instance_key,
+                            &roots
+                                .root_process_instance_key(ws.process_instance_key)
+                                .to_string(),
+                        )
+                ) && query::match_element_id(&f.element_id, &ws.element_id)
+                    && query::match_wait_state_element_type(&f.element_type, &ws.element_type)
+                    && query::match_wait_state_type(
+                        &f.wait_state_type,
+                        wait_state_type_of(&ws.details),
+                    )
+            }
+        };
+        let project = |ws: WaitState| {
+            // `bpmnProcessId` is the owning instance's process id; resolved
+            // only for the returned page, like the root key.
+            let bpmn_process_id = self
+                .store
+                .process_instance(ws.process_instance_key)
+                .map(|pi| pi.process_id)
+                .unwrap_or_default();
+            models::ElementInstanceWaitStateResult::new(
+                types::Nullable::Present(models::ProcessInstanceKey(
+                    roots
+                        .root_process_instance_key(ws.process_instance_key)
+                        .to_string(),
+                )),
+                models::ProcessInstanceKey(ws.process_instance_key.to_string()),
+                models::ElementInstanceKey(ws.element_instance_key.to_string()),
+                ws.element_id,
+                wait_state_element_type(&ws.element_type),
+                ws.tenant_id,
+                bpmn_process_id,
+                ws.details,
+            )
+        };
+
+        let page_request = body.as_ref().and_then(|q| q.page.as_ref());
+        let sort_requested = body
+            .as_ref()
+            .and_then(|q| q.sort.as_ref())
+            .is_some_and(|s| !s.is_empty());
+
+        // #3756: in the default order (no sort; the order is the
+        // `(elementInstanceKey, source key)` tiebreak) a first page or a
+        // forward cursor page is read as keyset pages of the open sources,
+        // through their wait-order indexes on the pooled read connections:
+        // the read is O(page), not O(open wait states), and each chunk
+        // releases its connection before the next one is taken.
+        if !sort_requested
+            && let Some((after, limit)) =
+                page_or_400!(query::keyset_window::<(u64, u64)>(page_request), Resp)
+        {
+            let kinds = wait_kinds(&wants);
+            let instances = scope.as_deref();
+            let mut items: Vec<WaitState> = Vec::new();
+            let mut cursor = after;
+            let mut more = false;
+            // The first chunk is the page plus its look-ahead row; a residual
+            // filter that rejects rows widens later chunks (bounded).
+            let mut chunk = limit.saturating_add(1);
+            loop {
+                let (rows, read) = self
+                    .store
+                    .open_waits_page_counted(&readstore::OpenWaitQuery {
+                        instances,
+                        kinds,
+                        after: cursor,
+                        limit: chunk,
+                    })
+                    .map_err(|_| ())?;
+                let exhausted = rows.len() < chunk;
+                // Rows read before the per-source and per-shard merges
+                // truncated them to the chunk (#3830).
+                scanned.fetch_add(read, std::sync::atomic::Ordering::Relaxed);
+                for row in rows {
+                    cursor = Some(row.order_key());
+                    let Some(ws) = self.wait_state_of(row, kinds) else {
+                        continue;
+                    };
+                    if !matches(&ws) {
+                        continue;
+                    }
+                    if items.len() == limit {
+                        more = true;
+                        break;
+                    }
+                    items.push(ws);
+                }
+                if more || exhausted {
+                    break;
+                }
+                chunk = chunk
+                    .saturating_mul(2)
+                    .min(WAIT_STATE_MAX_CHUNK.max(limit + 1));
+            }
+            // Exact total from the narrow index counts when SQL selects
+            // exactly the matches; otherwise counting would need the full
+            // scan this path avoids, so the total is the lower bound seen,
+            // flagged by `hasMoreTotalItems`.
+            let (total, has_more_total) = if wait_filter_is_exact(filter) {
+                let total = self
+                    .store
+                    .count_open_waits(instances, kinds)
+                    .map_err(|_| ())?;
+                (i64::try_from(total).unwrap_or(i64::MAX), false)
+            } else {
+                residual_page_total(items.len(), more, after.is_some())
+            };
+            let mut response = query::page_response(
+                total,
+                items
+                    .first()
+                    .map(|ws| (ws.element_instance_key, ws.source_key)),
+                items
+                    .last()
+                    .map(|ws| (ws.element_instance_key, ws.source_key)),
+            );
+            response.has_more_total_items = has_more_total;
+            let items = items.into_iter().map(project).collect();
+            return Ok(Resp::Status200_TheElementInstanceWaitStateSearchResult(
+                models::ElementInstanceWaitStateQueryResult::new(response, items),
+            ));
+        }
+
+        // Push the key scope into the read (#3634, #3643): a
+        // `processInstanceKey` / `elementInstanceKey` / `rootProcessInstanceKey`
+        // equality (or `$in`) filter reads only the named instances' (or root
+        // trees') rows through the `instance_key` indexes instead of every
+        // open wait state. The post-collection filter below still applies the
+        // full predicate, so this only narrows what is read, never the result.
+        // Count the raw source rows read, before projection drops the rows
+        // that are not a selected wait state (#3830).
+        let mut states: Vec<WaitState> = Vec::new();
+        let mut read = 0usize;
+        match scope {
+            Some(instances) => {
+                for k in instances {
+                    let (s, n) = self.collect_wait_states_counted(&wants, Some(k));
+                    states.extend(s);
+                    read = read.saturating_add(n);
+                }
+            }
+            None => {
+                let (s, n) = self.collect_wait_states_counted(&wants, None);
+                states = s;
+                read = n;
+            }
+        }
+        scanned.fetch_add(read, std::sync::atomic::Ordering::Relaxed);
+        let mut matched: Vec<WaitState> = states.into_iter().filter(|ws| matches(ws)).collect();
+
+        // Sort by the requested fields (the shared search sort); the element
+        // instance key tiebreaks, so the default (no sort) order is unchanged
+        // and cursor pagination stays stable.
+        let sort = query::sort_keys(
+            body.as_ref().and_then(|q| q.sort.as_ref()),
+            |r: &models::ElementInstanceWaitStateQuerySortRequest| (r.field.clone(), r.order),
+        );
+        query::sort_items(
+            &mut matched,
+            &sort,
+            |ws, field| match field {
+                "processInstanceKey" => query::SortVal::Num(ws.process_instance_key as i128),
+                "rootProcessInstanceKey" => query::SortVal::Num(
+                    roots.root_process_instance_key(ws.process_instance_key) as i128,
+                ),
+                "elementId" => query::SortVal::Str(ws.element_id.clone()),
+                "elementInstanceKey" => query::SortVal::Num(ws.element_instance_key as i128),
+                _ => query::SortVal::Num(ws.element_instance_key as i128),
+            },
+            |ws| (ws.element_instance_key, ws.source_key),
+        );
+        let sorted: Vec<((u64, u64), WaitState)> = matched
+            .into_iter()
+            .map(|ws| ((ws.element_instance_key, ws.source_key), ws))
+            .collect();
+        let page = page_or_400!(query::paginate(sorted, page_request), Resp);
+        let items: Vec<models::ElementInstanceWaitStateResult> =
+            page.items.into_iter().map(project).collect();
+
+        Ok(Resp::Status200_TheElementInstanceWaitStateSearchResult(
+            models::ElementInstanceWaitStateQueryResult::new(page.response, items),
+        ))
+    }
+
+    /// `POST /v2/agent-instances/search` — filter, sort and paginate agent
+    /// instances from the S4 read model (mirrors `search_element_instances_impl`).
+    pub(crate) async fn search_agent_instances_impl(
+        &self,
+        body: &Option<models::AgentInstanceSearchQuery>,
+    ) -> Result<apis::agent_instance::SearchAgentInstancesResponse, ()> {
+        use apis::agent_instance::SearchAgentInstancesResponse as Resp;
+
+        // The search reads SQLite synchronously and waits on each shard's
+        // search-connection mutex, so it runs on a blocking worker, never on a
+        // Tokio worker (#3398): a burst of searches cannot starve unrelated
+        // routes. The semaphore bounds how many blocking workers it occupies,
+        // and a search whose client disconnects while queued never runs.
+        static AGENT_SEARCH_PERMITS: tokio::sync::Semaphore =
+            tokio::sync::Semaphore::const_new(AGENT_SEARCH_CONCURRENCY);
+        // The query layer (ADR 0073, #3641): every request whose filter, sort
+        // and page it can express exactly reads O(page) index entries and
+        // only the returned page's wide rows (#3398).
+        if let Some(plan) = agent_layer_plan(body.as_ref()) {
+            // The same cancellable, permit-bounded snapshot read as the
+            // in-memory path: a search whose client disconnected while queued
+            // never runs, and the REST projection runs on the blocking worker
+            // after the shard snapshots are released (#3657).
+            // Per-route metrics + slow-query WARN (#3641): the layer's
+            // statistics on success; a failed or rejected request is
+            // observed too, with zero rows.
+            let started = std::time::Instant::now();
+            let page = Arc::clone(&self.store)
+                .agent_search_cancellable(
+                    &AGENT_SEARCH_PERMITS,
+                    move |snapshot| Ok(agent_layer_page(snapshot, &plan)),
+                    |page| page.map(|(page, stats)| (page.into_result(), stats)),
+                )
+                .await;
+            let page = match page {
+                Ok(Some(Ok((result, stats)))) => {
+                    crate::search::observe_query("searchAgentInstances", &stats, started.elapsed());
+                    Ok(result)
+                }
+                Ok(Some(Err(e))) => {
+                    observe_layer_failure(started);
+                    Err(e)
+                }
+                _ => {
+                    observe_layer_failure(started);
+                    return Err(());
+                }
+            };
+            return match page {
+                Ok(Ok(result)) => Ok(Resp::Status200_TheAgentInstanceSearchResult(result)),
+                Ok(Err(_)) => Err(()),
+                Err(AgentLayerError::InvalidCursor(e)) => Ok(
+                    Resp::Status400_TheProvidedDataIsNotValid(crate::invalid_cursor_problem(&e)),
+                ),
+                Err(AgentLayerError::Store) => Err(()),
+            };
+        }
+        let body = body.clone();
+        let result = Arc::clone(&self.store)
+            .agent_search_cancellable(
+                &AGENT_SEARCH_PERMITS,
+                move |snapshot| {
+                    // Only the SQL-bound page runs inside the shard snapshots.
+                    Ok(nanobpmn_search::agent::search_agent_instance_page(
+                        body.as_ref(),
+                        |pushdown| snapshot.summaries(pushdown),
+                        |keys| snapshot.by_keys(keys),
+                    ))
+                },
+                // The REST projection runs after they are released (#3657),
+                // still on the blocking worker.
+                |page| {
+                    page.and_then(|page| {
+                        page.into_result()
+                            .map_err(nanobpmn_search::SearchError::Projection)
+                    })
+                },
+            )
+            .await
+            .map_err(|_| ())?
+            .ok_or(())?;
+        let result = match result {
+            Ok(result) => result,
+            Err(nanobpmn_search::SearchError::InvalidCursor(e)) => {
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(
+                    crate::invalid_cursor_problem(&e),
+                ));
+            }
+            Err(_) => return Err(()),
+        };
+        Ok(Resp::Status200_TheAgentInstanceSearchResult(result))
+    }
+}
+
+/// Records a failed `searchAgentInstances` query-layer request in the route's
+/// metrics, with zero rows (#3641).
+fn observe_layer_failure(started: std::time::Instant) {
+    crate::search::observe_query(
+        "searchAgentInstances",
+        &nanobpmn_read_model::query::QueryStats::default(),
+        started.elapsed(),
+    );
+}
+
+/// An agent-instance search the query layer serves exactly: the
+/// [`AGENT_INSTANCES`](nanobpmn_read_model::query::resources::agent_wait::AGENT_INSTANCES)
+/// predicates and sort, the page size and the decoded cursor.
+#[derive(Debug, Clone)]
+pub(crate) struct AgentLayerPlan {
+    filter: Option<models::AgentInstanceFilter>,
+    predicates: Vec<nanobpmn_read_model::query::Predicate>,
+    sort: Option<nanobpmn_read_model::query::Sort>,
+    limit: usize,
+    cursor: Option<(Key, nanobpmn_read_model::query::PageDirection)>,
+}
+
+pub(crate) enum AgentLayerError {
+    InvalidCursor(nanobpmn_search::query::InvalidCursor),
+    Store,
+}
+
+/// Filter fields the layer pushes down, with their REST JSON names.
+const AGENT_LAYER_FIELDS: &[&str] = &[
+    "agentInstanceKey",
+    "agentDefinitionKey",
+    "processInstanceKey",
+    "rootProcessInstanceKey",
+    "processDefinitionKey",
+    "status",
+    "processDefinitionId",
+    "tenantId",
+];
+
+/// Whether `v` is an equality form whose meaning the pushdown captures
+/// exactly: a bare string, or an object holding only `$eq` or only `$in`
+/// of strings. Key fields additionally need canonical decimal keys, which
+/// the pushdown parses without loss.
+fn agent_filter_value_is_exact(v: &serde_json::Value, key: bool) -> bool {
+    let ok = |s: &serde_json::Value| s.as_str().is_some_and(|s| !key || is_canonical_key(s));
+    match v {
+        serde_json::Value::String(_) => ok(v),
+        serde_json::Value::Object(m) if m.len() == 1 => match m.iter().next() {
+            Some((op, x)) if op == "$eq" => ok(x),
+            Some((op, serde_json::Value::Array(xs))) if op == "$in" => xs.iter().all(ok),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// The layer plan for an agent-instance search, or `None` when some part of
+/// the request (a non-equality operator, an unpushed field, a multi-field or
+/// undeclared sort, an offset) needs the in-memory pipeline.
+pub(crate) fn agent_layer_plan(
+    body: Option<&models::AgentInstanceSearchQuery>,
+) -> Option<AgentLayerPlan> {
+    use nanobpmn_read_model::query::{Op, PageDirection, Predicate, Sort, Value};
+    let filter = body.and_then(|b| b.filter.clone());
+    let mut predicates = Vec::new();
+    if let Some(f) = filter.as_ref() {
+        let json = serde_json::to_value(f).ok()?;
+        for (name, v) in json.as_object()? {
+            if v.is_null() {
+                continue;
+            }
+            if !AGENT_LAYER_FIELDS.contains(&name.as_str()) {
+                return None;
+            }
+            let key = name.ends_with("Key");
+            if !agent_filter_value_is_exact(v, key) {
+                return None;
+            }
+        }
+        let p = nanobpmn_search::pushdown::agent_instance_pushdown(f);
+        let mut push_keys = |field: &str, given: bool, vals: &Option<Vec<Key>>| -> Option<()> {
+            if given {
+                let vals = vals.as_ref()?;
+                predicates.push(Predicate::new(
+                    field,
+                    Op::In,
+                    vals.iter().map(|k| Value::Int(*k as i64)).collect(),
+                ));
+            }
+            Some(())
+        };
+        push_keys("agentInstanceKey", f.agent_instance_key.is_some(), &p.keys)?;
+        push_keys(
+            "agentDefinitionKey",
+            f.agent_definition_key.is_some(),
+            &p.agent_definition_keys,
+        )?;
+        push_keys(
+            "processInstanceKey",
+            f.process_instance_key.is_some(),
+            &p.process_instance_keys,
+        )?;
+        push_keys(
+            "rootProcessInstanceKey",
+            f.root_process_instance_key.is_some(),
+            &p.root_process_instance_keys,
+        )?;
+        push_keys(
+            "processDefinitionKey",
+            f.process_definition_key.is_some(),
+            &p.process_definition_keys,
+        )?;
+        let mut push_text = |field: &str, given: bool, vals: &Option<Vec<String>>| -> Option<()> {
+            if given {
+                let vals = vals.as_ref()?;
+                predicates.push(Predicate::new(
+                    field,
+                    Op::In,
+                    vals.iter().map(|s| Value::Text(s.clone())).collect(),
+                ));
+            }
+            Some(())
+        };
+        push_text("status", f.status.is_some(), &p.statuses)?;
+        push_text(
+            "processDefinitionId",
+            f.process_definition_id.is_some(),
+            &p.process_definition_ids,
+        )?;
+        push_text("tenantId", f.tenant_id.is_some(), &p.tenant_ids)?;
+        // Each pushed value is one SQLite bind parameter; an oversized set
+        // would hit the bind-variable limit, so it keeps the in-memory
+        // pipeline, as the pre-layer pushdown does (`PUSHDOWN_MAX_IN`).
+        let bound: usize = predicates.iter().map(|p| p.values.len()).sum();
+        if bound > nanobpmn_read_model::PUSHDOWN_MAX_IN {
+            return None;
+        }
+    }
+    let sorts = nanobpmn_search::query::sort_keys(body.and_then(|b| b.sort.as_ref()), |r| {
+        (r.field.clone(), r.order)
+    });
+    let sort = match sorts.as_slice() {
+        [] => None,
+        [s] if matches!(
+            s.field.as_str(),
+            "agentInstanceKey" | "creationDate" | "lastUpdatedDate"
+        ) =>
+        {
+            Some(Sort {
+                field: s.field.clone(),
+                descending: s.descending,
+            })
+        }
+        _ => return None,
+    };
+    let page = body.and_then(|b| b.page.as_ref());
+    let decode = |field, raw: Option<&str>| {
+        nanobpmn_search::query::decode_page_cursor(
+            field,
+            raw,
+            nanobpmn_search::query::decode_cursor,
+        )
+    };
+    let (limit, cursor) = match page {
+        Some(models::SearchQueryPageRequest::CursorBackwardPagination(p)) => {
+            // An undecodable cursor goes to the in-memory pipeline, which
+            // answers it with the same 400.
+            let before = decode("before", p.before.as_deref()).ok()?;
+            // The page size, clamped exactly as a forward page of that limit.
+            let forward = models::SearchQueryPageRequest::CursorForwardPagination(
+                models::CursorForwardPagination {
+                    after: None,
+                    limit: p.limit,
+                },
+            );
+            let (_, limit) =
+                nanobpmn_search::query::keyset_window::<u64>(Some(&forward)).ok()??;
+            (limit, before.map(|k| (k, PageDirection::Before)))
+        }
+        _ => {
+            let (after, limit) = nanobpmn_search::query::keyset_window::<u64>(page).ok()??;
+            (limit, after.map(|k| (k, PageDirection::After)))
+        }
+    };
+    if limit == 0 {
+        // A count-only page stays on the in-memory pipeline's envelope.
+        return None;
+    }
+    Some(AgentLayerPlan {
+        filter,
+        predicates,
+        sort,
+        limit,
+        cursor,
+    })
+}
+
+/// Runs an [`AgentLayerPlan`] inside one read snapshot per shard (#3398):
+/// the cursor check, phase 1 (the page's keys through the
+/// `qx_agent_instances_*` indexes), phase 2 (only those rows' wide columns)
+/// and the indexed `COUNT(*)` all read the same commit, so a row updated
+/// mid-search can never be returned out of order or counted twice.
+pub(crate) fn agent_layer_page(
+    snapshot: &readstore::AgentSearchSnapshot<'_, '_>,
+    plan: &AgentLayerPlan,
+) -> Result<
+    (
+        nanobpmn_search::agent::AgentInstanceSearchPage,
+        nanobpmn_read_model::query::QueryStats,
+    ),
+    AgentLayerError,
+> {
+    use nanobpmn_read_model::query::resources::agent_wait::AGENT_INSTANCES;
+    use nanobpmn_read_model::query::{
+        Cursor, PageDirection, QuerySpec, ReadOptions, RowBudget, count_matching,
+        cursor_sort_value, merge_key_pages, select_page, validate,
+    };
+    let store_err = |_| AgentLayerError::Store;
+    let conns = snapshot.connections().map_err(|_| AgentLayerError::Store)?;
+    let cursor = match plan.cursor {
+        None => None,
+        Some((key, direction)) => {
+            let field = match direction {
+                PageDirection::After => "after",
+                PageDirection::Before => "before",
+            };
+            // The cursor row must exist AND match the filter, as in
+            // `paginate`: a vanished or filtered-out row cannot be placed.
+            let sort_field = plan.sort.as_ref().map(|s| s.field.as_str());
+            let mut sort_value = None;
+            for conn in &conns {
+                sort_value = cursor_sort_value(
+                    conn,
+                    &AGENT_INSTANCES,
+                    &plan.predicates,
+                    key as i64,
+                    sort_field,
+                )
+                .map_err(store_err)?;
+                if sort_value.is_some() {
+                    break;
+                }
+            }
+            let sort_value = sort_value.ok_or(AgentLayerError::InvalidCursor(
+                nanobpmn_search::query::InvalidCursor { field },
+            ))?;
+            Some((
+                Cursor {
+                    sort_value,
+                    key: key as i64,
+                },
+                direction,
+            ))
+        }
+    };
+    let spec = QuerySpec {
+        predicates: plan.predicates.clone(),
+        sort: plan.sort.clone(),
+        direction: cursor.as_ref().map(|c| c.1).unwrap_or_default(),
+        cursor: cursor.map(|c| c.0),
+        limit: plan.limit,
+    };
+    validate(&AGENT_INSTANCES, &spec).map_err(store_err)?;
+    // Every predicate is pushed (no residual), so phase 1 reads at most
+    // `limit + 1` index entries per shard.
+    let opts = ReadOptions {
+        budget: RowBudget(plan.limit.saturating_add(2)),
+        explain: false,
+    };
+    let mut pages = Vec::with_capacity(conns.len());
+    for conn in &conns {
+        pages.push(
+            select_page(
+                conn,
+                &AGENT_INSTANCES,
+                &spec,
+                opts,
+                |_, _, _| Ok(true),
+                |_, keys| Ok(keys.to_vec()),
+            )
+            .map_err(store_err)?,
+        );
+    }
+    let (keys, mut stats) = merge_key_pages(&AGENT_INSTANCES, &spec, pages);
+    let page_keys: Vec<Key> = keys.items.iter().map(|k| *k as Key).collect();
+    let mut full: std::collections::HashMap<Key, readstore::AgentInstanceRow> =
+        std::collections::HashMap::new();
+    if !page_keys.is_empty() {
+        for row in snapshot
+            .by_keys(&page_keys)
+            .map_err(|_| AgentLayerError::Store)?
+        {
+            full.insert(row.agent_instance_key, row);
+        }
+    }
+    // Same snapshot as phase 1, so every selected key is present and still
+    // matches; the filter re-check is a guard, never a consistency repair.
+    let rows: Vec<readstore::AgentInstanceRow> = page_keys
+        .iter()
+        .filter_map(|k| full.remove(k))
+        .filter(|row| {
+            plan.filter
+                .as_ref()
+                .is_none_or(|f| nanobpmn_search::agent::match_agent_instance_filter(row, f))
+        })
+        .collect();
+    let mut total: u64 = 0;
+    for conn in &conns {
+        total = total.saturating_add(
+            count_matching(conn, &AGENT_INSTANCES, &plan.predicates).map_err(store_err)?,
+        );
+    }
+    let response = nanobpmn_search::query::page_response(
+        i64::try_from(total).unwrap_or(i64::MAX),
+        rows.first().map(|r| r.agent_instance_key),
+        rows.last().map(|r| r.agent_instance_key),
+    );
+    stats.rows_returned = rows.len() as u64;
+    Ok((
+        nanobpmn_search::agent::AgentInstanceSearchPage { response, rows },
+        stats,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_canonical_key, residual_page_total};
+
+    #[test]
+    fn only_canonical_decimal_keys_are_exact() {
+        assert!(is_canonical_key("123"));
+        assert!(is_canonical_key("0"));
+        assert!(!is_canonical_key("000123"));
+        assert!(!is_canonical_key("+123"));
+        assert!(!is_canonical_key(""));
+        assert!(!is_canonical_key("12a"));
+    }
+
+    #[test]
+    fn residual_total_is_a_lower_bound_after_a_cursor() {
+        // Final forward page of eight matches at limit 3: two seen, none
+        // after, but six on earlier pages — the total is not exact.
+        assert_eq!(residual_page_total(2, false, true), (2, true));
+        assert_eq!(residual_page_total(3, true, false), (4, true));
+        assert_eq!(residual_page_total(2, false, false), (2, false));
+    }
+}
+
+#[cfg(test)]
+mod agent_layer_tests {
+    //! The query-layer agent-instance search (#3641, #3398) against the
+    //! in-memory pipeline it replaces: identical totals, cursors, rows and
+    //! row order for every pushed operator, sort, direction and page walk.
+
+    use std::sync::Arc;
+
+    use nanobpmn_read_model::ReadStore;
+    use serde_json::json;
+
+    use super::{agent_layer_page, agent_layer_plan};
+    use crate::readstore::ReadModel;
+    use crate::*;
+
+    const STATUSES: &[&str] = &[
+        "IDLE",
+        "THINKING",
+        "COMPLETED",
+        "TOOL_DISCOVERY",
+        "TOOL_CALLING",
+    ];
+
+    fn shard(range: std::ops::Range<i64>) -> Arc<ReadStore> {
+        let store = ReadStore::open(None).expect("store");
+        store
+            .with_read_conn(|c| {
+                for i in range {
+                    c.execute(
+                        "INSERT INTO agent_instances (agent_instance_key, agent_definition_key, \
+                         element_instance_key, element_id, process_instance_key, \
+                         root_process_instance_key, process_definition_key, \
+                         process_definition_id, tenant_id, status, agent_type, system_prompt, \
+                         creation_date_ms, last_updated_date_ms) \
+                         VALUES (?, ?, 1, 'agent', ?, ?, ?, ?, ?, ?, 'llm', 'p', ?, ?)",
+                        nanobpmn_read_model::query::rusqlite::params![
+                            1000 + i * 7,
+                            i % 3,
+                            10 + i % 5,
+                            10 + i % 2,
+                            20 + i % 4,
+                            ["a", "b"][(i % 2) as usize],
+                            ["t1", "t2", "t3"][(i % 3) as usize],
+                            STATUSES[(i % 5) as usize],
+                            (i * 7) % 11,
+                            (i * 5) % 13
+                        ],
+                    )?;
+                }
+                Ok(())
+            })
+            .expect("insert");
+        Arc::new(store)
+    }
+
+    fn model() -> ReadModel {
+        ReadModel::from_shards(vec![(1, shard(0..23)), (2, shard(23..41))])
+    }
+
+    fn filters() -> Vec<serde_json::Value> {
+        vec![
+            json!(null),
+            json!({"agentInstanceKey": "1007"}),
+            json!({"agentInstanceKey": {"$eq": "1014"}}),
+            json!({"agentInstanceKey": {"$in": ["1000", "1021", "9"]}}),
+            json!({"agentDefinitionKey": "1"}),
+            json!({"agentDefinitionKey": {"$in": ["0", "2"]}}),
+            json!({"processInstanceKey": {"$eq": "12"}}),
+            json!({"processInstanceKey": {"$in": ["11", "14", "99"]}}),
+            json!({"rootProcessInstanceKey": "11"}),
+            json!({"processDefinitionKey": {"$in": ["21", "23"]}}),
+            json!({"status": "IDLE"}),
+            json!({"status": {"$in": ["TOOL_DISCOVERY", "THINKING"]}}),
+            json!({"status": {"$eq": "COMPLETED"}}),
+            json!({"tenantId": "t2"}),
+            json!({"tenantId": {"$in": ["t1", "t3"]}}),
+            json!({"status": "IDLE", "tenantId": {"$eq": "t1"}}),
+            json!({"processInstanceKey": "99"}),
+        ]
+    }
+
+    fn sorts() -> Vec<serde_json::Value> {
+        let mut out = vec![json!(null)];
+        for f in ["agentInstanceKey", "creationDate", "lastUpdatedDate"] {
+            for o in ["ASC", "DESC"] {
+                out.push(json!([{"field": f, "order": o}]));
+            }
+        }
+        out
+    }
+
+    fn query(
+        filter: &serde_json::Value,
+        sort: &serde_json::Value,
+        page: serde_json::Value,
+    ) -> models::AgentInstanceSearchQuery {
+        let mut q = serde_json::Map::new();
+        if !filter.is_null() {
+            q.insert("filter".into(), filter.clone());
+        }
+        if !sort.is_null() {
+            q.insert("sort".into(), sort.clone());
+        }
+        q.insert("page".into(), page);
+        serde_json::from_value(serde_json::Value::Object(q)).expect("query")
+    }
+
+    type Outcome = (i64, Option<String>, Option<String>, Vec<u64>);
+
+    fn outcome(page: nanobpmn_search::agent::AgentInstanceSearchPage) -> Outcome {
+        let cursor = |c: types::Nullable<String>| match c {
+            types::Nullable::Present(s) => Some(s),
+            types::Nullable::Null => None,
+        };
+        (
+            page.response.total_items,
+            cursor(page.response.start_cursor),
+            cursor(page.response.end_cursor),
+            page.rows.iter().map(|r| r.agent_instance_key).collect(),
+        )
+    }
+
+    fn reference(store: &ReadModel, q: &models::AgentInstanceSearchQuery) -> Outcome {
+        let page = store
+            .with_agent_search_snapshot(|snap| {
+                Ok(nanobpmn_search::agent::search_agent_instance_page(
+                    Some(q),
+                    |p| snap.summaries(p),
+                    |k| snap.by_keys(k),
+                ))
+            })
+            .expect("snapshot");
+        match page {
+            Ok(page) => outcome(page),
+            Err(_) => panic!("reference page failed for {q:?}"),
+        }
+    }
+
+    fn layer(store: &ReadModel, q: &models::AgentInstanceSearchQuery) -> Outcome {
+        let plan = agent_layer_plan(Some(q)).expect("layer-eligible query");
+        match store.with_agent_search_snapshot(|snap| Ok(agent_layer_page(snap, &plan))) {
+            Ok(Ok((page, stats))) => {
+                // The layer reports its statistics for the route metrics.
+                assert_eq!(stats.rows_returned, page.rows.len() as u64);
+                assert!(stats.statements > 0, "no statement counted for {q:?}");
+                assert!(stats.rows_scanned >= stats.rows_returned);
+                outcome(page)
+            }
+            _ => panic!("layer page failed for {q:?}"),
+        }
+    }
+
+    #[test]
+    fn layer_matches_the_in_memory_pipeline() {
+        let store = model();
+        for filter in filters() {
+            for sort in sorts() {
+                for limit in [1u16, 3, 100] {
+                    // Walk forward to the end, then back from the last page.
+                    let mut page = json!({"limit": limit});
+                    let mut last_start = None;
+                    for _ in 0..50 {
+                        let q = query(&filter, &sort, page.clone());
+                        let want = reference(&store, &q);
+                        assert_eq!(layer(&store, &q), want, "{q:?}");
+                        if want.3.is_empty() {
+                            break;
+                        }
+                        last_start = want.1.clone();
+                        page = json!({"limit": limit, "after": want.2});
+                    }
+                    let mut before = last_start;
+                    for _ in 0..50 {
+                        let Some(b) = before else { break };
+                        let q = query(&filter, &sort, json!({"limit": limit, "before": b}));
+                        let want = reference(&store, &q);
+                        assert_eq!(layer(&store, &q), want, "{q:?}");
+                        before = want.1;
+                    }
+                }
+            }
+        }
+    }
+
+    /// A cursor naming a row that does not exist, or one the filter
+    /// excludes, is a 400 on both paths, for every sort and direction.
+    #[test]
+    fn unplaceable_cursors_are_rejected_like_the_in_memory_pipeline() {
+        let store = model();
+        let encode = |k: u64| nanobpmn_search::query::encode_cursor(k);
+        // 1007 exists but is IDLE-excluded by `status: COMPLETED`; 999 never existed.
+        for (filter, key) in [
+            (json!(null), 999u64),
+            (json!({"status": "COMPLETED"}), 999),
+            (json!({"status": "COMPLETED"}), 1007),
+            (json!({"tenantId": {"$in": ["t1", "t3"]}}), 1007),
+        ] {
+            for sort in sorts() {
+                for dir in ["after", "before"] {
+                    let q = query(&filter, &sort, json!({"limit": 3, dir: encode(key)}));
+                    let want = store
+                        .with_agent_search_snapshot(|snap| {
+                            Ok(nanobpmn_search::agent::search_agent_instance_page(
+                                Some(&q),
+                                |p| snap.summaries(p),
+                                |k| snap.by_keys(k),
+                            ))
+                        })
+                        .expect("snapshot");
+                    assert!(
+                        matches!(want, Err(nanobpmn_search::SearchError::InvalidCursor(_))),
+                        "reference accepts {q:?}"
+                    );
+                    let plan = agent_layer_plan(Some(&q)).expect("layer-eligible query");
+                    let got = store
+                        .with_agent_search_snapshot(|snap| Ok(agent_layer_page(snap, &plan)))
+                        .expect("snapshot");
+                    assert!(
+                        matches!(got, Err(super::AgentLayerError::InvalidCursor(_))),
+                        "layer accepts {q:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unexpressible_requests_stay_on_the_in_memory_pipeline() {
+        for q in [
+            json!({"filter": {"elementId": "agent"}}),
+            json!({"filter": {"agentInstanceKey": {"$neq": "1"}}}),
+            json!({"filter": {"agentInstanceKey": "007"}}),
+            json!({"filter": {"status": "INITIALIZING"}}),
+            json!({"sort": [{"field": "status"}]}),
+            json!({"sort": [{"field": "creationDate"}, {"field": "agentInstanceKey"}]}),
+            json!({"page": {"from": 2, "limit": 3}}),
+            json!({"page": {"limit": 0}}),
+        ] {
+            let q: models::AgentInstanceSearchQuery = serde_json::from_value(q).expect("query");
+            assert!(agent_layer_plan(Some(&q)).is_none(), "{q:?}");
+        }
+    }
+
+    /// Every pushed `$in` value is one SQLite bind parameter, so a plan whose
+    /// predicates together exceed `PUSHDOWN_MAX_IN` values must fall back to
+    /// the in-memory pipeline rather than fail at the bind-variable limit —
+    /// for one oversized field and for several fields that only together
+    /// exceed the budget.
+    #[test]
+    fn oversized_in_sets_stay_on_the_in_memory_pipeline() {
+        let max = nanobpmn_read_model::PUSHDOWN_MAX_IN;
+        let keys = |n: usize| -> Vec<String> { (1..=n).map(|i| i.to_string()).collect() };
+        let at_budget: models::AgentInstanceSearchQuery =
+            serde_json::from_value(json!({"filter": {"agentInstanceKey": {"$in": keys(max)}}}))
+                .expect("query");
+        assert!(agent_layer_plan(Some(&at_budget)).is_some());
+        for q in [
+            json!({"filter": {"agentInstanceKey": {"$in": keys(max + 1)}}}),
+            json!({"filter": {"tenantId": {"$in": keys(max + 1)}}}),
+            json!({"filter": {
+                "agentInstanceKey": {"$in": keys(max / 2 + 1)},
+                "processInstanceKey": {"$in": keys(max / 2 + 1)},
+            }}),
+        ] {
+            let q: models::AgentInstanceSearchQuery = serde_json::from_value(q).expect("query");
+            assert!(agent_layer_plan(Some(&q)).is_none());
+        }
+    }
+}

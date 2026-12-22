@@ -6,7 +6,8 @@
 //! replicated `Create`/`Update`/`DeleteGlobalTaskListener` commands. Writes
 //! follow the cluster-variable funnel (#1657, ADR 0066): partition 0 is
 //! authoritative (it validates — 409 / 404) and the resulting record is then
-//! fanned out to every other partition as an idempotent `distributed` copy, so
+//! fanned out to every other partition as a revisioned `distributed` copy
+//! (#3606, `config_distribution`: ordered, pending until acknowledged), so
 //! each partition's user-task listener chains read their own log-derived state
 //! and every replica agrees at every log position. Reads (get / search)
 //! project that engine state directly — there is no second store to drift.
@@ -218,7 +219,9 @@ impl ServerImpl {
                     format!("global listeners unavailable: peer {node} unreachable: {m}"),
                 )
             })?;
-            if !link.supports(falcon::cluster_join::FEATURE_GLOBAL_LISTENERS) {
+            if !link.supports(falcon::cluster_join::FEATURE_GLOBAL_LISTENERS)
+                || !link.supports(falcon::cluster_join::FEATURE_CONFIG_DISTRIBUTION)
+            {
                 return Err((
                     503,
                     format!(
@@ -228,36 +231,18 @@ impl ServerImpl {
                 ));
             }
         }
-        let id = global_listener_target(&command)
-            .ok_or_else(|| (500, "not a global-listener command".to_string()))?;
-        let record = self.apply_global_task_listener_on(0, command).await?;
-        let copy = match &record {
-            Some(l) => Command::CreateGlobalTaskListener {
-                listener: l.clone(),
-                distributed: true,
-            },
-            None => Command::DeleteGlobalTaskListener {
-                id: id.clone(),
-                distributed: true,
-            },
-        };
-        for p in 1..self.engine.partition_count() as u64 {
-            if let Err(e) = self.apply_global_task_listener_on(p, copy.clone()).await {
-                tracing::error!(
-                    partition = p,
-                    error = %e.1,
-                    "global listener fan-out incomplete: partition {p} did not receive the \
-                     copy of {id:?}; re-issue the write to converge it"
-                );
-                return Err(e);
-            }
+        if global_listener_target(&command).is_none() {
+            return Err((500, "not a global-listener command".to_string()));
         }
+        self.check_authoritative_copy_fits(&command)?;
+        // Partition 0 commits and distributes it (#3606, `config_distribution`).
+        let record = self.apply_global_task_listener_on(0, command).await?;
         Ok(record)
     }
 
     /// Applies a global-listener command on global partition `p`: locally
     /// when this node leads it, else forwarded to the leader.
-    async fn apply_global_task_listener_on(
+    pub(crate) async fn apply_global_task_listener_on(
         &self,
         p: u64,
         command: Command,
@@ -267,7 +252,18 @@ impl ServerImpl {
             return self.apply_global_task_listener_local(p, command).await;
         };
         let link = self.peer_link(node).await?;
-        match link.apply_cluster_variable(p, command).await {
+        if crate::config_distribution::requires_distribution_capability(&command) {
+            crate::config_distribution::distribution_capability(
+                p,
+                node,
+                link.supports(falcon::cluster_join::FEATURE_CONFIG_DISTRIBUTION),
+            )?;
+        }
+        let deadline = crate::config_distribution::forward_deadline(p, &command);
+        match link
+            .apply_cluster_variable_within(p, command, deadline)
+            .await
+        {
             Ok(r) if r.status == 200 => decode_peer_body(r.body.unwrap_or_default())
                 .map_err(|e| (502, format!("malformed global-listener reply: {e}"))),
             Ok(r) => Err((r.status, peer_detail(&r))),
@@ -280,6 +276,32 @@ impl ServerImpl {
     /// its own events, never a re-read). Also the handler behind a forwarded
     /// `ApplyClusterVariable` frame carrying a global-listener command.
     pub(crate) async fn apply_global_task_listener_local(
+        &self,
+        p: u64,
+        command: Command,
+    ) -> Result<Option<GlobalTaskListener>, (u16, String)> {
+        let authoritative =
+            p == 0 && crate::config_distribution::is_authoritative_config_write(&command);
+        if authoritative {
+            // #3606: the receiving leader re-checks the copy size against ITS
+            // OWN limit — a forwarded frame bypasses the gateway's check, and
+            // the gateway's cap may be larger than this leader's.
+            self.check_authoritative_copy_fits(&command)?;
+        }
+        // #3606: drain the pending distribution this write recorded.
+        // #3778: committed is committed — a slow or failed fan-out is
+        // left to the resumer and never turns this reply into a 503.
+        crate::config_distribution::commit_then_drain(
+            authoritative,
+            crate::config_distribution::AUTHORITATIVE_DRAIN_BOUND,
+            self.commit_global_task_listener_local(p, command),
+            || self.distribute_pending(),
+        )
+        .await
+    }
+
+    /// The commit half of [`Self::apply_global_task_listener_local`].
+    async fn commit_global_task_listener_local(
         &self,
         p: u64,
         command: Command,
@@ -300,8 +322,8 @@ impl ServerImpl {
         let mut applied = None;
         for e in events.iter() {
             match e {
-                Event::GlobalTaskListenerCreated { listener }
-                | Event::GlobalTaskListenerUpdated { listener } => {
+                Event::GlobalTaskListenerCreated { listener, .. }
+                | Event::GlobalTaskListenerUpdated { listener, .. } => {
                     applied = Some(listener.clone());
                 }
                 Event::GlobalTaskListenerDeleted { .. } => applied = None,
@@ -337,6 +359,7 @@ impl ServerImpl {
         let command = Command::CreateGlobalTaskListener {
             listener,
             distributed: false,
+            revision: 0,
         };
         Ok(match self.global_task_listener_mutate(command).await {
             Ok(Some(l)) => Resp::Status201_TheGlobalUserTaskListenerWasCreatedSuccessfully(
@@ -348,6 +371,10 @@ impl ServerImpl {
             Err((409, _)) => Resp::Status409_AGlobalListenerWithThisIdAlreadyExists(rejection(
                 ProblemKind::AlreadyExists,
                 format!("A global listener with id '{}' already exists.", body.id),
+            )),
+            Err((413, detail)) => Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                ProblemKind::InvalidArgument,
+                detail,
             )),
             Err((503, detail)) => {
                 Resp::Status503_TheServiceIsCurrentlyUnavailable(unavailable(detail))
@@ -410,6 +437,10 @@ impl ServerImpl {
                 Err((404, _)) => {
                     Resp::Status404_TheGlobalUserTaskListenerWasNotFound(not_found(&path_params.id))
                 }
+                Err((413, detail)) => Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                    ProblemKind::InvalidArgument,
+                    detail,
+                )),
                 Err((503, detail)) => {
                     Resp::Status503_TheServiceIsCurrentlyUnavailable(unavailable(detail))
                 }
@@ -429,12 +460,17 @@ impl ServerImpl {
         let command = Command::DeleteGlobalTaskListener {
             id: path_params.id.clone(),
             distributed: false,
+            revision: 0,
         };
         Ok(match self.global_task_listener_mutate(command).await {
             Ok(_) => Resp::Status204_TheGlobalListenerWasDeletedSuccessfully,
             Err((404, _)) => {
                 Resp::Status404_TheGlobalUserTaskListenerWasNotFound(not_found(&path_params.id))
             }
+            Err((413, detail)) => Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                ProblemKind::InvalidArgument,
+                detail,
+            )),
             Err((503, detail)) => {
                 Resp::Status503_TheServiceIsCurrentlyUnavailable(unavailable(detail))
             }
@@ -450,7 +486,7 @@ impl ServerImpl {
     ) -> Result<apis::global_listener::SearchGlobalTaskListenersResponse, ()> {
         use apis::global_listener::SearchGlobalTaskListenersResponse as Resp;
         let all = self.global_task_listener_all().await;
-        let (items, page) = search_global_task_listeners(all, body.as_ref());
+        let (items, page) = page_or_400!(search_global_task_listeners(all, body.as_ref()), Resp);
         Ok(Resp::Status200_TheGlobalUserTaskListenerSearchResult(
             models::GlobalTaskListenerSearchQueryResult::new(page, items),
         ))
@@ -462,10 +498,13 @@ impl ServerImpl {
 pub(crate) fn search_global_task_listeners(
     mut matched: Vec<GlobalTaskListener>,
     body: Option<&models::GlobalTaskListenerSearchQueryRequest>,
-) -> (
-    Vec<models::GlobalTaskListenerResult>,
-    models::SearchQueryPageResponse,
-) {
+) -> Result<
+    (
+        Vec<models::GlobalTaskListenerResult>,
+        models::SearchQueryPageResponse,
+    ),
+    query::InvalidCursor,
+> {
     let filter = body.and_then(|q| q.filter.as_ref());
     matched.retain(|l| match filter {
         None => true,
@@ -504,9 +543,9 @@ pub(crate) fn search_global_task_listeners(
         &sort,
         project,
         |l| l.id.clone(),
-    );
+    )?;
     let items = page.items.iter().map(global_task_listener_result).collect();
-    (items, page.response)
+    Ok((items, page.response))
 }
 
 #[cfg(test)]

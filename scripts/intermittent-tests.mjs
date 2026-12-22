@@ -14,13 +14,18 @@
 //    touches the test's file or the code it tests, the failure is most likely
 //    the change's own work in progress and is skipped. Otherwise it is a
 //    suspected intermittent failure.
-// 3. Track: one issue per test, labelled `intermittent-test`, keyed by the
+// 3. Group, recur, dedupe (#3659): a run with many suspects (or suspects in
+//    several files) is a run-level breakage of its branch and files nothing; a
+//    first sighting waits in a candidate ledger until it fails on a second
+//    branch or on the default branch; tests promoted with identical run lists
+//    share one issue. See planRun.
+// 4. Track: one issue per test, labelled `intermittent-test`, keyed by the
 //    test's full name in a hidden marker, listing every failing run (URL,
 //    branch, SHA). A second failure appends to the same issue. Issues are never
 //    closed automatically: a fix PR with a red/green reproduction closes them.
-// 4. List: `list` prints the open `intermittent-test` issues, for the nwf
+// 5. List: `list` prints the open `intermittent-test` issues, for the nwf
 //    operator and the stalled-PR check.
-// 5. Gate (#2531): `gate` reports every open `intermittent-test` issue older
+// 6. Gate (#2531): `gate` reports every open `intermittent-test` issue older
 //    than --max-age-days (default 3), except the issues the PR itself closes,
 //    so the fix can always merge. It is REPORT-ONLY (warning annotation + job
 //    summary, exit 0) unless `--enforce true` (CI: the repo variable
@@ -1695,16 +1700,25 @@ export function planUpsert(issues, t, run) {
   // unique same-named issue; a filed recurrence also matches a unique
   // same-named file-less (legacy/log-only) issue. Ambiguity creates fresh.
   const file = t.file ?? null;
-  const named = issues.filter((i) => trackedName(i) === t.name);
-  let existing = named.find((i) => trackedFile(i) === file);
-  if (!existing && named.length === 1 && (file === null || trackedFile(named[0]) === null)) existing = named[0];
+  const fileOf = (i) => trackedTests(i).find((x) => x.name === t.name)?.file ?? null;
+  const named = issues.filter((i) => trackedTests(i).some((x) => x.name === t.name));
+  let existing = named.find((i) => fileOf(i) === file);
+  if (!existing && named.length === 1 && (file === null || fileOf(named[0]) === null)) existing = named[0];
   if (!existing) return { action: "create", title: issueTitle(t), body: issueBody(t, [run]) };
   // A filed failure adopting a file-less issue records its file, so a
   // same-named test in another file no longer matches that issue — even when
   // the run is already listed (it gets its own issue instead of a noop).
   let body = String(existing.body ?? "");
-  const adopt = file !== null && trackedFile(existing) === null;
-  if (adopt) {
+  const grouped = trackedTests(existing).length > 1;
+  const adopt = file !== null && fileOf(existing) === null;
+  if (adopt && grouped) {
+    // A grouped issue records each test's file on a marker line right after
+    // that test's marker, so only this test adopts the file.
+    const lines = body.split("\n");
+    const at = lines.indexOf(markerFor(t.name));
+    lines.splice(at + 1, 0, `<!-- intermittent-test-file: ${file} -->`);
+    body = lines.join("\n");
+  } else if (adopt) {
     const fileLine = `Test file: \`${file}\``;
     const at = body.indexOf("## Failing runs");
     body = at >= 0 ? `${body.slice(0, at)}${fileLine}\n\n${body.slice(at)}` : `${body}\n\n${fileLine}`;
@@ -1720,6 +1734,240 @@ export function planUpsert(issues, t, run) {
 }
 
 // ---------------------------------------------------------------------------
+// Run grouping, recurrence and dedupe (#3659)
+// ---------------------------------------------------------------------------
+//
+// A change that breaks the test RUNNER (kills the process tree, crashes a
+// worker, hangs a file) makes every test in the affected files fail on a run
+// whose diff touches none of them. Filed per test, one such branch produced 41
+// "intermittent" issues for pure functions that cannot be intermittent. So:
+//
+// 1. Group by run: a run with more than RUN_BREAKAGE_MAX_TESTS suspects, or
+//    suspects in more than one file, is a run-level breakage of that branch.
+//    Nothing is filed for it (the branch's own red CI is its signal).
+// 2. Require recurrence: a first sighting goes to the candidate ledger (one
+//    issue, label LEDGER_LABEL, not gated). It becomes an `intermittent-test`
+//    issue only once it has failed on two DIFFERENT branches, or once on the
+//    default branch. A single feature branch failing repeatedly is that
+//    branch's defect.
+// 3. Dedupe: tests promoted together with an identical failing-run list share
+//    one issue (one marker line per test).
+
+export const RUN_BREAKAGE_MAX_TESTS = 3;
+export const LEDGER_LABEL = "intermittent-test-ledger";
+export const LEDGER_TITLE = "Intermittent-test watcher: candidate ledger";
+export const LEDGER_MAX_AGE_DAYS = 30;
+export const LEDGER_MAX_ENTRIES = 400;
+// GitHub rejects issue bodies over 65,536 characters; keep headroom.
+export const LEDGER_MAX_BODY_CHARS = 60000;
+// A candidate needs at most a handful of runs to show recurrence.
+export const LEDGER_MAX_RUNS = 10;
+const LEDGER_BEGIN = "<!-- ledger:begin -->";
+const LEDGER_END = "<!-- ledger:end -->";
+const FILE_MARKER_RE = /^<!-- intermittent-test-file: (.+) -->$/;
+
+/** Whether one run's suspected failures are a run-level breakage, not flakes. */
+export function runBreakage(suspects) {
+  // An unknown file (a log-only sighting) is no evidence of a second file.
+  const files = new Set(suspects.map((t) => t.file ?? null).filter((f) => f !== null));
+  if (suspects.length > RUN_BREAKAGE_MAX_TESTS)
+    return { breakage: true, reason: `${suspects.length} tests failed in one run (more than ${RUN_BREAKAGE_MAX_TESTS})` };
+  if (files.size > 1) return { breakage: true, reason: `tests failed in ${files.size} files in one run` };
+  return { breakage: false };
+}
+
+/** Whether a candidate's runs make it a suspected intermittent failure. */
+export function recurs(runs, defaultBranch) {
+  // A default-branch sighting counts only from a run on the base repo itself:
+  // a fork's pull_request run can carry a head_branch named like the default
+  // branch. Old ledger runs without `onBase` count as not-on-base.
+  if (runs.some((r) => defaultBranch && r.onBase === true && r.branch === defaultBranch)) return true;
+  // A branch is its head repository plus its name (#3841): the same name in a
+  // fork and in the base repo is two branches. A legacy run without `headRepo`
+  // could be from any repo, so it never counts as a branch (fail closed).
+  const pairs = new Set();
+  for (const r of runs) {
+    if (r.headRepo) pairs.add(`${String(r.headRepo).toLowerCase()}:${r.branch}`);
+  }
+  const count = pairs.size;
+  return count >= 2;
+}
+
+/** Every test an issue tracks: [{ name, file }]. One per marker line. */
+export function trackedTests(issue) {
+  const lines = String(issue.body ?? "").split("\n");
+  const out = [];
+  for (let i = 0; i < lines.length; i++) {
+    const m = lines[i].match(MARKER_RE);
+    if (!m) continue;
+    const f = (lines[i + 1] ?? "").match(FILE_MARKER_RE);
+    out.push({ name: m[1], file: f ? f[1] : null });
+  }
+  // A single-test issue records its file in the visible `Test file:` line.
+  if (out.length === 1 && out[0].file === null) out[0].file = trackedFile(issue);
+  return out;
+}
+
+/** The body of one issue for several tests sharing an identical run list. */
+export function groupIssueBody(tests, runs) {
+  return [
+    ...tests.flatMap((t) => [markerFor(t.name), t.file ? `<!-- intermittent-test-file: ${t.file} -->` : null]),
+    `${tests.length} tests failed together on the same runs, whose changes touch neither the tests nor the code they test, so they are one suspected **intermittent** failure (probably a shared cause).`,
+    "",
+    "## Tests",
+    "",
+    ...tests.map((t) => `- \`${t.name}\`${t.file ? ` (\`${t.file}\`)` : ""}`),
+    "",
+    "AGENTS.md: there is no such thing as a flaky test, and no test retries. Root-cause it (product or test defect) and close this issue with a fix PR that carries a red/green reproduction. This issue is never closed automatically; the watcher appends every further failure below.",
+    "",
+    "## Failing runs",
+    "",
+    RUNS_BEGIN,
+    ...runs.map(runLine),
+    RUNS_END,
+    "",
+    "_Maintained by `scripts/intermittent-tests.mjs` (https://github.com/nanobpm/nano-bpm/issues/2528)._",
+  ]
+    .filter((l) => l !== null)
+    .join("\n");
+}
+
+/** Candidate entries [{ name, file, runs }] from the ledger issue body. */
+export function parseLedger(body) {
+  const s = String(body ?? "");
+  const a = s.indexOf(LEDGER_BEGIN);
+  const b = s.indexOf(LEDGER_END);
+  if (a < 0 || b < a) return [];
+  const json = s.slice(a + LEDGER_BEGIN.length, b).replace(/^\s*```json\s*/, "").replace(/\s*```\s*$/, "");
+  try {
+    const v = JSON.parse(json);
+    return Array.isArray(v) ? v.filter((e) => e && typeof e.name === "string" && Array.isArray(e.runs)) : [];
+  } catch {
+    return [];
+  }
+}
+
+/** The ledger issue body for these entries. */
+export function ledgerBody(entries) {
+  return [
+    "First sightings of suspected intermittent test failures (#3659). A test here has failed on only one feature branch, which is that branch's own defect until it recurs. It becomes an `intermittent-test` issue once it fails on a second branch or on the default branch. Maintained by `scripts/intermittent-tests.mjs`; do not edit by hand.",
+    "",
+    LEDGER_BEGIN,
+    "```json",
+    // Escape < and > so no test name can forge a ledger delimiter.
+    JSON.stringify(entries, null, 1).replace(/</g, "\\u003c").replace(/>/g, "\\u003e"),
+    "```",
+    LEDGER_END,
+  ].join("\n");
+}
+
+/**
+ * Drop stale candidates (no run in maxAgeDays), keep each candidate's newest
+ * maxRuns runs, and cap the ledger by entry count and by serialized body size
+ * (so saving never exceeds GitHub's issue-body limit), newest kept.
+ */
+export function pruneLedger(
+  entries,
+  today,
+  { maxAgeDays = LEDGER_MAX_AGE_DAYS, maxEntries = LEDGER_MAX_ENTRIES, maxRuns = LEDGER_MAX_RUNS, maxBodyChars = LEDGER_MAX_BODY_CHARS } = {},
+) {
+  const cutoff = new Date(Date.parse(today) - maxAgeDays * 86400000).toISOString().slice(0, 10);
+  const last = (e) => e.runs.reduce((m, r) => (String(r.date ?? "") > m ? String(r.date ?? "") : m), "");
+  const kept = entries
+    .filter((e) => last(e) >= cutoff)
+    .map((e) => {
+      // Chronological (stable for equal dates), so out-of-order drains and
+      // backfills never evict a newer run.
+      const runs = [...e.runs].sort((a, b) => (String(a.date ?? "") < String(b.date ?? "") ? -1 : String(a.date ?? "") > String(b.date ?? "") ? 1 : 0));
+      return runs.length > maxRuns ? { ...e, runs: runs.slice(runs.length - maxRuns) } : { ...e, runs };
+    })
+    .sort((x, y) => (last(y) > last(x) ? 1 : last(y) < last(x) ? -1 : 0))
+    .slice(0, maxEntries);
+  while (kept.length > 0 && ledgerBody(kept).length > maxBodyChars) kept.pop();
+  return kept;
+}
+
+/** The runs within LEDGER_MAX_AGE_DAYS of run (undated runs always count). */
+function windowRuns(runs, run) {
+  const t = Date.parse(run.date ?? "");
+  if (Number.isNaN(t)) return runs;
+  return runs.filter((r) => {
+    const u = Date.parse(r.date ?? "");
+    return Number.isNaN(u) || Math.abs(u - t) <= LEDGER_MAX_AGE_DAYS * 86400000;
+  });
+}
+
+const runKey = (runs) => [...new Set(runs.map((r) => r.url))].sort().join("\n");
+
+/**
+ * The ledger entry for test t, with the same identity rules as planUpsert:
+ * name + file, else a unique same-named entry when either side is file-less
+ * (a log-only sighting). A filed sighting adopts its file onto the entry.
+ */
+function ledgerEntryFor(entries, t) {
+  const file = t.file ?? null;
+  const named = entries.filter((e) => e.name === t.name);
+  let e = named.find((x) => (x.file ?? null) === file);
+  if (!e && named.length === 1 && (file === null || (named[0].file ?? null) === null)) e = named[0];
+  if (e && file !== null && (e.file ?? null) === null) e.file = file;
+  return e ?? null;
+}
+
+/**
+ * Pure plan for one run's suspected failures. Returns
+ *   { breakage: null | reason, actions: [{ tests, action, ... }], ledger }
+ * where `actions` are issue writes (create / update / noop, see planUpsert)
+ * and `ledger` the new candidate entries.
+ */
+export function planRun({ issues, ledger, suspects, run, defaultBranch }) {
+  const b = runBreakage(suspects);
+  if (b.breakage) return { breakage: b.reason, actions: [], ledger };
+  const actions = [];
+  // Expired candidates must not count towards recurrence: prune first.
+  const live = run.date ? pruneLedger(ledger, run.date) : ledger;
+  let next = live.map((e) => ({ ...e, runs: [...e.runs] }));
+  // Each update is applied to this view so a later suspect on the same issue
+  // (a grouped issue) builds on it instead of overwriting it.
+  const view = issues.map((i) => ({ ...i }));
+  const promote = [];
+  for (const t of suspects) {
+    const up = planUpsert(view, t, run);
+    if (up.action !== "create") {
+      if (up.action === "update") view.find((i) => i.number === up.number).body = up.body;
+      actions.push({ tests: [t.name], ...up });
+      continue;
+    }
+    let e = ledgerEntryFor(next, t);
+    if (!e) {
+      e = { name: t.name, file: t.file ?? null, runs: [] };
+      next.push(e);
+    }
+    if (!e.runs.some((r) => r.url === run.url)) e.runs.push(run);
+    if (recurs(windowRuns(e.runs, run), defaultBranch)) promote.push(e);
+    else actions.push({ tests: [t.name], action: "candidate", runs: e.runs.length });
+  }
+  next = next.filter((e) => !promote.includes(e));
+  const groups = new Map();
+  for (const e of promote) {
+    const k = runKey(e.runs);
+    if (!groups.has(k)) groups.set(k, []);
+    groups.get(k).push(e);
+  }
+  for (const g of groups.values()) {
+    const runs = g[0].runs;
+    if (g.length === 1) actions.push({ tests: [g[0].name], action: "create", title: issueTitle(g[0]), body: issueBody(g[0], runs) });
+    else
+      actions.push({
+        tests: g.map((e) => e.name),
+        action: "create",
+        title: issueTitle({ name: `${g.length} tests failing together (${g[0].name}, …)` }),
+        body: groupIssueBody(g, runs),
+      });
+  }
+  return { breakage: null, actions, ledger: next };
+}
+
+// ---------------------------------------------------------------------------
 // GitHub I/O (thin; everything above is pure and tested)
 // ---------------------------------------------------------------------------
 
@@ -1727,6 +1975,42 @@ function gh(args, { input } = {}) {
   return execFileSync("gh", args, { encoding: "utf8", input, maxBuffer: 1 << 30, stdio: ["pipe", "pipe", "pipe"] });
 }
 const ghJson = (args) => JSON.parse(gh(args));
+
+const sleepMs = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+/**
+ * Run `fn` up to `attempts` times with a linear backoff (#3841). Each failure
+ * is logged as a ::warning:: annotation; the last one is rethrown, so a lasting
+ * failure still fails the caller loudly.
+ */
+export function withRetry(fn, { attempts = 3, label = "operation", log = console.error, sleep = sleepMs, backoffMs = 2000 } = {}) {
+  for (let i = 1; ; i++) {
+    try {
+      return fn();
+    } catch (e) {
+      const msg = String(e?.message ?? e).split("\n")[0];
+      log(`::warning::${label} failed (attempt ${i}/${attempts}): ${msg}`);
+      if (i >= attempts) throw e;
+      sleep(backoffMs * i);
+    }
+  }
+}
+
+/**
+ * The repository's default branch, read from the repository endpoint. The
+ * workflow-run payload's `repository` is a minimal object without
+ * `default_branch`, so it must not be the source. Never guesses `main`: an
+ * unreadable answer returns null, which disables the default-branch shortcut
+ * in `recurs` (fail closed: recurrence then needs two branches).
+ */
+export function repoDefaultBranch(repo, getJson) {
+  try {
+    const b = getJson(`repos/${repo}`)?.default_branch;
+    return typeof b === "string" && b.length > 0 ? b : null;
+  } catch {
+    return null;
+  }
+}
 
 function runLogs(repo, id) {
   try {
@@ -2101,10 +2385,21 @@ export function suspectClassifier({ changed, ctxFor, repoFiles: listFiles, fileA
     if ("err" in r) throw r.err;
     return r.ok;
   };
+  // One closure per crate in this run, its failure included (#3605): an
+  // unknown closure is rethrown for every later suspect of that crate (still a
+  // real red via `failSafe`) rather than re-resolved per suspect.
   const closures = new Map();
   const closureOf = (crate) => {
-    if (!closures.has(crate)) closures.set(crate, rustPathDepDirs(crate, repoFiles, cachedFileAt));
-    return closures.get(crate);
+    if (!closures.has(crate)) {
+      try {
+        closures.set(crate, { ok: rustPathDepDirs(crate, repoFiles, cachedFileAt) });
+      } catch (e) {
+        closures.set(crate, { err: e });
+      }
+    }
+    const r = closures.get(crate);
+    if ("err" in r) throw r.err;
+    return r.ok;
   };
   return (t) => {
     const ctx = ctxFor(t);
@@ -2158,7 +2453,7 @@ export function workflowContext(workflowPath, readFile, excerptFor) {
 }
 
 /** Process one failed run. Returns the planned/applied actions. */
-export function processRun(repo, id, { dryRun = false, issues = null, log = console.log } = {}) {
+export function processRun(repo, id, { dryRun = false, issues = null, ledger = null, log = console.log } = {}) {
   const run = ghJson(["api", `repos/${repo}/actions/runs/${id}`]);
   if (run.conclusion !== "failure") {
     log(`run ${id}: conclusion ${run.conclusion}, nothing to do`);
@@ -2174,40 +2469,79 @@ export function processRun(repo, id, { dryRun = false, issues = null, log = cons
     return [];
   }
   const changed = changedFiles(repo, run);
-  const ref = { url: run.html_url, branch: run.head_branch, sha: run.head_sha, event: run.event, date: String(run.created_at).slice(0, 10) };
+  const ref = { url: run.html_url, branch: run.head_branch, headRepo: run.head_repository?.full_name, sha: run.head_sha, event: run.event, onBase: run.head_repository?.full_name === repo && run.event !== "pull_request", date: String(run.created_at).slice(0, 10) };
   const known = issues ?? trackedIssues(repo);
-  const actions = [];
+  const book = ledger ?? loadLedger(repo);
   const ctxFor = workflowContext(run.path, (path) => fileAt(repo, path, run.head_sha), (t) => failureExcerpt(logText, t, all));
-  if (!dryRun) ensureLabel(repo);
   const classifyOne = suspectClassifier({
     changed,
     ctxFor,
     repoFiles: () => repoFilesAt(repo, run.head_sha),
     fileAt: (path) => fileAt(repo, path, run.head_sha),
   });
+  const suspects = [];
   for (const { t, c } of runVerdicts(logText, all, classifyOne)) {
-    if (!c.intermittent) {
-      log(`run ${id}: skip ${t.name}: ${c.reason}`);
-      continue;
-    }
-    const plan = planUpsert(known, t, ref);
-    actions.push({ test: t.name, ...plan });
-    log(`run ${id}: ${plan.action} ${plan.number ? `#${plan.number} ` : ""}${t.name}`);
-    if (plan.action === "create") {
+    if (!c.intermittent) log(`run ${id}: skip ${t.name}: ${c.reason}`);
+    else suspects.push(t);
+  }
+  if (suspects.length === 0) return [];
+  const plan = planRun({ issues: known, ledger: book.entries, suspects, run: ref, defaultBranch: repoDefaultBranch(repo, (path) => ghJson(["api", path])) });
+  if (plan.breakage) {
+    log(`run ${id}: run-level breakage on branch ${ref.branch} (${plan.breakage}): filing nothing`);
+    return [{ action: "breakage", branch: ref.branch, reason: plan.breakage }];
+  }
+  if (!dryRun && plan.actions.some((a) => a.action === "create" || a.action === "update")) ensureLabel(repo);
+  for (const a of plan.actions) {
+    log(`run ${id}: ${a.action} ${a.number ? `#${a.number} ` : ""}${a.tests.join(", ")}`);
+    if (a.action === "create") {
       const number = dryRun
         ? -(known.length + 1)
-        : Number(gh(["issue", "create", "-R", repo, "--title", plan.title, "--label", LABEL, "--body-file", "-"], { input: plan.body }).trim().split("/").pop());
-      known.push({ number, state: "OPEN", body: plan.body });
-    } else if (plan.action === "update") {
+        : Number(gh(["issue", "create", "-R", repo, "--title", a.title, "--label", LABEL, "--body-file", "-"], { input: a.body }).trim().split("/").pop());
+      known.push({ number, state: "OPEN", body: a.body });
+    } else if (a.action === "update") {
       if (!dryRun) {
-        for (const [args, input] of updateCommands(repo, plan)) gh(args, { input });
+        for (const [args, input] of updateCommands(repo, a)) gh(args, { input });
       }
-      const i = known.find((x) => x.number === plan.number);
-      i.body = plan.body;
-      if (plan.reopen) i.state = "OPEN";
+      const i = known.find((x) => x.number === a.number);
+      i.body = a.body;
+      if (a.reopen) i.state = "OPEN";
     }
   }
-  return actions;
+  const entries = pruneLedger(plan.ledger, ref.date);
+  if (JSON.stringify(entries) !== JSON.stringify(book.entries)) {
+    book.entries = entries;
+    if (!dryRun) saveLedger(repo, book);
+  }
+  return plan.actions.map(({ tests, ...rest }) => ({ test: tests.join(", "), ...rest }));
+}
+
+/** The candidate ledger issue: { number | null, entries }. */
+function loadLedger(repo) {
+  const found = ghJson(["issue", "list", "-R", repo, "--label", LEDGER_LABEL, "--state", "open", "--limit", "5", "--json", "number,body"]);
+  const i = [...found].sort((a, b) => a.number - b.number)[0];
+  return { number: i ? i.number : null, entries: i ? parseLedger(i.body) : [] };
+}
+
+function saveLedger(repo, book) {
+  const body = ledgerBody(book.entries);
+  if (book.number) {
+    // An edit is idempotent, so a transient failure is safe to retry.
+    withRetry(() => gh(["issue", "edit", String(book.number), "-R", repo, "--body-file", "-"], { input: body }), { label: "ledger save" });
+    return;
+  }
+  try {
+    gh(["label", "create", LEDGER_LABEL, "-R", repo, "--color", "FBCA04", "--description", "Candidate intermittent-test sightings awaiting recurrence (#3659)"]);
+  } catch {
+    /* exists */
+  }
+  // Not retried: a create that failed after GitHub accepted it would file a
+  // duplicate ledger. Warn, then fail the run loudly.
+  try {
+    book.number = Number(gh(["issue", "create", "-R", repo, "--title", LEDGER_TITLE, "--label", LEDGER_LABEL, "--body-file", "-"], { input: body }).trim().split("/").pop());
+  } catch (e) {
+    console.error(`::warning::ledger create failed: ${String(e?.message ?? e).split("\n")[0]}`);
+    throw e;
+  }
 }
 
 /**
@@ -2491,7 +2825,8 @@ function main(argv) {
   if (o.cmd === "run") {
     if (!o.runId) throw new Error("--run-id is required");
     const issues = trackedIssues(o.repo);
-    processRun(o.repo, o.runId, { dryRun: o.dryRun, issues });
+    const ledger = loadLedger(o.repo);
+    processRun(o.repo, o.runId, { dryRun: o.dryRun, issues, ledger });
     // Drain: the per-repo concurrency group keeps only one pending watcher, so
     // a burst of failures (of ANY watched workflow) can cancel some. Each
     // watcher re-processes recent failed runs of every watched workflow (the
@@ -2504,7 +2839,7 @@ function main(argv) {
         ghJson(["run", "list", "-R", o.repo, "--status", "failure", "--limit", "100", "--created", `>=${since}`, "--workflow", w, "--json", "databaseId,workflowName"]),
       );
       runs.sort((a, b) => b.databaseId - a.databaseId);
-      const failed = drainRuns({ runs, triggerId: o.runId, workflows, process: (id) => processRun(o.repo, id, { dryRun: o.dryRun, issues }) });
+      const failed = drainRuns({ runs, triggerId: o.runId, workflows, process: (id) => processRun(o.repo, id, { dryRun: o.dryRun, issues, ledger }) });
       // Drained runs are best effort: a run that can never be processed
       // (expired logs, unfetchable compare) would otherwise fail every watcher
       // run for the whole window. Only the triggering run is fatal.
@@ -2516,7 +2851,8 @@ function main(argv) {
     if (o.workflow) args.push("--workflow", o.workflow);
     const ids = ghJson(args).map((r) => r.databaseId).reverse();
     const issues = trackedIssues(o.repo);
-    const failed = backfillRuns({ ids, process: (id) => processRun(o.repo, id, { dryRun: o.dryRun, issues }) });
+    const ledger = loadLedger(o.repo);
+    const failed = backfillRuns({ ids, process: (id) => processRun(o.repo, id, { dryRun: o.dryRun, issues, ledger }) });
     const out = backfillOutcome({ repo: o.repo, total: ids.length, failed });
     for (const a of out.annotations) console.error(a);
     if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, out.summary);

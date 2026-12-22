@@ -17,6 +17,7 @@ use nanobpmn_engine_core::{
     identity::{EntityType, IdentityState, MembershipTarget, OwnerType},
 };
 
+use super::IdentityProblem;
 use super::{results::tenant_result, search::authorizations_where};
 use crate::{models, types::Nullable};
 
@@ -202,7 +203,7 @@ pub fn search_own_authorizations(
     s: &IdentityState,
     caller: Option<&CallerClaims>,
     q: Option<&models::AuthorizationSearchQuery>,
-) -> models::OwnAuthorizationSearchResult {
+) -> Result<models::OwnAuthorizationSearchResult, IdentityProblem> {
     let owners: BTreeSet<(OwnerType, String)> = match caller.filter(|_| !is_anonymous(caller)) {
         None => BTreeSet::new(),
         Some(c) => {
@@ -229,12 +230,12 @@ pub fn search_own_authorizations(
         .authorizations
         .values()
         .filter(|a| owners.contains(&(a.owner_type, a.owner_id.clone())));
-    let (items, page) = authorizations_where(rows, q);
-    models::OwnAuthorizationSearchResult {
+    let (items, page) = authorizations_where(rows, q)?;
+    Ok(models::OwnAuthorizationSearchResult {
         page,
         items,
         authorizations_enabled: false,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -357,7 +358,7 @@ mod tests {
             assert_eq!(me.username, Nullable::Null);
             assert_eq!(me.authorized_components, vec!["*".to_string()]);
             assert!(!me.can_logout);
-            let own = search_own_authorizations(&s, caller.as_ref(), None);
+            let own = search_own_authorizations(&s, caller.as_ref(), None).unwrap();
             assert!(own.items.is_empty());
             assert!(!own.authorizations_enabled);
         }
@@ -381,7 +382,7 @@ mod tests {
     #[test]
     fn own_authorizations_are_those_of_the_principal_and_its_memberships() {
         let s = fixture();
-        let own = search_own_authorizations(&s, Some(&alice()), None);
+        let own = search_own_authorizations(&s, Some(&alice()), None).unwrap();
         let owners: Vec<_> = own.items.iter().map(|a| a.owner_id.as_str()).collect();
         assert_eq!(owners, vec!["auditor"], "bob's grant is not alice's");
         assert!(!own.authorizations_enabled);

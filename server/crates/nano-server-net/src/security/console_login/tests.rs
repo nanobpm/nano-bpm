@@ -314,6 +314,7 @@ async fn login_redirect_captures_the_session_before_the_gate() {
     let app = apply_login_redirect(
         axum::Router::new().route("/x", axum::routing::get(handle_of)),
         login.clone(),
+        true,
     );
     let alice =
         crate::security::Principal::new("alice", crate::security::PrincipalKind::User, "basic");
@@ -390,6 +391,7 @@ async fn signed_out_browser_is_sent_to_the_login_page() {
             .route("/console/{*rest}", axum::routing::get(deny))
             .route("/v2/topology", axum::routing::get(deny)),
         login_with_basic(),
+        true,
     );
     let nav = |uri: &str| {
         Request::get(uri)
@@ -494,5 +496,49 @@ async fn discovery_is_single_flight_and_backs_off_after_failure() {
         hits.load(Ordering::SeqCst),
         1,
         "backed off after the failure"
+    );
+}
+
+/// #2854: a proxied app's response must never set, overwrite or clear a
+/// gateway cookie (session fixation / forced logout on the console origin).
+#[test]
+fn app_responses_cannot_set_gateway_cookies() {
+    for v in [
+        "__Host-nano_session=; Path=/; Max-Age=0; Secure; HttpOnly",
+        "__Host-nano_session=attacker; Path=/; Secure",
+        "__host-NANO_SESSION=x; Path=/; Secure",
+        " __Host-nano_login =x",
+        "nano_app=x; Path=/console/app-view/other/",
+        "__Host-nano_app=x; Path=/; Secure",
+        "__Host-nano_session",
+    ] {
+        assert!(sets_gateway_cookie(v.as_bytes()), "{v} must be dropped");
+    }
+    assert!(sets_gateway_cookie(b"\xff=x"), "unreadable fails closed");
+    for v in ["theme=dark; Path=/", "nano_session=x", "app_nano_app=1"] {
+        assert!(!sets_gateway_cookie(v.as_bytes()), "{v} is the app's own");
+    }
+}
+
+/// Review #3371 (round 4): request logging (`DEBUG_REST`) never prints the
+/// query or bodies of auth routes, which carry handoff handles and tokens,
+/// OIDC codes and passwords; other routes are logged in full.
+#[test]
+fn auth_routes_are_logged_without_query_or_bodies() {
+    let uri: axum::http::Uri = "/console/auth/app-handoff/acme/begin?h=secret&next=%2Fx"
+        .parse()
+        .unwrap();
+    let (shown, bodies) = loggable_request(&uri);
+    assert_eq!(shown, "/console/auth/app-handoff/acme/begin?<redacted>");
+    assert!(!bodies);
+    let uri: axum::http::Uri = "/console/auth/app-handoff/acme/redeem".parse().unwrap();
+    assert_eq!(
+        loggable_request(&uri),
+        ("/console/auth/app-handoff/acme/redeem".to_string(), false)
+    );
+    let uri: axum::http::Uri = "/v2/topology?x=1".parse().unwrap();
+    assert_eq!(
+        loggable_request(&uri),
+        ("/v2/topology?x=1".to_string(), true)
     );
 }

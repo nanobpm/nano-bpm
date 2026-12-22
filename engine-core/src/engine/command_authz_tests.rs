@@ -413,6 +413,7 @@ fn cluster_variables_and_messages_are_checked() {
             tenant_id: None,
             name: "x".into(),
             distributed: false,
+            revision: 0,
         },
     ));
     assert!(msg.contains("'CLUSTER_VARIABLE'"), "{msg}");
@@ -855,6 +856,235 @@ fn documented_update_grants_complete_a_user_task() {
     }
 }
 
+/// `waiter` parks on a message catch keyed by `key`; `starter` is started by
+/// a message start event of the same name.
+fn message_models() -> (
+    crate::model::ProcessDefinition,
+    crate::model::ProcessDefinition,
+) {
+    let waiter = ProcessBuilder::new("waiter")
+        .start_event("start")
+        .message_intermediate_catch_event("catch", "ping", "=key")
+        .end_event("end")
+        .connect("start", "catch")
+        .connect("catch", "end")
+        .build()
+        .expect("valid model");
+    let starter = ProcessBuilder::new("starter")
+        .message_start_event("start", "go")
+        .end_event("end")
+        .connect("start", "end")
+        .build()
+        .expect("valid model");
+    (waiter, starter)
+}
+
+fn correlate(name: &str, key: &str, synchronous_correlation: bool) -> Command {
+    Command::CorrelateMessage {
+        message_name: name.into(),
+        correlation_key: key.into(),
+        variables: BTreeMap::new(),
+        business_id: None,
+        message_key: None,
+        time_to_live: None,
+        message_id: None,
+        deadline: None,
+        synchronous_correlation,
+    }
+}
+
+/// An enforcing engine with `waiter` parked on `ping`/`k1` and `starter`
+/// deployed.
+fn correlation_engine() -> Engine {
+    let (mut engine, _) = engine_with(ENABLED);
+    let (waiter, starter) = message_models();
+    engine
+        .apply_command(Command::DeployProcess(waiter))
+        .expect("deploy waiter");
+    engine
+        .apply_command(Command::DeployProcess(starter))
+        .expect("deploy starter");
+    let mut vars = BTreeMap::new();
+    vars.insert("key".to_string(), crate::Value::Str("k1".into()));
+    engine
+        .apply_command(Command::CreateInstance {
+            process_id: "waiter".into(),
+            variables: vars,
+            tags: Vec::new(),
+            business_id: None,
+            process_definition_key: None,
+            version: None,
+        })
+        .expect("create waiter");
+    engine
+}
+
+fn waiting(engine: &Engine) -> usize {
+    engine
+        .state()
+        .message_subscriptions
+        .values()
+        .filter(|s| s.state == state::MessageSubscriptionState::Open)
+        .count()
+}
+
+/// #3454: a synchronous correlation needs `UPDATE_PROCESS_INSTANCE` on the
+/// matched subscription's process, not `MESSAGE:CREATE`.
+#[test]
+fn synchronous_correlation_checks_the_matched_process_not_message_create() {
+    let mut engine = correlation_engine();
+    grant(
+        &mut engine,
+        "alice",
+        R::Message,
+        ResourceMatcher::Any,
+        &[P::Create],
+    );
+    let msg = forbidden(as_user(&mut engine, "alice", correlate("ping", "k1", true)));
+    assert!(msg.contains("'UPDATE_PROCESS_INSTANCE'"), "{msg}");
+    assert!(msg.contains("waiter]"), "{msg}");
+    assert_eq!(waiting(&engine), 1, "a refused correlation changes nothing");
+
+    // A grant on another process does not authorize it either.
+    grant(
+        &mut engine,
+        "alice",
+        R::ProcessDefinition,
+        ResourceMatcher::Id("starter".into()),
+        &[P::UpdateProcessInstance],
+    );
+    forbidden(as_user(&mut engine, "alice", correlate("ping", "k1", true)));
+
+    // The publication path keeps requiring MESSAGE:CREATE (alice has it).
+    // Bob holds only the process grant: he correlates, but cannot publish.
+    grant(
+        &mut engine,
+        "bob",
+        R::ProcessDefinition,
+        ResourceMatcher::Id("waiter".into()),
+        &[P::UpdateProcessInstance],
+    );
+    let msg = forbidden(as_user(&mut engine, "bob", correlate("ping", "k1", false)));
+    assert!(msg.contains("'MESSAGE'"), "{msg}");
+    as_user(&mut engine, "bob", correlate("ping", "k1", true)).expect("process-authorized");
+    assert_eq!(waiting(&engine), 0, "the correlation resumed the instance");
+}
+
+/// #3454: a synchronous correlation that would start an instance through a
+/// message start event needs `CREATE_PROCESS_INSTANCE` on that definition.
+#[test]
+fn synchronous_correlation_to_a_message_start_needs_create_process_instance() {
+    let mut engine = correlation_engine();
+    grant(
+        &mut engine,
+        "alice",
+        R::Message,
+        ResourceMatcher::Any,
+        &[P::Create],
+    );
+    let before = engine.state().instances.len();
+    let msg = forbidden(as_user(&mut engine, "alice", correlate("go", "", true)));
+    assert!(msg.contains("'CREATE_PROCESS_INSTANCE'"), "{msg}");
+    assert!(msg.contains("starter]"), "{msg}");
+    assert_eq!(engine.state().instances.len(), before);
+
+    grant(
+        &mut engine,
+        "bob",
+        R::ProcessDefinition,
+        ResourceMatcher::Id("starter".into()),
+        &[P::CreateProcessInstance],
+    );
+    as_user(&mut engine, "bob", correlate("go", "", true)).expect("process-authorized");
+}
+
+/// #3454: nothing matches → no grant is needed (the endpoint answers 404).
+#[test]
+fn synchronous_correlation_matching_nothing_needs_no_grant() {
+    let mut engine = correlation_engine();
+    as_user(&mut engine, "nobody", correlate("ping", "unknown", true))
+        .expect("an unmatched correlation is not an authorization failure");
+}
+
+/// #3454: a subscription whose instance lives on another partition has no
+/// resolvable process here, so it fails closed to a wildcard grant.
+#[test]
+fn synchronous_correlation_to_a_remote_instance_needs_a_wildcard_grant() {
+    let (mut engine, _) = engine_with(ENABLED);
+    let remote_instance = crate::compose_key(engine.partition_id + 1, 11);
+    engine
+        .apply_command(Command::OpenMessageSubscription {
+            subscription_key: crate::compose_key(engine.partition_id + 1, 10),
+            instance_key: remote_instance,
+            element_instance_key: crate::compose_key(engine.partition_id + 1, 12),
+            element_id: "catch".into(),
+            message_name: "ping".into(),
+            correlation_key: "k1".into(),
+            kind: crate::MessageSubscriptionKind::IntermediateCatch,
+            delivery_key: 0,
+            start_message_key: None,
+            process_id: None,
+        })
+        .expect("routed open");
+    grant(
+        &mut engine,
+        "alice",
+        R::ProcessDefinition,
+        ResourceMatcher::Id("waiter".into()),
+        &[P::UpdateProcessInstance],
+    );
+    forbidden(as_user(&mut engine, "alice", correlate("ping", "k1", true)));
+    grant(
+        &mut engine,
+        "bob",
+        R::ProcessDefinition,
+        ResourceMatcher::Any,
+        &[P::UpdateProcessInstance],
+    );
+    as_user(&mut engine, "bob", correlate("ping", "k1", true)).expect("wildcard grant");
+}
+
+/// #3595: a canonical copy carrying the subscribing process id is authorized
+/// against that id, so a process-scoped grant suffices whatever partition the
+/// instance lives on, and a grant on another process is refused.
+#[test]
+fn synchronous_correlation_to_a_remote_instance_authorizes_its_carried_process() {
+    let (mut engine, _) = engine_with(ENABLED);
+    let remote_instance = crate::compose_key(engine.partition_id + 1, 11);
+    engine
+        .apply_command(Command::OpenMessageSubscription {
+            subscription_key: crate::compose_key(engine.partition_id + 1, 10),
+            instance_key: remote_instance,
+            element_instance_key: crate::compose_key(engine.partition_id + 1, 12),
+            element_id: "catch".into(),
+            message_name: "ping".into(),
+            correlation_key: "k1".into(),
+            kind: crate::MessageSubscriptionKind::IntermediateCatch,
+            delivery_key: 0,
+            start_message_key: None,
+            process_id: Some("waiter".into()),
+        })
+        .expect("routed open");
+    grant(
+        &mut engine,
+        "bob",
+        R::ProcessDefinition,
+        ResourceMatcher::Id("other".into()),
+        &[P::UpdateProcessInstance],
+    );
+    let msg = forbidden(as_user(&mut engine, "bob", correlate("ping", "k1", true)));
+    assert!(msg.contains("waiter]"), "{msg}");
+    grant(
+        &mut engine,
+        "alice",
+        R::ProcessDefinition,
+        ResourceMatcher::Id("waiter".into()),
+        &[P::UpdateProcessInstance],
+    );
+    as_user(&mut engine, "alice", correlate("ping", "k1", true))
+        .expect("a process-scoped grant authorizes the carried process");
+}
+
 /// Global task-listener writes (#3277) need `GLOBAL_LISTENER` grants on the
 /// listener id; a refused write leaves the registry unchanged, and the
 /// distributed fan-out copies are never checked.
@@ -875,6 +1105,7 @@ fn global_task_listener_writes_are_checked() {
     let create = Command::CreateGlobalTaskListener {
         listener: listener("a"),
         distributed: false,
+        revision: 0,
     };
     let update = Command::UpdateGlobalTaskListener {
         listener: listener("b"),
@@ -882,6 +1113,7 @@ fn global_task_listener_writes_are_checked() {
     let delete = Command::DeleteGlobalTaskListener {
         id: "audit".into(),
         distributed: false,
+        revision: 0,
     };
     let (mut engine, _) = engine_with(ENABLED);
 
@@ -930,6 +1162,7 @@ fn global_task_listener_writes_are_checked() {
         Command::CreateGlobalTaskListener {
             listener: listener("c"),
             distributed: true,
+            revision: 0,
         },
     )
     .expect("distributed create is unchecked");
@@ -939,6 +1172,7 @@ fn global_task_listener_writes_are_checked() {
         Command::DeleteGlobalTaskListener {
             id: "audit".into(),
             distributed: true,
+            revision: 0,
         },
     )
     .expect("distributed delete is unchecked");
@@ -1048,4 +1282,74 @@ fn resource_deletion_grant_suffices_for_history_cleanup() {
             None,
         )
         .expect("internal decision history cleanup is not checked");
+}
+
+/// #3276 review: pause / soft pause / resume need `EXPORTER:PAUSE`
+/// (`spec/exporting.yaml`); a caller without it changes nothing.
+#[test]
+fn exporting_phase_changes_need_exporter_pause() {
+    use crate::ExportingPhase;
+    let (mut engine, _) = engine_with(ENABLED);
+    for phase in [
+        ExportingPhase::Paused,
+        ExportingPhase::SoftPaused,
+        ExportingPhase::Exporting,
+    ] {
+        let msg = forbidden(as_user(
+            &mut engine,
+            "alice",
+            Command::SetExportingPhase { phase, revision: 0 },
+        ));
+        assert!(msg.contains("'EXPORTER'"), "{msg}");
+    }
+    assert_eq!(engine.exporting_phase(), ExportingPhase::Exporting);
+    grant(
+        &mut engine,
+        "alice",
+        R::Exporter,
+        ResourceMatcher::Any,
+        &[P::Pause],
+    );
+    let paused = as_user(
+        &mut engine,
+        "alice",
+        Command::SetExportingPhase {
+            phase: ExportingPhase::Paused,
+            revision: 0,
+        },
+    )
+    .expect("authorized pause");
+    assert!(
+        paused
+            .iter()
+            .any(|e| matches!(e, Event::ExportingPhaseSet { .. })),
+        "{paused:?}"
+    );
+    assert_eq!(engine.exporting_phase(), ExportingPhase::Paused);
+}
+
+/// #3276 review: reading the exporting phase needs `EXPORTER:PAUSE` too; a
+/// caller without it is refused and sees no phase.
+#[test]
+fn exporting_phase_reads_need_exporter_pause() {
+    use crate::ExportingPhase;
+    let (mut engine, _) = engine_with(ENABLED);
+    let alice = CallerClaims::user("alice");
+    let msg = forbidden(
+        engine
+            .authorized_exporting_phase(Some(&alice))
+            .map(|_| Vec::new()),
+    );
+    assert!(msg.contains("'EXPORTER'"), "{msg}");
+    grant(
+        &mut engine,
+        "alice",
+        R::Exporter,
+        ResourceMatcher::Any,
+        &[P::Pause],
+    );
+    assert_eq!(
+        engine.authorized_exporting_phase(Some(&alice)).ok(),
+        Some(ExportingPhase::Exporting)
+    );
 }

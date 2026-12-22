@@ -33,7 +33,10 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::backend;
 
 mod audit;
+mod export_window;
+mod open_waits;
 pub use audit::AuditLogRow;
+pub use open_waits::{OpenWait, OpenWaitKinds, OpenWaitQuery, merge_open_wait_pages};
 
 /// Monotonic read-model schema version, recorded in `meta(schema_version)`.
 ///
@@ -41,7 +44,7 @@ pub use audit::AuditLogRow;
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 41;
+const SCHEMA_VERSION: i64 = 48;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -137,6 +140,22 @@ const SEQUENCE_FLOWS_BACKFILL_SCHEMA_VERSION: i64 = 41;
 /// `meta` key flagging that the taken-flow tables await a backfill from the
 /// surviving journal at boot (see [`ReadStore::backfill_sequence_flows`]).
 const SEQUENCE_FLOWS_BACKFILL_KEY: &str = "sequence_flows_backfill_pending";
+/// The schema version from which a `FAIL` audit entry is enriched with its
+/// owner's element instance, instance and definition (#3080). A warm store
+/// from before it keeps its export cursor, so the owner creation events that
+/// would trigger the per-event backfill are already below it: the migration
+/// enriches every `FAIL` entry from the live rows once, and flags
+/// [`AUDIT_FAIL_ARCHIVE_BACKFILL_KEY`] for the archived owners.
+const AUDIT_FAIL_ENRICH_SCHEMA_VERSION: i64 = 42;
+/// v45 added `process_instances.end_date_ms` (#3708). A store migrated across
+/// it holds terminal instances with no end instant; the migration backfills
+/// them from their latest element-instance end (else their start), so a
+/// terminal instance never reports a null `endDate`.
+const PROCESS_INSTANCE_END_DATE_SCHEMA_VERSION: i64 = 45;
+/// `meta` key flagging that `FAIL` audit entries still await enrichment from
+/// the terminal archive's owner and instance rows (#3080), done at open once
+/// the archive can be attached.
+const AUDIT_FAIL_ARCHIVE_BACKFILL_KEY: &str = "audit_fail_archive_backfill_pending";
 /// `meta` key flagging that this store's DRG/decision version tables await an
 /// additive backfill from the boot engine snapshot before it resumes
 /// projecting (an upgrade boundary, #1954: see
@@ -190,6 +209,29 @@ const INSTANCE_HISTORY_DELETION_COVERAGE_KEY: &str = "instance_history_deletion_
 ///
 /// Carried across every schema rebuild, like the instant.
 const INSTANCE_HISTORY_DELETION_BOUNDARY_KEY: &str = "instance_history_deletion_coverage_from_seq";
+/// `meta` key holding the identity (a fingerprint of the configured target)
+/// of the history archive whose manifest
+/// [`INSTANCE_HISTORY_DELETION_BOUNDARY_KEY`] was counted in (#3051). The
+/// boundary is a position in that archive only: a restart pointed at a
+/// different archive must not reuse it, so coverage fails closed while the
+/// bound archive ([`ReadStore::bind_instance_history_deletion_coverage_archive`])
+/// differs from it. Carried across every schema rebuild with the boundary.
+const INSTANCE_HISTORY_DELETION_ARCHIVE_KEY: &str = "instance_history_deletion_coverage_archive_id";
+/// `meta` key: the archive this store's instance-history tombstones were
+/// first bound against (#3051 review). Claimed on the first archive binding,
+/// independently of boundary measurement (a fresh, fully covered store never
+/// measures one), and never overwritten: tombstones are reclaimed only while
+/// bound to this archive, so a switch A -> B -> A cannot lose A's tombstones.
+/// Carried across every schema rebuild with the tombstones.
+const INSTANCE_HISTORY_TOMBSTONE_ARCHIVE_KEY: &str = "instance_history_tombstone_archive_id";
+/// Set (to 1) once this shard's tombstones may belong to more than one
+/// archive, or to an unknown one (#3051 review): a legacy store that already
+/// held tombstones when provenance was first claimed, or a binding to an
+/// archive other than the claimed one. Durable and never cleared, so
+/// reclamation stays disabled: a tombstone may be the only thing hiding a
+/// deleted record in an archive this process is not bound to.
+const INSTANCE_HISTORY_TOMBSTONE_ARCHIVE_MIXED_KEY: &str =
+    "instance_history_tombstone_archive_mixed";
 /// [`INSTANCE_HISTORY_DELETION_BOUNDARY_KEY`] value: boundary not yet observed.
 const COVERAGE_BOUNDARY_PENDING: i64 = -1;
 /// `meta` key flagging that `message_start_subscriptions` awaits an
@@ -205,7 +247,7 @@ const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = -3077797926269864192;
+const SCHEMA_FINGERPRINT: i64 = -1988669718128703782;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -312,7 +354,14 @@ CREATE TABLE process_instances (
     business_id            TEXT,
     parent_process_instance_key INTEGER,
     parent_element_instance_key INTEGER,
-    suspended_date_ms INTEGER
+    suspended_date_ms INTEGER,
+    end_date_ms INTEGER,
+    -- #3707: non-zero while the row's terminal state was INFERRED by the
+    -- orphan sweep (`reconcile_orphaned_active`), not projected from an engine
+    -- terminal event; the value counts the sweeps that found the key absent
+    -- from the engine's live set. Only such a row may be restored to Active
+    -- by a new activation.
+    sweep_retired INTEGER NOT NULL DEFAULT 0
 );
 -- Backs the call-activity descendant walk of history deletion (#1948).
 CREATE INDEX idx_process_instances_parent ON process_instances(parent_process_instance_key);
@@ -326,6 +375,10 @@ CREATE INDEX idx_process_instances_state ON process_instances(state);
 -- scanning every instance.
 CREATE INDEX idx_process_instances_suspended ON process_instances(suspended_date_ms)
     WHERE suspended_date_ms IS NOT NULL;
+-- Partial index over sweep-retired rows only (#3707): every orphan sweep
+-- reads them, and must not scan the retained terminal history to do so.
+CREATE INDEX idx_process_instances_sweep_retired ON process_instances(sweep_retired)
+    WHERE sweep_retired != 0;
 CREATE TABLE jobs (
     business_id            TEXT,
     key                    INTEGER PRIMARY KEY,
@@ -402,7 +455,11 @@ CREATE TABLE incidents (
     job_key                INTEGER,
     created_at_ms          INTEGER NOT NULL,
     process_definition_id  TEXT NOT NULL,
-    process_definition_key TEXT NOT NULL
+    process_definition_key TEXT NOT NULL,
+    -- #3707: 1 while the incident's Resolved state was INFERRED by the orphan
+    -- sweep, not projected from an engine `IncidentResolved`. Such an incident
+    -- is reopened when its instance is restored to Active.
+    sweep_resolved         INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL);
 -- A ProcessDefinitionSuspensionChanged projected BEFORE its definition's
@@ -519,6 +576,35 @@ CREATE TABLE staged_deployment_install (
     idx    INTEGER NOT NULL,
     record TEXT NOT NULL,
     PRIMARY KEY (unit, seq, idx)
+);
+-- Staged signal recipient outputs (#3611): a recipient's
+-- SignalOutputStaged tokens (one generation per broadcast `signal`) are
+-- invisible until its SignalOutputCommitted marker, which decodes them in
+-- staged order (seq, idx), projects the variable records and deletes that
+-- (subscription, signal) generation; a SignalOutputStagingCleared discards
+-- it. Each row is one token's JSON.
+CREATE TABLE staged_signal_output (
+    subscription INTEGER NOT NULL,
+    signal       INTEGER NOT NULL,
+    seq          INTEGER NOT NULL,
+    idx          INTEGER NOT NULL,
+    token        TEXT NOT NULL,
+    PRIMARY KEY (subscription, signal, seq, idx)
+);
+-- Replay identity of a subscription's last projected staged-output event
+-- (#3611): its journal position and broadcast. Signal keys are monotonic
+-- only per partition, so freshness is the recipient-local position: a
+-- stage/commit/clear projects only when its position is STRICTLY greater,
+-- so an overlapping-prefix replay never erases or republishes a newer
+-- generation. `floor` is the snapshot replay floor: a reseed adopts the
+-- snapshot's buffer (chunks [0, floor) of `signal`) as one seq-0 run, so a
+-- replayed chunk of that generation with seq < floor is already buffered
+-- and is rejected instead of duplicating its tokens.
+CREATE TABLE staged_signal_generation (
+    subscription INTEGER PRIMARY KEY,
+    signal       INTEGER NOT NULL,
+    position     INTEGER NOT NULL,
+    floor        INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE decision_definition_versions (
     decision_key              INTEGER PRIMARY KEY,
@@ -753,6 +839,34 @@ CREATE TABLE agent_instances (
     job_lease                 TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX idx_agent_instances_process_instance ON agent_instances(process_instance_key);
+-- Agent-instance search (#3398): `agent_instances` rows carry large prompt
+-- columns (overflow pages), so the search reads its filter/sort columns from
+-- this COVERING index (it holds every real column of `agent_instance_summary_cols`)
+-- and never touches a table row it does not return. Leading `status` makes a
+-- status filter an index search. Pinned by `agent_instance_search_tests`.
+-- `element_instance_keys_json` is deliberately NOT covered (#3674): the array
+-- grows by one key per agent re-entry, so covering it made every index
+-- several times larger (and every scan slower) even for searches that never
+-- filter on it. Only an `elementInstanceKeys` search reads it, from the table.
+CREATE INDEX idx_agent_instances_search ON agent_instances(status, agent_definition_key,
+    process_definition_key, process_definition_id, tenant_id, root_process_instance_key,
+    process_instance_key, element_instance_key, element_id, creation_date_ms,
+    last_updated_date_ms, completion_date_ms, process_definition_version,
+    process_definition_version_tag);
+-- Covering lookups for the process-instance filters (#3398): same column set
+-- as `idx_agent_instances_search`, led by the filtered key, so a
+-- (root) process-instance search never reads a table row either.
+-- `agent_search_indexes_cover_the_summary_columns` pins the column sets.
+CREATE INDEX idx_agent_instances_pi_search ON agent_instances(process_instance_key, status,
+    agent_definition_key, process_definition_key, process_definition_id, tenant_id,
+    root_process_instance_key, element_instance_key, element_id, creation_date_ms,
+    last_updated_date_ms, completion_date_ms, process_definition_version,
+    process_definition_version_tag);
+CREATE INDEX idx_agent_instances_root_search ON agent_instances(root_process_instance_key,
+    status, agent_definition_key, process_definition_key, process_definition_id, tenant_id,
+    process_instance_key, element_instance_key, element_id, creation_date_ms,
+    last_updated_date_ms, completion_date_ms, process_definition_version,
+    process_definition_version_tag);
 CREATE TABLE agent_history (
     agent_history_key          INTEGER PRIMARY KEY,
     agent_instance_key         INTEGER NOT NULL,
@@ -793,6 +907,14 @@ CREATE INDEX idx_agent_history_instance ON agent_history(agent_instance_key);
 CREATE INDEX idx_jobs_instance ON jobs(instance_key);
 CREATE INDEX idx_incidents_instance ON incidents(instance_key);
 CREATE INDEX idx_user_tasks_instance ON user_tasks(instance_key);
+-- Open-row partial indexes backing the wait-states search (#3634): a JOB /
+-- USER_TASK wait state is an open row, so the search reads only the few open
+-- rows instead of every job / task ever projected. The literals are the
+-- `job_state_code(Created | Activated)` / `user_task_state_code(Created)`
+-- codes; `open_wait_rows_read_the_partial_indexes` pins that the queries use
+-- these indexes (a renumbered code would turn them back into table scans).
+CREATE INDEX idx_jobs_open ON jobs(instance_key) WHERE state IN (0, 1);
+CREATE INDEX idx_user_tasks_open ON user_tasks(instance_key) WHERE state = 0;
 CREATE INDEX idx_decision_instances_instance ON decision_instances(instance_key);
 -- Decision-instance deletion (#2478): the by-evaluation lookup, the
 -- per-evaluation retraction (including standalone `instance_key = 0` rows,
@@ -840,6 +962,8 @@ CREATE INDEX idx_audit_logs_process_instance ON audit_logs(process_instance_key)
 CREATE INDEX idx_audit_logs_user_task ON audit_logs(user_task_key);
 CREATE INDEX idx_audit_logs_time ON audit_logs(timestamp_ms, key);
 CREATE INDEX idx_audit_logs_fail_missing_definition ON audit_logs(process_definition_key) WHERE result = 'FAIL' AND process_definition_id IS NULL;
+CREATE INDEX idx_audit_logs_fail_job ON audit_logs(job_key) WHERE result = 'FAIL' AND job_key IS NOT NULL;
+CREATE INDEX idx_audit_logs_fail_user_task ON audit_logs(user_task_key) WHERE result = 'FAIL' AND user_task_key IS NOT NULL;
 ";
 
 // --- read-model schema migration (issue #831) ---
@@ -1044,7 +1168,7 @@ fn ensure_active_counter(conn: &Connection) -> rusqlite::Result<()> {
 
 /// Non-destructively brings the live database at `conn` up to [`SCHEMA`]: creates
 /// any missing table, adds any missing column (`ALTER TABLE ADD COLUMN`), and
-/// creates any missing index. Historical numeric lease columns are converted to
+/// creates any missing index (rebuilding one whose definition changed). Historical numeric lease columns are converted to
 /// text without losing their values or any rows. Idempotent: a partially-applied
 /// run is completed on the next open.
 fn reconcile_to_schema(conn: &Connection) -> rusqlite::Result<()> {
@@ -1115,9 +1239,22 @@ fn reconcile_to_schema(conn: &Connection) -> rusqlite::Result<()> {
         }
     }
     for (name, create_sql) in &target.indexes {
-        if !live.indexes.contains_key(name) {
-            ddl.push_str(create_sql);
-            ddl.push_str(";\n");
+        match live.indexes.get(name) {
+            None => {
+                ddl.push_str(create_sql);
+                ddl.push_str(";\n");
+            }
+            // An index whose definition changed in `SCHEMA` (e.g. a column
+            // dropped from a covering index, #3674) is rebuilt: indexes are
+            // derived data, so a stale one would otherwise survive every
+            // upgrade under its old shape, silently.
+            Some(live_sql) if live_sql != create_sql => {
+                ddl.push_str(&format!(
+                    "DROP INDEX \"{}\";\n{create_sql};\n",
+                    name.replace('"', "\"\"")
+                ));
+            }
+            Some(_) => {}
         }
     }
     if !ddl.is_empty() {
@@ -2629,18 +2766,34 @@ fn rebuild_schema_preserving_retractions(
         // coverage now: an absent marker is never read as complete coverage.
         // #3046: coverage started here gets a pending append-order boundary;
         // carried coverage keeps its boundary state (absent included).
-        let (instance_tombstones, coverage_from, coverage_boundary) =
+        // #3051: the archive the boundary was counted in is carried with it.
+        // #3051 review: so is the archive the tombstones are bound to.
+        let (tombstone_archive, tombstone_archive_mixed) = if table_exists(conn, "meta")? {
+            (
+                instance_history_tombstone_archive(conn)?,
+                instance_history_tombstone_archive_mixed(conn)?,
+            )
+        } else {
+            (None, false)
+        };
+        let (instance_tombstones, coverage_from, coverage_boundary, coverage_archive) =
             if table_exists(conn, "deleted_process_instances")? {
                 let tombstones = instance_history_tombstones(conn)?;
                 match instance_history_deletion_coverage_from(conn)? {
                     Some(from) => {
                         let b = instance_history_deletion_boundary(conn)?;
-                        (tombstones, from, legacy_boundary_upgrade(from, b))
+                        let archive = instance_history_deletion_archive(conn)?;
+                        (
+                            tombstones,
+                            from,
+                            legacy_boundary_upgrade(from, b, archive),
+                            archive,
+                        )
                     }
-                    None => (tombstones, now_ms(), Some(COVERAGE_BOUNDARY_PENDING)),
+                    None => (tombstones, now_ms(), Some(COVERAGE_BOUNDARY_PENDING), None),
                 }
             } else {
-                (Vec::new(), now_ms(), Some(COVERAGE_BOUNDARY_PENDING))
+                (Vec::new(), now_ms(), Some(COVERAGE_BOUNDARY_PENDING), None)
             };
         // #2705: the incompatible-schema fallback cannot copy rows across
         // a column change, so only same-schema rebuilds keep the audit trail.
@@ -2702,6 +2855,23 @@ fn rebuild_schema_preserving_retractions(
         stamp_instance_history_deletion_coverage(conn, coverage_from)?;
         if let Some(boundary) = coverage_boundary {
             set_instance_history_deletion_boundary(conn, boundary)?;
+        }
+        if let Some(archive) = coverage_archive {
+            set_instance_history_deletion_archive(conn, archive)?;
+        }
+        // Restored verbatim: the tombstones were re-inserted above, so a
+        // claim here would misread them as legacy (unknown provenance).
+        if let Some(archive) = tombstone_archive {
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (k, v) VALUES (?1, ?2)",
+                params![
+                    INSTANCE_HISTORY_TOMBSTONE_ARCHIVE_KEY,
+                    i64::from_ne_bytes(archive.to_ne_bytes())
+                ],
+            )?;
+        }
+        if tombstone_archive_mixed {
+            set_instance_history_tombstone_archive_mixed(conn)?;
         }
         for (key, xml) in retained_xml.iter().chain(&referenced_xml) {
             conn.execute(
@@ -2765,6 +2935,26 @@ fn live_definition_xml(conn: &Connection) -> rusqlite::Result<Vec<(i64, String)>
 
 /// The SQL `WHERE` clause restricting a per-instance read to `instance`
 /// (bound as `?1`), or nothing for an unscoped read.
+/// `SELECT` of the open (`Created`/`Activated`) jobs, optionally of one
+/// instance (`?1`). The state predicate is spelled exactly as the
+/// `idx_jobs_open` partial index's `WHERE`, so SQLite can use the index.
+fn open_jobs_sql(scoped: bool) -> String {
+    let (c, a) = (
+        job_state_code(JobState::Created),
+        job_state_code(JobState::Activated),
+    );
+    let scope = if scoped { " AND instance_key = ?1" } else { "" };
+    format!("SELECT {JOB_COLS} FROM jobs WHERE state IN ({c}, {a}){scope}")
+}
+
+/// `SELECT` of the open (`Created`) user tasks, optionally of one instance,
+/// matching the `idx_user_tasks_open` partial index's `WHERE`.
+fn open_user_tasks_sql(scoped: bool) -> String {
+    let c = user_task_state_code(UserTaskState::Created);
+    let scope = if scoped { " AND instance_key = ?1" } else { "" };
+    format!("SELECT {USER_TASK_COLS} FROM user_tasks WHERE state = {c}{scope}")
+}
+
 fn instance_filter(instance: Option<Key>) -> &'static str {
     if instance.is_some() {
         " WHERE instance_key = ?1"
@@ -2839,6 +3029,34 @@ fn deletion_tombstones(conn: &Connection) -> rusqlite::Result<Vec<i64>> {
     let mut stmt = conn.prepare("SELECT resource_key FROM deleted_resources")?;
     let rows = stmt.query_map([], |r| r.get(0))?;
     rows.collect()
+}
+
+/// Rewrites incident `created_at_ms` values a pre-saturation build stored as a
+/// wrapped negative `i64` (a `u64` past `i64::MAX` cast with `as`) to the value
+/// a current insert saturates to (`i64::MAX`). The row mapper clamps a
+/// negative value to 0 while SQL orders it below 0, so a legacy row would make
+/// `creationTime` cursors disagree with stored order and repeat a page.
+/// Idempotent and runs on every open, so an already-current database that a
+/// legacy build wrote is healed too.
+fn normalize_legacy_incident_timestamps(conn: &Connection) -> rusqlite::Result<()> {
+    if !table_exists(conn, "incidents")? {
+        return Ok(());
+    }
+    let has_col = conn
+        .query_row(
+            "SELECT 1 FROM pragma_table_info('incidents') WHERE name = 'created_at_ms'",
+            [],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if has_col {
+        conn.execute(
+            "UPDATE incidents SET created_at_ms = ?1 WHERE created_at_ms < 0",
+            params![i64::MAX],
+        )?;
+    }
+    Ok(())
 }
 
 /// Whether `table` exists on `conn`.
@@ -2916,12 +3134,110 @@ fn set_instance_history_deletion_boundary(conn: &Connection, v: i64) -> rusqlite
     Ok(())
 }
 
+/// The archive `conn`'s coverage boundary was counted in (#3051,
+/// [`INSTANCE_HISTORY_DELETION_ARCHIVE_KEY`]); `None` when unset.
+fn instance_history_deletion_archive(conn: &Connection) -> rusqlite::Result<Option<u64>> {
+    meta_archive_id(conn, INSTANCE_HISTORY_DELETION_ARCHIVE_KEY)
+}
+
+/// The archive `conn`'s tombstones are bound to
+/// ([`INSTANCE_HISTORY_TOMBSTONE_ARCHIVE_KEY`]); `None` when unclaimed.
+fn instance_history_tombstone_archive(conn: &Connection) -> rusqlite::Result<Option<u64>> {
+    meta_archive_id(conn, INSTANCE_HISTORY_TOMBSTONE_ARCHIVE_KEY)
+}
+
+/// Claims `id` as the tombstones' archive unless one is already recorded;
+/// returns the recorded archive afterwards.
+fn claim_instance_history_tombstone_archive(conn: &Connection, id: u64) -> rusqlite::Result<u64> {
+    // #3051 review: provenance is only known for tombstones written after
+    // the first claim. Existing tombstones at first claim (a legacy store)
+    // or a later binding to another archive make it mixed/unknown.
+    let recorded = instance_history_tombstone_archive(conn)?;
+    let mixed = match recorded {
+        None => {
+            let n: i64 =
+                conn.query_row("SELECT COUNT(*) FROM deleted_process_instances", [], |r| {
+                    r.get(0)
+                })?;
+            n > 0
+        }
+        Some(r) => r != id,
+    };
+    if mixed {
+        set_instance_history_tombstone_archive_mixed(conn)?;
+    }
+    conn.execute(
+        "INSERT OR IGNORE INTO meta (k, v) VALUES (?1, ?2)",
+        params![
+            INSTANCE_HISTORY_TOMBSTONE_ARCHIVE_KEY,
+            i64::from_ne_bytes(id.to_ne_bytes())
+        ],
+    )?;
+    Ok(instance_history_tombstone_archive(conn)?.unwrap_or(id))
+}
+
+/// Whether `conn`'s tombstones may belong to an archive other than the
+/// claimed one ([`INSTANCE_HISTORY_TOMBSTONE_ARCHIVE_MIXED_KEY`]).
+fn instance_history_tombstone_archive_mixed(conn: &Connection) -> rusqlite::Result<bool> {
+    Ok(conn
+        .query_row(
+            "SELECT 1 FROM meta WHERE k = ?1",
+            params![INSTANCE_HISTORY_TOMBSTONE_ARCHIVE_MIXED_KEY],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
+/// Durably marks `conn`'s tombstone provenance mixed/unknown (never cleared).
+fn set_instance_history_tombstone_archive_mixed(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO meta (k, v) VALUES (?1, 1)",
+        params![INSTANCE_HISTORY_TOMBSTONE_ARCHIVE_MIXED_KEY],
+    )?;
+    Ok(())
+}
+
+/// Reads a bit-preserved archive fingerprint stored under `key` in `meta`.
+fn meta_archive_id(conn: &Connection, key: &str) -> rusqlite::Result<Option<u64>> {
+    let v: Option<i64> = conn
+        .query_row("SELECT v FROM meta WHERE k = ?1", params![key], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    Ok(v.map(|v| u64::from_ne_bytes(v.to_ne_bytes())))
+}
+
+/// Writes the archive `conn`'s coverage boundary was counted in (#3051),
+/// bit-preserving the fingerprint in an SQLite `INTEGER`.
+fn set_instance_history_deletion_archive(conn: &Connection, id: u64) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO meta (k, v) VALUES (?1, ?2) \
+         ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+        params![
+            INSTANCE_HISTORY_DELETION_ARCHIVE_KEY,
+            i64::from_ne_bytes(id.to_ne_bytes())
+        ],
+    )?;
+    Ok(())
+}
+
 /// The boundary state coverage from `from_ms` with `boundary` should carry
 /// (#3046 review): a timestamp-only (absent) boundary on partial coverage
 /// becomes pending; anything else is kept. Pure.
-fn legacy_boundary_upgrade(from_ms: u64, boundary: Option<i64>) -> Option<i64> {
+/// #3051 review: a counted boundary carrying no archive identity (recorded
+/// before the identity key existed) cannot be tied to any archive, so it is
+/// re-measured: it becomes pending too.
+fn legacy_boundary_upgrade(
+    from_ms: u64,
+    boundary: Option<i64>,
+    counted_in: Option<u64>,
+) -> Option<i64> {
     match boundary {
         None if from_ms != 0 => Some(COVERAGE_BOUNDARY_PENDING),
+        Some(b) if from_ms != 0 && b >= 0 && counted_in.is_none() => {
+            Some(COVERAGE_BOUNDARY_PENDING)
+        }
         b => b,
     }
 }
@@ -2930,9 +3246,14 @@ fn legacy_boundary_upgrade(from_ms: u64, boundary: Option<i64>) -> Option<i64> {
 /// #3046) covers the archive record of manifest entry `archived_seq`
 /// (1-based; `0` when unknown). Never consults the wall clock. Pure; see
 /// [`INSTANCE_HISTORY_DELETION_BOUNDARY_KEY`] for the boundary states.
+/// A boundary counted in another archive than the one this process is bound
+/// to (`counted_in` vs `bound_to`, #3051), or in no known archive, covers
+/// nothing: its position means nothing in the current archive.
 fn deletion_coverage_covers(
     from_ms: Option<u64>,
     boundary: Option<i64>,
+    counted_in: Option<u64>,
+    bound_to: Option<u64>,
     archived_seq: u64,
 ) -> bool {
     match (from_ms, boundary) {
@@ -2944,6 +3265,9 @@ fn deletion_coverage_covers(
         // wall clock cannot bound pre-upgrade records (#3046 review), so fail
         // closed until schema init gives it a pending boundary.
         (Some(_), None) => false,
+        // #3051 review: partial coverage needs a known archive identity that
+        // matches the bound one; an untagged boundary covers nothing.
+        (Some(_), Some(_)) if counted_in.is_none() || counted_in != bound_to => false,
         (Some(_), Some(b)) => u64::try_from(b).is_ok_and(|b| archived_seq > b),
     }
 }
@@ -2952,12 +3276,12 @@ fn deletion_coverage_covers(
 /// the read model (#2278). Idempotent.
 fn insert_deletion_tombstones(
     tx: &rusqlite::Transaction<'_>,
-    state: &nanobpmn_engine_core::State,
+    keys: impl IntoIterator<Item = Key>,
 ) -> rusqlite::Result<()> {
-    for key in state.deleted_resources.keys() {
+    for key in keys {
         tx.execute(
             "INSERT OR IGNORE INTO deleted_resources (resource_key) VALUES (?1)",
-            params![*key as i64],
+            params![key as i64],
         )?;
     }
     Ok(())
@@ -3261,6 +3585,139 @@ fn terminal_state_predicate(column: &str) -> String {
     let [completed, terminated] = TERMINAL_INSTANCE_STATE_CODES;
     format!("{column} IN ({completed}, {terminated})")
 }
+/// Like [`terminal_state_predicate`], but excludes rows the orphan sweep
+/// retired (`sweep_retired != 0`, #3707): their terminal state is inferred and
+/// may be undone by a later activation, which needs the row and its elements.
+/// Every eviction selection uses this, so a recoverable retirement is never
+/// pruned before it is authoritatively settled.
+#[cfg(feature = "native")]
+fn evictable_terminal_predicate(column: &str) -> String {
+    format!(
+        "{} AND sweep_retired <= 0",
+        terminal_state_predicate(column)
+    )
+}
+
+/// #3707: reopens the incidents the orphan sweep closed on `instance_key`
+/// and re-derives the instance's `has_incident`, for an instance being
+/// restored to Active. Incidents the engine resolved are never reopened.
+fn reopen_sweep_resolved_incidents(
+    tx: &rusqlite::Transaction,
+    instance_key: i64,
+) -> rusqlite::Result<()> {
+    let reopened = tx.cexecute(
+        "UPDATE incidents SET state = ?2, sweep_resolved = 0 \
+         WHERE instance_key = ?1 AND sweep_resolved = 1",
+        params![instance_key, incident_state_code(IncidentState::Active)],
+    )?;
+    if reopened > 0 {
+        tx.cexecute(
+            "UPDATE process_instances SET has_incident = 1 WHERE key = ?1",
+            params![instance_key],
+        )?;
+    }
+    Ok(())
+}
+
+/// #3707: how many orphan sweeps must find a sweep-retired key absent from
+/// the engine's live set before its retirement is settled (and so becomes
+/// evictable). Sweeps run about once a minute; the grace must outlast the
+/// longest wait a still-running instance can sit through between visible
+/// activations (e.g. a five-minute polling timer) many times over, so a later
+/// activation can still restore it. A key seen live again resets its count
+/// to `1` (still restorable): only consecutive absences settle a retirement,
+/// so isolated misses of a long-waiting live instance never add up (#3724
+/// review).
+const SWEEP_SETTLE_STRIKES: i64 = 60;
+
+/// #3707: the `sweep_retired` marker of a row whose sweep retirement is
+/// settled (evictable, no longer restorable by an activation) but whose
+/// terminal state is still inferred, not engine-confirmed. Positive values
+/// count absent sweeps of a still-restorable retirement; `0` means the state
+/// is authoritative.
+const SWEEP_SETTLED: i64 = -1;
+
+/// #3707: selects the still-restorable sweep retirements. SQLite does not
+/// infer the partial index's `sweep_retired != 0` predicate from
+/// `sweep_retired > 0`, so the query restates it and names the index; a full
+/// scan of retained terminal rows under the projection write gate would grow
+/// with retention (#3724 review).
+fn sweep_retired_pending_sql() -> String {
+    format!(
+        "SELECT key, sweep_retired FROM process_instances \
+         INDEXED BY idx_process_instances_sweep_retired \
+         WHERE sweep_retired != 0 AND sweep_retired > 0 AND {}",
+        terminal_state_predicate("state")
+    )
+}
+
+/// #3707: counts one more absent observation on every terminal row a previous
+/// orphan sweep retired whose key is still absent from the engine's `live`
+/// set, and settles those that reach [`SWEEP_SETTLE_STRIKES`], making them
+/// authoritatively settled (and so evictable) like an engine terminal.
+///
+/// With `scope = Some(partitions)`, only rows whose key belongs to one of
+/// those partitions are judged (#3723): a partition whose live set was not
+/// collected contributes nothing to `live`, so its rows prove nothing.
+fn settle_absent_sweep_retired(
+    tx: &rusqlite::Transaction,
+    live: &std::collections::BTreeSet<Key>,
+    scope: Option<&std::collections::BTreeSet<u64>>,
+) -> rusqlite::Result<()> {
+    let retired: Vec<(i64, i64)> = {
+        let mut stmt = tx.prepare(&sweep_retired_pending_sql())?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
+        rows.collect::<rusqlite::Result<Vec<(i64, i64)>>>()?
+    };
+    for (k, strikes) in retired {
+        if scope.is_some_and(|scope| !scope.contains(&partition_of(k as Key))) {
+            continue;
+        }
+        if live.contains(&(k as Key)) {
+            if strikes > 1 {
+                tx.cexecute(
+                    "UPDATE process_instances SET sweep_retired = 1 WHERE key = ?1 AND sweep_retired > 0",
+                    params![k],
+                )?;
+            }
+            continue;
+        }
+        let next = strikes.saturating_add(1);
+        if next < SWEEP_SETTLE_STRIKES {
+            tx.cexecute(
+                "UPDATE process_instances SET sweep_retired = ?2 WHERE key = ?1 AND sweep_retired > 0",
+                params![k, next],
+            )?;
+            continue;
+        }
+        // Settled, but the terminal state is still only inferred: keep that
+        // provenance (`SWEEP_SETTLED`) so a later authoritative termination
+        // can still correct the inferred `Completed` (#3707 review).
+        tx.cexecute(
+            "UPDATE process_instances SET sweep_retired = ?2 WHERE key = ?1 AND sweep_retired > 0",
+            params![k, SWEEP_SETTLED],
+        )?;
+        // Incident provenance (`sweep_resolved`) is kept too: settlement is
+        // still inferred, and the boot repair can restore a settled row whose
+        // key is live, which must reopen its outstanding incidents (#3724
+        // review). Only an authoritative terminal or eviction settles them.
+    }
+    Ok(())
+}
+
+/// #3707: an authoritative terminal state settles the sweep's inferred
+/// incident closures, so they are never reopened by a replayed activation.
+fn settle_sweep_resolved_incidents(
+    tx: &rusqlite::Transaction,
+    instance_key: i64,
+) -> rusqlite::Result<()> {
+    tx.cexecute(
+        "UPDATE incidents SET sweep_resolved = 0 WHERE instance_key = ?1 AND sweep_resolved = 1",
+        params![instance_key],
+    )?;
+    Ok(())
+}
+
 fn instance_state_from(code: i64) -> ProcessInstanceState {
     match code {
         1 => ProcessInstanceState::Completed,
@@ -3270,7 +3727,7 @@ fn instance_state_from(code: i64) -> ProcessInstanceState {
     }
 }
 
-const fn job_state_code(s: JobState) -> i64 {
+pub(crate) const fn job_state_code(s: JobState) -> i64 {
     match s {
         JobState::Created => 0,
         JobState::Activated => 1,
@@ -3346,10 +3803,46 @@ fn element_instance_state_from(code: i64) -> ElementInstanceState {
 /// milliseconds) are identical, so the projection code above is unchanged.
 #[cfg(not(target_arch = "wasm32"))]
 fn now_ms() -> u64 {
+    #[cfg(any(test, feature = "test-clock"))]
+    if let Some(fixed) = test_clock::fixed() {
+        return fixed;
+    }
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// Test-only observation-time override for [`now_ms`] (#2960 review): pins
+/// the batch clock per thread so fallback-instant tests assert exact values
+/// instead of wall-clock windows (which a backwards clock step breaks).
+#[cfg(all(any(test, feature = "test-clock"), not(target_arch = "wasm32")))]
+mod test_clock {
+    use std::cell::Cell;
+
+    thread_local! {
+        static FIXED: Cell<Option<u64>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn fixed() -> Option<u64> {
+        FIXED.with(Cell::get)
+    }
+
+    /// Sets (or clears, with `None`) this thread's projection clock.
+    pub(crate) fn set(at: Option<u64>) {
+        FIXED.with(|c| c.set(at));
+    }
+}
+
+/// Pins (or, with `None`, releases) the calling thread's projection clock.
+///
+/// Only with the off-by-default `test-clock` feature, for cross-crate tests
+/// that compare two independently projected stores (engine-wasm's search
+/// parity suite): end dates are stamped at projection time, so two stores
+/// built a few milliseconds apart would otherwise disagree (#3708).
+#[cfg(all(feature = "test-clock", not(target_arch = "wasm32")))]
+pub fn set_test_projection_clock(at: Option<u64>) {
+    test_clock::set(at);
 }
 
 /// `wasm32-unknown-unknown` has no platform clock — `std::time::SystemTime::now()`
@@ -3375,6 +3868,14 @@ fn now_ms() -> u64 {
 /// so the live projection and a snapshot reseed (`Job::terminal_end`,
 /// `UserTask::terminal_at`) derive `endTime` / `completionDate` identically,
 /// and every projection of the same log agrees (never its own wall clock).
+/// Whether a process instance has ended, so its row carries `end_date_ms`.
+fn is_terminal_instance(state: ProcessInstanceState) -> bool {
+    matches!(
+        state,
+        ProcessInstanceState::Completed | ProcessInstanceState::Terminated
+    )
+}
+
 fn terminal_instant(event_at: u64, now_ms: u64) -> u64 {
     if event_at != 0 { event_at } else { now_ms }
 }
@@ -3533,6 +4034,10 @@ pub struct ProcessInstanceRow {
     /// `Suspended` state from its presence, and the gateway's `suspendedDate`
     /// result field is read straight from it.
     pub suspended_date_ms: Option<u64>,
+    /// Epoch-milliseconds instant at which this instance reached a terminal
+    /// state (`Completed` / `Terminated`), or `None` while it is running. The
+    /// gateway's `endDate` result field, filter and sort read it (#3708).
+    pub end_date_ms: Option<u64>,
 }
 
 /// Resolves the `rootProcessInstanceKey` for `key` (C8 parity, issue #977) by
@@ -4470,18 +4975,33 @@ fn decode_archive_record_v1(
         .get("instanceKey")
         .and_then(serde_json::Value::as_u64)
         .ok_or(ArchiveDecodeError::Invalid("instanceKey"))?;
-    let tables = match obj.remove("tables") {
+    let mut tables = match obj.remove("tables") {
         Some(serde_json::Value::Object(t)) => t,
         _ => return Err(ArchiveDecodeError::Invalid("tables")),
     };
     if !tables.values().all(serde_json::Value::is_array) {
         return Err(ArchiveDecodeError::Invalid("tables"));
     }
+    normalize_pre_v45_instance_rows(&mut tables);
     Ok(ArchivedInstance {
         format: 1,
         instance_key,
         tables,
     })
+}
+
+/// Records archived before v45 (#3708) have `process_instances` rows without
+/// `end_date_ms`. That column alone is backfilled as `null`; every other
+/// required column stays strictly validated by `decode_rows`.
+fn normalize_pre_v45_instance_rows(tables: &mut serde_json::Map<String, serde_json::Value>) {
+    let Some(serde_json::Value::Array(rows)) = tables.get_mut("process_instances") else {
+        return;
+    };
+    for row in rows {
+        if let serde_json::Value::Object(obj) = row {
+            obj.entry("end_date_ms").or_insert(serde_json::Value::Null);
+        }
+    }
 }
 
 /// Column list for `variables` selects, in the order `map_variable` reads.
@@ -4802,7 +5322,7 @@ fn prune_oldest_terminal_gated(
     }
     let select = format!(
         "SELECT key FROM process_instances WHERE {} ORDER BY key ASC LIMIT ?1",
-        terminal_state_predicate("state")
+        evictable_terminal_predicate("state")
     );
     // #2291: the terminal-archive re-capture runs under the SAME write-lock
     // critical section as the eviction that relies on it, so no exporter write
@@ -4861,7 +5381,7 @@ fn prune_oldest_terminal_gated(
         let mut ins = tx.prepare(&format!(
             "INSERT INTO _evict(key) SELECT key FROM process_instances \
              WHERE key = ?1 AND {}",
-            terminal_state_predicate("state")
+            evictable_terminal_predicate("state")
         ))?;
         for (k, digest) in keys.iter().zip(&digests) {
             if archive_line_digest(&archive_line_for_instance(&tx, *k)?) == *digest {
@@ -4969,6 +5489,15 @@ fn prune_oldest_terminal(
     )
 }
 
+/// Backs `POST /v2/process-definitions/search`: every deployed version with
+/// its `is_latest` flag. The window's `PARTITION BY process_id` is served in
+/// order by `idx_process_definitions_id_version` (no temp sort), pinned by
+/// `process_definitions_search_plan_uses_the_id_version_index` (#3822).
+const PROCESS_DEFINITIONS_SEARCH_SQL: &str = "SELECT key, process_id, version, name, \
+     (version = MAX(version) OVER (PARTITION BY process_id)) AS is_latest, \
+     suspended \
+     FROM process_definitions";
+
 /// The read model. Wraps a single SQLite connection behind a mutex: SQLite
 /// serializes writes anyway, and this keeps the projection (exporter thread) and
 /// the queries (request handlers) on one shared database — including for the
@@ -4976,7 +5505,22 @@ fn prune_oldest_terminal(
 /// data. The mutex is independent of the engine lock, so reads never contend
 /// with engine writes.
 pub struct ReadStore {
-    conn: Mutex<Connection>,
+    /// Lazily opened read-only connection a file-backed shard's agent-instance
+    /// search reads through (#3398), so a large candidate scan never holds
+    /// `conn` and unrelated request handlers never queue behind it (WAL lets
+    /// it read concurrently with the exporter). `None` until first use; an
+    /// in-memory store has no path and reads through `conn`.
+    ///
+    /// Declared before `conn` on purpose: fields drop in declaration order,
+    /// so this reader closes first and `conn`, the last connection, can
+    /// checkpoint and remove the `-wal`/`-shm` files on a clean shutdown.
+    search_conn: Mutex<Option<Connection>>,
+    /// Pool of read-only WAL connections backing
+    /// [`Self::with_read_conn`](crate::query::conn) (ADR 0073), so query-layer
+    /// searches never hold `conn`. `None` for an in-memory store, which reads
+    /// through `conn`. Declared before `conn` so its readers close first.
+    pub(crate) read_pool: Option<crate::query::conn::ReadPool>,
+    pub(crate) conn: Mutex<Connection>,
     /// In-process write-coordination lock shared by the two independent SQLite
     /// writers on this shard's WAL file: the exporter (`export`, on `conn`) and
     /// the decoupled adaptive pruner (`adaptive_prune_once`, on the separate
@@ -4990,6 +5534,15 @@ pub struct ReadStore {
     /// acquires it per delete chunk) that neither side is starved; reads
     /// (`page_stats`, request-handler queries) never take it.
     write_lock: Mutex<()>,
+    /// Engine deletions whose reconcile boot catch-up deferred (#3448): the
+    /// boot tail was handed to the exporting-phase gate, so the suffix the
+    /// engine state reflects has not replayed yet. Applied by
+    /// [`Self::reconcile_deferred_engine_deletions`] once it has.
+    deferred_deletions: Mutex<Option<Vec<(Key, nanobpmn_engine_core::DeletedResourceKind)>>>,
+    /// The history archive this process reads and appends to (#3051), as
+    /// bound by [`Self::bind_instance_history_deletion_coverage_archive`];
+    /// `None` until bound.
+    coverage_archive: Mutex<Option<u64>>,
     /// Last active-instance count read under `conn` (#2836). Republished after
     /// every export commit and every blocking count, so `GET /metrics` can
     /// report it via [`Self::active_instance_count_nonblocking`] without
@@ -5012,6 +5565,11 @@ pub struct ReadStore {
     /// model. See [`ReadStore::archive_terminal_instances`] /
     /// [`ReadStore::replay_terminal_archive`].
     archive_path: Option<PathBuf>,
+    /// The database file SQLite resolved for `conn` at open (#3398), or
+    /// `None` for an in-memory database (`:memory:`, `file::memory:` URIs, or
+    /// no path), which SQLite reports with an empty file name. Captured once
+    /// so opening the search connection never takes the shared `conn` mutex.
+    search_file: Option<String>,
 }
 
 /// Result of projecting a batch of events into the read model.
@@ -5025,6 +5583,20 @@ pub struct ExportOutcome {
     /// transitions (never raw event occurrences), re-delivered create/terminal
     /// events contribute zero, so the gauge cannot drift under idempotent replay.
     pub inflight_delta: i64,
+}
+
+/// The file the dedicated agent-search connection may reopen (#3398), or
+/// `None` when searches must read through the shared connection: an
+/// in-memory database (SQLite reports an empty file name), or a `file:` URI
+/// path. A URI can carry open options (`vfs=`, `mode=`, `nolock=`, ...) that
+/// the resolved file name drops, so reopening it could bypass the writer's
+/// locking and lose the consistent-snapshot guarantee.
+fn search_file_for(path: Option<&Path>, resolved: Option<&str>) -> Option<String> {
+    let configured = path?;
+    if configured.to_string_lossy().starts_with("file:") {
+        return None;
+    }
+    resolved.filter(|file| !file.is_empty()).map(str::to_owned)
 }
 
 impl ReadStore {
@@ -5059,6 +5631,7 @@ impl ReadStore {
     /// migrations and is never destructively wiped) and its path is retained.
     fn open_inner(path: Option<&Path>, with_archive: bool) -> rusqlite::Result<Self> {
         let conn = backend::open_connection(path)?;
+        let search_file = search_file_for(path, conn.path());
         let archive_path = match (with_archive, path) {
             (true, Some(p)) => {
                 let ap = Self::terminal_archive_path(p);
@@ -5072,9 +5645,16 @@ impl ReadStore {
         let store = Self {
             conn: Mutex::new(conn),
             write_lock: Mutex::new(()),
+            deferred_deletions: Mutex::new(None),
+            coverage_archive: Mutex::new(None),
             active_count_snapshot: std::sync::atomic::AtomicUsize::new(0),
             path: path.map(|p| p.to_path_buf()),
             archive_path,
+            search_conn: Mutex::new(None),
+            read_pool: search_file.clone().map(|file| {
+                crate::query::conn::ReadPool::new(file, crate::query::conn::read_pool_size())
+            }),
+            search_file,
         };
         store.ensure_schema()?;
         // A persistent store whose schema already matched is opened without any
@@ -5085,10 +5665,17 @@ impl ReadStore {
         if path.is_some() {
             store.check_writable()?;
         }
+        // ADR 0073: each search family's declared indexes, applied idempotently
+        // (outside SCHEMA and the migration list, so families never edit them).
+        {
+            let conn = store.conn.lock().unwrap_or_else(|e| e.into_inner());
+            crate::query::resources::apply_indexes(&conn)?;
+        }
         // One-time capture of any terminal history that predates the archive, so
         // it is durable from the first boot of this fix (issue #831).
         if with_archive && path.is_some() {
             store.backfill_terminal_archive();
+            store.backfill_fail_entries_from_archive();
             // #1948: finish any archive retraction a crash left queued.
             let conn = store.conn.lock().unwrap_or_else(|e| e.into_inner());
             if let Err(e) = drain_archive_retractions(&conn, store.archive_path.as_deref()) {
@@ -5206,6 +5793,51 @@ impl ReadStore {
         Ok(())
     }
 
+    /// Enriches `FAIL` audit entries from the terminal archive's owner and
+    /// instance rows once, after a migration across
+    /// [`AUDIT_FAIL_ENRICH_SCHEMA_VERSION`] flagged it (#3080). A failure
+    /// keeps the flag, so the next open retries.
+    fn backfill_fail_entries_from_archive(&self) {
+        let Some(archive) = self.archive_path.as_deref() else {
+            return;
+        };
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let pending = conn
+            .query_row(
+                "SELECT v FROM meta WHERE k = ?1",
+                params![AUDIT_FAIL_ARCHIVE_BACKFILL_KEY],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .is_some_and(|v| v != 0);
+        if !pending {
+            return;
+        }
+        let res = (|| -> rusqlite::Result<()> {
+            if archive.exists() {
+                attach_archive(&conn, archive)?;
+                let r = audit::backfill_all_fail_entries_from(&conn, "terminal_archive");
+                let _ = conn.execute_batch("DETACH DATABASE terminal_archive");
+                r?;
+            }
+            conn.execute(
+                "DELETE FROM meta WHERE k = ?1",
+                params![AUDIT_FAIL_ARCHIVE_BACKFILL_KEY],
+            )?;
+            Ok(())
+        })();
+        if let Err(e) = res {
+            tracing::warn!(
+                error = %e,
+                "failed to enrich FAIL audit entries from the terminal archive (#3080); \
+                 retried at the next open"
+            );
+        }
+    }
+
     fn ensure_schema(&self) -> rusqlite::Result<()> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         Self::ensure_schema_on(&conn)
@@ -5269,12 +5901,14 @@ impl ReadStore {
             && let Some(from) = instance_history_deletion_coverage_from(conn)?
         {
             let b = instance_history_deletion_boundary(conn)?;
-            if let Some(nb) = legacy_boundary_upgrade(from, b)
+            let archive = instance_history_deletion_archive(conn)?;
+            if let Some(nb) = legacy_boundary_upgrade(from, b, archive)
                 && Some(nb) != b
             {
                 set_instance_history_deletion_boundary(conn, nb)?;
             }
         }
+        normalize_legacy_incident_timestamps(conn)?;
         if stored_version == Some(SCHEMA_VERSION) {
             return Ok(());
         }
@@ -5285,6 +5919,14 @@ impl ReadStore {
         // below-floor recovery then reprojects live instances from the engine
         // snapshot. Additive evolution (the common case) never reaches this.
         if let Err(migrate_err) = reconcile_to_schema(conn) {
+            // A resource failure (disk/page quota full, I/O error, out of
+            // memory, lock contention) says nothing about schema
+            // compatibility. Rebuilding then could succeed on emptied tables
+            // and reset `exported_position`, losing history the compacted
+            // journal cannot replay: surface the error instead (#3398).
+            if is_resource_error(&migrate_err) {
+                return Err(migrate_err);
+            }
             tracing::warn!(
                 error = %migrate_err,
                 "read-model schema could not be additively migrated to the current \
@@ -5454,6 +6096,28 @@ impl ReadStore {
                 params![SEQUENCE_FLOWS_BACKFILL_KEY],
             )?;
         }
+        // #3080: enrich FAIL entries whose owner was exported before this
+        // version; its creation event is below the warm cursor.
+        if stored_version.is_none_or(|v| v < PROCESS_INSTANCE_END_DATE_SCHEMA_VERSION) {
+            conn.execute(
+                "UPDATE process_instances SET end_date_ms = MAX(start_date_ms, COALESCE( \
+                 (SELECT MAX(end_date_ms) FROM element_instances e \
+                  WHERE e.instance_key = process_instances.key), \
+                 start_date_ms)) \
+                 WHERE state IN (?1, ?2) AND end_date_ms IS NULL",
+                params![
+                    instance_state_code(ProcessInstanceState::Completed),
+                    instance_state_code(ProcessInstanceState::Terminated)
+                ],
+            )?;
+        }
+        if stored_version.is_none_or(|v| v < AUDIT_FAIL_ENRICH_SCHEMA_VERSION) {
+            audit::backfill_all_fail_entries(conn)?;
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (k, v) VALUES (?1, 1)",
+                params![AUDIT_FAIL_ARCHIVE_BACKFILL_KEY],
+            )?;
+        }
         let new_version = stored_version.map_or(SCHEMA_VERSION, |v| v.max(SCHEMA_VERSION));
         conn.execute(
             "INSERT INTO meta (k, v) VALUES ('schema_version', ?1) \
@@ -5484,6 +6148,217 @@ impl ReadStore {
             )
             .unwrap_or(0);
         v.max(0) as usize
+    }
+
+    /// The exporting phase this shard's exporter last recorded (#3276), and
+    /// the compaction hold that came with it: `(phase, hold)`. Persisted in
+    /// `meta` beside `exported_position`, so a restart resumes in the same
+    /// phase and keeps holding compaction at the same position. A shard that
+    /// never recorded one is `(Exporting, None)`.
+    ///
+    /// Fails closed: a read error is never mistaken for "no setting" (that
+    /// would restart an already-paused shard unpaused). It is retried a few
+    /// times, then reported as `(Paused, Some(0))` — export held and
+    /// compaction pinned — with an error log, until the read succeeds.
+    pub fn exporting_state(&self) -> (nanobpmn_engine_core::ExportingPhase, Option<u64>) {
+        const ATTEMPTS: u32 = 5;
+        let mut attempt = 0;
+        loop {
+            match self.try_exporting_state() {
+                Ok(state) => return state,
+                Err(e) => {
+                    attempt += 1;
+                    if attempt >= ATTEMPTS {
+                        tracing::error!(
+                            error = %e,
+                            "reading the exporting phase failed; failing closed (paused, compaction held)"
+                        );
+                        return (nanobpmn_engine_core::ExportingPhase::Paused, Some(0));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10 * u64::from(attempt)));
+                }
+            }
+        }
+    }
+
+    /// [`ReadStore::exporting_state`] without the fail-closed fallback: a
+    /// missing setting is `(Exporting, None)`, a read error is `Err`.
+    pub fn try_exporting_state(
+        &self,
+    ) -> rusqlite::Result<(nanobpmn_engine_core::ExportingPhase, Option<u64>)> {
+        let r = self.try_exporting_record()?;
+        Ok((r.phase, r.hold))
+    }
+
+    /// The full recorded exporting state (#3971): phase, hold and the request
+    /// revision that set the phase (0 when never recorded or written by a
+    /// pre-#3971 build).
+    pub fn try_exporting_record(&self) -> rusqlite::Result<nanobpmn_engine_core::RecordedPhase> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Self::read_exporting_record(&conn)
+    }
+
+    fn read_exporting_record(
+        conn: &rusqlite::Connection,
+    ) -> rusqlite::Result<nanobpmn_engine_core::RecordedPhase> {
+        use nanobpmn_engine_core::ExportingPhase;
+        let get = |k: &str| -> rusqlite::Result<Option<i64>> {
+            conn.query_row("SELECT v FROM meta WHERE k = ?1", params![k], |r| r.get(0))
+                .optional()
+        };
+        let phase = match get("exporting_phase")? {
+            None | Some(0) => ExportingPhase::Exporting,
+            Some(1) => ExportingPhase::Paused,
+            Some(2) => ExportingPhase::SoftPaused,
+            Some(other) => {
+                return Err(rusqlite::Error::IntegralValueOutOfRange(0, other));
+            }
+        };
+        let hold = get("exporting_hold")?.map(|v| v.max(0) as u64);
+        let revision = get("exporting_revision")?.map_or(0, |v| v.max(0) as u64);
+        Ok(nanobpmn_engine_core::RecordedPhase {
+            phase,
+            revision,
+            hold,
+        })
+    }
+
+    /// Records the exporting phase, compaction hold and phase revision
+    /// unconditionally (#3276, #3971); see [`ReadStore::exporting_state`].
+    /// `hold: None` lifts the hold. Only for a store whose recorded state was
+    /// just reset (a reprojection); every other writer goes through
+    /// [`ReadStore::record_exporting_phase_at_cursor`], which rejects stale
+    /// changes.
+    pub fn record_exporting_state(
+        &self,
+        phase: nanobpmn_engine_core::ExportingPhase,
+        hold: Option<u64>,
+        revision: u64,
+    ) -> rusqlite::Result<()> {
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        Self::write_exporting_state_tx(
+            &tx,
+            nanobpmn_engine_core::RecordedPhase {
+                phase,
+                revision,
+                hold,
+            },
+        )?;
+        tx.commit()
+    }
+
+    /// Writes the exporting phase, hold and revision rows of `meta` (#3276,
+    /// #3971): the single encoding shared by every writer.
+    fn write_exporting_state_tx(
+        tx: &rusqlite::Transaction<'_>,
+        record: nanobpmn_engine_core::RecordedPhase,
+    ) -> rusqlite::Result<()> {
+        use nanobpmn_engine_core::ExportingPhase;
+        let code: i64 = match record.phase {
+            ExportingPhase::Exporting => 0,
+            ExportingPhase::Paused => 1,
+            ExportingPhase::SoftPaused => 2,
+        };
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (k, v) VALUES ('exporting_phase', ?1)",
+            params![code],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (k, v) VALUES ('exporting_revision', ?1)",
+            params![i64::try_from(record.revision).unwrap_or(i64::MAX)],
+        )?;
+        match record.hold {
+            Some(h) => tx.execute(
+                "INSERT OR REPLACE INTO meta (k, v) VALUES ('exporting_hold', ?1)",
+                params![i64::try_from(h).unwrap_or(i64::MAX)],
+            )?,
+            None => tx.execute("DELETE FROM meta WHERE k = 'exporting_hold'", [])?,
+        };
+        Ok(())
+    }
+
+    /// Enters `phase`, set by request `revision` (#3276, #3430, #3971):
+    /// decides the new record from the recorded one and `exported_position`
+    /// ([`nanobpmn_engine_core::record_exporting_phase`]) and writes it, in ONE
+    /// transaction under the write lock that [`ReadStore::advance_exported`]
+    /// also takes. The hold is therefore installed atomically with the cursor
+    /// read it is computed from: no ack can advance the cursor (and let a
+    /// compaction pass it) between the read and the write, so a pause never
+    /// records a hold below what compaction already used. A change older than
+    /// the recorded one (a stale adoption marker or a replayed resume, #3971)
+    /// leaves the record untouched. Returns the hold in effect afterwards.
+    pub fn record_exporting_phase_at_cursor(
+        &self,
+        phase: nanobpmn_engine_core::ExportingPhase,
+        revision: u64,
+    ) -> rusqlite::Result<Option<u64>> {
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        let recorded = Self::read_exporting_record(&tx)?;
+        let exported: Option<i64> = tx
+            .query_row(
+                "SELECT v FROM meta WHERE k = 'exported_position'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match nanobpmn_engine_core::record_exporting_phase(
+            recorded,
+            phase,
+            revision,
+            exported.unwrap_or(0).max(0) as u64,
+        ) {
+            nanobpmn_engine_core::PhaseRecord::Stale => {
+                tracing::info!(
+                    ?phase,
+                    revision,
+                    recorded_revision = recorded.revision,
+                    "ignoring a stale exporting-phase change (#3971)"
+                );
+                Ok(recorded.hold)
+            }
+            nanobpmn_engine_core::PhaseRecord::Apply(next) => {
+                Self::write_exporting_state_tx(&tx, next)?;
+                tx.commit()?;
+                Ok(next.hold)
+            }
+        }
+    }
+
+    /// Reconstructs the revision of a legacy (pre-#3971, revision 0) recorded
+    /// pause from the recovered engine state's `engine_phase` and
+    /// `engine_revision`, per [`nanobpmn_engine_core::adopt_exporting_engine_revision`].
+    /// Called at boot before the tail replays or any adoption marker is
+    /// restored, so every replayed change is ordered against the pause and a
+    /// stale older pause/resume cycle cannot move its hold (#3971). Returns
+    /// the record in effect afterwards.
+    pub fn adopt_engine_exporting_revision(
+        &self,
+        engine_phase: nanobpmn_engine_core::ExportingPhase,
+        engine_revision: u64,
+    ) -> rusqlite::Result<nanobpmn_engine_core::RecordedPhase> {
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        let recorded = Self::read_exporting_record(&tx)?;
+        let next = nanobpmn_engine_core::adopt_exporting_engine_revision(
+            recorded,
+            engine_phase,
+            engine_revision,
+        );
+        if next != recorded {
+            tracing::info!(
+                ?engine_phase,
+                engine_revision,
+                "adopted the recovered engine revision for a legacy exporting pause (#3971)"
+            );
+            Self::write_exporting_state_tx(&tx, next)?;
+            tx.commit()?;
+        }
+        Ok(next)
     }
 
     /// Advances `exported_position` by `n` events **without** projecting them
@@ -5594,13 +6469,34 @@ impl ReadStore {
         rebuild_schema_preserving_retractions(&conn, RebuildKeep::ReseedState)
     }
 
-    /// Projects a batch of consecutive journal `events` into the store in one
-    /// transaction and advances `exported_position` by `events.len()`. Returns
-    /// the keys of instances that completed in this batch, so the caller can
-    /// evict them from hot engine state. Projection is idempotent, so replaying
-    /// an overlapping prefix is safe. Takes event references so a caller batching
-    /// several `Arc<Vec<Event>>` can project them without deep-copying payloads.
+    /// Projects a batch of consecutive journal `events` appended at the current
+    /// cursor: [`Self::export_at`] with no known journal position. Use it only
+    /// where the batch is known to continue the cursor (a rebuild from cursor
+    /// 0, tests); a caller that may re-ship an overlapping prefix must pass the
+    /// batch's position to [`Self::export_at`].
     pub fn export(&self, events: &[&Event]) -> rusqlite::Result<ExportOutcome> {
+        self.export_at(None, events)
+    }
+
+    /// Projects a batch of consecutive journal `events` into the store in one
+    /// transaction and advances `exported_position` past them. `base` is the
+    /// absolute journal position before the first event (`events[0]` sits at
+    /// `base + 1`), or `None` when the caller does not know it, in which case
+    /// the batch continues the cursor.
+    ///
+    /// #3611: with a `base`, the events at or below the stored cursor (an
+    /// overlapping prefix re-shipped after a restart or reseed) are skipped,
+    /// and every other event is projected at its own journal position, so a
+    /// replayed `SignalOutputStaged` chunk is fenced as the replay it is and
+    /// the chunks a newer generation already staged survive. Returns the keys
+    /// of instances that completed in this batch, so the caller can evict them
+    /// from hot engine state. Takes event references so a caller batching
+    /// several `Arc<Vec<Event>>` can project them without deep-copying payloads.
+    pub fn export_at(
+        &self,
+        base: Option<u64>,
+        events: &[&Event],
+    ) -> rusqlite::Result<ExportOutcome> {
         // Serialize against the adaptive pruner's separate connection in-process
         // (see `write_lock`) so the two WAL writers never race SQLite's lock and
         // trip `database is locked`; this is a cheap uncontended lock on the
@@ -5627,7 +6523,7 @@ impl ReadStore {
             _ => false,
         };
         let enqueue = self.archive_path.is_some();
-        let result = Self::export_in(&mut conn, events, archived, enqueue);
+        let result = Self::export_in(&mut conn, base, events, archived, enqueue);
         if archived {
             let _ = conn.execute_batch("DETACH DATABASE terminal_archive");
         }
@@ -5691,6 +6587,7 @@ impl ReadStore {
     /// archive-retraction outbox — inside the same transaction (#1948).
     fn export_in(
         conn: &mut Connection,
+        base_hint: Option<u64>,
         events: &[&Event],
         archived: bool,
         enqueue: bool,
@@ -5710,6 +6607,20 @@ impl ReadStore {
             )
             .optional()?
             .unwrap_or(0);
+        // #3611: skip the prefix the cursor already covers, so a re-shipped
+        // overlap neither re-projects at a wrong position nor moves the cursor.
+        let window = export_window::export_window(base.max(0) as u64, base_hint, events.len());
+        if window.gap {
+            tracing::warn!(
+                cursor = base,
+                batch_base = base_hint.unwrap_or_default(),
+                events = events.len(),
+                "read-model export batch starts beyond the cursor; appending it \
+                 at the cursor so no event is dropped (#3611)"
+            );
+        }
+        let events = events.get(window.skip..).unwrap_or(&[]);
+        let base = window.from as i64;
         // #2478 review: a deletion is resolved chronologically — keys and
         // activations evaluated LATER in this batch are never retracted by it
         // (a re-export would otherwise resolve an archived later evaluation
@@ -5769,15 +6680,16 @@ impl ReadStore {
                 let pairs: Vec<(Key, Key)> = keys.into_iter().map(|k| (*instance_key, k)).collect();
                 enqueue_archive_decision_retractions(&tx, &pairs)?;
             }
+            // Collect only GENUINE terminal transitions for archive capture and
+            // hot-state eviction; a re-delivered terminal (row already terminal)
+            // was already evicted. Probed from the row state, not the gauge
+            // delta: a snapshot-seeded `Terminating` row ends without moving the
+            // gauge (#3708).
+            let terminal = terminal_transition_key(&tx, event)?;
             let d = project(&tx, event, position, now)?;
             inflight_delta += d;
-            // Collect only GENUINE terminal transitions (d < 0) for hot-state
-            // eviction; a re-delivered terminal (d == 0) was already evicted.
-            if d < 0
-                && let Event::ProcessInstanceCompleted { instance_key }
-                | Event::ProcessInstanceTerminated { instance_key } = event
-            {
-                terminal_keys.push(*instance_key);
+            if let Some(k) = terminal {
+                terminal_keys.push(k);
             }
         }
         tx.cexecute(
@@ -6118,6 +7030,25 @@ impl ReadStore {
                 ),
                 [],
             )?;
+            // #3708: a terminal instance retained in the snapshot was seeded
+            // with the recovery time as its end date, so the IGNORE above kept
+            // that fallback over the archive's recorded end date. The archived
+            // end date is the observed one: prefer it for rows that are terminal
+            // in both copies.
+            if pi_cols.split(',').any(|c| c.trim() == "\"end_date_ms\"") {
+                conn.execute(
+                    "UPDATE main.process_instances SET end_date_ms = a.end_date_ms \
+                     FROM terminal_archive.process_instances a \
+                     WHERE main.process_instances.key = a.key \
+                       AND a.end_date_ms IS NOT NULL \
+                       AND main.process_instances.state IN (?1, ?2) \
+                       AND a.state IN (?1, ?2)",
+                    rusqlite::params![
+                        instance_state_code(ProcessInstanceState::Completed),
+                        instance_state_code(ProcessInstanceState::Terminated),
+                    ],
+                )?;
+            }
             for table in TERMINAL_ARCHIVE_DEP_TABLES {
                 let cols = shared_column_list(&conn, "terminal_archive", "main", table)?;
                 conn.execute(
@@ -6235,6 +7166,71 @@ impl ReadStore {
         &self,
         state: &nanobpmn_engine_core::State,
     ) -> rusqlite::Result<bool> {
+        let deleted: Vec<_> = state
+            .deleted_resources
+            .iter()
+            .map(|(k, kind)| (*k, *kind))
+            .collect();
+        self.reconcile_deletions(&deleted)
+    }
+
+    /// Defers [`Self::reconcile_engine_deletions`] for `state` (#3448): boot
+    /// catch-up handed the tail `state` reflects to the exporting-phase gate,
+    /// which may hold a suffix of it behind a hard pause, so the reconcile
+    /// must wait until that whole tail (held suffix included) has replayed.
+    /// Snapshots the deletions now (later live commands must not leak in)
+    /// and only when a reconcile is pending. Returns whether one was deferred.
+    pub fn defer_engine_deletions(
+        &self,
+        state: &nanobpmn_engine_core::State,
+    ) -> rusqlite::Result<bool> {
+        let pending = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            conn.query_row(
+                "SELECT v FROM meta WHERE k = ?1",
+                params![DELETION_RECONCILE_KEY],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .is_some()
+        };
+        if !pending {
+            return Ok(false);
+        }
+        let deleted = state
+            .deleted_resources
+            .iter()
+            .map(|(k, kind)| (*k, *kind))
+            .collect();
+        *self
+            .deferred_deletions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(deleted);
+        Ok(true)
+    }
+
+    /// Applies the reconcile [`Self::defer_engine_deletions`] deferred, once
+    /// the whole boot tail has replayed (#3448). No-op returning `false` when
+    /// none is deferred. On error the deferral is kept, and the persisted
+    /// pending flag makes the next boot reconcile anyway.
+    pub fn reconcile_deferred_engine_deletions(&self) -> rusqlite::Result<bool> {
+        let mut slot = self
+            .deferred_deletions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(deleted) = slot.as_ref() else {
+            return Ok(false);
+        };
+        let done = self.reconcile_deletions(deleted)?;
+        *slot = None;
+        Ok(done)
+    }
+
+    /// The single implementation of the #2278 deletion reconcile.
+    fn reconcile_deletions(
+        &self,
+        deleted: &[(Key, nanobpmn_engine_core::DeletedResourceKind)],
+    ) -> rusqlite::Result<bool> {
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction()?;
@@ -6249,10 +7245,10 @@ impl ReadStore {
         if !pending {
             return Ok(false);
         }
-        for (key, kind) in &state.deleted_resources {
+        for (key, kind) in deleted {
             project_resource_deleted(&tx, *key, *kind)?;
         }
-        insert_deletion_tombstones(&tx, state)?;
+        insert_deletion_tombstones(&tx, deleted.iter().map(|(k, _)| *k))?;
         tx.execute(
             "DELETE FROM meta WHERE k = ?1",
             params![DELETION_RECONCILE_KEY],
@@ -6359,6 +7355,7 @@ impl ReadStore {
         // the instance's CURRENT identity; a row the migration log names
         // takes the identity it settled under instead, as replay would.
         rehome_logged_rows(&tx, state, &prov, &KnownRows::new())?;
+        audit::backfill_all_fail_entries(&tx)?;
         tx.commit()?;
         Ok(())
     }
@@ -6427,7 +7424,8 @@ impl ReadStore {
         for (key, kind) in &state.deleted_resources {
             project_resource_deleted(&tx, *key, *kind)?;
         }
-        insert_deletion_tombstones(&tx, state)?;
+        insert_deletion_tombstones(&tx, state.deleted_resources.keys().copied())?;
+        audit::backfill_all_fail_entries(&tx)?;
         // #3116: read the "after" count INSIDE the transaction. Read after the
         // commit, a failure there returned an error for a change that had
         // already landed, and the retry (whose "before" then already saw the
@@ -6455,6 +7453,7 @@ impl ReadStore {
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         stamp_job_positions_to_cursor(&conn)?;
+        stamp_staged_signal_fence_to_cursor(&conn)?;
         // The same floor for the open message waits (#2037) the reseed
         // materialised, so an at-or-below-cursor ack never re-points them.
         stamp_message_subscription_positions_to_cursor(&conn)
@@ -6513,7 +7512,7 @@ impl ReadStore {
                SELECT key FROM process_instances WHERE {} \
                ORDER BY key DESC LIMIT -1 OFFSET ?1 \
              ) ORDER BY key ASC LIMIT ?2",
-            terminal_state_predicate("state")
+            evictable_terminal_predicate("state")
         );
         // #2291: re-capture the candidates into the terminal archive before the
         // gated delete (outside the transaction: it ATTACHes).
@@ -6557,7 +7556,7 @@ impl ReadStore {
         // best-effort: a concurrent reader can hold it back, and that is fine —
         // the next sweep retries.
         if self.wal_len_bytes() >= read_wal_truncate_bytes() {
-            let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+            truncate_wal_fail_fast(&conn);
         }
         Ok(summary)
     }
@@ -6731,7 +7730,7 @@ impl ReadStore {
             return false;
         }
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+        truncate_wal_fail_fast(conn);
         true
     }
 
@@ -6870,14 +7869,24 @@ impl ReadStore {
         candidates: &[Key],
         live: &std::collections::BTreeSet<Key>,
     ) -> usize {
+        self.reconcile_orphaned_active_scoped(candidates, live, None)
+    }
+
+    /// [`Self::reconcile_orphaned_active`], with the settlement of earlier
+    /// sweep-retired rows limited to the `scope` partitions when given
+    /// (#3723): rows of a partition whose live set was not collected must not
+    /// accumulate absence strikes.
+    pub fn reconcile_orphaned_active_scoped(
+        &self,
+        candidates: &[Key],
+        live: &std::collections::BTreeSet<Key>,
+        scope: Option<&std::collections::BTreeSet<u64>>,
+    ) -> usize {
         let orphans: Vec<i64> = candidates
             .iter()
             .filter(|k| !live.contains(k))
             .map(|k| *k as i64)
             .collect();
-        if orphans.is_empty() {
-            return 0;
-        }
         // Lock order write lock → `conn` (#2921 review): never write on the
         // main connection outside the shared write gate.
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -6886,22 +7895,33 @@ impl ReadStore {
             Ok(t) => t,
             Err(_) => return 0,
         };
+        // #3707: count another absent observation on rows an EARLIER sweep
+        // retired, settling those absent for `SWEEP_SETTLE_STRIKES` sweeps. A
+        // genuine orphan's terminal event never reaches this projection, so
+        // without this its `sweep_retired` marker would never clear and
+        // retention could never reclaim it; the long grace keeps a slow but
+        // still-running instance restorable by its next activation. A row reactivated after `live` was captured is Active with
+        // the marker cleared, so the `state`/marker guard leaves it alone.
+        if settle_absent_sweep_retired(&tx, live, scope).is_err() {
+            return 0;
+        }
         let completed = instance_state_code(ProcessInstanceState::Completed);
         let resolved = incident_state_code(IncidentState::Resolved);
         let active_inc = incident_state_code(IncidentState::Active);
         let mut reconciled = 0usize;
         for k in &orphans {
             if let Ok(1) = tx.cexecute(
-                "UPDATE process_instances SET state = ?2, has_incident = 0 \
-                 WHERE key = ?1 AND state = 0",
-                params![*k, completed],
+                "UPDATE process_instances SET state = ?2, has_incident = 0, sweep_retired = 1, \
+                 end_date_ms = MAX(?3, start_date_ms) WHERE key = ?1 AND state = 0",
+                params![*k, completed, now_ms() as i64],
             ) {
                 reconciled += 1;
             }
             // Close any still-open incident so the reconciled instance does not
             // surface as having an open incident.
             let _ = tx.cexecute(
-                "UPDATE incidents SET state = ?2 WHERE instance_key = ?1 AND state = ?3",
+                "UPDATE incidents SET state = ?2, sweep_resolved = 1 \
+                 WHERE instance_key = ?1 AND state = ?3",
                 params![*k, resolved, active_inc],
             );
         }
@@ -6911,6 +7931,51 @@ impl ReadStore {
         // #2836: republish the scrape snapshot after retiring orphans.
         self.count_active_on(&conn);
         reconciled
+    }
+
+    /// #3707 upgrade repair: restores every `Completed` row whose key the
+    /// engine still holds live (`live` = hot ∪ cold keys, authoritative at
+    /// boot) back to `Active`. The engine evicts an instance the instant it
+    /// reaches a terminal state, so a live key's `Completed` row can only be
+    /// one the orphan sweep retired while it was still running, including
+    /// rows retired before `sweep_retired` existed (the additive migration
+    /// leaves those at 0). Historical completions are never touched: they
+    /// are absent from `live`. Returns the number of rows restored.
+    pub fn restore_live_completed(&self, live: &[Key]) -> usize {
+        self.try_restore_live_completed(live).unwrap_or(0)
+    }
+
+    /// [`Self::restore_live_completed`], but a storage failure (opening or
+    /// committing the transaction, a failed row update, or reopening a
+    /// sweep-resolved incident) is an `Err` rather than "restored nothing", so
+    /// a deferred repair can stay pending and retry (#3723). On `Err` the
+    /// transaction is rolled back: no row changed.
+    pub fn try_restore_live_completed(&self, live: &[Key]) -> rusqlite::Result<usize> {
+        if live.is_empty() {
+            return Ok(0);
+        }
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        let active = instance_state_code(ProcessInstanceState::Active);
+        let completed = instance_state_code(ProcessInstanceState::Completed);
+        let mut restored = 0usize;
+        for k in live {
+            let changed = tx.cexecute(
+                "UPDATE process_instances SET state = ?2, sweep_retired = 0, end_date_ms = NULL \
+                 WHERE key = ?1 AND state = ?3",
+                params![*k as i64, active, completed],
+            )?;
+            if changed == 1 {
+                restored += 1;
+                reopen_sweep_resolved_incidents(&tx, *k as i64)?;
+            }
+        }
+        tx.commit()?;
+        if restored > 0 {
+            self.count_active_on(&conn);
+        }
+        Ok(restored)
     }
 
     /// One page of process instances, newest first (`key DESC` — keys are
@@ -7370,6 +8435,21 @@ impl ReadStore {
             .or_corrupt("query process_instance")
     }
 
+    /// Keys of the live process instances whose parent is `parent` (its
+    /// call-activity children), read through `idx_process_instances_parent`.
+    /// One step of the wait-states search's `rootProcessInstanceKey` tree
+    /// walk (#3643), so a root-scoped search reads only that tree's rows.
+    pub fn child_process_instance_keys(&self, parent: Key) -> Vec<Key> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn
+            .prepare_cached(CHILD_PROCESS_INSTANCE_KEYS_SQL)
+            .or_corrupt("prepare child process_instances");
+        let rows = stmt
+            .query_map(params![parent as i64], |r| r.get::<_, i64>(0))
+            .or_corrupt("query child process_instances");
+        rows.map(|r| r.or_corrupt("decode row") as Key).collect()
+    }
+
     /// Keys of every live instance whose derived state is `Suspended`, in one
     /// query (the `isSuspended` user-task filter's bulk index, instead of one
     /// point lookup per owning instance). Rows decode through `map_instance`,
@@ -7421,6 +8501,11 @@ impl ReadStore {
         Ok(deletion_coverage_covers(
             instance_history_deletion_coverage_from(&conn)?,
             instance_history_deletion_boundary(&conn)?,
+            instance_history_deletion_archive(&conn)?,
+            *self
+                .coverage_archive
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
             archived_seq,
         ))
     }
@@ -7430,7 +8515,8 @@ impl ReadStore {
     /// archive manifest holds now. Only a pending boundary is set, so it is
     /// written once; any count observed after coverage started bounds every
     /// earlier entry, so the first observation is sound. Returns whether it
-    /// was recorded.
+    /// was recorded. The boundary is tagged with the archive this process is
+    /// bound to (#3051); an unbound process records nothing.
     pub fn record_instance_history_deletion_boundary(
         &self,
         manifest_entries: u64,
@@ -7444,15 +8530,82 @@ impl ReadStore {
         // main-connection writer, so this never contends with the pruner's
         // checkpoint while holding `conn`.
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let n = conn.execute(
+        let bound = *self
+            .coverage_archive
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // #3051 review: a boundary counted in no known archive would cover
+        // nothing, so leave it pending until the process is bound.
+        let Some(id) = bound else {
+            return Ok(false);
+        };
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        let n = tx.execute(
             "UPDATE meta SET v = ?2 WHERE k = ?1 AND v < 0",
             params![
                 INSTANCE_HISTORY_DELETION_BOUNDARY_KEY,
                 i64::try_from(manifest_entries).unwrap_or(i64::MAX)
             ],
         )?;
+        if n > 0 {
+            set_instance_history_deletion_archive(&tx, id)?;
+        }
+        tx.commit()?;
         Ok(n > 0)
+    }
+
+    /// Binds this process to the history archive identified by `archive_id`
+    /// (#3051): the archive cold reads and the archive writer use, whatever
+    /// the retention mode. Returns `false` when the deletion-coverage boundary
+    /// was counted in a different archive; coverage then fails closed
+    /// (nothing partial is covered) for as long as this binding holds,
+    /// because a manifest position means nothing in another archive.
+    pub fn bind_instance_history_deletion_coverage_archive(
+        &self,
+        archive_id: u64,
+    ) -> rusqlite::Result<bool> {
+        // #3051 review: the binding takes effect only once its provenance
+        // claim is durable. Unbind first and rebind only after the claim
+        // commits, so a failed claim (e.g. SQLITE_BUSY) leaves the store
+        // unbound: it reclaims no tombstones and leaves its boundary pending,
+        // instead of running bound to an archive the store never recorded.
+        // Lock order: write_lock -> conn -> coverage_archive, the order
+        // every other path takes (`try_instance_history_deletion_covers`
+        // holds `conn` while reading the binding), so a concurrent coverage
+        // lookup and a rebind cannot deadlock.
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slot = self
+            .coverage_archive
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *slot = None;
+        let tx = conn.transaction()?;
+        claim_instance_history_tombstone_archive(&tx, archive_id)?;
+        let matches = instance_history_deletion_archive(&tx)?.is_none_or(|m| m == archive_id);
+        tx.commit()?;
+        *slot = Some(archive_id);
+        Ok(matches)
+    }
+
+    /// Whether this store may reclaim instance-history tombstones (#3051
+    /// review): only when bound to an archive that is both the one the
+    /// tombstones were first bound against and the one the coverage boundary
+    /// was counted in (or none was counted yet). Unknown provenance fails
+    /// closed.
+    pub fn instance_history_tombstones_reclaimable(&self) -> rusqlite::Result<bool> {
+        let bound = *self
+            .coverage_archive
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(bound) = bound else {
+            return Ok(false);
+        };
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(!instance_history_tombstone_archive_mixed(&conn)?
+            && instance_history_tombstone_archive(&conn)? == Some(bound)
+            && instance_history_deletion_archive(&conn)?.is_none_or(|m| m == bound))
     }
 
     /// Whether this store still awaits its deletion-coverage boundary
@@ -7472,6 +8625,14 @@ impl ReadStore {
         min_age_ms: u64,
         retained: impl Fn(Key) -> bool,
     ) -> rusqlite::Result<usize> {
+        // #3051 review: tombstones are reclaimed against the archive the
+        // caller swept, which is the archive this process is bound to. Fail
+        // closed when the process is unbound, or bound to an archive other
+        // than the one the coverage boundary was counted in: reclaiming there
+        // would lose tombstones a later switch back to that archive needs.
+        if !self.instance_history_tombstones_reclaimable()? {
+            return Ok(0);
+        }
         let cutoff = now_ms().saturating_sub(min_age_ms);
         // Snapshot the tombstones, then decide retention with the shard's
         // connection released: `retained` may be arbitrarily costly and must
@@ -7545,6 +8706,39 @@ impl ReadStore {
     /// `instance_key` index (#3206 review: per-instance wait polling).
     pub fn jobs_of_instance(&self, instance_key: Key) -> Vec<JobRow> {
         self.jobs_scoped(Some(instance_key))
+    }
+
+    /// The OPEN (`Created`/`Activated`) jobs — every one, or one process
+    /// instance's — read through the `idx_jobs_open` partial index, so the
+    /// wait-states search never loads the retained terminal history (#3634).
+    pub fn open_jobs(&self, instance: Option<Key>) -> Vec<JobRow> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn
+            .prepare(&open_jobs_sql(instance.is_some()))
+            .or_corrupt("prepare open jobs");
+        let rows = stmt
+            .query_map(
+                rusqlite::params_from_iter(instance.map(|k| k as i64)),
+                map_job,
+            )
+            .or_corrupt("query open jobs");
+        rows.map(|r| r.or_corrupt("decode row")).collect()
+    }
+
+    /// The OPEN (`Created`) user tasks — every one, or one process
+    /// instance's — read through the `idx_user_tasks_open` partial index (#3634).
+    pub fn open_user_tasks(&self, instance: Option<Key>) -> Vec<UserTaskRow> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn
+            .prepare(&open_user_tasks_sql(instance.is_some()))
+            .or_corrupt("prepare open user_tasks");
+        let rows = stmt
+            .query_map(
+                rusqlite::params_from_iter(instance.map(|k| k as i64)),
+                map_user_task,
+            )
+            .or_corrupt("query open user_tasks");
+        rows.map(|r| r.or_corrupt("decode row")).collect()
     }
 
     fn jobs_scoped(&self, instance: Option<Key>) -> Vec<JobRow> {
@@ -7745,35 +8939,35 @@ impl ReadStore {
     }
 
     fn event_waits_scoped(&self, instance: Option<Key>) -> Vec<EventWaitRow> {
+        self.event_waits_counted(instance).0
+    }
+
+    /// The open event waits (of one instance, or all) plus the number of raw
+    /// SQL rows read — counted **before** rows with an unrecognised
+    /// `wait_type` are dropped, so a scanned-row metric reports what was
+    /// actually read (#3830 review).
+    pub fn event_waits_counted(&self, instance: Option<Key>) -> (Vec<EventWaitRow>, usize) {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let filter = instance_filter(instance);
         let mut stmt = conn
             .prepare(&format!(
-                "SELECT wait_key, wait_type, instance_key, element_instance_key, element_id, \
-                 detail, due_at_ms FROM event_waits{filter}",
+                "SELECT {EVENT_WAIT_COLS} FROM event_waits{filter}",
             ))
             .or_corrupt("prepare event_waits");
         let rows = stmt
             .query_map(
                 rusqlite::params_from_iter(instance.map(|k| k as i64)),
-                |r| {
-                    let code: String = r.get(1)?;
-                    let Some(wait_type) = EventWaitType::parse(&code) else {
-                        return Ok(None);
-                    };
-                    Ok(Some(EventWaitRow {
-                        wait_key: r.get::<_, i64>(0)? as Key,
-                        wait_type,
-                        instance_key: r.get::<_, i64>(2)? as Key,
-                        element_instance_key: r.get::<_, i64>(3)? as Key,
-                        element_id: r.get(4)?,
-                        detail: r.get(5)?,
-                        due_at_ms: r.get::<_, Option<i64>>(6)?.map(|v| v.max(0) as u64),
-                    }))
-                },
+                map_event_wait,
             )
             .or_corrupt("query event_waits");
-        rows.filter_map(|r| r.ok().flatten()).collect()
+        let mut read = 0usize;
+        let waits = rows
+            .filter_map(|r| {
+                read = read.saturating_add(1);
+                r.ok().flatten()
+            })
+            .collect();
+        (waits, read)
     }
 
     /// All correlated (historical) message subscriptions in this shard.
@@ -8150,12 +9344,7 @@ impl ReadStore {
         // by-key lookups resolve superseded versions). `is_latest` marks the
         // highest version per id for callers that want only the current one.
         let mut stmt = conn
-            .prepare(
-                "SELECT key, process_id, version, name, \
-                 (version = MAX(version) OVER (PARTITION BY process_id)) AS is_latest, \
-                 suspended \
-                 FROM process_definitions",
-            )
+            .prepare(PROCESS_DEFINITIONS_SEARCH_SQL)
             .or_corrupt("prepare process_definitions");
         let rows = stmt
             .query_map([], |r| {
@@ -8715,7 +9904,8 @@ macro_rules! process_instance_cols {
     () => {
         "key, process_id, process_definition_id, process_definition_key, \
          version, state, start_date_ms, has_incident, tags, business_id, \
-         parent_process_instance_key, parent_element_instance_key, suspended_date_ms"
+         parent_process_instance_key, parent_element_instance_key, suspended_date_ms, \
+         end_date_ms"
     };
 }
 macro_rules! process_instances_select {
@@ -8730,7 +9920,7 @@ macro_rules! process_instances_select {
 /// Column list for `process_instances` selects (see [`process_instances_select`]).
 const PROCESS_INSTANCE_COLS: &str = process_instance_cols!();
 /// Column list for `jobs` selects, in the order `map_job` reads.
-const JOB_COLS: &str = "key, instance_key, element_instance_key, element_id, job_type, state, \
+pub(crate) const JOB_COLS: &str = "key, instance_key, element_instance_key, element_id, job_type, state, \
      retries, worker, deadline_ms, process_definition_id, process_definition_key, \
      job_kind, listener_event_type, created_at_ms, read_set, CAST(lease_token AS TEXT), \
      business_id, error_message, error_code, has_failed_with_retries_left, \
@@ -8763,7 +9953,7 @@ fn map_process_definition(r: &rusqlite::Row) -> rusqlite::Result<ProcessDefiniti
     })
 }
 
-const PROCESS_INSTANCES_SQL: &str = process_instances_select!();
+pub(crate) const PROCESS_INSTANCES_SQL: &str = process_instances_select!();
 /// Newest-first bounded page (`?1` = LIMIT, `?2` = OFFSET).
 const NEWEST_NEGATIVE_KEY_INSTANCES_SQL: &str = concat!(
     process_instances_select!(),
@@ -8790,6 +9980,10 @@ const COUNT_NON_NEGATIVE_KEY_INSTANCES_SQL: &str =
 /// Point lookup of one process instance by key, shared by the live-store and
 /// archive lookups.
 const PROCESS_INSTANCE_BY_KEY_SQL: &str = concat!(process_instances_select!(), " WHERE key = ?1");
+/// The call-activity children of one process instance (#3643), matching
+/// `idx_process_instances_parent`.
+const CHILD_PROCESS_INSTANCE_KEYS_SQL: &str =
+    "SELECT key FROM process_instances WHERE parent_process_instance_key = ?1";
 /// Candidate suspended instances (the timestamp is necessary, `map_instance`
 /// decides with terminal-state precedence).
 const SUSPENDED_PROCESS_INSTANCES_SQL: &str = concat!(
@@ -8797,7 +9991,7 @@ const SUSPENDED_PROCESS_INSTANCES_SQL: &str = concat!(
     " WHERE suspended_date_ms IS NOT NULL"
 );
 
-fn map_instance(r: &rusqlite::Row) -> rusqlite::Result<ProcessInstanceRow> {
+pub(crate) fn map_instance(r: &rusqlite::Row) -> rusqlite::Result<ProcessInstanceRow> {
     let tags_str: String = r.get(8)?;
     let tags = if tags_str.is_empty() {
         Vec::new()
@@ -8818,6 +10012,7 @@ fn map_instance(r: &rusqlite::Row) -> rusqlite::Result<ProcessInstanceRow> {
         parent_process_instance_key: r.get::<_, Option<i64>>(10)?.map(|k| k as Key),
         parent_element_instance_key: r.get::<_, Option<i64>>(11)?.map(|k| k as Key),
         suspended_date_ms: r.get::<_, Option<i64>>(12)?.map(|k| k as u64),
+        end_date_ms: r.get::<_, Option<i64>>(13)?.map(|k| k.max(0) as u64),
     };
     // Single source of truth: an in-flight instance carrying a suspension
     // timestamp is `Suspended`. A terminal base state (Completed/Terminated/
@@ -8828,7 +10023,7 @@ fn map_instance(r: &rusqlite::Row) -> rusqlite::Result<ProcessInstanceRow> {
     Ok(row)
 }
 
-fn map_job(r: &rusqlite::Row) -> rusqlite::Result<JobRow> {
+pub(crate) fn map_job(r: &rusqlite::Row) -> rusqlite::Result<JobRow> {
     Ok(JobRow {
         key: r.get::<_, i64>(0)? as Key,
         instance_key: r.get::<_, i64>(1)? as Key,
@@ -8932,11 +10127,11 @@ fn map_variable(r: &rusqlite::Row) -> rusqlite::Result<VariableRow> {
 }
 
 /// Column list for `element_instances` selects, shared by scan and point lookup.
-const ELEMENT_INSTANCE_COLS: &str = "element_instance_key, instance_key, process_definition_id, \
+pub(crate) const ELEMENT_INSTANCE_COLS: &str = "element_instance_key, instance_key, process_definition_id, \
      process_definition_key, element_id, element_name, element_type, state, start_date_ms, \
      end_date_ms, scope_key, incident_key, has_incident, tenant_id";
 
-fn map_element_instance(r: &rusqlite::Row) -> rusqlite::Result<ElementInstanceRow> {
+pub(crate) fn map_element_instance(r: &rusqlite::Row) -> rusqlite::Result<ElementInstanceRow> {
     Ok(ElementInstanceRow {
         element_instance_key: r.get::<_, i64>(0)? as Key,
         instance_key: r.get::<_, i64>(1)? as Key,
@@ -8956,10 +10151,34 @@ fn map_element_instance(r: &rusqlite::Row) -> rusqlite::Result<ElementInstanceRo
 }
 
 /// Column list for `message_subscriptions` selects.
-const MESSAGE_SUBSCRIPTION_COLS: &str = "subscription_key, instance_key, element_instance_key, \
+/// The columns [`map_event_wait`] reads, in order.
+const EVENT_WAIT_COLS: &str = "wait_key, wait_type, instance_key, element_instance_key, element_id, \
+     detail, due_at_ms";
+
+/// Maps an `event_waits` row ([`EVENT_WAIT_COLS`]); `None` for a `wait_type`
+/// code this build does not know.
+fn map_event_wait(r: &rusqlite::Row) -> rusqlite::Result<Option<EventWaitRow>> {
+    let code: String = r.get(1)?;
+    let Some(wait_type) = EventWaitType::parse(&code) else {
+        return Ok(None);
+    };
+    Ok(Some(EventWaitRow {
+        wait_key: r.get::<_, i64>(0)? as Key,
+        wait_type,
+        instance_key: r.get::<_, i64>(2)? as Key,
+        element_instance_key: r.get::<_, i64>(3)? as Key,
+        element_id: r.get(4)?,
+        detail: r.get(5)?,
+        due_at_ms: r.get::<_, Option<i64>>(6)?.map(|v| v.max(0) as u64),
+    }))
+}
+
+pub(crate) const MESSAGE_SUBSCRIPTION_COLS: &str = "subscription_key, instance_key, element_instance_key, \
      element_id, message_name, correlation_key, created_at_ms, business_id";
 
-fn map_message_subscription(r: &rusqlite::Row) -> rusqlite::Result<MessageSubscriptionRow> {
+pub(crate) fn map_message_subscription(
+    r: &rusqlite::Row,
+) -> rusqlite::Result<MessageSubscriptionRow> {
     Ok(MessageSubscriptionRow {
         subscription_key: r.get::<_, i64>(0)? as Key,
         instance_key: r.get::<_, i64>(1)? as Key,
@@ -9048,11 +10267,11 @@ fn map_message_start_subscription(
 }
 
 /// Column list for `correlated_message_subscriptions` selects.
-const CORRELATED_MESSAGE_SUBSCRIPTION_COLS: &str = "message_key, subscription_key, instance_key, element_instance_key, element_id, \
+pub(crate) const CORRELATED_MESSAGE_SUBSCRIPTION_COLS: &str = "message_key, subscription_key, instance_key, element_instance_key, element_id, \
      message_name, correlation_key, correlation_time_ms, partition_id, business_id, \
      subscription_business_id, subscription_business_id_captured";
 
-fn map_correlated_message_subscription(
+pub(crate) fn map_correlated_message_subscription(
     r: &rusqlite::Row,
 ) -> rusqlite::Result<CorrelatedMessageSubscriptionRow> {
     Ok(CorrelatedMessageSubscriptionRow {
@@ -9768,13 +10987,61 @@ fn instance_version(tx: &rusqlite::Transaction, instance_key: Key) -> i32 {
 /// tasks / message subscriptions.
 /// Buffers a marker-published staged batch's records (#2423) until their
 /// unit's [`Event::DeploymentInstallCommitted`]. Idempotent on replay.
-fn stage_install_records(
+fn stage_install_records<'a>(
     tx: &rusqlite::Transaction,
     unit: u64,
     seq: u64,
-    records: &[Event],
+    records: impl IntoIterator<Item = &'a Event>,
 ) -> rusqlite::Result<()> {
-    for (idx, record) in records.iter().enumerate() {
+    stage_records(tx, StagedTable::Install, unit, seq, records)
+}
+
+/// The record-staging buffer a marker publishes: a deployment install's
+/// (#2423, keyed by unit). A signal recipient output stages tokens instead
+/// (#3611, [`stage_signal_tokens`]).
+#[derive(Clone, Copy)]
+enum StagedTable {
+    Install,
+}
+
+impl StagedTable {
+    fn insert_sql(self) -> &'static str {
+        match self {
+            Self::Install => {
+                "INSERT OR IGNORE INTO staged_deployment_install (unit, seq, idx, record) \
+                 VALUES (?1, ?2, ?3, ?4)"
+            }
+        }
+    }
+
+    fn page_sql(self) -> &'static str {
+        match self {
+            Self::Install => {
+                "SELECT seq, idx, record FROM staged_deployment_install \
+                 WHERE unit = ?1 AND (seq, idx) > (?2, ?3) \
+                 ORDER BY seq, idx LIMIT ?4"
+            }
+        }
+    }
+
+    fn delete_sql(self) -> &'static str {
+        match self {
+            Self::Install => "DELETE FROM staged_deployment_install WHERE unit = ?1",
+        }
+    }
+}
+
+/// Buffers staged records of `table` under `owner` until its commit marker.
+/// Idempotent on replay.
+fn stage_records<'a>(
+    tx: &rusqlite::Transaction,
+    table: StagedTable,
+    owner: u64,
+    seq: u64,
+    records: impl IntoIterator<Item = &'a Event>,
+) -> rusqlite::Result<()> {
+    let (unit, insert_sql) = (owner, table.insert_sql());
+    for (idx, record) in records.into_iter().enumerate() {
         // Identity state has no read-model projection, and its records carry
         // password hashes: never write them to SQLite, not even transiently.
         if matches!(record, Event::IdentityChanged { .. }) {
@@ -9783,8 +11050,7 @@ fn stage_install_records(
         let json = serde_json::to_string(record)
             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
         tx.cexecute(
-            "INSERT OR IGNORE INTO staged_deployment_install (unit, seq, idx, record) \
-             VALUES (?1, ?2, ?3, ?4)",
+            insert_sql,
             params![unit as i64, seq as i64, idx as i64, json],
         )?;
     }
@@ -9803,16 +11069,24 @@ fn publish_staged_install(
     position: u64,
     now_ms: u64,
 ) -> rusqlite::Result<i64> {
+    publish_staged(tx, StagedTable::Install, unit, position, now_ms)
+}
+
+/// Projects every buffered record of `owner` in `table`, in staged order,
+/// then deletes only `owner`'s rows (see [`publish_staged_install`]).
+fn publish_staged(
+    tx: &rusqlite::Transaction,
+    table: StagedTable,
+    unit: u64,
+    position: u64,
+    now_ms: u64,
+) -> rusqlite::Result<i64> {
     const PAGE: i64 = 64;
     let mut delta = 0i64;
     let mut after: (i64, i64) = (-1, -1);
     loop {
         let page: Vec<(i64, i64, String)> = {
-            let mut stmt = tx.prepare_cached(
-                "SELECT seq, idx, record FROM staged_deployment_install \
-                 WHERE unit = ?1 AND (seq, idx) > (?2, ?3) \
-                 ORDER BY seq, idx LIMIT ?4",
-            )?;
+            let mut stmt = tx.prepare_cached(table.page_sql())?;
             let rows = stmt.query_map(params![unit as i64, after.0, after.1, PAGE], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })?;
@@ -9831,9 +11105,120 @@ fn publish_staged_install(
             delta = delta.saturating_add(project(tx, &record, position, now_ms)?);
         }
     }
+    tx.cexecute(table.delete_sql(), params![unit as i64])?;
+    Ok(delta)
+}
+
+/// Records a staged-output event of `subscription` at journal `position`
+/// and returns whether it is fresh (#3611): only an event at a position
+/// STRICTLY after the last one projected for the subscription projects, so
+/// an overlapping-prefix replay (of this or an older broadcast, whatever its
+/// key) is a no-op instead of erasing or republishing a newer generation.
+fn signal_generation_advance(
+    tx: &rusqlite::Transaction,
+    subscription: u64,
+    signal: u64,
+    position: u64,
+) -> rusqlite::Result<bool> {
+    // The snapshot fence: a reseed reflects every event at or below the
+    // cursor it was taken at, for EVERY subscription (one it holds no
+    // staging for included), so such an event is never fresh.
+    let fence: i64 = tx
+        .query_row(
+            "SELECT v FROM meta WHERE k = 'staged_signal_fence'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(0);
+    if i64::try_from(position).unwrap_or(i64::MAX) <= fence {
+        return Ok(false);
+    }
+    let changed = tx.cexecute(
+        "INSERT INTO staged_signal_generation (subscription, signal, position) \
+         VALUES (?1, ?2, ?3) \
+         ON CONFLICT(subscription) DO UPDATE SET signal = excluded.signal, \
+         position = excluded.position, \
+         floor = CASE WHEN excluded.signal = staged_signal_generation.signal \
+         THEN staged_signal_generation.floor ELSE 0 END \
+         WHERE excluded.position > staged_signal_generation.position",
+        params![subscription as i64, signal as i64, position as i64],
+    )?;
+    Ok(changed > 0)
+}
+
+/// Buffers one chunk of a staged signal recipient output (#3611) under its
+/// `(subscription, signal)` generation. Idempotent on replay.
+fn stage_signal_tokens(
+    tx: &rusqlite::Transaction,
+    subscription: u64,
+    signal: u64,
+    seq: u64,
+    tokens: &[nanobpmn_engine_core::staged_output::StagedToken],
+) -> rusqlite::Result<()> {
+    for (idx, token) in tokens.iter().enumerate() {
+        let json = serde_json::to_string(token)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        tx.cexecute(
+            "INSERT OR IGNORE INTO staged_signal_output (subscription, signal, seq, idx, token) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                subscription as i64,
+                signal as i64,
+                seq as i64,
+                idx as i64,
+                json
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+/// Projects a committed staged signal output (#3611): decodes the
+/// `(subscription, signal)` generation's tokens, in staged order, with the
+/// engine's own codec, projects the variable records exactly as the
+/// engine's commit applies them, then deletes ONLY that generation. A token
+/// or stream that no longer decodes fails the batch rather than being
+/// dropped (#1065).
+fn publish_signal_tokens(
+    tx: &rusqlite::Transaction,
+    subscription: u64,
+    signal: u64,
+    position: u64,
+    now_ms: u64,
+) -> rusqlite::Result<i64> {
+    let corrupt = |e: String| {
+        rusqlite::Error::FromSqlConversionFailure(
+            0,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::other(e)),
+        )
+    };
+    let tokens: Vec<nanobpmn_engine_core::staged_output::StagedToken> = {
+        let mut stmt = tx.prepare_cached(
+            "SELECT token FROM staged_signal_output WHERE subscription = ?1 AND signal = ?2 \
+             ORDER BY seq, idx",
+        )?;
+        let rows = stmt.query_map(params![subscription as i64, signal as i64], |r| {
+            r.get::<_, String>(0)
+        })?;
+        let mut out = Vec::new();
+        for json in rows {
+            out.push(serde_json::from_str(&json?).map_err(|e| corrupt(e.to_string()))?);
+        }
+        out
+    };
+    let mut delta = 0i64;
+    if !tokens.is_empty() {
+        let records = nanobpmn_engine_core::staged_output::decode(&tokens)
+            .ok_or_else(|| corrupt(format!("malformed staged signal output {subscription}")))?;
+        for record in &records {
+            delta = delta.saturating_add(project(tx, record, position, now_ms)?);
+        }
+    }
     tx.cexecute(
-        "DELETE FROM staged_deployment_install WHERE unit = ?1",
-        params![unit as i64],
+        "DELETE FROM staged_signal_output WHERE subscription = ?1 AND signal = ?2",
+        params![subscription as i64, signal as i64],
     )?;
     Ok(delta)
 }
@@ -9886,10 +11271,32 @@ fn reconcile_retained_instances(
     let completed_job = job_state_code(JobState::Completed);
     for inst in state.instances.values() {
         let code = instance_state_code(inst.state);
+        // #3707 review: the adopted state is authoritative, so it also clears
+        // the sweep's retirement marker, even when the state already matches.
+        // Otherwise a swept row the snapshot confirms completed stays
+        // restorable, and replaying an old activation would reopen it. The
+        // sweep's inferred end date goes with the marker, so the terminal-date
+        // fallback below supplies the snapshot's instead (#3724 review).
         tx.cexecute(
-            "UPDATE process_instances SET state = ?2 WHERE key = ?1 AND state != ?2",
+            "UPDATE process_instances SET end_date_ms = NULL WHERE key = ?1 AND sweep_retired != 0",
+            params![inst.key as i64],
+        )?;
+        tx.cexecute(
+            "UPDATE process_instances SET state = ?2, sweep_retired = 0 \
+             WHERE key = ?1 AND (state != ?2 OR sweep_retired != 0)",
             params![inst.key as i64, code],
         )?;
+        // A terminal instance carries its end instant; a running one none.
+        tx.cexecute(
+            "UPDATE process_instances SET end_date_ms = CASE WHEN ?2 \
+             THEN COALESCE(end_date_ms, MAX(?3, start_date_ms)) ELSE NULL END WHERE key = ?1",
+            params![
+                inst.key as i64,
+                is_terminal_instance(inst.state),
+                now_ms as i64
+            ],
+        )?;
+        settle_sweep_resolved_incidents(tx, inst.key as i64)?;
         reconcile_instance_fields(tx, state, prov, inst, known)?;
         // An element the snapshot no longer holds open ended on the leader:
         // a completed instance's elements completed, otherwise they were
@@ -10760,7 +12167,7 @@ fn project_engine_state_rows(
 ) -> rusqlite::Result<()> {
     // 0) Deletion tombstones (#2278), so a deploy record replayed after the
     //    reseed cannot resurrect a version the engine already deleted.
-    insert_deletion_tombstones(tx, state)?;
+    insert_deletion_tombstones(tx, state.deleted_resources.keys().copied())?;
     // 0b) A marker-published unit still staging (#2423): its records project
     //     on the commit marker the journal tail may still carry. The snapshot's
     //     buffer is the whole unit, so it REPLACES any rows this store already
@@ -10775,6 +12182,30 @@ fn project_engine_state_rows(
             state.staged_deployment_install_unit,
             state.staged_deployment_install_seq,
             &state.staged_deployment_install,
+        )?;
+    }
+    // 0c) Staged signal recipient outputs (#3611), likewise replaced by the
+    //     snapshot's buffers: they project on a commit the tail may carry.
+    tx.cexecute("DELETE FROM staged_signal_output", [])?;
+    tx.cexecute("DELETE FROM staged_signal_generation", [])?;
+    // The snapshot fence (#3611 review): the adopted state reflects every
+    // event at or below the cursor, so a replay of any staged-output event
+    // there (of any generation, any subscription) is stale. A boot reseed
+    // plants its cursor afterwards and raises the fence with it
+    // ([`stamp_staged_signal_fence_to_cursor`]).
+    stamp_staged_signal_fence_to_cursor(tx)?;
+    for (subscription, staged) in &state.staged_signal_outputs {
+        stage_signal_tokens(tx, *subscription, staged.signal_key, 0, &staged.tokens)?;
+        // The snapshot replay floor: the buffer above already holds chunks
+        // [0, chunks), so an overlapping replay of any of them is rejected.
+        tx.cexecute(
+            "INSERT INTO staged_signal_generation (subscription, signal, position, floor) \
+             VALUES (?1, ?2, 0, ?3)",
+            params![
+                *subscription as i64,
+                staged.signal_key as i64,
+                i64::try_from(staged.chunks).unwrap_or(i64::MAX)
+            ],
         )?;
     }
     // 1) Process definitions + their element metadata.
@@ -10882,8 +12313,9 @@ fn project_engine_state_rows(
         tx.cexecute(
             "INSERT INTO process_instances (key, process_id, process_definition_id, \
              process_definition_key, version, state, start_date_ms, has_incident, tags, business_id, \
-             parent_process_instance_key, parent_element_instance_key, suspended_date_ms) \
-             VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?9, ?10, ?11) \
+             parent_process_instance_key, parent_element_instance_key, suspended_date_ms, \
+             end_date_ms) \
+             VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?9, ?10, ?11, ?12) \
              ON CONFLICT(key) DO NOTHING",
             params![
                 inst.key as i64,
@@ -10897,6 +12329,7 @@ fn project_engine_state_rows(
                 inst.parent_process_instance_key.map(|k| k as i64),
                 inst.parent_element_instance_key.map(|k| k as i64),
                 inst.suspended_at.map(|t| t as i64),
+                is_terminal_instance(inst.state).then(|| now_ms.max(inst.created_at) as i64),
             ],
         )?;
         // Process-level variables (scope == instance key), then each nested scope.
@@ -11115,7 +12548,9 @@ fn project_engine_state_rows(
                 incident_state_code(inc.state),
                 inc.reason,
                 inc.job_key.map(|k| k as i64),
-                inc.created_at as i64,
+                // Saturate: a raw `as i64` wraps past `i64::MAX` to a negative value the
+                // mapper clamps to 0, so SQL order and cursors would disagree.
+                i64::try_from(inc.created_at).unwrap_or(i64::MAX),
                 def_id,
                 def_key,
             ],
@@ -11612,6 +13047,18 @@ fn stamp_job_positions_to_cursor(conn: &Connection) -> rusqlite::Result<()> {
 /// Raises every open message wait's durable position floor to the shard's
 /// cursor (#2037): the v21 migration and the engine-state reseed, never per
 /// event (see [`stamp_job_positions_to_cursor`]).
+/// Raises the staged signal output snapshot fence (#3611) to the shard's
+/// cursor: a staged-output event at or below it is already reflected.
+fn stamp_staged_signal_fence_to_cursor(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO meta (k, v) VALUES ('staged_signal_fence', \
+         COALESCE((SELECT v FROM meta WHERE k = 'exported_position'), 0)) \
+         ON CONFLICT(k) DO UPDATE SET v = MAX(v, excluded.v)",
+        [],
+    )?;
+    Ok(())
+}
+
 fn stamp_message_subscription_positions_to_cursor(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute(
         "UPDATE message_subscriptions SET last_event_position = MAX(last_event_position, \
@@ -12246,6 +13693,43 @@ fn set_user_task_terminal(
     Ok(())
 }
 
+/// The instance key when `event` is a terminal event whose row is still in a
+/// state `project_event` finishes: Active for a completion, Active or
+/// Terminating for a termination (#3708), or any sweep-retired row (#3707).
+/// `None` for a re-delivered terminal.
+fn terminal_transition_key(
+    tx: &rusqlite::Transaction,
+    event: &Event,
+) -> rusqlite::Result<Option<Key>> {
+    let (instance_key, states): (Key, &[ProcessInstanceState]) = match event {
+        Event::ProcessInstanceCompleted { instance_key } => {
+            (*instance_key, &[ProcessInstanceState::Active])
+        }
+        Event::ProcessInstanceTerminated { instance_key } => (
+            *instance_key,
+            &[
+                ProcessInstanceState::Active,
+                ProcessInstanceState::Terminating,
+            ],
+        ),
+        _ => return Ok(None),
+    };
+    // A sweep-retired row (pending or settled marker) is terminal only by
+    // inference; the engine's terminal event is its first authoritative one,
+    // so it is a genuine transition for archive capture and engine
+    // retirement (#3707 review). The gauge delta is unaffected.
+    let row: Option<(i64, i64)> = tx
+        .query_row(
+            "SELECT state, sweep_retired FROM process_instances WHERE key = ?1",
+            params![instance_key as i64],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(row
+        .filter(|(s, swept)| *swept != 0 || states.iter().any(|t| instance_state_code(*t) == *s))
+        .map(|_| instance_key))
+}
+
 fn project_event(
     tx: &rusqlite::Transaction,
     event: &Event,
@@ -12275,6 +13759,63 @@ fn project_event(
         }
         Event::DeploymentInstallCommitted { unit, .. } => {
             delta = publish_staged_install(tx, *unit, position, now_ms)?;
+        }
+        // #3611: a staged signal recipient output projects on its commit.
+        Event::SignalOutputStaged {
+            subscription_key,
+            signal_key,
+            seq,
+            tokens,
+            ..
+        } => {
+            if signal_generation_advance(tx, *subscription_key, *signal_key, position)? {
+                // A chunk of a new generation replaces any other one: it
+                // is fresher by its (recipient-local) journal position.
+                tx.cexecute(
+                    "DELETE FROM staged_signal_output WHERE subscription = ?1 AND signal != ?2",
+                    params![*subscription_key as i64, *signal_key as i64],
+                )?;
+                // Below the snapshot replay floor: already in the adopted
+                // buffer, so re-staging would duplicate its tokens.
+                let floor: i64 = tx.query_row(
+                    "SELECT floor FROM staged_signal_generation WHERE subscription = ?1",
+                    params![*subscription_key as i64],
+                    |r| r.get(0),
+                )?;
+                if i64::try_from(*seq).unwrap_or(i64::MAX) >= floor {
+                    stage_signal_tokens(tx, *subscription_key, *signal_key, *seq, tokens)?;
+                }
+            }
+        }
+        Event::SignalOutputCommitted {
+            subscription_key,
+            signal_key,
+            ..
+        } => {
+            if signal_generation_advance(tx, *subscription_key, *signal_key, position)? {
+                delta =
+                    publish_signal_tokens(tx, *subscription_key, *signal_key, position, now_ms)?;
+            }
+        }
+        Event::SignalOutputStagingCleared {
+            subscription_key,
+            signal_key,
+            ..
+        } => {
+            if signal_generation_advance(tx, *subscription_key, *signal_key, position)? {
+                tx.cexecute(
+                    "DELETE FROM staged_signal_output WHERE subscription = ?1 AND signal = ?2",
+                    params![*subscription_key as i64, *signal_key as i64],
+                )?;
+                // The adopted snapshot buffer is gone with the attempt: a
+                // same-key restart stages afresh from chunk 0, so the replay
+                // floor no longer applies. The position fence still rejects
+                // replays of the cleared attempt's chunks.
+                tx.cexecute(
+                    "UPDATE staged_signal_generation SET floor = 0 WHERE subscription = ?1",
+                    params![*subscription_key as i64],
+                )?;
+            }
         }
         // A leading record fragment (#2420) projects nothing: the record it
         // starts is staged (and later published) by the
@@ -12427,15 +13968,26 @@ fn project_event(
         }
 
         Event::ProcessInstanceCompleted { instance_key } => {
+            // #3707: an engine terminal event makes the row's terminal state
+            // authoritative, so a sweep-inferred retirement is no longer
+            // restorable by a later (replayed) activation.
+            tx.cexecute(
+                "UPDATE process_instances SET sweep_retired = 0, \
+                 end_date_ms = MAX(?2, start_date_ms) WHERE key = ?1 AND sweep_retired != 0",
+                params![*instance_key as i64, now_ms as i64],
+            )?;
+            settle_sweep_resolved_incidents(tx, *instance_key as i64)?;
             // `AND state = 0` (Active): only a genuine Active->terminal transition
             // updates a row (1 change => delta -1); a re-delivered completion
             // finds the row already terminal (0 changes) and must not move the
             // gauge.
             let transitioned = tx.cexecute(
-                "UPDATE process_instances SET state = ?2 WHERE key = ?1 AND state = 0",
+                "UPDATE process_instances SET state = ?2, end_date_ms = MAX(?3, start_date_ms) \
+                 WHERE key = ?1 AND state = 0",
                 params![
                     *instance_key as i64,
-                    instance_state_code(ProcessInstanceState::Completed)
+                    instance_state_code(ProcessInstanceState::Completed),
+                    now_ms as i64
                 ],
             )? == 1;
             if transitioned {
@@ -12454,18 +14006,51 @@ fn project_event(
         }
 
         Event::ProcessInstanceTerminated { instance_key } => {
+            // #3707: an engine terminal event makes the row's terminal state
+            // authoritative, so a sweep-inferred retirement is no longer
+            // restorable by a later (replayed) activation. The sweep inferred
+            // `Completed`; the engine says `Terminated`, so correct the state
+            // in the same statement that clears the marker (the marker is
+            // still visible to the guard). The gauge is not moved: the sweep
+            // already took the row out of the in-flight count.
+            tx.cexecute(
+                "UPDATE process_instances SET state = ?2, has_incident = 0, sweep_retired = 0, \
+                 end_date_ms = MAX(?3, start_date_ms) WHERE key = ?1 AND sweep_retired != 0",
+                params![
+                    *instance_key as i64,
+                    instance_state_code(ProcessInstanceState::Terminated),
+                    now_ms as i64
+                ],
+            )?;
+            settle_sweep_resolved_incidents(tx, *instance_key as i64)?;
             // `AND state = 0`: count a genuine Active->Terminated transition only
             // (see ProcessInstanceCompleted).
             let transitioned = tx.cexecute(
-                "UPDATE process_instances SET state = ?2, has_incident = 0 WHERE key = ?1 AND state = 0",
+                "UPDATE process_instances SET state = ?2, has_incident = 0, \
+                 end_date_ms = MAX(?3, start_date_ms) WHERE key = ?1 AND state = 0",
                 params![
                     *instance_key as i64,
-                    instance_state_code(ProcessInstanceState::Terminated)
+                    instance_state_code(ProcessInstanceState::Terminated),
+                    now_ms as i64
                 ],
             )? == 1;
             if transitioned {
                 delta = -1;
             }
+            // #3708: a row seeded from a snapshot taken while canceling
+            // listeners drained is `Terminating` (3) with no end date; finish it
+            // too. It was never counted as Active, so the gauge stays put.
+            tx.cexecute(
+                "UPDATE process_instances SET state = ?2, has_incident = 0, \
+                 end_date_ms = COALESCE(end_date_ms, MAX(?3, start_date_ms)) \
+                 WHERE key = ?1 AND state = ?4",
+                params![
+                    *instance_key as i64,
+                    instance_state_code(ProcessInstanceState::Terminated),
+                    now_ms as i64,
+                    instance_state_code(ProcessInstanceState::Terminating)
+                ],
+            )?;
             // Close any incident still active on the terminated instance, so it
             // no longer surfaces as open in incident search.
             tx.cexecute(
@@ -12507,9 +14092,14 @@ fn project_event(
             // stays in the in-flight gauge, so `delta` is unchanged. The
             // nullable `suspended_date_ms` column is the single source of truth
             // from which the derived `Suspended` state and `suspendedDate` value
-            // are both read (see `map_instance`).
+            // are both read (see `map_instance`). A row the orphan sweep
+            // retired (`sweep_retired != 0`, #3707) also records it: the
+            // engine is still running it, and the derived state reads the
+            // timestamp only once the row is restored to `Active`, so a boot
+            // repair or activation restores it as Suspended, not Active.
             tx.cexecute(
-                "UPDATE process_instances SET suspended_date_ms = ?2 WHERE key = ?1 AND state = 0",
+                "UPDATE process_instances SET suspended_date_ms = ?2 \
+                 WHERE key = ?1 AND (state = 0 OR sweep_retired != 0)",
                 params![*instance_key as i64, *at as i64],
             )?;
         }
@@ -12535,6 +14125,33 @@ fn project_event(
             scope,
             ..
         } => {
+            // #3707: a brand-new element activation proves the engine is still
+            // running this instance. If its row was retired as `Completed`
+            // without the engine ever completing it (the orphan sweep inferred
+            // termination from the instance's absence in the live set), restore
+            // it to `Active`, otherwise it reads `COMPLETED` while timers keep
+            // firing and tasks keep completing. Only a genuinely new element
+            // row counts: a re-delivered activation of an already-projected
+            // element never resurrects a finished instance. And only a row the
+            // sweep retired (`sweep_retired != 0`) is eligible: a missing element
+            // row does not prove a new activation after a snapshot seed or a
+            // terminal-archive recovery, so an authoritatively completed
+            // instance is never reopened by a replayed old activation.
+            if tx.cexecute(
+                "UPDATE process_instances SET state = ?2, sweep_retired = 0, end_date_ms = NULL \
+                 WHERE key = ?1 AND state = ?3 AND sweep_retired > 0 AND NOT EXISTS \
+                 (SELECT 1 FROM element_instances WHERE element_instance_key = ?4)",
+                params![
+                    *instance_key as i64,
+                    instance_state_code(ProcessInstanceState::Active),
+                    instance_state_code(ProcessInstanceState::Completed),
+                    *element_instance_key as i64,
+                ],
+            )? == 1
+            {
+                delta = 1;
+                reopen_sweep_resolved_incidents(tx, *instance_key as i64)?;
+            }
             // A token parked in `ACTIVATING` on an activation-time incident
             // never emits `ElementActivated`, so stamp its scope here. `0` is
             // ambiguous (root scope, or a legacy record predating the field)
@@ -12699,6 +14316,7 @@ fn project_event(
         // no element instance and are not element-instance wait states.
         Event::MessageSubscriptionCreated {
             start_message_key: _,
+            process_id: _,
             subscription_key,
             instance_key,
             element_instance_key,
@@ -13832,7 +15450,7 @@ fn project_event(
                     incident_state_code(IncidentState::Active),
                     reason,
                     job_key.map(|k| k as i64),
-                    *created_at as i64,
+                    i64::try_from(*created_at).unwrap_or(i64::MAX),
                     def_id,
                     def_key,
                 ],
@@ -13866,7 +15484,7 @@ fn project_event(
             operation_reference: _,
         } => {
             tx.cexecute(
-                "UPDATE incidents SET state = ?2 WHERE key = ?1",
+                "UPDATE incidents SET state = ?2, sweep_resolved = 0 WHERE key = ?1",
                 params![
                     *incident_key as i64,
                     incident_state_code(IncidentState::Resolved)
@@ -14579,6 +16197,10 @@ fn project_event(
         | Event::RemoteBufferedDeliveryActivated { .. }
         // The event-gateway runtime latch (#2004) is partition bookkeeping.
         | Event::EventGatewayRuntimeActivated { .. }
+        | Event::BoundaryCancelingListenersActivated { .. }
+        // #3597: the enforcement-policy downgrade fence is an engine
+        // capability latch; nothing to project.
+        | Event::EnforcementPolicyFenced { .. }
         | Event::MessageCorrelationAckV2Activated { .. }
         | Event::StartDispatchAckActivated { .. }
         | Event::MessageSubscriptionClosing { .. }
@@ -14598,6 +16220,8 @@ fn project_event(
         | Event::RaftEntryApplied { .. }
         // Replicated lenient-completion mode (#1661): engine-internal config.
         | Event::LenientCompletionSet { .. }
+        // Replicated exporting phase (#3276): host exporter control.
+        | Event::ExportingPhaseSet { .. }
         // A retained call-activity release (#2118): engine-internal; the
         // child's variables are projected from its own variable events.
         | Event::CallReleaseOutputsRetained { .. }
@@ -14620,6 +16244,9 @@ fn project_event(
         | Event::GlobalTaskListenerCreated { .. }
         | Event::GlobalTaskListenerUpdated { .. }
         | Event::GlobalTaskListenerDeleted { .. }
+        // Distribution bookkeeping (#3606) is partition-0 engine state only.
+        | Event::DistributionAcknowledged { .. }
+        | Event::ConfigDistributionActivated { .. }
         // Identity (#2701) is served from replicated engine state, like
         // cluster variables; it is never projected (and carries secrets).
         | Event::IdentityChanged { .. }
@@ -14630,6 +16257,8 @@ fn project_event(
         // effects project through their own records.
         | Event::FanoutContinuationRecorded { .. }
         | Event::FanoutContinuationCleared { .. }
+        | Event::FanoutTeardownForced { .. }
+        | Event::ScopeTeardownStaged { .. }
         // Engine-internal message-start lock bookkeeping (#2137); the
         // correlation itself projects via `MessageStartEventCorrelated`.
         | Event::MessageStartLockAcquired { .. }
@@ -14690,6 +16319,137 @@ const AGENT_INSTANCE_COLS: &str = "agent_instance_key, agent_definition_key, ele
      output_tokens, reasoning_token_count, cache_creation_token_count, cache_read_token_count, \
      model_calls, tool_calls, job_key, tools_json, creation_date_ms, last_updated_date_ms, \
      completion_date_ms, process_definition_version_tag, element_instance_keys_json, CAST(job_lease AS TEXT), system_prompt_json";
+
+/// The search-summary `SELECT` for [`AgentInstanceRow`] (#3398), in the column
+/// order [`map_agent_instance`] reads. Every column a search filters or sorts
+/// on is real (and held by the covering `idx_agent_instances_search`); the
+/// large or unfiltered columns (prompts, tools, limits, metrics, lease) are
+/// constant placeholders so a search never reads a table row's overflow
+/// pages. A summary row is only ever matched and sorted, then the returned
+/// page is re-read in full with [`ReadStore::try_agent_instances_by_keys`].
+/// `summary_row_is_the_full_row_minus_payload` pins the column alignment.
+///
+/// `element_instance_keys_json` is a placeholder too unless the search filters
+/// on it ([`AgentInstancePushdown::element_instance_keys`], #3674): it is not
+/// in the covering indexes, so reading it reads the table row.
+fn agent_instance_summary_cols(element_instance_keys: bool) -> String {
+    let keys = if element_instance_keys {
+        "element_instance_keys_json"
+    } else {
+        "'[]'"
+    };
+    format!(
+        "agent_instance_key, agent_definition_key, \
+         element_instance_key, element_id, process_instance_key, root_process_instance_key, \
+         process_definition_key, process_definition_id, process_definition_version, tenant_id, \
+         status, '', NULL, NULL, NULL, -1, -1, -1, 0, 0, 0, 0, 0, 0, 0, 0, '[]', creation_date_ms, \
+         last_updated_date_ms, completion_date_ms, process_definition_version_tag, \
+         {keys}, '', NULL"
+    )
+}
+
+/// Indexed equality / `$in` predicates pushed down into an agent-instance
+/// search (#3398), mirroring [`RowPushdown`]. Each field is `None` when
+/// unconstrained, or the set of values the column must take (`Some(vec![])`
+/// matches nothing). It only ever narrows the candidates to a superset of the
+/// true result; the caller still applies the full spec matcher.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentInstancePushdown {
+    pub keys: Option<Vec<Key>>,
+    pub agent_definition_keys: Option<Vec<Key>>,
+    pub process_instance_keys: Option<Vec<Key>>,
+    pub root_process_instance_keys: Option<Vec<Key>>,
+    pub process_definition_keys: Option<Vec<Key>>,
+    /// Stored status labels ([`AgentInstanceStatus::as_str`]).
+    pub statuses: Option<Vec<String>>,
+    pub process_definition_ids: Option<Vec<String>>,
+    pub tenant_ids: Option<Vec<String>>,
+    /// Whether the summaries must carry the real `element_instance_keys`
+    /// (the search filters on `elementInstanceKeys`). Not a predicate: the
+    /// column is not covered by the search indexes (#3674), so only a search
+    /// that needs it pays for reading it from the table rows; every other
+    /// summary carries an empty list.
+    pub element_instance_keys: bool,
+}
+
+impl AgentInstancePushdown {
+    /// Whether some constrained column admits no value, so no row can match.
+    pub fn is_empty_result(&self) -> bool {
+        self.keys.as_ref().is_some_and(Vec::is_empty)
+            || self
+                .agent_definition_keys
+                .as_ref()
+                .is_some_and(Vec::is_empty)
+            || self
+                .process_instance_keys
+                .as_ref()
+                .is_some_and(Vec::is_empty)
+            || self
+                .root_process_instance_keys
+                .as_ref()
+                .is_some_and(Vec::is_empty)
+            || self
+                .process_definition_keys
+                .as_ref()
+                .is_some_and(Vec::is_empty)
+            || self.statuses.as_ref().is_some_and(Vec::is_empty)
+            || self
+                .process_definition_ids
+                .as_ref()
+                .is_some_and(Vec::is_empty)
+            || self.tenant_ids.as_ref().is_some_and(Vec::is_empty)
+    }
+
+    /// The single canonical summary SELECT (and bound arguments). Deliberately
+    /// unordered: the search sorts in memory, and an `ORDER BY` on the row key
+    /// would steer the planner off the covering index onto the table.
+    fn select_sql(&self) -> (String, Vec<rusqlite::types::Value>) {
+        let mut sql = format!(
+            "SELECT {} FROM agent_instances",
+            agent_instance_summary_cols(self.element_instance_keys)
+        );
+        let mut args: Vec<rusqlite::types::Value> = Vec::new();
+        let mut clauses: Vec<String> = Vec::new();
+        push_key_predicate(&mut clauses, &mut args, "agent_instance_key", &self.keys);
+        push_key_predicate(
+            &mut clauses,
+            &mut args,
+            "agent_definition_key",
+            &self.agent_definition_keys,
+        );
+        push_key_predicate(
+            &mut clauses,
+            &mut args,
+            "process_instance_key",
+            &self.process_instance_keys,
+        );
+        push_key_predicate(
+            &mut clauses,
+            &mut args,
+            "root_process_instance_key",
+            &self.root_process_instance_keys,
+        );
+        push_key_predicate(
+            &mut clauses,
+            &mut args,
+            "process_definition_key",
+            &self.process_definition_keys,
+        );
+        push_text_predicate(&mut clauses, &mut args, "status", &self.statuses);
+        push_text_predicate(
+            &mut clauses,
+            &mut args,
+            "process_definition_id",
+            &self.process_definition_ids,
+        );
+        push_text_predicate(&mut clauses, &mut args, "tenant_id", &self.tenant_ids);
+        if !clauses.is_empty() {
+            sql.push_str(" WHERE ");
+            sql.push_str(&clauses.join(" AND "));
+        }
+        (sql, args)
+    }
+}
 
 /// The `SELECT` column list for [`AgentHistoryRow`], single-sourced.
 const AGENT_HISTORY_COLS: &str = "agent_history_key, agent_instance_key, element_instance_key, \
@@ -14922,6 +16682,61 @@ pub struct AgentInstanceRow {
     pub job_lease: String,
 }
 
+impl AgentInstanceRow {
+    /// This row as an agent-instance search SUMMARY row (#3398): the full row
+    /// with the payload columns [`agent_instance_summary_cols`] leaves as
+    /// placeholders blanked. Two rows with equal summaries agree on every
+    /// column a search filters or sorts on. Pinned against the SQL by
+    /// `summary_row_is_the_full_row_minus_payload`.
+    ///
+    /// `element_instance_keys` mirrors [`AgentInstancePushdown::element_instance_keys`]:
+    /// the keys are kept only when the summary SELECT read them (#3674).
+    pub fn search_summary(&self, element_instance_keys: bool) -> AgentInstanceRow {
+        // Every field is listed (no `..self.clone()`), so the payload columns
+        // are never deep-copied only to be discarded, and a new field must be
+        // classified here before this compiles.
+        AgentInstanceRow {
+            agent_instance_key: self.agent_instance_key,
+            agent_definition_key: self.agent_definition_key,
+            element_instance_key: self.element_instance_key,
+            element_id: self.element_id.clone(),
+            process_instance_key: self.process_instance_key,
+            root_process_instance_key: self.root_process_instance_key,
+            process_definition_key: self.process_definition_key,
+            process_definition_id: self.process_definition_id.clone(),
+            process_definition_version: self.process_definition_version,
+            tenant_id: self.tenant_id.clone(),
+            status: self.status,
+            agent_type: String::new(),
+            model: None,
+            provider: None,
+            system_prompt: None,
+            max_tokens: -1,
+            max_model_calls: -1,
+            max_tool_calls: -1,
+            input_tokens: 0,
+            output_tokens: 0,
+            reasoning_token_count: 0,
+            cache_creation_token_count: 0,
+            cache_read_token_count: 0,
+            model_calls: 0,
+            tool_calls: 0,
+            job_key: 0,
+            tools_json: "[]".to_string(),
+            creation_date_ms: self.creation_date_ms,
+            last_updated_date_ms: self.last_updated_date_ms,
+            completion_date_ms: self.completion_date_ms,
+            process_definition_version_tag: self.process_definition_version_tag.clone(),
+            element_instance_keys: if element_instance_keys {
+                self.element_instance_keys.clone()
+            } else {
+                Vec::new()
+            },
+            job_lease: String::new(),
+        }
+    }
+}
+
 /// A projected AgentHistory turn row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentHistoryRow {
@@ -14980,12 +16795,215 @@ fn agent_role_from_label(s: &str) -> AgentHistoryRole {
     }
 }
 
+/// SQLite failures caused by the environment rather than by the schema.
+fn is_resource_error(err: &rusqlite::Error) -> bool {
+    use rusqlite::ErrorCode;
+    matches!(
+        err.sqlite_error_code(),
+        Some(
+            ErrorCode::DiskFull
+                | ErrorCode::SystemIoFailure
+                | ErrorCode::OutOfMemory
+                | ErrorCode::DatabaseBusy
+                | ErrorCode::DatabaseLocked
+                | ErrorCode::ReadOnly
+                | ErrorCode::CannotOpen
+                | ErrorCode::FileLockingProtocolFailed
+        )
+    )
+}
+
 fn commit_status_from_label(s: &str) -> AgentHistoryCommitStatus {
     match s {
         "PENDING" => AgentHistoryCommitStatus::Pending,
         "DISCARDED" => AgentHistoryCommitStatus::Discarded,
         _ => AgentHistoryCommitStatus::Committed,
     }
+}
+
+/// `wal_checkpoint(TRUNCATE)` that gives up at once when a reader (an
+/// agent search's snapshot, #3398) holds the WAL, instead of waiting out the
+/// connection's busy timeout while the caller may hold `write_lock` and block
+/// exports. Truncation is best-effort: the next pruner wake retries. The
+/// connection's busy timeout is restored afterwards.
+#[cfg(feature = "native")]
+fn truncate_wal_fail_fast(conn: &Connection) {
+    let previous: i64 = conn
+        .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+        .unwrap_or(0);
+    let _ = conn.busy_timeout(std::time::Duration::ZERO);
+    let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(
+        u64::try_from(previous).unwrap_or(0),
+    ));
+}
+
+/// A locked agent-search connection of one shard; see
+/// [`ReadStore::agent_search_guard`].
+pub enum AgentSearchGuard<'a> {
+    /// An in-memory store's shared connection.
+    Shared(std::sync::MutexGuard<'a, Connection>),
+    /// A file-backed shard's dedicated read-only search connection.
+    Own(std::sync::MutexGuard<'a, Option<Connection>>),
+}
+
+impl AgentSearchGuard<'_> {
+    fn conn(&self) -> rusqlite::Result<&Connection> {
+        match self {
+            Self::Shared(conn) => Ok(conn),
+            Self::Own(slot) => slot.as_ref().ok_or(rusqlite::Error::InvalidQuery),
+        }
+    }
+}
+
+/// Both phases of an agent-instance search (#3398) over one read snapshot per
+/// shard: every shard's search connection is locked and inside one read
+/// transaction for the whole of [`Self::read`], so the candidate summaries and
+/// the page's full rows can never come from different commits.
+pub struct AgentSearchSnapshot<'s, 'a> {
+    guards: &'s [AgentSearchGuard<'a>],
+    /// The shard index each phase-one candidate came from, so phase two looks
+    /// each key up on its own shard only.
+    origin: std::cell::RefCell<std::collections::HashMap<Key, usize>>,
+}
+
+impl AgentSearchSnapshot<'_, '_> {
+    /// Runs `read` with every guard's connection inside one read transaction,
+    /// rolled back afterwards (whatever `read` returns).
+    pub fn read<T, E: From<rusqlite::Error>>(
+        guards: &[AgentSearchGuard<'_>],
+        read: impl FnOnce(&AgentSearchSnapshot<'_, '_>) -> Result<T, E>,
+    ) -> Result<T, E> {
+        // Rolls back every begun transaction on drop, so a panicking `read`
+        // (or any early return) never leaves a cached connection inside a
+        // transaction pinning the WAL.
+        struct Rollback<'g, 'a> {
+            guards: &'g [AgentSearchGuard<'a>],
+            begun: usize,
+        }
+        impl Drop for Rollback<'_, '_> {
+            fn drop(&mut self) {
+                for guard in self.guards.iter().take(self.begun) {
+                    if let Ok(conn) = guard.conn() {
+                        let _ = conn.execute_batch("ROLLBACK");
+                    }
+                }
+            }
+        }
+        let mut tx = Rollback { guards, begun: 0 };
+        for guard in guards {
+            guard
+                .conn()
+                .and_then(|c| c.execute_batch("BEGIN"))
+                .map_err(E::from)?;
+            tx.begun += 1;
+        }
+        // A deferred transaction takes its snapshot at its first read: pin
+        // every shard's snapshot now, before either phase runs.
+        guards
+            .iter()
+            .try_for_each(|g| {
+                g.conn()?
+                    .query_row("SELECT 1 FROM sqlite_schema LIMIT 1", [], |_| Ok(()))
+                    .or_else(|e| match e {
+                        rusqlite::Error::QueryReturnedNoRows => Ok(()),
+                        e => Err(e),
+                    })
+            })
+            .map_err(E::from)?;
+        let snapshot = AgentSearchSnapshot {
+            guards,
+            origin: std::cell::RefCell::new(std::collections::HashMap::new()),
+        };
+        let out = read(&snapshot);
+        drop(tx);
+        out
+    }
+
+    /// Every shard's connection, each inside this snapshot's read
+    /// transaction: reads issued on them (a query-layer key page, a count, a
+    /// cursor lookup) see the same commit as [`Self::by_keys`].
+    pub fn connections(&self) -> rusqlite::Result<Vec<&Connection>> {
+        self.guards.iter().map(|g| g.conn()).collect()
+    }
+
+    /// Phase one over every shard: the candidate summary rows (unordered).
+    pub fn summaries(
+        &self,
+        pushdown: &AgentInstancePushdown,
+    ) -> rusqlite::Result<Vec<AgentInstanceRow>> {
+        let mut rows = Vec::new();
+        let mut origin = self.origin.borrow_mut();
+        for (shard, guard) in self.guards.iter().enumerate() {
+            for row in agent_instance_summaries_on(guard.conn()?, pushdown)? {
+                origin.insert(row.agent_instance_key, shard);
+                rows.push(row);
+            }
+        }
+        Ok(rows)
+    }
+
+    /// Phase two: the page's full rows, each key looked up only on the shard
+    /// phase one found it on (a key phase one never saw is looked up on every
+    /// shard).
+    pub fn by_keys(&self, keys: &[Key]) -> rusqlite::Result<Vec<AgentInstanceRow>> {
+        let origin = self.origin.borrow();
+        let mut per_shard: Vec<Vec<Key>> = vec![Vec::new(); self.guards.len()];
+        for &key in keys {
+            match origin.get(&key) {
+                Some(&shard) => {
+                    if let Some(bucket) = per_shard.get_mut(shard) {
+                        bucket.push(key);
+                    }
+                }
+                None => per_shard.iter_mut().for_each(|b| b.push(key)),
+            }
+        }
+        let mut rows = Vec::new();
+        for (guard, bucket) in self.guards.iter().zip(&per_shard) {
+            if !bucket.is_empty() {
+                rows.extend(agent_instances_by_keys_on(guard.conn()?, bucket)?);
+            }
+        }
+        rows.sort_by_key(|r| r.agent_instance_key);
+        Ok(rows)
+    }
+}
+
+fn agent_instance_summaries_on(
+    conn: &Connection,
+    pushdown: &AgentInstancePushdown,
+) -> rusqlite::Result<Vec<AgentInstanceRow>> {
+    if pushdown.is_empty_result() {
+        return Ok(Vec::new());
+    }
+    let (sql, args) = pushdown.select_sql();
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(args), map_agent_instance)?;
+    rows.collect()
+}
+
+fn agent_instances_by_keys_on(
+    conn: &Connection,
+    keys: &[Key],
+) -> rusqlite::Result<Vec<AgentInstanceRow>> {
+    let mut out = Vec::with_capacity(keys.len());
+    for chunk in keys.chunks(PUSHDOWN_MAX_IN) {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {AGENT_INSTANCE_COLS} FROM agent_instances \
+             WHERE agent_instance_key IN ({}) ORDER BY agent_instance_key",
+            vec!["?"; chunk.len()].join(",")
+        ))?;
+        let rows = stmt.query_map(
+            rusqlite::params_from_iter(chunk.iter().map(|k| *k as i64)),
+            map_agent_instance,
+        )?;
+        for row in rows {
+            out.push(row?);
+        }
+    }
+    out.sort_by_key(|r| r.agent_instance_key);
+    Ok(out)
 }
 
 fn map_agent_instance(r: &rusqlite::Row) -> rusqlite::Result<AgentInstanceRow> {
@@ -15129,6 +17147,73 @@ impl ReadStore {
         rows.collect()
     }
 
+    /// The search candidates for `pushdown` as SUMMARY rows (#3398): every
+    /// filter/sort column is real, the large payload columns are placeholders
+    /// (see [`agent_instance_summary_cols`]). Read from the covering
+    /// `idx_agent_instances_search`, so the scan never touches the prompt
+    /// overflow pages. Unordered. A search that also loads its page reads both
+    /// through [`Self::agent_search_guard`] so they share one snapshot.
+    pub fn try_agent_instance_summaries(
+        &self,
+        pushdown: &AgentInstancePushdown,
+    ) -> rusqlite::Result<Vec<AgentInstanceRow>> {
+        let guard = self.agent_search_guard()?;
+        agent_instance_summaries_on(guard.conn()?, pushdown)
+    }
+
+    /// The full rows of the given agent instances (the returned page of a
+    /// search, #3398), in `agent_instance_key` order. Unknown keys are absent.
+    pub fn try_agent_instances_by_keys(
+        &self,
+        keys: &[Key],
+    ) -> rusqlite::Result<Vec<AgentInstanceRow>> {
+        let guard = self.agent_search_guard()?;
+        agent_instances_by_keys_on(guard.conn()?, keys)
+    }
+
+    /// Runs `read` over this store's [`AgentSearchSnapshot`] (#3398): both
+    /// search phases inside one read transaction on the search connection.
+    pub fn with_agent_search_snapshot<T>(
+        &self,
+        read: impl FnOnce(&AgentSearchSnapshot<'_, '_>) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<T> {
+        let guards = [self.agent_search_guard()?];
+        AgentSearchSnapshot::read(&guards, read)
+    }
+
+    /// Locks the connection an agent-instance search reads through (#3398): a
+    /// file-backed shard's dedicated read-only connection (opened on first
+    /// use), so the read never holds the shared `conn` other request handlers
+    /// and the exporter use; an in-memory store (no path, nothing to share)
+    /// reads through `conn`. Hold it across [`AgentSearchSnapshot::read`] so
+    /// both search phases see one snapshot.
+    ///
+    /// Whether the store is in-memory is asked of the shared connection
+    /// itself (once, at open — see `search_file`), not inferred from the configured `path`: a configured
+    /// `:memory:` (or `file::memory:` URI) path is an in-memory database
+    /// SQLite reports with no file name, and opening that path again would
+    /// open a second, empty database. The dedicated connection opens the
+    /// file SQLite resolved for `conn`, so it is always the same database.
+    pub fn agent_search_guard(&self) -> rusqlite::Result<AgentSearchGuard<'_>> {
+        let mut slot = self.search_conn.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            let Some(file) = self.search_file.as_deref() else {
+                drop(slot);
+                return Ok(AgentSearchGuard::Shared(
+                    self.conn.lock().unwrap_or_else(|e| e.into_inner()),
+                ));
+            };
+            let conn = Connection::open_with_flags(
+                file,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            conn.busy_timeout(std::time::Duration::from_secs(5))?;
+            *slot = Some(conn);
+        }
+        Ok(AgentSearchGuard::Own(slot))
+    }
+
     /// A single AgentInstance by its dedicated key.
     pub fn agent_instance(&self, key: Key) -> Option<AgentInstanceRow> {
         self.try_agent_instance(key)
@@ -15194,7 +17279,7 @@ impl ReadStore {
 }
 
 #[cfg(test)]
-mod writability_tests {
+pub(crate) mod writability_tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use nanobpmn_engine_core::Event;
@@ -15250,6 +17335,35 @@ mod writability_tests {
         std::fs::remove_file(&path).ok();
         std::fs::remove_file(path.with_extension("sqlite-wal")).ok();
         std::fs::remove_file(path.with_extension("sqlite-shm")).ok();
+    }
+
+    /// A legacy build stored a `created_at` past `i64::MAX` as a wrapped
+    /// negative value; reopening must saturate it to `i64::MAX` like a current
+    /// insert, so SQL order and the clamping row mapper agree on cursors.
+    #[test]
+    fn reopen_normalizes_legacy_negative_incident_timestamps() {
+        let path = scratch_db();
+        {
+            let store = ReadStore::open(Some(&path)).expect("fresh open");
+            let conn = store.conn.lock().unwrap();
+            conn.execute_batch(
+                "INSERT INTO incidents (key, instance_key, element_instance_key, element_id, \
+                 kind, state, reason, created_at_ms, process_definition_id, \
+                 process_definition_key) VALUES (1, 10, 11, 'a', 0, 0, 'r', 0, 'p', 1), \
+                 (2, 10, 12, 'b', 0, 0, 'r', -1, 'p', 1);",
+            )
+            .unwrap();
+        }
+        let store = ReadStore::open(Some(&path)).expect("legacy reopen");
+        let conn = store.conn.lock().unwrap();
+        let rows: Vec<(i64, i64)> = conn
+            .prepare("SELECT key, created_at_ms FROM incidents ORDER BY key")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(rows, vec![(1, 0), (2, i64::MAX)]);
     }
 
     #[test]
@@ -15449,6 +17563,67 @@ mod writability_tests {
             500,
             "additive migration must NOT reset the exported_position (compaction floor)"
         );
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_file(path.with_extension("sqlite-wal")).ok();
+        std::fs::remove_file(path.with_extension("sqlite-shm")).ok();
+    }
+
+    #[test]
+    fn migration_resource_failure_is_surfaced_not_rebuilt() {
+        // #3398: a reconcile that fails for an environmental reason (here the
+        // page quota is full while building a new index) must surface the
+        // error, never fall back to the destructive rebuild that empties the
+        // tables and resets `exported_position`.
+        let path = scratch_db();
+        {
+            let store = ReadStore::open(Some(&path)).expect("fresh open");
+            let conn = store.conn.lock().unwrap();
+            // Enough rows that rebuilding the dropped index needs more pages
+            // than the quota headroom below, while a rebuild (which frees the
+            // old tables) would fit.
+            conn.execute(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20000) \
+                 INSERT INTO process_instances \
+                 (key, process_id, process_definition_id, process_definition_key, \
+                  version, state, start_date_ms, has_incident, tags, business_id) \
+                 SELECT i, 'p', 'p', printf('%0200d', i), 1, 1, 0, 0, '[]', NULL FROM n",
+                [],
+            )
+            .unwrap();
+            conn.execute("UPDATE meta SET v = 500 WHERE k = 'exported_position'", [])
+                .unwrap();
+            conn.execute_batch(
+                "DROP INDEX idx_process_instances_definition;
+                 DELETE FROM meta WHERE k = 'schema_version';",
+            )
+            .unwrap();
+        }
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        // No free pages left: the new index must grow the file.
+        conn.execute_batch("VACUUM").unwrap();
+        let pages: i64 = conn
+            .query_row("PRAGMA page_count", [], |r| r.get(0))
+            .unwrap();
+        let _: i64 = conn
+            .query_row(&format!("PRAGMA max_page_count = {pages}"), [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let err = ReadStore::ensure_schema_on(&conn).expect_err("quota-full migration must fail");
+        assert_eq!(err.sqlite_error_code(), Some(rusqlite::ErrorCode::DiskFull));
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM process_instances", [], |r| r.get(0))
+            .unwrap();
+        let cursor: i64 = conn
+            .query_row(
+                "SELECT v FROM meta WHERE k = 'exported_position'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 20000, "rows must survive a resource failure");
+        assert_eq!(cursor, 500, "cursor must survive a resource failure");
+        drop(conn);
         std::fs::remove_file(&path).ok();
         std::fs::remove_file(path.with_extension("sqlite-wal")).ok();
         std::fs::remove_file(path.with_extension("sqlite-shm")).ok();
@@ -16497,6 +18672,14 @@ mod definition_xml_tests {
     /// wall clock says — until the manifest is observed, then opens exactly
     /// past the observed entry count.
     fn observe_manifest(store: &ReadStore) {
+        // #3051 review: a boundary is only recorded in a bound archive.
+        if store.coverage_archive.lock().unwrap().is_none() {
+            assert!(
+                store
+                    .bind_instance_history_deletion_coverage_archive(1)
+                    .unwrap()
+            );
+        }
         assert!(store.instance_history_deletion_boundary_pending().unwrap());
         assert!(
             !store
@@ -16643,6 +18826,304 @@ mod definition_xml_tests {
                 .try_instance_history_deletion_covers(BOUNDARY + 1)
                 .unwrap(),
             "a post-upgrade entry dated before the upgrade is covered"
+        );
+    }
+
+    /// #3051: a boundary counted in one archive covers nothing once the
+    /// process is bound to another (a restart pointed at a different
+    /// directory or endpoint), and covers again when bound back. The archive
+    /// identity survives every schema rebuild with the boundary.
+    /// #3051 review: a binding whose provenance claim fails to persist must
+    /// leave the store unbound (reclaiming nothing), never bound in memory
+    /// to an archive the store did not record, and must not half-apply.
+    #[test]
+    fn a_failed_archive_binding_leaves_the_store_unbound() {
+        use nanobpmn_engine_core::Event;
+        let store = ReadStore::open(None).unwrap();
+        assert!(
+            store
+                .bind_instance_history_deletion_coverage_archive(11)
+                .unwrap()
+        );
+        store
+            .export(&[&Event::ProcessInstanceHistoryDeleted { instance_key: 5 }])
+            .unwrap();
+        assert!(store.instance_history_tombstones_reclaimable().unwrap());
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute_batch(
+                "CREATE TEMP TRIGGER fail_meta_insert BEFORE INSERT ON meta \
+                 BEGIN SELECT RAISE(ABORT, 'injected'); END; \
+                 CREATE TEMP TRIGGER fail_meta_update BEFORE UPDATE ON meta \
+                 BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+            )
+            .unwrap();
+        }
+        assert!(
+            store
+                .bind_instance_history_deletion_coverage_archive(22)
+                .is_err()
+        );
+        assert!(
+            !store.instance_history_tombstones_reclaimable().unwrap(),
+            "a failed binding leaves the store unbound"
+        );
+        assert!(
+            store.coverage_archive.lock().unwrap().is_none(),
+            "no in-memory binding survives a failed claim"
+        );
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute_batch("DROP TRIGGER fail_meta_insert; DROP TRIGGER fail_meta_update;")
+                .unwrap();
+        }
+        // Recovery: a successful rebinding to the original archive works.
+        assert!(
+            store
+                .bind_instance_history_deletion_coverage_archive(11)
+                .unwrap()
+        );
+        assert!(store.instance_history_tombstones_reclaimable().unwrap());
+    }
+
+    #[test]
+    fn a_boundary_counted_in_another_archive_covers_nothing() {
+        let store = ReadStore::open(None).unwrap();
+        downgrade_to_v31(&store);
+        store.ensure_schema().unwrap();
+        assert!(
+            store
+                .bind_instance_history_deletion_coverage_archive(11)
+                .unwrap()
+        );
+        observe_manifest(&store);
+        assert!(
+            store
+                .try_instance_history_deletion_covers(BOUNDARY + 1)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .bind_instance_history_deletion_coverage_archive(22)
+                .unwrap(),
+            "binding another archive reports the mismatch"
+        );
+        assert!(
+            !store
+                .try_instance_history_deletion_covers(BOUNDARY + 1)
+                .unwrap(),
+            "a position from another archive covers nothing"
+        );
+        for keep in [
+            super::RebuildKeep::RetractionsOnly,
+            super::RebuildKeep::CorrelationSnapshots,
+            super::RebuildKeep::ReseedState,
+        ] {
+            let conn = store.conn.lock().unwrap();
+            super::rebuild_schema_preserving_retractions(&conn, keep).unwrap();
+            drop(conn);
+            assert!(
+                !store
+                    .try_instance_history_deletion_covers(BOUNDARY + 1)
+                    .unwrap()
+            );
+        }
+        assert!(
+            store
+                .bind_instance_history_deletion_coverage_archive(11)
+                .unwrap()
+        );
+        assert!(
+            store
+                .try_instance_history_deletion_covers(BOUNDARY + 1)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .try_instance_history_deletion_covers(BOUNDARY)
+                .unwrap()
+        );
+    }
+
+    /// #3051 review: switching A -> B -> A must not lose A's tombstones while
+    /// bound to B: reclamation fails closed on a mismatched (or no) binding,
+    /// so the old tombstone still hides A's archived history on switch-back.
+    #[test]
+    fn tombstones_survive_a_switch_to_another_archive_and_back() {
+        use nanobpmn_engine_core::Event;
+        let store = ReadStore::open(None).unwrap();
+        downgrade_to_v31(&store);
+        store.ensure_schema().unwrap();
+        assert!(
+            store
+                .bind_instance_history_deletion_coverage_archive(11)
+                .unwrap()
+        );
+        observe_manifest(&store);
+        store
+            .export(&[&Event::ProcessInstanceHistoryDeleted { instance_key: 5 }])
+            .unwrap();
+        assert!(
+            !store
+                .bind_instance_history_deletion_coverage_archive(22)
+                .unwrap()
+        );
+        assert!(!store.instance_history_tombstones_reclaimable().unwrap());
+        assert_eq!(
+            store
+                .prune_instance_history_tombstones(0, |_| false)
+                .unwrap(),
+            0,
+            "an empty archive B must not reclaim A's tombstones"
+        );
+        assert!(
+            store
+                .bind_instance_history_deletion_coverage_archive(11)
+                .unwrap()
+        );
+        assert!(store.try_is_instance_history_deleted(5).unwrap());
+        // A switch makes provenance mixed for good: a tombstone written while
+        // bound to B may hide a record only B's archive holds.
+        assert!(!store.instance_history_tombstones_reclaimable().unwrap());
+    }
+
+    /// #3051 review: a fresh, fully covered store never measures a boundary,
+    /// so archive provenance must still be recorded on first binding:
+    /// A -> empty B -> A must not reclaim A's tombstones while bound to B.
+    #[test]
+    fn fresh_store_tombstones_survive_a_switch_to_another_archive_and_back() {
+        use nanobpmn_engine_core::Event;
+        let store = ReadStore::open(None).unwrap();
+        assert!(!store.instance_history_tombstones_reclaimable().unwrap());
+        assert!(
+            store
+                .bind_instance_history_deletion_coverage_archive(11)
+                .unwrap()
+        );
+        store
+            .export(&[&Event::ProcessInstanceHistoryDeleted { instance_key: 5 }])
+            .unwrap();
+        assert!(store.instance_history_tombstones_reclaimable().unwrap());
+        store
+            .bind_instance_history_deletion_coverage_archive(22)
+            .unwrap();
+        assert!(!store.instance_history_tombstones_reclaimable().unwrap());
+        assert_eq!(
+            store
+                .prune_instance_history_tombstones(0, |_| false)
+                .unwrap(),
+            0,
+            "an empty archive B must not reclaim A's tombstones"
+        );
+        // Provenance survives a schema rebuild.
+        store.ensure_schema().unwrap();
+        assert!(!store.instance_history_tombstones_reclaimable().unwrap());
+        store
+            .bind_instance_history_deletion_coverage_archive(11)
+            .unwrap();
+        assert!(store.try_is_instance_history_deleted(5).unwrap());
+        // A switch makes provenance mixed for good: a tombstone written while
+        // bound to B may hide a record only B's archive holds.
+        assert!(!store.instance_history_tombstones_reclaimable().unwrap());
+    }
+
+    /// #3051 review: a tombstone written while bound to B (after first
+    /// binding A) must not be reclaimed on returning to an empty A, or a
+    /// switch back to B could serve the deleted record.
+    #[test]
+    fn a_tombstone_written_under_another_archive_survives_a_switch_back() {
+        use nanobpmn_engine_core::Event;
+        let store = ReadStore::open(None).unwrap();
+        store
+            .bind_instance_history_deletion_coverage_archive(11)
+            .unwrap();
+        store
+            .bind_instance_history_deletion_coverage_archive(22)
+            .unwrap();
+        store
+            .export(&[&Event::ProcessInstanceHistoryDeleted { instance_key: 7 }])
+            .unwrap();
+        store
+            .bind_instance_history_deletion_coverage_archive(11)
+            .unwrap();
+        assert!(!store.instance_history_tombstones_reclaimable().unwrap());
+        assert_eq!(
+            store
+                .prune_instance_history_tombstones(0, |_| false)
+                .unwrap(),
+            0
+        );
+        assert!(store.try_is_instance_history_deleted(7).unwrap());
+    }
+
+    /// #3051 review: a legacy store already holding tombstones (of an
+    /// unknown archive) when provenance is first claimed must never reclaim
+    /// them, whichever archive it is first bound to.
+    #[test]
+    fn legacy_tombstones_of_unknown_provenance_are_never_reclaimed() {
+        use nanobpmn_engine_core::Event;
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export(&[&Event::ProcessInstanceHistoryDeleted { instance_key: 9 }])
+            .unwrap();
+        store
+            .bind_instance_history_deletion_coverage_archive(22)
+            .unwrap();
+        assert!(!store.instance_history_tombstones_reclaimable().unwrap());
+        assert_eq!(
+            store
+                .prune_instance_history_tombstones(0, |_| false)
+                .unwrap(),
+            0
+        );
+        store.ensure_schema().unwrap();
+        assert!(!store.instance_history_tombstones_reclaimable().unwrap());
+        assert!(store.try_is_instance_history_deleted(9).unwrap());
+    }
+
+    /// #3051 review: a partial boundary recorded before the archive-identity
+    /// key existed carries no identity. It must cover nothing, and an
+    /// upgrade-and-restart (schema init) turns it back to pending, so it is
+    /// re-measured in, and tagged with, the archive the process binds.
+    #[test]
+    fn an_untagged_legacy_boundary_is_remeasured_after_restart() {
+        let store = ReadStore::open(None).unwrap();
+        downgrade_to_v31(&store);
+        store.ensure_schema().unwrap();
+        // Simulate the pre-identity build: a counted boundary of 0, no archive.
+        {
+            let conn = store.conn.lock().unwrap();
+            super::set_instance_history_deletion_boundary(&conn, 0).unwrap();
+            conn.execute(
+                "DELETE FROM meta WHERE k = ?1",
+                rusqlite::params![super::INSTANCE_HISTORY_DELETION_ARCHIVE_KEY],
+            )
+            .unwrap();
+        }
+        assert!(
+            store
+                .bind_instance_history_deletion_coverage_archive(33)
+                .unwrap()
+        );
+        assert!(
+            !store.try_instance_history_deletion_covers(1).unwrap(),
+            "an untagged boundary covers nothing"
+        );
+        store.ensure_schema().unwrap();
+        assert!(
+            store.instance_history_deletion_boundary_pending().unwrap(),
+            "restart turns the untagged boundary back to pending"
+        );
+        observe_manifest(&store);
+        assert!(
+            store
+                .try_instance_history_deletion_covers(BOUNDARY + 1)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .try_instance_history_deletion_covers(BOUNDARY)
+                .unwrap()
         );
     }
 
@@ -16843,6 +19324,36 @@ mod definition_xml_tests {
         assert!(!store.reconcile_engine_deletions(&state).unwrap());
         store.export(&[&process]).unwrap();
         assert!(store.process_definition_by_key(42).is_none());
+    }
+
+    /// #3448: a deferred reconcile waits for the replay, snapshots the
+    /// deletions at boot, and runs exactly once.
+    #[test]
+    fn deferred_engine_deletions_apply_only_when_reconciled() {
+        use nanobpmn_engine_core::DeletedResourceKind as K;
+        let store = ReadStore::open(None).unwrap();
+        let process = deployed_event(42, "<x/>");
+        store.export(&[&process]).unwrap();
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute("DELETE FROM deleted_resources", []).unwrap();
+            conn.execute(
+                "UPDATE meta SET v = ?1 WHERE k = 'schema_version'",
+                rusqlite::params![super::DELETION_TOMBSTONES_SCHEMA_VERSION - 1],
+            )
+            .unwrap();
+            ReadStore::ensure_schema_on(&conn).unwrap();
+        }
+        let mut state = nanobpmn_engine_core::State::default();
+        state.deleted_resources.insert(42, K::Process);
+        assert!(store.defer_engine_deletions(&state).unwrap());
+        // Deferred: the held suffix may still read the row.
+        assert!(store.process_definition_by_key(42).is_some());
+        assert!(store.reconcile_deferred_engine_deletions().unwrap());
+        assert!(store.process_definition_by_key(42).is_none());
+        assert!(!store.reconcile_deferred_engine_deletions().unwrap());
+        // Nothing pending: nothing deferred.
+        assert!(!store.defer_engine_deletions(&state).unwrap());
     }
 
     /// #2278: a reseed from an engine snapshot that already holds the
@@ -19657,6 +22168,847 @@ mod definition_xml_tests {
         assert_eq!(store.active_instance_count(), 1);
     }
 
+    /// #3707: a running instance wrongly retired as `Completed` by the orphan
+    /// sweep (the engine kept running it) is restored to `Active` by its next
+    /// new element activation, and the active gauge follows. A re-delivered
+    /// activation of an already-projected element never resurrects a finished
+    /// instance.
+    #[test]
+    fn new_element_activation_restores_an_instance_retired_while_running() {
+        use nanobpmn_engine_core::ProcessInstanceState;
+        let activating = |ei: u64| Event::ElementActivating {
+            instance_key: 10,
+            element_instance_key: ei,
+            element_id: "waitPoll".to_string(),
+            scope: 10,
+            race: None,
+        };
+        let state = |store: &ReadStore| store.process_instance(10).map(|r| r.state);
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export(&[&created_event(10), &activating(100)])
+            .unwrap();
+        // The sweep misses the instance in the live set and retires it.
+        let live = std::collections::BTreeSet::new();
+        assert_eq!(
+            store.reconcile_orphaned_active(&store.active_instance_candidates(), &live),
+            1
+        );
+        assert_eq!(state(&store), Some(ProcessInstanceState::Completed));
+        assert_eq!(store.active_instance_count(), 0);
+
+        // A re-delivery of the already-projected element is not evidence.
+        store.export(&[&activating(100)]).unwrap();
+        assert_eq!(state(&store), Some(ProcessInstanceState::Completed));
+
+        // The engine fires the next poll timer: a new element activation.
+        store.export(&[&activating(101)]).unwrap();
+        assert_eq!(state(&store), Some(ProcessInstanceState::Active));
+        assert_eq!(store.active_instance_count(), 1);
+        // A running instance carries no end date: the sweep's inferred one
+        // is cleared with the restoration.
+        assert_eq!(store.process_instance(10).unwrap().end_date_ms, None);
+        // A further activation does not double-count.
+        store.export(&[&activating(102)]).unwrap();
+        assert_eq!(store.active_instance_count(), 1);
+
+        // A genuinely completed or terminated instance is never resurrected by a
+        // re-delivered activation.
+        store
+            .export(&[&Event::ProcessInstanceCompleted { instance_key: 10 }])
+            .unwrap();
+        store.export(&[&activating(102)]).unwrap();
+        assert_eq!(state(&store), Some(ProcessInstanceState::Completed));
+        assert_eq!(store.active_instance_count(), 0);
+        // Not even a never-projected element key reopens it now: the engine's
+        // terminal event made the completion authoritative.
+        store.export(&[&activating(103)]).unwrap();
+        assert_eq!(state(&store), Some(ProcessInstanceState::Completed));
+        assert_eq!(store.active_instance_count(), 0);
+    }
+
+    /// #3707 review: a missing element row does not prove a new activation.
+    /// After a snapshot seed (open tokens only) or a terminal-archive recovery
+    /// (no element history), replaying an OLD activation of an authoritatively
+    /// completed or terminated instance finds no element row. It must never
+    /// reopen the instance: only a sweep-retired row is restorable.
+    #[test]
+    fn replayed_activation_never_reopens_an_authoritatively_terminal_instance() {
+        use nanobpmn_engine_core::ProcessInstanceState;
+        let activating = |pi: u64, ei: u64| Event::ElementActivating {
+            instance_key: pi,
+            element_instance_key: ei,
+            element_id: "waitPoll".to_string(),
+            scope: pi,
+            race: None,
+        };
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export(&[
+                &created_event(10),
+                &Event::ProcessInstanceCompleted { instance_key: 10 },
+                &created_event(11),
+                &Event::ProcessInstanceTerminated { instance_key: 11 },
+            ])
+            .unwrap();
+        // Element keys never projected: what a seed or archive recovery leaves.
+        store
+            .export(&[&activating(10, 500), &activating(11, 501)])
+            .unwrap();
+        assert_eq!(
+            store.process_instance(10).map(|r| r.state),
+            Some(ProcessInstanceState::Completed)
+        );
+        assert_eq!(
+            store.process_instance(11).map(|r| r.state),
+            Some(ProcessInstanceState::Terminated)
+        );
+        assert_eq!(store.active_instance_count(), 0);
+
+        // A sweep-retired row whose genuine completion is then re-delivered is
+        // authoritative too.
+        store.export(&[&created_event(12)]).unwrap();
+        let live = std::collections::BTreeSet::new();
+        assert_eq!(
+            store.reconcile_orphaned_active(&store.active_instance_candidates(), &live),
+            1
+        );
+        store
+            .export(&[&Event::ProcessInstanceCompleted { instance_key: 12 }])
+            .unwrap();
+        store.export(&[&activating(12, 502)]).unwrap();
+        assert_eq!(
+            store.process_instance(12).map(|r| r.state),
+            Some(ProcessInstanceState::Completed)
+        );
+        assert_eq!(store.active_instance_count(), 0);
+    }
+
+    /// #3707 review: an adopted snapshot that confirms a swept instance
+    /// completed is authoritative. It clears the retirement marker, so a
+    /// replayed old activation (whose element row is absent) never reopens it.
+    #[test]
+    fn snapshot_confirming_completion_clears_the_sweep_marker() {
+        use nanobpmn_engine_core::{Command, Engine, Event, ProcessInstanceState};
+
+        let mut engine = Engine::new();
+        let def: ProcessDefinition = ProcessBuilder::new("p")
+            .start_event("s")
+            .service_task("t", "w")
+            .end_event("e")
+            .connect("s", "t")
+            .connect("t", "e")
+            .build()
+            .unwrap();
+        let mut events: Vec<Event> = Vec::new();
+        events.extend(engine.apply_command(Command::DeployProcess(def)).unwrap());
+        events.extend(engine.apply_command(Command::create_instance("p")).unwrap());
+        let inst = *engine.state().instances.keys().next().unwrap();
+        let job = *engine.state().jobs.keys().next().unwrap();
+
+        let store = ReadStore::open(None).unwrap();
+        let refs: Vec<&Event> = events.iter().collect();
+        store.export(&refs).unwrap();
+        // The sweep misses the instance and retires it, inferring an end date.
+        super::test_clock::set(Some(1_000_000_000_000));
+        let live = std::collections::BTreeSet::new();
+        assert_eq!(
+            store.reconcile_orphaned_active(&store.active_instance_candidates(), &live),
+            1
+        );
+        assert_eq!(
+            store.process_instance(inst).and_then(|r| r.end_date_ms),
+            Some(1_000_000_000_000)
+        );
+        super::test_clock::set(Some(1_000_000_500_000));
+
+        // The leader completes it; the follower sees that only in a snapshot.
+        engine
+            .apply_command(Command::activate_jobs("w", "worker", 1, 60_000, 1))
+            .unwrap();
+        engine.apply_command(Command::complete_job(job)).unwrap();
+        assert_eq!(
+            engine.state().instances.get(&inst).map(|i| i.state),
+            Some(ProcessInstanceState::Completed),
+            "precondition: the snapshot retains the completed instance"
+        );
+        store.reconcile_from_engine_state(engine.state()).unwrap();
+        // #3724 review: the sweep's inferred end date is replaced by the
+        // snapshot reconciliation's terminal-date fallback.
+        assert_eq!(
+            store.process_instance(inst).and_then(|r| r.end_date_ms),
+            Some(1_000_000_500_000)
+        );
+        super::test_clock::set(None);
+
+        // A replayed old activation, element row absent, must not reopen it.
+        store
+            .export(&[&Event::ElementActivating {
+                instance_key: inst,
+                element_instance_key: 9_999_999,
+                element_id: "t".to_string(),
+                scope: inst,
+                race: None,
+            }])
+            .unwrap();
+        assert_eq!(
+            store.process_instance(inst).map(|r| r.state),
+            Some(ProcessInstanceState::Completed)
+        );
+        assert_eq!(store.active_instance_count(), 0);
+    }
+
+    /// #3707 review: a running instance retired as `Completed` before the
+    /// `sweep_retired` marker existed (the migration leaves it at 0) is healed
+    /// at boot from the engine's authoritative live set; a historical
+    /// completion absent from the live set is never reopened.
+    #[test]
+    fn boot_repair_restores_pre_upgrade_swept_running_instances() {
+        use nanobpmn_engine_core::ProcessInstanceState;
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export(&[
+                &created_event(10),
+                &created_event(11),
+                &Event::ProcessInstanceCompleted { instance_key: 11 },
+            ])
+            .unwrap();
+        // The pre-upgrade sweep's footprint: Completed, marker unset.
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE process_instances SET state = ?2, sweep_retired = 0, \
+                 end_date_ms = start_date_ms WHERE key = ?1",
+                rusqlite::params![
+                    10i64,
+                    super::instance_state_code(ProcessInstanceState::Completed)
+                ],
+            )
+            .unwrap();
+        store.count_active_on(&store.conn.lock().unwrap());
+        assert_eq!(store.active_instance_count(), 0);
+
+        // The engine still holds 10 live; 11 is a genuine completion.
+        assert_eq!(store.restore_live_completed(&[10, 99]), 1);
+        assert_eq!(
+            store.process_instance(10).map(|r| r.state),
+            Some(ProcessInstanceState::Active)
+        );
+        assert_eq!(store.process_instance(10).unwrap().end_date_ms, None);
+        assert_eq!(
+            store.process_instance(11).map(|r| r.state),
+            Some(ProcessInstanceState::Completed)
+        );
+        assert_eq!(store.active_instance_count(), 1);
+        // Idempotent.
+        assert_eq!(store.restore_live_completed(&[10]), 0);
+        assert_eq!(store.active_instance_count(), 1);
+    }
+
+    /// #3723 review: a storage failure mid-repair is an `Err` (not "restored
+    /// nothing"), and rolls the whole repair back, so a deferred repair stays
+    /// pending and retries instead of being cleared as done.
+    #[test]
+    fn try_restore_live_completed_reports_storage_errors_and_rolls_back() {
+        use nanobpmn_engine_core::ProcessInstanceState;
+        let store = ReadStore::open(None).unwrap();
+        store.export(&[&created_event(10)]).unwrap();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE process_instances SET state = ?2 WHERE key = ?1",
+                rusqlite::params![
+                    10i64,
+                    super::instance_state_code(ProcessInstanceState::Completed)
+                ],
+            )
+            .unwrap();
+        // Make the incident reopen (run for every restored row) fail.
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute("DROP TABLE incidents", [])
+            .unwrap();
+        assert!(store.try_restore_live_completed(&[10]).is_err());
+        assert_eq!(store.restore_live_completed(&[10]), 0);
+        assert_eq!(
+            store.process_instance(10).map(|r| r.state),
+            Some(ProcessInstanceState::Completed),
+            "a failed repair must roll back"
+        );
+    }
+
+    /// #3707 review: a genuine completion or termination arriving after the
+    /// sweep retired the row replaces the sweep's inferred end date with the
+    /// engine's terminal instant (the `state = 0` update skips the row).
+    #[test]
+    fn terminal_event_after_sweep_replaces_inferred_end_date() {
+        use nanobpmn_engine_core::ProcessInstanceState;
+        for (terminal, want) in [
+            (
+                Event::ProcessInstanceCompleted { instance_key: 10 },
+                ProcessInstanceState::Completed,
+            ),
+            (
+                Event::ProcessInstanceTerminated { instance_key: 10 },
+                ProcessInstanceState::Terminated,
+            ),
+        ] {
+            let store = ReadStore::open(None).unwrap();
+            store.export(&[&created_event(10)]).unwrap();
+            let live = std::collections::BTreeSet::new();
+            assert_eq!(
+                store.reconcile_orphaned_active(&store.active_instance_candidates(), &live),
+                1
+            );
+            // Pin the sweep's inferred end date to a sentinel below any clock
+            // reading, so the terminal event's own instant is observable.
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE process_instances SET start_date_ms = 0, end_date_ms = 1 WHERE key = 10",
+                    [],
+                )
+                .unwrap();
+            store.export(&[&terminal]).unwrap();
+            let row = store.process_instance(10).unwrap();
+            assert_eq!(row.state, want);
+            let end = row.end_date_ms.unwrap();
+            assert!(
+                end > 1,
+                "terminal event must restamp the end date, got {end}"
+            );
+        }
+    }
+
+    /// #3707 review: a terminal event that settles a sweep-retired row is the
+    /// row's first authoritative terminal, so it must report the key (archive
+    /// capture, engine retirement) exactly once, without moving the gauge the
+    /// sweep already moved. Covers both pending and settled sweep markers.
+    #[test]
+    fn terminal_event_after_sweep_reports_key_once() {
+        for settled in [false, true] {
+            for terminal in [
+                Event::ProcessInstanceCompleted { instance_key: 10 },
+                Event::ProcessInstanceTerminated { instance_key: 10 },
+            ] {
+                let store = ReadStore::open(None).unwrap();
+                store.export(&[&created_event(10)]).unwrap();
+                let live = std::collections::BTreeSet::new();
+                assert_eq!(
+                    store.reconcile_orphaned_active(&store.active_instance_candidates(), &live),
+                    1
+                );
+                if settled {
+                    store
+                        .conn
+                        .lock()
+                        .unwrap()
+                        .execute(
+                            "UPDATE process_instances SET sweep_retired = ?1 WHERE key = 10",
+                            rusqlite::params![crate::store::SWEEP_SETTLED],
+                        )
+                        .unwrap();
+                }
+                let first = store.export(&[&terminal]).unwrap();
+                assert_eq!(first.terminal_keys, vec![10]);
+                assert_eq!(first.inflight_delta, 0);
+                let again = store.export(&[&terminal]).unwrap();
+                assert!(again.terminal_keys.is_empty());
+                assert_eq!(again.inflight_delta, 0);
+            }
+        }
+    }
+
+    /// #3707 review: a sweep-retired row must survive terminal pruning until
+    /// it is authoritatively settled, or the next activation finds no row to
+    /// restore. Covers sweep -> prune -> activation.
+    /// #3707 review: a genuine orphan (its terminal never reaches this
+    /// projection) must not stay sweep-retired forever, or retention can never
+    /// reclaim it. A later sweep that again finds it absent from the engine's
+    /// live set settles it, making it evictable; a key that is live is not.
+    #[test]
+    fn repeat_sweep_settles_still_absent_sweep_retired_rows() {
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export(&[&created_event(20), &created_event(21)])
+            .unwrap();
+        // 22: an authoritative completion, the newest evictable row, which
+        // `max_keep = 1` retains, so any other evictable row is pruned.
+        store
+            .export(&[
+                &created_event(22),
+                &Event::ProcessInstanceCompleted { instance_key: 22 },
+            ])
+            .unwrap();
+        let none = std::collections::BTreeSet::new();
+        assert_eq!(
+            store.reconcile_orphaned_active(&store.active_instance_candidates(), &none),
+            2
+        );
+        // Both are recoverable after the first sweep: nothing is evictable.
+        assert_eq!(store.prune_terminal_instances(1, 0).unwrap().count, 0);
+        // Later sweeps: 20 stays absent (genuine orphan); 21 shows up live.
+        // Neither is settled before the grace of `SWEEP_SETTLE_STRIKES` sweeps.
+        let live: std::collections::BTreeSet<u64> = [21].into_iter().collect();
+        for _ in 1..super::SWEEP_SETTLE_STRIKES - 1 {
+            store.reconcile_orphaned_active(&store.active_instance_candidates(), &live);
+        }
+        assert_eq!(store.prune_terminal_instances(1, 0).unwrap().count, 0);
+        store.reconcile_orphaned_active(&store.active_instance_candidates(), &live);
+        assert_eq!(store.prune_terminal_instances(1, 0).unwrap().count, 1);
+        assert!(store.process_instance(20).is_none());
+        assert!(store.process_instance(21).is_some());
+    }
+
+    /// #3723: settlement of earlier sweep-retired rows is scoped to the
+    /// partitions whose live set was collected. A retired row on an
+    /// uncollected partition (absent from `live` only because its partition
+    /// was not read) never accumulates strikes, so it never becomes evictable
+    /// while its instance may still be running.
+    #[test]
+    fn scoped_settlement_skips_retired_rows_of_uncollected_partitions() {
+        let store = ReadStore::open(None).unwrap();
+        // Key 25 lives on partition 0 (a plain local key).
+        store.export(&[&created_event(25)]).unwrap();
+        // A newer genuine completion, kept by the `max_keep = 1` budget below.
+        store
+            .export(&[
+                &created_event(26),
+                &Event::ProcessInstanceCompleted { instance_key: 26 },
+            ])
+            .unwrap();
+        let none = std::collections::BTreeSet::new();
+        let p0: std::collections::BTreeSet<u64> = [super::partition_of(25)].into_iter().collect();
+        // Retire it while its partition WAS collected.
+        assert_eq!(
+            store.reconcile_orphaned_active_scoped(
+                &store.active_instance_candidates(),
+                &none,
+                Some(&p0)
+            ),
+            1
+        );
+        // Many later sweeps that did NOT collect its partition: no strikes.
+        let other: std::collections::BTreeSet<u64> = [super::partition_of(25).wrapping_add(1)]
+            .into_iter()
+            .collect();
+        for _ in 0..2 * super::SWEEP_SETTLE_STRIKES {
+            store.reconcile_orphaned_active_scoped(&[], &none, Some(&other));
+        }
+        assert_eq!(store.prune_terminal_instances(1, 0).unwrap().count, 0);
+        // An empty scope (e.g. boot under Raft) never settles either.
+        let empty = std::collections::BTreeSet::new();
+        for _ in 0..2 * super::SWEEP_SETTLE_STRIKES {
+            store.reconcile_orphaned_active_scoped(&[], &none, Some(&empty));
+        }
+        assert_eq!(store.prune_terminal_instances(1, 0).unwrap().count, 0);
+        // Once its partition is collected again, absence counts as before.
+        for _ in 0..super::SWEEP_SETTLE_STRIKES {
+            store.reconcile_orphaned_active_scoped(&[], &none, Some(&p0));
+        }
+        assert_eq!(store.prune_terminal_instances(1, 0).unwrap().count, 1);
+    }
+
+    /// #3724 review: a live observation resets the absence count, so isolated
+    /// misses of a long-waiting live instance, separated by live sightings,
+    /// never settle its retirement (which would make it evictable and no
+    /// longer restorable).
+    #[test]
+    fn alternating_missing_and_live_sweeps_never_settle() {
+        let store = ReadStore::open(None).unwrap();
+        store.export(&[&created_event(23)]).unwrap();
+        store
+            .export(&[
+                &created_event(24),
+                &Event::ProcessInstanceCompleted { instance_key: 24 },
+            ])
+            .unwrap();
+        let none = std::collections::BTreeSet::new();
+        let live: std::collections::BTreeSet<u64> = [23].into_iter().collect();
+        for _ in 0..2 * super::SWEEP_SETTLE_STRIKES {
+            store.reconcile_orphaned_active(&store.active_instance_candidates(), &none);
+            store.reconcile_orphaned_active(&store.active_instance_candidates(), &live);
+        }
+        assert_eq!(store.prune_terminal_instances(1, 0).unwrap().count, 0);
+        // Still restorable by an activation.
+        store
+            .export(&[&Event::ElementActivating {
+                instance_key: 23,
+                element_instance_key: 923,
+                element_id: "late".to_string(),
+                scope: 23,
+                race: None,
+            }])
+            .unwrap();
+        assert_eq!(
+            store.process_instance(23).map(|r| r.state),
+            Some(nanobpmn_engine_core::ProcessInstanceState::Active)
+        );
+    }
+
+    /// #3707 review: the engine terminating an instance the orphan sweep had
+    /// retired as `Completed` corrects it to `Terminated` without moving the
+    /// active gauge; a re-delivered termination changes nothing.
+    #[test]
+    fn terminated_after_sweep_retirement_reports_terminated() {
+        use nanobpmn_engine_core::ProcessInstanceState;
+        let store = ReadStore::open(None).unwrap();
+        store.export(&[&created_event(40)]).unwrap();
+        let none = std::collections::BTreeSet::new();
+        assert_eq!(
+            store.reconcile_orphaned_active(&store.active_instance_candidates(), &none),
+            1
+        );
+        assert_eq!(
+            store.process_instance(40).map(|r| r.state),
+            Some(ProcessInstanceState::Completed)
+        );
+        let gauge = store.active_instance_count();
+        let term = Event::ProcessInstanceTerminated { instance_key: 40 };
+        store.export(&[&term]).unwrap();
+        assert_eq!(
+            store.process_instance(40).map(|r| r.state),
+            Some(ProcessInstanceState::Terminated)
+        );
+        assert_eq!(store.active_instance_count(), gauge);
+        store.export(&[&term]).unwrap();
+        assert_eq!(
+            store.process_instance(40).map(|r| r.state),
+            Some(ProcessInstanceState::Terminated)
+        );
+        assert_eq!(store.active_instance_count(), gauge);
+    }
+
+    /// #3707 review: a termination arriving after the sweep retirement was
+    /// settled (sweep -> settlement -> termination) still corrects the
+    /// inferred `Completed` to `Terminated`, without moving the gauge, and
+    /// the settled row stays evictable.
+    #[test]
+    fn terminated_after_settled_sweep_retirement_reports_terminated() {
+        use nanobpmn_engine_core::ProcessInstanceState;
+        let store = ReadStore::open(None).unwrap();
+        store.export(&[&created_event(41)]).unwrap();
+        let none = std::collections::BTreeSet::new();
+        for _ in 0..=super::SWEEP_SETTLE_STRIKES {
+            store.reconcile_orphaned_active(&store.active_instance_candidates(), &none);
+        }
+        let gauge = store.active_instance_count();
+        store
+            .export(&[&Event::ProcessInstanceTerminated { instance_key: 41 }])
+            .unwrap();
+        assert_eq!(
+            store.process_instance(41).map(|r| r.state),
+            Some(ProcessInstanceState::Terminated)
+        );
+        assert_eq!(store.active_instance_count(), gauge);
+    }
+
+    /// #3707 review: a settled sweep retirement is not restorable by an
+    /// activation, but is still evictable.
+    #[test]
+    fn settled_sweep_retirement_is_not_restored_by_activation() {
+        use nanobpmn_engine_core::ProcessInstanceState;
+        let store = ReadStore::open(None).unwrap();
+        store.export(&[&created_event(42)]).unwrap();
+        let none = std::collections::BTreeSet::new();
+        for _ in 0..=super::SWEEP_SETTLE_STRIKES {
+            store.reconcile_orphaned_active(&store.active_instance_candidates(), &none);
+        }
+        store
+            .export(&[&Event::ElementActivating {
+                instance_key: 42,
+                element_instance_key: 902,
+                element_id: "late".to_string(),
+                scope: 42,
+                race: None,
+            }])
+            .unwrap();
+        assert_eq!(
+            store.process_instance(42).map(|r| r.state),
+            Some(ProcessInstanceState::Completed)
+        ); // Evictable: a newer authoritative completion is kept, 42 is pruned.
+        store
+            .export(&[
+                &created_event(44),
+                &Event::ProcessInstanceCompleted { instance_key: 44 },
+            ])
+            .unwrap();
+        assert_eq!(store.prune_terminal_instances(1, 0).unwrap().count, 1);
+        assert!(store.process_instance(42).is_none());
+    }
+
+    /// #3707 review: a suspension projected after a sweep retirement is kept,
+    /// so the boot repair restores the row as Suspended (sweep -> suspend ->
+    /// boot repair), not Active.
+    #[test]
+    fn suspend_after_sweep_retirement_survives_boot_repair() {
+        use nanobpmn_engine_core::ProcessInstanceState;
+        let store = ReadStore::open(None).unwrap();
+        store.export(&[&created_event(43)]).unwrap();
+        let none = std::collections::BTreeSet::new();
+        store.reconcile_orphaned_active(&store.active_instance_candidates(), &none);
+        store
+            .export(&[&Event::ProcessInstanceSuspended {
+                instance_key: 43,
+                at: 1_700_000_000_000,
+            }])
+            .unwrap();
+        // Still reads as the inferred terminal until restored.
+        assert_eq!(
+            store.process_instance(43).map(|r| r.state),
+            Some(ProcessInstanceState::Completed)
+        );
+        assert_eq!(store.restore_live_completed(&[43]), 1);
+        let row = store.process_instance(43).unwrap();
+        assert_eq!(row.state, ProcessInstanceState::Suspended);
+        assert_eq!(row.suspended_date_ms, Some(1_700_000_000_000));
+    }
+
+    /// #3707 review: a still-running instance whose wait outlasts several
+    /// sweeps (a five-minute polling timer vs. one-minute sweeps) stays
+    /// restorable: repeated absent sweeps short of the grace do not settle it.
+    #[test]
+    fn repeated_absent_sweeps_keep_retired_row_restorable() {
+        use nanobpmn_engine_core::ProcessInstanceState;
+        let store = ReadStore::open(None).unwrap();
+        store.export(&[&created_event(30)]).unwrap();
+        let none = std::collections::BTreeSet::new();
+        for _ in 0..6 {
+            store.reconcile_orphaned_active(&store.active_instance_candidates(), &none);
+        }
+        store
+            .export(&[&Event::ElementActivating {
+                instance_key: 30,
+                element_instance_key: 901,
+                element_id: "waitPoll".to_string(),
+                scope: 30,
+                race: None,
+            }])
+            .unwrap();
+        assert_eq!(
+            store.process_instance(30).map(|r| r.state),
+            Some(ProcessInstanceState::Active)
+        );
+    }
+
+    #[test]
+    fn terminal_pruning_spares_sweep_retired_rows_until_settled() {
+        use nanobpmn_engine_core::ProcessInstanceState;
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export(&[
+                &created_event(10),
+                &created_event(11),
+                &Event::ProcessInstanceCompleted { instance_key: 11 },
+            ])
+            .unwrap();
+        let none = std::collections::BTreeSet::new();
+        let candidates = store.active_instance_candidates();
+        assert_eq!(store.reconcile_orphaned_active(&candidates, &none), 1);
+        // Only the authoritative completion (11) is evictable: keeping one spares it.
+        assert_eq!(store.prune_terminal_instances(1, 0).unwrap().count, 0);
+        let mut conn = store.conn.lock().unwrap();
+        let evicted = super::prune_oldest_terminal(
+            &mut conn,
+            10,
+            None,
+            &store.write_lock,
+            super::ARCHIVE_HOOK_MAX_BYTES,
+        )
+        .unwrap()
+        .count;
+        drop(conn);
+        assert_eq!(evicted, 1);
+        assert!(store.process_instance(11).is_none());
+        assert!(store.process_instance(10).is_some());
+        store
+            .export(&[&Event::ElementActivating {
+                instance_key: 10,
+                element_instance_key: 900,
+                element_id: "waitPoll".to_string(),
+                scope: 10,
+                race: None,
+            }])
+            .unwrap();
+        assert_eq!(
+            store.process_instance(10).map(|r| r.state),
+            Some(ProcessInstanceState::Active)
+        );
+        // Once authoritatively settled, it is evictable again.
+        store
+            .export(&[&Event::ProcessInstanceCompleted { instance_key: 10 }])
+            .unwrap();
+        let mut conn = store.conn.lock().unwrap();
+        assert_eq!(
+            super::prune_oldest_terminal(
+                &mut conn,
+                10,
+                None,
+                &store.write_lock,
+                super::ARCHIVE_HOOK_MAX_BYTES
+            )
+            .unwrap()
+            .count,
+            1
+        );
+    }
+
+    /// #3707 review: restoring a swept instance reopens the incidents the
+    /// sweep closed (an outstanding incident on a parallel branch), on both
+    /// the activation path and the boot repair, but never one the engine
+    /// resolved.
+    #[test]
+    fn restoring_a_swept_instance_reopens_sweep_resolved_incidents() {
+        use nanobpmn_engine_core::{IncidentState, ProcessInstanceState};
+        let raised = |inc: u64, pi: u64| Event::IncidentRaised {
+            incident_key: inc,
+            instance_key: pi,
+            element_instance_key: inc + 1000,
+            element_id: "t".to_string(),
+            kind: nanobpmn_engine_core::IncidentKind::JobNoRetries,
+            reason: "boom".to_string(),
+            job_key: None,
+            created_at: 5,
+            redrive: None,
+        };
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export(&[
+                &created_event(10),
+                &raised(1, 10),
+                &raised(2, 10),
+                &Event::IncidentResolved {
+                    incident_key: 2,
+                    instance_key: 10,
+                    job_key: None,
+                    resolved_at: 6,
+                    operation_reference: None,
+                },
+                &created_event(20),
+                &raised(3, 20),
+            ])
+            .unwrap();
+        let none = std::collections::BTreeSet::new();
+        let candidates = store.active_instance_candidates();
+        assert_eq!(store.reconcile_orphaned_active(&candidates, &none), 2);
+        assert!(!store.process_instance(10).unwrap().has_incident);
+        assert_eq!(store.incident(1).unwrap().state, IncidentState::Resolved);
+
+        // Activation path.
+        store
+            .export(&[&Event::ElementActivating {
+                instance_key: 10,
+                element_instance_key: 900,
+                element_id: "waitPoll".to_string(),
+                scope: 10,
+                race: None,
+            }])
+            .unwrap();
+        let row = store.process_instance(10).unwrap();
+        assert_eq!(row.state, ProcessInstanceState::Active);
+        assert!(row.has_incident);
+        assert_eq!(store.incident(1).unwrap().state, IncidentState::Active);
+        assert_eq!(store.incident(2).unwrap().state, IncidentState::Resolved);
+
+        // Boot-repair path.
+        assert_eq!(store.restore_live_completed(&[20]), 1);
+        assert!(store.process_instance(20).unwrap().has_incident);
+        assert_eq!(store.incident(3).unwrap().state, IncidentState::Active);
+    }
+
+    /// #3724 review: settlement keeps the sweep's incident provenance, so a
+    /// settled retirement restored at boot (its key is live) reopens the
+    /// outstanding incident instead of reporting `hasIncident: false`.
+    #[test]
+    fn settled_sweep_retirement_restored_at_boot_reopens_incident() {
+        use nanobpmn_engine_core::{IncidentState, ProcessInstanceState};
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export(&[
+                &created_event(10),
+                &Event::IncidentRaised {
+                    incident_key: 1,
+                    instance_key: 10,
+                    element_instance_key: 1001,
+                    element_id: "t".to_string(),
+                    kind: nanobpmn_engine_core::IncidentKind::JobNoRetries,
+                    reason: "boom".to_string(),
+                    job_key: None,
+                    created_at: 5,
+                    redrive: None,
+                },
+            ])
+            .unwrap();
+        let none = std::collections::BTreeSet::new();
+        let candidates = store.active_instance_candidates();
+        assert_eq!(store.reconcile_orphaned_active(&candidates, &none), 1);
+        for _ in 0..super::SWEEP_SETTLE_STRIKES {
+            store.reconcile_orphaned_active(&[], &none);
+        }
+        let settled: i64 = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT sweep_retired FROM process_instances WHERE key = 10",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(settled, super::SWEEP_SETTLED);
+        assert_eq!(store.restore_live_completed(&[10]), 1);
+        let row = store.process_instance(10).unwrap();
+        assert_eq!(row.state, ProcessInstanceState::Active);
+        assert!(row.has_incident);
+        assert_eq!(store.incident(1).unwrap().state, IncidentState::Active);
+    }
+
+    /// #3707 review: an authoritative terminal event settles the sweep's
+    /// incident closures, so a later restore path never reopens them.
+    #[test]
+    fn terminal_event_settles_sweep_resolved_incidents() {
+        use nanobpmn_engine_core::IncidentState;
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export(&[
+                &created_event(10),
+                &Event::IncidentRaised {
+                    incident_key: 1,
+                    instance_key: 10,
+                    element_instance_key: 1001,
+                    element_id: "t".to_string(),
+                    kind: nanobpmn_engine_core::IncidentKind::JobNoRetries,
+                    reason: "boom".to_string(),
+                    job_key: None,
+                    created_at: 5,
+                    redrive: None,
+                },
+            ])
+            .unwrap();
+        let none = std::collections::BTreeSet::new();
+        let candidates = store.active_instance_candidates();
+        assert_eq!(store.reconcile_orphaned_active(&candidates, &none), 1);
+        store
+            .export(&[&Event::ProcessInstanceTerminated { instance_key: 10 }])
+            .unwrap();
+        // Even a forced restore cannot reopen a settled closure.
+        {
+            let mut conn = store.conn.lock().unwrap();
+            let tx = conn.transaction().unwrap();
+            super::reopen_sweep_resolved_incidents(&tx, 10).unwrap();
+            tx.commit().unwrap();
+        }
+        assert_eq!(store.incident(1).unwrap().state, IncidentState::Resolved);
+    }
+
     #[test]
     fn reconcile_orphaned_active_retires_rows_absent_from_the_live_set() {
         use nanobpmn_engine_core::ProcessInstanceState;
@@ -19699,6 +23051,171 @@ mod definition_xml_tests {
         let done = Event::ProcessInstanceCompleted { instance_key: 10 };
         assert_eq!(store.export(&[&done]).unwrap().inflight_delta, 0);
         assert_eq!(store.active_instance_count(), 1);
+    }
+
+    /// #3708: a completed or terminated instance carries its end instant; a
+    /// running one carries none, so `endDate` is never null on a terminal row.
+    #[test]
+    fn terminal_process_instances_carry_end_date() {
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export(&[&created_event(1), &created_event(2), &created_event(3)])
+            .unwrap();
+        assert_eq!(store.process_instance(1).unwrap().end_date_ms, None);
+        store
+            .export(&[
+                &Event::ProcessInstanceCompleted { instance_key: 1 },
+                &Event::ProcessInstanceTerminated { instance_key: 2 },
+            ])
+            .unwrap();
+        let end = |k| store.process_instance(k).unwrap().end_date_ms;
+        assert!(end(1).is_some_and(|ms| ms > 0), "completed has endDate");
+        assert!(end(2).is_some_and(|ms| ms > 0), "terminated has endDate");
+        assert_eq!(end(3), None, "running instance has no endDate");
+        // A re-delivered completion does not move the recorded end.
+        let before = end(1);
+        store
+            .export(&[&Event::ProcessInstanceCompleted { instance_key: 1 }])
+            .unwrap();
+        assert_eq!(end(1), before);
+        // An orphan retired by reconciliation ends too.
+        let live = std::collections::BTreeSet::new();
+        store.reconcile_orphaned_active(&store.active_instance_candidates(), &live);
+        assert!(end(3).is_some());
+    }
+
+    /// #3708 (review): an instance seeded as `Terminating` from a snapshot
+    /// gets its end date when the final termination lands, without moving
+    /// the in-flight gauge.
+    #[test]
+    fn terminating_row_from_snapshot_ends_on_termination() {
+        let store = ReadStore::open(None).unwrap();
+        store.export(&[&created_event(5)]).unwrap();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE process_instances SET state = 3, end_date_ms = NULL WHERE key = 5",
+                [],
+            )
+            .unwrap();
+        let gauge = store.active_instance_count();
+        let out = store
+            .export(&[&Event::ProcessInstanceTerminated { instance_key: 5 }])
+            .unwrap();
+        assert_eq!(out.terminal_keys, vec![5], "reported as terminal");
+        assert_eq!(out.inflight_delta, 0);
+        let again = store
+            .export(&[&Event::ProcessInstanceTerminated { instance_key: 5 }])
+            .unwrap();
+        assert!(again.terminal_keys.is_empty(), "re-delivery not terminal");
+        let row = store.process_instance(5).unwrap();
+        assert_eq!(
+            row.state,
+            nanobpmn_engine_core::ProcessInstanceState::Terminated
+        );
+        assert!(row.end_date_ms.is_some(), "terminated row has endDate");
+        assert_eq!(store.active_instance_count(), gauge, "gauge unchanged");
+    }
+
+    /// #3708 (review): below-floor recovery keeps the archived end date of a
+    /// terminal instance the snapshot also seeded with a fallback end date.
+    #[test]
+    fn archive_replay_preserves_recorded_end_date() {
+        let n = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "nanobpm-enddate-{}-{}.sqlite",
+            std::process::id(),
+            n
+        ));
+        let store = ReadStore::open(Some(&path)).unwrap();
+        store
+            .export(&[
+                &created_event(42),
+                &Event::ProcessInstanceCompleted { instance_key: 42 },
+                &created_event(43),
+                &Event::ProcessInstanceTerminated { instance_key: 43 },
+            ])
+            .unwrap();
+        let recorded42 = store.process_instance(42).unwrap().end_date_ms;
+        let recorded43 = store.process_instance(43).unwrap().end_date_ms;
+        assert!(recorded42.is_some());
+        assert!(recorded43.is_some());
+        store.reset().unwrap();
+        store
+            .export(&[&created_event(42), &created_event(43)])
+            .unwrap();
+        for (key, state) in [
+            (42_i64, super::ProcessInstanceState::Completed),
+            (43_i64, super::ProcessInstanceState::Terminated),
+        ] {
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE process_instances SET state = ?1, end_date_ms = 9999999999999 \
+                     WHERE key = ?2",
+                    rusqlite::params![super::instance_state_code(state), key],
+                )
+                .unwrap();
+        }
+        store.replay_terminal_archive().unwrap();
+        assert_eq!(store.process_instance(42).unwrap().end_date_ms, recorded42);
+        assert_eq!(store.process_instance(43).unwrap().end_date_ms, recorded43);
+        drop(store);
+        for p in [
+            path.clone(),
+            path.with_extension("sqlite-wal"),
+            path.with_extension("sqlite-shm"),
+            path.with_file_name(format!(
+                "{}.terminal-archive.sqlite",
+                path.file_stem().unwrap().to_string_lossy()
+            )),
+        ] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    /// #3708: migrating a pre-v45 store backfills terminal instances' end from
+    /// their latest element-instance end, else their start.
+    #[test]
+    fn migration_backfills_process_instance_end_date() {
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export(&[&created_event(1), &created_event(2), &created_event(3)])
+            .unwrap();
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute_batch(
+                "ALTER TABLE process_instances DROP COLUMN end_date_ms; \
+                 UPDATE process_instances SET start_date_ms = 100; \
+                 UPDATE process_instances SET state = 1 WHERE key IN (1, 2);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO element_instances (element_instance_key, \
+                 instance_key, process_definition_id, process_definition_key, \
+                 element_id, element_type, state, start_date_ms, end_date_ms) \
+                 VALUES (50, 1, 'p', '1', 't', 'task', 1, 100, 7000)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE meta SET v = ?1 WHERE k = 'schema_version'",
+                rusqlite::params![super::PROCESS_INSTANCE_END_DATE_SCHEMA_VERSION - 1],
+            )
+            .unwrap();
+            ReadStore::ensure_schema_on(&conn).unwrap();
+        }
+        let end = |k| store.process_instance(k).unwrap().end_date_ms;
+        assert_eq!(end(1), Some(7000));
+        assert_eq!(end(2), Some(100), "no element end: falls back to start");
+        assert_eq!(end(3), None, "running stays NULL");
     }
 
     #[test]
@@ -21070,8 +24587,11 @@ mod definition_xml_tests {
         assert!(second[0].contains("o-updated"));
         assert!(store.process_instance(1).is_none());
         drop(store);
-        for suffix in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        let archive = ReadStore::terminal_archive_path(&path);
+        for base in [&path, &archive] {
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{suffix}", base.display()));
+            }
         }
     }
 
@@ -21157,6 +24677,42 @@ mod definition_xml_tests {
             assert_eq!((c.key, &c.name, &c.value), (l.key, &l.name, &l.value));
         }
         assert!(rec.incident_rows().unwrap().is_empty());
+    }
+
+    /// #3708 (review): a complete record archived before v45 has no
+    /// `end_date_ms`; it still decodes (end date `None`), while a record
+    /// missing any other required column still does not.
+    #[test]
+    fn a_pre_v45_archived_instance_row_without_end_date_decodes() {
+        let store = ReadStore::open(None).unwrap();
+        let key = (1u64 << 63) | 9;
+        seed_terminal_with_children(&store, key);
+        let mut archived = Vec::new();
+        {
+            let mut hook = |lines: &[String]| -> std::io::Result<()> {
+                archived.extend_from_slice(lines);
+                Ok(())
+            };
+            let mut conn = store.conn.lock().unwrap();
+            super::prune_oldest_terminal(
+                &mut conn,
+                10,
+                Some(&mut hook),
+                &store.write_lock,
+                super::ARCHIVE_HOOK_MAX_BYTES,
+            )
+            .unwrap();
+        }
+        let mut v: serde_json::Value = serde_json::from_str(&archived[0]).unwrap();
+        let row = v["tables"]["process_instances"][0].as_object_mut().unwrap();
+        assert!(row.remove("end_date_ms").is_some());
+        let rec = super::decode_archive_record(&v.to_string()).unwrap();
+        let cold = rec.process_instance_row().expect("pre-v45 row decodes");
+        assert_eq!(cold.end_date_ms, None);
+        let row = v["tables"]["process_instances"][0].as_object_mut().unwrap();
+        assert!(row.remove("start_date_ms").is_some());
+        let rec = super::decode_archive_record(&v.to_string()).unwrap();
+        assert!(rec.process_instance_row().is_none(), "strict otherwise");
     }
 
     #[test]
@@ -21563,6 +25119,24 @@ mod definition_xml_tests {
         std::fs::remove_file(&path).ok();
         std::fs::remove_file(path.with_extension("sqlite-wal")).ok();
         std::fs::remove_file(path.with_extension("sqlite-shm")).ok();
+    }
+
+    #[test]
+    fn sweep_retired_pending_query_uses_the_partial_index() {
+        let store = super::ReadStore::open(None).unwrap();
+        let conn = store.conn.lock().unwrap();
+        let sql = format!("EXPLAIN QUERY PLAN {}", super::sweep_retired_pending_sql());
+        let mut stmt = conn.prepare(&sql).unwrap();
+        let plan = stmt
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>()
+            .join(" | ");
+        assert!(
+            plan.contains("idx_process_instances_sweep_retired"),
+            "sweep settle query must use the partial index, got: {plan}"
+        );
     }
 
     #[test]
@@ -22225,6 +25799,7 @@ mod decision_deletion_tests {
             message_name: "m".into(),
             correlation_key: "k".into(),
             kind: MessageSubscriptionKind::IntermediateCatch,
+            process_id: None,
         };
         let correlate = |subscription_key, message_key| Event::MessageCorrelated {
             subscription_key,
@@ -24708,6 +28283,7 @@ mod element_instance_tests {
                 message_name: "OrderPlaced".to_string(),
                 correlation_key: "A1".to_string(),
                 kind: MessageSubscriptionKind::IntermediateCatch,
+                process_id: None,
             }])
             .unwrap();
         let subs = store.message_subscriptions();
@@ -24730,6 +28306,7 @@ mod element_instance_tests {
                 message_name: "Kickoff".to_string(),
                 correlation_key: String::new(),
                 kind: MessageSubscriptionKind::IntermediateCatch,
+                process_id: None,
             }])
             .unwrap();
         assert_eq!(store.message_subscriptions().len(), 1);
@@ -24769,6 +28346,7 @@ mod element_instance_tests {
                 message_name: "OrderPlaced".to_string(),
                 correlation_key: "A2".to_string(),
                 kind: MessageSubscriptionKind::IntermediateCatch,
+                process_id: None,
             }])
             .unwrap();
         assert_eq!(store.message_subscriptions().len(), 1);
@@ -24790,6 +28368,7 @@ mod element_instance_tests {
                 message_name: "OrderPlaced".to_string(),
                 correlation_key: "A3".to_string(),
                 kind: MessageSubscriptionKind::IntermediateCatch,
+                process_id: None,
             }])
             .unwrap();
         assert_eq!(store.message_subscriptions().len(), 1);
@@ -24827,6 +28406,7 @@ mod element_instance_tests {
                 message_name: "OrderPlaced".to_string(),
                 correlation_key: "P1".to_string(),
                 kind: MessageSubscriptionKind::IntermediateCatch,
+                process_id: None,
             }])
             .unwrap();
         let paced = |message_key| Event::RemoteMessageCorrelation {
@@ -24882,6 +28462,7 @@ mod element_instance_tests {
             message_name: "OrderPlaced".to_string(),
             correlation_key: "P1".to_string(),
             kind: nanobpmn_engine_core::MessageSubscriptionKind::IntermediateCatch,
+            process_id: None,
         }
     }
 
@@ -25041,6 +28622,7 @@ mod element_instance_tests {
                 resume_generation: 0,
                 deferred: false,
                 last_answered_delivery: 0,
+                process_id: None,
             },
         );
         state
@@ -25497,6 +29079,7 @@ mod element_instance_tests {
                 resume_generation: 0,
                 deferred: false,
                 last_answered_delivery: 0,
+                process_id: None,
             },
         );
         let store = ReadStore::open(None).unwrap();
@@ -25546,6 +29129,7 @@ mod element_instance_tests {
                 resume_generation: 0,
                 deferred: false,
                 last_answered_delivery: 0,
+                process_id: None,
             },
         );
         let store = ReadStore::open(None).unwrap();
@@ -25611,6 +29195,7 @@ mod element_instance_tests {
                     message_name: "OrderPlaced".to_string(),
                     correlation_key: "A1".to_string(),
                     kind: MessageSubscriptionKind::IntermediateCatch,
+                    process_id: None,
                 },
             ])
             .unwrap();
@@ -25710,6 +29295,7 @@ mod element_instance_tests {
                     kind: MessageSubscriptionKind::NonInterruptingBoundary {
                         boundary_element_id: "b".to_string(),
                     },
+                    process_id: None,
                 },
                 &consumed(4001, 9),
             ])
@@ -25739,6 +29325,7 @@ mod element_instance_tests {
             kind: MessageSubscriptionKind::NonInterruptingBoundary {
                 boundary_element_id: "b".to_string(),
             },
+            process_id: None,
         };
         store
             .export(&[&deploy(), &created(), &sub, &consumed(4001, 9)])
@@ -25785,6 +29372,7 @@ mod element_instance_tests {
                     kind: MessageSubscriptionKind::NonInterruptingBoundary {
                         boundary_element_id: "b".to_string(),
                     },
+                    process_id: None,
                 },
                 &consumed(4001, 9),
             ])
@@ -25860,6 +29448,7 @@ mod element_instance_tests {
                     kind: MessageSubscriptionKind::NonInterruptingBoundary {
                         boundary_element_id: "b".to_string(),
                     },
+                    process_id: None,
                 },
                 &Event::RemoteMessageCorrelation {
                     subscription_key: sub_key,
@@ -25955,6 +29544,7 @@ mod element_instance_tests {
                 message_name: "OrderPlaced".to_string(),
                 correlation_key: "A1".to_string(),
                 kind: kind.clone(),
+                process_id: None,
             },
             Event::RemoteMessageCorrelation {
                 subscription_key: sub_key,
@@ -28927,6 +32517,7 @@ mod element_instance_tests {
             message_name: "Ping".to_string(),
             correlation_key: "K1".to_string(),
             kind: esp(interrupting),
+            process_id: None,
         };
         let correlate = |key, message_key| Event::MessageCorrelated {
             subscription_key: key,
@@ -29062,6 +32653,7 @@ mod element_instance_tests {
                 resume_generation: 0,
                 deferred: false,
                 last_answered_delivery: 0,
+                process_id: None,
             },
         );
         state.signal_subscriptions.insert(
@@ -29173,6 +32765,7 @@ mod element_instance_tests {
                 kind: MessageSubscriptionKind::NonInterruptingBoundary {
                     boundary_element_id: "boundary".to_string(),
                 },
+                process_id: None,
             }])
             .unwrap();
         assert_eq!(store.message_subscriptions().len(), 1);
@@ -29521,6 +33114,133 @@ mod read_surface_tests {
             task(100).completion_date_ms,
             Some(done_at),
             "date unchanged"
+        );
+    }
+
+    /// #2960: a fresh terminal transition without an engine instant (a
+    /// pre-field record, `0`) falls back to the projecting batch's clock, for
+    /// COMPLETED and CANCELED alike, and the snapshot reseed of a pre-field
+    /// terminal task (`terminal_at: None`) does the same. The fallback values
+    /// are exactly their batch's observation time (clock pinned). This fixture
+    /// pins strictly increasing batch times, so here the dates follow projection
+    /// order. That is not a general guarantee: batches can share a millisecond
+    /// or see a backward clock step, the creation floor can lift an earlier
+    /// batch's date, and projection order is not when the task really finished.
+    // The clock override exists only on native targets (wasm reads `Date.now()`).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn user_task_fallback_completion_dates_follow_projection_order() {
+        // Fixed observation times: the fallback is exactly the batch clock.
+        struct ClearClock;
+        impl Drop for ClearClock {
+            fn drop(&mut self) {
+                super::test_clock::set(None);
+            }
+        }
+        let _clear = ClearClock;
+        let store = ReadStore::open(None).expect("in-memory read store opens");
+        let mut created = user_task_created(100, 1, "review");
+        if let Event::UserTaskCreated { created_at, .. } = &mut created {
+            *created_at = 1_000;
+        }
+        store
+            .export(&[&created, &user_task_created(101, 2, "approve")])
+            .expect("project tasks");
+
+        super::test_clock::set(Some(7_000));
+        store
+            .export(&[&Event::UserTaskCompleted {
+                user_task_key: 100,
+                instance_key: 1,
+                completed_at: 0,
+            }])
+            .expect("complete");
+        super::test_clock::set(Some(8_000));
+        store
+            .export(&[&Event::UserTaskCanceled {
+                user_task_key: 101,
+                instance_key: 2,
+                canceled_at: 0,
+            }])
+            .expect("cancel");
+
+        let done_at = store.user_task(100).unwrap().completion_date_ms.unwrap();
+        let cancel_at = store.user_task(101).unwrap().completion_date_ms.unwrap();
+        assert_eq!(done_at, 7_000, "COMPLETED fallback is its batch time");
+        assert_eq!(cancel_at, 8_000, "CANCELED fallback is its batch time");
+
+        // The scan carries the same distinct dates as the point lookups.
+        let mut terminal: Vec<_> = store
+            .user_tasks()
+            .into_iter()
+            .filter_map(|t| t.completion_date_ms.map(|d| (d, t.key)))
+            .collect();
+        terminal.sort();
+        assert_eq!(terminal, vec![(done_at, 100), (cancel_at, 101)]);
+
+        // A live terminal transition whose batch clock is BEHIND creation
+        // (clock skew) is floored at the creation instant, never earlier.
+        let mut late = user_task_created(102, 3, "late");
+        if let Event::UserTaskCreated { created_at, .. } = &mut late {
+            *created_at = 50_000;
+        }
+        store.export(&[&late]).expect("project late task");
+        super::test_clock::set(Some(9_000));
+        store
+            .export(&[&Event::UserTaskCompleted {
+                user_task_key: 102,
+                instance_key: 3,
+                completed_at: 0,
+            }])
+            .expect("complete late task");
+        assert_eq!(
+            store.user_task(102).unwrap().completion_date_ms,
+            Some(50_000),
+            "live fallback is floored at creation"
+        );
+
+        // Snapshot reseed of pre-field terminal tasks (no instant) falls back
+        // to the reseed time, bounded below by creation.
+        let mut state = nanobpmn_engine_core::State::default();
+        for (k, st, created_at) in [
+            (200, UserTaskState::Completed, 1_000),
+            (201, UserTaskState::Canceled, u64::MAX / 4),
+        ] {
+            state.user_tasks.insert(
+                k,
+                nanobpmn_engine_core::UserTask {
+                    key: k,
+                    instance_key: k - 199,
+                    element_instance_key: k + 1_000,
+                    element_id: "t".into(),
+                    state: st,
+                    assignee: None,
+                    candidate_groups: Vec::new(),
+                    candidate_users: Vec::new(),
+                    due_date: None,
+                    follow_up_date: None,
+                    priority: 50,
+                    form_key: None,
+                    external_form_reference: None,
+                    created_at,
+                    pending: None,
+                    terminal_at: None,
+                },
+            );
+        }
+        super::test_clock::set(Some(8_500));
+        let reseeded = ReadStore::open(None).expect("in-memory read store opens");
+        super::test_clock::set(Some(9_000));
+        reseeded.seed_from_engine_state(&state).expect("reseed");
+        assert_eq!(
+            reseeded.user_task(200).unwrap().completion_date_ms,
+            Some(9_000),
+            "reseed fallback is the reseed time"
+        );
+        assert_eq!(
+            reseeded.user_task(201).unwrap().completion_date_ms,
+            Some(u64::MAX / 4),
+            "reseed fallback is bounded below by creation"
         );
     }
 
@@ -32464,6 +36184,27 @@ mod history_deletion_tests {
         assert!(store.message_subscriptions_of_instance(20).is_empty());
     }
 
+    /// #3830 review: the counted event-wait reader counts every raw row read,
+    /// including ones with an unrecognised `wait_type` it drops.
+    #[test]
+    fn event_waits_counted_includes_unrecognised_wait_types() {
+        let store = ReadStore::open(None).unwrap();
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute_batch(
+                "INSERT INTO event_waits (wait_key, wait_type, instance_key, \
+                 element_instance_key, element_id, detail) VALUES \
+                 (1, 'LEGACY', 10, 11, 't', ''), (2, 'LEGACY', 20, 21, 't', ''), \
+                 (3, 'TIMER', 20, 22, 't', '')",
+            )
+            .unwrap();
+        }
+        let (all, read) = store.event_waits_counted(None);
+        assert_eq!((all.len(), read), (1, 3));
+        let (one, read) = store.event_waits_counted(Some(20));
+        assert_eq!((one.len(), read), (1, 2));
+    }
+
     /// #3206 review: a still-running instance is not in the terminal
     /// archive, so its taken-flow history must survive a below-floor reseed
     /// by itself; a journal-replay `reset` re-derives it and drops it.
@@ -32668,6 +36409,9 @@ mod history_deletion_tests {
                 parent_element_instance_key: Some(doomed + 1),
             }])
             .unwrap();
+        // #3643: the one-step child walk finds exactly the call-activity child.
+        assert_eq!(store.child_process_instance_keys(doomed), vec![child]);
+        assert!(store.child_process_instance_keys(kept).is_empty());
         assert!(rows(&store, "variables", "instance_key", doomed) > 0);
         assert!(rows(&store, "jobs", "instance_key", doomed) > 0);
         assert!(rows(&store, "element_instances", "instance_key", doomed) > 0);
@@ -32702,6 +36446,10 @@ mod history_deletion_tests {
         let path = super::writability_tests::scratch_db();
         {
             let store = ReadStore::open(Some(&path)).unwrap();
+            // Bind before any tombstone exists so their provenance is known.
+            store
+                .bind_instance_history_deletion_coverage_archive(1)
+                .unwrap();
             store
                 .export(&[&created(41, None), &created(42, Some(41))])
                 .unwrap();
@@ -32729,6 +36477,18 @@ mod history_deletion_tests {
         assert!(
             store.try_is_instance_history_deleted(42).unwrap(),
             "after reseed"
+        );
+        assert_eq!(
+            store
+                .prune_instance_history_tombstones(0, |_| false)
+                .unwrap(),
+            0,
+            "#3051: an unbound store reclaims nothing"
+        );
+        assert!(
+            store
+                .bind_instance_history_deletion_coverage_archive(1)
+                .unwrap()
         );
         // Only 41..=42 is still covered by a retained archive segment.
         let dropped = store
@@ -34801,5 +38561,1995 @@ mod instance_state_pushdown_tests {
                 assert_eq!(desc(o, l), want, "desc offset {o} limit {l}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod agent_instance_search_tests {
+    //! #3398: an agent-instance search reads its candidates from the covering
+    //! `idx_agent_instances_search` (never the prompt-laden table rows), a
+    //! selective filter is an index SEARCH, and only the returned page is
+    //! re-read in full.
+
+    use nanobpmn_engine_core::{
+        AgentDefinition, AgentHistoryContent, AgentHistoryContentType, AgentInstance,
+        AgentInstanceLimits, AgentInstanceMetrics, AgentInstanceStatus, AgentType, Event, Key,
+    };
+
+    use super::{AgentInstancePushdown, AgentInstanceRow, ReadStore};
+
+    const STATUSES: [AgentInstanceStatus; 3] = [
+        AgentInstanceStatus::Idle,
+        AgentInstanceStatus::Thinking,
+        AgentInstanceStatus::Completed,
+    ];
+
+    fn agent(key: Key, prompt_bytes: usize) -> AgentInstance {
+        let status = STATUSES[(key % 3) as usize];
+        AgentInstance {
+            agent_instance_key: key,
+            agent_definition_key: 7 + key % 2,
+            element_instance_key: key + 100_000,
+            element_instance_keys: vec![key + 100_000, key + 200_000],
+            element_id: format!("agent{}", key % 4),
+            process_instance_key: 1_000 + key % 50,
+            root_process_instance_key: 2_000 + key % 25,
+            bpmn_process_id: format!("proc{}", key % 2),
+            process_definition_key: 99 + key % 3,
+            process_definition_version: 1,
+            process_definition_version_tag: key.is_multiple_of(5).then(|| "v1".to_string()),
+            tenant_id: if key.is_multiple_of(7) {
+                "t7"
+            } else {
+                "<default>"
+            }
+            .to_string(),
+            agent_type: AgentType::AiAgentTask,
+            status,
+            definition: AgentDefinition {
+                model: Some("gpt".to_string()),
+                provider: Some("openai".to_string()),
+                system_prompt: Some(vec![AgentHistoryContent {
+                    content_type: AgentHistoryContentType::Text,
+                    text: Some("x".repeat(prompt_bytes)),
+                    document_reference: None,
+                    object: None,
+                }]),
+            },
+            limits: AgentInstanceLimits::default(),
+            metrics: AgentInstanceMetrics::default(),
+            tools: Vec::new(),
+            job_key: key + 300_000,
+            job_lease: String::new(),
+            created_at: 1_000 + key,
+            last_updated_at: 2_000 + key,
+            completed_at: if status == AgentInstanceStatus::Completed {
+                3_000 + key
+            } else {
+                0
+            },
+        }
+    }
+
+    fn store(n: Key, prompt_bytes: usize) -> ReadStore {
+        let store = ReadStore::open(None).unwrap();
+        let events: Vec<Event> = (1..=n)
+            .map(|k| Event::AgentInstanceCreated {
+                instance_key: 1_000 + k % 50,
+                agent_instance: agent(k, prompt_bytes),
+            })
+            .collect();
+        let refs: Vec<&Event> = events.iter().collect();
+        store.export(&refs).unwrap();
+        store
+    }
+
+    fn plan(store: &ReadStore, p: &AgentInstancePushdown) -> String {
+        let (sql, args) = p.select_sql();
+        let conn = store.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(args), |r| r.get::<_, String>(3))
+            .unwrap();
+        rows.map(Result::unwrap).collect::<Vec<_>>().join(" | ")
+    }
+
+    #[test]
+    fn summary_row_is_the_full_row_minus_payload() {
+        let store = store(40, 16);
+        let mut summaries = store
+            .try_agent_instance_summaries(&AgentInstancePushdown::default())
+            .unwrap();
+        summaries.sort_by_key(|r| r.agent_instance_key);
+        let full = store.try_agent_instances().unwrap();
+        assert_eq!(summaries.len(), 40);
+        let stripped: Vec<_> = full.iter().map(|r| r.search_summary(false)).collect();
+        assert_eq!(summaries, stripped);
+        assert!(summaries.iter().all(|r| r.element_instance_keys.is_empty()));
+        // A search that filters on `elementInstanceKeys` reads the real keys.
+        let mut with_keys = store
+            .try_agent_instance_summaries(&AgentInstancePushdown {
+                element_instance_keys: true,
+                ..Default::default()
+            })
+            .unwrap();
+        with_keys.sort_by_key(|r| r.agent_instance_key);
+        let stripped: Vec<_> = full.iter().map(|r| r.search_summary(true)).collect();
+        assert_eq!(with_keys, stripped);
+        assert!(with_keys.iter().all(|r| r.element_instance_keys.len() == 2));
+    }
+
+    #[test]
+    fn every_search_reads_only_the_covering_index_or_a_key_index() {
+        let store = store(200, 16);
+        // Unfiltered: a scan of the covering index, never of the table.
+        let p = plan(&store, &AgentInstancePushdown::default());
+        assert!(
+            p.contains("USING COVERING INDEX idx_agent_instances_"),
+            "unfiltered search must scan a covering index; plan: {p}"
+        );
+        let status = AgentInstancePushdown {
+            statuses: Some(vec!["IDLE".to_string()]),
+            ..Default::default()
+        };
+        let p = plan(&store, &status);
+        assert!(
+            p.contains("SEARCH agent_instances USING COVERING INDEX idx_agent_instances_search"),
+            "status filter must be a covering-index search; plan: {p}"
+        );
+        for (shape, index) in [
+            (
+                // Deliberate, bounded exception: a key-led lookup reads table
+                // rows, at most one per requested key (the `$in` list), so its
+                // cost is bounded by the request, not by the table. A
+                // key-led covering index would duplicate every summary column
+                // on every export for that bounded saving.
+                AgentInstancePushdown {
+                    keys: Some(vec![3, 4]),
+                    ..Default::default()
+                },
+                "PRIMARY KEY",
+            ),
+            (
+                AgentInstancePushdown {
+                    process_instance_keys: Some(vec![1_003]),
+                    statuses: Some(vec!["IDLE".to_string()]),
+                    ..Default::default()
+                },
+                "COVERING INDEX idx_agent_instances_",
+            ),
+            (
+                AgentInstancePushdown {
+                    process_instance_keys: Some(vec![1_003]),
+                    ..Default::default()
+                },
+                "COVERING INDEX idx_agent_instances_pi_search",
+            ),
+            (
+                AgentInstancePushdown {
+                    root_process_instance_keys: Some(vec![2_003]),
+                    ..Default::default()
+                },
+                "COVERING INDEX idx_agent_instances_root_search",
+            ),
+        ] {
+            let p = plan(&store, &shape);
+            assert!(
+                p.contains("SEARCH agent_instances") && p.contains(index) && !p.contains("SCAN"),
+                "{shape:?} must search through {index}; plan: {p}"
+            );
+        }
+    }
+
+    /// A file-backed shard's search reads through its own read-only
+    /// connection (#3398), not the shared `conn`: it runs while `conn` is held
+    /// and still sees every committed export.
+    #[test]
+    fn file_backed_search_reads_on_its_own_connection() {
+        let path = super::writability_tests::scratch_db();
+        let store = ReadStore::open(Some(&path)).unwrap();
+        let export = |range: std::ops::RangeInclusive<Key>| {
+            let events: Vec<Event> = range
+                .map(|k| Event::AgentInstanceCreated {
+                    instance_key: 1_000 + k % 50,
+                    agent_instance: agent(k, 16),
+                })
+                .collect();
+            let refs: Vec<&Event> = events.iter().collect();
+            store.export(&refs).unwrap();
+        };
+        export(1..=5);
+        {
+            // Both reads run on a scoped worker with a timeout, so a regression
+            // that falls back to the held (non-reentrant) `conn` fails the test
+            // instead of deadlocking it. The guard is released before joining.
+            let held = store.conn.lock().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let rows = store
+                        .try_agent_instance_summaries(&AgentInstancePushdown::default())
+                        .map(|r| r.len());
+                    let page = store.try_agent_instances_by_keys(&[2, 4]).map(|r| r.len());
+                    let _ = tx.send((rows, page));
+                });
+                let got = rx.recv_timeout(std::time::Duration::from_secs(10));
+                drop(held);
+                let (rows, page) = got.expect("search blocked on the shared conn");
+                assert_eq!(rows.unwrap(), 5);
+                assert_eq!(page.unwrap(), 2);
+            });
+        }
+        export(6..=8);
+        let rows = store
+            .try_agent_instance_summaries(&AgentInstancePushdown::default())
+            .unwrap();
+        assert_eq!(rows.len(), 8);
+        drop(store);
+        let archive = ReadStore::terminal_archive_path(&path);
+        for base in [&path, &archive] {
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{suffix}", base.display()));
+            }
+        }
+    }
+
+    fn remove_scratch(path: &std::path::Path) {
+        let archive = ReadStore::terminal_archive_path(path);
+        for base in [path, archive.as_path()] {
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{suffix}", base.display()));
+            }
+        }
+    }
+
+    /// #3398: both search phases read one snapshot. An export that changes a
+    /// returned row's payload and deletes another match after phase one is
+    /// invisible to phase two, so the page's payload and the total agree.
+    #[test]
+    fn agent_search_snapshot_pins_both_phases_to_one_commit() {
+        let path = super::writability_tests::scratch_db();
+        let store = ReadStore::open(Some(&path)).unwrap();
+        let export = |ai: AgentInstance| {
+            let event = Event::AgentInstanceCreated {
+                instance_key: 1_000 + ai.agent_instance_key % 50,
+                agent_instance: ai,
+            };
+            store.export(&[&event]).unwrap();
+        };
+        for k in 1..=3 {
+            export(agent(k, 16));
+        }
+        let (summaries, page) = store
+            .with_agent_search_snapshot(|snap| {
+                let summaries = snap.summaries(&AgentInstancePushdown::default())?;
+                assert!(
+                    store.conn.try_lock().is_ok(),
+                    "the snapshot must not hold the shared conn (the export would hang)"
+                );
+                // A committed export between the phases: payload of row 1
+                // changes, row 3 is deleted.
+                export(agent(1, 64));
+                store
+                    .conn
+                    .lock()
+                    .unwrap()
+                    .execute(
+                        "DELETE FROM agent_instances WHERE agent_instance_key = 3",
+                        [],
+                    )
+                    .unwrap();
+                Ok((summaries, snap.by_keys(&[1, 3])?))
+            })
+            .unwrap();
+        assert_eq!(summaries.len(), 3);
+        assert_eq!(page.len(), 2, "phase two must see the phase-one commit");
+        let old = store_prompt_len(&page[0]);
+        assert_eq!(old, store_prompt_len(&agent_row(16)));
+        // Outside the snapshot the new commit is visible.
+        assert_eq!(store.try_agent_instances_by_keys(&[1, 3]).unwrap().len(), 1);
+        drop(store);
+        remove_scratch(&path);
+    }
+
+    /// #3398: phase two looks each key up on the shard phase one found it
+    /// on. Two shards, keys requested in alternating shard order: every key
+    /// must come back with its own prompt, never another shard's row.
+    #[test]
+    fn agent_search_snapshot_loads_each_key_from_its_own_shard() {
+        let shards = [
+            ReadStore::open(None).unwrap(),
+            ReadStore::open(None).unwrap(),
+        ];
+        for k in 1..=6 {
+            let event = Event::AgentInstanceCreated {
+                instance_key: 1_000 + k,
+                agent_instance: agent(k, 16 * k as usize),
+            };
+            shards[(k % 2) as usize].export(&[&event]).unwrap();
+        }
+        let guards: Vec<_> = shards
+            .iter()
+            .map(|s| s.agent_search_guard().unwrap())
+            .collect();
+        let keys = [1, 2, 3, 4, 5, 6];
+        let (summaries, page) = super::AgentSearchSnapshot::read(&guards, |snap| {
+            let summaries = snap.summaries(&AgentInstancePushdown::default())?;
+            Ok::<_, rusqlite::Error>((summaries, snap.by_keys(&keys)?))
+        })
+        .unwrap();
+        drop(guards);
+        assert_eq!(summaries.len(), 6);
+        assert_eq!(page.len(), 6);
+        for (row, k) in page.iter().zip(keys) {
+            assert_eq!(row.agent_instance_key, k);
+            assert_eq!(
+                store_prompt_len(row),
+                store_prompt_len(&agent_row(16 * k as usize)),
+                "key {k} returned another row's prompt"
+            );
+        }
+    }
+
+    /// #3398: a `file:` URI path may carry locking options (`vfs=...`)
+    /// that the resolved file name drops, so searches on it read through
+    /// the shared connection instead of reopening the bare file.
+    #[test]
+    fn uri_paths_never_get_a_dedicated_search_connection() {
+        assert_eq!(
+            super::search_file_for(
+                Some(std::path::Path::new("file:/tmp/rm.sqlite?vfs=unix-dotfile")),
+                Some("/tmp/rm.sqlite"),
+            ),
+            None
+        );
+        assert_eq!(super::search_file_for(None, Some("")), None);
+        assert_eq!(
+            super::search_file_for(Some(std::path::Path::new(":memory:")), Some("")),
+            None
+        );
+        assert_eq!(
+            super::search_file_for(
+                Some(std::path::Path::new("/tmp/rm.sqlite")),
+                Some("/tmp/rm.sqlite")
+            ),
+            Some("/tmp/rm.sqlite".to_owned())
+        );
+    }
+
+    /// #3398: the read-only search connection closes before the writable
+    /// one, so a clean shutdown checkpoints the WAL and removes the
+    /// `-wal`/`-shm` files instead of leaving them behind.
+    #[test]
+    fn dropping_a_store_after_a_search_removes_the_wal_files() {
+        let path = super::writability_tests::scratch_db();
+        let store = ReadStore::open(Some(&path)).unwrap();
+        store
+            .export(&[&Event::AgentInstanceCreated {
+                instance_key: 1_000,
+                agent_instance: agent(1, 16),
+            }])
+            .unwrap();
+        let found = store
+            .with_agent_search_snapshot(|snap| snap.summaries(&AgentInstancePushdown::default()))
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert!(
+            store.search_conn.lock().unwrap().is_some(),
+            "the search must have opened its own connection"
+        );
+        drop(store);
+        for suffix in ["-wal", "-shm"] {
+            let mut side = path.clone().into_os_string();
+            side.push(suffix);
+            assert!(
+                !std::path::Path::new(&side).exists(),
+                "{suffix} file left behind after a clean shutdown"
+            );
+        }
+        remove_scratch(&path);
+    }
+
+    /// #3398: a panicking search callback must still roll back its read
+    /// transaction, so the next search on the cached connection succeeds.
+    #[test]
+    fn agent_search_snapshot_rolls_back_when_the_callback_panics() {
+        for path in [Some(super::writability_tests::scratch_db()), None] {
+            let store = ReadStore::open(path.as_deref()).unwrap();
+            let event = Event::AgentInstanceCreated {
+                instance_key: 1_001,
+                agent_instance: agent(1, 16),
+            };
+            store.export(&[&event]).unwrap();
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = store.with_agent_search_snapshot(|snap| -> rusqlite::Result<()> {
+                    snap.summaries(&AgentInstancePushdown::default())?;
+                    panic!("search callback panicked");
+                });
+            }));
+            assert!(panicked.is_err());
+            let rows = store
+                .with_agent_search_snapshot(|snap| {
+                    snap.summaries(&AgentInstancePushdown::default())?;
+                    snap.by_keys(&[1, 2])
+                })
+                .unwrap();
+            assert_eq!(rows.len(), 1, "the next search must succeed");
+            drop(store);
+            if let Some(path) = path {
+                remove_scratch(&path);
+            }
+        }
+    }
+
+    /// #3398: a store opened at a configured `:memory:` path is in-memory, so
+    /// the search must read the shared connection, not open `:memory:` again
+    /// (a second, empty database that would return no rows).
+    #[test]
+    fn agent_search_on_a_memory_path_reads_the_same_database() {
+        let store = ReadStore::open_inner(Some(std::path::Path::new(":memory:")), false).unwrap();
+        let event = Event::AgentInstanceCreated {
+            instance_key: 1_001,
+            agent_instance: agent(1, 16),
+        };
+        store.export(&[&event]).unwrap();
+        let (summaries, page) = store
+            .with_agent_search_snapshot(|snap| {
+                Ok((
+                    snap.summaries(&AgentInstancePushdown::default())?,
+                    snap.by_keys(&[1])?,
+                ))
+            })
+            .unwrap();
+        assert_eq!(summaries.len(), 1, "phase one must see the stored row");
+        assert_eq!(page.len(), 1, "phase two must see the stored row");
+    }
+
+    fn store_prompt_len(row: &AgentInstanceRow) -> usize {
+        format!("{:?}", row.system_prompt).len()
+    }
+
+    fn agent_row(prompt_bytes: usize) -> AgentInstanceRow {
+        let store = ReadStore::open(None).unwrap();
+        let event = Event::AgentInstanceCreated {
+            instance_key: 1_001,
+            agent_instance: agent(1, prompt_bytes),
+        };
+        store.export(&[&event]).unwrap();
+        store.try_agent_instances_by_keys(&[1]).unwrap().remove(0)
+    }
+
+    /// #3398: a search holding a read snapshot must not make the pruner's WAL
+    /// TRUNCATE wait out the busy timeout while it holds `write_lock`.
+    #[cfg(feature = "native")]
+    #[test]
+    fn wal_truncate_fails_fast_behind_a_pinned_reader() {
+        let path = super::writability_tests::scratch_db();
+        let store = ReadStore::open(Some(&path)).unwrap();
+        for k in 1..=20 {
+            let event = Event::AgentInstanceCreated {
+                instance_key: 1_000 + k,
+                agent_instance: agent(k, 256),
+            };
+            store.export(&[&event]).unwrap();
+        }
+        let conn = store.prune_connection().unwrap().expect("file-backed");
+        let elapsed = store
+            .with_agent_search_snapshot(|_snap| {
+                assert!(
+                    store.conn.try_lock().is_ok(),
+                    "the snapshot must not hold the shared conn (the export would hang)"
+                );
+                // A commit that lands after the reader started.
+                let event = Event::AgentInstanceCreated {
+                    instance_key: 1_100,
+                    agent_instance: agent(100, 256),
+                };
+                store.export(&[&event]).unwrap();
+                let started = std::time::Instant::now();
+                assert!(store.checkpoint_wal_if_larger_than(&conn, 1));
+                Ok(started.elapsed())
+            })
+            .unwrap();
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "TRUNCATE waited {elapsed:?} for the pinned reader"
+        );
+        let timeout: i64 = conn
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap();
+        assert!(timeout > 0, "the busy timeout must be restored");
+        drop(conn);
+        drop(store);
+        remove_scratch(&path);
+    }
+
+    /// Every agent search index holds every real column of the summary SELECT,
+    /// so a new summary column cannot silently make a filter non-covering.
+    #[test]
+    fn agent_search_indexes_cover_the_summary_columns() {
+        let store = store(1, 16);
+        let conn = store.conn.lock().unwrap();
+        let cols = super::agent_instance_summary_cols(false);
+        let summary: Vec<&str> = cols
+            .split(',')
+            .map(str::trim)
+            .filter(|c| c.chars().all(|ch| ch.is_ascii_lowercase() || ch == '_') && !c.is_empty())
+            .filter(|c| *c != "agent_instance_key")
+            .collect();
+        assert!(summary.len() >= 14, "summary columns: {summary:?}");
+        for index in [
+            "idx_agent_instances_search",
+            "idx_agent_instances_pi_search",
+            "idx_agent_instances_root_search",
+        ] {
+            let mut stmt = conn
+                .prepare(&format!("PRAGMA index_info({index})"))
+                .unwrap();
+            let cols: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(2))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            for c in &summary {
+                assert!(cols.iter().any(|x| x == c), "{index} lacks {c}: {cols:?}");
+            }
+        }
+    }
+
+    /// #3674: `element_instance_keys_json` grows by one key per agent
+    /// re-entry, so it must stay out of the covering search indexes. Measured
+    /// at 20k agents: covering it grew each index from ~1.4 MB (1 key) to
+    /// ~94 MB (100 keys) and ~344 MB (1000 keys), three times over, and a
+    /// status search scanned ~5x slower at 100 keys. The index size must not
+    /// depend on the array length at all.
+    #[test]
+    fn search_index_size_is_independent_of_element_instance_key_count() {
+        const INDEXES: [&str; 3] = [
+            "idx_agent_instances_search",
+            "idx_agent_instances_pi_search",
+            "idx_agent_instances_root_search",
+        ];
+        let sizes = |keys_per_agent: u64| -> Vec<i64> {
+            let mut events = Vec::new();
+            for k in 1..=200 {
+                let mut a = agent(k, 16);
+                a.element_instance_keys =
+                    (0..keys_per_agent).map(|i| 1 << 51 | k << 12 | i).collect();
+                events.push(Event::AgentInstanceCreated {
+                    instance_key: 1_000 + k % 50,
+                    agent_instance: a,
+                });
+            }
+            let store = ReadStore::open(None).unwrap();
+            store.export(&events.iter().collect::<Vec<_>>()).unwrap();
+            let conn = store.conn.lock().unwrap();
+            INDEXES
+                .iter()
+                .map(|index| {
+                    conn.query_row(
+                        "SELECT SUM(pgsize) FROM dbstat WHERE name = ?1",
+                        [index],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .unwrap()
+                })
+                .collect()
+        };
+        assert_eq!(sizes(1), sizes(500));
+    }
+
+    /// An index whose definition changed in `SCHEMA` is rebuilt on upgrade
+    /// (#3674): a store whose search index still covers
+    /// `element_instance_keys_json` gets the narrowed index on open.
+    #[test]
+    fn upgrade_rebuilds_a_search_index_whose_definition_changed() {
+        let path = super::writability_tests::scratch_db();
+        drop(ReadStore::open(Some(&path)).expect("fresh open"));
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "DROP INDEX idx_agent_instances_search; \
+                 CREATE INDEX idx_agent_instances_search ON agent_instances(status, \
+                 element_instance_keys_json);",
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE meta SET v = ?1 WHERE k = 'schema_version'",
+                [super::SCHEMA_VERSION - 1],
+            )
+            .unwrap();
+        }
+        let store = ReadStore::open(Some(&path)).expect("reopen at the older version");
+        {
+            let conn = store.conn.lock().unwrap();
+            let mut stmt = conn
+                .prepare("PRAGMA index_info(idx_agent_instances_search)")
+                .unwrap();
+            let cols: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(2))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            assert!(
+                !cols.iter().any(|c| c == "element_instance_keys_json"),
+                "stale index survived the upgrade: {cols:?}"
+            );
+            assert!(cols.iter().any(|c| c == "process_definition_version_tag"));
+        }
+        drop(store);
+        remove_scratch(&path);
+    }
+
+    /// A store written at v42 by `main` (the audit-fail enrichment,
+    /// [`super::AUDIT_FAIL_ENRICH_SCHEMA_VERSION`]) has no agent search indexes.
+    /// Opening it must add them: if this schema shared that version, the
+    /// already-current fast path would skip the reconcile, and every agent
+    /// search on an upgraded store would fall back to a full table scan.
+    #[test]
+    fn store_stamped_at_the_audit_enrich_version_gains_the_agent_search_indexes() {
+        const INDEXES: [&str; 3] = [
+            "idx_agent_instances_search",
+            "idx_agent_instances_pi_search",
+            "idx_agent_instances_root_search",
+        ];
+        let path = super::writability_tests::scratch_db();
+        drop(ReadStore::open(Some(&path)).expect("fresh open"));
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            for index in INDEXES {
+                conn.execute_batch(&format!("DROP INDEX {index}")).unwrap();
+            }
+            conn.execute(
+                "UPDATE meta SET v = ?1 WHERE k = 'schema_version'",
+                [super::AUDIT_FAIL_ENRICH_SCHEMA_VERSION],
+            )
+            .unwrap();
+        }
+        let store = ReadStore::open(Some(&path)).expect("reopen at the older version");
+        {
+            let conn = store.conn.lock().unwrap();
+            for index in INDEXES {
+                let found: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'index' AND name = ?1",
+                        [index],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(found, 1, "{index} missing after upgrading a v42 store");
+            }
+        }
+        drop(store);
+        remove_scratch(&path);
+    }
+
+    #[test]
+    fn pushdown_returns_exactly_the_admitted_rows() {
+        let store = store(300, 16);
+        let all = store.try_agent_instances().unwrap();
+        let keys = |p: &AgentInstancePushdown| {
+            let mut k: Vec<Key> = store
+                .try_agent_instance_summaries(p)
+                .unwrap()
+                .iter()
+                .map(|r| r.agent_instance_key)
+                .collect();
+            k.sort_unstable();
+            k
+        };
+        let expect = |f: &dyn Fn(&AgentInstanceRow) -> bool| {
+            all.iter()
+                .filter(|r| f(r))
+                .map(|r| r.agent_instance_key)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            keys(&AgentInstancePushdown {
+                statuses: Some(vec!["IDLE".into(), "COMPLETED".into()]),
+                process_instance_keys: Some(vec![1_003, 1_004]),
+                ..Default::default()
+            }),
+            expect(&|r| matches!(
+                r.status,
+                AgentInstanceStatus::Idle | AgentInstanceStatus::Completed
+            ) && [1_003, 1_004].contains(&r.process_instance_key))
+        );
+        assert_eq!(
+            keys(&AgentInstancePushdown {
+                tenant_ids: Some(vec!["t7".into()]),
+                process_definition_ids: Some(vec!["proc1".into()]),
+                agent_definition_keys: Some(vec![8]),
+                process_definition_keys: Some(vec![100]),
+                root_process_instance_keys: Some(vec![2_007, 2_021]),
+                ..Default::default()
+            }),
+            expect(&|r| r.tenant_id == "t7"
+                && r.process_definition_id == "proc1"
+                && r.agent_definition_key == 8
+                && r.process_definition_key == 100
+                && [2_007, 2_021].contains(&r.root_process_instance_key))
+        );
+        assert!(
+            keys(&AgentInstancePushdown {
+                keys: Some(vec![]),
+                ..Default::default()
+            })
+            .is_empty()
+        );
+        let page = store.try_agent_instances_by_keys(&[9, 3, 12_345]).unwrap();
+        assert_eq!(
+            page,
+            all.iter()
+                .filter(|r| [3, 9].contains(&r.agent_instance_key))
+                .cloned()
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// The issue's shape: agent instances with ~25 KB prompts. A filtered
+    /// search reads summaries only (no prompt is decoded, and the plan test
+    /// above proves no table row is read); only the returned page carries its
+    /// prompts. No wall-clock assertion: the plan is the deterministic guard.
+    #[test]
+    fn large_prompts_stay_off_the_search_path() {
+        let store = store(2_000, 25_000);
+        let summaries = store
+            .try_agent_instance_summaries(&AgentInstancePushdown {
+                statuses: Some(vec!["IDLE".to_string()]),
+                process_instance_keys: Some(vec![1_003]),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!summaries.is_empty());
+        assert!(summaries.iter().all(|r| r.system_prompt.is_none()));
+        let unfiltered = store
+            .try_agent_instance_summaries(&AgentInstancePushdown::default())
+            .unwrap();
+        assert_eq!(unfiltered.len(), 2_000);
+        let page: Vec<Key> = unfiltered
+            .iter()
+            .take(50)
+            .map(|r| r.agent_instance_key)
+            .collect();
+        let full = store.try_agent_instances_by_keys(&page).unwrap();
+        assert_eq!(full.len(), 50);
+        assert!(full.iter().all(|r| r.system_prompt.is_some()));
+    }
+}
+
+/// #3634: the wait-states search reads only OPEN jobs / user tasks, through
+/// their partial indexes, never the retained terminal history.
+#[cfg(test)]
+mod open_wait_rows_tests {
+    use super::*;
+
+    /// 200 jobs and 200 user tasks over 20 instances; only every 50th row is
+    /// open (jobs alternate `Created`/`Activated`), the rest terminal.
+    fn fixture() -> ReadStore {
+        let store = ReadStore::open(None).unwrap();
+        {
+            let mut conn = store.conn.lock().unwrap();
+            let tx = conn.transaction().unwrap();
+            {
+                let mut job = tx
+                    .prepare(
+                        "INSERT INTO jobs (key, instance_key, element_instance_key, element_id, \
+                         job_type, state, retries, process_definition_id, process_definition_key) \
+                         VALUES (?1, ?2, ?1, 'e', 't', ?3, 3, 'p', '1')",
+                    )
+                    .unwrap();
+                let mut task = tx
+                    .prepare(
+                        "INSERT INTO user_tasks (key, instance_key, element_instance_key, \
+                         element_id, state, created_at_ms, process_definition_id, \
+                         process_definition_key, process_definition_version) \
+                         VALUES (?1, ?2, ?1, 'e', ?3, 0, 'p', '1', 1)",
+                    )
+                    .unwrap();
+                for k in 1..=200i64 {
+                    let instance = k % 20 + 1;
+                    let open = k % 50 == 0;
+                    let js = if !open {
+                        job_state_code(JobState::Completed)
+                    } else if k % 100 == 0 {
+                        job_state_code(JobState::Activated)
+                    } else {
+                        job_state_code(JobState::Created)
+                    };
+                    let ts = if open {
+                        user_task_state_code(UserTaskState::Created)
+                    } else {
+                        user_task_state_code(UserTaskState::Completed)
+                    };
+                    job.execute(rusqlite::params![k, instance, js]).unwrap();
+                    task.execute(rusqlite::params![k, instance, ts]).unwrap();
+                }
+            }
+            tx.commit().unwrap();
+        }
+        store
+    }
+
+    fn plan(store: &ReadStore, sql: &str, scoped: bool) -> String {
+        let conn = store.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let args: Vec<i64> = if scoped { vec![1] } else { vec![] };
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(args), |r| r.get::<_, String>(3))
+            .unwrap();
+        rows.map(Result::unwrap).collect::<Vec<_>>().join(" | ")
+    }
+
+    #[test]
+    fn child_instance_walk_reads_the_parent_index() {
+        let store = fixture();
+        let p = plan(&store, CHILD_PROCESS_INSTANCE_KEYS_SQL, true);
+        assert!(p.contains("idx_process_instances_parent"), "plan: {p}");
+        assert!(
+            !p.split(" | ").any(|r| r == "SCAN process_instances"),
+            "plan: {p}"
+        );
+    }
+
+    #[test]
+    fn open_wait_rows_read_the_partial_indexes() {
+        let store = fixture();
+        for scoped in [false, true] {
+            let jobs = plan(&store, &open_jobs_sql(scoped), scoped);
+            // Either open-rows partial index serves it (#3756 added the
+            // wait-order one, `qx_jobs_open_wait_order`).
+            assert!(
+                jobs.contains("idx_jobs_open") || jobs.contains("qx_jobs_open_wait_order"),
+                "jobs plan: {jobs}"
+            );
+            // A scan of the (open-rows-only) partial index is fine; a bare
+            // table scan is the #3634 defect.
+            assert!(
+                !jobs.split(" | ").any(|r| r == "SCAN jobs"),
+                "jobs plan: {jobs}"
+            );
+            let tasks = plan(&store, &open_user_tasks_sql(scoped), scoped);
+            assert!(
+                tasks.contains("idx_user_tasks_open")
+                    || tasks.contains("qx_user_tasks_open_wait_order"),
+                "tasks plan: {tasks}"
+            );
+            assert!(
+                !tasks.split(" | ").any(|r| r == "SCAN user_tasks"),
+                "tasks plan: {tasks}"
+            );
+        }
+    }
+
+    /// Differential: the open readers return exactly the open subset of the
+    /// full readers, unscoped and per instance.
+    #[test]
+    fn open_readers_match_filtering_the_full_readers() {
+        let store = fixture();
+        let open_job = |j: &JobRow| matches!(j.state, JobState::Created | JobState::Activated);
+        let open_task = |t: &UserTaskRow| t.state == UserTaskState::Created;
+        let keys = |mut v: Vec<Key>| {
+            v.sort_unstable();
+            v
+        };
+        let want: Vec<Key> = store
+            .jobs()
+            .into_iter()
+            .filter(|j| open_job(j))
+            .map(|j| j.key)
+            .collect();
+        assert_eq!(want.len(), 4);
+        assert_eq!(
+            keys(store.open_jobs(None).into_iter().map(|j| j.key).collect()),
+            keys(want)
+        );
+        let want: Vec<Key> = store
+            .user_tasks()
+            .into_iter()
+            .filter(|t| open_task(t))
+            .map(|t| t.key)
+            .collect();
+        assert_eq!(want.len(), 4);
+        assert_eq!(
+            keys(
+                store
+                    .open_user_tasks(None)
+                    .into_iter()
+                    .map(|t| t.key)
+                    .collect()
+            ),
+            keys(want)
+        );
+        for i in 1..=20u64 {
+            let want: Vec<Key> = store
+                .jobs_of_instance(i)
+                .into_iter()
+                .filter(|j| open_job(j))
+                .map(|j| j.key)
+                .collect();
+            assert_eq!(
+                keys(
+                    store
+                        .open_jobs(Some(i))
+                        .into_iter()
+                        .map(|j| j.key)
+                        .collect()
+                ),
+                keys(want)
+            );
+            let want: Vec<Key> = store
+                .user_tasks_of_instance(i)
+                .into_iter()
+                .filter(|t| open_task(t))
+                .map(|t| t.key)
+                .collect();
+            assert_eq!(
+                keys(
+                    store
+                        .open_user_tasks(Some(i))
+                        .into_iter()
+                        .map(|t| t.key)
+                        .collect()
+                ),
+                keys(want)
+            );
+        }
+    }
+}
+
+/// #3707: an end event inside an embedded sub-process (one parallel branch)
+/// must not mark the process instance COMPLETED while a sibling branch's
+/// sub-process still runs.
+#[cfg(test)]
+mod embedded_subprocess_end_keeps_instance_active {
+    use std::collections::BTreeMap;
+
+    use nanobpmn_engine_core::{Command, Engine, Event, JobState, ProcessInstanceState, Value};
+
+    use super::ReadStore;
+
+    const XML: &str = r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+        xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+      <bpmn:process id="p" isExecutable="true">
+        <bpmn:startEvent id="s" />
+        <bpmn:parallelGateway id="fork" />
+        <bpmn:subProcess id="n0">
+          <bpmn:startEvent id="n0_s" />
+          <bpmn:subProcess id="n0_w">
+            <bpmn:startEvent id="n0_ws" />
+            <bpmn:parallelGateway id="n0_wfork" />
+            <bpmn:serviceTask id="n0_task">
+              <bpmn:extensionElements><zeebe:taskDefinition type="work" /></bpmn:extensionElements>
+            </bpmn:serviceTask>
+            <bpmn:endEvent id="n0_wend"><bpmn:terminateEventDefinition /></bpmn:endEvent>
+            <bpmn:intermediateCatchEvent id="n0_be">
+              <bpmn:timerEventDefinition><bpmn:timeDuration>PT1H</bpmn:timeDuration></bpmn:timerEventDefinition>
+            </bpmn:intermediateCatchEvent>
+            <bpmn:endEvent id="n0_beend" />
+            <bpmn:sequenceFlow id="n0_wf" sourceRef="n0_ws" targetRef="n0_wfork" />
+            <bpmn:sequenceFlow id="n0_w0" sourceRef="n0_wfork" targetRef="n0_task" />
+            <bpmn:sequenceFlow id="n0_wl" sourceRef="n0_wfork" targetRef="n0_be" />
+            <bpmn:sequenceFlow id="n0_w1" sourceRef="n0_task" targetRef="n0_wend" />
+            <bpmn:sequenceFlow id="n0_w2" sourceRef="n0_be" targetRef="n0_beend" />
+          </bpmn:subProcess>
+          <bpmn:endEvent id="n0_end" />
+          <bpmn:sequenceFlow id="n0_f1" sourceRef="n0_s" targetRef="n0_w" />
+          <bpmn:sequenceFlow id="n0_f2" sourceRef="n0_w" targetRef="n0_end" />
+        </bpmn:subProcess>
+        <bpmn:subProcess id="n9">
+          <bpmn:startEvent id="n9_s" />
+          <bpmn:subProcess id="n9_probeLoop">
+            <bpmn:startEvent id="n9_ls" />
+            <bpmn:exclusiveGateway id="n9_merge" />
+            <bpmn:serviceTask id="n9_probe">
+              <bpmn:extensionElements><zeebe:taskDefinition type="probe" /></bpmn:extensionElements>
+            </bpmn:serviceTask>
+            <bpmn:exclusiveGateway id="n9_done" default="n9_again" />
+            <bpmn:intermediateCatchEvent id="n9_waitPoll">
+              <bpmn:timerEventDefinition><bpmn:timeDuration>PT5M</bpmn:timeDuration></bpmn:timerEventDefinition>
+            </bpmn:intermediateCatchEvent>
+            <bpmn:endEvent id="n9_lend" />
+            <bpmn:sequenceFlow id="n9_l1" sourceRef="n9_ls" targetRef="n9_merge" />
+            <bpmn:sequenceFlow id="n9_l2" sourceRef="n9_merge" targetRef="n9_probe" />
+            <bpmn:sequenceFlow id="n9_l3" sourceRef="n9_probe" targetRef="n9_done" />
+            <bpmn:sequenceFlow id="n9_yes" sourceRef="n9_done" targetRef="n9_lend">
+              <bpmn:conditionExpression>=ready = true</bpmn:conditionExpression>
+            </bpmn:sequenceFlow>
+            <bpmn:sequenceFlow id="n9_again" sourceRef="n9_done" targetRef="n9_waitPoll" />
+            <bpmn:sequenceFlow id="n9_l4" sourceRef="n9_waitPoll" targetRef="n9_merge" />
+          </bpmn:subProcess>
+          <bpmn:endEvent id="n9_end" />
+          <bpmn:sequenceFlow id="n9_f1" sourceRef="n9_s" targetRef="n9_probeLoop" />
+          <bpmn:sequenceFlow id="n9_f2" sourceRef="n9_probeLoop" targetRef="n9_end" />
+        </bpmn:subProcess>
+        <bpmn:parallelGateway id="join" />
+        <bpmn:endEvent id="e" />
+        <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="fork" />
+        <bpmn:sequenceFlow id="f2" sourceRef="fork" targetRef="n0" />
+        <bpmn:sequenceFlow id="f3" sourceRef="fork" targetRef="n9" />
+        <bpmn:sequenceFlow id="f4" sourceRef="n0" targetRef="join" />
+        <bpmn:sequenceFlow id="f5" sourceRef="n9" targetRef="join" />
+        <bpmn:sequenceFlow id="f6" sourceRef="join" targetRef="e" />
+      </bpmn:process>
+    </bpmn:definitions>"#;
+
+    fn state_of(store: &ReadStore, inst: u64) -> ProcessInstanceState {
+        store
+            .process_instances()
+            .into_iter()
+            .find(|p| p.key == inst)
+            .unwrap()
+            .state
+    }
+
+    #[test]
+    fn instance_stays_active_after_one_branch_subprocess_ends() {
+        let def = nanobpmn_engine_core::bpmn::parse_bpmn(XML)
+            .unwrap()
+            .remove(0);
+        let mut engine = Engine::new();
+        let store = ReadStore::open(None).unwrap();
+        let export = |evs: Vec<Event>| {
+            let refs: Vec<&Event> = evs.iter().collect();
+            store.export(&refs).unwrap();
+        };
+        export(engine.apply_command(Command::DeployProcess(def)).unwrap());
+        export(engine.apply_command(Command::create_instance("p")).unwrap());
+        let inst = *engine.state().instances.keys().next().unwrap();
+        let mut now = 0u64;
+        for round in 0..4 {
+            for ty in ["work", "probe"] {
+                let evs = engine
+                    .apply_command(Command::activate_jobs(ty, "w", 10, 600_000, 1))
+                    .unwrap();
+                let keys: Vec<u64> = engine
+                    .state()
+                    .jobs
+                    .values()
+                    .filter(|j| j.job_type == ty && j.state == JobState::Activated)
+                    .map(|j| j.key)
+                    .collect();
+                export(evs);
+                for k in keys {
+                    let mut vars = BTreeMap::new();
+                    vars.insert("ready".to_string(), Value::Bool(false));
+                    export(
+                        engine
+                            .apply_command(Command::complete_job_with(k, vars))
+                            .unwrap(),
+                    );
+                    assert_eq!(
+                        engine.state().instances[&inst].state,
+                        ProcessInstanceState::Active,
+                        "engine, round {round} after {ty}"
+                    );
+                    assert_eq!(
+                        state_of(&store, inst),
+                        ProcessInstanceState::Active,
+                        "read model, round {round} after {ty}"
+                    );
+                }
+            }
+            now += 301_000;
+            export(engine.trigger_timers(now));
+            assert_eq!(state_of(&store, inst), ProcessInstanceState::Active);
+        }
+    }
+}
+
+#[cfg(test)]
+mod process_definitions_search_plan_tests {
+    use super::*;
+
+    /// #3822: the process-definition search reads through the
+    /// `(process_id, version)` index rather than scanning the table and
+    /// sorting it into a temp B-tree for the `PARTITION BY` window.
+    #[test]
+    fn process_definitions_search_plan_uses_the_id_version_index() {
+        let store = ReadStore::open(None).unwrap();
+        let conn = store.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN {PROCESS_DEFINITIONS_SEARCH_SQL}"
+            ))
+            .unwrap();
+        let plan = stmt
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>()
+            .join(" | ");
+        assert!(
+            plan.contains("idx_process_definitions_id_version"),
+            "{plan}"
+        );
+        assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+    }
+}
+
+#[cfg(test)]
+mod exporting_state_tests {
+    #![allow(clippy::unwrap_used, reason = "test")]
+    use nanobpmn_engine_core::ExportingPhase;
+
+    use super::ReadStore;
+
+    struct TmpDb(std::path::PathBuf);
+    impl Drop for TmpDb {
+        fn drop(&mut self) {
+            for suffix in ["", "-wal", "-shm"] {
+                let mut p = self.0.clone().into_os_string();
+                p.push(suffix);
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+    fn tmp_db(tag: &str) -> TmpDb {
+        TmpDb(std::env::temp_dir().join(format!(
+            "nano-exporting-{tag}-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )))
+    }
+
+    /// A pause and its compaction hold survive a reopen; a resume is durably
+    /// lifted across the next reopen.
+    #[test]
+    fn phase_and_hold_survive_reopen() {
+        let db = tmp_db("reopen");
+        {
+            let s = ReadStore::open(Some(&db.0)).unwrap();
+            assert_eq!(s.exporting_state(), (ExportingPhase::Exporting, None));
+            s.advance_exported(5).unwrap();
+            s.record_exporting_state(ExportingPhase::Paused, Some(5), 0)
+                .unwrap();
+            s.advance_exported(3).unwrap();
+        }
+        {
+            let s = ReadStore::open(Some(&db.0)).unwrap();
+            assert_eq!(s.exporting_state(), (ExportingPhase::Paused, Some(5)));
+            assert_eq!(s.exported_position(), 8);
+            assert_eq!(
+                nanobpmn_engine_core::exporting_compaction_watermark(
+                    s.exported_position() as u64,
+                    s.exporting_state().1
+                ),
+                5,
+                "the hold caps compaction below the advanced cursor"
+            );
+            s.record_exporting_state(ExportingPhase::Exporting, None, 0)
+                .unwrap();
+        }
+        let s = ReadStore::open(Some(&db.0)).unwrap();
+        assert_eq!(s.exporting_state(), (ExportingPhase::Exporting, None));
+    }
+
+    /// Upgrading a store written before #3971 (no `exporting_revision` row):
+    /// its pause is unordered, so an older revisioned `Exporting` adoption
+    /// marker restored at boot must not lift the hold, and the replayed pause
+    /// must keep it at the original boundary (4), not the advanced cursor (5).
+    #[test]
+    fn legacy_pause_without_revision_row_keeps_its_hold_on_upgrade() {
+        let db = tmp_db("legacy-upgrade");
+        {
+            let s = ReadStore::open(Some(&db.0)).unwrap();
+            let conn = s.conn.lock().unwrap();
+            conn.execute_batch(
+                "INSERT OR REPLACE INTO meta (k, v) VALUES ('exporting_phase', 2);
+                 INSERT OR REPLACE INTO meta (k, v) VALUES ('exporting_hold', 4);
+                 INSERT OR REPLACE INTO meta (k, v) VALUES ('exported_position', 5);
+                 DELETE FROM meta WHERE k = 'exporting_revision';",
+            )
+            .unwrap();
+        }
+        let s = ReadStore::open(Some(&db.0)).unwrap();
+        assert_eq!(s.try_exporting_record().unwrap().revision, 0);
+        let hold = s
+            .record_exporting_phase_at_cursor(ExportingPhase::Exporting, 1)
+            .unwrap();
+        assert_eq!(hold, Some(4), "a stale marker never lifts the legacy hold");
+        let hold = s
+            .record_exporting_phase_at_cursor(ExportingPhase::SoftPaused, 2)
+            .unwrap();
+        assert_eq!(hold, Some(4), "the replayed pause keeps the original hold");
+    }
+
+    /// Upgrade from a revision-0 hold (#3971 review): the recovered engine is
+    /// at `SoftPaused/3`, and the boot tail replays the older cycle
+    /// `SoftPaused/1, Exporting/2, SoftPaused/3` at cursor 5. Adopting the
+    /// engine revision at boot orders the replay, so the hold stays at the
+    /// original pause boundary (4) instead of `4 -> None -> 5`.
+    #[test]
+    fn legacy_pause_adopts_engine_revision_before_a_replayed_cycle() {
+        let db = tmp_db("legacy-adopt");
+        let s = ReadStore::open(Some(&db.0)).unwrap();
+        {
+            let conn = s.conn.lock().unwrap();
+            conn.execute_batch(
+                "INSERT OR REPLACE INTO meta (k, v) VALUES ('exporting_phase', 2);
+                 INSERT OR REPLACE INTO meta (k, v) VALUES ('exporting_hold', 4);
+                 INSERT OR REPLACE INTO meta (k, v) VALUES ('exported_position', 5);
+                 DELETE FROM meta WHERE k = 'exporting_revision';",
+            )
+            .unwrap();
+        }
+        let adopted = s
+            .adopt_engine_exporting_revision(ExportingPhase::SoftPaused, 3)
+            .unwrap();
+        assert_eq!(adopted.revision, 3);
+        let reopened = ReadStore::open(Some(&db.0)).unwrap();
+        assert_eq!(reopened.try_exporting_record().unwrap().revision, 3);
+        for (phase, revision) in [
+            (ExportingPhase::SoftPaused, 1),
+            (ExportingPhase::Exporting, 2),
+            (ExportingPhase::SoftPaused, 3),
+        ] {
+            let hold = reopened
+                .record_exporting_phase_at_cursor(phase, revision)
+                .unwrap();
+            assert_eq!(hold, Some(4), "{phase:?}/{revision}");
+        }
+        let hold = reopened
+            .record_exporting_phase_at_cursor(ExportingPhase::Exporting, 4)
+            .unwrap();
+        assert_eq!(hold, None, "a newer live resume still lifts the hold");
+    }
+
+    /// Review r5002704875: the pause is in the acknowledged prefix of a
+    /// pre-#3971 store (`SoftPaused/0, hold=4`), the resume committed before
+    /// the upgrade but was not exported, so the recovered engine is
+    /// `Exporting/4` and the tail holds only that resume. Adoption orders the
+    /// record just below it, so replaying the resume releases the hold
+    /// instead of pinning compaction.
+    #[test]
+    fn legacy_pause_releases_on_a_resume_only_tail_after_adoption() {
+        let db = tmp_db("legacy-resume-only");
+        let s = ReadStore::open(Some(&db.0)).unwrap();
+        {
+            let conn = s.conn.lock().unwrap();
+            conn.execute_batch(
+                "INSERT OR REPLACE INTO meta (k, v) VALUES ('exporting_phase', 2);
+                 INSERT OR REPLACE INTO meta (k, v) VALUES ('exporting_hold', 4);
+                 INSERT OR REPLACE INTO meta (k, v) VALUES ('exported_position', 5);
+                 DELETE FROM meta WHERE k = 'exporting_revision';",
+            )
+            .unwrap();
+        }
+        let adopted = s
+            .adopt_engine_exporting_revision(ExportingPhase::Exporting, 4)
+            .unwrap();
+        assert_eq!(adopted.phase, ExportingPhase::SoftPaused);
+        assert_eq!(adopted.revision, 3);
+        assert_eq!(adopted.hold, Some(4));
+        let hold = s
+            .record_exporting_phase_at_cursor(ExportingPhase::Exporting, 4)
+            .unwrap();
+        assert_eq!(hold, None, "the tail's resume releases the legacy hold");
+    }
+
+    /// A read failure (unreadable or unknown persisted phase) is an error,
+    /// never "no setting": the infallible accessor fails closed.
+    #[test]
+    fn read_failure_fails_closed() {
+        for bad in ["'garbage'", "7"] {
+            let s = ReadStore::open(None).unwrap();
+            {
+                let conn = s.conn.lock().unwrap();
+                conn.execute_batch(&format!(
+                    "INSERT OR REPLACE INTO meta (k, v) VALUES ('exporting_phase', {bad})"
+                ))
+                .ok();
+            }
+            assert!(s.try_exporting_state().is_err(), "{bad}");
+            assert_eq!(
+                s.exporting_state(),
+                (ExportingPhase::Paused, Some(0)),
+                "{bad}"
+            );
+        }
+    }
+}
+
+/// #3611: a signal recipient's staged output variables are invisible in the
+/// read model until their `SignalOutputCommitted`, then project exactly as
+/// the unbounded delivery's do.
+#[cfg(test)]
+mod staged_signal_output_tests {
+    use std::collections::BTreeMap;
+
+    use nanobpmn_engine_core::{Command, Engine, Event, IoMapping, Mapping, ProcessBuilder, Value};
+
+    use super::ReadStore;
+
+    fn setup(budget: u64) -> (Engine, Vec<Event>, u64) {
+        let outputs = (0..12)
+            .map(|i| Mapping {
+                source: "=blob".into(),
+                target: format!("copy{i}"),
+            })
+            .collect();
+        let def = ProcessBuilder::new("p")
+            .start_event("s")
+            .signal_intermediate_catch_event("await", "go")
+            .user_task("after")
+            .connect("s", "await")
+            .connect("await", "after")
+            .with_io(
+                "await",
+                IoMapping {
+                    inputs: Vec::new(),
+                    outputs,
+                },
+            )
+            .build()
+            .unwrap();
+        let mut engine = Engine::new();
+        engine.set_fanout_byte_budget(budget);
+        let mut log = engine.apply_command(Command::DeployProcess(def)).unwrap();
+        let blob = BTreeMap::from([("blob".to_owned(), Value::Str("x".repeat(40_000)))]);
+        let created = engine
+            .apply_command(Command::create_instance_with("p", blob))
+            .unwrap();
+        let ik = created
+            .iter()
+            .find_map(|e| match e {
+                Event::ProcessInstanceCreated { instance_key, .. } => Some(*instance_key),
+                _ => None,
+            })
+            .unwrap();
+        log.extend(created);
+        (engine, log, ik)
+    }
+
+    fn names(store: &ReadStore, ik: u64) -> Vec<String> {
+        let mut names: Vec<String> = store
+            .instance_variables(ik)
+            .into_iter()
+            .map(|v| v.name)
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A commit or clear of another broadcast (generation) never touches a
+    /// staging; a chunk of a new generation replaces the stale one, exactly
+    /// as the engine's applier does (#3611).
+    #[test]
+    fn a_staging_is_keyed_by_its_broadcast() {
+        use nanobpmn_engine_core::staged_output;
+        let broadcast = Command::BroadcastSignal {
+            signal_name: "go".into(),
+            variables: BTreeMap::new(),
+            signal_key: None,
+        };
+        let (mut engine, log, ik) = setup(100_000);
+        let store = ReadStore::open(None).unwrap();
+        store.export(&log.iter().collect::<Vec<_>>()).unwrap();
+        let first = engine.apply_command(broadcast).unwrap();
+        let (sub, own) = first
+            .iter()
+            .find_map(|e| match e {
+                Event::SignalOutputStaged {
+                    subscription_key,
+                    signal_key,
+                    ..
+                } => Some((*subscription_key, *signal_key)),
+                _ => None,
+            })
+            .unwrap();
+        store.export(&first.iter().collect::<Vec<_>>()).unwrap();
+        let other = own + 1_000;
+        let tokens = staged_output::encode(
+            &[Event::VariablesUpdated {
+                instance_key: ik,
+                variables: BTreeMap::from([("x".to_owned(), Value::Int(3))]),
+            }],
+            64,
+        )
+        .unwrap();
+        let foreign = [
+            Event::SignalOutputStagingCleared {
+                instance_key: ik,
+                subscription_key: sub,
+                signal_key: other,
+            },
+            Event::SignalOutputCommitted {
+                instance_key: ik,
+                subscription_key: sub,
+                signal_key: other,
+            },
+        ];
+        store.export(&foreign.iter().collect::<Vec<_>>()).unwrap();
+        assert_eq!(names(&store, ik), ["blob"]);
+        let rows = |store: &ReadStore| -> i64 {
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT COUNT(*) FROM staged_signal_output WHERE signal = ?1",
+                    [own as i64],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        assert!(rows(&store) > 0, "the foreign clear left the staging alone");
+        let replace = [
+            Event::SignalOutputStaged {
+                instance_key: ik,
+                subscription_key: sub,
+                signal_key: other,
+                seq: 0,
+                now_ms: 0,
+                rng_state: 0,
+                tokens,
+            },
+            Event::SignalOutputCommitted {
+                instance_key: ik,
+                subscription_key: sub,
+                signal_key: own,
+            },
+        ];
+        store.export(&replace.iter().collect::<Vec<_>>()).unwrap();
+        assert_eq!(rows(&store), 0, "a new generation replaces the stale one");
+        assert_eq!(names(&store, ik), ["blob"]);
+        let commit = [Event::SignalOutputCommitted {
+            instance_key: ik,
+            subscription_key: sub,
+            signal_key: other,
+        }];
+        store.export(&commit.iter().collect::<Vec<_>>()).unwrap();
+        assert_eq!(names(&store, ik), ["blob", "x"]);
+    }
+
+    /// Review findings (overlapping-prefix replay): signal keys are monotonic
+    /// only per partition, so freshness is the recipient-local journal
+    /// position. Replaying an OLDER broadcast's stage or commit at its
+    /// original position never erases a newer generation's buffer nor
+    /// republishes its stale output — whichever way the keys order (#3611).
+    #[test]
+    fn an_older_generation_replay_never_touches_a_newer_one() {
+        use nanobpmn_engine_core::staged_output;
+
+        use super::read_surface_tests::{apply_at, replay_at};
+        for (older, newer) in [(200u64, 100u64), (100, 200)] {
+            let (_, log, ik) = setup(100_000);
+            let store = ReadStore::open(None).unwrap();
+            store.export(&log.iter().collect::<Vec<_>>()).unwrap();
+            let tokens = |name: &str| {
+                staged_output::encode(
+                    &[Event::VariablesUpdated {
+                        instance_key: ik,
+                        variables: BTreeMap::from([(name.to_owned(), Value::Int(3))]),
+                    }],
+                    64,
+                )
+                .unwrap()
+            };
+            let stage = |signal_key: u64, seq: u64, name: &str| Event::SignalOutputStaged {
+                instance_key: ik,
+                subscription_key: 7,
+                signal_key,
+                seq,
+                now_ms: 0,
+                rng_state: 0,
+                tokens: tokens(name),
+            };
+            let commit = |signal_key: u64| Event::SignalOutputCommitted {
+                instance_key: ik,
+                subscription_key: 7,
+                signal_key,
+            };
+            let old_stage = stage(older, 0, "stale");
+            let old_commit = commit(older);
+            let p_stage = apply_at(&store, &old_stage, 0);
+            let p_commit = apply_at(&store, &old_commit, 0);
+            apply_at(&store, &stage(newer, 0, "fresh"), 0);
+            apply_at(&store, &stage(newer, 1, "fresh"), 0);
+            let before = names(&store, ik);
+            assert!(before.contains(&"stale".to_owned()), "{older}->{newer}");
+            // Overlapping-prefix replay of the older generation.
+            replay_at(&store, &old_stage, p_stage, 0);
+            replay_at(&store, &old_commit, p_commit, 0);
+            let rows = |signal: u64| -> i64 {
+                store
+                    .conn
+                    .lock()
+                    .unwrap()
+                    .query_row(
+                        "SELECT COUNT(DISTINCT seq) FROM staged_signal_output WHERE signal = ?1",
+                        [signal as i64],
+                        |r| r.get(0),
+                    )
+                    .unwrap()
+            };
+            assert_eq!(rows(newer), 2, "{older}->{newer}: newer keeps every chunk");
+            assert_eq!(rows(older), 0, "{older}->{newer}: stale stage ignored");
+            assert_eq!(names(&store, ik), before, "{older}->{newer}");
+        }
+    }
+
+    /// Review finding (snapshot replay floor): a reseed adopts the snapshot's
+    /// staged buffer, so an overlapping replay of an already-snapshotted
+    /// chunk must be rejected rather than duplicating its tokens; the commit
+    /// then projects exactly the unbounded baseline (#3611).
+    #[test]
+    fn a_snapshot_then_overlapping_chunk_replay_stages_each_chunk_once() {
+        use super::read_surface_tests::replay_at;
+        let broadcast = Command::BroadcastSignal {
+            signal_name: "go".into(),
+            variables: BTreeMap::new(),
+            signal_key: None,
+        };
+        let (mut engine, log, ik) = setup(100_000);
+        let mut staged = Vec::new();
+        staged.extend(engine.apply_command(broadcast.clone()).unwrap());
+        let key = engine.pending_fanout_keys()[0];
+        staged.extend(
+            engine
+                .apply_command(Command::ContinueFanout { key })
+                .unwrap(),
+        );
+        let chunks = staged
+            .iter()
+            .filter(|e| matches!(e, Event::SignalOutputStaged { .. }))
+            .count();
+        assert!(
+            chunks >= 2,
+            "the output spans several chunks before the snapshot"
+        );
+        assert!(!engine.pending_fanout_keys().is_empty(), "still staging");
+        let store = ReadStore::open(None).unwrap();
+        store.export(&log.iter().collect::<Vec<_>>()).unwrap();
+        store.seed_from_engine_state(engine.state()).unwrap();
+        // Overlapping replay of every pre-snapshot chunk.
+        for (i, e) in staged.iter().enumerate() {
+            replay_at(&store, e, 1_000 + i as u64, 0);
+        }
+        let buffered: usize = engine
+            .state()
+            .staged_signal_outputs
+            .values()
+            .map(|s| s.tokens.len())
+            .sum();
+        let rows: i64 = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM staged_signal_output", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            rows as usize, buffered,
+            "each snapshotted token buffered once"
+        );
+        let mut pos = 2_000u64;
+        while let Some(key) = engine.pending_fanout_keys().first().copied() {
+            for e in engine
+                .apply_command(Command::ContinueFanout { key })
+                .unwrap()
+            {
+                replay_at(&store, &e, pos, 0);
+                pos += 1;
+            }
+        }
+        let (mut unbounded, log, _) = setup(u64::MAX);
+        let baseline = ReadStore::open(None).unwrap();
+        baseline.export(&log.iter().collect::<Vec<_>>()).unwrap();
+        let out = unbounded.apply_command(broadcast).unwrap();
+        baseline.export(&out.iter().collect::<Vec<_>>()).unwrap();
+        assert_eq!(names(&store, ik), names(&baseline, ik));
+        let value = |s: &ReadStore| {
+            s.instance_variables(ik)
+                .into_iter()
+                .find(|v| v.name == "copy0")
+                .map(|v| v.value)
+        };
+        assert_eq!(value(&store), value(&baseline));
+    }
+
+    /// Escalation ruling (#3611): an exporter re-ships an overlapping prefix
+    /// at its absolute journal position after a newer generation staged
+    /// chunks. The prefix is at or below the cursor, so it is skipped: the
+    /// older stage is not re-projected at a fresh position (which would
+    /// erase the newer buffer) and the cursor does not move. An overlap that
+    /// spans the cursor projects only its new suffix, at its own positions.
+    #[test]
+    fn a_positioned_overlap_never_erases_a_newer_generation() {
+        use nanobpmn_engine_core::staged_output;
+        for spans_cursor in [false, true] {
+            let (_, log, ik) = setup(100_000);
+            let store = ReadStore::open(None).unwrap();
+            store
+                .export_at(Some(0), &log.iter().collect::<Vec<_>>())
+                .unwrap();
+            let l = log.len() as u64;
+            let tokens = |name: &str| {
+                staged_output::encode(
+                    &[Event::VariablesUpdated {
+                        instance_key: ik,
+                        variables: BTreeMap::from([(name.to_owned(), Value::Int(3))]),
+                    }],
+                    64,
+                )
+                .unwrap()
+            };
+            let stage = |signal_key: u64, seq: u64, name: &str| Event::SignalOutputStaged {
+                instance_key: ik,
+                subscription_key: 7,
+                signal_key,
+                seq,
+                now_ms: 0,
+                rng_state: 0,
+                tokens: tokens(name),
+            };
+            let old_stage = stage(100, 0, "stale");
+            let new0 = stage(200, 0, "fresh");
+            let new1 = stage(200, 1, "fresh");
+            // Journal: [log][old_stage @ l+1][new0 @ l+2][new1 @ l+3].
+            store.export_at(Some(l), &[&old_stage, &new0]).unwrap();
+            let rows = |signal: u64| -> i64 {
+                store
+                    .conn
+                    .lock()
+                    .unwrap()
+                    .query_row(
+                        "SELECT COUNT(DISTINCT seq) FROM staged_signal_output WHERE signal = ?1",
+                        [signal as i64],
+                        |r| r.get(0),
+                    )
+                    .unwrap()
+            };
+            if spans_cursor {
+                // Re-ship from the start of the log through the unseen new1.
+                let mut batch: Vec<&Event> = log.iter().collect();
+                batch.extend([&old_stage, &new0, &new1]);
+                store.export_at(Some(0), &batch).unwrap();
+                assert_eq!(store.exported_position() as u64, l + 3);
+                assert_eq!(rows(200), 2, "the new suffix staged at its own position");
+            } else {
+                store.export_at(Some(l), &[&old_stage]).unwrap();
+                store
+                    .export_at(Some(0), &log.iter().collect::<Vec<_>>())
+                    .unwrap();
+                assert_eq!(store.exported_position() as u64, l + 2, "cursor unmoved");
+                assert_eq!(rows(200), 1, "the newer chunk survives the overlap");
+            }
+            assert_eq!(rows(100), 0, "the older stage is not re-projected");
+        }
+    }
+
+    /// Review finding (reseed -> clear -> same-key restart): a reseed adopts
+    /// a partial staging with a nonzero replay floor. A fresh clear of that
+    /// generation starts a new attempt under the same key from chunk 0, so
+    /// the clear must reset the floor or the restarted chunks are dropped
+    /// (#3611).
+    #[test]
+    fn a_clear_after_a_reseed_lets_a_same_key_restart_stage_from_zero() {
+        use nanobpmn_engine_core::staged_output;
+
+        use super::read_surface_tests::replay_at;
+        let broadcast = Command::BroadcastSignal {
+            signal_name: "go".into(),
+            variables: BTreeMap::new(),
+            signal_key: None,
+        };
+        let (mut engine, log, ik) = setup(100_000);
+        let mut staged = engine.apply_command(broadcast).unwrap();
+        let key = engine.pending_fanout_keys()[0];
+        staged.extend(
+            engine
+                .apply_command(Command::ContinueFanout { key })
+                .unwrap(),
+        );
+        let (sub, own) = staged
+            .iter()
+            .find_map(|e| match e {
+                Event::SignalOutputStaged {
+                    subscription_key,
+                    signal_key,
+                    ..
+                } => Some((*subscription_key, *signal_key)),
+                _ => None,
+            })
+            .unwrap();
+        let store = ReadStore::open(None).unwrap();
+        store.export(&log.iter().collect::<Vec<_>>()).unwrap();
+        store.seed_from_engine_state(engine.state()).unwrap();
+        let tokens = staged_output::encode(
+            &[Event::VariablesUpdated {
+                instance_key: ik,
+                variables: BTreeMap::from([("x".to_owned(), Value::Int(3))]),
+            }],
+            64,
+        )
+        .unwrap();
+        let restart = [
+            Event::SignalOutputStagingCleared {
+                instance_key: ik,
+                subscription_key: sub,
+                signal_key: own,
+            },
+            Event::SignalOutputStaged {
+                instance_key: ik,
+                subscription_key: sub,
+                signal_key: own,
+                seq: 0,
+                now_ms: 0,
+                rng_state: 0,
+                tokens,
+            },
+            Event::SignalOutputCommitted {
+                instance_key: ik,
+                subscription_key: sub,
+                signal_key: own,
+            },
+        ];
+        for (i, e) in restart.iter().enumerate() {
+            replay_at(&store, e, 1_000 + i as u64, 0);
+        }
+        assert_eq!(names(&store, ik), ["blob", "x"]);
+    }
+
+    /// Review finding (snapshot position fence): a reseed adopts partially
+    /// staged broadcast B at the shard cursor. Replaying an OLDER broadcast
+    /// A of the same recipient (already committed before the snapshot) at
+    /// its original position must neither delete B's adopted tokens nor
+    /// republish A's output: every staged-output event at or below the
+    /// snapshot's cursor is already reflected in it (#3611).
+    #[test]
+    fn a_snapshot_fences_older_generations_of_every_subscription() {
+        use nanobpmn_engine_core::staged_output;
+
+        use super::read_surface_tests::{apply_at, replay_at};
+        let broadcast = Command::BroadcastSignal {
+            signal_name: "go".into(),
+            variables: BTreeMap::new(),
+            signal_key: None,
+        };
+        let (mut engine, log, ik) = setup(100_000);
+        let store = ReadStore::open(None).unwrap();
+        store.export(&log.iter().collect::<Vec<_>>()).unwrap();
+        let mut staged = engine.apply_command(broadcast).unwrap();
+        let (sub, newer) = staged
+            .iter()
+            .find_map(|e| match e {
+                Event::SignalOutputStaged {
+                    subscription_key,
+                    signal_key,
+                    ..
+                } => Some((*subscription_key, *signal_key)),
+                _ => None,
+            })
+            .unwrap();
+        // An older broadcast A of the same recipient, committed earlier, and
+        // one of a subscription the snapshot holds no staging for.
+        let older = newer + 1_000;
+        let tokens = staged_output::encode(
+            &[Event::VariablesUpdated {
+                instance_key: ik,
+                variables: BTreeMap::from([("stale".to_owned(), Value::Int(3))]),
+            }],
+            64,
+        )
+        .unwrap();
+        let a = |subscription_key: u64| {
+            [
+                Event::SignalOutputStaged {
+                    instance_key: ik,
+                    subscription_key,
+                    signal_key: older,
+                    seq: 0,
+                    now_ms: 0,
+                    rng_state: 0,
+                    tokens: tokens.clone(),
+                },
+                Event::SignalOutputCommitted {
+                    instance_key: ik,
+                    subscription_key,
+                    signal_key: older,
+                },
+            ]
+        };
+        let mut positions = Vec::new();
+        for e in a(sub).iter().chain(a(sub + 77).iter()) {
+            positions.push((e.clone(), apply_at(&store, e, 0)));
+        }
+        let key = engine.pending_fanout_keys()[0];
+        staged.extend(
+            engine
+                .apply_command(Command::ContinueFanout { key })
+                .unwrap(),
+        );
+        assert!(!engine.pending_fanout_keys().is_empty(), "B still staging");
+        store.export(&staged.iter().collect::<Vec<_>>()).unwrap();
+        store.seed_from_engine_state(engine.state()).unwrap();
+        let rows = |signal: u64| -> i64 {
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT COUNT(*) FROM staged_signal_output WHERE signal = ?1",
+                    [signal as i64],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        let adopted = rows(newer);
+        assert!(adopted > 0);
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM variables WHERE name = 'stale'", [])
+            .unwrap();
+        let before = names(&store, ik);
+        // Overlapping replay of A, at its original positions.
+        for (e, p) in &positions {
+            replay_at(&store, e, *p, 0);
+        }
+        assert_eq!(rows(newer), adopted, "B's adopted tokens survive");
+        assert_eq!(rows(older), 0, "A is not re-staged");
+        assert_eq!(names(&store, ik), before, "A is not republished");
+    }
+
+    /// Operator review (#3611): a snapshot taken mid-staging, reseeded, then
+    /// the journal tail (with an overlapping replay of the chunks just before
+    /// the cut, at their original positions) applies every chunk EXACTLY
+    /// once — no skip, no duplicate — at every cut point: the staged buffer
+    /// matches an uninterrupted store after every batch, and the committed
+    /// variables (values and scopes) are identical to it.
+    #[test]
+    fn a_reseed_at_any_cut_restages_every_chunk_exactly_once() {
+        use super::read_surface_tests::{apply_at, replay_at};
+        let (mut engine, log, ik) = setup(100_000);
+        let mut batches: Vec<(Vec<Event>, nanobpmn_engine_core::State)> = Vec::new();
+        let out = engine
+            .apply_command(Command::BroadcastSignal {
+                signal_name: "go".into(),
+                variables: BTreeMap::new(),
+                signal_key: None,
+            })
+            .unwrap();
+        batches.push((out, engine.state().clone()));
+        while let Some(key) = engine.pending_fanout_keys().first().copied() {
+            let out = engine
+                .apply_command(Command::ContinueFanout { key })
+                .unwrap();
+            batches.push((out, engine.state().clone()));
+        }
+        let staged_batches = batches
+            .iter()
+            .filter(|(b, _)| {
+                b.iter()
+                    .any(|e| matches!(e, Event::SignalOutputStaged { .. }))
+            })
+            .count();
+        assert!(
+            staged_batches >= 3,
+            "several staging batches to cut between"
+        );
+        // The buffered token stream in commit order (a reseed re-chunks it
+        // as one seq-0 chunk, so the stream, not the row layout, is compared).
+        let buffer = |store: &ReadStore| -> Vec<(i64, String)> {
+            let conn = store.conn.lock().unwrap();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT signal, token FROM staged_signal_output ORDER BY subscription, seq, idx",
+                )
+                .unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        let variables = |store: &ReadStore| -> Vec<(i64, i64, String, String)> {
+            let conn = store.conn.lock().unwrap();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT instance_key, scope_key, name, value FROM variables ORDER BY 1, 2, 3",
+                )
+                .unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        // The uninterrupted run, with its buffer after every batch.
+        let straight = ReadStore::open(None).unwrap();
+        straight.export(&log.iter().collect::<Vec<_>>()).unwrap();
+        let mut expected = Vec::new();
+        for (batch, _) in &batches {
+            for e in batch {
+                apply_at(&straight, e, 0);
+            }
+            expected.push(buffer(&straight));
+        }
+        assert!(
+            buffer(&straight).is_empty(),
+            "the commit releases the buffer"
+        );
+        for cut in 1..batches.len() {
+            let store = ReadStore::open(None).unwrap();
+            store.export(&log.iter().collect::<Vec<_>>()).unwrap();
+            let mut positions = Vec::new();
+            for (batch, _) in &batches[..cut] {
+                for e in batch {
+                    positions.push((e.clone(), apply_at(&store, e, 0)));
+                }
+            }
+            store.seed_from_engine_state(&batches[cut - 1].1).unwrap();
+            assert_eq!(
+                buffer(&store),
+                expected[cut - 1],
+                "cut {cut}: adopted buffer"
+            );
+            // Overlapping replay of every pre-cut event at its position.
+            for (e, p) in &positions {
+                replay_at(&store, e, *p, 0);
+            }
+            assert_eq!(
+                buffer(&store),
+                expected[cut - 1],
+                "cut {cut}: replay is a no-op"
+            );
+            for (i, (batch, _)) in batches.iter().enumerate().skip(cut) {
+                for e in batch {
+                    apply_at(&store, e, 0);
+                }
+                assert_eq!(buffer(&store), expected[i], "cut {cut}: after batch {i}");
+            }
+            assert_eq!(variables(&store), variables(&straight), "cut {cut}");
+            assert_eq!(names(&store, ik).len(), 13, "cut {cut}");
+        }
+    }
+
+    #[test]
+    fn staged_outputs_project_on_commit() {
+        let broadcast = Command::BroadcastSignal {
+            signal_name: "go".into(),
+            variables: BTreeMap::new(),
+            signal_key: None,
+        };
+        let (mut engine, log, ik) = setup(100_000);
+        let store = ReadStore::open(None).unwrap();
+        store.export(&log.iter().collect::<Vec<_>>()).unwrap();
+        let first = engine.apply_command(broadcast.clone()).unwrap();
+        assert!(
+            first
+                .iter()
+                .any(|e| matches!(e, Event::SignalOutputStaged { .. }))
+        );
+        store.export(&first.iter().collect::<Vec<_>>()).unwrap();
+        assert_eq!(names(&store, ik), ["blob"], "invisible while staged");
+        while let Some(key) = engine.pending_fanout_keys().first().copied() {
+            let out = engine
+                .apply_command(Command::ContinueFanout { key })
+                .unwrap();
+            store.export(&out.iter().collect::<Vec<_>>()).unwrap();
+        }
+        let (mut unbounded, log, ik2) = setup(u64::MAX);
+        let baseline = ReadStore::open(None).unwrap();
+        baseline.export(&log.iter().collect::<Vec<_>>()).unwrap();
+        let out = unbounded.apply_command(broadcast).unwrap();
+        baseline.export(&out.iter().collect::<Vec<_>>()).unwrap();
+        assert_eq!(ik, ik2);
+        assert_eq!(names(&store, ik), names(&baseline, ik));
+        assert_eq!(names(&store, ik).len(), 13);
+        let staged: i64 = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM staged_signal_output", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(staged, 0, "the buffer is released on commit");
     }
 }

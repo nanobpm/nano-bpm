@@ -114,7 +114,7 @@ pub use agent::{
     AgentLimitKind, AgentTool, AgentType, AGENT_LIMIT_UNLIMITED,
 };
 pub use cluster_vars::{
-    ClusterVariable, ClusterVariableKind, ClusterVariableState, DEFAULT_TENANT,
+    ClusterVariable, ClusterVariableKind, ClusterVariableState, ScopedRevisions, DEFAULT_TENANT,
 };
 pub use command::JobActivationOptions;
 pub use command::JobAttribution;
@@ -132,8 +132,13 @@ pub use engine::EngineSnapshot;
 pub use engine::STRANDED_AUDIT_BUDGET;
 pub use engine::{
     snapshot_format_version, PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION,
+    PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION,
+    PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION,
     PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION,
-    PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION, PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION,
+    PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION,
+    PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION, PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION,
+    PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION,
+    PRE_SCOPE_TEARDOWN_STAGES_SNAPSHOT_FORMAT_VERSION,
     PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION, SNAPSHOT_FORMAT_VERSION,
 };
 pub use global_listeners::{
@@ -142,11 +147,20 @@ pub use global_listeners::{
 };
 mod lease;
 pub use caller::CallerClaims;
+pub use engine::exporting_phase::{
+    aggregate as aggregate_exporting_phases, applies as exporting_phase_applies,
+    compaction_watermark as exporting_compaction_watermark, next_hold as next_exporting_hold,
+    AggregatedExportingPhase, ExportingPhase,
+};
+pub use engine::exporting_record::{
+    adopt_engine_revision as adopt_exporting_engine_revision, finish_reseeds,
+    record_phase as record_exporting_phase, FinishRoute, PhaseRecord, RecordedPhase, ReseedFinish,
+};
 pub use engine::install_stage::{
     InstallFragment, InstallStage, MAX_ATOMIC_FRAME_BYTES, MAX_STAGED_INSTALL_BYTES,
 };
 pub use engine::InstallReceipt;
-pub use engine::{adhoc_inner_instance_id, ADHOC_INNER_INSTANCE_ID_POSTFIX};
+pub use engine::{adhoc_inner_instance_id, PendingDistribution, ADHOC_INNER_INSTANCE_ID_POSTFIX};
 pub use engine::{
     check_business_id, message_already_exists_deadline, message_already_exists_key,
     message_already_exists_remaining_ttl, message_retry_mismatch_field, ActivatedJob, Engine,
@@ -168,9 +182,9 @@ pub use event::Record;
 #[cfg(feature = "serde")]
 pub use event::{decode_record_json, encode_record_json};
 pub use event::{
-    MessageStartCorrelation, MigratedChildInstance, MigratedCompensationSubscription,
-    MigratedElementInstance, MigratedSubscription, MigratedSubscriptionTrigger,
-    SubscriptionMigrationAction,
+    DistributionTarget, MessageStartCorrelation, MigratedChildInstance,
+    MigratedCompensationSubscription, MigratedElementInstance, MigratedSubscription,
+    MigratedSubscriptionTrigger, SubscriptionMigrationAction,
 };
 pub use feel::FeelError;
 #[cfg(feature = "serde")]
@@ -186,6 +200,7 @@ pub use model::{
 };
 pub use problem::{EngineProblem, ProblemKind};
 pub use read_query::ReadQuery;
+pub use state::staged_output;
 pub use state::{
     compose_key, local_of, partition_of, restore_instance_snapshot, stable_hash,
     subscription_partition, AwaitingAck, BufferedMessage, CarriedRow, ConditionalSubscription,
@@ -197,4 +212,8 @@ pub use state::{
     Timer, TimerKind, TimerState, UserTask, UserTaskState, VariablesLostTombstone,
     DEFAULT_JOB_PRIORITY, DEFAULT_JOB_RETRIES, LOCAL_BITS, LOCAL_MASK, MAX_PARTITION_ID,
     PARTITION_BITS, ROUTED_DELIVERY_LEDGER_CAP, SETTLED_JOB_LEDGER_CAP, SETTLED_TOKENS_PER_JOB_CAP,
+};
+pub use state::{
+    json_str_len, OversizedUsagePage, UsageBucket, UsageLedger, UsageRecord, UsageTotals,
+    COVERAGE_UNKNOWN, USAGE_BUCKET_MS,
 };

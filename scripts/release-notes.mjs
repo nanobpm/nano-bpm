@@ -9,7 +9,7 @@
 //     ledger records under <version> becomes one `UPGRADE BOUNDARY` line, in the
 //     exact wording determinism_corpus prints (pinned by release-notes.test.mjs).
 //
-// The publish workflow (publish-processos-binaries.yml) creates the release with
+// The publish workflow (publish-release-notes.yml) creates the release with
 // this body, and `make release-tags` refuses to tag a gateway version whose
 // draft is missing while the ledger records boundaries for it or the commits
 // since the last `v*` tag carry a breaking (`!`) change.

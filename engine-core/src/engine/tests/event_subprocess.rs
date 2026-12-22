@@ -517,6 +517,7 @@ fn fire(engine: &mut Engine, inst: Key, t: T, due: u64) -> Vec<Event> {
     match t {
         T::Message => engine
             .apply_command(Command::CorrelateMessage {
+                synchronous_correlation: false,
                 message_name: "m".into(),
                 correlation_key: "7".into(),
                 variables: vars(&[("payload", Value::Int(42))]),
@@ -1392,6 +1393,7 @@ fn esp_output_satisfying_a_sibling_condition_fires_before_the_host_drains() {
     // host's own token rests on `holdwork`.
     engine
         .apply_command(Command::CorrelateMessage {
+            synchronous_correlation: false,
             message_name: "m".into(),
             correlation_key: "7".into(),
             variables: BTreeMap::new(),
@@ -1487,6 +1489,7 @@ fn modify_created_flow_scope_arms_its_event_subprocesses() {
     // non-interrupting run of the ESP inside the created scope.
     engine
         .apply_command(Command::CorrelateMessage {
+            synchronous_correlation: false,
             message_name: "m".into(),
             correlation_key: "7".into(),
             variables: BTreeMap::new(),
@@ -1570,6 +1573,7 @@ fn modify_created_flow_scope_arms_its_event_subprocesses_against_host_locals() {
         .unwrap();
     assert_eq!(armed(&engine, inst), 1);
     let _ = engine.apply_command(Command::CorrelateMessage {
+        synchronous_correlation: false,
         message_name: "m".into(),
         correlation_key: "7".into(),
         variables: BTreeMap::new(),
@@ -1586,6 +1590,7 @@ fn modify_created_flow_scope_arms_its_event_subprocesses_against_host_locals() {
     );
     engine
         .apply_command(Command::CorrelateMessage {
+            synchronous_correlation: false,
             message_name: "m".into(),
             correlation_key: "99".into(),
             variables: BTreeMap::new(),
@@ -1901,6 +1906,7 @@ fn container_start_listener_defers_the_start_without_losing_its_payload() {
         log.extend(
             engine
                 .apply_command(Command::CorrelateMessage {
+                    synchronous_correlation: false,
                     message_name: "m".into(),
                     correlation_key: "7".into(),
                     variables: vars(&[("payload", Value::Int(42))]),
@@ -1941,6 +1947,7 @@ fn start_event_activation_expressions_see_the_local_payload() {
     let (inst, _) = start_xml(&mut engine, &esp_payload_xml(false, false, "", listener));
     let events = engine
         .apply_command(Command::CorrelateMessage {
+            synchronous_correlation: false,
             message_name: "m".into(),
             correlation_key: "7".into(),
             variables: vars(&[
@@ -1981,6 +1988,7 @@ fn held_esp_payloads_are_dropped_when_the_container_finishes_or_the_instance_end
         for n in 0..3 {
             engine
                 .apply_command(Command::CorrelateMessage {
+                    synchronous_correlation: false,
                     message_name: "m".into(),
                     correlation_key: "7".into(),
                     variables: vars(&[("payload", Value::Int(n))]),

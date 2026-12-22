@@ -38,24 +38,28 @@ fn non_terminal_process_id(state: &State, instance_key: &Key) -> Option<String> 
 /// parallel task's own input mappings) cannot reach the job and keeps its
 /// trust. Jobs without provenance are skipped before any scope walk.
 fn revoke_secret_provenance(state: &mut State, instance_key: &Key, scope_key: Option<Key>) {
-    let Some(keys) = state.jobs_by_instance.get(instance_key) else {
+    // Only the jobs that hold provenance (#3562): usually none, so this stays
+    // `O(log n)` per write rather than `O(jobs of the instance)`.
+    let keys: Vec<Key> = state.provenance_jobs_of(*instance_key).collect();
+    if keys.is_empty() {
         return;
-    };
+    }
     let scope = scope_key.filter(|s| *s != 0 && s != instance_key);
-    let scopes = state.instances.get(instance_key).map(|i| &i.scopes);
     for key in keys {
-        let Some(job) = state.jobs.get_mut(key) else {
-            continue;
-        };
-        if job.secret_provenance.is_empty() {
-            continue;
-        }
-        let visible = match scope {
-            None => true,
-            Some(target) => sees_scope(scopes, job.element_instance_key, target),
+        let visible = match (scope, state.jobs.get(&key)) {
+            (_, None) => continue,
+            (None, Some(_)) => true,
+            (Some(target), Some(job)) => sees_scope(
+                state.instances.get(instance_key).map(|i| &i.scopes),
+                job.element_instance_key,
+                target,
+            ),
         };
         if visible {
-            job.secret_provenance.clear();
+            if let Some(job) = state.jobs.get_mut(&key) {
+                job.secret_provenance.clear();
+            }
+            state.resync_provenance_job(key);
         }
     }
 }
@@ -108,6 +112,15 @@ pub(super) fn apply_instance(state: &mut State, event: &Event) {
             parent_element_instance_key,
             ..
         } => {
+            // #3278: a ROOT instance is billable usage (Zeebe's RPI); a
+            // call-activity child is part of its root's usage.
+            if parent_process_instance_key.is_none() {
+                state.usage.record(
+                    Some(*created_at),
+                    crate::cluster_vars::DEFAULT_TENANT,
+                    crate::state::usage::UsageRecord::ProcessInstance,
+                );
+            }
             *state
                 .inflight_by_process
                 .entry(process_id.clone())
@@ -827,8 +840,21 @@ pub(super) fn apply_instance(state: &mut State, event: &Event) {
                 |_, user_task| user_task.instance_key == *instance_key,
                 |_, user_task| {
                     remap_id(&mut user_task.element_id);
+                    // #3464: a deferred interrupting timer boundary resumes
+                    // by id on the target definition.
+                    if let Some(deferral) = user_task
+                        .pending
+                        .as_mut()
+                        .and_then(|p| p.interrupting_boundary.as_mut())
+                    {
+                        remap_id(&mut deferral.element_id);
+                        remap_id(&mut deferral.boundary_element_id);
+                    }
                 },
             );
+            // The tasks now rest on the target definition's elements: re-read
+            // which cancel slot each sits in (#3583).
+            state.resync_cancel_slots_of(*instance_key);
             state.timers.update_where(
                 |_, timer| timer.instance_key == *instance_key,
                 |_, timer| {

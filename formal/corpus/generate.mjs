@@ -449,8 +449,8 @@ export function tlaFor (graph, familyName) {
 }
 
 // ---------------------------------------------------------------------------
-// Layered layout shared by the BPMN diagram (ranks/rows, mirrors the
-// processos "Sugiyama-lite" pass so a graph reads left-to-right).
+// Layered layout shared by the BPMN diagram (ranks/rows, a "Sugiyama-lite"
+// pass so a graph reads left-to-right).
 function layout (graph) {
   const nodes = Object.keys(graph.nodes)
   const n = nodes.length

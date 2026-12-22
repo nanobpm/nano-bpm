@@ -75,9 +75,64 @@ where
     None
 }
 
+/// Whether a deferred-start drain (#3645) may drop one more expired entry in
+/// this command: at most `records` drops, and — when byte-bounded — only
+/// while the command's output `spent` plus this record's `cost` fits
+/// `bytes`. The first drop of a `fresh` continuation chunk always goes, so a
+/// continuation chain always progresses; the releasing command (not
+/// `fresh`) never forces one, since its earlier output already counts in
+/// `spent` (r4979434084) — it schedules a zero-drop continuation instead.
+pub(crate) fn admit_deferred_drop(
+    records: usize,
+    emitted: usize,
+    spent: u64,
+    cost: u64,
+    bytes: Option<u64>,
+    fresh: bool,
+) -> bool {
+    if emitted >= records {
+        return false;
+    }
+    match bytes {
+        None => true,
+        Some(budget) => (fresh && emitted == 0) || spent.saturating_add(cost) <= budget,
+    }
+}
+
+/// Whether a deferred chunk may start its live successor inline (#3737).
+/// Unbudgeted (`byte_bounded` false, including continuations disabled) it
+/// always may. Under a byte budget the start's output is model-dependent and
+/// cannot be estimated, so only a `fresh` continuation chunk that dropped
+/// nothing (`emitted == 0`) starts it; any other chunk defers it to a fresh
+/// continuation, which then always starts it (forced progress).
+pub(crate) fn admit_live_start(byte_bounded: bool, emitted: usize, fresh: bool) -> bool {
+    !byte_bounded || (emitted == 0 && fresh)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Exhaustive over bounded/unbounded x fresh/releasing x dropped/none.
+    #[test]
+    fn admit_live_start_is_exhaustively_correct() {
+        for bounded in [false, true] {
+            for fresh in [false, true] {
+                for emitted in [0usize, 1, 2, usize::MAX] {
+                    let expected = match (bounded, fresh, emitted) {
+                        (false, _, _) => true,
+                        (true, true, 0) => true,
+                        (true, _, _) => false,
+                    };
+                    assert_eq!(
+                        admit_live_start(bounded, emitted, fresh),
+                        expected,
+                        "bounded={bounded} fresh={fresh} emitted={emitted}"
+                    );
+                }
+            }
+        }
+    }
 
     /// Exhaustive over the decision inputs.
     #[test]
@@ -147,6 +202,50 @@ mod tests {
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
+
+    /// The deferred-drop admission (#3645) never exceeds the record cap,
+    /// always admits a chunk's first drop under a non-zero cap, and admits a
+    /// later drop only within the byte budget.
+    #[kani::proof]
+    fn deferred_drop_admission_is_bounded() {
+        let records: usize = kani::any();
+        let emitted: usize = kani::any();
+        let spent: u64 = kani::any();
+        let cost: u64 = kani::any();
+        let bytes: Option<u64> = kani::any();
+        let fresh: bool = kani::any();
+        let admitted = admit_deferred_drop(records, emitted, spent, cost, bytes, fresh);
+        kani::cover!(admitted && emitted > 0 && bytes.is_some());
+        kani::cover!(!admitted && !fresh && emitted == 0 && records > 0);
+        if admitted {
+            assert!(emitted < records);
+            if let Some(b) = bytes {
+                assert!((fresh && emitted == 0) || spent.saturating_add(cost) <= b);
+            }
+        }
+        if fresh && emitted == 0 && records > 0 {
+            assert!(admitted);
+        }
+    }
+
+    /// The live-start admission (#3737) never starts a successor inline
+    /// under a byte budget after drops or in the releasing command, and
+    /// always starts it unbudgeted or in a fresh zero-drop chunk.
+    #[kani::proof]
+    fn live_start_admission_is_bounded() {
+        let bounded: bool = kani::any();
+        let emitted: usize = kani::any();
+        let fresh: bool = kani::any();
+        let admitted = admit_live_start(bounded, emitted, fresh);
+        kani::cover!(admitted && bounded);
+        kani::cover!(!admitted && fresh);
+        if bounded && (emitted > 0 || !fresh) {
+            assert!(!admitted);
+        }
+        if !bounded || (fresh && emitted == 0) {
+            assert!(admitted);
+        }
+    }
 
     /// The publish decision is total; it locks exactly a non-empty key with a
     /// free lock and defers exactly a held lock with a time-to-live.

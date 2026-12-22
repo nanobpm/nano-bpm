@@ -30,6 +30,8 @@ const ALLOWED: &[&str] = &[
     "ServerImpl::install_replicated_deployment",
     // Background loops and bootstrap: no request, so no caller.
     "ServerImpl::spawn_identity_bootstrap",
+    // Start-up engine enforcement reconcile (#4083): no request, no caller.
+    "ServerImpl::spawn_engine_enforcement",
     "ServerImpl::spawn_seed_broadcast",
     // Non-Raft identity delivery pump (#2805): cluster work, no caller.
     "ServerImpl::request_identity_sync",
@@ -37,6 +39,8 @@ const ALLOWED: &[&str] = &[
     "ServerImpl::spawn_leader_durable_recovery",
     "ServerImpl::spawn_observer_learner_reconcile",
     "ServerImpl::spawn_promoted_observer_fence",
+    "ServerImpl::spawn_observer_reconcile_loop",
+    "ServerImpl::spawn_observer_definition_mirror",
     "ServerImpl::spawn_pressure_gossip",
     "ServerImpl::spawn_background_reconcilers",
     "ServerImpl::spawn_background_reconcilers_with",
@@ -54,7 +58,13 @@ fn is_bare_spawn(line: &str) -> bool {
 
 #[test]
 fn request_owned_tasks_spawn_through_the_caller_scope() {
-    let offenders = offending_sites(include_str!("main.rs"), is_bare_spawn, ALLOWED);
+    let offenders = {
+        let mut offenders = offending_sites(include_str!("main.rs"), is_bare_spawn, ALLOWED);
+        for (_, src) in crate::search::FAMILY_SOURCES {
+            offenders.extend(offending_sites(src, is_bare_spawn, ALLOWED));
+        }
+        offenders
+    };
     assert!(
         offenders.is_empty(),
         "bare `tokio::spawn` in non-allowlisted production function(s): {offenders:?}. \

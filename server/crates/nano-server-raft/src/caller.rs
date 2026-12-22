@@ -12,7 +12,7 @@
 
 use nano_server_net::security::loopback::EXEMPT_NAME;
 use nano_server_net::security::{Principal, PrincipalKind};
-pub use nano_server_storage::caller_scope::{current, scope, spawn};
+pub use nano_server_storage::caller_scope::{current, ingress, scope, spawn};
 use nanobpmn_engine_core::CallerClaims;
 
 /// The token-claim allow-list (`[security.caller-claims] token-claims`).
@@ -24,6 +24,11 @@ pub struct TokenClaimAllowList(Vec<String>);
 impl TokenClaimAllowList {
     pub fn new(names: impl IntoIterator<Item = String>) -> Self {
         Self(names.into_iter().collect())
+    }
+
+    /// Whether the claim `name` is forwarded to the engine.
+    pub fn forwards(&self, name: &str) -> bool {
+        self.0.iter().any(|n| n == name)
     }
 }
 

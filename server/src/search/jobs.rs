@@ -1,0 +1,919 @@
+//! `jobs` search family handlers (ADR 0073, epic #3641).
+//!
+//! `searchJobs` reads through the declarative query layer
+//! (`nanobpmn_read_model::query::resources::jobs::JOBS`) instead of loading
+//! the jobs table:
+//!
+//! * **Phase 1 (narrow).** The filter fields the shared matcher
+//!   ([`crate::job_matches_filter`]) checks and SQL can express exactly — job,
+//!   process-instance, element-instance and process-definition keys, `type`,
+//!   `elementId` and `state` under `$eq`/`$neq`/`$in`/`$notIn`/`$exists` —
+//!   become compiled predicates over the `qx_jobs_*` indexes. A request sorted
+//!   by one index-ordered field (or unsorted) is read as a keyset page:
+//!   `(sort, key) > (?, ?) LIMIT n + 1`.
+//! * **Residual.** When the filter carries anything SQL does not select
+//!   exactly (`$like`, error/time/retry filters), the full matcher runs over
+//!   each pushed-down candidate on the read connection, so the result is the
+//!   matcher's by construction; the SQL predicates only ever narrow.
+//! * **Phase 2 (fetch).** Wide rows are read only for the returned page.
+//!   Key selection, the exact count and the row fetch of one shard run in
+//!   one read snapshot ([`ServerImpl::read_jobs`]), so a job that changes
+//!   state mid-request cannot appear in a page it no longer matches, and
+//!   keys bind in bounded chunks (never a whole-table read).
+//!
+//! A sort no index orders (several keys, or a computed field) is the bounded
+//! fallback: the matching rows, at most [`FALLBACK_MAX_ROWS`], are sorted and
+//! paged in memory with the shared `nano-search` pipeline.
+
+use nanobpmn_read_model::query::resources::jobs::{JOBS, job_on, jobs_on, state_code};
+use nanobpmn_read_model::query::rusqlite::Connection;
+use nanobpmn_read_model::query::{
+    Cursor, Op, Page, PageDirection, Predicate, QuerySpec, QueryStats, ReadModelError, ReadOptions,
+    RowBudget, Sort, Value, merge_key_pages, select_page, validate,
+};
+
+#[allow(
+    unused_imports,
+    reason = "handlers moved verbatim from main.rs share its imports"
+)]
+use crate::*;
+
+/// Rows one job search may read in phase 1 (candidates scanned, residual
+/// included). Above the nwf-scale jobs table, so no request the loader path
+/// answered is refused; it bounds the read, not the result.
+const JOB_SEARCH_ROW_BUDGET: usize = 2_000_000;
+
+/// How many job searches may run on blocking workers at once; further
+/// searches queue asynchronously for a permit. Each holds at most one read-pool
+/// connection at a time, so this also bounds the read-pool connections job
+/// searches take from other readers.
+const JOB_SEARCH_CONCURRENCY: usize = 4;
+
+/// Matches the fallback (a sort no index orders) sorts in memory.
+pub(crate) const FALLBACK_MAX_ROWS: usize = 50_000;
+
+/// Sort fields the query layer orders by an index, in the REST spelling;
+/// each is a `JOBS` field of the same name whose column sorts exactly as
+/// `job_sort_val` projects it.
+const INDEXED_SORTS: &[&str] = &[
+    "jobKey",
+    "processInstanceKey",
+    "elementInstanceKey",
+    "type",
+    "elementId",
+    "processDefinitionId",
+    "creationTime",
+];
+
+/// The pushed-down form of a job filter.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct JobPushdown {
+    pub predicates: Vec<Predicate>,
+    /// SQL selects exactly the matcher's rows: no residual is needed and a
+    /// `COUNT(*)` of the predicates is the exact total.
+    pub exact: bool,
+}
+
+/// One filter property's operators, values projected to the strings the
+/// matcher compares (the `ops!` shape of `nano-search`).
+struct Cond {
+    eq: Option<String>,
+    neq: Option<String>,
+    exists: Option<bool>,
+    in_: Option<Vec<String>>,
+    not_in: Option<Vec<String>>,
+    like: bool,
+}
+
+impl Cond {
+    fn eq(v: String) -> Self {
+        Cond {
+            eq: Some(v),
+            neq: None,
+            exists: None,
+            in_: None,
+            not_in: None,
+            like: false,
+        }
+    }
+}
+
+macro_rules! cond {
+    ($a:expr, $conv:expr, $like:expr, $not_in:expr) => {{
+        let a = $a;
+        let conv = $conv;
+        Cond {
+            eq: a.dollar_eq.as_ref().map(&conv),
+            neq: a.dollar_neq.as_ref().map(&conv),
+            exists: a.dollar_exists,
+            in_: a.dollar_in.as_ref().map(|v| v.iter().map(&conv).collect()),
+            not_in: $not_in,
+            like: $like,
+        }
+    }};
+}
+
+/// Adds `c` on `field` to `out`. `to_values` maps one matcher string to the
+/// stored values equal to it (empty: no stored value can equal it). Returns
+/// `false` when no row can match; clears `exact` when a part stays residual.
+fn push_cond(
+    out: &mut JobPushdown,
+    field: &str,
+    c: Cond,
+    to_values: &dyn Fn(&str) -> Vec<Value>,
+) -> bool {
+    // Every job row carries every pushed field: `$exists: false` matches
+    // nothing, `$exists: true` everything.
+    if c.exists == Some(false) {
+        return false;
+    }
+    if c.like {
+        out.exact = false;
+    }
+    if let Some(eq) = c.eq {
+        let vs = to_values(&eq);
+        if vs.is_empty() {
+            return false;
+        }
+        out.predicates.push(Predicate::new(field, Op::In, vs));
+    }
+    if let Some(neq) = c.neq {
+        let vs = to_values(&neq);
+        if !vs.is_empty() {
+            out.predicates.push(Predicate::new(field, Op::NotIn, vs));
+        }
+    }
+    if let Some(in_) = c.in_ {
+        let vs: Vec<Value> = in_.iter().flat_map(|s| to_values(s)).collect();
+        if vs.is_empty() {
+            return false;
+        }
+        out.predicates.push(Predicate::new(field, Op::In, vs));
+    }
+    if let Some(not_in) = c.not_in {
+        let vs: Vec<Value> = not_in.iter().flat_map(|s| to_values(s)).collect();
+        if !vs.is_empty() {
+            out.predicates.push(Predicate::new(field, Op::NotIn, vs));
+        }
+    }
+    true
+}
+
+/// A key column holds the `u64` key as `i64`; the matcher compares the key's
+/// decimal string, so only the canonical spelling of a `u64` can equal one.
+fn key_values(s: &str) -> Vec<Value> {
+    match s.parse::<u64>() {
+        Ok(k) if k.to_string() == s => vec![Value::Int(k as i64)],
+        _ => Vec::new(),
+    }
+}
+
+fn text_values(s: &str) -> Vec<Value> {
+    vec![Value::Text(s.to_string())]
+}
+
+/// Every engine job state. The `match` makes a new variant a compile error
+/// here, so the state mapping cannot silently miss one.
+fn all_job_states() -> [nanobpmn_engine_core::JobState; 6] {
+    use nanobpmn_engine_core::JobState as S;
+    let _exhaustive = |s: S| match s {
+        S::Created | S::Activated | S::Failed | S::Errored | S::Completed | S::Canceled => (),
+    };
+    [
+        S::Created,
+        S::Activated,
+        S::Failed,
+        S::Errored,
+        S::Completed,
+        S::Canceled,
+    ]
+}
+
+/// The stored state codes whose REST state is `name` (`CREATED` covers both
+/// `Created` and `Activated`).
+fn state_values(name: &str) -> Vec<Value> {
+    all_job_states()
+        .into_iter()
+        .filter(|s| job_state_enum(*s).to_string() == name)
+        .map(|s| Value::Int(state_code(s)))
+        .collect()
+}
+
+/// The query-layer form of `f`, or `None` when no job can match it.
+pub(crate) fn job_pushdown(f: &models::JobFilter) -> Option<JobPushdown> {
+    let mut out = JobPushdown {
+        predicates: Vec::new(),
+        exact: true,
+    };
+    macro_rules! key_field {
+        ($prop:expr, $field:literal, $bare:path, $adv:path, $conv:expr, $values:expr) => {
+            match $prop {
+                None => {}
+                Some($bare(k)) => {
+                    if !push_cond(&mut out, $field, Cond::eq(k.0.clone()), &$values) {
+                        return None;
+                    }
+                }
+                Some($adv(a)) => {
+                    let not_in = a
+                        .dollar_not_in
+                        .as_ref()
+                        .map(|v| v.iter().map($conv).collect());
+                    if !push_cond(&mut out, $field, cond!(a, $conv, false, not_in), &$values) {
+                        return None;
+                    }
+                }
+            }
+        };
+    }
+    key_field!(
+        &f.job_key,
+        "jobKey",
+        models::JobKeyFilterProperty::JobKey,
+        models::JobKeyFilterProperty::AdvancedJobKeyFilter,
+        |k: &models::JobKey| k.0.clone(),
+        key_values
+    );
+    key_field!(
+        &f.process_instance_key,
+        "processInstanceKey",
+        models::ProcessInstanceKeyFilterProperty::ProcessInstanceKey,
+        models::ProcessInstanceKeyFilterProperty::AdvancedProcessInstanceKeyFilter,
+        |k: &models::ProcessInstanceKey| k.0.clone(),
+        key_values
+    );
+    key_field!(
+        &f.element_instance_key,
+        "elementInstanceKey",
+        models::ElementInstanceKeyFilterProperty::ElementInstanceKey,
+        models::ElementInstanceKeyFilterProperty::AdvancedElementInstanceKeyFilter,
+        |k: &models::ElementInstanceKey| k.0.clone(),
+        key_values
+    );
+    // `processDefinitionKey` is stored as its decimal string (TEXT) and the
+    // matcher compares strings, so any spelling pushes as text.
+    key_field!(
+        &f.process_definition_key,
+        "processDefinitionKey",
+        models::ProcessDefinitionKeyFilterProperty::ProcessDefinitionKey,
+        models::ProcessDefinitionKeyFilterProperty::AdvancedProcessDefinitionKeyFilter,
+        |k: &models::ProcessDefinitionKey| k.0.clone(),
+        text_values
+    );
+    for (field, prop) in [("type", &f.r_type), ("elementId", &f.element_id)] {
+        match prop {
+            None => {}
+            Some(models::StringFilterProperty::String(v)) => {
+                if !push_cond(&mut out, field, Cond::eq(v.clone()), &text_values) {
+                    return None;
+                }
+            }
+            Some(models::StringFilterProperty::AdvancedStringFilter(a)) => {
+                let s = |v: &String| v.clone();
+                let not_in = a.dollar_not_in.as_ref().map(|v| v.iter().map(s).collect());
+                let like = a.dollar_like.is_some();
+                if !push_cond(&mut out, field, cond!(a, s, like, not_in), &text_values) {
+                    return None;
+                }
+            }
+        }
+    }
+    match &f.state {
+        None => {}
+        Some(models::JobStateFilterProperty::JobStateEnum(e)) => {
+            if !push_cond(&mut out, "state", Cond::eq(e.to_string()), &state_values) {
+                return None;
+            }
+        }
+        Some(models::JobStateFilterProperty::AdvancedJobStateFilter(a)) => {
+            let conv = |e: &models::JobStateEnum| e.to_string();
+            let like = a.dollar_like.is_some();
+            if !push_cond(&mut out, "state", cond!(a, conv, like, None), &state_values) {
+                return None;
+            }
+        }
+    }
+    cap_bind_params(&mut out, MAX_FILTER_PARAMS);
+    // The rest of what the matcher checks stays residual.
+    if f.error_message.is_some()
+        || f.error_code.is_some()
+        || f.has_failed_with_retries_left.is_some()
+        || f.creation_time.is_some()
+        || f.last_update_time.is_some()
+        || f.end_time.is_some()
+        || f.deadline.is_some()
+    {
+        out.exact = false;
+    }
+    Some(out)
+}
+
+/// Filter values one job search binds as SQL parameters, leaving ample room
+/// under SQLite's bind limit (32766) for the cursor, the limit and the
+/// per-key comparisons the compiler adds.
+pub(crate) const MAX_FILTER_PARAMS: usize = 16_000;
+
+/// Keeps the pushed-down predicates' combined values within `cap` by
+/// dropping the largest lists to the residual matcher (dropping a predicate
+/// only widens SQL's candidate set; the matcher decides the rest exactly).
+fn cap_bind_params(out: &mut JobPushdown, cap: usize) {
+    let mut total: usize = out.predicates.iter().map(|p| p.values.len()).sum();
+    while total > cap {
+        let Some((i, _)) = out
+            .predicates
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, p)| p.values.len())
+        else {
+            break;
+        };
+        total = total.saturating_sub(out.predicates.remove(i).values.len());
+        out.exact = false;
+    }
+}
+
+/// A predicate every job satisfies that the compiler cannot push down
+/// (`creationTime` declares no SQL operators): it makes the layer hand each
+/// candidate to the residual callback, which runs the full matcher.
+fn force_residual() -> Predicate {
+    Predicate::new("creationTime", Op::IsNotNull, Vec::new())
+}
+
+/// `(totalItems, hasMoreTotalItems)` of a residual-filtered page: the
+/// matches seen are a lower bound when rows lie beyond the page (`more`: the
+/// lookahead row proves the total is strictly greater than `seen`, as
+/// `hasMoreTotalItems` promises) or before it (`before`: earlier pages were
+/// not counted).
+fn residual_page_total(seen: usize, more: bool, before: bool) -> (i64, bool) {
+    (i64::try_from(seen).unwrap_or(i64::MAX), more || before)
+}
+
+/// `COUNT(*)` of the jobs `predicates` select, on one shard's snapshot.
+fn count_on(conn: &Connection, predicates: &[Predicate]) -> Result<u64, ReadModelError> {
+    let spec = QuerySpec {
+        predicates: predicates.to_vec(),
+        ..Default::default()
+    };
+    let q = nanobpmn_read_model::query::compile(&JOBS, &spec, None, i64::MAX as usize)?;
+    let sql = format!("SELECT COUNT(*) FROM ({})", q.sql);
+    let n: i64 = conn.query_row(
+        &sql,
+        nanobpmn_read_model::query::rusqlite::params_from_iter(q.params.iter()),
+        |r| r.get(0),
+    )?;
+    Ok(u64::try_from(n).unwrap_or(0))
+}
+
+/// One search read over every shard: the merged key page, its stats, the
+/// page's rows and (when asked) the exact count.
+struct JobsRead {
+    page: Page<i64>,
+    stats: QueryStats,
+    rows: std::collections::HashMap<u64, readstore::JobRow>,
+    total: u64,
+}
+
+/// A keyset cursor to resolve inside its owning shard's snapshot: the
+/// cursor job's key and the search's matcher (a cursor row that no longer
+/// matches is rejected, never restarted from the first page).
+struct CursorAt<'a> {
+    key: u64,
+    matches: &'a dyn Fn(&readstore::JobRow) -> bool,
+}
+
+/// Why a job search read produced no page.
+#[derive(Debug)]
+enum JobsReadError {
+    /// The cursor job is gone or no longer matches the search.
+    BadCursor,
+    /// The search read more candidate rows than the per-request budget,
+    /// summed over every shard; `scanned` is what it read before stopping.
+    RowBudget {
+        budget: usize,
+        scanned: u64,
+    },
+    Store(ReadModelError),
+}
+
+impl JobsReadError {
+    /// Candidate rows read before the failure (for the request's metrics).
+    fn rows_scanned(&self) -> u64 {
+        match self {
+            Self::RowBudget { scanned, .. } => *scanned,
+            _ => 0,
+        }
+    }
+}
+
+/// One request's candidate-row budget, shared by every shard it reads: each
+/// shard gets only what the shards before it left, so a multi-shard gateway
+/// scans at most `limit` rows per request, the same as a single shard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SharedBudget {
+    limit: usize,
+    scanned: usize,
+}
+
+impl SharedBudget {
+    fn new(limit: usize) -> Self {
+        Self { limit, scanned: 0 }
+    }
+
+    /// The budget the next shard may spend.
+    fn next_shard(&self) -> RowBudget {
+        RowBudget(self.limit.saturating_sub(self.scanned))
+    }
+
+    /// Charges a shard that completed having scanned `rows`.
+    fn charge(&mut self, rows: u64) {
+        let rows = usize::try_from(rows).unwrap_or(usize::MAX);
+        self.scanned = self.scanned.saturating_add(rows);
+    }
+
+    /// The error for a shard that exhausted its share: reported against the
+    /// request's limit, with everything scanned (the shard spent all it had).
+    fn exhausted(&self) -> JobsReadError {
+        JobsReadError::RowBudget {
+            budget: self.limit,
+            scanned: u64::try_from(self.limit.max(self.scanned)).unwrap_or(u64::MAX),
+        }
+    }
+}
+
+impl From<ReadModelError> for JobsReadError {
+    fn from(e: ReadModelError) -> Self {
+        Self::Store(e)
+    }
+}
+
+/// The response for a failed read: a bad cursor or an exhausted row budget
+/// is the caller's to fix (400); anything else is a storage fault (500).
+fn read_failed(e: JobsReadError, cursor: Option<PageDirection>) -> apis::job::SearchJobsResponse {
+    use apis::job::SearchJobsResponse as Resp;
+    match e {
+        JobsReadError::BadCursor => {
+            let field = if cursor == Some(PageDirection::Before) {
+                "before"
+            } else {
+                "after"
+            };
+            Resp::Status400_TheProvidedDataIsNotValid(crate::invalid_cursor_problem(
+                &query::InvalidCursor { field },
+            ))
+        }
+        JobsReadError::RowBudget { budget, .. }
+        | JobsReadError::Store(ReadModelError::RowBudgetExceeded { budget }) => {
+            Resp::Status400_TheProvidedDataIsNotValid(crate::rejection(
+                crate::ProblemKind::InvalidArgument,
+                format!(
+                    "this job search reads more than {budget} rows; narrow the filter, or page \
+                     with a cursor instead of a deep offset"
+                ),
+            ))
+        }
+        JobsReadError::Store(e) => {
+            Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
+                "Job search failed",
+                500,
+                e.to_string(),
+            ))
+        }
+    }
+}
+
+/// The page a request asks for, in keyset terms.
+#[derive(Debug, PartialEq, Eq)]
+struct Window {
+    /// Rows to skip from the start (`from` of an offset page).
+    skip: usize,
+    limit: usize,
+    /// The cursor row's key and the direction to walk from it.
+    cursor: Option<(u64, PageDirection)>,
+}
+
+fn window(page: Option<&models::SearchQueryPageRequest>) -> Result<Window, query::InvalidCursor> {
+    use models::SearchQueryPageRequest as P;
+    if let Some(P::CursorBackwardPagination(p)) = page {
+        let before = query::decode_page_cursor("before", p.before.as_deref(), |c| {
+            <u64 as query::CursorKey>::decode(c)
+        })?;
+        // The same clamp as every page request; without a cursor a backward
+        // page is the first `limit` rows, as `query::paginate` serves it.
+        let mut limit_page = models::LimitPagination::new();
+        limit_page.limit = p.limit;
+        let (_, limit) =
+            query::positional_window(Some(&P::LimitPagination(limit_page))).unwrap_or((0, 0));
+        return Ok(Window {
+            skip: 0,
+            limit,
+            cursor: before.map(|k| (k, PageDirection::Before)),
+        });
+    }
+    if let Some((after, limit)) = query::keyset_window::<u64>(page)? {
+        return Ok(Window {
+            skip: 0,
+            limit,
+            cursor: after.map(|k| (k, PageDirection::After)),
+        });
+    }
+    let (skip, limit) = query::positional_window(page).unwrap_or((0, 0));
+    Ok(Window {
+        skip,
+        limit,
+        cursor: None,
+    })
+}
+
+/// The value the `JOBS` sort field holds for `job` (the keyset position of a
+/// cursor row).
+fn sort_value(job: &readstore::JobRow, sort: Option<&Sort>) -> Value {
+    let int = |v: u64| Value::Int(v as i64);
+    match sort.map(|s| s.field.as_str()) {
+        Some("processInstanceKey") => int(job.instance_key),
+        Some("elementInstanceKey") => int(job.element_instance_key),
+        Some("type") => Value::Text(job.job_type.clone()),
+        Some("elementId") => Value::Text(job.element_id.clone()),
+        Some("processDefinitionId") => Value::Text(job.process_definition_id.clone()),
+        Some("creationTime") => int(job.created_at_ms),
+        _ => int(job.key),
+    }
+}
+
+/// The layer sort for a request's sort list, or `None` when no single index
+/// orders it (the fallback).
+fn indexed_sort(sort: &[query::SortKey]) -> Option<Option<Sort>> {
+    match sort {
+        [] => Some(None),
+        [k] if INDEXED_SORTS.contains(&k.field.as_str()) => Some(Some(Sort {
+            field: k.field.clone(),
+            descending: k.descending,
+        })),
+        _ => None,
+    }
+}
+
+impl ServerImpl {
+    /// Phases 1 and 2 of `spec` over every shard. Each shard selects its
+    /// keys, counts (`count`) and fetches its page rows inside ONE read
+    /// snapshot, so the rows, the selection and the total agree.
+    ///
+    /// `cursor` is resolved inside its owning shard's snapshot (that shard
+    /// is read first) and the position it yields is reused for the other
+    /// shards, so an update to the cursor job between the request and the
+    /// read cannot shift the page. `skip_rows_on_more`: a shard whose page
+    /// overflows reads no rows (the fallback rejects that request).
+    fn read_jobs(
+        &self,
+        spec: &QuerySpec,
+        opts: ReadOptions,
+        residual: &mut nanobpmn_read_model::query::conn::ResidualFn<'_>,
+        count: Option<&[Predicate]>,
+        cursor: Option<CursorAt<'_>>,
+        skip_rows_on_more: bool,
+    ) -> Result<JobsRead, JobsReadError> {
+        // Validate independent of the shard count (an observer has none).
+        validate(&JOBS, spec)?;
+        let mut shards: Vec<_> = self.store.shards().into_iter().map(|(_, s)| s).collect();
+        let mut spec = spec.clone();
+        let mut pending = cursor;
+        if let Some(c) = &pending {
+            let key = c.key as i64;
+            let mut owner = None;
+            for (i, shard) in shards.iter().enumerate() {
+                if shard.with_read_conn(|conn| job_on(conn, key))?.is_some() {
+                    owner = Some(i);
+                    break;
+                }
+            }
+            let Some(owner) = owner else {
+                return Err(JobsReadError::BadCursor);
+            };
+            let first = shards.remove(owner);
+            shards.insert(0, first);
+        }
+        let mut pages = Vec::new();
+        let mut rows = std::collections::HashMap::new();
+        let mut total = 0u64;
+        let mut budget = SharedBudget::new(opts.budget.0);
+        for shard in shards {
+            let shard_opts = ReadOptions {
+                budget: budget.next_shard(),
+                ..opts
+            };
+            let resolve = pending.take();
+            let (page, shard_rows, n) = shard
+                .with_read_conn(|conn| {
+                    if let Some(c) = resolve {
+                        // The cursor's position, read in the snapshot this page
+                        // is selected from.
+                        match job_on(conn, c.key as i64)?.filter(|r| (c.matches)(r)) {
+                            Some(row) => {
+                                spec.cursor = Some(Cursor {
+                                    sort_value: sort_value(&row, spec.sort.as_ref()),
+                                    key: row.key as i64,
+                                })
+                            }
+                            None => return Ok(None),
+                        }
+                    }
+                    let page =
+                        select_page(conn, &JOBS, &spec, shard_opts, &mut *residual, |_, k| {
+                            Ok(k.to_vec())
+                        })?;
+                    let shard_rows = if skip_rows_on_more && page.0.has_more {
+                        Vec::new()
+                    } else {
+                        jobs_on(conn, &page.0.items)?
+                    };
+                    let n = match count {
+                        Some(p) => count_on(conn, p)?,
+                        None => 0,
+                    };
+                    Ok(Some((page, shard_rows, n)))
+                })
+                .map_err(|e| match e {
+                    // This shard spent what the shards before it left.
+                    ReadModelError::RowBudgetExceeded { .. } => budget.exhausted(),
+                    e => JobsReadError::Store(e),
+                })?
+                .ok_or(JobsReadError::BadCursor)?;
+            budget.charge(page.1.rows_scanned);
+            pages.push(page);
+            rows.extend(shard_rows.into_iter().map(|r| (r.key, r)));
+            total = total.saturating_add(n);
+        }
+        let (page, stats) = merge_key_pages(&JOBS, &spec, pages);
+        Ok(JobsRead {
+            page,
+            stats,
+            rows,
+            total,
+        })
+    }
+
+    /// `POST /v2/jobs/search`. The search reads SQLite synchronously and waits
+    /// for read-pool connections, so it runs on a blocking worker, never on a
+    /// Tokio worker: a burst of slow searches cannot starve unrelated routes.
+    /// The semaphore bounds how many blocking workers job searches occupy, and
+    /// a search whose client disconnects while queued for a permit never runs
+    /// (same shape as `search_agent_instances_impl`, #3398).
+    pub(crate) async fn search_jobs_impl(
+        &self,
+        body: &Option<models::JobSearchQuery>,
+    ) -> Result<apis::job::SearchJobsResponse, ()> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static JOB_SEARCH_PERMITS: tokio::sync::Semaphore =
+            tokio::sync::Semaphore::const_new(JOB_SEARCH_CONCURRENCY);
+        struct CancelOnDrop(Arc<AtomicBool>);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let _cancel = CancelOnDrop(Arc::clone(&cancelled));
+        let permit = JOB_SEARCH_PERMITS.acquire().await.map_err(|_| ())?;
+        let server = self.clone();
+        let body = body.clone();
+        // The permit moves into the blocking task, so a cancelled caller still
+        // holds it until the blocking work really ends.
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            if cancelled.load(Ordering::SeqCst) {
+                return Err(());
+            }
+            server.search_jobs_blocking(&body)
+        })
+        .await
+        .map_err(|_| ())?
+    }
+
+    /// The synchronous body of [`Self::search_jobs_impl`]; call it only from a
+    /// blocking worker.
+    fn search_jobs_blocking(
+        &self,
+        body: &Option<models::JobSearchQuery>,
+    ) -> Result<apis::job::SearchJobsResponse, ()> {
+        use apis::job::SearchJobsResponse as Resp;
+        #[cfg(test)]
+        tests::record_search_thread();
+
+        let started = std::time::Instant::now();
+        let filter = body.as_ref().and_then(|q| q.filter.as_ref());
+        let page_request = body.as_ref().and_then(|q| q.page.as_ref());
+        let sort = query::sort_keys(
+            body.as_ref().and_then(|q| q.sort.as_ref()),
+            |r: &models::JobSearchQuerySortRequest| (r.field.clone(), r.order),
+        );
+        let observe = |stats: &QueryStats| {
+            crate::search::observe_query("searchJobs", stats, started.elapsed());
+        };
+        let bad_cursor = |dir: PageDirection| {
+            let field = if dir == PageDirection::After {
+                "after"
+            } else {
+                "before"
+            };
+            Resp::Status400_TheProvidedDataIsNotValid(crate::invalid_cursor_problem(
+                &query::InvalidCursor { field },
+            ))
+        };
+        let roots = readstore::RootResolver::new(|k| self.store.process_instance(k));
+        let window = page_or_400!(window(page_request), Resp);
+        let pushdown = match filter {
+            None => Some(JobPushdown {
+                predicates: Vec::new(),
+                exact: true,
+            }),
+            Some(f) => job_pushdown(f),
+        };
+        let Some(pushdown) = pushdown else {
+            // A contradiction: no job can match, so no cursor row can either.
+            observe(&QueryStats::default());
+            if let Some((_, dir)) = window.cursor {
+                return Ok(bad_cursor(dir));
+            }
+            return Ok(Resp::Status200_TheJobSearchResult(
+                models::JobSearchQueryResult::new(
+                    query::page_response::<u64>(0, None, None),
+                    Vec::new(),
+                ),
+            ));
+        };
+        let mut predicates = pushdown.predicates.clone();
+        if !pushdown.exact {
+            predicates.push(force_residual());
+        }
+        let matches = |job: &readstore::JobRow| filter.is_none_or(|f| job_matches_filter(f, job));
+        let mut residual = |conn: &nanobpmn_read_model::query::rusqlite::Connection,
+                            key: i64,
+                            _: &[Predicate]|
+         -> Result<bool, ReadModelError> {
+            Ok(job_on(conn, key)?.is_some_and(|job| matches(&job)))
+        };
+        let opts = ReadOptions {
+            budget: RowBudget(JOB_SEARCH_ROW_BUDGET),
+            explain: false,
+        };
+
+        let Some(layer_sort) = indexed_sort(&sort) else {
+            // Fallback: a sort no index orders. Read the matches (bounded),
+            // then sort and page them with the shared pipeline.
+            let spec = QuerySpec {
+                predicates,
+                limit: FALLBACK_MAX_ROWS,
+                ..Default::default()
+            };
+            let JobsRead {
+                page: keys,
+                stats,
+                rows: mut by_key,
+                ..
+            } = match self.read_jobs(&spec, opts, &mut residual, None, None, true) {
+                Ok(read) => read,
+                Err(e) => {
+                    observe(&QueryStats {
+                        rows_scanned: e.rows_scanned(),
+                        ..Default::default()
+                    });
+                    return Ok(read_failed(e, None));
+                }
+            };
+            if keys.has_more {
+                observe(&stats);
+                let fields: Vec<&str> = sort.iter().map(|k| k.field.as_str()).collect();
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(crate::rejection(
+                    crate::ProblemKind::InvalidArgument,
+                    format!(
+                        "more than {FALLBACK_MAX_ROWS} jobs match; sorting them by {} needs a \
+                         narrower filter (sort by one of {} to page any number of jobs)",
+                        fields.join(", "),
+                        INDEXED_SORTS.join(", ")
+                    ),
+                )));
+            }
+            let rows: Vec<readstore::JobRow> = keys
+                .items
+                .iter()
+                .filter_map(|k| by_key.remove(&(*k as u64)))
+                .collect();
+            let mut matched: Vec<&readstore::JobRow> = rows.iter().collect();
+            query::sort_items(
+                &mut matched,
+                &sort,
+                |job, field| job_sort_val(job, field),
+                |job| job.key,
+            );
+            let sorted: Vec<(u64, &readstore::JobRow)> =
+                matched.into_iter().map(|job| (job.key, job)).collect();
+            let page = match query::paginate(sorted, page_request) {
+                Ok(page) => page,
+                Err(e) => {
+                    observe(&stats);
+                    return Ok(Resp::Status400_TheProvidedDataIsNotValid(
+                        crate::invalid_cursor_problem(&e),
+                    ));
+                }
+            };
+            let items: Vec<models::JobSearchResult> = page
+                .items
+                .into_iter()
+                .map(|job| job_search_result(job, &roots))
+                .collect();
+            observe(&QueryStats {
+                rows_returned: items.len() as u64,
+                ..stats
+            });
+            return Ok(Resp::Status200_TheJobSearchResult(
+                models::JobSearchQueryResult::new(page.response, items),
+            ));
+        };
+
+        // Keyset path. A cursor row must still exist and match the search: a
+        // cursor this search could not have issued is rejected, never
+        // restarted from the first page.
+        let direction = window.cursor.map_or(PageDirection::After, |(_, d)| d);
+        let cursor_at = window.cursor.map(|(key, _)| CursorAt {
+            key,
+            matches: &matches,
+        });
+        let spec = QuerySpec {
+            predicates: predicates.clone(),
+            sort: layer_sort,
+            cursor: None,
+            direction,
+            limit: window.skip.saturating_add(window.limit),
+        };
+        let count = pushdown.exact.then_some(predicates.as_slice());
+        let JobsRead {
+            page,
+            stats,
+            rows: mut by_key,
+            total,
+        } = match self.read_jobs(&spec, opts, &mut residual, count, cursor_at, false) {
+            Ok(read) => read,
+            Err(e) => {
+                observe(&QueryStats {
+                    rows_scanned: e.rows_scanned(),
+                    ..Default::default()
+                });
+                return Ok(read_failed(e, window.cursor.map(|(_, d)| d)));
+            }
+        };
+        let rows: Vec<readstore::JobRow> = page
+            .items
+            .iter()
+            .skip(window.skip)
+            .filter_map(|k| by_key.remove(&(*k as u64)))
+            .collect();
+        let (total, has_more_total) = if pushdown.exact {
+            (i64::try_from(total).unwrap_or(i64::MAX), false)
+        } else if window.limit == 0 {
+            // Count-only page: the read above validated any cursor and keeps
+            // no rows, so count the matches separately, over the whole
+            // filter (no offset, no cursor), up to `FALLBACK_MAX_ROWS`; a
+            // capped count is a lower bound flagged by `hasMoreTotalItems`.
+            let count_spec = QuerySpec {
+                predicates: predicates.clone(),
+                sort: None,
+                cursor: None,
+                direction: PageDirection::After,
+                limit: FALLBACK_MAX_ROWS,
+            };
+            match self.read_jobs(&count_spec, opts, &mut residual, None, None, true) {
+                Ok(read) => residual_page_total(read.page.items.len(), read.page.has_more, false),
+                Err(e) => {
+                    observe(&QueryStats {
+                        rows_scanned: stats.rows_scanned.saturating_add(e.rows_scanned()),
+                        ..Default::default()
+                    });
+                    return Ok(read_failed(e, None));
+                }
+            }
+        } else {
+            let before = window.cursor.is_some();
+            residual_page_total(page.items.len(), page.has_more, before)
+        };
+        let mut response = query::page_response(
+            total,
+            rows.first().map(|r| r.key),
+            rows.last().map(|r| r.key),
+        );
+        response.has_more_total_items = has_more_total;
+        let items: Vec<models::JobSearchResult> = rows
+            .iter()
+            .map(|job| job_search_result(job, &roots))
+            .collect();
+        observe(&QueryStats {
+            rows_returned: items.len() as u64,
+            ..stats
+        });
+        Ok(Resp::Status200_TheJobSearchResult(
+            models::JobSearchQueryResult::new(response, items),
+        ))
+    }
+}
+
+#[cfg(test)]
+#[path = "tests/jobs.rs"]
+mod tests;

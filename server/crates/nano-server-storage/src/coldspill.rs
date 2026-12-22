@@ -911,6 +911,7 @@ mod tests {
             resume_generation: 0,
             deferred: false,
             last_answered_delivery: 0,
+            process_id: None,
         });
         idx.insert(&on_message);
         let mut on_signal = idle(20);
@@ -984,6 +985,7 @@ mod tests {
             resume_generation: 0,
             deferred: false,
             last_answered_delivery: 0,
+            process_id: None,
         };
         let idle = |key: Key| {
             let mut snap = snapshot_with_job(key, key + 1, "w");
@@ -1146,6 +1148,7 @@ mod tests {
             resume_generation: 0,
             deferred: false,
             last_answered_delivery: 0,
+            process_id: None,
         });
         snap.timers.push(Timer {
             key: 320,

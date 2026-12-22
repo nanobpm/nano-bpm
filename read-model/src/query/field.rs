@@ -1,0 +1,228 @@
+//! Declarations: the fields a resource exposes to search, and the indexes
+//! that serve them. Declared together, in one family module, so a field is
+//! never pushed down without the index that makes it cheap.
+
+use std::cmp::Ordering;
+
+use rusqlite::ToSql;
+use rusqlite::types::{ToSqlOutput, ValueRef};
+
+use super::ReadModelError;
+
+/// The SQLite storage class a field's column expression yields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColumnType {
+    Integer,
+    /// An engine key: a `u64` stored as `i64`, ordered unsigned (so
+    /// high-partition keys sort after the non-negative half).
+    Key,
+    Text,
+}
+
+/// A filter operator. The set mirrors the Camunda search filter algebra
+/// (`$eq`, `$neq`, `$gt`, `$gte`, `$lt`, `$lte`, `$in`, `$notIn`, `$like`,
+/// `$exists`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op {
+    Eq,
+    Neq,
+    Gt,
+    Gte,
+    Lt,
+    Lte,
+    In,
+    NotIn,
+    /// Camunda wildcard match: `*` any run, `?` one character, `\` escapes.
+    Like,
+    IsNull,
+    IsNotNull,
+}
+
+/// Every operator, for exhaustive per-operator tests.
+pub const ALL_OPS: &[Op] = &[
+    Op::Eq,
+    Op::Neq,
+    Op::Gt,
+    Op::Gte,
+    Op::Lt,
+    Op::Lte,
+    Op::In,
+    Op::NotIn,
+    Op::Like,
+    Op::IsNull,
+    Op::IsNotNull,
+];
+
+/// One searchable field of a resource.
+#[derive(Clone, Copy, Debug)]
+pub struct FieldDecl {
+    /// The API field name (as the search filter / sort spells it).
+    pub name: &'static str,
+    /// The SQL column (or deterministic expression) the field reads.
+    pub column: &'static str,
+    pub ty: ColumnType,
+    /// Operators the compiler pushes into SQL. A predicate with any other
+    /// operator on this field is left to the in-memory matcher (residual).
+    pub ops: &'static [Op],
+    /// Whether the field may be a sort key. A sortable column must be NOT NULL
+    /// (row-value keyset comparison does not order NULLs).
+    pub sortable: bool,
+}
+
+/// A searchable resource: one table, its unique integer key, its fields.
+#[derive(Clone, Copy, Debug)]
+pub struct ResourceDecl {
+    pub name: &'static str,
+    pub table: &'static str,
+    /// The unique INTEGER key column; the keyset tie-breaker.
+    pub key_column: &'static str,
+    pub fields: &'static [FieldDecl],
+    /// Literal guards that let SQLite use a partial index (see
+    /// [`LiteralGuard`]).
+    pub guards: &'static [LiteralGuard],
+}
+
+/// A redundant literal `WHERE` term the compiler adds when it is implied.
+///
+/// Filter values are bound parameters, and SQLite can only use a partial
+/// index when the query's `WHERE` provably implies the index's predicate,
+/// which it never proves through a `?`. When an `=`/`IN` predicate on
+/// `field` uses only values in `values`, the compiler also emits
+/// [`LiteralGuard::sql`] (`column IN (v, …)`). The bound values already imply
+/// that term, so results are unchanged, and a partial index declared with the
+/// same predicate becomes usable (#3978: open-state job searches read the
+/// open jobs, not every job ever completed).
+#[derive(Clone, Copy, Debug)]
+pub struct LiteralGuard {
+    /// The declared field (by name) the guard applies to.
+    pub field: &'static str,
+    /// The integer values the guard covers.
+    pub values: &'static [i64],
+}
+
+impl LiteralGuard {
+    /// The literal term, `column IN (v1, v2, …)`, for `column` (the field's
+    /// declared column). A partial index serving this guard must use exactly
+    /// this string as its `where_clause`.
+    pub fn sql(&self, column: &str) -> String {
+        let vs: Vec<String> = self.values.iter().map(i64::to_string).collect();
+        format!("{column} IN ({})", vs.join(", "))
+    }
+
+    /// Whether `values` are all integers inside the guard's set (and there
+    /// is at least one), so the literal term is implied by them.
+    pub fn implied_by(&self, values: &[Value]) -> bool {
+        !values.is_empty()
+            && values
+                .iter()
+                .all(|v| matches!(v, Value::Int(i) if self.values.contains(i)))
+    }
+}
+
+impl ResourceDecl {
+    /// The declared field called `name`.
+    pub fn field(&self, name: &str) -> Option<&'static FieldDecl> {
+        self.fields.iter().find(|f| f.name == name)
+    }
+}
+
+/// An index a family needs, applied idempotently at store open by
+/// `query::resources::apply_indexes` (never part of `SCHEMA`).
+#[derive(Clone, Copy, Debug)]
+pub struct IndexDecl {
+    /// Must start with [`INDEX_PREFIX`] so it can never collide with a
+    /// `SCHEMA` index.
+    pub name: &'static str,
+    pub table: &'static str,
+    pub columns: &'static [&'static str],
+    /// Optional partial-index predicate.
+    pub where_clause: Option<&'static str>,
+}
+
+/// Name prefix of every layer-declared index.
+pub const INDEX_PREFIX: &str = "qx_";
+
+impl IndexDecl {
+    /// `CREATE INDEX IF NOT EXISTS` DDL for this index.
+    pub fn ddl(&self) -> String {
+        self.create_sql("IF NOT EXISTS main.")
+    }
+
+    /// The `CREATE INDEX` text SQLite persists in `sqlite_master.sql` for
+    /// [`Self::ddl`]: SQLite drops the `IF NOT EXISTS` clause and the schema
+    /// qualifier and keeps the rest verbatim. Comparing against it detects a
+    /// changed declaration (columns, expressions, order, predicate) exactly.
+    pub fn stored_sql(&self) -> String {
+        self.create_sql("")
+    }
+
+    fn create_sql(&self, qualifier: &str) -> String {
+        let cols = self.columns.join(", ");
+        let mut sql = format!(
+            "CREATE INDEX {qualifier}\"{}\" ON \"{}\" ({cols})",
+            self.name, self.table
+        );
+        if let Some(w) = self.where_clause {
+            sql.push_str(" WHERE ");
+            sql.push_str(w);
+        }
+        sql
+    }
+}
+
+/// A filter/sort value. Ordering follows SQLite's BINARY collation across
+/// storage classes: NULL < INTEGER < TEXT.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Value {
+    Null,
+    Int(i64),
+    Text(String),
+}
+
+impl Value {
+    fn rank(&self) -> u8 {
+        match self {
+            Self::Null => 0,
+            Self::Int(_) => 1,
+            Self::Text(_) => 2,
+        }
+    }
+
+    /// Reads a column value back.
+    pub fn from_sql(v: ValueRef<'_>, column: &'static str) -> Result<Self, ReadModelError> {
+        match v {
+            ValueRef::Null => Ok(Self::Null),
+            ValueRef::Integer(i) => Ok(Self::Int(i)),
+            ValueRef::Text(t) => Ok(Self::Text(String::from_utf8_lossy(t).into_owned())),
+            ValueRef::Real(_) | ValueRef::Blob(_) => {
+                Err(ReadModelError::UnsupportedColumnValue { column })
+            }
+        }
+    }
+}
+
+impl PartialOrd for Value {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Value {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Self::Int(a), Self::Int(b)) => a.cmp(b),
+            (Self::Text(a), Self::Text(b)) => a.as_bytes().cmp(b.as_bytes()),
+            _ => self.rank().cmp(&other.rank()),
+        }
+    }
+}
+
+impl ToSql for Value {
+    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+        Ok(match self {
+            Self::Null => ToSqlOutput::Owned(rusqlite::types::Value::Null),
+            Self::Int(i) => ToSqlOutput::Borrowed(ValueRef::Integer(*i)),
+            Self::Text(s) => ToSqlOutput::Borrowed(ValueRef::Text(s.as_bytes())),
+        })
+    }
+}

@@ -37,6 +37,19 @@ fn is_zero_u64(v: &u64) -> bool {
     *v == 0
 }
 
+/// The record a cross-partition distribution (#3606) is about.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum DistributionTarget {
+    /// A cluster variable (`tenant_id` `None` = global scope).
+    ClusterVariable {
+        tenant_id: Option<String>,
+        name: String,
+    },
+    /// A global task listener.
+    GlobalTaskListener { id: String },
+}
+
 /// One activation instruction of a [`crate::command::Command::ModifyInstance`]: place a new
 /// token at `element_id`, first merging `variables` into the instance's root
 /// scope. Mirrors Zeebe's `ProcessInstanceModificationActivateInstruction`:
@@ -323,7 +336,17 @@ pub enum Event {
     /// [`Event::ProcessDeployed`] — is what keeps the spec's
     /// `DeploymentKey: LongKey` (pattern `^-?[0-9]+$`) contract satisfied. An
     /// empty deploymentKey trips `Long.parseLong` in every stock C8 client.
-    DeploymentCreated { deployment_key: Key },
+    DeploymentCreated {
+        deployment_key: Key,
+        /// The definition an identical redeployment returned (#3080): when
+        /// every submitted process is a duplicate of its latest version, no
+        /// [`Event::ProcessDeployed`] follows, so this names the first reused
+        /// definition and the audit entry answers definition filters, as
+        /// Camunda's does. `0` (omitted) otherwise, and on records written
+        /// before #3080. Additive.
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero_key"))]
+        reused_process_definition_key: Key,
+    },
 
     /// A process definition was registered as part of a deployment. The engine
     /// assigns the `deployment_key` (shared by every resource in the same
@@ -654,6 +677,14 @@ pub enum Event {
         kind: crate::cluster_vars::ClusterVariableKind,
         #[cfg_attr(feature = "serde", serde(default))]
         metadata: std::collections::BTreeMap<String, Value>,
+        /// The authoritative distribution revision (#3606); `0` for a
+        /// record written before revisions existed.
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero_u64"))]
+        revision: u64,
+        /// `true` on a fan-out copy; `false` on the authoritative write,
+        /// whose applier records a pending distribution (#3606).
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_false"))]
+        distributed: bool,
     },
 
     /// A cluster variable's value and metadata were replaced (#1657; Zeebe
@@ -675,25 +706,83 @@ pub enum Event {
         metadata: std::collections::BTreeMap<String, Value>,
         #[cfg_attr(feature = "serde", serde(default))]
         kind: crate::cluster_vars::ClusterVariableKind,
+        /// The authoritative distribution revision (#3606); `0` for a
+        /// record written before revisions existed.
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero_u64"))]
+        revision: u64,
+        /// `true` on a fan-out copy; `false` on the authoritative write,
+        /// whose applier records a pending distribution (#3606).
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_false"))]
+        distributed: bool,
     },
 
     /// A cluster variable was deleted (#1657; Zeebe `ClusterVariableIntent.DELETED`).
     ClusterVariableDeleted {
         tenant_id: Option<String>,
         name: String,
+        /// The authoritative distribution revision (#3606); `0` for a
+        /// record written before revisions existed.
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero_u64"))]
+        revision: u64,
+        /// `true` on a fan-out copy; `false` on the authoritative write,
+        /// whose applier records a pending distribution (#3606).
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_false"))]
+        distributed: bool,
     },
     /// A global user-task listener was created (#3277; Zeebe
     /// `GlobalListenerIntent.CREATED`), or a distributed copy upserted it.
     GlobalTaskListenerCreated {
         listener: crate::global_listeners::GlobalTaskListener,
+        /// The authoritative distribution revision (#3606); `0` for a
+        /// record written before revisions existed.
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero_u64"))]
+        revision: u64,
+        /// `true` on a fan-out copy; `false` on the authoritative write,
+        /// whose applier records a pending distribution (#3606).
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_false"))]
+        distributed: bool,
     },
     /// A global user-task listener was replaced (Zeebe `UPDATED`); carries
     /// the full post-update record.
     GlobalTaskListenerUpdated {
         listener: crate::global_listeners::GlobalTaskListener,
+        /// The authoritative distribution revision (#3606); `0` for a
+        /// record written before revisions existed.
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero_u64"))]
+        revision: u64,
+        /// `true` on a fan-out copy; `false` on the authoritative write,
+        /// whose applier records a pending distribution (#3606).
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_false"))]
+        distributed: bool,
     },
     /// A global user-task listener was deleted (Zeebe `DELETED`).
-    GlobalTaskListenerDeleted { id: String },
+    GlobalTaskListenerDeleted {
+        id: String,
+        /// The authoritative distribution revision (#3606); `0` for a
+        /// record written before revisions existed.
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero_u64"))]
+        revision: u64,
+        /// `true` on a fan-out copy; `false` on the authoritative write,
+        /// whose applier records a pending distribution (#3606).
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_false"))]
+        distributed: bool,
+    },
+    /// Partition 0's pending distribution of `target` up to `revision` was
+    /// acknowledged: every other partition holds the copy (#3606).
+    DistributionAcknowledged {
+        target: DistributionTarget,
+        revision: u64,
+    },
+    /// A recipient partition journals its first revisioned configuration
+    /// copy (#3606). Emitted immediately before that copy, so a pre-#3606
+    /// reader replaying this journal rejects it as an unknown variant (fail
+    /// closed) instead of silently dropping the revisions and tombstones the
+    /// later copies carry. (Partition 0's journal is fenced by
+    /// [`Event::DistributionAcknowledged`]; its authoritative writes keep the
+    /// previous release's shape.) State is unchanged: the
+    /// requirement is derived from the revision counters. Partition-level;
+    /// names no instance.
+    ConfigDistributionActivated { partition: u64 },
 
     /// A new process instance was created (carries a single token at its start
     /// event) with its initial variables. `created_at` is the logical instant
@@ -1401,6 +1490,13 @@ pub enum Event {
         user_task_key: Key,
         instance_key: Key,
         assignee: Option<String>,
+        /// Logical instant of the assignment (the engine's clock reading for
+        /// the command), recorded in the usage ledger as a task-user (TU)
+        /// sighting (#3278). Defaulted to `0` so journals written before this
+        /// field existed still replay; `0` is omitted on write so a legacy
+        /// assignment re-serializes byte-identically (journal hash chain).
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero_u64"))]
+        assigned_at: u64,
     },
     /// A user task's attributes were changed via the update endpoint. Each field
     /// is `Some` only when that attribute was part of the changeset; an empty
@@ -1929,6 +2025,17 @@ pub enum Event {
             serde(default, skip_serializing_if = "Option::is_none")
         )]
         start_message_key: Option<Key>,
+        /// The subscribing instance's BPMN process id (#3595), so the message
+        /// partition can authorize a synchronous correlation against it while
+        /// the instance lives on another partition. `None` on a record written
+        /// before #3595 or routed while a peer lacked the capability (the
+        /// check then fails closed to a wildcard grant). Additive
+        /// (`serde(default)`, omitted when `None`).
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        process_id: Option<String>,
     },
     /// The **instance** partition parked a token on a message catch element whose
     /// canonical subscription lives on another partition (`hash(correlation_key)`,
@@ -1968,6 +2075,17 @@ pub enum Event {
             serde(default, skip_serializing_if = "Option::is_none")
         )]
         start_message_key: Option<Key>,
+        /// The subscribing instance's BPMN process id (#3595), so the message
+        /// partition can authorize a synchronous correlation against it while
+        /// the instance lives on another partition. `None` on a record written
+        /// before #3595 or routed while a peer lacked the capability (the
+        /// check then fails closed to a wildcard grant). Additive
+        /// (`serde(default)`, omitted when `None`).
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        process_id: Option<String>,
     },
     /// A published message correlated to an open subscription. For an
     /// intermediate catch event its token is released along the event's outgoing
@@ -2233,6 +2351,18 @@ pub enum Event {
     /// the same log index, a snapshot carries it and a journal replay restores
     /// it. Additive variant (old journals never contain it).
     LenientCompletionSet { lenient: bool },
+    /// The partition's exporting phase changed (#3276) through a replicated
+    /// [`crate::Command::SetExportingPhase`]. Engine state, so every replica
+    /// holds the same phase at the same log index and a snapshot or replay
+    /// restores it. Additive variant (old journals never contain it).
+    ///
+    /// `revision` (#3427) is the request revision the partition applied; it
+    /// fences older requests. `serde(default)`: an older record decodes at 0.
+    ExportingPhaseSet {
+        phase: crate::ExportingPhase,
+        #[cfg_attr(feature = "serde", serde(default))]
+        revision: u64,
+    },
     /// A completing call-activity child's output was retained for its
     /// parent's release (#2118). Written just before the child's
     /// `ProcessInstanceCompleted` (which drops the child's variables, ADR
@@ -2311,6 +2441,83 @@ pub enum Event {
     },
     /// A chunked fan-out (#2578) finished: removes its pending continuation.
     FanoutContinuationCleared { partition: u64, key: Key },
+    /// One bounded chunk of a signal recipient's output-mapping variable
+    /// writes, STAGED (#3611): a recipient whose mapped output alone exceeds
+    /// [`crate::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND`] journals it across
+    /// commands, and [`Event::SignalOutputCommitted`] applies it atomically.
+    /// The writes are flattened into a token stream
+    /// ([`crate::state::staged_output`]) whose string pieces are bounded, so
+    /// one variable larger than the budget is fragmented too; `tokens` are
+    /// appended to [`crate::state::State::staged_signal_outputs`] at
+    /// `subscription_key`, invisible (not applied, not exported or
+    /// read-modelled) until the commit. `signal_key` is the staging's
+    /// generation. `now_ms` / `rng_state` pin the FEEL environment the
+    /// mappings are evaluated under on every continuation (taken from the
+    /// first chunk). While staged, `instance_key` is halted. `seq` is the
+    /// chunk's position (`0` first). Additive, replay-safe new variant.
+    SignalOutputStaged {
+        instance_key: Key,
+        subscription_key: Key,
+        signal_key: Key,
+        seq: u64,
+        now_ms: u64,
+        rng_state: u64,
+        tokens: Vec<crate::state::StagedToken>,
+    },
+    /// The commit marker of a staged signal recipient output (#3611): the
+    /// tokens staged at `subscription_key` by broadcast `signal_key` are
+    /// decoded and applied NOW, in staged order, as if journaled here, and
+    /// the buffer is removed (lifting the halt). A buffer of another
+    /// broadcast is left alone. A few bytes whatever the output's size.
+    /// Additive, replay-safe new variant.
+    SignalOutputCommitted {
+        instance_key: Key,
+        subscription_key: Key,
+        signal_key: Key,
+    },
+    /// A staged signal recipient output was discarded unapplied (#3611): its
+    /// subscription closed, its instance is being cancelled, or its broadcast
+    /// ended without committing it. Removes broadcast `signal_key`'s buffer
+    /// at `subscription_key`, lifting the halt. Additive, replay-safe new
+    /// variant.
+    SignalOutputStagingCleared {
+        instance_key: Key,
+        subscription_key: Key,
+        signal_key: Key,
+    },
+    /// The replay fence of a forced (#3589) teardown continuation (#3558):
+    /// written immediately before the `FanoutContinuationRecorded` of a
+    /// `CancelInstance { forced: true }`. A pre-#3049 build would silently
+    /// drop that record's unknown `forced` flag on journal replay (the
+    /// migrate-by-replay fallback a v11 snapshot routes it to) and resume
+    /// the teardown as an ordinary cancel, running `canceling` listeners
+    /// forced teardown must skip. This variant is unknown to such a build,
+    /// so its replay rejects it as `UnknownVariant` (fail closed) instead.
+    /// Latches `State::fanout_teardown_latched`; no other state change.
+    FanoutTeardownForced { partition: u64, key: Key },
+    /// The replay fence of staged scope-teardown announcements (#3698):
+    /// written once per partition, before the first scope teardown recorded
+    /// under the staged semantics. A staged teardown may record only a
+    /// prefix of its containers as `announced` and keeps the rest in
+    /// announcement-stage records keyed apart from the subscription, which
+    /// a pre-#3698 build would misread on journal replay (it runs a stage as
+    /// a teardown chunk and never announces the outstanding containers).
+    /// This variant is unknown to such a build, so its replay rejects it as
+    /// `UnknownVariant` (fail closed) instead. Latches
+    /// `State::scope_teardown_staged`; no other state change.
+    ScopeTeardownStaged { partition: u64, key: Key },
+    /// The authorization enforcement-policy downgrade fence (#3597): written
+    /// once per partition when the partition moves to the #3455 policy stamp
+    /// and snapshot format, i.e. once every voter reads them (Raft: the
+    /// leader's [`crate::Command::FenceEnforcementPolicy`]; single node:
+    /// inline with the first policy-bearing command, see
+    /// [`crate::Engine::set_enforcement_policy_fence_inline`]). A release
+    /// predating it rejects the variant as `UnknownVariant` on journal
+    /// replay, so a node downgraded onto a policy-bearing journal fails
+    /// closed even once compaction removed every stamped Raft entry and the
+    /// format-12 snapshot routed it to the replay migrator. Latches
+    /// `State::enforcement_policy_fenced`; no other state change.
+    EnforcementPolicyFenced { partition: u64 },
     /// A signal subscription was opened: on a signal intermediate catch event
     /// (the token rests on it) or as a signal boundary on an activity. Signals
     /// correlate by **name only**, so there is no correlation key.
@@ -2781,6 +2988,17 @@ pub enum Event {
     /// once, when the replicated envelope first enables the capability and no
     /// legacy race state is left. Partition-level; names no instance.
     EventGatewayRuntimeActivated { partition: u64 },
+    /// The `boundary-canceling-listeners-v1` behaviour of #3464 was activated
+    /// on this partition: from this log position on, an interrupting timer
+    /// boundary that fires on an element holding resting user tasks (the
+    /// task itself, or one nested in a sub-process / multi-instance body)
+    /// first runs their `canceling` task listeners and takes its flow when
+    /// the last chain drains. Before it, the boundary interrupts
+    /// synchronously, so a journal without this record replays under the
+    /// previous semantics. Recorded once, just before the first deferral,
+    /// when the replicated envelope enables the capability. Partition-level;
+    /// names no instance.
+    BoundaryCancelingListenersActivated { partition: u64 },
     /// A replicated envelope enabled `message-correlation-ack-v2` on this
     /// partition for the first time (#2037): every cluster member advertises
     /// v2, so from here on the ack output carries the resolved consumption
@@ -3302,6 +3520,9 @@ impl Event {
     /// after a command settles.
     pub fn instance_key(&self) -> Option<Key> {
         match self {
+            Event::SignalOutputStaged { instance_key, .. }
+            | Event::SignalOutputCommitted { instance_key, .. }
+            | Event::SignalOutputStagingCleared { instance_key, .. } => Some(*instance_key),
             Event::ProcessInstanceCreated { instance_key, .. }
             | Event::CalledProcessSeeded { instance_key, .. }
             | Event::CallReleaseOutputsRetained { instance_key, .. }
@@ -3430,6 +3651,7 @@ impl Event {
             | Event::CallerAttributed { .. }
             | Event::RemoteBufferedDeliveryActivated { .. }
             | Event::EventGatewayRuntimeActivated { .. }
+            | Event::BoundaryCancelingListenersActivated { .. }
             | Event::MessageCorrelationAckV2Activated { .. }
             | Event::StartDispatchAckActivated { .. }
             | Event::SignalBroadcast { .. }
@@ -3438,6 +3660,7 @@ impl Event {
             | Event::ProcessStartTimerFired { .. }
             | Event::RaftEntryApplied { .. }
             | Event::LenientCompletionSet { .. }
+            | Event::ExportingPhaseSet { .. }
             | Event::RoutedDeliveryRecorded { .. }
             | Event::ClusterVariableCreated { .. }
             | Event::ClusterVariableUpdated { .. }
@@ -3445,6 +3668,8 @@ impl Event {
             | Event::GlobalTaskListenerCreated { .. }
             | Event::GlobalTaskListenerUpdated { .. }
             | Event::GlobalTaskListenerDeleted { .. }
+            | Event::DistributionAcknowledged { .. }
+            | Event::ConfigDistributionActivated { .. }
             | Event::IdentityChanged { .. }
             | Event::StartInstanceDispatched { .. }
             | Event::ProcessDefinitionSuspensionChanged { .. }
@@ -3468,7 +3693,10 @@ impl Event {
             // Continuation bookkeeping (#2578): the chunks it drives carry
             // their own instance keys.
             | Event::FanoutContinuationRecorded { .. }
-            | Event::FanoutContinuationCleared { .. } => None,
+            | Event::FanoutContinuationCleared { .. }
+            | Event::FanoutTeardownForced { .. }
+            | Event::ScopeTeardownStaged { .. }
+            | Event::EnforcementPolicyFenced { .. } => None,
         }
     }
 
@@ -3684,9 +3912,11 @@ impl Event {
             | Event::StartInstanceDispatchSettled { partition, .. }
             | Event::RemoteBufferedDeliveryActivated { partition }
             | Event::EventGatewayRuntimeActivated { partition }
+            | Event::BoundaryCancelingListenersActivated { partition }
             | Event::MessageCorrelationAckV2Activated { partition }
             | Event::DeploymentInstallStagingActivated { partition }
             | Event::StartDispatchAckActivated { partition }
+            | Event::ConfigDistributionActivated { partition }
             // #2279: names a FOREIGN (deployment-partition) resource key.
             | Event::ResourceDeletionFenceChanged { partition, .. }
             | Event::ResourceDeletionFenceReleasedThrough { partition, .. }
@@ -3756,7 +3986,10 @@ impl Event {
             | Event::MessageStartDeferredRemoved { partition, .. }
             | Event::MessageStartLockReleased { partition, .. }
             | Event::FanoutContinuationRecorded { partition, .. }
-            | Event::FanoutContinuationCleared { partition, .. } => *partition,
+            | Event::FanoutContinuationCleared { partition, .. }
+            | Event::FanoutTeardownForced { partition, .. }
+            | Event::ScopeTeardownStaged { partition, .. }
+            | Event::EnforcementPolicyFenced { partition } => *partition,
             // Emitted on the source partition, whose own minted `delivery_key`
             // proves it: `instance_key` is `0` when a suspended definition
             // suppressed the start (no instance minted), so it cannot route.
@@ -3857,7 +4090,7 @@ impl Event {
                 decision_evaluation_key,
                 ..
             } => m = m.max(*decision_evaluation_key),
-            Event::DeploymentCreated { deployment_key } => m = m.max(*deployment_key),
+            Event::DeploymentCreated { deployment_key, .. } => m = m.max(*deployment_key),
             Event::ElementActivating {
                 element_instance_key,
                 ..
@@ -3951,6 +4184,11 @@ impl Event {
             } => {
                 m = m.max(*job_key).max(crate::lease::issued_key(lease_token));
             }
+            // A continuation key may be minted by this partition (a
+            // `DeferredStartDrain`, #3645 r4980592789), so recovery must
+            // advance past it. A foreign key (a broadcast's signal
+            // key) is skipped by the partition-scoped fold.
+            Event::FanoutContinuationRecorded { key, .. } => m = m.max(*key),
             // The recorded key was minted on the SOURCE partition; folding it
             // in is harmless because the allocator fold is partition-scoped
             // (`partition_of(k) == partition_id`), so a foreign key never
@@ -4777,7 +5015,10 @@ mod event_decode_tests {
         let line = r#"{"DeploymentCreated":{"deployment_key":9}}"#;
         assert_eq!(
             decode_event_json(line).expect("valid record decodes"),
-            Event::DeploymentCreated { deployment_key: 9 }
+            Event::DeploymentCreated {
+                deployment_key: 9,
+                reused_process_definition_key: 0
+            }
         );
     }
 

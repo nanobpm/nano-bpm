@@ -382,13 +382,21 @@ pub fn falcon(frame: &ClientFrame) -> (Action, Resource) {
         }
         F::CollectInstanceFacts { .. } => (Action::Read, R::ProcessInstance),
         F::GetByKey { kind, .. } => (Action::Read, read_kind_resource(*kind)),
-        F::Heartbeat => (Action::Read, R::System),
+        F::Heartbeat | F::QueryUsageMetrics { .. } => (Action::Read, R::System),
         F::Deploy { .. } => (Action::Create, R::Deployment),
         F::PublishMessage { .. } => (Action::Correlate, R::Message),
         F::BroadcastSignal { .. } => (Action::Correlate, R::Signal),
         F::CancelInstance { .. } => (Action::CancelProcessInstance, R::ProcessInstance),
         F::DeleteInstanceHistory { .. } => (Action::DeleteProcessInstance, R::ProcessInstance),
         F::DeleteDecisionInstance { .. } => (Action::Delete, R::Decision),
+        // #3680: authorized as the REST operation the gateway forwarded —
+        // DECISION/EVALUATE for a decision evaluation, PROCESS_INSTANCE/CREATE
+        // for a conditional start evaluation (it starts instances).
+        F::ForwardInstanceLessCreate {
+            command: nanobpmn_engine_core::Command::EvaluateDecision { .. },
+            ..
+        } => (Action::Evaluate, R::Decision),
+        F::ForwardInstanceLessCreate { .. } => (Action::CreateProcessInstance, R::ProcessInstance),
         F::SuspendInstance { .. }
         | F::ResumeInstance { .. }
         | F::MigrateInstance { .. }
@@ -407,6 +415,7 @@ pub fn falcon(frame: &ClientFrame) -> (Action, Resource) {
         | F::RouteSubscription { .. }
         | F::AwaitPendingOpens { .. }
         | F::ConfirmLeaderQuorum { .. }
+        | F::RaftReadIndex { .. }
         | F::Raft { .. }
         | F::LeaseDigest { .. }
         | F::RetirementDigest { .. }
@@ -418,9 +427,12 @@ pub fn falcon(frame: &ClientFrame) -> (Action, Resource) {
         | F::SolicitPromotions { .. }
         | F::RequestHandoff { .. }
         | F::HandoffAck { .. }
+        | F::HandoffReserved { .. }
         | F::HandoffComplete { .. }
         | F::HandoffFailed { .. }
         | F::ApplyClusterVariable { .. }
+        | F::ExportingPhase { .. }
+        | F::ExportingReplicaPhase { .. }
         | F::ApplyIdentityCommand { .. }
         | F::ApplyResourceDeletion { .. }
         | F::ApplyResourceDeletionFence { .. } => (Action::ClusterPeer, R::System),

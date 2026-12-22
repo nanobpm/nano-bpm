@@ -3538,6 +3538,7 @@ async fn failed_routing_pump_releases_the_gated_publish_and_queues_the_open() {
             correlation_key: order.clone(),
             kind: nanobpmn_engine_core::MessageSubscriptionKind::IntermediateCatch,
             delivery_key: 4,
+            process_id: None,
         }])
         .expect("probe registered");
     server
@@ -3695,6 +3696,7 @@ async fn stage_lost_buffered_delivery(server: &ServerImpl) -> (u64, u64) {
         .apply_routed_command(
             message_partition,
             Command::CorrelateMessage {
+                synchronous_correlation: false,
                 message_name: "payment-received".into(),
                 correlation_key: order.clone(),
                 variables: Default::default(),
@@ -3991,6 +3993,7 @@ async fn cancelled_routing_caller_still_queues_the_failed_open() {
         correlation_key: order,
         kind: nanobpmn_engine_core::MessageSubscriptionKind::IntermediateCatch,
         delivery_key: 14,
+        process_id: None,
     };
     // Poll the routing exactly once (spawning its detached work), then
     // drop the caller's future before that work has run.
@@ -4037,6 +4040,7 @@ async fn redrive_of_a_stalled_partition_does_not_starve_a_healthy_one() {
         correlation_key: key.into(),
         kind: nanobpmn_engine_core::MessageSubscriptionKind::IntermediateCatch,
         delivery_key: sk + 3,
+        process_id: None,
     };
     // The stalled target's open is queued first, so a serial pass would
     // block on it before reaching the healthy one.
@@ -4394,6 +4398,7 @@ async fn drain_buffered_backlog_remotely(
             .apply_routed_command(
                 sub_partition,
                 Command::CorrelateMessage {
+                    synchronous_correlation: false,
                     message_name: "drain".into(),
                     correlation_key: order.clone(),
                     variables,
@@ -4838,6 +4843,7 @@ fn broadcast_signal_proposal_observation_is_bounded() {
     assert!(!ServerImpl::routed_command_is_idempotent(&signal));
     assert!(ServerImpl::routed_observation_is_bounded(&signal));
     let publish = Command::CorrelateMessage {
+        synchronous_correlation: false,
         message_name: "m".into(),
         correlation_key: "k".into(),
         variables: Default::default(),
@@ -4856,6 +4862,7 @@ fn broadcast_signal_proposal_observation_is_bounded() {
 #[test]
 fn only_keyed_routed_commands_are_observation_bounded() {
     let publish = Command::CorrelateMessage {
+        synchronous_correlation: false,
         message_name: "m".into(),
         correlation_key: "k".into(),
         variables: Default::default(),
@@ -4877,6 +4884,7 @@ fn only_keyed_routed_commands_are_observation_bounded() {
         correlation_key: "k".into(),
         kind: nanobpmn_engine_core::MessageSubscriptionKind::IntermediateCatch,
         delivery_key: Default::default(),
+        process_id: None,
     };
     let (_, routed) =
         ServerImpl::route_event(&opening, num_partitions).expect("opening is routable");
@@ -4904,6 +4912,7 @@ fn only_keyed_routed_commands_are_observation_bounded() {
             correlation_key,
             kind,
             delivery_key: 7,
+            process_id: None,
         },
         other => other,
     };
@@ -4931,6 +4940,7 @@ fn observed_proposal_result_excludes_routable_follow_ups() {
         correlation_key: "k".into(),
         kind: nanobpmn_engine_core::MessageSubscriptionKind::IntermediateCatch,
         delivery_key: 9,
+        process_id: None,
     };
     let other = Event::DecisionInstanceDeleted {
         instance_key: 2,
@@ -5633,6 +5643,7 @@ async fn unrouted_start_dispatch_is_redriven_from_durable_state() {
             .apply_routed_command(
                 0,
                 Command::CorrelateMessage {
+                    synchronous_correlation: false,
                     message_name: "order-placed".into(),
                     correlation_key: format!("k{i}"),
                     variables: Default::default(),

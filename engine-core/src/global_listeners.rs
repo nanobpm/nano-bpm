@@ -22,8 +22,6 @@
 //! pinned on its pending record when it starts, so a concurrent CRUD change
 //! never shifts the listener indices of an in-flight chain.
 
-use std::collections::BTreeMap;
-
 use crate::model::{TaskListener, TaskListenerEventType};
 
 /// Zeebe's default listener-job retries when a create/update omits `retries`.
@@ -169,14 +167,45 @@ pub struct GlobalTaskListenerState {
     /// The listeners, keyed by id.
     #[cfg_attr(
         feature = "serde",
-        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+        serde(
+            default,
+            skip_serializing_if = "crate::shared_map::SharedMap::is_empty"
+        )
     )]
-    pub listeners: BTreeMap<String, GlobalTaskListener>,
+    pub listeners: crate::shared_map::SharedMap<String, GlobalTaskListener>,
     /// One-way: set by the first create and never cleared, so the retained
     /// log/snapshot keeps requiring `global-task-listeners-v1` of every peer
     /// after the last listener is deleted (rolling-upgrade gate).
     #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_false"))]
     pub ever_used: bool,
+    /// The highest distribution revision seen (#3606); see
+    /// [`crate::cluster_vars::ClusterVariableState::revision`].
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero"))]
+    pub revision: u64,
+    /// The last applied revision per listener id, kept after a delete (the
+    /// tombstone) so a stale copy cannot resurrect it (#3606).
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            default,
+            skip_serializing_if = "crate::shared_map::SharedMap::is_empty"
+        )
+    )]
+    pub revisions: crate::shared_map::SharedMap<String, u64>,
+    /// Partition 0's pending distributions by listener id (#3606).
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            default,
+            skip_serializing_if = "crate::shared_map::SharedMap::is_empty"
+        )
+    )]
+    pub pending: crate::shared_map::SharedMap<String, u64>,
+}
+
+#[cfg(feature = "serde")]
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 #[cfg(feature = "serde")]
@@ -187,7 +216,41 @@ fn is_false(b: &bool) -> bool {
 impl GlobalTaskListenerState {
     /// `true` when no listener is registered (snapshot `skip_serializing_if`).
     pub fn is_unused(&self) -> bool {
-        self.listeners.is_empty() && !self.ever_used
+        self.listeners.is_empty()
+            && !self.ever_used
+            && self.revision == 0
+            && self.revisions.is_empty()
+            && self.pending.is_empty()
+    }
+
+    /// The last applied revision of listener `id` (live or tombstoned), `0`
+    /// when none (#3606).
+    pub fn revision_of(&self, id: &str) -> u64 {
+        self.revisions.get(id).copied().unwrap_or(0)
+    }
+
+    /// Folds an applied lifecycle event's distribution bookkeeping (#3606);
+    /// see [`crate::cluster_vars::ClusterVariableState::record_revision`].
+    pub fn record_revision(&mut self, id: &str, revision: u64, distributed: bool) {
+        if revision == 0 {
+            return;
+        }
+        self.revision = self.revision.max(revision);
+        self.revisions.insert(id.to_string(), revision);
+        if !distributed {
+            self.pending.insert(id.to_string(), revision);
+        }
+    }
+
+    /// Clears listener `id`'s pending distribution when `revision` covers it.
+    pub fn acknowledge(&mut self, id: &str, revision: u64) {
+        let covered = self
+            .pending
+            .get(id)
+            .is_some_and(|p| crate::engine::distribution_guard::ack_clears(*p, revision));
+        if covered {
+            self.pending.remove(id);
+        }
     }
 
     /// The listener with `id`, if any.

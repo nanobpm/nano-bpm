@@ -123,17 +123,36 @@ never promotes itself.
   The bound is the observer's replication lag at the moment of the disaster (a lost completion
   redelivers; a lost create was acknowledged to its producer and is not recovered). Entries the
   returning voters still hold past that point are discarded when they rejoin as receivers.
-- **Unsafe across restarts (known limits).** Until these land, do not restart the promoted
-  observer or the returning voters after a promotion; take a backup of the promoted node first:
-  - the promoted lineage's Raft log is volatile, so a restart of the promoted observer loses the
-    recovered state and later writes and boots it as an observer again
-    (https://github.com/nanobpm/nano-bpm/issues/3703);
-  - a returning voter keeps its adopted receiver lineage only in memory, so another restart can
-    let the old voters re-form their quorum beside the promoted observer
-    (https://github.com/nanobpm/nano-bpm/issues/3704);
-  - no authoritative recovery snapshot is published, so a returning voter whose engine is ahead of
-    the recovery point can apply new commands over stale state
-    (https://github.com/nanobpm/nano-bpm/issues/3705).
+- **Operating limits.** This first slice is a minimal, fail-closed promotion. Read these limits
+  before using it; take a backup of the promoted node first.
+  - **Restart behaviour.** Do not restart the promoted observer or the returning voters after a
+    promotion. The promoted lineage's Raft log is volatile, so a restart of the promoted observer
+    loses the recovered state and later writes and boots it as an observer again
+    (https://github.com/nanobpm/nano-bpm/issues/3703). A returning voter keeps its adopted
+    receiver lineage only in memory, so another restart can let the old voters re-form their
+    quorum beside the promoted observer (https://github.com/nanobpm/nano-bpm/issues/3704). If a
+    promoted lineage's Raft core shuts down, it is not rebuilt; re-run the command with a higher
+    generation.
+  - **Reseeding of receivers.** A receiver rebuilt empty (its engine died or was fenced) is
+    marked unseeded and the preflight refuses to promote it until a leader reseeds it. The mark
+    clears once the rebuilt member applies any entry from a leader; that entry is not yet
+    required to come from an authoritative baseline (a snapshot or the full log), so the check is
+    a guard, not a proof of completeness (https://github.com/nanobpm/nano-bpm/issues/3774). No
+    authoritative recovery snapshot is published before returning voters are added, so a
+    returning voter whose engine is ahead of the recovery point can apply new commands over stale
+    state (https://github.com/nanobpm/nano-bpm/issues/3705).
+  - **Returning voters.** A returning voter adopts the higher epoch and rebuilds as a receiver of
+    the promoted lineage, discarding its own log and every entry past `appliedIndex`. Its
+    adoption is recorded per `(epoch, leader)`, not yet bound to the live receiver member, so a
+    receiver that is later rebuilt is still reported as adopted until the fence loop re-adds it
+    (https://github.com/nanobpm/nano-bpm/issues/3773).
+  - **One promotion at a time, per observer.** A node-wide guard serializes requests on one
+    observer, and each partition is staged under its own rebuild lock. There is no single lock
+    held across every partition from staging to publish, and nothing coordinates two observers:
+    the operator must promote one observer only, with a generation higher than any earlier one
+    (https://github.com/nanobpm/nano-bpm/issues/3772).
+  - **Authentication.** The command is protected by the shared route authentication only; restrict
+    who can reach the observer's admin routes.
 - **Test.** `clustered_startup_tests::observer_rf3::manual_observer_promotion_recovers_every_partition_after_losing_all_voters`:
   3 voters + 1 observer, promotion refused on a voter and while voters are reachable, then every
   voter is killed, an injected failure on the last partition rolls the others back, the retry

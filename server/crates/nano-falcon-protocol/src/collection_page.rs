@@ -98,26 +98,140 @@ pub fn page_keys(
     after: Option<u64>,
     budget_bytes: usize,
 ) -> CollectionPage {
-    let mut sorted: Vec<u64> = keys
+    let (items, next) = page_by_key(
+        keys.into_iter().map(|k| (k, ())).collect(),
+        after,
+        budget_bytes,
+        |key, ()| key_json_bytes(key),
+    );
+    CollectionPage {
+        keys: items.into_iter().map(|(k, ())| k).collect(),
+        next,
+    }
+}
+
+/// One fact of a paged fact collection (`CollectInstanceFacts`, #3411): the
+/// fact's JSON and the key it is unique and ordered by, which is the page
+/// cursor.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyedFact {
+    /// The fact's key (its cursor; facts are unique by key).
+    pub key: u64,
+    /// The fact itself.
+    pub fact: serde_json::Value,
+}
+
+/// One page of an owner's answer to a paged fact collection (the 200
+/// `CommandResult` body), the fact analogue of [`CollectionPage`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct FactPage {
+    /// This page's facts, ascending by key, all keys greater than the
+    /// request's `after`.
+    pub facts: Vec<KeyedFact>,
+    /// The cursor of the next page, or absent when this is the last page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<u64>,
+}
+
+/// The JSON length of `fact` in an array, including its `,` separator.
+fn fact_json_bytes(fact: &KeyedFact) -> usize {
+    serde_json::to_vec(fact).map_or(usize::MAX, |v| v.len().saturating_add(1))
+}
+
+/// A single fact whose JSON alone exceeds the page budget, so no page can
+/// carry it within the peer message limit (#3411 review).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OversizedFact {
+    /// The fact's key.
+    pub key: u64,
+    /// The fact's JSON length, in bytes (with its array brackets).
+    pub bytes: usize,
+    /// The page budget it exceeds.
+    pub budget_bytes: usize,
+}
+
+impl std::fmt::Display for OversizedFact {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "instance fact {} is {} bytes, over the {}-byte collection page budget",
+            self.key, self.bytes, self.budget_bytes
+        )
+    }
+}
+
+/// The owner side of a fact collection: [`page_keys`] for keyed facts. The
+/// page holds the facts (first one kept per key) strictly after `after`,
+/// ascending by key, whose JSON fits `budget_bytes` — always at least one
+/// when any remain. Unlike a key, a fact has no size bound, so a fact whose
+/// JSON alone exceeds the budget fails the page with [`OversizedFact`]
+/// rather than sending a frame that overflows the peer message limit
+/// (which would disconnect the peer on every attempt).
+pub fn page_facts(
+    facts: Vec<KeyedFact>,
+    after: Option<u64>,
+    budget_bytes: usize,
+) -> Result<FactPage, OversizedFact> {
+    let (items, next) = page_by_key(
+        facts.into_iter().map(|f| (f.key, f)).collect(),
+        after,
+        budget_bytes,
+        |_, fact| fact_json_bytes(fact),
+    );
+    if let Some((key, first)) = items.first() {
+        // `[` + fact + `]`: the separator counted by `fact_json_bytes`
+        // stands in for one bracket.
+        let bytes = fact_json_bytes(first).saturating_add(1);
+        if bytes > budget_bytes {
+            return Err(OversizedFact {
+                key: *key,
+                bytes,
+                budget_bytes,
+            });
+        }
+    }
+    Ok(FactPage {
+        facts: items.into_iter().map(|(_, f)| f).collect(),
+        next,
+    })
+}
+
+/// The ONE paging rule behind [`page_keys`] and [`page_facts`]: the items
+/// strictly after `after`, sorted by key (first kept per key), cut where the
+/// summed `cost` would exceed `budget_bytes` (but never empty while items
+/// remain), with the next cursor when more remain.
+fn page_by_key<T>(
+    items: Vec<(u64, T)>,
+    after: Option<u64>,
+    budget_bytes: usize,
+    cost: impl Fn(u64, &T) -> usize,
+) -> (Vec<(u64, T)>, Option<u64>) {
+    let mut sorted: Vec<(u64, T)> = items
         .into_iter()
-        .filter(|k| after.is_none_or(|a| *k > a))
+        .filter(|(k, _)| after.is_none_or(|a| *k > a))
         .collect();
-    sorted.sort_unstable();
-    sorted.dedup();
+    sorted.sort_by_key(|(k, _)| *k);
+    sorted.dedup_by_key(|(k, _)| *k);
     let mut used = 2usize; // `[` and `]`
     let mut take = 0usize;
-    for key in &sorted {
-        let cost = key_json_bytes(*key);
-        if take > 0 && used.saturating_add(cost) > budget_bytes {
+    for (key, item) in &sorted {
+        let c = cost(*key, item);
+        if take > 0 && used.saturating_add(c) > budget_bytes {
             break;
         }
-        used = used.saturating_add(cost);
+        used = used.saturating_add(c);
         take += 1;
     }
     let more = take < sorted.len();
     sorted.truncate(take);
-    let next = if more { sorted.last().copied() } else { None };
-    CollectionPage { keys: sorted, next }
+    let next = if more {
+        sorted.last().map(|(k, _)| *k)
+    } else {
+        None
+    };
+    (sorted, next)
 }
 
 /// Why a paged collection from one owner failed. Every variant fails the whole
@@ -146,34 +260,79 @@ where
     F: FnMut(CollectionPageRequest) -> Fut,
     Fut: Future<Output = Result<CollectionPage, E>>,
 {
+    let items = walk_pages(receive_limit_bytes, |req| {
+        let fut = fetch(req);
+        async move {
+            let page = fut.await?;
+            Ok((page.keys.into_iter().map(|k| (k, ())).collect(), page.next))
+        }
+    })
+    .await?;
+    Ok(items.into_iter().map(|(k, ())| k).collect())
+}
+
+/// [`collect_paged`] for a fact collection (#3411): the union of every
+/// [`FactPage`]'s facts, under the same cursor contract and fail-closed walk.
+pub async fn collect_paged_facts<E, F, Fut>(
+    receive_limit_bytes: usize,
+    mut fetch: F,
+) -> Result<Vec<KeyedFact>, PagedCollectError<E>>
+where
+    F: FnMut(CollectionPageRequest) -> Fut,
+    Fut: Future<Output = Result<FactPage, E>>,
+{
+    let items = walk_pages(receive_limit_bytes, |req| {
+        let fut = fetch(req);
+        async move {
+            let page = fut.await?;
+            Ok((
+                page.facts.into_iter().map(|f| (f.key, f)).collect(),
+                page.next,
+            ))
+        }
+    })
+    .await?;
+    Ok(items.into_iter().map(|(_, f)| f).collect())
+}
+
+/// The ONE page walk behind [`collect_paged`] and [`collect_paged_facts`]:
+/// each page is its keyed items and its `next` cursor.
+async fn walk_pages<T, E, F, Fut>(
+    receive_limit_bytes: usize,
+    mut fetch: F,
+) -> Result<Vec<(u64, T)>, PagedCollectError<E>>
+where
+    F: FnMut(CollectionPageRequest) -> Fut,
+    Fut: Future<Output = Result<(Vec<(u64, T)>, Option<u64>), E>>,
+{
     let mut all = Vec::new();
     let mut after: Option<u64> = None;
     loop {
-        let page = fetch(CollectionPageRequest {
+        let (items, next) = fetch(CollectionPageRequest {
             after,
             max_bytes: Some(u64::try_from(receive_limit_bytes).unwrap_or(u64::MAX)),
         })
         .await
         .map_err(PagedCollectError::Fetch)?;
         if let Some(a) = after
-            && page.keys.iter().any(|k| *k <= a)
+            && items.iter().any(|(k, _)| *k <= a)
         {
             return Err(PagedCollectError::Protocol(format!(
                 "page after {a} returned a key not after the cursor"
             )));
         }
-        match page.next {
+        match next {
             None => {
-                all.extend(page.keys);
+                all.extend(items);
                 return Ok(all);
             }
             Some(next) => {
-                if page.keys.last() != Some(&next) {
+                if items.last().map(|(k, _)| *k) != Some(next) {
                     return Err(PagedCollectError::Protocol(format!(
                         "page cursor {next} is not the page's last key"
                     )));
                 }
-                all.extend(page.keys);
+                all.extend(items);
                 after = Some(next);
             }
         }
@@ -330,5 +489,90 @@ mod tests {
         .unwrap();
         assert!(seen.len() > 1);
         assert!(seen.iter().all(|m| *m == Some(4096)));
+    }
+
+    fn fact(key: u64) -> KeyedFact {
+        KeyedFact {
+            key,
+            fact: serde_json::json!({"key": key, "pad": "x".repeat((key % 7) as usize * 10)}),
+        }
+    }
+
+    /// #3411: every fact page's JSON fits the budget, and the walk returns
+    /// every fact exactly once (first per key), ascending, for budgets from
+    /// one fact upward.
+    #[test]
+    fn fact_pages_fit_the_budget_and_cover_every_fact() {
+        let mut facts: Vec<KeyedFact> = (0..300u64).rev().map(fact).collect();
+        facts.push(KeyedFact {
+            key: 5,
+            fact: serde_json::json!("duplicate"),
+        });
+        let expected: Vec<KeyedFact> = (0..300u64).map(fact).collect();
+        let max_fact = expected
+            .iter()
+            .map(|f| serde_json::to_vec(f).unwrap().len() + 2)
+            .max()
+            .unwrap();
+        for budget in [max_fact, 200, 1000, 1 << 20] {
+            let mut pages = 0usize;
+            let got = block_on(collect_paged_facts(usize::MAX, |req| {
+                pages += 1;
+                let page = page_facts(facts.clone(), req.after, budget).unwrap();
+                let body = serde_json::to_string(&page.facts).unwrap();
+                assert!(
+                    body.len() <= budget,
+                    "page of {} bytes over budget {budget}",
+                    body.len()
+                );
+                std::future::ready(Ok::<_, ()>(page))
+            }))
+            .unwrap();
+            assert_eq!(got, expected, "budget {budget}");
+            assert_eq!(pages > 1, budget != 1 << 20, "budget {budget}");
+        }
+    }
+
+    /// A fact page that breaks the cursor contract, or a failed page, fails
+    /// the whole fact collection.
+    #[test]
+    fn fact_walk_fails_closed() {
+        let res = block_on(collect_paged_facts(usize::MAX, |_req| {
+            std::future::ready(Ok::<_, ()>(FactPage {
+                facts: vec![fact(1), fact(2)],
+                next: Some(2),
+            }))
+        }));
+        assert!(matches!(res, Err(PagedCollectError::Protocol(_))));
+        let res = block_on(collect_paged_facts(usize::MAX, |_req| {
+            std::future::ready(Err::<FactPage, _>("503"))
+        }));
+        assert!(matches!(res, Err(PagedCollectError::Fetch("503"))));
+        assert_eq!(
+            serde_json::to_value(page_facts(Vec::new(), None, 100).unwrap()).unwrap(),
+            serde_json::json!({"facts": []})
+        );
+    }
+
+    /// #3411 review: a single fact larger than the page budget (e.g. one
+    /// with thousands of incident keys) fails the page instead of producing
+    /// a frame over the peer message limit — whether it is the first fact,
+    /// or reached after the cursor.
+    #[test]
+    fn oversized_single_fact_fails_the_page() {
+        let big = KeyedFact {
+            key: 7,
+            fact: serde_json::json!({"activeIncidentKeys": (0..5000u64).collect::<Vec<_>>()}),
+        };
+        let budget = 1000;
+        let err = page_facts(vec![big.clone()], None, budget).unwrap_err();
+        assert_eq!((err.key, err.budget_bytes), (7, budget));
+        assert!(err.bytes > budget);
+        let err = page_facts(vec![fact(1), big.clone(), fact(9)], Some(1), budget).unwrap_err();
+        assert_eq!(err.key, 7);
+        // A fact exactly at the budget still fits.
+        let exact = serde_json::to_vec(&vec![fact(3)]).unwrap().len();
+        assert!(page_facts(vec![fact(3)], None, exact).is_ok());
+        assert!(page_facts(vec![fact(3)], None, exact - 1).is_err());
     }
 }

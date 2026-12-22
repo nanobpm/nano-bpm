@@ -3,16 +3,23 @@
 //! may depend on [`types`] but never on [`apply`]. Re-exports keep every
 //! existing `crate::state::…` path resolving.
 
+pub(crate) mod announce_count;
 mod apply;
 pub(crate) mod element_index;
 #[cfg(any(test, kani))]
 mod kani_model;
 #[cfg(kani)]
 mod kani_proofs;
+pub use apply::staged_output;
 pub(crate) mod start_dispatch_dedup;
 pub(crate) mod types;
+pub mod usage;
 
 pub use apply::{apply, apply_reporting};
 #[cfg(test)]
 pub(crate) use types::activation_order;
 pub use types::*;
+pub use usage::{
+    json_str_len, OversizedUsagePage, UsageBucket, UsageLedger, UsageRecord, UsageTotals,
+    COVERAGE_UNKNOWN, USAGE_BUCKET_MS,
+};

@@ -46,6 +46,8 @@
 set -euo pipefail
 # Command substitutions ($(cmd_build_old ...)) run with errexit OFF unless this
 # is set: without it a failed build could fall through and cache a stale binary.
+# shellcheck source=scripts/lib-require-bash.sh
+. "$(dirname "${BASH_SOURCE[0]}")/lib-require-bash.sh"
 shopt -s inherit_errexit
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

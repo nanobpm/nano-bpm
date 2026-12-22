@@ -21,9 +21,11 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, generateKeyPairSync, randomBytes, sign, type KeyObject } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server } from "node:http";
-import { createServer as createNetServer, connect } from "node:net";
+import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+
+import { waitForPort, waitForTls } from "./readiness";
 
 /** The OIDC client id the console registers with the IdP. */
 export const CLIENT_ID = "nano-console";
@@ -49,23 +51,6 @@ export async function freePort(): Promise<number> {
       s.close(() => resolve(port));
     });
   });
-}
-
-async function waitForPort(port: number, what: string, timeoutMs = 30_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  for (;;) {
-    const ok = await new Promise<boolean>((resolve) => {
-      const c = connect(port, "127.0.0.1");
-      c.once("connect", () => {
-        c.destroy();
-        resolve(true);
-      });
-      c.once("error", () => resolve(false));
-    });
-    if (ok) return;
-    if (Date.now() > deadline) throw new Error(`${what} did not listen on ${port}`);
-    await new Promise((r) => setTimeout(r, 100));
-  }
 }
 
 const b64url = (b: Buffer | string) => Buffer.from(b).toString("base64url");
@@ -330,14 +315,25 @@ export class Proxy {
     private readonly child: ChildProcess,
     readonly port: number,
     private readonly dir: string,
+    readonly hosts: string[],
   ) {}
 
-  /** The public (TLS) origin the browser uses. */
+  /** The public (TLS) origin the browser uses (its first host). */
   get origin(): string {
-    return `https://localhost:${this.port}`;
+    return this.originOf(this.hosts[0]);
   }
 
-  static async start(upstreamPort: number, port?: number): Promise<Proxy> {
+  /** The public (TLS) origin of `host`, one of the hosts it serves. */
+  originOf(host: string): string {
+    return `https://${host}:${this.port}`;
+  }
+
+  /**
+   * Starts Caddy on one port serving every name in `hosts` (default
+   * `localhost`) with its internal CA. Names other than `localhost` must be
+   * mapped to 127.0.0.1 in the browser (see `hostResolverArgs`).
+   */
+  static async start(upstreamPort: number, port?: number, hosts: string[] = ["localhost"]): Promise<Proxy> {
     const bin = required("CADDY_BIN", "caddy");
     const listen = port ?? (await freePort());
     const dir = mkdtempSync(join(tmpdir(), "nano-e2e-tls-caddy-"));
@@ -360,7 +356,7 @@ export class Proxy {
           "\t\tprotocols h1 h2",
           "\t}",
           "}",
-          `https://localhost:${listen} {`,
+          `${hosts.map((h) => `https://${h}:${listen}`).join(", ")} {`,
           "\tbind 127.0.0.1",
           "\ttls internal",
           `\treverse_proxy 127.0.0.1:${upstreamPort}`,
@@ -378,8 +374,13 @@ export class Proxy {
         // A missing/non-executable binary emits `error`, not `exit`.
         proc.once("error", (err) => reject(new Error(`caddy failed to start: ${err.message}`)));
       });
-      await Promise.race([waitForPort(listen, "caddy"), exited]);
-      return new Proxy(proc, listen, dir);
+      // TLS, not TCP: Caddy listens before its internal cert exists (#3763).
+      // Verified against Caddy's own root, written under its storage dir.
+      const caRoot = join(dir, "data", "pki", "authorities", "local", "root.crt");
+      for (const servername of hosts) {
+        await Promise.race([waitForTls(listen, "caddy", caRoot, { servername }), exited]);
+      }
+      return new Proxy(proc, listen, dir, hosts);
     } catch (e) {
       // As in Gateway.boot: a failed readiness check would leave the child
       // and dir unowned, so kill and remove them before rethrowing.
@@ -404,6 +405,29 @@ export interface Stack {
 }
 
 /**
+ * Two same-site hosts for the app-origin handoff (#3536): the console and the
+ * app origin (`[security.console] app-origin`). Under `example.com`, a
+ * registrable domain, so the browser treats them as one site; `*.localhost`
+ * would not do, as `localhost` is no registry and each host is its own site.
+ */
+export const CONSOLE_HOST = "console.example.com";
+export const APP_HOST = "apps.example.com";
+
+/** Chromium flags resolving the e2e hosts to loopback (no DNS, no hosts file). */
+export const hostResolverArgs = [
+  `--host-resolver-rules=MAP ${CONSOLE_HOST} 127.0.0.1, MAP ${APP_HOST} 127.0.0.1`,
+];
+
+/** Options of {@link startStack}. */
+export interface StackOptions {
+  /**
+   * Serve the console at {@link CONSOLE_HOST} and embedded app UIs from the
+   * separate {@link APP_HOST} origin, instead of one `localhost` origin.
+   */
+  appOrigin?: boolean;
+}
+
+/**
  * Boots the IdP, then a gateway whose console-login redirect URI points at the
  * proxy's public origin, then the proxy. `env` goes to the gateway;
  * `providers` is its `[security] providers` chain.
@@ -411,18 +435,23 @@ export interface Stack {
 export async function startStack(
   env: Record<string, string> = {},
   providers: string[] = ["oidc"],
+  opts: StackOptions = {},
 ): Promise<Stack> {
   const idp = await MockIdp.start();
   const proxyPort = await freePort();
-  const origin = `https://localhost:${proxyPort}`;
-  const toml = `[security]\nproviders = ${JSON.stringify(providers)}\n\n${idp.toml(`${origin}/console/auth/oidc/callback`)}`;
+  const hosts = opts.appOrigin ? [CONSOLE_HOST, APP_HOST] : ["localhost"];
+  const origin = `https://${hosts[0]}:${proxyPort}`;
+  const consoleSection = opts.appOrigin
+    ? `[security.console]\napp-origin = "https://${APP_HOST}:${proxyPort}"\nconsole-origin = "${origin}"\n\n`
+    : "";
+  const toml = `[security]\nproviders = ${JSON.stringify(providers)}\n\n${consoleSection}${idp.toml(`${origin}/console/auth/oidc/callback`)}`;
   // A failed boot must not leak what already started (the IdP, the gateway
   // process and its temp dir): stop it before rethrowing.
   let gateway: Gateway | undefined;
   let proxy: Proxy;
   try {
     gateway = await Gateway.boot(toml, env);
-    proxy = await Proxy.start(gateway.port, proxyPort);
+    proxy = await Proxy.start(gateway.port, proxyPort, hosts);
   } catch (err) {
     await gateway?.stop().catch(() => {});
     await idp.stop().catch(() => {});
