@@ -47115,11 +47115,12 @@ fn buffered_deadline_of(events: &[Event]) -> Option<u64> {
 /// task) may have committed. The same split [`RouteAttempt::from_status`]
 /// makes for routed follow-ups.
 ///
-/// Only 400 (invalid data) and 409 (a duplicate/conflict) qualify — exactly
-/// the statuses the fan-out callers map a rejection to. Any other 4xx is NOT
-/// definite: 408/429 are transient back-pressure (falcon answers 429 when the
-/// submission window or await cap is exhausted) and must stay retryable, and
-/// a 403/404 from a peer is a routing/auth fault, not "invalid data".
+/// Only 400 (invalid data), 403 (the engine's authorization refusal, #4084)
+/// and 409 (a duplicate/conflict) qualify — exactly the statuses the fan-out
+/// callers map a rejection to. Any other 4xx is NOT definite: 408/429 are
+/// transient back-pressure (falcon answers 429 when the submission window or
+/// await cap is exhausted) and must stay retryable, and a 404 from a peer is
+/// a routing fault, not "invalid data".
 fn is_definite_rejection(status: u16) -> bool {
     // 403: the engine's authorization refusal (`AuthorizationRejected`),
     // decided before anything applied (#4084) — never a retryable 503.
