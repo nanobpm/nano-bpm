@@ -12554,6 +12554,251 @@ impl Drop for DirGuard {
     }
 }
 
+/// #4105: a superseded lineage's leader must not reach into a fresh
+/// single-voter lineage. A reclaiming owner forms a fresh group (sole voter,
+/// low term) while the failover incumbent still leads the previous lineage
+/// at a higher term and still lists the owner as its learner. Its
+/// AppendEntries carry a log id from a different lineage at an index the
+/// fresh group has already committed: openraft's `has_log_id` then trips
+/// `Some(log_id) <= committed` (a debug assertion that kills the core; in
+/// release it silently accepts the foreign log), and the higher vote alone
+/// would make the fresh leader step down to a node outside its membership.
+/// The transport's receiving half must refuse it before openraft sees it.
+#[tokio::test]
+async fn sole_voter_refuses_append_entries_from_a_superseded_lineage() {
+    use openraft::raft::AppendEntriesRequest;
+    use openraft::{CommittedLeaderId, LogId, Vote};
+
+    let part = RaftPartition::bootstrap_single(
+        0,
+        0,
+        "http://self".into(),
+        DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
+    )
+    .await
+    .expect("bootstrap single-voter raft");
+    part.propose(deploy_command(), 1_000).await.expect("deploy");
+    let before = part.raft.metrics().borrow().clone();
+    assert_eq!(before.current_leader, Some(0));
+    let own_term = before.vote.leader_id().term;
+    let committed = before.last_applied.expect("committed entries").index;
+
+    // The incumbent of the superseded lineage: node 1 at a higher term.
+    let foreign_term = own_term + 5;
+    let req = AppendEntriesRequest {
+        vote: Vote::new_committed(foreign_term, 1),
+        prev_log_id: Some(LogId::new(
+            CommittedLeaderId::new(foreign_term, 1),
+            committed,
+        )),
+        entries: Vec::new(),
+        leader_commit: Some(LogId::new(
+            CommittedLeaderId::new(foreign_term, 1),
+            committed,
+        )),
+    };
+    let res = crate::raft_net::dispatch(
+        &part.raft,
+        crate::raft_net::RaftRpcRequest::AppendEntries(req),
+    )
+    .await;
+    assert!(
+        res.is_err(),
+        "a sole voter refuses another leader's AppendEntries (got {res:?})"
+    );
+
+    // The fresh lineage is untouched: still led by node 0 at its own term,
+    // and it still commits.
+    part.propose(deploy_command(), 2_000)
+        .await
+        .expect("the fresh lineage still commits");
+    let after = part.raft.metrics().borrow().clone();
+    assert_eq!(after.current_leader, Some(0));
+    assert_eq!(after.vote.leader_id().term, own_term);
+    part.raft.shutdown().await.ok();
+}
+
+/// #4105: an interrupted same-lineage hand-off survives a restart from a
+/// snapshot. The departing leader (node 1) hands the group to node 0
+/// (`change_voters_to([0])`): node 0 commits the joint configuration, which a
+/// snapshot then covers (the log below it is purged, so after a restart the
+/// committed membership comes from snapshot recovery), and appends the final
+/// `[0]` entry but does not see it commit. Node 0 restarts. Its effective
+/// voters are now `[0]` alone, yet the departing leader is a voter of the
+/// committed membership, so the lineage guard must still accept its
+/// AppendEntries and let the hand-off commit. A node outside the committed
+/// membership is still refused.
+#[tokio::test]
+async fn interrupted_hand_off_commits_after_a_restart_from_snapshot() {
+    use openraft::raft::AppendEntriesRequest;
+    use openraft::{CommittedLeaderId, LogId, Membership, Vote};
+
+    use crate::raft_net::{RaftRpcRequest, RaftRpcResponse, dispatch};
+
+    const TERM: u64 = 3;
+    let lid = |index: u64| LogId::new(CommittedLeaderId::new(TERM, 1), index);
+    let nodes: BTreeMap<NodeId, BasicNode> = [0u64, 1, 2]
+        .into_iter()
+        .map(|n| (n, BasicNode::new(format!("http://node-{n}"))))
+        .collect();
+    let membership = |configs: Vec<Vec<NodeId>>| {
+        Membership::new(
+            configs
+                .into_iter()
+                .map(|c| c.into_iter().collect())
+                .collect(),
+            nodes.clone(),
+        )
+    };
+    let entry = |index: u64, payload: EntryPayload<RaftConfig>| Entry::<RaftConfig> {
+        log_id: lid(index),
+        payload,
+    };
+    // Elections are disabled below, so node 0 cannot elect itself and commit
+    // the final entry early.
+    let send = |raft: openraft::Raft<RaftConfig>,
+                sender: NodeId,
+                prev: Option<u64>,
+                entries: Vec<Entry<RaftConfig>>,
+                commit: Option<u64>| async move {
+        let own = raft.metrics().borrow().vote.leader_id().term;
+        let req = AppendEntriesRequest {
+            vote: Vote::new_committed(own.max(TERM) + 1, sender),
+            prev_log_id: prev.map(lid),
+            entries,
+            leader_commit: commit.map(lid),
+        };
+        dispatch(&raft, RaftRpcRequest::AppendEntries(req)).await
+    };
+    let committed_voters = |raft: openraft::Raft<RaftConfig>| async move {
+        raft.with_raft_state(|s| {
+            s.membership_state
+                .committed()
+                .membership()
+                .voter_ids()
+                .collect::<Vec<_>>()
+        })
+        .await
+        .expect("read raft state")
+    };
+    let boot = |dir: std::path::PathBuf| {
+        RaftPartition::bootstrap_member(
+            0,
+            0,
+            DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
+            Arc::new(NullTransport),
+            Some(dir),
+            false,
+        )
+    };
+    let log_dir = unique_log_dir("handoff-restart");
+    // A sole effective voter `[0]` would elect itself at once and commit the
+    // final entry before the assertions; disable elections from construction
+    // for both boots (the test runs on a current-thread runtime).
+    super::partition::TEST_DISABLE_ELECTIONS.with(|f| f.set(true));
+
+    // Boot 1: node 0 follows node 1's group, commits the joint configuration
+    // of the hand-off, snapshots it, and appends the final `[0]` entry
+    // without seeing it commit.
+    {
+        let part = boot(log_dir.clone()).await.expect("boot node 0");
+        let res = send(
+            part.raft.clone(),
+            1,
+            None,
+            vec![
+                entry(0, EntryPayload::Membership(membership(vec![vec![1, 0]]))),
+                entry(1, EntryPayload::Blank),
+                entry(
+                    2,
+                    EntryPayload::Membership(membership(vec![vec![1, 0], vec![0]])),
+                ),
+            ],
+            Some(2),
+        )
+        .await;
+        assert!(
+            matches!(res, Ok(RaftRpcResponse::AppendEntries(ref r)) if r.is_success()),
+            "node 0 follows the group (got {res:?})"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while part.raft.metrics().borrow().last_applied.map(|l| l.index) != Some(2) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "apply the joint config"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        part.raft
+            .trigger()
+            .snapshot()
+            .await
+            .expect("trigger snapshot");
+        while part.raft.metrics().borrow().snapshot.map(|l| l.index) != Some(2) {
+            assert!(std::time::Instant::now() < deadline, "build the snapshot");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        part.raft
+            .trigger()
+            .purge_log(2)
+            .await
+            .expect("trigger purge");
+        while part.raft.metrics().borrow().purged.map(|l| l.index) != Some(2) {
+            assert!(std::time::Instant::now() < deadline, "purge the log");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let res = send(
+            part.raft.clone(),
+            1,
+            Some(2),
+            vec![entry(
+                3,
+                EntryPayload::Membership(membership(vec![vec![0]])),
+            )],
+            Some(2),
+        )
+        .await;
+        assert!(
+            matches!(res, Ok(RaftRpcResponse::AppendEntries(ref r)) if r.is_success()),
+            "node 0 appends the final hand-off entry (got {res:?})"
+        );
+        part.raft.shutdown().await.expect("clean shutdown");
+    }
+
+    // Boot 2: the committed membership is rebuilt from the snapshot, the
+    // effective one from the uncommitted log tail.
+    let part = boot(log_dir.clone()).await.expect("restart node 0");
+    assert_eq!(
+        part.effective_voter_ids().await.expect("effective voters"),
+        vec![0],
+        "the uncommitted final entry is the effective membership"
+    );
+    assert_eq!(
+        committed_voters(part.raft.clone()).await,
+        vec![0, 1],
+        "the snapshot's joint configuration is the committed membership"
+    );
+
+    // A node outside the committed membership is refused.
+    let res = send(part.raft.clone(), 2, Some(3), Vec::new(), Some(3)).await;
+    assert!(res.is_err(), "node 2 leads another lineage (got {res:?})");
+
+    // The departing leader is accepted and the hand-off commits.
+    let res = send(part.raft.clone(), 1, Some(3), Vec::new(), Some(3)).await;
+    assert!(
+        matches!(res, Ok(RaftRpcResponse::AppendEntries(ref r)) if r.is_success()),
+        "the departing leader's AppendEntries is accepted (got {res:?})"
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while committed_voters(part.raft.clone()).await != vec![0] {
+        assert!(std::time::Instant::now() < deadline, "the hand-off commits");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    part.raft.shutdown().await.ok();
+    super::partition::TEST_DISABLE_ELECTIONS.with(|f| f.set(false));
+    let _ = std::fs::remove_dir_all(&log_dir);
+}
+
 /// #3590: a held member refuses every proposal with the retryable
 /// `ProposeError::Leader` (nothing reaches the log), and accepts again
 /// once released.
