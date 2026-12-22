@@ -50,8 +50,9 @@ const JOB_SEARCH_CONCURRENCY: usize = 4;
 
 /// Matches an exact (fully pushed-down) search counts for `totalItems`, over
 /// every shard. Beyond it the total is reported as this lower bound with
-/// `hasMoreTotalItems` (#3880), so a broad search's count costs a bounded
-/// read, not a walk over every job ever created.
+/// `hasMoreTotalItems` (#3880). The cap limits matching rows, not rows
+/// examined: an unseekable filter may still scan non-matching history
+/// (#4111).
 pub(crate) const JOB_TOTAL_COUNT_CAP: u64 = 10_000;
 
 /// Matches the fallback (a sort no index orders) sorts in memory.

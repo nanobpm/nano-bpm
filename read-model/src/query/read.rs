@@ -300,7 +300,9 @@ pub fn count_matching(
 /// than `cap` rows match and `count` is `cap` (a lower bound, as
 /// `hasMoreTotalItems` reports it). Like [`count_matching`] it carries no
 /// `ORDER BY`, so SQLite counts through whichever index filters cheapest
-/// (#3880), and the cap bounds its cost on any history.
+/// (#3880). The cap limits *matching* rows, not rows examined: a filter no
+/// index can seek may still scan non-matching history before reaching the
+/// cap, the same contract as the page read (#4111 tracks bounding that).
 pub fn count_matching_capped(
     conn: &Connection,
     resource: &ResourceDecl,
