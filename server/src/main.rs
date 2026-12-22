@@ -19026,8 +19026,14 @@ impl ServerImpl {
             )));
         };
         // #2704: an instance the caller cannot read is `403`.
-        if let Some(p) = self.instance_read_denied(key).await {
-            return Ok(Resp::Status403_Forbidden(p));
+        match self.instance_read_denied(key).await {
+            Some(crate::read_authz::InstanceReadRefusal::Forbidden(p)) => {
+                return Ok(Resp::Status403_Forbidden(p));
+            }
+            Some(crate::read_authz::InstanceReadRefusal::Unavailable(p)) => {
+                return Ok(Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p));
+            }
+            None => {}
         }
         // Scoped to this instance through the `instance_key` indexes; the
         // filter below is a belt-and-braces guard on the scoped read.
@@ -19063,8 +19069,14 @@ impl ServerImpl {
             )));
         };
         // #2704: an instance the caller cannot read is `403`.
-        if let Some(p) = self.instance_read_denied(key).await {
-            return Ok(Resp::Status403_Forbidden(p));
+        match self.instance_read_denied(key).await {
+            Some(crate::read_authz::InstanceReadRefusal::Forbidden(p)) => {
+                return Ok(Resp::Status403_Forbidden(p));
+            }
+            Some(crate::read_authz::InstanceReadRefusal::Unavailable(p)) => {
+                return Ok(Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p));
+            }
+            None => {}
         }
         let Some(instance) = self.store.process_instance(key) else {
             return Ok(Resp::Status200_TheProcessInstanceSequenceFlowsResult(
@@ -21535,10 +21547,19 @@ impl ServerImpl {
             Resp::Status403_Forbidden(crate::read_authz::ReadFamily::ProcessInstance.forbidden())
         };
         match self.store.variable(key) {
-            Some(v) if !self.instance_readable(&visible, v.instance_key).await => Ok(forbidden()),
-            Some(v) => Ok(Resp::Status200_TheVariableIsSuccessfullyReturned(
-                variable_result(&v),
-            )),
+            Some(v) => match self.instance_readable(&visible, v.instance_key).await {
+                Ok(false) => Ok(forbidden()),
+                Err(e) => Ok(
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
+                        "Peer error",
+                        500,
+                        e,
+                    )),
+                ),
+                Ok(true) => Ok(Resp::Status200_TheVariableIsSuccessfullyReturned(
+                    variable_result(&v),
+                )),
+            },
             None => {
                 if let Some(node) = self.read_route(key) {
                     let (status, body) = self
@@ -21546,17 +21567,21 @@ impl ServerImpl {
                         .await;
                     return Ok(match (status, body) {
                         (200, Some(b)) => match decode_peer_body::<models::VariableResult>(b) {
-                            Ok(r)
-                                if !self
-                                    .instance_readable(
-                                        &visible,
-                                        r.process_instance_key.0.parse().unwrap_or(0),
-                                    )
-                                    .await =>
+                            Ok(r) => match self
+                                .instance_readable(
+                                    &visible,
+                                    r.process_instance_key.0.parse().unwrap_or(0),
+                                )
+                                .await
                             {
-                                forbidden()
-                            }
-                            Ok(r) => Resp::Status200_TheVariableIsSuccessfullyReturned(r),
+                                Ok(true) => Resp::Status200_TheVariableIsSuccessfullyReturned(r),
+                                Ok(false) => forbidden(),
+                                Err(e) => {
+                                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                                        problem("Peer error", 500, e),
+                                    )
+                                }
+                            },
                             Err(e) => {
                                 Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
                                     problem("Peer error", 500, e.to_string()),

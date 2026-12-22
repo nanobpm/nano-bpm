@@ -109,49 +109,92 @@ impl ServerImpl {
     }
 
     /// The BPMN process id of instance `instance_key`: from the local read
-    /// model, else from the peer that holds it.
-    async fn instance_process_id(&self, instance_key: u64) -> Option<String> {
+    /// model, else from the peer that holds it. `Ok(None)` = no such
+    /// instance; `Err` = the owning peer could not answer (not a denial).
+    async fn instance_process_id(&self, instance_key: u64) -> Result<Option<String>, String> {
         if let Some(i) = self.store.process_instance(instance_key) {
-            return Some(i.process_id);
+            return Ok(Some(i.process_id));
         }
-        let node = self.read_route(instance_key)?;
+        let Some(node) = self.read_route(instance_key) else {
+            return Ok(None);
+        };
         let (status, body) = self
             .forward_get(node, crate::falcon::ReadKind::ProcessInstance, instance_key)
             .await;
-        if status != 200 {
-            return None;
-        }
-        body?.get("processDefinitionId")?.as_str().map(String::from)
+        peer_process_id(status, body)
     }
 
     /// Whether `scope` admits the instance `instance_key`. An instance whose
-    /// process cannot be resolved is not readable (fail closed).
-    pub(crate) async fn instance_readable(&self, scope: &ReadScope, instance_key: u64) -> bool {
+    /// process cannot be resolved is not readable (fail closed); a peer
+    /// lookup failure is `Err`, so callers answer it as a server error.
+    pub(crate) async fn instance_readable(
+        &self,
+        scope: &ReadScope,
+        instance_key: u64,
+    ) -> Result<bool, String> {
         if scope.is_all() {
-            return true;
+            return Ok(true);
         }
-        self.instance_process_id(instance_key)
-            .await
-            .is_some_and(|p| scope.admits(&p))
+        Ok(self
+            .instance_process_id(instance_key)
+            .await?
+            .is_some_and(|p| scope.admits(&p)))
+    }
+}
+
+/// Why an instance-keyed read is refused.
+pub(crate) enum InstanceReadRefusal {
+    /// `403`: the caller may not read the instance.
+    Forbidden(models::ProblemDetail),
+    /// `500`: the instance's process could not be resolved (peer failure);
+    /// no data is returned, but it is not reported as a permission denial.
+    Unavailable(models::ProblemDetail),
+}
+
+/// Classify a peer's answer to a process-instance get: `200` with a
+/// process id resolves it, `404` is absence, anything else (or a `200`
+/// without a readable id) is a lookup failure.
+pub(crate) fn peer_process_id(
+    status: u16,
+    body: Option<serde_json::Value>,
+) -> Result<Option<String>, String> {
+    match status {
+        200 => body
+            .as_ref()
+            .and_then(|b| b.get("processDefinitionId"))
+            .and_then(|v| v.as_str())
+            .map(|p| Some(p.to_string()))
+            .ok_or_else(|| "peer returned a process instance without a process id".to_string()),
+        404 => Ok(None),
+        s => Err(format!(
+            "peer lookup of the process instance failed with status {s}"
+        )),
     }
 }
 
 impl ServerImpl {
-    /// `Some(403 problem)` when the request's caller may not read process
+    /// `Some(refusal)` when the request's caller may not read process
     /// instance `instance_key` (enforcement on, and its process is not in
-    /// the caller's `READ_PROCESS_INSTANCE` scope, or cannot be resolved:
-    /// fail closed). `None` = readable. One check shared by every
-    /// instance-keyed read (sequence flows, statistics, call hierarchy), so
-    /// they cannot drift from the instance get.
+    /// the caller's `READ_PROCESS_INSTANCE` scope, or the instance is
+    /// unknown: fail closed), or when its process could not be resolved
+    /// (peer failure: a server error). `None` = readable. One check shared
+    /// by every instance-keyed read (sequence flows, statistics, call
+    /// hierarchy), so they cannot drift from the instance get.
     pub(crate) async fn instance_read_denied(
         &self,
         instance_key: u64,
-    ) -> Option<models::ProblemDetail> {
+    ) -> Option<InstanceReadRefusal> {
         let visible = self.read_scope(ReadFamily::ProcessInstance).await;
-        if self.instance_readable(&visible, instance_key).await {
-            None
-        } else {
-            Some(ReadFamily::ProcessInstance.forbidden())
+        match self.instance_readable(&visible, instance_key).await {
+            Ok(true) => None,
+            Ok(false) => Some(InstanceReadRefusal::Forbidden(
+                ReadFamily::ProcessInstance.forbidden(),
+            )),
+            Err(e) => Some(InstanceReadRefusal::Unavailable(crate::problem(
+                "Peer error",
+                500,
+                e,
+            ))),
         }
     }
 }
@@ -172,4 +215,25 @@ pub(crate) fn user_task_result_visible(
         &task.candidate_users,
         &task.candidate_groups,
     )
+}
+
+#[cfg(test)]
+mod peer_process_id_tests {
+    use super::peer_process_id;
+
+    #[test]
+    fn peer_failure_is_an_error_not_absence() {
+        assert!(peer_process_id(503, None).is_err());
+        assert!(peer_process_id(500, None).is_err());
+        assert!(peer_process_id(200, None).is_err());
+    }
+
+    #[test]
+    fn peer_absence_and_hit_resolve() {
+        assert_eq!(peer_process_id(404, None), Ok(None));
+        assert_eq!(
+            peer_process_id(200, Some(serde_json::json!({"processDefinitionId": "p"}))),
+            Ok(Some("p".to_string()))
+        );
+    }
 }

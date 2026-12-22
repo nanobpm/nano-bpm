@@ -100,7 +100,12 @@ impl ServerImpl {
                         ..readstore::RowPushdown::default()
                     }),
                     Some(body),
-                    |inc| contained.contains(&inc.element_instance_key),
+                    // A migrated subtree can hold incidents of another
+                    // process: hide those as the top-level search does.
+                    |inc| {
+                        contained.contains(&inc.element_instance_key)
+                            && visible.admits(&inc.process_definition_id)
+                    },
                 ),
                 Resp
             ),
@@ -487,8 +492,14 @@ impl ServerImpl {
             )));
         };
         // #2704: an instance the caller cannot read is `403`.
-        if let Some(p) = self.instance_read_denied(key).await {
-            return Ok(Resp::Status403_Forbidden(p));
+        match self.instance_read_denied(key).await {
+            Some(crate::read_authz::InstanceReadRefusal::Forbidden(p)) => {
+                return Ok(Resp::Status403_Forbidden(p));
+            }
+            Some(crate::read_authz::InstanceReadRefusal::Unavailable(p)) => {
+                return Ok(Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p));
+            }
+            None => {}
         }
         let Some(owner) = self.read_route(key) else {
             return Ok(match self.local_instance_statistics(key) {
