@@ -94,8 +94,8 @@ pub(crate) fn read_store_method(query: ReadQuery) -> &'static str {
 ///   count only *genuine* state transitions, never raw event occurrences.
 /// * **Never lose a batch** — `export` must fully apply the batch or return an
 ///   error (so the exporter retries); it must not partially apply and report
-///   success. `exported_position` (the compaction watermark) advances by event
-///   count on the exporter thread only after `export` succeeds, so a silently
+///   success. `exported_position` (the compaction watermark) advances past
+///   the batch on the exporter thread only after `export_at` succeeds, so a silently
 ///   dropped batch is unrecoverable read-model loss.
 /// * **Per-shard order** — events within a shard arrive log-ordered; the sink
 ///   must preserve that order.
@@ -103,7 +103,14 @@ pub trait ProjectionSink: Send + Sync {
     /// Projects a batch of consecutive, log-ordered journal events, returning the
     /// exact in-flight delta and the keys of instances that genuinely reached a
     /// terminal state in this batch. See the trait-level invariants.
-    fn export(&self, events: &[&Event]) -> anyhow::Result<ExportOutcome>;
+    ///
+    /// `base` is the absolute partition journal position before `events[0]`
+    /// (the batch occupies `base + 1 ..= base + events.len()`), or `None` when
+    /// the caller does not know it and the batch continues the sink's cursor.
+    /// A position-keeping sink skips the events at or below its cursor, so a
+    /// re-shipped overlapping prefix is never re-projected at a position that
+    /// is not its own (#3611).
+    fn export_at(&self, base: Option<u64>, events: &[&Event]) -> anyhow::Result<ExportOutcome>;
 
     /// Caps retained terminal instances at `max_keep`, deleting up to
     /// `max_delete` of the oldest beyond the cap (0 = unbounded). Returns the
@@ -206,8 +213,8 @@ pub fn record_store_exporting_phase(
 }
 
 impl ProjectionSink for ReadStore {
-    fn export(&self, events: &[&Event]) -> anyhow::Result<ExportOutcome> {
-        Ok(ReadStore::export(self, events)?)
+    fn export_at(&self, base: Option<u64>, events: &[&Event]) -> anyhow::Result<ExportOutcome> {
+        Ok(ReadStore::export_at(self, base, events)?)
     }
 
     fn prune_terminal(

@@ -664,6 +664,30 @@ impl Engine {
         self.overlay_cluster_variables(Arc::new(merged))
     }
 
+    /// The scope whose binding of `name` the element instance `key` sees:
+    /// the nearest scope on its chain holding `name` locally, else the
+    /// instance (root) scope. Compares *where* a name resolves, not its
+    /// current value (an equal-valued local still shadows, #3611).
+    pub(crate) fn resolving_scope_of(&self, instance_key: Key, key: Key, name: &str) -> Key {
+        let Some(instance) = self.state.instances.get(&instance_key) else {
+            return instance_key;
+        };
+        let scope = self.variable_scope_of(instance, key);
+        if scope == 0 || scope == instance.key {
+            return instance.key;
+        }
+        for s in Self::scope_chain(instance, scope) {
+            if instance
+                .scope_variables
+                .get(&s)
+                .is_some_and(|local| local.contains_key(name))
+            {
+                return s;
+            }
+        }
+        instance.key
+    }
+
     /// The scope chain of `scope_key`, leaf -> ... -> root: the shadowing
     /// order shared by [`Self::visible_variables`] and
     /// [`Self::visible_variables_named`].

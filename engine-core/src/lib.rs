@@ -200,6 +200,7 @@ pub use model::{
 };
 pub use problem::{EngineProblem, ProblemKind};
 pub use read_query::ReadQuery;
+pub use state::staged_output;
 pub use state::{
     compose_key, local_of, partition_of, restore_instance_snapshot, stable_hash,
     subscription_partition, AwaitingAck, BufferedMessage, CarriedRow, ConditionalSubscription,

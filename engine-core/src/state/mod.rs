@@ -10,6 +10,7 @@ pub(crate) mod element_index;
 mod kani_model;
 #[cfg(kani)]
 mod kani_proofs;
+pub use apply::staged_output;
 pub(crate) mod start_dispatch_dedup;
 pub(crate) mod types;
 pub mod usage;

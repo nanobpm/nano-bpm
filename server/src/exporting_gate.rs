@@ -665,7 +665,11 @@ mod tests {
     }
 
     impl ProjectionSink for Recorder {
-        fn export(&self, _events: &[&Event]) -> anyhow::Result<ExportOutcome> {
+        fn export_at(
+            &self,
+            _base: Option<u64>,
+            _events: &[&Event],
+        ) -> anyhow::Result<ExportOutcome> {
             Ok(ExportOutcome {
                 terminal_keys: Vec::new(),
                 inflight_delta: 0,
@@ -723,7 +727,11 @@ mod tests {
     }
 
     impl ProjectionSink for FlakyRead {
-        fn export(&self, _events: &[&Event]) -> anyhow::Result<ExportOutcome> {
+        fn export_at(
+            &self,
+            _base: Option<u64>,
+            _events: &[&Event],
+        ) -> anyhow::Result<ExportOutcome> {
             Ok(ExportOutcome {
                 terminal_keys: Vec::new(),
                 inflight_delta: 0,
@@ -829,7 +837,11 @@ mod tests {
     }
 
     impl ProjectionSink for Async {
-        fn export(&self, _events: &[&Event]) -> anyhow::Result<ExportOutcome> {
+        fn export_at(
+            &self,
+            _base: Option<u64>,
+            _events: &[&Event],
+        ) -> anyhow::Result<ExportOutcome> {
             Ok(ExportOutcome {
                 terminal_keys: Vec::new(),
                 inflight_delta: 0,

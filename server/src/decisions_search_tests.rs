@@ -280,8 +280,8 @@ async fn multi_shard_default_search_keeps_latest_version_per_id() {
         std::sync::Arc::new(readstore::ReadStore::open(None).expect("open")),
         std::sync::Arc::new(readstore::ReadStore::open(None).expect("open")),
     );
-    readstore::ProjectionSink::export(&*fresh_shard, &all).expect("export");
-    readstore::ProjectionSink::export(&*stale_shard, &stale).expect("export");
+    readstore::ProjectionSink::export_at(&*fresh_shard, None, &all).expect("export");
+    readstore::ProjectionSink::export_at(&*stale_shard, None, &stale).expect("export");
     let multi = with_store(readstore::ReadModel::from_shards(vec![
         (0, fresh_shard),
         (1, stale_shard),
@@ -334,7 +334,7 @@ async fn high_bit_keys_match_in_memory_path() {
         .collect();
     let refs: Vec<&Event> = events.iter().collect();
     let shard = std::sync::Arc::new(readstore::ReadStore::open(None).expect("open"));
-    readstore::ProjectionSink::export(&*shard, &refs).expect("export");
+    readstore::ProjectionSink::export_at(&*shard, None, &refs).expect("export");
     let hb = with_store(readstore::ReadModel::from_shards(vec![(0, shard)]));
     let defs_rows = hb.store.decision_definitions();
     let reqs_rows = hb.store.decision_requirements();

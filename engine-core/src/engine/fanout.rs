@@ -14,6 +14,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use super::signal_output_stage::OutputStaging;
 use super::{fanout_budget, Engine, EngineError, Step};
 use crate::event::Event;
 use crate::model::{ElementId, Value};
@@ -133,6 +134,10 @@ impl Engine {
         instance_key: Key,
         element_instance_key: Key,
     ) -> bool {
+        // #3611: an instance with a staged signal output is halted whole.
+        if self.signal_output_staging_halts(instance_key) {
+            return true;
+        }
         if self.state.pending_fanouts.is_empty() {
             return false;
         }
@@ -209,11 +214,40 @@ impl Engine {
                 subscription_key, signal_key, ..
             } if *subscription_key == s.key && *signal_key != 0 && *signal_key != broadcast)
         });
-        own || self.scope_teardown_halts_through_callers(
-            s.instance_key,
-            s.element_instance_key,
-            Some(s.key),
+        // #3611: an instance with a staged signal output takes no other
+        // signal; its staged recipient stays selected by its own broadcast,
+        // which commits it (or waits, cursor kept, for another staging that
+        // halts it).
+        // A recipient whose scope teardown this broadcast started stays
+        // selected too (#3611 review): skipping it would drop the
+        // broadcast's cursor while its teardown still reserves the trigger.
+        // The delivery loop waits on the staging instead.
+        let staging = !self.is_own_staged_recipient(s.key, broadcast)
+            && !self.is_own_teardown_recipient(s.key, broadcast)
+            && self.signal_output_staging_halts(s.instance_key);
+        own || staging
+            || self.scope_teardown_halts_through_callers(
+                s.instance_key,
+                s.element_instance_key,
+                Some(s.key),
+            )
+    }
+
+    /// Whether subscription `subscription_key` has a scope teardown pending
+    /// that broadcast `signal_key` started (its reserved trigger).
+    fn is_own_teardown_recipient(&self, subscription_key: Key, signal_key: Key) -> bool {
+        matches!(
+            self.state.pending_fanouts.get(&subscription_key),
+            Some(state::FanoutContinuation::ScopeTeardown { subscription_key: sub, signal_key: sig, .. })
+                if *sub == subscription_key && *sig == signal_key
         )
+    }
+
+    fn signal_recipient_instance(&self, subscription_key: Key) -> Option<Key> {
+        self.state
+            .signal_subscriptions
+            .get(&subscription_key)
+            .map(|s| s.instance_key)
     }
 
     /// Whether `instance_key` has any scope teardown pending (#3559): in the
@@ -228,15 +262,16 @@ impl Engine {
                     if *ik == instance_key
             )
         });
-        own || self
-            .state
-            .instances
-            .get(&instance_key)
-            .and_then(|i| {
-                i.parent_process_instance_key
-                    .zip(i.parent_element_instance_key)
-            })
-            .is_some_and(|(pik, peik)| self.scope_teardown_halts(pik, peik))
+        own || self.signal_output_staging_halts(instance_key)
+            || self
+                .state
+                .instances
+                .get(&instance_key)
+                .and_then(|i| {
+                    i.parent_process_instance_key
+                        .zip(i.parent_element_instance_key)
+                })
+                .is_some_and(|(pik, peik)| self.scope_teardown_halts(pik, peik))
     }
 
     /// Whether element instance `element_instance_key` of `instance_key`
@@ -285,7 +320,7 @@ impl Engine {
     /// `ModifyInstance` already return for a terminating instance.
     pub(super) fn pending_cancel_rejection(&self, command: &crate::Command) -> Option<EngineError> {
         use crate::Command as C;
-        if self.state.pending_fanouts.is_empty() {
+        if self.state.pending_fanouts.is_empty() && self.state.staged_signal_outputs.is_empty() {
             return None;
         }
         let job = |job_key: &Key| {
@@ -634,6 +669,9 @@ impl Engine {
         let Some(mut pending) = self.pending_signal_delivery.take() else {
             return;
         };
+        // #3611: a staged output whose recipient closed (or whose instance
+        // a cancel now owns) meanwhile is dropped.
+        self.clear_orphaned_signal_outputs(log, pending.signal_key, false);
         let measured = log.get(pending.measured_upto..).unwrap_or_default();
         pending.spent = pending.spent.saturating_add(journal_bytes(measured));
         pending.measured_upto = log.len();
@@ -657,6 +695,23 @@ impl Engine {
             let Some(subscription_key) = self.next_signal_candidate(&pending) else {
                 return self.finish_pending_signal_chunk(log, &pending, None);
             };
+            // #3611 review: this broadcast's own teardown recipient whose
+            // instance another broadcast's staging halts waits for that
+            // commit, cursor kept, rather than being skipped and dropped.
+            if self.is_own_teardown_recipient(subscription_key, pending.signal_key)
+                && !self.is_own_staged_recipient(subscription_key, pending.signal_key)
+                && self
+                    .signal_recipient_instance(subscription_key)
+                    .is_some_and(|ik| self.signal_output_staging_halts(ik))
+            {
+                let next = Some(
+                    pending
+                        .last_taken
+                        .or(pending.scan_from)
+                        .unwrap_or_else(|| subscription_key.saturating_sub(1)),
+                );
+                return self.finish_pending_signal_chunk(log, &pending, next);
+            }
             if self.fanout_teardown_continuations {
                 // #3049: an interrupting recipient whose call-activity
                 // descendants' teardown does not fit is retried later, first
@@ -788,6 +843,17 @@ impl Engine {
                     return self.finish_pending_signal_chunk(log, &pending, next);
                 }
             }
+            // #3611: a recipient whose output writes alone exceed the
+            // budget stages them chunk by chunk first, then commits them.
+            if let OutputStaging::Wait = self.stage_signal_output(log, &pending, subscription_key) {
+                let next = Some(
+                    pending
+                        .last_taken
+                        .or(pending.scan_from)
+                        .unwrap_or_else(|| subscription_key.saturating_sub(1)),
+                );
+                return self.finish_pending_signal_chunk(log, &pending, next);
+            }
             pending.remaining -= 1;
             pending.last_taken = Some(subscription_key);
             let from = log.len();
@@ -842,6 +908,11 @@ impl Engine {
         pending: &PendingSignalDelivery,
         next: Option<Key>,
     ) {
+        // #3611: a broadcast that ends leaves no staging of its own behind
+        // (a recipient it skipped could otherwise stay halted forever).
+        if next.is_none() {
+            self.clear_orphaned_signal_outputs(log, pending.signal_key, true);
+        }
         self.finish_signal_chunk(
             log,
             pending.signal_key,
@@ -2059,7 +2130,7 @@ impl Engine {
 
     /// The live call-activity descendants of `instance_key`, deepest first
     /// (every descendant of an instance precedes it).
-    fn cancel_descendants(&self, instance_key: Key) -> Vec<Key> {
+    pub(super) fn cancel_descendants(&self, instance_key: Key) -> Vec<Key> {
         let mut order: Vec<Key> = Vec::new();
         let mut seen: BTreeSet<Key> = BTreeSet::new();
         seen.insert(instance_key);
@@ -2677,9 +2748,9 @@ pub(super) fn earliest_first_within(mut items: Vec<(u64, Key)>, limit: usize) ->
 /// outcome is journaled as its recipients' events plus the continuation.
 #[derive(Clone, Debug)]
 pub(super) struct PendingSignalDelivery {
-    signal_key: Key,
+    pub(super) signal_key: Key,
     signal_name: String,
-    variables: BTreeMap<String, Value>,
+    pub(super) variables: BTreeMap<String, Value>,
     watermark: Key,
     /// The chunk's starting cursor (exclusive; `None`: from the first key).
     scan_from: Option<Key>,
@@ -2688,11 +2759,11 @@ pub(super) struct PendingSignalDelivery {
     /// The last subscription key taken (delivered or skipped).
     last_taken: Option<Key>,
     /// Recipients whose delivery emitted anything.
-    delivered: usize,
+    pub(super) delivered: usize,
     /// How much of the command's log `spent` covers.
-    measured_upto: usize,
+    pub(super) measured_upto: usize,
     /// The measured journal bytes of `log[..measured_upto]`.
-    spent: u64,
+    pub(super) spent: u64,
     claimed_gateways: BTreeSet<(Key, Key)>,
 }
 
@@ -2735,6 +2806,21 @@ pub(crate) fn journal_bytes(events: &[Event]) -> u64 {
         total
     };
     let _ = events;
+    total
+}
+
+/// The JSON bytes of a staged signal-output token (0 without the `serde`
+/// feature, like [`journal_bytes`]; an unserializable token fails closed at
+/// the whole budget). One function with a gated block, not a
+/// `not(feature)` twin: the clippy matrix lints only the `serde` build.
+pub(crate) fn staged_token_bytes(token: &crate::state::staged_output::StagedToken) -> u64 {
+    let total = 0u64;
+    #[cfg(feature = "serde")]
+    let total = {
+        let mut sink = CountingSink(total);
+        serde_json::to_writer(&mut sink, token).map_or(u64::MAX, |()| sink.0)
+    };
+    let _ = token;
     total
 }
 

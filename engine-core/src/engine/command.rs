@@ -455,6 +455,8 @@ impl Engine {
         self.torn_down_scopes.clear();
         self.esp_start_payloads.clear();
         self.boundary_payloads.clear();
+        self.preapplied_signal_outputs.clear();
+        self.committed_signal_outputs.clear();
         self.gateway_trigger_payloads.clear();
         self.pending_timer_fires.clear();
         self.pending_signal_delivery = None;
@@ -8050,6 +8052,22 @@ impl Engine {
         {
             self.cleanup_agent_instances(log, *instance_key);
         }
+        // #3611: the variable records a staged-output commit applies (its
+        // own generation only), decoded once for the effects below.
+        let committed = match &event {
+            Event::SignalOutputCommitted {
+                subscription_key,
+                signal_key,
+                ..
+            } => self
+                .state
+                .staged_signal_outputs
+                .get(subscription_key)
+                .filter(|s| s.signal_key == *signal_key)
+                .and_then(|s| state::staged_output::decode(&s.tokens))
+                .map(|records| (*subscription_key, records)),
+            _ => None,
+        };
         if self.track_dirty_vars {
             match &event {
                 Event::ProcessInstanceCreated { instance_key, .. }
@@ -8063,6 +8081,17 @@ impl Engine {
                 // cannot resurrect it on recovery. Ordering is deliberate — this
                 // wins over any dirty mark from the same command's earlier
                 // `VariablesUpdated` (e.g. job-output merge then completion).
+                // #3611: a commit applies its staged root writes here.
+                Event::SignalOutputCommitted { instance_key, .. }
+                    if committed.as_ref().is_some_and(|(_, records)| {
+                        records
+                            .iter()
+                            .any(|r| matches!(r, Event::VariablesUpdated { .. }))
+                    }) =>
+                {
+                    self.dirty_vars.insert(*instance_key);
+                    self.forgotten_vars.remove(instance_key);
+                }
                 Event::ProcessInstanceCompleted { instance_key }
                 | Event::ProcessInstanceTerminated { instance_key } => {
                     self.dirty_vars.remove(instance_key);
@@ -8070,6 +8099,10 @@ impl Engine {
                 }
                 _ => {}
             }
+        }
+        if let Some((subscription_key, records)) = committed {
+            self.committed_signal_outputs
+                .insert(subscription_key, records);
         }
         let ended = event.terminal_instance_key();
         self.note_drain_candidate(&event, resolution.as_ref().map(|r| r.1));
