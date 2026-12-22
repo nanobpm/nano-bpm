@@ -12,7 +12,7 @@ test("factory entrance links to working product pages and the real demo", () => 
   assert.ok(!home.includes("/demo/?delivery=1"));
   const lab = home.split('<div id="delivery">')[1].split('</astro-island>')[0];
   assert.doesNotMatch(lab, /Live BPMN|View this run|Dispatch graph|class="plan"/);
-  assert.match(lab, /Publish a video[\s\S]*Nano Agent Graph Engine[\s\S]*Deliver a software project[\s\S]*Nano Workforce/);
+  assert.match(lab, /Build your own agent workflows[\s\S]*Try it: Publish a video[\s\S]*Nano Agent Graph Engine[\s\S]*Automate software delivery[\s\S]*Try it: Deliver a software project[\s\S]*Nano Workforce/);
   assert.ok(
     site("built-with-nano/index.html").includes("/built-with-nano/pipeline/"),
   );

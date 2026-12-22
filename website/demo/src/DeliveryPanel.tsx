@@ -53,13 +53,15 @@ export function ProjectLab() {
   return <div className="delivery chooser">
     <h2>What would you like to do?</h2>
     <button className="project" onClick={() => select('publish-video')}>
-      <b>Publish a video →</b>
-      Turn a recording into a YouTube draft. Choose a thumbnail and review it before upload.
+      <b>Build your own agent workflows</b>
+      Use your local coding agent to orchestrate repeatable processes involving agents, local LLMs, scripts and human decisions.
+      <strong>Try it: Publish a video →</strong>
       <small>Nano Agent Graph Engine</small>
     </button>
     <button className="project" onClick={() => select('ship')}>
-      <b>Deliver a software project →</b>
-      Investigate a bug, dispatch a plan and watch agents coordinate two releases.
+      <b>Automate software delivery</b>
+      Scale from one machine to a fleet of autonomous coding agents. Deliver across the software development lifecycle, with human intervention when needed.
+      <strong>Try it: Deliver a software project →</strong>
       <small>Nano Workforce</small>
     </button>
     <small>Interactive demos · Real process engine, simulated agents and external services.</small>
