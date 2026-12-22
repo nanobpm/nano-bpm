@@ -43,6 +43,7 @@ pub(crate) mod equal_write;
 mod event_gateway_trigger;
 mod event_subprocess;
 pub mod exporting_phase;
+pub mod exporting_record;
 mod expression;
 mod fanout;
 mod fanout_budget;
@@ -122,8 +123,9 @@ pub use memory::{
     PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION,
     PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION,
     PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION, PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION,
-    PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION, PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION,
-    SNAPSHOT_FORMAT_VERSION,
+    PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION,
+    PRE_SCOPE_TEARDOWN_STAGES_SNAPSHOT_FORMAT_VERSION,
+    PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION, SNAPSHOT_FORMAT_VERSION,
 };
 use resolve::rearm_repetitions;
 pub use step_budget::{BudgetScope, MAX_ACTIVATIONS_PER_COMMAND};
@@ -515,6 +517,14 @@ pub struct Engine {
     /// enables it per command only once every replica applies it alike.
     /// Host-set, never persisted.
     fanout_teardown_continuations: bool,
+    /// Whether a same-instance scope teardown stages its containers'
+    /// `ElementTerminating` announcements within the fan-out byte budget
+    /// (#3698) instead of journaling them all in the starting command (the
+    /// previous release's emission). On by default; a replicated host sets
+    /// it per command from the entry's leader-decided mark, so an unmarked
+    /// entry keeps the previous emission on every replica. Host-set, never
+    /// persisted.
+    scope_teardown_stages: bool,
     /// Whether the next command runs the #632 ad-hoc tool-boundary semantics
     /// (`CLUSTER_VERSION` 8): an interrupting boundary on a tool takes over
     /// the tool's execution path (releasing the tool and re-driving the

@@ -1698,6 +1698,12 @@ fn build_event_witnesses() -> Vec<Event> {
             partition: 0,
             key: 41,
         },
+        // #3698: the staged scope-teardown replay fence, written once per
+        // partition by the first teardown recorded under the staged semantics.
+        Event::ScopeTeardownStaged {
+            partition: 0,
+            key: 41,
+        },
         // #3597: the enforcement-policy downgrade fence, written once per
         // partition by the Raft leader's fence command or inline on a single
         // node; the executed corpus never enables the policy.

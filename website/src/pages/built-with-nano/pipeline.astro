@@ -1,0 +1,15 @@
+---
+import Site from '../../layouts/Site.astro';
+import { repo, chart, trace, intro, actions } from '../../../factory.mjs';
+
+---
+<Site title="Built with Nano — Repairing the pipeline monitor" factory>
+<section class="spread"><Fragment set:html={intro('Built with Nano / Field notes','A missing minute.',
+    'An operator spotted a stale sample. Workforce handled implementation through merge. A separate nano-coder session monitored publication and performed the approved deployment. Explore each step in the record.',
+    actions('#measurements','Inspect the data',`${repo}/pull/1721`,'Open the pull request'))} /><Fragment set:html={trace()} /></section>
+  <section id="measurements" class="spread"><div><h2>Count the minutes, not the restarts.</h2>
+    <p>We counted distinct minutes with an observation in the pipeline history. The upgrade to 0.313.0 happened around 14:22 UTC. We excluded that mixed window from the comparison.</p>
+    <p>At 14:46 UTC the latest sample was 25 seconds old. The collector reported no skipped ticks. One complete window shows the immediate result, not a long-term reliability guarantee.</p>
+    <a href="/workforce/">Explore Nano Workforce →</a></div><Fragment set:html={chart()} /></section>
+
+</Site>

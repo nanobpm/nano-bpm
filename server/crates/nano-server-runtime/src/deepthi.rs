@@ -70,6 +70,12 @@ pub struct ActorStats {
     /// Depth of the `Low` (creation) queue (mirrors the create-admission gate's
     /// backlog signal).
     pub lo_depth: AtomicUsize,
+    /// Queue wait (ms) of the most recently dequeued `High` job: the observed
+    /// latency of the completion lane, read by the inbound-command admission
+    /// gate (#4020, [`crate::command_admission`]).
+    pub hi_last_wait_ms: AtomicU64,
+    /// Queue wait (ms) of the most recently dequeued `Low` job.
+    pub lo_last_wait_ms: AtomicU64,
     /// [`mono_ms`] at which the currently-running job started, or `0` when the
     /// thread is idle (parked in `pop`). A sampler computes the in-progress job's
     /// elapsed time as `mono_ms() - job_start_mono_ms`; an unbounded climb is the
@@ -100,6 +106,8 @@ impl ActorStats {
             jobs: AtomicU64::new(0),
             hi_depth: AtomicUsize::new(0),
             lo_depth: AtomicUsize::new(0),
+            hi_last_wait_ms: AtomicU64::new(0),
+            lo_last_wait_ms: AtomicU64::new(0),
             job_start_mono_ms: AtomicU64::new(0),
             alive: AtomicBool::new(true),
             busy_nanos: AtomicU64::new(0),
@@ -117,6 +125,18 @@ impl ActorStats {
             mono_ms().saturating_sub(start)
         }
     }
+}
+
+/// Outcome of [`DeepthiHandle::try_with_admitted`] (#4020).
+#[derive(Debug, PartialEq, Eq)]
+pub enum Admitted<R> {
+    /// The command ran on the engine thread.
+    Ran(R),
+    /// Rejected by bounded admission or shed past its queue deadline: never
+    /// ran, safe to retry.
+    Overloaded,
+    /// The engine actor is dead and can never answer.
+    Dead,
 }
 
 /// Scheduling priority for a queued [`Job`].
@@ -158,8 +178,10 @@ struct Mailbox {
 }
 
 struct MailboxInner {
-    hi: VecDeque<Job>,
-    lo: VecDeque<Job>,
+    /// Queued jobs with the [`Instant`] they were enqueued, so the consumer
+    /// can publish each lane's observed queue wait (#4020).
+    hi: VecDeque<(Instant, Job)>,
+    lo: VecDeque<(Instant, Job)>,
     /// Live [`DeepthiHandle`] count. When it hits zero with both queues drained,
     /// the consumer loop exits (mirrors an mpsc channel disconnect).
     producers: usize,
@@ -191,24 +213,53 @@ impl Mailbox {
     /// caller terminates instead of hanging. Closure and enqueue are decided
     /// under the same mutex as the drain, so no ordering can strand a job.
     fn push(&self, priority: Priority, job: Job) {
+        let _ = self.push_gated(priority, job, None);
+    }
+
+    /// [`push`](Self::push), but when `admission` is set the #4020 admission
+    /// check runs under the SAME mutex as the enqueue, so concurrent producers
+    /// cannot all observe a depth below the cap and then all append. Returns
+    /// `false` (job dropped unqueued) when admission refuses it.
+    fn push_gated(
+        &self,
+        priority: Priority,
+        job: Job,
+        admission: Option<crate::command_admission::CommandAdmission>,
+    ) -> bool {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(policy) = admission {
+            let (depth, last_wait) = match priority {
+                Priority::High => (g.hi.len(), &self.stats.hi_last_wait_ms),
+                Priority::Low => (g.lo.len(), &self.stats.lo_last_wait_ms),
+            };
+            if !crate::command_admission::admit_on_enqueue(
+                depth,
+                last_wait.load(Ordering::Relaxed),
+                policy,
+            ) {
+                drop(g);
+                drop(job);
+                return false;
+            }
+        }
         if g.closed {
             drop(g);
             drop(job);
-            return;
+            return true;
         }
         match priority {
             Priority::High => {
-                g.hi.push_back(job);
+                g.hi.push_back((Instant::now(), job));
                 self.stats.hi_depth.store(g.hi.len(), Ordering::Relaxed);
             }
             Priority::Low => {
-                g.lo.push_back(job);
+                g.lo.push_back((Instant::now(), job));
                 self.stats.lo_depth.store(g.lo.len(), Ordering::Relaxed);
             }
         }
         drop(g);
         self.signal.notify_one();
+        true
     }
 
     /// Blocks until a job is available, returning High-priority work first.
@@ -219,12 +270,18 @@ impl Mailbox {
     fn pop(&self) -> Option<(Job, Priority)> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if let Some(job) = g.hi.pop_front() {
+            if let Some((queued, job)) = g.hi.pop_front() {
                 self.stats.hi_depth.store(g.hi.len(), Ordering::Relaxed);
+                self.stats
+                    .hi_last_wait_ms
+                    .store(queued.elapsed().as_millis() as u64, Ordering::Relaxed);
                 return Some((job, Priority::High));
             }
-            if let Some(job) = g.lo.pop_front() {
+            if let Some((queued, job)) = g.lo.pop_front() {
                 self.stats.lo_depth.store(g.lo.len(), Ordering::Relaxed);
+                self.stats
+                    .lo_last_wait_ms
+                    .store(queued.elapsed().as_millis() as u64, Ordering::Relaxed);
                 return Some((job, Priority::Low));
             }
             if g.producers == 0 {
@@ -653,8 +710,27 @@ impl DeepthiHandle {
         F: FnOnce(&mut Journal) -> R + Send + 'static,
         R: Send + 'static,
     {
+        self.try_with_priority_gated(priority, None, f)
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// [`try_with_priority`](Self::try_with_priority) with an optional
+    /// admission check performed atomically with the enqueue (#4020).
+    /// `Err(())` = refused by admission (never queued, never ran).
+    async fn try_with_priority_gated<R, F>(
+        &self,
+        priority: Priority,
+        admission: Option<crate::command_admission::CommandAdmission>,
+        f: F,
+    ) -> Result<Option<R>, ()>
+    where
+        F: FnOnce(&mut Journal) -> R + Send + 'static,
+        R: Send + 'static,
+    {
         if !self.is_alive() {
-            return None;
+            return Ok(None);
         }
         let (reply_tx, reply_rx) = oneshot::channel();
         // #2700: the job runs on the engine thread, not this task, so carry
@@ -670,11 +746,13 @@ impl DeepthiHandle {
                 crate::journal::Commit::detaching(move || drop(undelivered));
             }
         });
-        self.mb.push(priority, job);
+        if !self.mb.push_gated(priority, job, admission) {
+            return Err(());
+        }
         // `Err` means the sender was dropped without answering: the actor is
         // dead and its `AliveGuard` drained the queue (the panic hook already
         // captured the cause).
-        DetachingReply(reply_rx).recv().await.ok()
+        Ok(DetachingReply(reply_rx).recv().await.ok())
     }
 
     /// Like [`with`](DeepthiHandle::with) but at [`Priority::Low`] — the engine
@@ -725,6 +803,61 @@ impl DeepthiHandle {
             .recv()
             .await
             .expect("engine thread answered")
+    }
+
+    /// The bounded-admission run of a client command (#4020): like
+    /// [`try_with`](Self::try_with), but under the [`crate::command_admission`]
+    /// policy. The command is rejected at once, without queueing, when the
+    /// `High` lane is already slower than the wait budget (or at the depth
+    /// cap); and it is dropped unexecuted when its queue `deadline` passed
+    /// before the engine reached it. Either rejection is
+    /// [`Admitted::Overloaded`]: the command never ran, so a retry is safe.
+    /// The deadline is stamped at enqueue by
+    /// [`crate::command_admission::enqueue_deadline`]: engine-generated work
+    /// (outside a client `ingress`) is never shed.
+    pub async fn try_with_admitted<R, F>(&self, f: F) -> Admitted<R>
+    where
+        F: FnOnce(&mut Journal) -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        self.try_with_admitted_under(crate::command_admission::CommandAdmission::get(), f)
+            .await
+    }
+
+    /// [`try_with_admitted`](Self::try_with_admitted) under an explicit
+    /// admission `policy`.
+    pub async fn try_with_admitted_under<R, F>(
+        &self,
+        policy: crate::command_admission::CommandAdmission,
+        f: F,
+    ) -> Admitted<R>
+    where
+        F: FnOnce(&mut Journal) -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        use crate::command_admission::{deadline_passed, enqueue_deadline_under};
+        // Admission is gated on the client-work marker, NOT on a deadline
+        // existing: a zero wait budget disables shedding but must keep the
+        // independently configured hard depth cap (#4020 review).
+        let client = nano_server_storage::caller_scope::is_client_command();
+        let deadline = enqueue_deadline_under(policy, Instant::now());
+        let outcome = self
+            .try_with_priority_gated(Priority::High, client.then_some(policy), move |journal| {
+                if deadline_passed(deadline, Instant::now()) {
+                    None
+                } else {
+                    Some(f(journal))
+                }
+            })
+            .await;
+        let Ok(outcome) = outcome else {
+            return Admitted::Overloaded;
+        };
+        match outcome {
+            Some(Some(r)) => Admitted::Ran(r),
+            Some(None) => Admitted::Overloaded,
+            None => Admitted::Dead,
+        }
     }
 
     /// Enqueues `f` to run on the engine thread (at [`Priority::High`]) without
@@ -872,6 +1005,128 @@ mod tests {
 
     use super::*;
     use crate::journal::Journal;
+
+    /// #4020: drives client commands into a saturated actor (each command
+    /// takes `SERVICE`) far faster than it drains, and returns every
+    /// command's answer latency plus how many ran. `admitted` selects the
+    /// bounded-admission path; otherwise the plain unbounded `try_with`.
+    async fn saturated_drain(admitted: bool) -> (Vec<Duration>, usize) {
+        const SERVICE: Duration = Duration::from_millis(10);
+        const COMMANDS: usize = 120;
+        let h = DeepthiHandle::spawn(Journal::in_memory_partition(1), 1, None);
+        let mut waiters = Vec::new();
+        for _ in 0..COMMANDS {
+            let h = h.clone();
+            waiters.push(tokio::spawn(nano_server_storage::caller_scope::ingress(
+                None,
+                async move {
+                    let sent = Instant::now();
+                    let ran = if admitted {
+                        matches!(
+                            h.try_with_admitted_under(
+                                crate::command_admission::CommandAdmission {
+                                    max_wait_ms: 100,
+                                    max_depth: 0,
+                                },
+                                |_| std::thread::sleep(SERVICE),
+                            )
+                            .await,
+                            Admitted::Ran(())
+                        )
+                    } else {
+                        h.try_with(|_| std::thread::sleep(SERVICE)).await.is_some()
+                    };
+                    (sent.elapsed(), ran)
+                },
+            )));
+        }
+        let mut latencies = Vec::new();
+        let mut ran = 0;
+        for w in waiters {
+            let (latency, r) = w.await.expect("waiter");
+            latencies.push(latency);
+            ran += usize::from(r);
+        }
+        latencies.sort();
+        (latencies, ran)
+    }
+
+    fn p99(latencies: &[Duration]) -> Duration {
+        latencies[(latencies.len() * 99 / 100).min(latencies.len() - 1)]
+    }
+
+    /// #4020 red/green: under a drain the engine cannot keep up with, the
+    /// unbounded queue answers its tail long past any client deadline (every
+    /// command eventually runs, late: "outcome unknown" at the worker). The
+    /// bounded-admission path answers every command within the wait budget
+    /// plus one service time, and the excess gets a retryable rejection
+    /// instead of a late success.
+    #[test]
+    fn bounded_admission_bounds_the_queue_wait_of_a_saturated_drain() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .expect("rt");
+        let (unbounded, ran) = rt.block_on(saturated_drain(false));
+        assert_eq!(ran, 120, "the unbounded queue runs everything");
+        assert!(
+            p99(&unbounded) > Duration::from_millis(600),
+            "the defect: an unbounded queue answers its tail late ({:?})",
+            p99(&unbounded)
+        );
+        let (bounded, ran) = rt.block_on(saturated_drain(true));
+        assert!(
+            p99(&bounded) < Duration::from_millis(400),
+            "queue wait is bounded under saturation (p99 {:?})",
+            p99(&bounded)
+        );
+        assert!(ran > 0, "admitted work still runs");
+        assert!(ran < 120, "the excess is rejected, not run late");
+    }
+
+    /// #4020 review: with the wait budget OFF (`0`) the hard depth cap still
+    /// applies to client work, and the cap is enforced atomically with the
+    /// enqueue: concurrent client submits against a blocked actor with cap 1
+    /// queue exactly one, the rest are refused unqueued.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn depth_cap_holds_with_zero_wait_budget_under_concurrency() {
+        let h = DeepthiHandle::spawn(Journal::in_memory_partition(1), 1, None);
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+        h.spawn_job(move |_| {
+            let _ = gate_rx.recv();
+        });
+        let stats = Arc::clone(h.stats());
+        wait_until(|| stats.hi_depth.load(Ordering::Relaxed) == 0);
+        let policy = crate::command_admission::CommandAdmission {
+            max_wait_ms: 0,
+            max_depth: 1,
+        };
+        let mut waiters = Vec::new();
+        for _ in 0..16 {
+            let h = h.clone();
+            waiters.push(tokio::spawn(nano_server_storage::caller_scope::ingress(
+                None,
+                async move { h.try_with_admitted_under(policy, |_| ()).await },
+            )));
+        }
+        // Deterministic sync, no sleep: the actor is gated, so exactly one
+        // submit can be admitted and stay pending; every other submit must
+        // have RETURNED (refused) before we check the depth. Waiting for all
+        // 15 to finish means no producer can still be racing the cap.
+        wait_until(|| waiters.iter().filter(|w| w.is_finished()).count() == 15);
+        assert_eq!(stats.hi_depth.load(Ordering::Relaxed), 1, "cap exceeded");
+        gate_tx.send(()).expect("release");
+        let mut ran = 0;
+        for w in waiters {
+            match w.await.expect("waiter") {
+                Admitted::Ran(()) => ran += 1,
+                Admitted::Overloaded => {}
+                Admitted::Dead => panic!("actor died"),
+            }
+        }
+        assert_eq!(ran, 1, "exactly the one admitted command ran");
+    }
 
     /// #2275 review: a poisoned lifecycle refuses members bound BEFORE and
     /// AFTER the poisoning; a foreign guard poisons nothing.

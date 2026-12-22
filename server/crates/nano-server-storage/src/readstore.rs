@@ -183,14 +183,17 @@ pub trait ProjectionSink: Send + Sync {
         Ok((nanobpmn_engine_core::ExportingPhase::Exporting, None))
     }
 
-    /// Records that the exporter entered `phase` (#3276), setting or lifting
-    /// the compaction hold per [`nanobpmn_engine_core::next_exporting_hold`].
-    /// A no-op for a sink that keeps no watermark.
+    /// Records that the exporter entered `phase`, set by request `revision`
+    /// (#3276, #3971), setting or lifting the compaction hold per
+    /// [`nanobpmn_engine_core::record_exporting_phase`]: a change older than
+    /// the recorded one is ignored. A no-op for a sink that keeps no
+    /// watermark.
     fn record_exporting_phase(
         &self,
         phase: nanobpmn_engine_core::ExportingPhase,
+        revision: u64,
     ) -> anyhow::Result<()> {
-        let _ = phase;
+        let _ = (phase, revision);
         Ok(())
     }
 }
@@ -200,11 +203,12 @@ pub trait ProjectionSink: Send + Sync {
 pub fn record_store_exporting_phase(
     store: &ReadStore,
     phase: nanobpmn_engine_core::ExportingPhase,
+    revision: u64,
 ) -> anyhow::Result<()> {
     // One transaction under the store's write lock (#3430): the hold is
     // installed atomically with the cursor read it is computed from, so an ack
     // plus a compaction cannot slip between them.
-    store.record_exporting_phase_at_cursor(phase)?;
+    store.record_exporting_phase_at_cursor(phase, revision)?;
     Ok(())
 }
 
@@ -243,8 +247,9 @@ impl ProjectionSink for ReadStore {
     fn record_exporting_phase(
         &self,
         phase: nanobpmn_engine_core::ExportingPhase,
+        revision: u64,
     ) -> anyhow::Result<()> {
-        record_store_exporting_phase(self, phase)
+        record_store_exporting_phase(self, phase, revision)
     }
 
     fn boot_redelivered(&self) {
@@ -372,7 +377,7 @@ pub struct ReadModel {
     /// projection sink before its exporter thread starts.
     boot_redelivery: std::sync::Mutex<BTreeMap<u64, Vec<Event>>>,
     /// Per-partition phase changes to apply inside the staged boot tail
-    /// (#3430 review): `(offset into the tail, phase)`, in offset order. See
+    /// (#3430 review): `(offset into the tail, phase, revision)`, in offset order. See
     /// [`crate::seglog::restore_pending_reseeds_before_tail`].
     boot_phases: std::sync::Mutex<BTreeMap<u64, BootPhases>>,
     /// ADR 0072 (#3620): the definition projection of a shard-less OBSERVER,
@@ -434,19 +439,20 @@ impl ExportSignals {
 pub fn boot_holds_suffix(
     recorded: nanobpmn_engine_core::ExportingPhase,
     tail: &[Event],
-    phases: &[(usize, nanobpmn_engine_core::ExportingPhase)],
+    phases: &[(usize, nanobpmn_engine_core::ExportingPhase, u64)],
 ) -> bool {
     use nanobpmn_engine_core::ExportingPhase::Paused;
     recorded == Paused
-        || phases.iter().any(|(_, p)| *p == Paused)
+        || phases.iter().any(|(_, p, _)| *p == Paused)
         || tail
             .iter()
             .any(|e| matches!(e, Event::ExportingPhaseSet { phase: Paused, .. }))
 }
 
 /// Phase changes no boot-tail event carries, each applied just before the
-/// tail event at its offset (#3430 review), in offset order.
-pub type BootPhases = Vec<(usize, nanobpmn_engine_core::ExportingPhase)>;
+/// tail event at its offset (#3430 review), in offset order, with the request
+/// revision that set it (#3971).
+pub type BootPhases = Vec<(usize, nanobpmn_engine_core::ExportingPhase, u64)>;
 
 /// Fetches the rows for a page's keys on the connection that selected them.
 pub type RowFetchFn<'a, T> = dyn Fn(&rusqlite::Connection, &[i64]) -> Result<Vec<T>, nanobpmn_read_model::query::ReadModelError>
@@ -2069,7 +2075,7 @@ mod tests {
             &[]
         ));
         assert!(boot_holds_suffix(P::Exporting, &[pause(P::Paused)], &[]));
-        assert!(boot_holds_suffix(P::Exporting, &[], &[(0, P::Paused)]));
+        assert!(boot_holds_suffix(P::Exporting, &[], &[(0, P::Paused, 1)]));
     }
 
     #[test]
@@ -2426,7 +2432,7 @@ mod tests {
         {
             let s = ReadStore::open(Some(&path)).expect("open");
             s.advance_exported(4).expect("advance");
-            record_store_exporting_phase(&s, ExportingPhase::Paused).expect("pause");
+            record_store_exporting_phase(&s, ExportingPhase::Paused, 1).expect("pause");
         }
         {
             let s = ReadStore::open(Some(&path)).expect("reopen");
@@ -2436,7 +2442,7 @@ mod tests {
                 exporting_compaction_watermark(s.exported_position() as u64, s.exporting_state().1),
                 4
             );
-            record_store_exporting_phase(&s, ExportingPhase::Exporting).expect("resume");
+            record_store_exporting_phase(&s, ExportingPhase::Exporting, 2).expect("resume");
         }
         let s = ReadStore::open(Some(&path)).expect("reopen");
         assert_eq!(s.exporting_state(), (ExportingPhase::Exporting, None));

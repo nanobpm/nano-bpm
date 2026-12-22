@@ -478,7 +478,7 @@ fn latch_selects_the_current_snapshot_format() {
     );
     assert_eq!(
         engine.state().snapshot_format_version(),
-        crate::SNAPSHOT_FORMAT_VERSION
+        crate::PRE_SCOPE_TEARDOWN_STAGES_SNAPSHOT_FORMAT_VERSION
     );
 }
 

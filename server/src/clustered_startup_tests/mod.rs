@@ -2,6 +2,7 @@ use super::*;
 
 mod correlation_authz_rf3;
 mod deferred_history_failover_rf3;
+mod exporting_pause_rf3;
 mod exporting_replica_rf3;
 mod instance_less_forward_rf3;
 mod legacy_member_gates_rf3;
@@ -18947,8 +18948,9 @@ async fn rf3_mixed_version_cutover_gates_replicated_lenience() {
     // staged deployment install, the #2404 start-dispatch
     // acknowledgement protocol, the #2660 sticky fan-out bounds
     // latch, the #2906 ad-hoc script tools latch, the #3049 fan-out
-    // teardown continuations latch and the boundary canceling-listeners
-    // latch, so all are required too.
+    // teardown continuations latch, the boundary canceling-listeners
+    // latch and the #3698 scope-teardown stages latch, so all are
+    // required too.
     assert_eq!(
         n0.required_cluster_features().await,
         Some(vec![
@@ -18962,6 +18964,7 @@ async fn rf3_mixed_version_cutover_gates_replicated_lenience() {
             nano_falcon_protocol::cluster_join::FEATURE_ADHOC_SCRIPT_TOOLS,
             nano_falcon_protocol::cluster_join::FEATURE_FANOUT_TEARDOWN_CONTINUATIONS,
             nano_falcon_protocol::cluster_join::FEATURE_BOUNDARY_CANCELING_LISTENERS,
+            nano_falcon_protocol::cluster_join::FEATURE_SCOPE_TEARDOWN_STAGES,
         ])
     );
     assert!(

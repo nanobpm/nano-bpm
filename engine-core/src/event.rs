@@ -2495,6 +2495,17 @@ pub enum Event {
     /// so its replay rejects it as `UnknownVariant` (fail closed) instead.
     /// Latches `State::fanout_teardown_latched`; no other state change.
     FanoutTeardownForced { partition: u64, key: Key },
+    /// The replay fence of staged scope-teardown announcements (#3698):
+    /// written once per partition, before the first scope teardown recorded
+    /// under the staged semantics. A staged teardown may record only a
+    /// prefix of its containers as `announced` and keeps the rest in
+    /// announcement-stage records keyed apart from the subscription, which
+    /// a pre-#3698 build would misread on journal replay (it runs a stage as
+    /// a teardown chunk and never announces the outstanding containers).
+    /// This variant is unknown to such a build, so its replay rejects it as
+    /// `UnknownVariant` (fail closed) instead. Latches
+    /// `State::scope_teardown_staged`; no other state change.
+    ScopeTeardownStaged { partition: u64, key: Key },
     /// The authorization enforcement-policy downgrade fence (#3597): written
     /// once per partition when the partition moves to the #3455 policy stamp
     /// and snapshot format, i.e. once every voter reads them (Raft: the
@@ -3684,6 +3695,7 @@ impl Event {
             | Event::FanoutContinuationRecorded { .. }
             | Event::FanoutContinuationCleared { .. }
             | Event::FanoutTeardownForced { .. }
+            | Event::ScopeTeardownStaged { .. }
             | Event::EnforcementPolicyFenced { .. } => None,
         }
     }
@@ -3976,6 +3988,7 @@ impl Event {
             | Event::FanoutContinuationRecorded { partition, .. }
             | Event::FanoutContinuationCleared { partition, .. }
             | Event::FanoutTeardownForced { partition, .. }
+            | Event::ScopeTeardownStaged { partition, .. }
             | Event::EnforcementPolicyFenced { partition } => *partition,
             // Emitted on the source partition, whose own minted `delivery_key`
             // proves it: `instance_key` is `0` when a suspended definition

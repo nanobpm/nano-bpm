@@ -200,6 +200,7 @@ impl Engine {
             fanout_byte_budget_ceiling: u64::MAX,
             fanout_byte_budget: super::fanout::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND,
             fanout_teardown_continuations: false,
+            scope_teardown_stages: true,
             adhoc_tool_boundaries: true,
             adhoc_script_tools: true,
             deployment_reused_definition: true,
@@ -1670,8 +1671,25 @@ impl Engine {
 /// distributions; this matters most after the version-fenced log entries were
 /// compacted away, when only the snapshot remains. Writing v14 makes such a
 /// build refuse the snapshot as `FormatMismatch` and fall back to replay,
-/// which fails closed.
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 14;
+/// which fails closed. A partition that also staged a scope teardown writes
+/// version `15`: see [`PRE_SCOPE_TEARDOWN_STAGES_SNAPSHOT_FORMAT_VERSION`].
+///
+/// Version `15` is written once the partition recorded a scope teardown under
+/// the staged announcement semantics (`State::scope_teardown_staged`, #3698),
+/// whatever other latch is set. Its pending continuations may then hold a
+/// partial `announced` prefix and announcement-stage records, which a
+/// pre-#3698 build would misread (running a stage as a teardown chunk and
+/// never announcing the outstanding containers). Writing v15 makes such a
+/// build refuse the snapshot as `FormatMismatch` and fall back to replay,
+/// which rejects the journaled [`crate::Event::ScopeTeardownStaged`] as
+/// `UnknownVariant` (fail closed).
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 15;
+
+/// The snapshot format version written once the state depends on revisioned
+/// configuration distribution (#3606), whatever older latch is set, but no
+/// scope teardown was ever staged (#3698): the newest format a pre-#3698
+/// build reads. See [`SNAPSHOT_FORMAT_VERSION`].
+pub const PRE_SCOPE_TEARDOWN_STAGES_SNAPSHOT_FORMAT_VERSION: u32 = 14;
 
 /// The snapshot format version written once the partition has recorded the
 /// `boundary-canceling-listeners-v1` latch (#3464), whatever older latch is
@@ -1745,7 +1763,9 @@ pub const PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION: u32 = 5;
 pub const PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION: u32 = 6;
 
 /// The snapshot format version to WRITE for a snapshot whose state has the
-/// given one-way latches: [`SNAPSHOT_FORMAT_VERSION`] once a revisioned
+/// given one-way latches: [`SNAPSHOT_FORMAT_VERSION`] once a scope teardown
+/// was ever staged (#3698), else
+/// [`PRE_SCOPE_TEARDOWN_STAGES_SNAPSHOT_FORMAT_VERSION`] once a revisioned
 /// configuration write was ever applied (#3606), else
 /// [`PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION`] once the
 /// `boundary-canceling-listeners-v1` latch is recorded (#3464), else
@@ -1780,9 +1800,12 @@ pub const fn snapshot_format_version(
     boundary_canceling_listeners_latched: bool,
     enforcement_policy_fenced: bool,
     config_distribution_latched: bool,
+    scope_teardown_staged: bool,
 ) -> u32 {
-    if config_distribution_latched {
+    if scope_teardown_staged {
         SNAPSHOT_FORMAT_VERSION
+    } else if config_distribution_latched {
+        PRE_SCOPE_TEARDOWN_STAGES_SNAPSHOT_FORMAT_VERSION
     } else if boundary_canceling_listeners_latched {
         PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION
     } else if enforcement_policy_fenced {
@@ -1819,6 +1842,7 @@ impl State {
             self.boundary_canceling_listeners_latched,
             self.enforcement_policy_fenced,
             self.config_distribution_required(),
+            self.scope_teardown_staged,
         )
     }
 

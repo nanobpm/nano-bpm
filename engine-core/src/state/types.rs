@@ -2703,6 +2703,14 @@ pub enum FanoutContinuation {
         /// command that clears it) every termination site skips the
         /// duplicate TERMINATING of these keys. Empty for a record written
         /// before the field existed.
+        ///
+        /// Staged within the byte budget (#3698): a record whose
+        /// `subscription_key` differs from its own key is an announcement
+        /// stage of the teardown keyed by that subscription. It carries only
+        /// the containers one later command announced (or the calls one
+        /// registration announced), runs no chunk and is cleared with its
+        /// teardown, so no single record or command grows with the number
+        /// of containers.
         #[cfg_attr(feature = "serde", serde(default))]
         announced: Vec<Key>,
     },
@@ -4158,6 +4166,20 @@ pub struct State {
         serde(default, skip_serializing_if = "std::ops::Not::not")
     )]
     pub fanout_teardown_fenced: bool,
+    /// Whether this partition's journal carries an
+    /// [`crate::Event::ScopeTeardownStaged`] replay fence (#3698): a scope
+    /// teardown was recorded under the staged announcement semantics, so
+    /// pending continuations may hold a partial `announced` prefix or
+    /// announcement-stage records a pre-#3698 reader would misread. Never
+    /// cleared. A snapshot of a latched state is written at
+    /// [`crate::SNAPSHOT_FORMAT_VERSION`] 15, which such a reader refuses,
+    /// and the host re-derives the `scope-teardown-stages-v1` peer
+    /// requirement from it. Additive.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub scope_teardown_staged: bool,
     /// Whether this partition's journal carries an
     /// [`crate::Event::EnforcementPolicyFenced`] downgrade fence (#3597):
     /// the one-way switch from the pre-#3455 policy stamp and snapshot

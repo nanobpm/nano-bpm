@@ -137,8 +137,9 @@ pub use engine::{
     PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION,
     PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION,
     PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION, PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION,
-    PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION, PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION,
-    SNAPSHOT_FORMAT_VERSION,
+    PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION,
+    PRE_SCOPE_TEARDOWN_STAGES_SNAPSHOT_FORMAT_VERSION,
+    PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION, SNAPSHOT_FORMAT_VERSION,
 };
 pub use global_listeners::{
     GlobalListenerSource, GlobalTaskListener, GlobalTaskListenerEventType, GlobalTaskListenerState,
@@ -150,6 +151,10 @@ pub use engine::exporting_phase::{
     aggregate as aggregate_exporting_phases, applies as exporting_phase_applies,
     compaction_watermark as exporting_compaction_watermark, next_hold as next_exporting_hold,
     AggregatedExportingPhase, ExportingPhase,
+};
+pub use engine::exporting_record::{
+    adopt_engine_revision as adopt_exporting_engine_revision, finish_reseeds,
+    record_phase as record_exporting_phase, FinishRoute, PhaseRecord, RecordedPhase, ReseedFinish,
 };
 pub use engine::install_stage::{
     InstallFragment, InstallStage, MAX_ATOMIC_FRAME_BYTES, MAX_STAGED_INSTALL_BYTES,

@@ -863,8 +863,9 @@ impl ProjectionSink for RemoteSink {
     fn record_exporting_phase(
         &self,
         phase: nanobpmn_engine_core::ExportingPhase,
+        revision: u64,
     ) -> anyhow::Result<()> {
-        crate::readstore::record_store_exporting_phase(&self.watermark, phase)
+        crate::readstore::record_store_exporting_phase(&self.watermark, phase, revision)
     }
 
     fn acknowledged_watermark(&self) -> Option<u64> {
@@ -989,8 +990,9 @@ impl ProjectionSink for TeeSink {
     fn record_exporting_phase(
         &self,
         phase: nanobpmn_engine_core::ExportingPhase,
+        revision: u64,
     ) -> anyhow::Result<()> {
-        self.local.record_exporting_phase(phase)
+        self.local.record_exporting_phase(phase, revision)
     }
 
     fn boot_redelivered(&self) {

@@ -25,6 +25,7 @@ Each change that needs operator action has its own page under
 file. Add a new page there and link it here, newest first.
 
 - [`activateJobs` no longer returns `jobs[].leaseToken` (#3230)](upgrading/activate-jobs-lease-token.md)
+- [Cluster version 20: staged scope-teardown announcements (#3698)](upgrading/cluster-version-20.md)
 - [Cluster version 19: ordered configuration distribution (#3606)](upgrading/cluster-version-19.md)
 - [Cluster version 18: canceling listeners before an interrupting timer boundary (#3464)](upgrading/cluster-version-18.md)
 - [Cluster version 17: authorization enforcement policy stamp (#3455, #3597)](upgrading/cluster-version-17.md)

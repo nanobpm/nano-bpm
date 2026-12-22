@@ -46,10 +46,11 @@ use nano_server_storage::journal::ExportBatch;
 use nano_server_storage::readstore::{ExportSignals, ProjectionSink};
 use nanobpmn_engine_core::{Event, ExportingPhase};
 
-/// The last exporting-phase change carried by `events`, if any.
-pub(crate) fn phase_change(events: &[Event]) -> Option<ExportingPhase> {
+/// The last exporting-phase change carried by `events`, if any, with the
+/// request revision that set it (#3971).
+pub(crate) fn phase_change(events: &[Event]) -> Option<(ExportingPhase, u64)> {
     events.iter().rev().find_map(|e| match e {
-        Event::ExportingPhaseSet { phase, .. } => Some(*phase),
+        Event::ExportingPhaseSet { phase, revision } => Some((*phase, *revision)),
         _ => None,
     })
 }
@@ -71,8 +72,13 @@ fn pause_revision(events: &[Event]) -> Option<u64> {
 /// leader's snapshot skips the log entries that set the phase, so the adopted
 /// state is the only place it can learn of a pause or resume; missing it would
 /// hold a paused shard forever, or keep exporting past a pause.
-pub(crate) fn batch_phase_change(batch: &ExportBatch) -> Option<ExportingPhase> {
-    phase_change(&batch.events).or_else(|| batch.adopted_state.as_ref().map(|s| s.exporting_phase))
+pub(crate) fn batch_phase_change(batch: &ExportBatch) -> Option<(ExportingPhase, u64)> {
+    phase_change(&batch.events).or_else(|| {
+        batch
+            .adopted_state
+            .as_ref()
+            .map(|s| (s.exporting_phase, s.exporting_revision))
+    })
 }
 
 /// Encoded (JSON) size of `events`, measured without allocating.
@@ -309,11 +315,13 @@ impl ExportingGate {
         self.paused
     }
 
-    fn record(sink: &dyn ProjectionSink, phase: ExportingPhase) {
+    fn record(sink: &dyn ProjectionSink, phase: ExportingPhase, revision: u64) {
         // Retried like an export: a lost hold record would let compaction
-        // outrun a pause, and a lost lift would keep compaction held.
+        // outrun a pause, and a lost lift would keep compaction held. The
+        // sink ignores a change older than the one it recorded (#3971), so
+        // a replayed resume cannot lift a newer pause's hold.
         let mut attempt = 0u64;
-        while let Err(e) = sink.record_exporting_phase(phase) {
+        while let Err(e) = sink.record_exporting_phase(phase, revision) {
             attempt += 1;
             if attempt == 1 || attempt.is_multiple_of(64) {
                 tracing::warn!(
@@ -342,7 +350,7 @@ impl ExportingGate {
     pub(crate) fn boot_with_phases(
         &mut self,
         tail: Vec<Event>,
-        phases: &[(usize, ExportingPhase)],
+        phases: &[(usize, ExportingPhase, u64)],
         sink: &dyn ProjectionSink,
     ) -> Vec<Event> {
         // Fast path: nothing to hold or record, so hand the tail back as is
@@ -358,11 +366,11 @@ impl ExportingGate {
         let mut now = Vec::new();
         let mut next = 0usize;
         for (i, event) in tail.into_iter().enumerate() {
-            while let Some(&(at, phase)) = phases.get(next) {
+            while let Some(&(at, phase, revision)) = phases.get(next) {
                 if at > i {
                     break;
                 }
-                self.boot_phase(phase, &mut now, sink);
+                self.boot_phase(phase, revision, &mut now, sink);
                 next += 1;
             }
             let change = match &event {
@@ -381,11 +389,11 @@ impl ExportingGate {
                 if phase == ExportingPhase::Paused {
                     self.pause_revision = revision;
                 }
-                self.boot_phase(phase, &mut now, sink);
+                self.boot_phase(phase, revision, &mut now, sink);
             }
         }
-        for &(_, phase) in phases.get(next..).unwrap_or(&[]) {
-            self.boot_phase(phase, &mut now, sink);
+        for &(_, phase, revision) in phases.get(next..).unwrap_or(&[]) {
+            self.boot_phase(phase, revision, &mut now, sink);
         }
         now
     }
@@ -394,10 +402,11 @@ impl ExportingGate {
     fn boot_phase(
         &mut self,
         phase: ExportingPhase,
+        revision: u64,
         now: &mut Vec<Event>,
         sink: &dyn ProjectionSink,
     ) {
-        Self::record(sink, phase);
+        Self::record(sink, phase, revision);
         let paused = phase == ExportingPhase::Paused;
         if self.paused && !paused {
             now.append(&mut self.held_boot);
@@ -416,10 +425,10 @@ impl ExportingGate {
         } else {
             self.push_ready(GateItem::Batch(batch));
         }
-        let Some(phase) = change else {
+        let Some((phase, phase_revision)) = change else {
             return;
         };
-        Self::record(sink, phase);
+        Self::record(sink, phase, phase_revision);
         let paused = phase == ExportingPhase::Paused;
         if paused {
             self.pause_revision = revision.unwrap_or(self.pause_revision);
@@ -666,7 +675,11 @@ mod tests {
                 inflight_delta: 0,
             })
         }
-        fn record_exporting_phase(&self, phase: ExportingPhase) -> anyhow::Result<()> {
+        fn record_exporting_phase(
+            &self,
+            phase: ExportingPhase,
+            _revision: u64,
+        ) -> anyhow::Result<()> {
             self.phases
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -890,7 +903,7 @@ mod tests {
             phase: ExportingPhase::Paused,
             revision: 3,
         }];
-        let _ = gate.boot_with_phases(tail, &[(1, ExportingPhase::Paused)], &sink);
+        let _ = gate.boot_with_phases(tail, &[(1, ExportingPhase::Paused, 0)], &sink);
         gate.seed_pause_revision(11);
         assert!(recv_all(&mut gate, &sink, vec![]).is_empty());
         assert_eq!(signals.paused_ack(), 11);
@@ -1156,7 +1169,7 @@ mod tests {
         };
         let now = gate.boot_with_phases(
             vec![marker(1), paused, marker(2)],
-            &[(2, ExportingPhase::Exporting)],
+            &[(2, ExportingPhase::Exporting, 0)],
             &sink,
         );
         assert_eq!(
@@ -1174,7 +1187,7 @@ mod tests {
         };
         let now = gate.boot_with_phases(
             vec![marker(1), resumed, marker(2)],
-            &[(2, ExportingPhase::Paused)],
+            &[(2, ExportingPhase::Paused, 0)],
             &sink,
         );
         assert_eq!(now.len(), 2, "events past the adopted pause are held");
@@ -1187,7 +1200,7 @@ mod tests {
         // A fence at (or past) the tail's end applies after the whole tail.
         let sink = Recorder::default();
         let mut gate = ExportingGate::new(&sink);
-        let now = gate.boot_with_phases(vec![marker(1)], &[(5, ExportingPhase::Paused)], &sink);
+        let now = gate.boot_with_phases(vec![marker(1)], &[(5, ExportingPhase::Paused, 0)], &sink);
         assert_eq!(now.len(), 1);
         assert!(gate.is_paused());
     }

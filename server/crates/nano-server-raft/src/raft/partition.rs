@@ -1,0 +1,1259 @@
+//! A hosted Raft partition.
+
+use super::*;
+
+/// How a member bootstrap treats the partition's divergence marker (#1691).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum BootGate {
+    /// Every normal boot: a marked partition is refused
+    /// ([`DivergedBootRefused`]) and its engine fenced.
+    RefuseDiverged,
+    /// [`RaftPartition::bootstrap_recovery_receiver`] (#1701): the caller has
+    /// verified the marker and fenced the engine; the member boots
+    /// recovery-only and accepts nothing but the leader's snapshot.
+    RecoveryOnly,
+    /// As [`RefuseDiverged`](Self::RefuseDiverged), with outbound replication
+    /// held until released (#2241, [`RaftPartition::bootstrap_member_held`]).
+    RefuseDivergedHeld,
+}
+
+/// A Raft-managed partition: the openraft instance plus handles to its stores.
+pub struct RaftPartition {
+    pub raft: openraft::Raft<RaftConfig>,
+    pub node_id: NodeId,
+    pub partition_id: u64,
+    batcher: Batcher,
+    /// Live (non-purged) log byte footprint, published by the durable log store.
+    /// `0` for the volatile `MemLogStore` (in-memory/test deployments), which the
+    /// compaction governor simply never byte-triggers. Read by the governor to
+    /// decide byte-based snapshots — see [`snapshot_bytes_threshold`].
+    log_bytes: Arc<AtomicI64>,
+    /// Cumulative bytes this member (as leader) has streamed to each replication
+    /// target during an `InstallSnapshot`. Shared with the partition's
+    /// [`PartitionNetwork`]. Read by the hand-off catch-up loop
+    /// ([`snapshot_bytes_sent`](Self::snapshot_bytes_sent)) to extend the deadline
+    /// while a snapshot install is actively transferring.
+    snapshot_progress: Arc<SnapshotSendProgress>,
+    /// The engine actor this member's state machine drives, and the lifecycle
+    /// epoch it was bound to (#1473). [`retire`](Self::retire) takes that
+    /// engine's lifecycle lock EXCLUSIVE, which retires the epoch and drains
+    /// every in-flight apply / snapshot build / install of this member.
+    sm_engine: DeepthiHandle,
+    sm_epoch: u64,
+    /// This member's snapshot directory (durable under the log dir, or a fresh
+    /// per-boot temp dir for a volatile-log member). Retired with the member.
+    sm_snapshot_dir: PathBuf,
+    /// Whether this member's snapshot directory is VOLATILE (a per-boot temp dir
+    /// under [`RAFT_SNAPSHOT_DIR_PREFIX`], because the member has no durable log
+    /// dir). Only a volatile dir is reclaimed on retire; a durable recovery
+    /// directory is never touched.
+    sm_volatile_snap: bool,
+    /// Stops this member's orphan propose tasks on retire / drop (#1574
+    /// review), breaking the drainer ⇄ journal ownership cycle.
+    orphan_stop: OrphanProposeStop,
+    /// The orphan watcher + drainer task handles (#1574 review), kept so tests
+    /// can assert they exit on shutdown.
+    #[cfg_attr(not(test), allow(dead_code))]
+    orphan_tasks: [tokio::task::JoinHandle<()>; 2],
+    /// This member's recent chain digests and divergence latch (#1664),
+    /// shared with its state machine and batcher.
+    digest: DigestLedger,
+    /// Shared with the state machine: whether this member is still a
+    /// recovery-only receiver waiting for the leader's snapshot (#1701).
+    recovering: Arc<AtomicBool>,
+    /// The highest leader commit index this member has been told of, plus one
+    /// (`0` = none yet), recorded from inbound AppendEntries (#3723).
+    leader_commit_seen: AtomicU64,
+    /// Latched once this member has applied through a leader-confirmed commit
+    /// position (#3723): its live set is then authoritative.
+    caught_up_with_leader: AtomicBool,
+    /// Outbound replication gate shared with this member's
+    /// [`PartitionNetwork`] (#2241): while `false` the member sends no RPC.
+    outbound_open: Arc<AtomicBool>,
+    /// Count of snapshots this member's state machine BUILT and published as
+    /// current (#2241): lets [`compact_to_applied`](Self::compact_to_applied)
+    /// wait for a fresh capture, not just a snapshot index an older (possibly
+    /// stale) snapshot already covers.
+    published_builds: Arc<AtomicU64>,
+}
+
+impl RaftPartition {
+    /// Test hook: the orphan-proposer task handles.
+    #[cfg(test)]
+    pub(crate) fn orphan_tasks_mut(&mut self) -> &mut [tokio::task::JoinHandle<()>; 2] {
+        &mut self.orphan_tasks
+    }
+
+    /// Test hook: the count of published snapshot builds.
+    #[cfg(test)]
+    pub(crate) fn published_build_count(&self) -> u64 {
+        self.published_builds.load(Ordering::SeqCst)
+    }
+
+    /// Boots a single-voter (RF=1) Raft group for `partition_id` on `node_id`,
+    /// backed by `engine`, and initializes it so it elects itself leader. The
+    /// returned partition is ready to accept [`propose`](Self::propose).
+    pub async fn bootstrap_single(
+        node_id: NodeId,
+        partition_id: u64,
+        addr: String,
+        engine: DeepthiHandle,
+    ) -> anyhow::Result<Self> {
+        // RF=1 single voter: the brisk cadence lets the self-election complete
+        // promptly (no peers means no real heartbeating), and the shared config
+        // also carries the (jittered) snapshot policy so a solo replica compacts
+        // its log on the same env-tunable cadence as a group member.
+        let log_store = MemLogStore::default();
+        let stamp_engine = engine.clone();
+        let engine_for_orphans = engine.clone();
+        let journal_durable_dir = journal_durable_dir(&engine).await;
+        let snapshot_dir = PartitionStateMachine::temp_snapshot_dir(partition_id);
+        // The divergence gate runs BEFORE the fallible state-machine
+        // construction below: a snapshot-setup failure must not abort the boot
+        // before a known-diverged journal is fenced (#1691).
+        refuse_diverged_boot_before_setup(
+            &engine,
+            journal_durable_dir.as_deref(),
+            &snapshot_dir,
+            partition_id,
+        )
+        .await?;
+        // Config validation is fallible too, so it also runs after the gate.
+        let config = Arc::new(raft_config(partition_id).validate()?);
+        let state_machine = Arc::new(PartitionStateMachine::new(
+            engine,
+            partition_id,
+            snapshot_dir,
+            journal_durable_dir,
+            0,
+            false,
+            Arc::new(AtomicU64::new(u64::MAX)),
+        )?);
+        // Volatile log, but the engine journal may be durable: the same
+        // boot-time divergence gate as every other constructor (#1691).
+        state_machine.refuse_diverged_boot().await?;
+        let (sm_engine, sm_epoch, sm_snapshot_dir) = state_machine.retirement_handles();
+        let digest = state_machine.digest_ledger();
+        let recovering_flag = state_machine.recovering_flag();
+        let snapshot_progress = Arc::new(SnapshotSendProgress::default());
+        let transport: Arc<dyn RaftTransport> = Arc::new(NullTransport);
+        let outbound_open = Arc::new(AtomicBool::new(true));
+        let published_builds = state_machine.published_builds();
+        let network = PartitionNetwork::with_outbound_gate(
+            transport.clone(),
+            partition_id,
+            snapshot_progress.clone(),
+            outbound_open.clone(),
+        );
+        let raft = openraft::Raft::new(node_id, config, network, log_store, state_machine).await?;
+
+        let mut members = BTreeMap::new();
+        members.insert(node_id, BasicNode::new(addr));
+        raft.initialize(members).await?;
+
+        let batcher = Batcher::spawn(raft.clone(), stamp_engine, digest.clone(), transport);
+        let (orphan_stop, orphan_watcher, orphan_drainer) =
+            wire_orphan_propose(&raft, &batcher, &engine_for_orphans, sm_epoch);
+        Ok(Self {
+            raft,
+            node_id,
+            partition_id,
+            batcher,
+            log_bytes: Arc::new(AtomicI64::new(0)),
+            snapshot_progress,
+            sm_engine,
+            sm_epoch,
+            sm_snapshot_dir,
+            // A single in-memory voter anchors its snapshots in a temp dir.
+            sm_volatile_snap: true,
+            orphan_stop,
+            orphan_tasks: [orphan_watcher, orphan_drainer],
+            digest,
+            recovering: recovering_flag,
+            leader_commit_seen: AtomicU64::new(0),
+            caught_up_with_leader: AtomicBool::new(false),
+            outbound_open,
+            published_builds,
+        })
+    }
+
+    /// Boots a single-voter (RF=1) Raft group whose **log is crash-durable**,
+    /// stored under `log_dir` (milestone B). Unlike [`bootstrap_single`], the
+    /// replicated log survives a restart: reopening the same `log_dir` replays the
+    /// durable entries back through the (volatile) state machine to reconstruct
+    /// engine state. `initialize` is skipped when the log already exists, so this
+    /// is the same call for a first boot and a recovery boot.
+    pub async fn bootstrap_single_durable(
+        node_id: NodeId,
+        partition_id: u64,
+        addr: String,
+        engine: DeepthiHandle,
+        log_dir: impl AsRef<std::path::Path>,
+    ) -> anyhow::Result<Self> {
+        let log_dir = log_dir.as_ref().to_path_buf();
+        let snapshot_dir = snapshot_dir_of(&log_dir);
+        let journal_durable_dir = journal_durable_dir(&engine).await;
+        // The divergence gate runs BEFORE the fallible log-store open and
+        // state-machine construction below: a setup failure must not abort the
+        // boot before a known-diverged journal is fenced (#1691).
+        refuse_diverged_boot_before_setup(
+            &engine,
+            journal_durable_dir.as_deref(),
+            &snapshot_dir,
+            partition_id,
+        )
+        .await?;
+        // Config validation is fallible too, so it also runs after the gate.
+        let config = Arc::new(raft_config(partition_id).validate()?);
+        let log_store = crate::raft_logstore::RaftLogStore::open(&log_dir)?;
+        refuse_unreplicable_retained_log(&log_store)?;
+        let log_bytes = log_store.bytes_handle();
+        let stamp_engine = engine.clone();
+        let engine_for_orphans = engine.clone();
+        let state_machine = Arc::new(PartitionStateMachine::new(
+            engine,
+            partition_id,
+            snapshot_dir,
+            journal_durable_dir,
+            node_id,
+            false,
+            Arc::new(AtomicU64::new(u64::MAX)),
+        )?);
+        let (sm_engine, sm_epoch, sm_snapshot_dir) = state_machine.retirement_handles();
+        let digest = state_machine.digest_ledger();
+        let recovering_flag = state_machine.recovering_flag();
+        // A durable journal-backed engine already holds every entry its journal
+        // recorded: boot from the newer of journal and snapshot so openraft
+        // re-applies neither's entries (#1405).
+        state_machine.restore_newest_boot_state().await?;
+        let snapshot_progress = Arc::new(SnapshotSendProgress::default());
+        let transport: Arc<dyn RaftTransport> = Arc::new(NullTransport);
+        let outbound_open = Arc::new(AtomicBool::new(true));
+        let published_builds = state_machine.published_builds();
+        let network = PartitionNetwork::with_outbound_gate(
+            transport.clone(),
+            partition_id,
+            snapshot_progress.clone(),
+            outbound_open.clone(),
+        );
+        let raft = openraft::Raft::new(node_id, config, network, log_store, state_machine).await?;
+
+        // A fresh log needs the one-shot membership bootstrap; a recovered log
+        // already carries it, so initializing again would be an error.
+        if !raft.is_initialized().await? {
+            let mut members = BTreeMap::new();
+            members.insert(node_id, BasicNode::new(addr));
+            raft.initialize(members).await?;
+        }
+
+        let batcher = Batcher::spawn(raft.clone(), stamp_engine, digest.clone(), transport);
+        let (orphan_stop, orphan_watcher, orphan_drainer) =
+            wire_orphan_propose(&raft, &batcher, &engine_for_orphans, sm_epoch);
+        Ok(Self {
+            raft,
+            node_id,
+            partition_id,
+            batcher,
+            log_bytes,
+            snapshot_progress,
+            sm_engine,
+            sm_epoch,
+            sm_snapshot_dir,
+            // Snapshots anchor next to the durable log — never reclaimed on retire.
+            sm_volatile_snap: false,
+            orphan_stop,
+            orphan_tasks: [orphan_watcher, orphan_drainer],
+            digest,
+            recovering: recovering_flag,
+            leader_commit_seen: AtomicU64::new(0),
+            caught_up_with_leader: AtomicBool::new(false),
+            outbound_open,
+            published_builds,
+        })
+    }
+
+    /// Boots one **voter** of a multi-node Raft group (RF>1, milestone C) over a
+    /// shared [`RaftTransport`], without initializing membership. The caller boots
+    /// every member, registers their handles with the transport, then calls
+    /// [`initialize`](Self::initialize) once on a single member to form the group.
+    /// Splitting construction from initialization is required because a voter must
+    /// be able to *receive* AppendEntries/Vote before the group is formed.
+    ///
+    /// `log_dir` selects the log store: `Some(dir)` uses the crash-durable
+    /// file-backed [`RaftLogStore`](crate::raft_logstore::RaftLogStore) (one
+    /// directory per partition replica), so a voter — leader *or* follower —
+    /// recovers its replicated log after a restart instead of losing everything
+    /// it had replicated. `None` falls back to the volatile [`MemLogStore`], used
+    /// by in-memory deployments and tests. Either way the log is compacted by
+    /// snapshots (see [`raft_config`]'s `snapshot_policy`), so it does not grow
+    /// without bound.
+    pub async fn bootstrap_member(
+        node_id: NodeId,
+        partition_id: u64,
+        engine: DeepthiHandle,
+        transport: Arc<dyn RaftTransport>,
+        log_dir: Option<std::path::PathBuf>,
+        evict_eligible: bool,
+    ) -> anyhow::Result<Self> {
+        Self::bootstrap_member_inner(
+            node_id,
+            partition_id,
+            engine,
+            transport,
+            log_dir,
+            evict_eligible,
+            BootGate::RefuseDiverged,
+        )
+        .await
+    }
+
+    /// [`bootstrap_member`](Self::bootstrap_member) with outbound replication
+    /// HELD (#2241): the member runs (re-applies its log, can be snapshotted
+    /// and purged) but sends no RPC to any peer until
+    /// [`release_outbound`](Self::release_outbound). Used for a legacy
+    /// partition-0 owner, whose restored leader would otherwise start shipping
+    /// its legacy log to a resyncing replica before it is compacted.
+    pub async fn bootstrap_member_held(
+        node_id: NodeId,
+        partition_id: u64,
+        engine: DeepthiHandle,
+        transport: Arc<dyn RaftTransport>,
+        log_dir: Option<std::path::PathBuf>,
+        evict_eligible: bool,
+    ) -> anyhow::Result<Self> {
+        Self::bootstrap_member_inner(
+            node_id,
+            partition_id,
+            engine,
+            transport,
+            log_dir,
+            evict_eligible,
+            BootGate::RefuseDivergedHeld,
+        )
+        .await
+    }
+
+    /// Opens a member booted by
+    /// [`bootstrap_member_held`](Self::bootstrap_member_held) for replication.
+    ///
+    /// Replication streams that ran while held may be wedged on RPCs that
+    /// failed or timed out across the compaction's log purge, so a leader
+    /// re-runs its election: a new term rebuilds every replication stream
+    /// from scratch, and a target behind the purged prefix is then sent the
+    /// snapshot. A non-leader has no streams to reset.
+    pub async fn release_outbound(&self) -> Result<(), String> {
+        let was_held = !self.outbound_open.swap(true, Ordering::SeqCst);
+        if was_held && self.raft.metrics().borrow().current_leader == Some(self.node_id) {
+            self.raft
+                .trigger()
+                .elect()
+                .await
+                .map_err(|e| format!("re-elect after release: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// Whether this member may currently send RPCs to its peers.
+    pub fn outbound_released(&self) -> bool {
+        self.outbound_open.load(Ordering::SeqCst)
+    }
+
+    /// The single construction body behind [`bootstrap_member`],
+    /// [`bootstrap_fresh_receiver`] and [`bootstrap_recovery_receiver`]: `gate`
+    /// selects whether a divergence-marked partition is refused (every normal
+    /// boot) or booted recovery-only (#1701).
+    async fn bootstrap_member_inner(
+        node_id: NodeId,
+        partition_id: u64,
+        engine: DeepthiHandle,
+        transport: Arc<dyn RaftTransport>,
+        log_dir: Option<std::path::PathBuf>,
+        evict_eligible: bool,
+        gate: BootGate,
+    ) -> anyhow::Result<Self> {
+        let outbound_held = gate == BootGate::RefuseDivergedHeld;
+        let journal_durable_dir = journal_durable_dir(&engine).await;
+        // Anchor snapshots next to the durable log when there is one, else a temp
+        // dir for the volatile (in-memory-log) deployments.
+        let volatile_snap = log_dir.is_none();
+        let snapshot_dir = match log_dir.as_ref() {
+            Some(dir) => snapshot_dir_of(dir),
+            None => PartitionStateMachine::temp_snapshot_dir(partition_id),
+        };
+        // Live current-leader signal the state machine's terminal-eviction gate
+        // reads. Only meaningful for an evict-eligible follower; kept fresh by a
+        // metrics watcher spawned below once the Raft handle exists.
+        let leader = Arc::new(AtomicU64::new(u64::MAX));
+        let stamp_engine = engine.clone();
+        let engine_for_orphans = engine.clone();
+        // The divergence gate runs BEFORE the fallible state-machine
+        // construction below: a snapshot-setup failure must not abort the boot
+        // before a known-diverged journal is fenced (#1691). A recovery-only
+        // boot (#1701) was gated (marker present, engine fenced) by its caller.
+        let recovering = match gate {
+            BootGate::RefuseDiverged | BootGate::RefuseDivergedHeld => {
+                refuse_diverged_boot_before_setup(
+                    &engine,
+                    journal_durable_dir.as_deref(),
+                    &snapshot_dir,
+                    partition_id,
+                )
+                .await?;
+                false
+            }
+            BootGate::RecoveryOnly => true,
+        };
+        // Config validation is fallible too, so it also runs after the gate.
+        let config = Arc::new(raft_config(partition_id).validate()?);
+        let state_machine = Arc::new(PartitionStateMachine::new(
+            engine,
+            partition_id,
+            snapshot_dir,
+            journal_durable_dir,
+            node_id,
+            evict_eligible,
+            leader.clone(),
+        )?);
+        // Armed BEFORE openraft can call `apply` (#1701).
+        state_machine.set_recovering(recovering);
+        let (sm_engine, sm_epoch, sm_snapshot_dir) = state_machine.retirement_handles();
+        let digest = state_machine.digest_ledger();
+        let recovering_flag = state_machine.recovering_flag();
+        // Restore the engine from the durable current snapshot (if any) BEFORE
+        // openraft is constructed: with a compacted log the snapshot holds the
+        // purged prefix, and the state machine already carries its applied
+        // metadata, so openraft's `get_initial_state` reconciles cleanly and only
+        // replays the post-snapshot log tail. Without this a rejoining node whose
+        // log was purged fails to host the partition entirely.
+        //
+        // A durable log resumes on-disk: the engine was rebuilt from its durable
+        // journal, so the NEWER of journal and snapshot wins, with matching
+        // applied metadata, and openraft only re-applies entries neither holds
+        // (#1405). A volatile (fresh-receiver) member restores its snapshot (if
+        // any) and otherwise installs the leader's.
+        //
+        // A recovery-only member (#1701) restores NOTHING: its local state is
+        // known-diverged, so it waits, empty, for the leader's snapshot.
+        if recovering {
+            anyhow::ensure!(
+                log_dir.is_none(),
+                "partition {partition_id}: a recovery-only member never resumes a durable log"
+            );
+        } else if log_dir.is_some() {
+            state_machine.restore_newest_boot_state().await?;
+        } else {
+            state_machine.restore_from_current_snapshot().await?;
+        }
+        let snapshot_progress = Arc::new(SnapshotSendProgress::default());
+        let outbound_open = Arc::new(AtomicBool::new(!outbound_held));
+        let published_builds = state_machine.published_builds();
+        let network = PartitionNetwork::with_outbound_gate(
+            transport.clone(),
+            partition_id,
+            snapshot_progress.clone(),
+            outbound_open.clone(),
+        );
+        // One `Raft` handle, two possible log stores. The handle erases the log
+        // storage type, so both arms yield the same `RaftPartition`; building the
+        // `Raft` inside each arm avoids needing a common concrete store type. The
+        // durable arm also captures the store's live-byte handle for the governor;
+        // the volatile arm has none (never byte-triggered).
+        let (raft, log_bytes) = match log_dir {
+            Some(dir) => {
+                let log_store = crate::raft_logstore::RaftLogStore::open(dir)?;
+                refuse_unreplicable_retained_log(&log_store)?;
+                let log_bytes = log_store.bytes_handle();
+                let raft =
+                    openraft::Raft::new(node_id, config, network, log_store, state_machine).await?;
+                (raft, log_bytes)
+            }
+            None => {
+                let log_store = MemLogStore::default();
+                let raft =
+                    openraft::Raft::new(node_id, config, network, log_store, state_machine).await?;
+                (raft, Arc::new(AtomicI64::new(0)))
+            }
+        };
+        let batcher = Batcher::spawn(raft.clone(), stamp_engine, digest.clone(), transport);
+        let (orphan_stop, orphan_watcher, orphan_drainer) =
+            wire_orphan_propose(&raft, &batcher, &engine_for_orphans, sm_epoch);
+        // Keep the state machine's leader signal fresh so its terminal-eviction
+        // gate flips off the instant this member wins leadership. Only needed for
+        // an evict-eligible follower; an owned member never evicts in `apply`.
+        if evict_eligible {
+            let mut metrics = raft.metrics();
+            tokio::spawn(async move {
+                loop {
+                    let cur = metrics.borrow().current_leader.unwrap_or(u64::MAX);
+                    leader.store(cur, Ordering::Relaxed);
+                    if metrics.changed().await.is_err() {
+                        break; // Raft dropped: the watcher's job is done.
+                    }
+                }
+            });
+        }
+        Ok(Self {
+            raft,
+            node_id,
+            partition_id,
+            batcher,
+            log_bytes,
+            snapshot_progress,
+            sm_engine,
+            sm_epoch,
+            sm_snapshot_dir,
+            sm_volatile_snap: volatile_snap,
+            orphan_stop,
+            orphan_tasks: [orphan_watcher, orphan_drainer],
+            digest,
+            recovering: recovering_flag,
+            leader_commit_seen: AtomicU64::new(0),
+            caught_up_with_leader: AtomicBool::new(false),
+            outbound_open,
+            published_builds,
+        })
+    }
+
+    /// Forms the Raft group from `members` (node id → address). Call once, on one
+    /// member, after every voter has been booted and registered with the shared
+    /// transport. A no-op (skipped) if the group is already initialized.
+    pub async fn initialize(&self, members: BTreeMap<NodeId, BasicNode>) -> anyhow::Result<()> {
+        if !self.raft.is_initialized().await? {
+            self.raft.initialize(members).await?;
+        }
+        Ok(())
+    }
+
+    /// Boots this node's member for `partition_id` as a **fresh receiver**: an
+    /// uninitialized, receive-only member with an EMPTY log, a default (never
+    /// granted) vote and no committed / applied / snapshot state, so whichever
+    /// leader it is handed to replicates its lineage onto a blank slate. A
+    /// receiver that came up carrying a prior lineage would present the new
+    /// leader with a divergent COMMITTED prefix — a Raft safety violation that
+    /// openraft (rightly) asserts on (`committed log should never be truncated`,
+    /// issue #1454).
+    ///
+    /// The single canonical constructor for every receiver path (the hand-off /
+    /// promotion rebuild-as-receiver and the boot-deferred receiver). It fails
+    /// closed: a member that is not provably empty is shut down and an error is
+    /// returned rather than letting it join a group.
+    pub async fn bootstrap_fresh_receiver(
+        node_id: NodeId,
+        partition_id: u64,
+        engine: DeepthiHandle,
+        transport: Arc<dyn RaftTransport>,
+        evict_eligible: bool,
+    ) -> anyhow::Result<Self> {
+        // No durable log dir: a receiver never resumes an on-disk lineage, and a
+        // volatile member anchors its snapshots in a fresh per-boot temp dir, so
+        // no prior snapshot can seed its applied state either.
+        // The divergence marker (#1691) is still resolved at the ENGINE
+        // journal's stable durable dir (`bootstrap_member`), so a marked
+        // journal refuses this receiver too ([`DivergedBootRefused`]).
+        let part = Self::bootstrap_member(
+            node_id,
+            partition_id,
+            engine,
+            transport,
+            None,
+            evict_eligible,
+        )
+        .await?;
+        if let Err(e) = part.ensure_fresh_receiver_state().await {
+            part.raft.shutdown().await.ok();
+            return Err(e);
+        }
+        Ok(part)
+    }
+
+    /// Boots a **recovery-only receiver** for a partition whose crash-durable
+    /// divergence marker (#1691) is present, so a divergence-fenced replica
+    /// heals itself from the leader without an operator (#1701).
+    ///
+    /// Every other constructor REFUSES a marked partition
+    /// ([`DivergedBootRefused`]); this is the one public path that boots it,
+    /// and only as a recovery receiver:
+    ///
+    /// - the engine journal is fenced FIRST, so no direct (non-Raft) write can
+    ///   extend the known-diverged state;
+    /// - the member is a fresh receiver (empty volatile log, default vote,
+    ///   nothing committed/applied/snapshotted — checked like
+    ///   [`bootstrap_fresh_receiver`]) that restores NO local state;
+    /// - its state machine refuses every entry `apply` (fail closed, before the
+    ///   engine is touched) and accepts only an `InstallSnapshot` from the
+    ///   leader. Snapshot builds are refused by the fenced journal, so local
+    ///   state is never served to a peer either;
+    /// - the install adopts the leader's state, checkpoints it as the journal's
+    ///   recovery base (which lifts the fence only on success), and only THEN
+    ///   durably clears the marker and leaves recovery mode — after which the
+    ///   member continues as a normal replica. A crash anywhere before the
+    ///   clear leaves the marker in place, so the next boot recovers again.
+    ///
+    /// Fails (without fencing anything) when the partition carries no marker:
+    /// a healthy partition boots through [`bootstrap_fresh_receiver`].
+    pub async fn bootstrap_recovery_receiver(
+        node_id: NodeId,
+        partition_id: u64,
+        engine: DeepthiHandle,
+        transport: Arc<dyn RaftTransport>,
+        evict_eligible: bool,
+    ) -> anyhow::Result<Self> {
+        let journal_durable_dir = journal_durable_dir(&engine).await;
+        // A volatile journal has no durable state to fence, so its marker
+        // would live in this boot's fresh temp snapshot dir — i.e. it can only
+        // be present for a journal with a durable dir.
+        let Some(durable) = journal_durable_dir.as_deref() else {
+            anyhow::bail!(
+                "partition {partition_id}: no divergence marker (volatile journal); boot a \
+                 fresh receiver instead (#1701)"
+            );
+        };
+        let marker = divergence_marker_path(Some(durable), durable, partition_id);
+        anyhow::ensure!(
+            read_divergence_marker(&marker).is_some(),
+            "partition {partition_id}: no divergence marker at {marker:?}; boot a fresh \
+             receiver instead (#1701)"
+        );
+        // Fence before any fallible setup (#1691): the journal is known
+        // diverged and must not take a direct write while we construct. Also
+        // mark divergence-recovery mode (#1608 review): while it lasts, the
+        // journal's snapshot-adoption path skips the receiver-local
+        // loss-episode backfill — the diverged journal's retained prefix is
+        // not the verified committed prefix the leader snapshotted, so
+        // folding it in would import supersedes/settlements the leader never
+        // committed and checkpoint the altered maps.
+        engine.with(|journal| journal.abort_raft_entry()).await;
+        engine
+            .with(|journal| journal.set_divergence_recovery(true))
+            .await;
+        let part = Self::bootstrap_member_inner(
+            node_id,
+            partition_id,
+            engine,
+            transport,
+            None,
+            evict_eligible,
+            BootGate::RecoveryOnly,
+        )
+        .await?;
+        if let Err(e) = part.ensure_fresh_receiver_state().await {
+            part.raft.shutdown().await.ok();
+            return Err(e);
+        }
+        tracing::warn!(
+            target: super::LOG_TARGET,
+            partition = partition_id,
+            node = node_id,
+            "raft: partition booted RECOVERY-ONLY over a divergence marker; waiting for the \
+             leader's snapshot (#1701)"
+        );
+        Ok(part)
+    }
+
+    /// Boots this node's receiver for `partition_id`, healing a
+    /// divergence-marked partition instead of refusing it (#1701): a
+    /// [`bootstrap_fresh_receiver`](Self::bootstrap_fresh_receiver) when the
+    /// partition is healthy, else — only on a typed [`DivergedBootRefused`] —
+    /// a [`bootstrap_recovery_receiver`](Self::bootstrap_recovery_receiver).
+    /// The one call every server receiver path uses, so the heal-vs-refuse
+    /// decision lives in one place. Durable-log (quorum voter) boots still
+    /// refuse: rebuilding a voter on an empty log is the amnesiac-voter hazard.
+    pub async fn bootstrap_receiver_healing(
+        node_id: NodeId,
+        partition_id: u64,
+        engine: DeepthiHandle,
+        transport: Arc<dyn RaftTransport>,
+        evict_eligible: bool,
+    ) -> anyhow::Result<Self> {
+        match Self::bootstrap_fresh_receiver(
+            node_id,
+            partition_id,
+            engine.clone(),
+            transport.clone(),
+            evict_eligible,
+        )
+        .await
+        {
+            Err(e) if e.downcast_ref::<DivergedBootRefused>().is_some() => {
+                Self::bootstrap_recovery_receiver(
+                    node_id,
+                    partition_id,
+                    engine,
+                    transport,
+                    evict_eligible,
+                )
+                .await
+            }
+            other => other,
+        }
+    }
+
+    /// Whether this member is still a recovery-only receiver waiting for the
+    /// leader's snapshot (#1701) — see
+    /// [`bootstrap_recovery_receiver`](Self::bootstrap_recovery_receiver).
+    pub fn is_recovering(&self) -> bool {
+        self.recovering.load(Ordering::SeqCst)
+    }
+
+    /// The leader commit index (`index + 1`) an inbound AppendEntries carries,
+    /// read before dispatch consumes the request (#3723). Pass it to
+    /// [`observe_leader_commit`](Self::observe_leader_commit) with the response.
+    pub fn leader_commit_of(req: &crate::raft_net::RaftRpcRequest) -> Option<u64> {
+        match req {
+            crate::raft_net::RaftRpcRequest::AppendEntries(r) => {
+                r.leader_commit.map(|c| c.index.saturating_add(1))
+            }
+            _ => None,
+        }
+    }
+
+    /// Records the leader commit carried by an inbound AppendEntries (#3723),
+    /// but only when Raft ACCEPTED the request, so a stale AppendEntries from
+    /// a superseded leader or lineage (rejected with `HigherVote`, or a log
+    /// `Conflict`) can never raise the irreversible maximum that
+    /// [`awaiting_leader_state`](Self::awaiting_leader_state) waits on.
+    pub fn observe_leader_commit(
+        &self,
+        leader_commit: Option<u64>,
+        resp: &crate::raft_net::RaftRpcResponse,
+    ) {
+        if let Some(c) = accepted_leader_commit(leader_commit, resp) {
+            self.leader_commit_seen.fetch_max(c, Ordering::SeqCst);
+        }
+    }
+
+    /// Whether this member's state is not yet authoritative because it still
+    /// awaits the leader's state (#3723): a recovery receiver, or a fresh
+    /// receiver ([`bootstrap_fresh_receiver`](Self::bootstrap_fresh_receiver))
+    /// that has not yet applied through a leader-confirmed commit position. A
+    /// receiver paused between catch-up batches, or one holding restored or
+    /// snapshot-delivered state with no accepted AppendEntries yet, has
+    /// applied *something*, so "applied anything" is not enough. A leader is
+    /// confirmed once it has applied an entry of its own term (Raft applies
+    /// that only after every earlier committed entry). Once caught up the
+    /// answer latches, so a healthy follower that lags the leader by an
+    /// in-flight batch is not excluded on every sweep.
+    pub fn awaiting_leader_state(&self) -> bool {
+        let (applied, leader_applied_own_term) = {
+            let m = self.raft.metrics().borrow().clone();
+            let applied = m
+                .last_applied
+                .map(|l| l.index.saturating_add(1))
+                .unwrap_or(0);
+            let own_term = m.state == openraft::ServerState::Leader
+                && m.last_applied.is_some_and(|l| {
+                    l.leader_id.term == m.vote.leader_id().term
+                        && l.leader_id.node_id == self.node_id
+                });
+            (applied, own_term)
+        };
+        // A shutdown or divergence-latched member (e.g. a predecessor left
+        // registered while `retire_and_resolve_engine` rebuilds its receiver)
+        // no longer tracks the leader, so it is never authoritative,
+        // whatever it latched before (#3723 review).
+        let defunct = self.is_shutdown() || self.divergence().is_some();
+        let awaiting = awaiting_leader_state(
+            defunct,
+            self.is_recovering(),
+            self.caught_up_with_leader.load(Ordering::SeqCst),
+            leader_applied_own_term,
+            applied,
+            self.leader_commit_seen.load(Ordering::SeqCst),
+        );
+        if !awaiting && !defunct {
+            self.caught_up_with_leader.store(true, Ordering::SeqCst);
+        }
+        awaiting
+    }
+
+    /// The voter ids of the membership this member recovered and currently
+    /// holds, read from the Raft core's own state. Not from `metrics()`: right
+    /// after [`bootstrap_member`](Self::bootstrap_member) returns, the metrics
+    /// may still be the initial, EMPTY snapshot until the core publishes, so a
+    /// guard reading them could see no voters at all (#3719).
+    pub async fn effective_voter_ids(&self) -> anyhow::Result<Vec<NodeId>> {
+        Ok(self
+            .raft
+            .with_raft_state(|s| {
+                s.membership_state
+                    .effective()
+                    .membership()
+                    .voter_ids()
+                    .collect()
+            })
+            .await?)
+    }
+
+    /// Fails unless this member's Raft state is that of a fresh receiver: no log,
+    /// a default vote, and nothing committed, applied or snapshotted.
+    pub async fn ensure_fresh_receiver_state(&self) -> anyhow::Result<()> {
+        let committed = self.raft.with_raft_state(|s| s.committed).await?;
+        let m = self.raft.metrics().borrow().clone();
+        anyhow::ensure!(
+            m.last_log_index.is_none()
+                && m.vote == openraft::Vote::default()
+                && committed.is_none()
+                && m.last_applied.is_none()
+                && m.snapshot.is_none(),
+            "partition {}: a fresh receiver must start empty, found last_log_index={:?} \
+             vote={:?} committed={committed:?} last_applied={:?} snapshot={:?}",
+            self.partition_id,
+            m.last_log_index,
+            m.vote,
+            m.last_applied,
+            m.snapshot,
+        );
+        Ok(())
+    }
+
+    /// Awaits this node becoming the *established leader* of the group — its
+    /// `current_leader` metric reads self — bounded by `timeout`. Returns whether
+    /// leadership was observed within the budget.
+    ///
+    /// A freshly initialized single-voter group elects itself almost immediately,
+    /// but under CPU starvation the openraft leader transition can lag well past a
+    /// caller's short retry window. The leader-durable self-promote waits here so
+    /// it does not return before leadership is real: otherwise the recovery tick's
+    /// post-promote hold-down (a fixed tick budget) can expire while the metric
+    /// still lags and re-promote the SAME partition at the next epoch — an
+    /// unbounded epoch climb under load. Tying the barrier to the leadership event
+    /// (not wall-clock ticks) makes the reclaim epoch deterministic.
+    pub async fn wait_for_self_leadership(&self, timeout: std::time::Duration) -> bool {
+        let mut metrics = self.raft.metrics();
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if metrics.borrow().current_leader == Some(self.node_id) {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            // Wake on the next metrics change or when the budget lapses, whichever
+            // comes first — no busy-poll.
+            if tokio::time::timeout(remaining, metrics.changed())
+                .await
+                .is_err()
+            {
+                return metrics.borrow().current_leader == Some(self.node_id);
+            }
+        }
+    }
+
+    /// Adds `node` as a **learner** (non-voting replica) of this group — the
+    /// leader-durable path (ADR 0003). A learner receives the replicated log in the
+    /// background but does NOT count toward the write quorum, so the leader (sole
+    /// voter) acks without waiting for it. Idempotent in effect: re-adding an
+    /// existing learner is a cheap no-op error we swallow. `blocking = false` so the
+    /// call returns immediately rather than waiting for the learner to catch up —
+    /// catch-up proceeds asynchronously, which is the whole point of the tier.
+    pub async fn add_learner(&self, node_id: NodeId, node: BasicNode) -> anyhow::Result<()> {
+        match self.raft.add_learner(node_id, node, false).await {
+            Ok(_) => Ok(()),
+            // Already a member (learner or voter): nothing to do.
+            Err(e) if e.to_string().contains("already") => Ok(()),
+            Err(e) => Err(anyhow::anyhow!("add_learner({node_id}): {e}")),
+        }
+    }
+
+    /// Adds `node` as a learner and **blocks until it has caught up** to the
+    /// leader's log (openraft `blocking = true`), so a subsequent
+    /// [`change_voters_to`](Self::change_voters_to) that promotes it to voter
+    /// won't stall the group on a lagging replica. Used by the leadership
+    /// hand-off: the incumbent leader brings the returning owner fully in sync
+    /// as a learner BEFORE transferring the voting membership to it.
+    ///
+    /// CAUTION: under a sustained high write rate the learner may never catch up
+    /// (the log grows faster than replication) and this call can block
+    /// indefinitely — callers MUST wrap it in a timeout and quiesce writes for
+    /// the partition while it runs (the Phase C hand-off write-gate). Idempotent
+    /// against an already-present member.
+    pub async fn add_learner_blocking(
+        &self,
+        node_id: NodeId,
+        node: BasicNode,
+    ) -> anyhow::Result<()> {
+        match self.raft.add_learner(node_id, node, true).await {
+            Ok(_) => Ok(()),
+            Err(e) if e.to_string().contains("already") => Ok(()),
+            Err(e) => Err(anyhow::anyhow!("add_learner_blocking({node_id}): {e}")),
+        }
+    }
+
+    /// Replaces this group's voting membership with exactly `voters` (openraft
+    /// `change_membership(ReplaceAllVoters, retain = true)`). Every current voter
+    /// NOT in `voters` is demoted to a **learner** (retained, not removed), and
+    /// if the current leader is among the demoted it steps down — this is how the
+    /// hand-off transfers leadership to the returning owner without ever forming
+    /// a competing group. Every id in `voters` MUST already be a learner of this
+    /// group (call [`add_learner_blocking`](Self::add_learner_blocking) first) or
+    /// openraft rejects it with `LearnerNotFound`.
+    ///
+    /// CAUTION: openraft commits this as a two-step joint change; if the leader
+    /// loses leadership or crashes between the joint and the final uniform commit
+    /// the group is left in the JOINT config (needs a quorum of BOTH the old and
+    /// new voter sets). Callers must treat a mid-flight failure as "joint
+    /// suspected" and NOT fall back to forming a fresh competing group (Phase D).
+    pub async fn change_voters_to(&self, voters: Vec<NodeId>) -> anyhow::Result<()> {
+        self.raft
+            .change_membership(voters, true)
+            .await
+            .map(|_| ())
+            .map_err(|e| anyhow::anyhow!("change_voters_to: {e}"))
+    }
+
+    /// The replication lag (in log entries) of learner/voter `node_id` behind
+    /// this leader's last log index, or `None` if we are not the leader or have
+    /// no replication record for `node_id` yet. Used by the hand-off to poll a
+    /// learner toward zero lag before promoting it to voter. Cheap: reads the
+    /// openraft metrics watch.
+    pub fn replication_lag(&self, node_id: NodeId) -> Option<u64> {
+        let metrics = self.raft.metrics();
+        let m = metrics.borrow();
+        if m.state != openraft::ServerState::Leader {
+            return None;
+        }
+        let last = m.last_log_index.unwrap_or(0);
+        let repl = m.replication.as_ref()?;
+        let matched = repl.get(&node_id)?.as_ref().map(|l| l.index).unwrap_or(0);
+        Some(last.saturating_sub(matched))
+    }
+
+    /// The matched log index of learner/voter `node_id` on this leader — how far
+    /// replication (log stream or a completed snapshot install) has durably
+    /// carried it — or `None` if we are not the leader, have no replication
+    /// record yet, or the target has matched nothing (a snapshot install still in
+    /// flight reports `None` here until it lands). Distinct from
+    /// [`replication_lag`](Self::replication_lag): the hand-off catch-up watches
+    /// this to tell a learner that is genuinely *advancing* (extend the deadline)
+    /// from one that has *stalled* (abort early) — lag alone can't, since under a
+    /// moving log head a steadily-catching-up learner shows constant lag.
+    pub fn learner_matched(&self, node_id: NodeId) -> Option<u64> {
+        let metrics = self.raft.metrics();
+        let m = metrics.borrow();
+        if m.state != openraft::ServerState::Leader {
+            return None;
+        }
+        let repl = m.replication.as_ref()?;
+        repl.get(&node_id)?.as_ref().map(|l| l.index)
+    }
+
+    /// Cumulative bytes this leader has streamed to `node_id` during an
+    /// `InstallSnapshot`, or `None` if no snapshot chunk has been sent to it yet.
+    ///
+    /// openraft's leader metrics report only a matched `LogId` per target, which
+    /// stays `None` for the *entire* snapshot install — so
+    /// [`learner_matched`](Self::learner_matched) cannot distinguish a large
+    /// install that is actively transferring from a wedged/dead learner. This
+    /// byte counter (bumped per acknowledged chunk in the partition network) is
+    /// that missing signal: the hand-off catch-up loop watches it to **extend** the
+    /// deadline while an install streams, and to detect a genuinely stalled
+    /// transfer (bytes stop advancing) — see `evaluate_catchup`.
+    pub fn snapshot_bytes_sent(&self, node_id: NodeId) -> Option<u64> {
+        self.snapshot_progress.bytes_sent(node_id)
+    }
+
+    /// Replicates `command` (stamped with `now`) through the Raft log and applies
+    /// it once committed, returning the events it produced. At RF=1 this commits
+    /// as soon as the local log write lands. Routed through the per-partition
+    /// [`Batcher`], so a flood of concurrent proposes coalesces into batched
+    /// entries; a lone proposer forms a batch of one.
+    pub async fn propose(&self, command: Command, now: u64) -> anyhow::Result<Vec<Event>> {
+        Ok(self.propose_result_ref(command, now, None).await?.events)
+    }
+
+    /// Whether the batcher would stamp the disk-pressure start-admission
+    /// shed (#2277) on an engine-start entry proposed now — the exact
+    /// predicate it uses ([`start_admission_shed_gate`]), so the tick can skip
+    /// proposing `TriggerTimers` whose only due work is held start timers.
+    pub async fn start_admission_shed_active(&self) -> bool {
+        let (raft, transport) = self.batcher.gate();
+        start_admission_shed_gate(raft, transport).await
+    }
+
+    /// Whether the batcher would stamp `feature`'s capability envelope on an
+    /// entry proposed now — the exact predicate it uses (#1986), so a caller
+    /// proposing an entry only to activate a capability never proposes one the
+    /// batcher then leaves unstamped (a perpetual no-op proposal loop).
+    pub async fn capability_gate_open(&self, feature: &'static str) -> bool {
+        let (raft, transport) = self.batcher.gate();
+        cluster_capability_gate(raft, transport, feature).await
+    }
+
+    /// Like [`propose`](Self::propose) but returns the full per-command
+    /// [`ReplicatedItem`] so the caller can distinguish a successful apply
+    /// (events) from an engine rejection (`error`). Used by the server write path
+    /// to map 404/409 statuses through the Raft log.
+    pub async fn propose_result(
+        &self,
+        command: Command,
+        now: u64,
+    ) -> Result<ReplicatedItem, ProposeError> {
+        self.propose_result_ref(command, now, None).await
+    }
+
+    /// [`propose_result`](Self::propose_result) for a command carrying a
+    /// caller `operationReference` (#1556), replicated on the command envelope.
+    pub async fn propose_result_ref(
+        &self,
+        command: Command,
+        now: u64,
+        operation_reference: Option<i64>,
+    ) -> Result<ReplicatedItem, ProposeError> {
+        // #2700: every propose funnels through here, so the caller of the
+        // proposing task (the REST request / Falcon frame scope) is
+        // replicated with the command; engine-generated proposals (ticks,
+        // routing) run outside any scope and carry none.
+        self.propose_result_caller_ref(command, now, operation_reference, crate::caller::current())
+            .await
+    }
+
+    /// [`propose_result_ref`](Self::propose_result_ref) for a command
+    /// carrying its authenticated caller (#2700), replicated on the command
+    /// envelope next to the `operationReference` so every replica records the
+    /// same caller.
+    pub async fn propose_result_caller_ref(
+        &self,
+        command: Command,
+        now: u64,
+        operation_reference: Option<i64>,
+        caller: Option<nanobpmn_engine_core::CallerClaims>,
+    ) -> Result<ReplicatedItem, ProposeError> {
+        self.batcher
+            .submit(command, now, operation_reference, caller)
+            .await
+    }
+
+    /// Whether this partition's Raft core has entered `Shutdown` — it has
+    /// terminated (e.g. on an unrecoverable storage error) and no longer applies
+    /// committed entries, so every instance/job routed here is stranded. A healthy
+    /// partition is `Learner`/`Follower`/`Candidate`/`Leader`; only a dead one is
+    /// `Shutdown`. Read on-demand from the openraft metrics watch (cheap borrow).
+    pub fn is_shutdown(&self) -> bool {
+        self.raft.metrics().borrow().state == openraft::ServerState::Shutdown
+    }
+
+    /// The replica divergence this member fail-stopped on (ADR 0066 slice 5,
+    /// #1664), if any. Sticky for the member's life: a diverged member is
+    /// `Shutdown` and must be rebuilt — resynced from the leader's snapshot,
+    /// never resumed on its own (diverged) state.
+    pub fn divergence(&self) -> Option<Divergence> {
+        self.digest.divergence()
+    }
+
+    /// TEST-ONLY (#1664): latch a divergence on this member without the
+    /// apply-path fail-stop, so a test can drive the rebuild/promotion paths
+    /// against a diverged member whose engine is otherwise healthy.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn latch_divergence_for_test(&self, d: Divergence) {
+        self.digest.set_diverged(d);
+    }
+
+    /// This member's latest recorded chain digest claim (#1664): the chain
+    /// after its last applied entry. Two replicas that applied the same log
+    /// prefix report equal claims.
+    pub fn digest_claim(&self) -> Option<DigestClaim> {
+        self.digest.latest_claim()
+    }
+
+    /// Fully retires this member (#1473) and returns the engine's lifecycle
+    /// lock held EXCLUSIVE.
+    ///
+    /// `Raft::shutdown()` joins the core and the ticker, but NOT the
+    /// state-machine worker's detached `build_snapshot` tasks (vendored openraft
+    /// `core/sm/worker.rs` spawns them and never joins them), an `apply` parked
+    /// on a durability barrier, or an `install_snapshot` parked on
+    /// deserialization / the adoption permit. Every one of those holds the
+    /// engine's single lifecycle lock SHARED for its whole run (see
+    /// [`DeepthiHandle::lifecycle_enter`]), so retirement is just:
+    ///
+    /// 1. Shut the Raft core down (no new state-machine work is dispatched).
+    /// 2. Take the engine's lifecycle lock EXCLUSIVE (bounded by
+    ///    [`RETIRE_DRAIN_BOUND`]). Acquiring it retires this member's epoch and
+    ///    waits until no shared holder is in flight; any operation that starts
+    ///    later is refused before it touches the engine or the snapshot dir.
+    /// 3. For a VOLATILE member (no durable log dir), remove its temp snapshot
+    ///    dir — nothing can still be writing into it. A DURABLE snapshot dir is
+    ///    a recovery point and is never touched.
+    ///
+    /// The returned guard must be held by the caller through the rebuild's
+    /// engine resolution (health probe, durable reconstruction, journal swap)
+    /// so deployment fan-out and any other shared holder cannot interleave with
+    /// it; drop it BEFORE constructing the successor member (whose construction
+    /// may dispatch applies that enter the lock shared).
+    ///
+    /// Fails closed (`Err`) when a shared holder is still in flight past the
+    /// bound: the caller must NOT rebuild over it — the supervisor retries.
+    pub async fn retire(&self) -> std::io::Result<LifecycleExclusive> {
+        self.retire_within(RETIRE_DRAIN_BOUND).await
+    }
+
+    /// [`retire`](Self::retire) with an explicit drain bound.
+    pub async fn retire_within(
+        &self,
+        bound: std::time::Duration,
+    ) -> std::io::Result<LifecycleExclusive> {
+        self.orphan_stop.stop();
+        self.raft.shutdown().await.ok();
+        let Ok(exclusive) = tokio::time::timeout(bound, self.sm_engine.lifecycle_exclusive()).await
+        else {
+            if self.sm_volatile_snap {
+                tracing::warn!(
+                    target: super::LOG_TARGET,
+                    partition = self.partition_id,
+                    dir = ?self.sm_snapshot_dir,
+                    "raft: retiring a member with state-machine work still in flight past the \
+                     drain bound; leaving its volatile snapshot dir for the next boot's \
+                     orphan sweep (#1473)"
+                );
+            }
+            return Err(std::io::Error::other(format!(
+                "raft: partition {} still has state-machine work (apply / snapshot build / \
+                 install) holding the engine lifecycle lock {}ms after retirement; refusing \
+                 to rebuild over it yet (#1473)",
+                self.partition_id,
+                bound.as_millis(),
+            )));
+        };
+        if self.sm_volatile_snap {
+            let _ = std::fs::remove_dir_all(&self.sm_snapshot_dir);
+        }
+        Ok(exclusive)
+    }
+
+    /// The engine actor this member's state machine drives (#1473).
+    pub fn sm_engine(&self) -> &DeepthiHandle {
+        &self.sm_engine
+    }
+
+    /// Whether this member's lifecycle epoch has been retired.
+    pub fn is_retired(&self) -> bool {
+        self.sm_engine.lifecycle_epoch() != self.sm_epoch
+    }
+
+    /// Test-only: this member's snapshot directory (for the volatile-reclaim
+    /// assertions).
+    #[cfg(test)]
+    pub(crate) fn snapshot_dir(&self) -> &Path {
+        &self.sm_snapshot_dir
+    }
+
+    /// Test-only: whether this member's snapshot dir is volatile (temp-anchored).
+    #[cfg(test)]
+    pub(crate) fn has_volatile_snapshot_dir(&self) -> bool {
+        self.sm_volatile_snap
+    }
+
+    /// This partition's live (non-purged) Raft log byte footprint. `0` for a
+    /// volatile (in-memory-log) partition. Read by the compaction governor.
+    pub fn log_bytes(&self) -> i64 {
+        self.log_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Whether this group's committed membership is a JOINT config (more than one
+    /// voter set) — the transient two-config state openraft passes through during
+    /// `change_membership`. A hand-off that fails while joint means the transfer
+    /// may be half-applied (needs a quorum of BOTH sets), so the requester must not
+    /// fall back to forming a competing group. Read from the metrics watch.
+    pub fn in_joint_config(&self) -> bool {
+        let metrics = self.raft.metrics();
+        let m = metrics.borrow();
+        m.membership_config.membership().get_joint_config().len() > 1
+    }
+
+    /// Snapshots this member at its current applied index and purges its log up
+    /// to that snapshot, waiting (bounded by `timeout_ms`) for both. Afterwards
+    /// a replica that lacks any entry at or below the returned index can only
+    /// catch up by installing the snapshot, never by AppendEntries replay
+    /// (#2241: a legacy partition-0 log lacks pre-#2229 deployments, so
+    /// replaying it would rebuild a replica without them).
+    pub async fn compact_to_applied(&self, timeout_ms: u64) -> Result<u64, String> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+        // A restarted durable member re-applies its persisted log asynchronously
+        // after `bootstrap_member`, so `last_applied` may still trail it (even be
+        // 0). Wait for it to cover the whole local log: snapshotting early would
+        // leave a replayable legacy prefix behind while the caller stamps the
+        // member as compacted (fail-open). The metrics watch is only populated
+        // once the core has loaded its log state; a round-trip through the core
+        // (which flushes metrics at the top of every loop, after startup)
+        // guarantees the committed index read below reflects the persisted log.
+        //
+        // The target is the COMMITTED index, not `last_log_index`: a durable
+        // multi-voter log can retain an uncommitted suffix that startup replay
+        // never applies, and with this member's outbound RPCs held it cannot
+        // commit, so waiting for `last_log_index` would time out and retire the
+        // owner on every boot. Entries past the snapshot are applied on top of
+        // it, so a replica that installs the snapshot never replays the legacy
+        // prefix that lacked deployments.
+        let committed = self
+            .raft
+            .with_raft_state(|st| st.committed.map(|l| l.index).unwrap_or(0))
+            .await
+            .map_err(|e| format!("read raft state: {e}"))?;
+        let mut applied = self.compaction_indices().0;
+        loop {
+            if applied >= committed {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(format!(
+                    "applied index {applied} did not reach the committed index {committed} in \
+                     time"
+                ));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            applied = self.compaction_indices().0;
+        }
+        if applied == 0 {
+            return Ok(0);
+        }
+        // Wait for a FRESH build to be published, not merely for the snapshot
+        // index to reach `applied`: an existing snapshot can already sit at
+        // `applied` yet lack state that never advanced the Raft index (legacy
+        // pre-#2229 deployments), and `trigger().snapshot()` only queues the
+        // build. Purging before the new capture is current would let a
+        // replica install the stale one.
+        let builds_before = self.published_builds.load(Ordering::SeqCst);
+        self.raft
+            .trigger()
+            .snapshot()
+            .await
+            .map_err(|e| format!("trigger snapshot: {e}"))?;
+        while self.published_builds.load(Ordering::SeqCst) <= builds_before
+            || self.compaction_indices().1 < applied
+        {
+            if std::time::Instant::now() >= deadline {
+                return Err(format!(
+                    "a fresh snapshot at index {applied} was not published in time"
+                ));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        self.raft
+            .trigger()
+            .purge_log(applied)
+            .await
+            .map_err(|e| format!("purge log: {e}"))?;
+        loop {
+            let purged = self.raft.metrics().borrow().purged.map(|l| l.index);
+            if purged.is_some_and(|p| p >= applied) {
+                return Ok(applied);
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(format!("log purge did not reach index {applied} in time"));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Applied-log index and the index the last local snapshot covers, for the
+    /// compaction governor. `unsnapshotted = last_applied − snapshot` is the log
+    /// tail a snapshot would compact away.
+    pub(super) fn compaction_indices(&self) -> (u64, u64) {
+        let metrics = self.raft.metrics();
+        let m = metrics.borrow();
+        let last_applied = m.last_applied.map(|l| l.index).unwrap_or(0);
+        let snapshot = m.snapshot.map(|l| l.index).unwrap_or(0);
+        (last_applied, snapshot)
+    }
+}
