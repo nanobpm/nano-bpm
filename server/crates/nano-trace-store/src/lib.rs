@@ -535,12 +535,13 @@ impl TraceStore {
     /// position from the previous batch. `now` is the server's observation
     /// time for this batch (ms since the Unix epoch).
     pub fn ingest(&self, events: &[&Event], now: u64) {
-        let base = self
-            .inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .position;
-        self.ingest_at(events, base, now);
+        // Read the cursor and fold under ONE lock acquisition: releasing it
+        // between the two lets a concurrent exporter's `ingest_at` move the
+        // cursor, so this batch would reset it from a stale base and fresh
+        // staged output would be fenced as a replay (#3611).
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let base = inner.position;
+        inner.fold_from(events, base, now);
     }
 
     /// Folds one exporter batch whose first event sits at absolute, 1-based
@@ -549,11 +550,7 @@ impl TraceStore {
     /// the first time and its staged signal output is fenced by it (#3611).
     pub fn ingest_at(&self, events: &[&Event], base: u64, now: u64) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.position = base;
-        for ev in events {
-            inner.position = inner.position.saturating_add(1);
-            inner.apply(ev, now);
-        }
+        inner.fold_from(events, base, now);
     }
 
     /// Records a batch of job activations — `(instance_key, job_key)` pairs all
@@ -664,6 +661,16 @@ impl TraceStore {
 }
 
 impl Inner {
+    /// Folds `events` as journal positions `base + 1 ..`, under the caller's
+    /// lock, so cursor and fold can never interleave with another batch.
+    fn fold_from(&mut self, events: &[&Event], base: u64, now: u64) {
+        self.position = base;
+        for ev in events {
+            self.position = self.position.saturating_add(1);
+            self.apply(ev, now);
+        }
+    }
+
     fn config(&self) -> TraceConfigDto {
         // Saturating conversions: the OpenAPI model is signed `int32`/`int64`,
         // so clamp to the signed max to avoid both truncation and a panic on
