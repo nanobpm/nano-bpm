@@ -109,9 +109,46 @@ async fn assert_create_forbidden(gateway: &ServerImpl) {
     }
 }
 
+/// #3954: an ungranted non-await create forwarded through
+/// `forward_create_bounded` (the path `forward_create_to_leader` takes, which
+/// always targets a peer leader, never `gateway` itself) answers `FORBIDDEN` at
+/// once: a peer 403 is deterministic, never retried until the budget yields 503.
+async fn assert_bounded_forward_forbidden(gateway: &ServerImpl) {
+    use apis::process_instance::CreateProcessInstanceResponse as Resp;
+    let started = std::time::Instant::now();
+    let resp = Box::pin(caller_scope::scope(
+        Some(CallerClaims::user("bob")),
+        gateway.forward_create_bounded(
+            Some("demo".to_string()),
+            None,
+            None,
+            Vec::new(),
+            None,
+            None,
+            None,
+            None,
+            "stream",
+        ),
+    ))
+    .await;
+    match resp {
+        Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p)
+            if crate::engine_forbidden::problem_status(500, p.status, &p.title) == 403 =>
+        {
+            assert!(p.detail.contains("Insufficient permissions"), "{p:?}");
+        }
+        other => panic!("a bounded-forward ungranted create is not FORBIDDEN: {other:?}"),
+    }
+    assert!(
+        started.elapsed() < crate::write_forward_retry_budget(),
+        "a peer 403 is not retried across the forward budget"
+    );
+}
+
 async fn assert_enforced(nodes: [&ServerImpl; 3], gateway: &ServerImpl, n: usize) {
     applied_barrier(&nodes).await;
     assert_create_forbidden(gateway).await;
+    assert_bounded_forward_forbidden(gateway).await;
     let ok = write_as(gateway, "root", n).await;
     assert!(ok.is_ok(), "an authorized write commits: {ok:?}");
     match write_as(gateway, "bob", n).await {
