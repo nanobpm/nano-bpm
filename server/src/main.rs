@@ -39,6 +39,8 @@ mod instance_collection;
 mod instance_collection_tests;
 mod keep_alive;
 mod route_metrics;
+#[cfg(test)]
+mod search_handler_bench;
 // Always built (not console-gated): the REST poll registry feeds the published
 // `nanobpm_job_type_workers` gauge on every build — only the console *routes*
 // that render the data stay feature-gated (issue #1294).
