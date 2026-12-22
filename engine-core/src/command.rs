@@ -1710,6 +1710,31 @@ impl UserTaskChangeset {
 }
 
 impl Command {
+    /// Clears the sequence-flow ids (#3241) of every process definition this
+    /// command carries: a deployment's definitions, or the
+    /// [`crate::Event::ProcessDeployed`] records of an install. The replication
+    /// leader calls it while any member predates the field (#4128), so the
+    /// entry decodes to the same definition on every replica and on replay.
+    /// A record fragment is opaque JSON and is left alone; it is cut from a
+    /// record that was journaled from an already-stripped deployment.
+    /// Returns whether any id was present.
+    pub fn strip_sequence_flow_ids(&mut self) -> bool {
+        match self {
+            Command::DeployProcess(process) => process.strip_sequence_flow_ids(),
+            Command::DeployResources(processes) => processes
+                .iter_mut()
+                .fold(false, |had, p| p.strip_sequence_flow_ids() || had),
+            Command::DeployBundle(bundle) => bundle
+                .processes
+                .iter_mut()
+                .fold(false, |had, p| p.strip_sequence_flow_ids() || had),
+            Command::InstallDeployment { events, .. } => events
+                .iter_mut()
+                .fold(false, |had, e| e.strip_sequence_flow_ids() || had),
+            _ => false,
+        }
+    }
+
     /// Whether this command carries the replicated authorization enforcement
     /// policy (#2827): a [`crate::identity::IdentityCommand::SetEnforcementPolicy`],
     /// or an install whose records (nested staged ones included) hold an

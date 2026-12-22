@@ -10291,6 +10291,32 @@ async fn attributed_deploy_on_group(
     cluster: crate::raft_net::LocalCluster,
     transport: Arc<dyn RaftTransport>,
 ) -> Vec<usize> {
+    deploy_on_group(
+        cluster,
+        transport,
+        deploy_command(),
+        Some(nanobpmn_engine_core::CallerClaims::user("oidc:corp:alice")),
+    )
+    .await
+    .iter()
+    .map(|exported| {
+        exported
+            .iter()
+            .filter(|e| matches!(e, Event::CallerAttributed { .. }))
+            .count()
+    })
+    .collect()
+}
+
+/// Boots a 3-voter p0 group over `transport`, proposes `deploy` (inside
+/// `caller`'s scope) and returns every replica's exported records once each
+/// applied the entry and exported its `ProcessDeployed`.
+async fn deploy_on_group(
+    cluster: crate::raft_net::LocalCluster,
+    transport: Arc<dyn RaftTransport>,
+    deploy: Command,
+    caller: Option<nanobpmn_engine_core::CallerClaims>,
+) -> Vec<Vec<Event>> {
     let mut parts = Vec::new();
     let mut exports = Vec::new();
     for id in 0u64..3 {
@@ -10321,17 +10347,14 @@ async fn attributed_deploy_on_group(
             == Some(0))
         .await
     );
-    crate::caller::scope(
-        Some(nanobpmn_engine_core::CallerClaims::user("oidc:corp:alice")),
-        parts[0].propose(deploy_command(), 1_000),
-    )
-    .await
-    .expect("deploy");
+    crate::caller::scope(caller, parts[0].propose(deploy, 1_000))
+        .await
+        .expect("deploy");
     let idx = last_log_index(&parts[0]);
     for p in &parts {
         assert!(applied_at_least(p, idx).await, "every replica applies");
     }
-    let mut attributed = Vec::new();
+    let mut per_replica = Vec::new();
     for rx in &exports {
         let mut exported = Vec::new();
         while let Ok(batch) = rx.recv_timeout(std::time::Duration::from_secs(3)) {
@@ -10349,17 +10372,78 @@ async fn attributed_deploy_on_group(
                 .any(|e| matches!(e, Event::ProcessDeployed { .. })),
             "every replica exports the deploy: {exported:?}"
         );
-        attributed.push(
-            exported
-                .iter()
-                .filter(|e| matches!(e, Event::CallerAttributed { .. }))
-                .count(),
-        );
+        per_replica.push(exported);
     }
     for p in &parts {
         p.raft.shutdown().await.ok();
     }
-    attributed
+    per_replica
+}
+
+/// #4128 mixed-version fence: a release before v0.24.0 drops the unknown
+/// `flow_id` of a replicated definition, so its journal would diverge from an
+/// upgraded replica's. While any member lacks the v0.24.0 capability
+/// `resource-deletion-drain-v1` the leader strips the ids and every replica
+/// deploys the definition without them; in an all-new group (v0.24.0 to
+/// v0.27.0 included, which advertise it) every replica keeps them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mixed_version_group_replicates_no_sequence_flow_ids() {
+    use crate::raft_net::LocalCluster;
+    fn deploy_with_flow_id() -> Command {
+        let proc = ProcessBuilder::new("p")
+            .start_event("s")
+            .end_event("e")
+            .connect("s", "e")
+            .flow_id("f1")
+            .build()
+            .expect("valid process");
+        Command::DeployProcess(proc)
+    }
+    fn deployed_flow_ids(exported: &[Event]) -> Vec<Option<String>> {
+        exported
+            .iter()
+            .filter_map(|e| match e {
+                Event::ProcessDeployed { process, .. } => Some(process),
+                _ => None,
+            })
+            .flat_map(|p| p.elements.values())
+            .flat_map(|el| el.outgoing.iter())
+            .map(|f| f.id.as_ref().map(|id| id.to_string()))
+            .collect()
+    }
+    assert!(
+        deploy_with_flow_id().strip_sequence_flow_ids(),
+        "the probe deploy carries a flow id"
+    );
+    let cluster = LocalCluster::default();
+    let mixed: Arc<dyn RaftTransport> = Arc::new(LacksFeature {
+        inner: cluster.clone(),
+        legacy: 2,
+        feature: super::batcher::SEQUENCE_FLOW_IDS_FEATURE,
+    });
+    let ids: Vec<_> = deploy_on_group(cluster, mixed, deploy_with_flow_id(), None)
+        .await
+        .iter()
+        .map(|e| deployed_flow_ids(e))
+        .collect();
+    assert_eq!(
+        ids,
+        vec![vec![None]; 3],
+        "a mixed-version group deploys no flow id on any replica"
+    );
+
+    let cluster = LocalCluster::default();
+    let all_new: Arc<dyn RaftTransport> = Arc::new(cluster.clone());
+    let ids: Vec<_> = deploy_on_group(cluster, all_new, deploy_with_flow_id(), None)
+        .await
+        .iter()
+        .map(|e| deployed_flow_ids(e))
+        .collect();
+    assert_eq!(
+        ids,
+        vec![vec![Some("f1".to_string())]; 3],
+        "an all-new group keeps the flow id on every replica"
+    );
 }
 
 /// #2700 previous-release decoder regression: a release supporting at
