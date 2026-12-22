@@ -24,7 +24,9 @@
 //! single variable larger than the budget is fragmented across chunks too,
 //! and the commit rebuilds it. The mappings are evaluated under a FEEL
 //! environment pinned by the first chunk (its clock and random stream), so
-//! every continuation recomputes exactly the staged prefix; a sizing pass
+//! a cold engine recomputes exactly the staged prefix (a warm one reuses
+//! the plan its staging built, so each continuation only slices its next
+//! chunk, #4064); a sizing pass
 //! that does not stage evaluates under a copy and consumes no draw of the
 //! command's stream. A staging is keyed by its broadcast (`signal_key`, its
 //! generation): a commit or clear of another broadcast never touches it.
@@ -50,6 +52,7 @@
 //! messages to the instance tree's open message subscriptions.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use super::fanout::{journal_bytes, PendingSignalDelivery};
 use super::{signal_output_chunk, Engine};
@@ -70,7 +73,8 @@ pub(super) enum OutputStaging {
 }
 
 /// The output writes a staged recipient's completion would make.
-struct StagePlan {
+#[derive(Debug)]
+pub(super) struct StagePlan {
     instance_key: Key,
     element_id: ElementId,
     tokens: Vec<StagedToken>,
@@ -84,6 +88,31 @@ struct StagePlan {
     /// draws from the command's stream against this view (#3611).
     view: BTreeMap<String, Value>,
     outputs: Vec<crate::model::Mapping>,
+}
+
+/// A recipient's [`StagePlan`], retained across the commands of its staging
+/// (#4064) so a continuation slices its next chunk instead of re-evaluating,
+/// re-serializing and re-encoding the whole output (O(K x N) for N bytes in
+/// K chunks).
+///
+/// Not persisted and not journaled: it is a pure function of its key (the
+/// broadcast, the pinned clock and random stream, the byte budget, and the
+/// recipient's scope, which the staging's halt freezes), so a cold engine
+/// (restart, replay, failover) simply rebuilds it once under the same pin
+/// and gets identical chunks.
+#[derive(Debug)]
+pub(super) struct CachedStagePlan {
+    signal_key: Key,
+    now_ms: u64,
+    rng_state: u64,
+    budget: u64,
+    instance_key: Key,
+    element_id: ElementId,
+    view_eik: Key,
+    flow_scope: Key,
+    plan: Arc<StagePlan>,
+    /// How many staged tokens are already known to equal the plan's prefix.
+    verified: usize,
 }
 
 impl Engine {
@@ -211,6 +240,7 @@ impl Engine {
         subscription_key: Key,
         signal_key: Key,
     ) {
+        self.signal_output_plan_cache.remove(&subscription_key);
         self.emit(
             log,
             Event::SignalOutputStagingCleared {
@@ -282,7 +312,7 @@ impl Engine {
         let staging_enabled =
             self.signal_output_staging || self.state.signal_output_staging_required();
         let plan = if staging_enabled {
-            self.signal_output_stage_plan(subscription_key, &pending.variables, pinned)
+            self.signal_output_stage_plan(subscription_key, signal_key, &pending.variables, pinned)
         } else {
             None
         };
@@ -297,14 +327,38 @@ impl Engine {
         // The pinned environment and the halt keep the recomputed stream
         // equal to what is staged; anything else (defensively: a changed
         // budget, a buffer of another broadcast) restarts the staging.
+        // Only the tokens staged since the last check are compared (#4064):
+        // a retained plan already matched the earlier prefix.
+        let verified = self
+            .signal_output_plan_cache
+            .get(&subscription_key)
+            .filter(|c| Arc::ptr_eq(&c.plan, &plan))
+            .map_or(0, |c| c.verified);
         let consistent = self
             .state
             .staged_signal_outputs
             .get(&subscription_key)
             .is_none_or(|s| {
+                let from = if verified <= s.tokens.len() {
+                    verified
+                } else {
+                    0
+                };
                 s.signal_key == signal_key
-                    && plan.tokens.get(..s.tokens.len()) == Some(s.tokens.as_slice())
+                    && plan.tokens.get(from..s.tokens.len()) == s.tokens.get(from..)
             });
+        if consistent {
+            let staged = self
+                .state
+                .staged_signal_outputs
+                .get(&subscription_key)
+                .map_or(0, |s| s.tokens.len());
+            if let Some(c) = self.signal_output_plan_cache.get_mut(&subscription_key) {
+                if Arc::ptr_eq(&c.plan, &plan) {
+                    c.verified = staged;
+                }
+            }
+        }
         if !consistent {
             if let Some(stale) = self.state.staged_signal_outputs.get(&subscription_key) {
                 let (instance_key, stale_signal) = (stale.instance_key, stale.signal_key);
@@ -331,6 +385,7 @@ impl Engine {
             // `uuid()` never repeats a committed one. The result is
             // discarded: the committed writes apply through the commit.
             let _ = self.eval_io_mappings_in(&plan.view, &plan.outputs);
+            self.signal_output_plan_cache.remove(&subscription_key);
             self.emit(
                 log,
                 Event::SignalOutputCommitted {
@@ -340,7 +395,7 @@ impl Engine {
                 },
             );
             self.preapplied_signal_outputs
-                .insert((plan.instance_key, plan.element_id));
+                .insert((plan.instance_key, plan.element_id.clone()));
             self.requeue_after_staging(plan.instance_key);
             return OutputStaging::Deliver;
         }
@@ -379,11 +434,12 @@ impl Engine {
     /// otherwise. Evaluated under `pinned` (`(now_ms, rng_state)`) when
     /// staging has started, else under a copy of the command's environment.
     fn signal_output_stage_plan(
-        &self,
+        &mut self,
         subscription_key: Key,
+        signal_key: Key,
         payload: &BTreeMap<String, Value>,
         pinned: Option<(u64, u64)>,
-    ) -> Option<StagePlan> {
+    ) -> Option<Arc<StagePlan>> {
         let s = self
             .state
             .signal_subscriptions
@@ -510,6 +566,24 @@ impl Engine {
             },
             None => current,
         };
+        // #4064: a continuation reuses the plan its staging already built
+        // under the same pin; only an exact key match is reused.
+        if let Some(c) = self.signal_output_plan_cache.get(&subscription_key) {
+            if c.signal_key == signal_key
+                && c.now_ms == env.now_ms
+                && c.rng_state == env.rng_state
+                && c.budget == self.fanout_byte_budget
+                && c.instance_key == instance_key
+                && c.element_id == element_id
+                && c.view_eik == view_eik
+                && c.flow_scope == flow_scope
+            {
+                return Some(Arc::clone(&c.plan));
+            }
+        }
+        #[cfg(test)]
+        self.signal_output_plan_builds
+            .set(self.signal_output_plan_builds.get().saturating_add(1));
         let mut view = (*self.variables_for_element(instance_key, view_eik)).clone();
         view.extend(payload.iter().map(|(k, v)| (k.clone(), v.clone())));
         // Under a COPY: the command's own random stream is not advanced.
@@ -548,16 +622,32 @@ impl Engine {
         };
         let tokens = staged_output::encode(&writes, piece)?;
         let sizes = tokens.iter().map(token_bytes).collect();
-        Some(StagePlan {
+        let plan = Arc::new(StagePlan {
             instance_key,
-            element_id,
+            element_id: element_id.clone(),
             tokens,
             sizes,
             budget,
             env,
             view,
             outputs,
-        })
+        });
+        self.signal_output_plan_cache.insert(
+            subscription_key,
+            CachedStagePlan {
+                signal_key,
+                now_ms: env.now_ms,
+                rng_state: env.rng_state,
+                budget: self.fanout_byte_budget,
+                instance_key,
+                element_id,
+                view_eik,
+                flow_scope,
+                plan: Arc::clone(&plan),
+                verified: 0,
+            },
+        );
+        Some(plan)
     }
 
     fn has_listeners(&self, instance_key: Key, element_id: &str) -> bool {

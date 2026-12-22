@@ -153,6 +153,35 @@ fn an_oversized_recipient_output_is_staged_within_the_budget() {
     );
 }
 
+/// #4064: a staging builds the recipient's output once and slices every
+/// continuation (and the commit) from it, instead of rebuilding the whole
+/// output per chunk (O(K x N)); a cold engine rebuilds it once, identically.
+#[test]
+fn a_staging_builds_the_output_once() {
+    let (mut engine, _, mut log) = engine_with_log(BUDGET);
+    let mut commands = vec![engine.apply_command(broadcast()).unwrap()];
+    // Stage two chunks, then restart from the journal mid-staging.
+    let key = engine.pending_fanout_keys()[0];
+    commands.push(
+        engine
+            .apply_command(Command::ContinueFanout { key })
+            .unwrap(),
+    );
+    assert_eq!(engine.signal_output_plan_builds.get(), 1, "one build");
+    log.extend(commands.iter().flatten().cloned());
+    let mut cold = Engine::replay(log.iter().cloned());
+    cold.set_fanout_byte_budget(BUDGET);
+    let mut cold_commands = Vec::new();
+    continue_all(&mut cold, &mut cold_commands);
+    continue_all(&mut engine, &mut commands);
+    let staged = count(&commands, |e| matches!(e, Event::SignalOutputStaged { .. }));
+    assert!(staged > 2, "the output is split into {staged} chunks");
+    assert_eq!(engine.signal_output_plan_builds.get(), 1, "built once");
+    assert_eq!(cold.signal_output_plan_builds.get(), 1, "rebuilt once");
+    assert_eq!(commands[2..], cold_commands[..], "identical chunks");
+    assert_eq!(cold.state(), engine.state());
+}
+
 /// Replaying the journal of a staged delivery rebuilds the same state.
 #[test]
 fn a_staged_delivery_replays_to_the_same_state() {
