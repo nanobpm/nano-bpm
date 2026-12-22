@@ -247,7 +247,7 @@ const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = 8182941382139306957;
+const SCHEMA_FINGERPRINT: i64 = -908472442318895801;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -606,10 +606,11 @@ CREATE TABLE staged_signal_generation (
     position     INTEGER NOT NULL,
     floor        INTEGER NOT NULL DEFAULT 0
 );
--- Prune candidates (#4089): finished-shaped generations in position order,
--- so the bounded prune scan walks only these rows instead of the table.
+-- Prune candidates (#4089): journal-advanced generations in position order,
+-- so the bounded prune scan walks only these rows instead of the table. Not
+-- keyed on `floor`: a v48 row committed after a reseed keeps a stale floor.
 CREATE INDEX idx_staged_signal_generation_prunable
-    ON staged_signal_generation(position) WHERE position > 0 AND floor = 0;
+    ON staged_signal_generation(position) WHERE position > 0;
 CREATE TABLE decision_definition_versions (
     decision_key              INTEGER PRIMARY KEY,
     decision_id               TEXT NOT NULL,
@@ -11126,8 +11127,13 @@ const SIGNAL_GENERATION_PRUNE_BATCH: i64 = 64;
 /// generation's events stays a no-op. Returns the number of rows pruned.
 ///
 /// Finished: the row was advanced by a journal event (`position > 0`; a
-/// reseeded row at 0 still holds a snapshot buffer), carries no snapshot
-/// replay floor, and buffers no chunks — a committed or cleared generation.
+/// reseeded row at 0 still holds a snapshot buffer) and buffers no chunks —
+/// a committed or cleared generation. The snapshot `floor` is deliberately
+/// NOT consulted: a positive floor only exists while its adopted buffer
+/// (chunks `[0, floor)`) does, so an empty buffer already proves the
+/// generation finished — including a row a v48 store committed after a
+/// reseed without clearing its floor, which the additive v49 migration
+/// carries over unchanged.
 /// Unreachable: the export window skips every event at or below the cursor,
 /// so no replay can project one again; the fence makes that local to the row.
 fn prune_finished_signal_generations(
@@ -11139,7 +11145,7 @@ fn prune_finished_signal_generations(
     let victims: Vec<(i64, i64)> = {
         let mut stmt = tx.prepare_cached(
             "SELECT subscription, position FROM staged_signal_generation g \
-             WHERE position > 0 AND position <= ?1 AND floor = 0 \
+             WHERE position > 0 AND position <= ?1 \
              AND NOT EXISTS (SELECT 1 FROM staged_signal_output o \
                              WHERE o.subscription = g.subscription) \
              ORDER BY position LIMIT ?2",
@@ -40067,6 +40073,56 @@ mod staged_signal_output_tests {
         }];
         store.export(&commit.iter().collect::<Vec<_>>()).unwrap();
         assert_eq!(names(&store, ik), ["blob", "x"]);
+    }
+
+    /// #4089 (review r5022802202): a v48 store may hold a generation that
+    /// committed after a snapshot reseed without clearing its replay floor
+    /// (`position > 0`, `floor > 0`, no buffered chunks). The additive v49
+    /// migration keeps it as-is, so pruning must not key on `floor`, or the
+    /// row would never be retired. An unfinished reseeded row (floor > 0 with
+    /// its buffer still present) must stay.
+    #[test]
+    fn legacy_committed_generation_with_stale_floor_is_pruned() {
+        let (_, log, _) = setup(100_000);
+        let store = ReadStore::open(None).unwrap();
+        store.export(&log.iter().collect::<Vec<_>>()).unwrap();
+        let pos = store.exported_position();
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO staged_signal_generation (subscription, signal, position, floor) \
+                 VALUES (7, 5, ?1, 3), (8, 5, ?1, 2)",
+                rusqlite::params![pos as i64],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO staged_signal_output (subscription, signal, seq, idx, token) \
+                 VALUES (8, 5, 0, 0, '{}')",
+                [],
+            )
+            .unwrap();
+        }
+        store
+            .export(&[&Event::SignalOutputStagingCleared {
+                instance_key: 1,
+                subscription_key: 424_242,
+                signal_key: 1,
+            }])
+            .unwrap();
+        let conn = store.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT subscription FROM staged_signal_generation ORDER BY subscription")
+            .unwrap();
+        let left: Vec<i64> = stmt
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            left,
+            [8, 424_242],
+            "stale-floor finished row pruned, buffered one kept"
+        );
     }
 
     /// #4089: a finished generation's replay-identity row is pruned once
