@@ -2808,6 +2808,13 @@ fn engine_enforcement_turns_on_across_a_real_rolling_upgrade() {
     // for node 2 to apply every partition up to its leader, so the fencing
     // entries are local before it is stopped (a quorum ack alone does not
     // guarantee that).
+    //
+    // This does not isolate the enforcement-policy downgrade fence: every
+    // release that can start this test also refuses newer version stamps
+    // (e.g. `scope_teardown_stages`), so the refusal may come from an
+    // unrelated stamp. The fence-specific rollback check is case 2 of
+    // https://github.com/nanobpm/nano-bpm/issues/3954; the fence and its
+    // stamp are pinned at unit level in `nano-server-raft`.
     assert_restarted_matches_prefix(&c, 2);
     c.kill(2);
     c.start(2, Bin::Old);
