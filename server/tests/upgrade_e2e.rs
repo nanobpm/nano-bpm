@@ -2804,7 +2804,11 @@ fn engine_enforcement_turns_on_across_a_real_rolling_upgrade() {
     c.assert_no_divergence("after enforcement turned on");
 
     // ---- Phase 3: rollback refusal. The old release cannot host the
-    // enforcing data; the member rejoins on HEAD and enforces.
+    // enforcing data; the member rejoins on HEAD and enforces. First wait
+    // for node 2 to apply every partition up to its leader, so the fencing
+    // entries are local before it is stopped (a quorum ack alone does not
+    // guarantee that).
+    assert_restarted_matches_prefix(&c, 2);
     c.kill(2);
     c.start(2, Bin::Old);
     await_rollback_refusal(&mut c, 2, "enforcing post-upgrade data");

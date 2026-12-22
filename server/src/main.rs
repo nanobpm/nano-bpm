@@ -34426,7 +34426,6 @@ impl ServerImpl {
         by_key: Option<String>,
         variables: std::collections::BTreeMap<String, Value>,
     ) -> Result<(nanobpmn_engine_core::Key, bool), (u16, String)> {
-        use apis::process_instance::CreateProcessInstanceResponse as R;
         let wire_vars = if variables.is_empty() {
             None
         } else {
@@ -34437,7 +34436,7 @@ impl ServerImpl {
                     .collect(),
             )
         };
-        match self
+        let resp = self
             .forward_create_bounded(
                 by_id,
                 by_key,
@@ -34449,22 +34448,8 @@ impl ServerImpl {
                 None,
                 "stream",
             )
-            .await
-        {
-            R::Status200_TheProcessInstanceWasCreated(result) => result
-                .process_instance_key
-                .0
-                .parse::<u64>()
-                .map(|key| (key, result.process_completed))
-                .map_err(|_| (500, "peer returned a non-numeric instance key".to_string())),
-            R::Status400_TheProvidedDataIsNotValid(p) => Err((400, p.detail)),
-            R::Status409_TheProcessInstanceCreationWasRejectedDueToABusinessIDUniquenessConflict(p) => {
-                Err((409, p.detail))
-            }
-            R::Status503_TheServiceIsCurrentlyUnavailable(p) => Err((503, p.detail)),
-            R::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p) => Err((500, p.detail)),
-            _ => Err((500, "unexpected peer create response".to_string())),
-        }
+            .await;
+        crate::falcon::stream_create_outcome(resp)
     }
 
     /// The Raft job-mutation path (experimental): replicate `command` through the
