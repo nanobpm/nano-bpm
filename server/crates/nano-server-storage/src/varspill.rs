@@ -3381,6 +3381,66 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// Peak WAL size of a spill-only backlog of `rows` payloads: the `-wal`
+    /// file is reused in place after a restart and never shrinks without a
+    /// TRUNCATE checkpoint, so its length is the high-water mark a spill read's
+    /// `walFindFrame` search was exposed to during the whole pre-create.
+    fn peak_wal_bytes_for_backlog(rows: u64, tag: &str) -> u64 {
+        let path = std::env::temp_dir().join(format!(
+            "varspill-walratchet-{tag}-{}.sqlite",
+            std::process::id()
+        ));
+        let wal = path.with_extension("sqlite-wal");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&wal);
+        let mut store = VarSpillStore::open_with_params(Some(&path), 1, 100).unwrap();
+        store.ckpt_write_bytes = 256 * 1024;
+        let mut vars = BTreeMap::new();
+        vars.insert("payload".to_string(), Value::Str("x".repeat(10_000)));
+        // `put` only queues work for the background worker, so without a
+        // barrier the peak would also measure worker scheduling lag (#4070
+        // review). Flush at a fixed write interval (~1 MB, a few checkpoint
+        // budgets) to bound that lag. The barrier requests no checkpoint
+        // itself, so disabled write-driven checkpoints still grow the WAL.
+        for key in 0..rows {
+            store.put(key, &vars).unwrap();
+            if (key + 1) % 100 == 0 {
+                assert!(store.flush_forgets(), "forget worker alive");
+            }
+        }
+        assert!(store.flush_forgets(), "forget worker alive");
+        let peak = std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&wal);
+        peak
+    }
+
+    #[test]
+    fn spill_wal_peak_is_independent_of_backlog_size() {
+        // #4067 cost ratchet: the 750k drain collapse (#3188) came from the
+        // varspill WAL growing with the spilled backlog, which made every spill
+        // read's `walFindFrame` search linear in backlog size, so the drain
+        // cost per instance rose with the backlog (superlinear total cost above
+        // the 600k regime). The backstop-scan ratchet in `journal.rs` cannot see
+        // this mechanism. Pin the cost *shape*: quadrupling the spilled backlog
+        // must not grow the peak WAL a reader searches. Without write-driven
+        // checkpoints the peak scales ~4x here (~20 MB -> ~80 MB).
+        let small = peak_wal_bytes_for_backlog(1_000, "small");
+        let large = peak_wal_bytes_for_backlog(4_000, "large");
+        assert!(
+            small > 0,
+            "the WAL was never written: the ratchet is vacuous"
+        );
+        // A WAL restart can be missed by one budget when a write overlaps a
+        // checkpoint, so allow 2x plus slack; linear growth would be 4x.
+        assert!(
+            large <= 2 * small + 1024 * 1024,
+            "peak WAL grew with the backlog: {small} bytes at 1k rows, {large} bytes at 4k \
+             (spill reads pay an O(WAL) frame search, so drain cost goes superlinear)"
+        );
+    }
+
     #[test]
     fn overlapping_writes_do_not_keep_the_wal_from_restarting() {
         // #3188 review: a write that starts before a PASSIVE checkpoint
