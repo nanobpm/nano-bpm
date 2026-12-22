@@ -345,6 +345,13 @@ pub struct Engine {
     /// `SignalOutputCommitted` of this command applied, by subscription, so
     /// conditional re-evaluation sees them as written.
     committed_signal_outputs: BTreeMap<Key, Vec<Event>>,
+    /// The staged signal output plans retained across a staging's commands
+    /// (#4064), by recipient subscription. Never persisted: a cold engine
+    /// rebuilds a plan once from the pinned environment.
+    signal_output_plan_cache: BTreeMap<Key, signal_output_stage::CachedStagePlan>,
+    /// Test probe (#4064): how many staged output plans were fully built.
+    #[cfg(test)]
+    pub(crate) signal_output_plan_builds: std::cell::Cell<usize>,
     /// A fired gateway-owned subscription's payload (#2047 review), keyed by
     /// `(instance, gateway element instance)`, staged by `merge_event_payload`
     /// and consumed by `trigger_event_gateway` later in the same drain, which

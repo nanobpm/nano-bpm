@@ -94,6 +94,9 @@ impl Engine {
             boundary_payloads: BTreeMap::new(),
             preapplied_signal_outputs: std::collections::BTreeSet::new(),
             committed_signal_outputs: BTreeMap::new(),
+            signal_output_plan_cache: std::collections::BTreeMap::new(),
+            #[cfg(test)]
+            signal_output_plan_builds: std::cell::Cell::new(0),
             gateway_trigger_payloads: BTreeMap::new(),
             pending_timer_fires: VecDeque::new(),
             pending_signal_delivery: None,
@@ -1247,6 +1250,9 @@ impl Engine {
             boundary_payloads: BTreeMap::new(),
             preapplied_signal_outputs: std::collections::BTreeSet::new(),
             committed_signal_outputs: BTreeMap::new(),
+            signal_output_plan_cache: std::collections::BTreeMap::new(),
+            #[cfg(test)]
+            signal_output_plan_builds: std::cell::Cell::new(0),
             gateway_trigger_payloads: BTreeMap::new(),
             pending_timer_fires: VecDeque::new(),
             pending_signal_delivery: None,

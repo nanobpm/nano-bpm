@@ -44,7 +44,7 @@ pub use open_waits::{OpenWait, OpenWaitKinds, OpenWaitQuery, merge_open_wait_pag
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 48;
+const SCHEMA_VERSION: i64 = 49;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -247,7 +247,7 @@ const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = -1988669718128703782;
+const SCHEMA_FINGERPRINT: i64 = -908472442318895801;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -606,6 +606,11 @@ CREATE TABLE staged_signal_generation (
     position     INTEGER NOT NULL,
     floor        INTEGER NOT NULL DEFAULT 0
 );
+-- Prune candidates (#4089): journal-advanced generations in position order,
+-- so the bounded prune scan walks only these rows instead of the table. Not
+-- keyed on `floor`: a v48 row committed after a reseed keeps a stale floor.
+CREATE INDEX idx_staged_signal_generation_prunable
+    ON staged_signal_generation(position) WHERE position > 0;
 CREATE TABLE decision_definition_versions (
     decision_key              INTEGER PRIMARY KEY,
     decision_id               TEXT NOT NULL,
@@ -6692,6 +6697,10 @@ impl ReadStore {
                 terminal_keys.push(k);
             }
         }
+        // #4089: retire finished staged-signal generations the cursor this
+        // batch started at already covers (bounded, so a backlog drains across
+        // batches without a long transaction).
+        prune_finished_signal_generations(&tx, base.max(0) as u64, SIGNAL_GENERATION_PRUNE_BATCH)?;
         tx.cexecute(
             "UPDATE meta SET v = v + ?1 WHERE k = 'exported_position'",
             params![events.len() as i64],
@@ -11111,6 +11120,58 @@ fn publish_staged(
     Ok(delta)
 }
 
+/// Rows [`prune_finished_signal_generations`] retires per export batch.
+const SIGNAL_GENERATION_PRUNE_BATCH: i64 = 64;
+
+/// Deletes up to `limit` FINISHED `staged_signal_generation` rows (#4089)
+/// whose position is at or below `cursor`, and raises the snapshot fence to
+/// the highest pruned position (never past it), so a replay of any pruned
+/// generation's events stays a no-op. Returns the number of rows pruned.
+///
+/// Finished: the row was advanced by a journal event (`position > 0`; a
+/// reseeded row at 0 still holds a snapshot buffer) and buffers no chunks —
+/// a committed or cleared generation. The snapshot `floor` is deliberately
+/// NOT consulted: a positive floor only exists while its adopted buffer
+/// (chunks `[0, floor)`) does, so an empty buffer already proves the
+/// generation finished — including a row a v48 store committed after a
+/// reseed without clearing its floor, which the additive v49 migration
+/// carries over unchanged.
+/// Unreachable: the export window skips every event at or below the cursor,
+/// so no replay can project one again; the fence makes that local to the row.
+fn prune_finished_signal_generations(
+    tx: &rusqlite::Transaction,
+    cursor: u64,
+    limit: i64,
+) -> rusqlite::Result<usize> {
+    let cursor = i64::try_from(cursor).unwrap_or(i64::MAX);
+    let victims: Vec<(i64, i64)> = {
+        let mut stmt = tx.prepare_cached(
+            "SELECT subscription, position FROM staged_signal_generation g \
+             WHERE position > 0 AND position <= ?1 \
+             AND NOT EXISTS (SELECT 1 FROM staged_signal_output o \
+                             WHERE o.subscription = g.subscription) \
+             ORDER BY position LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![cursor, limit], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    let Some(highest) = victims.iter().map(|v| v.1).max() else {
+        return Ok(0);
+    };
+    tx.cexecute(
+        "INSERT INTO meta (k, v) VALUES ('staged_signal_fence', ?1) \
+         ON CONFLICT(k) DO UPDATE SET v = MAX(v, excluded.v)",
+        params![highest],
+    )?;
+    for (subscription, _) in &victims {
+        tx.cexecute(
+            "DELETE FROM staged_signal_generation WHERE subscription = ?1",
+            params![*subscription],
+        )?;
+    }
+    Ok(victims.len())
+}
+
 /// Records a staged-output event of `subscription` at journal `position`
 /// and returns whether it is fresh (#3611): only an event at a position
 /// STRICTLY after the last one projected for the subscription projects, so
@@ -13797,6 +13858,14 @@ fn project_event(
             if signal_generation_advance(tx, *subscription_key, *signal_key, position)? {
                 delta =
                     publish_signal_tokens(tx, *subscription_key, *signal_key, position, now_ms)?;
+                // The generation is finished: its chunks all sit at or below
+                // this position, so the position guard (and, once pruned, the
+                // fence) rejects their replay and the snapshot floor is moot.
+                // Clearing it marks the row prunable (#4089).
+                tx.cexecute(
+                    "UPDATE staged_signal_generation SET floor = 0 WHERE subscription = ?1",
+                    params![*subscription_key as i64],
+                )?;
             }
         }
         Event::SignalOutputStagingCleared {
@@ -40006,6 +40075,182 @@ mod staged_signal_output_tests {
         }];
         store.export(&commit.iter().collect::<Vec<_>>()).unwrap();
         assert_eq!(names(&store, ik), ["blob", "x"]);
+    }
+
+    /// #4089 (review r5022802202): a v48 store may hold a generation that
+    /// committed after a snapshot reseed without clearing its replay floor
+    /// (`position > 0`, `floor > 0`, no buffered chunks). The additive v49
+    /// migration keeps it as-is, so pruning must not key on `floor`, or the
+    /// row would never be retired. An unfinished reseeded row (floor > 0 with
+    /// its buffer still present) must stay.
+    #[test]
+    fn legacy_committed_generation_with_stale_floor_is_pruned() {
+        let (_, log, _) = setup(100_000);
+        let store = ReadStore::open(None).unwrap();
+        store.export(&log.iter().collect::<Vec<_>>()).unwrap();
+        let pos = store.exported_position();
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO staged_signal_generation (subscription, signal, position, floor) \
+                 VALUES (7, 5, ?1, 3), (8, 5, ?1, 2)",
+                rusqlite::params![pos as i64],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO staged_signal_output (subscription, signal, seq, idx, token) \
+                 VALUES (8, 5, 0, 0, '{}')",
+                [],
+            )
+            .unwrap();
+        }
+        store
+            .export(&[&Event::SignalOutputStagingCleared {
+                instance_key: 1,
+                subscription_key: 424_242,
+                signal_key: 1,
+            }])
+            .unwrap();
+        let conn = store.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT subscription FROM staged_signal_generation ORDER BY subscription")
+            .unwrap();
+        let left: Vec<i64> = stmt
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            left,
+            [8, 424_242],
+            "stale-floor finished row pruned, buffered one kept"
+        );
+    }
+
+    /// #4089: a finished generation's replay-identity row is pruned once
+    /// the cursor covers it (bounded per export batch), an unfinished one
+    /// never is, and an overlapping-prefix replay of a pruned generation
+    /// still changes nothing.
+    #[test]
+    fn finished_generations_are_pruned_and_their_replay_stays_a_no_op() {
+        use nanobpmn_engine_core::staged_output;
+
+        use super::read_surface_tests::replay_at;
+        let (_, log, ik) = setup(100_000);
+        let store = ReadStore::open(None).unwrap();
+        store.export(&log.iter().collect::<Vec<_>>()).unwrap();
+        let tokens = |name: &str| {
+            staged_output::encode(
+                &[Event::VariablesUpdated {
+                    instance_key: ik,
+                    variables: BTreeMap::from([(name.to_owned(), Value::Int(3))]),
+                }],
+                64,
+            )
+            .unwrap()
+        };
+        let stage = |sub: u64, name: &str| Event::SignalOutputStaged {
+            instance_key: ik,
+            subscription_key: sub,
+            signal_key: 5,
+            seq: 0,
+            now_ms: 0,
+            rng_state: 0,
+            tokens: tokens(name),
+        };
+        let one = |e: &Event| -> u64 {
+            store.export(&[e]).unwrap();
+            store.exported_position() as u64
+        };
+        let generations = || -> Vec<i64> {
+            let conn = store.conn.lock().unwrap();
+            let mut stmt = conn
+                .prepare("SELECT subscription FROM staged_signal_generation ORDER BY subscription")
+                .unwrap();
+            stmt.query_map([], |r| r.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        // An unfinished staging, then many finished (committed or cleared)
+        // generations — more than two prune batches' worth — exported in ONE
+        // batch, so the eligible backlog really exceeds the batch limit.
+        one(&stage(9_999, "pending"));
+        let base = store.exported_position() as u64;
+        let mut batch = Vec::new();
+        let mut replays = Vec::new();
+        for sub in 1..=150u64 {
+            let s = stage(sub, &format!("v{sub}"));
+            let end = if sub % 3 == 0 {
+                Event::SignalOutputStagingCleared {
+                    instance_key: ik,
+                    subscription_key: sub,
+                    signal_key: 5,
+                }
+            } else {
+                Event::SignalOutputCommitted {
+                    instance_key: ik,
+                    subscription_key: sub,
+                    signal_key: 5,
+                }
+            };
+            let p = base + batch.len() as u64 + 1;
+            replays.push((s.clone(), p, end.clone(), p + 1));
+            batch.push(s);
+            batch.push(end);
+        }
+        store.export(&batch.iter().collect::<Vec<_>>()).unwrap();
+        assert_eq!(
+            generations().len(),
+            151,
+            "nothing pruned within its own batch"
+        );
+        // Maintenance passes: each export batch prunes at most one batch.
+        let noop = |sub: u64| Event::SignalOutputStagingCleared {
+            instance_key: ik,
+            subscription_key: sub,
+            signal_key: 1,
+        };
+        let mut counts = Vec::new();
+        for sub in 0..4u64 {
+            one(&noop(424_242 + sub));
+            counts.push(generations().len());
+        }
+        // 151 - 64 + 1 noop row, then - 64 + 1, then the last 22 and both
+        // earlier noop rows go, leaving each later pass one fresh noop row.
+        assert_eq!(counts, [88, 25, 2, 2], "bounded per-batch pruning");
+        assert_eq!(
+            generations(),
+            [9_999, 424_245],
+            "only the unfinished staging and the rows still within reach remain"
+        );
+        let before = names(&store, ik);
+        let staged_rows = || -> i64 {
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .query_row("SELECT COUNT(*) FROM staged_signal_output", [], |r| {
+                    r.get(0)
+                })
+                .unwrap()
+        };
+        let staged_before = staged_rows();
+        // Overlapping-prefix replay of every pruned generation.
+        for (s, p_stage, end, p_end) in &replays {
+            replay_at(&store, s, *p_stage, 0);
+            replay_at(&store, end, *p_end, 0);
+        }
+        assert_eq!(names(&store, ik), before, "replay republished nothing");
+        assert_eq!(staged_rows(), staged_before, "replay re-staged nothing");
+        assert_eq!(generations(), [9_999, 424_245], "replay recreated no row");
+        // The unfinished staging still commits.
+        one(&Event::SignalOutputCommitted {
+            instance_key: ik,
+            subscription_key: 9_999,
+            signal_key: 5,
+        });
+        assert!(names(&store, ik).contains(&"pending".to_owned()));
     }
 
     /// Review findings (overlapping-prefix replay): signal keys are monotonic
