@@ -72,8 +72,11 @@ fn staging_path(root: &Path) -> PathBuf {
     raft_dir(root).join(STAGING_FILE)
 }
 
+/// Fsyncs a directory so a rename or a new entry in it is durable. Reuses
+/// the crate's Windows-safe helper: opening a directory as a file fails on
+/// Windows, where the rename is already durable once it returns.
 fn sync_dir(dir: &Path) -> std::io::Result<()> {
-    std::fs::File::open(dir)?.sync_all()
+    crate::sync_marker_parent_dir(Some(dir))
 }
 
 /// Writes `bytes` to `path` atomically: temp file, fsync, rename, fsync of
@@ -114,7 +117,13 @@ fn remove_file_if_present(path: &Path) -> std::io::Result<()> {
 /// so anything there is a leftover.
 pub(crate) fn begin_staging(root: &Path, partitions: &[u64]) -> std::io::Result<()> {
     let dir = raft_dir(root);
+    let created = !dir.exists();
     std::fs::create_dir_all(&dir)?;
+    if created {
+        // The new `raft` entry itself must survive power loss, or an
+        // acknowledged promotion could lose its whole recovery directory.
+        sync_dir(root)?;
+    }
     // A marker from an earlier promotion no longer describes the lineage
     // about to be formed: drop it first, so a crash from here on boots the
     // node as an observer rather than resuming wiped directories.
@@ -136,9 +145,11 @@ pub(crate) fn commit_marker(root: &Path, marker: &PromotionMarker) -> std::io::R
     sync_dir(&raft_dir(root))
 }
 
-/// Undoes a staged promotion that did not commit: removes the member
-/// directories it staged, then the staging record. Never touches a
-/// committed marker.
+/// Undoes a staged promotion that did not commit (or whose commit failed
+/// part-way, possibly after the marker was published): durably invalidates
+/// any marker FIRST, then removes the member directories it staged, then the
+/// staging record. A marker never outlives its directories: when the marker
+/// cannot be invalidated, no directory is deleted.
 pub(crate) fn abort_staging(root: &Path) -> std::io::Result<()> {
     let staging = staging_path(root);
     let text = match std::fs::read_to_string(&staging) {
@@ -146,6 +157,10 @@ pub(crate) fn abort_staging(root: &Path) -> std::io::Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
+    if marker_path(root).exists() {
+        remove_file_if_present(&marker_path(root))?;
+        sync_dir(&raft_dir(root))?;
+    }
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() {
@@ -161,6 +176,27 @@ pub(crate) fn abort_staging(root: &Path) -> std::io::Result<()> {
     }
     remove_file_if_present(&staging)?;
     sync_dir(&raft_dir(root))
+}
+
+/// Durably retires partition `p` from the committed marker (#3703): called
+/// before this node adopts another node's higher-epoch lineage of `p`, so a
+/// restart never resumes the superseded sole-voter lineage. The marker is
+/// rewritten atomically without `p`, or removed when `p` was its last
+/// partition. A no-op when no marker covers `p`.
+pub(crate) fn retire_partition(root: &Path, p: u64) -> std::io::Result<()> {
+    let Some(mut marker) = read_marker(root).map_err(std::io::Error::other)? else {
+        return Ok(());
+    };
+    if marker.epoch_of(p).is_none() {
+        return Ok(());
+    }
+    marker.partitions.retain(|e| e.partition != p);
+    if marker.partitions.is_empty() {
+        remove_file_if_present(&marker_path(root))?;
+        return sync_dir(&raft_dir(root));
+    }
+    let bytes = serde_json::to_vec_pretty(&marker).map_err(std::io::Error::other)?;
+    write_atomic(&marker_path(root), &bytes)
 }
 
 /// Reads the committed marker, `None` when there is none.
@@ -334,6 +370,49 @@ mod tests {
         assert!(verify_recovered_lineage(3, 0, 7, &[0], Some(7)).is_err());
         assert!(verify_recovered_lineage(3, 0, 7, &[3], Some(8)).is_err());
         assert!(verify_recovered_lineage(3, 0, 7, &[3], None).is_err());
+    }
+
+    #[test]
+    fn an_abort_after_marker_publication_invalidates_the_marker_before_deleting() {
+        // `commit_marker` can fail after the rename (directory sync, staging
+        // removal): the rollback must not leave a marker naming deleted dirs.
+        let root = tempfile::tempdir().expect("tempdir");
+        begin_staging(root.path(), &[0, 1]).expect("stage");
+        fill(root.path(), 0);
+        fill(root.path(), 1);
+        let bytes = serde_json::to_vec(&marker(3)).expect("json");
+        write_atomic(&marker_path(root.path()), &bytes).expect("publish");
+        abort_staging(root.path()).expect("abort");
+        assert_eq!(read_marker(root.path()), Ok(None));
+        assert!(!member_dir(root.path(), 0).exists());
+        assert_eq!(recover_at_boot(root.path(), 3, 2), Ok(None));
+    }
+
+    #[test]
+    fn staging_creates_the_raft_dir_under_a_fresh_root() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let fresh = root.path().join("data");
+        std::fs::create_dir(&fresh).expect("mkdir");
+        begin_staging(&fresh, &[0]).expect("stage");
+        assert!(raft_dir(&fresh).is_dir());
+        assert!(staging_path(&fresh).exists());
+    }
+
+    #[test]
+    fn retiring_a_partition_drops_it_from_the_marker_and_the_last_one_removes_it() {
+        let root = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(raft_dir(root.path())).expect("mkdir");
+        retire_partition(root.path(), 0).expect("no marker is a no-op");
+        commit_marker(root.path(), &marker(3)).expect("commit");
+        retire_partition(root.path(), 5).expect("unmarked is a no-op");
+        assert_eq!(read_marker(root.path()), Ok(Some(marker(3))));
+        retire_partition(root.path(), 0).expect("retire 0");
+        let left = read_marker(root.path()).expect("read").expect("marker");
+        assert_eq!(left.epoch_of(0), None);
+        assert_eq!(left.epoch_of(1), Some(7));
+        retire_partition(root.path(), 1).expect("retire 1");
+        assert_eq!(read_marker(root.path()), Ok(None));
+        assert_eq!(recover_at_boot(root.path(), 3, 2), Ok(None));
     }
 
     #[test]

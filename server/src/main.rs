@@ -30032,6 +30032,32 @@ impl ServerImpl {
         // register between this handler's decision and its rebuild, and an
         // older handler can never replace a newer receiver and still ack.
         let rebuild_guard = self.partition_rebuild_lock(p).lock_owned().await;
+        // #3703: a promoted observer about to adopt ANOTHER node's newer
+        // lineage of `p` first durably retires `p` from its promotion marker,
+        // so a restart never resumes the superseded sole-voter lineage beside
+        // the new leader. Decided under the rebuild lock, which serializes
+        // every register move of `p`; a failed retirement refuses to ack.
+        if leader_node != me {
+            let would_win = {
+                let map = self
+                    .promotion_epoch
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let (cur_epoch, cur_leader) =
+                    map.get(&p).copied().unwrap_or((0, crate::fence::NO_LEADER));
+                crate::fence::wins(cur_epoch, cur_leader, epoch, leader_node)
+            };
+            if would_win
+                && let Some(root) = self.observer_promotion_root()
+                && let Err(e) = promoted_lineage::retire_partition(&root, p)
+            {
+                tracing::error!(
+                    "observer promotion: node {me} cannot retire partition {p} from its \
+                     promotion marker before adopting node {leader_node}'s epoch {epoch}: {e}"
+                );
+                return false;
+            }
+        }
         // Fence decision under the lock: wins(epoch, leader) iff strictly newer, or
         // same epoch with a lower node id. `cur_leader` defaults to u64::MAX so any
         // real promotion at epoch >= 1 beats the implicit (0, _) incumbent state.
