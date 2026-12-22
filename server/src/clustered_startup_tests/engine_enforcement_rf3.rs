@@ -230,6 +230,10 @@ async fn rf3_strict_mode_holds_writes_until_enforcement_is_in_force() {
     let nodes = [&n0, &n1, &n2];
     await_agreed_leaders(&nodes).await;
     applied_barrier(&nodes).await;
+    // `assert_enforced` creates `demo` instances; deploy it before strict
+    // mode holds writes.
+    deploy_demo(&n0).await;
+    applied_barrier(&nodes).await;
     for node in nodes {
         node.engine_enforcement
             .configure(crate::engine_enforcement::Setting {
