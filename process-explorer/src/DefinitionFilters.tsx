@@ -20,9 +20,9 @@ import {
   VERSIONS_QUERY_KEY,
 } from "./queryKeys.ts";
 import {
+  DefinitionDeletionHost,
   DeleteDefinitionButton,
-  DeleteDefinitionDialog,
-  type DeletionTarget,
+  useDeletionHost,
 } from "./DeleteDefinition.tsx";
 
 export { PROCESSES_QUERY_KEY, SELECTED_VERSION_QUERY_KEY, VERSIONS_QUERY_KEY };
@@ -271,13 +271,32 @@ export async function findVersion(
  * The process / version selectors over the data source. Renders nothing when
  * the source has no `definitions` capability.
  */
-export function ProcessFilterControls({
+export function ProcessFilterControls(props: {
+  filters: ExplorerFilters;
+  onChange: (change: FilterChange) => void;
+}) {
+  // The delete dialog lives in the nearest `DefinitionDeletionHost`, so it
+  // outlives these controls (nano-bpm#2897); standalone, they bring their own.
+  const host = useDeletionHost();
+  // Nothing to render (nor a host to wrap it in) without definitions.
+  const hasDefinitions = useExplorerData().definitions != null;
+  if (!hasDefinitions) return null;
+  const controls = <ProcessFilterControlsBody {...props} />;
+  return host ? (
+    controls
+  ) : (
+    <DefinitionDeletionHost>{controls}</DefinitionDeletionHost>
+  );
+}
+
+function ProcessFilterControlsBody({
   filters,
   onChange,
 }: {
   filters: ExplorerFilters;
   onChange: (change: FilterChange) => void;
 }) {
+  const openDeletion = useDeletionHost();
   const definitions = useExplorerData().definitions;
   const [processSearch, setProcessSearch] = useState("");
   const [processPage, setProcessPage] = useState(0);
@@ -287,7 +306,6 @@ export function ProcessFilterControls({
     page: 0,
   });
   const versionPage = versionPageFor(versionPaging, selectedId);
-  const [deleting, setDeleting] = useState<DeletionTarget>();
   const processes = useQuery({
     queryKey: [PROCESSES_QUERY_KEY, processPage, processSearch],
     queryFn: () =>
@@ -379,38 +397,36 @@ export function ProcessFilterControls({
         processName={processName ?? selectedId}
         version={selectedVersion}
         onOpen={() =>
-          setDeleting({
-            processName: processName ?? selectedId,
-            version: selectedVersion,
-            isLastVersion: (versions.data?.total ?? 0) <= 1,
-          })
+          openDeletion?.(
+            {
+              processName: processName ?? selectedId,
+              processDefinitionId: selectedId,
+              version: selectedVersion,
+              isLastVersion: (versions.data?.total ?? 0) <= 1,
+            },
+            (deleted) => {
+              // The lists shrink: a page that held only the deleted row would
+              // be empty with no pager left to leave it, so restart both at
+              // page 0. (A no-op when these controls unmounted meanwhile;
+              // remounted ones start at page 0.)
+              setProcessPage(0);
+              setVersionPaging({ processDefinitionId: selectedId, page: 0 });
+              // The deleted version leaves the selector; when it was the last
+              // version, the process is gone too.
+              onChange(
+                deleted.isLastVersion
+                  ? { kind: "process", processDefinitionId: undefined }
+                  : { kind: "version", version: undefined },
+              );
+              // Focus moves to a selector in the host, which outlives these
+              // controls across a breakpoint switch (nano-bpm#2897).
+            },
+          )
         }
       />
     ) : undefined;
-  const dialog = deleting && (
-    <DeleteDefinitionDialog
-      target={deleting}
-      onClose={(deleted) => {
-        setDeleting(undefined);
-        // The deleted version leaves the selector; when it was the last
-        // version, the process is gone too.
-        if (deleted) {
-          // The lists shrink: a page that held only the deleted row would be
-          // empty with no pager left to leave it, so restart both at page 0.
-          setProcessPage(0);
-          setVersionPaging({ processDefinitionId: selectedId, page: 0 });
-          onChange(
-            deleting.isLastVersion
-              ? { kind: "process", processDefinitionId: undefined }
-              : { kind: "version", version: undefined },
-          );
-        }
-      }}
-    />
-  );
   return (
     <>
-      {dialog}
       <ProcessFilterFields
         versionAction={versionAction}
         filters={filters}

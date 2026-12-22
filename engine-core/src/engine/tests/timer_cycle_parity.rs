@@ -233,6 +233,7 @@ fn cluster_variables_resolve_in_a_timer_start_expression() {
             kind: ClusterVariableKind::Json,
             metadata: BTreeMap::new(),
             distributed: false,
+            revision: 0,
         })
         .unwrap();
     deploy_at(&mut engine, start_process("p", "=sweepCycle"), 0);
@@ -478,6 +479,7 @@ fn invalid_start_expression_fallback_collapses_missed_fires() {
             kind: ClusterVariableKind::Json,
             metadata: BTreeMap::new(),
             distributed: false,
+            revision: 0,
         })
         .unwrap();
     deploy_at(&mut engine, start_process("p", "=tickCycle"), 0);
@@ -487,6 +489,7 @@ fn invalid_start_expression_fallback_collapses_missed_fires() {
             tenant_id: None,
             name: "tickCycle".to_string(),
             distributed: false,
+            revision: 0,
         })
         .unwrap();
     engine.trigger_timers(1_000_000);

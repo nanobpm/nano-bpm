@@ -2,8 +2,8 @@
 //! (issue #2451).
 //!
 //! Every rustls config in Nano — peer TLS on `/cluster`, the raft `wss://`
-//! uplink, the console's outbound HTTPS, the remote export sink and ProcessOS's
-//! LLM clients — is built from [`provider`], so the provider and its key
+//! uplink, the console's outbound HTTPS, the remote export sink and the optimization
+//! plane's LLM clients — is built from [`provider`], so the provider and its key
 //! exchange groups cannot drift between call sites. The provider is
 //! `aws-lc-rs`, the only rustls provider with ML-KEM, and by default it prefers
 //! the hybrid post-quantum group `X25519MLKEM768` (protects against "harvest

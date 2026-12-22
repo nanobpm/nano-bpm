@@ -58,6 +58,7 @@ const PROCESS_INSTANCE_STATE_MATCHERS = {
   ACTIVE: "isActive",
   COMPLETED: "hasCompleted",
   TERMINATED: "isTerminated",
+  SUSPENDED: "isSuspended",
 } satisfies Record<ProcessInstanceState, keyof InstanceAssert>;
 
 // ---------------------------------------------------------------------------

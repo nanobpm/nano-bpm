@@ -1,0 +1,344 @@
+//! The two-phase read API: narrow, then fetch.
+//!
+//! Phase 1 selects only `(key, sort)` through the compiled query, in keyset
+//! chunks, evaluating residual predicates in memory until a page of `n + 1`
+//! matches is found or the explicit [`RowBudget`] is spent. Phase 2 hands only
+//! the page's keys to the caller's `fetch`, so wide columns are read for the
+//! returned page and nothing else.
+
+use rusqlite::Connection;
+
+use super::ReadModelError;
+use super::compiler::{
+    Cursor, PageDirection, Predicate, QuerySpec, WhereClauses, compile, predicate_clauses,
+    row_order,
+};
+use super::field::{ResourceDecl, Value};
+
+/// Candidate rows read per phase-1 chunk when residual predicates must be
+/// evaluated in memory.
+pub const RESIDUAL_CHUNK: usize = 256;
+
+/// The maximum number of candidate rows phase 1 may scan. Exceeding it is an
+/// error ([`ReadModelError::RowBudgetExceeded`]), never a silent full scan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowBudget(pub usize);
+
+/// Per-query options.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadOptions {
+    pub budget: RowBudget,
+    /// Record `EXPLAIN QUERY PLAN` of the phase-1 query in [`QueryStats::plan`].
+    pub explain: bool,
+}
+
+/// What one search cost: the metrics-bench task wires these into per-route
+/// rows-scanned/returned metrics and the slow-query WARN.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QueryStats {
+    /// Candidate rows phase 1 read from SQLite.
+    pub rows_scanned: u64,
+    /// Rows on the returned page.
+    pub rows_returned: u64,
+    /// Phase-1 statements executed (keyset chunks).
+    pub statements: u64,
+    /// Predicates evaluated in memory instead of SQL.
+    pub residual_predicates: u64,
+    /// `EXPLAIN QUERY PLAN` detail lines of the first phase-1 statement
+    /// (empty unless [`ReadOptions::explain`]).
+    pub plan: Vec<String>,
+}
+
+/// One page of results.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Page<T> {
+    /// Rows in sort order, as `fetch` returned them.
+    pub items: Vec<T>,
+    /// The page's positions `(sort value, key)` in sort order; their keys are
+    /// what `fetch` was given.
+    pub rows: Vec<Cursor>,
+    /// More rows exist beyond this page in the walk direction.
+    pub has_more: bool,
+    /// Cursor of the first / last row (for `searchBefore` / `searchAfter`).
+    pub first: Option<Cursor>,
+    pub last: Option<Cursor>,
+}
+
+/// `EXPLAIN QUERY PLAN` detail lines for `sql`.
+pub fn explain(
+    conn: &Connection,
+    sql: &str,
+    params: &[Value],
+) -> Result<Vec<String>, ReadModelError> {
+    let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |r| {
+        r.get::<_, String>(3)
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// Runs a search: phase 1 narrows to the page's keys, phase 2 `fetch`es them.
+///
+/// `residual(conn, key, predicates)` decides residual predicates for one
+/// candidate (only called when the compiler left some). `fetch(conn, keys)`
+/// must return the rows for `keys` in the order given.
+pub fn select_page<T>(
+    conn: &Connection,
+    resource: &ResourceDecl,
+    spec: &QuerySpec,
+    opts: ReadOptions,
+    mut residual: impl FnMut(&Connection, i64, &[Predicate]) -> Result<bool, ReadModelError>,
+    fetch: impl FnOnce(&Connection, &[i64]) -> Result<Vec<T>, ReadModelError>,
+) -> Result<(Page<T>, QueryStats), ReadModelError> {
+    let want = spec.limit.saturating_add(1);
+    let mut stats = QueryStats::default();
+    let mut hits: Vec<(i64, Value)> = Vec::new();
+    let mut cursor = spec.cursor.clone();
+    let budget = opts.budget.0;
+    let mut scanned = 0usize;
+    let has_residual = !compile(resource, spec, None, 0)?.residual.is_empty();
+    loop {
+        // Conservative: a full chunk that ends exactly on the budget errors
+        // even if the table happened to end there too.
+        let left = budget.saturating_sub(scanned);
+        if left == 0 {
+            return Err(ReadModelError::RowBudgetExceeded { budget });
+        }
+        let chunk = if has_residual {
+            want.max(RESIDUAL_CHUNK)
+        } else {
+            want.saturating_sub(hits.len())
+        };
+        let fetch_n = chunk.min(left);
+        let q = compile(resource, spec, cursor.as_ref(), fetch_n)?;
+        if stats.statements == 0 {
+            stats.residual_predicates = q.residual.len() as u64;
+            if opts.explain {
+                stats.plan = explain(conn, &q.sql, &q.params)?;
+            }
+        }
+        stats.statements += 1;
+        let rows: Vec<(i64, Value)> = {
+            let mut stmt = conn.prepare_cached(&q.sql)?;
+            let mut out = Vec::new();
+            let mut rs = stmt.query(rusqlite::params_from_iter(q.params.iter()))?;
+            while let Some(r) = rs.next()? {
+                let k: i64 = r.get(0)?;
+                let s = Value::from_sql(r.get_ref(1)?, resource.key_column)?;
+                out.push((k, s));
+            }
+            out
+        };
+        scanned += rows.len();
+        stats.rows_scanned = scanned as u64;
+        let full_chunk = rows.len() == fetch_n;
+        let mut done = false;
+        for (k, s) in rows {
+            cursor = Some(Cursor {
+                sort_value: s.clone(),
+                key: k,
+            });
+            if q.residual.is_empty() || residual(conn, k, &q.residual)? {
+                hits.push((k, s));
+                if hits.len() >= want {
+                    done = true;
+                    break;
+                }
+            }
+        }
+        if done || !full_chunk {
+            break;
+        }
+    }
+    let has_more = hits.len() > spec.limit;
+    hits.truncate(spec.limit);
+    if spec.direction == PageDirection::Before {
+        hits.reverse();
+    }
+    let rows: Vec<Cursor> = hits
+        .into_iter()
+        .map(|(key, sort_value)| Cursor { sort_value, key })
+        .collect();
+    let first = rows.first().cloned();
+    let last = rows.last().cloned();
+    let keys: Vec<i64> = rows.iter().map(|c| c.key).collect();
+    let items = if keys.is_empty() {
+        Vec::new()
+    } else {
+        fetch(conn, &keys)?
+    };
+    stats.rows_returned = items.len() as u64;
+    Ok((
+        Page {
+            items,
+            rows,
+            has_more,
+            first,
+            last,
+        },
+        stats,
+    ))
+}
+
+/// The `WHERE` of a read that must select exactly what `predicates` select:
+/// a predicate the SQL cannot express fails closed instead of widening it.
+fn exact_where(
+    resource: &ResourceDecl,
+    predicates: &[Predicate],
+) -> Result<(String, Vec<Value>), ReadModelError> {
+    let WhereClauses {
+        clauses,
+        params,
+        residual,
+    } = predicate_clauses(resource, predicates)?;
+    if let Some(p) = residual.first() {
+        return Err(ReadModelError::InvalidValue {
+            field: p.field.clone(),
+            reason: "the predicate has no exact SQL form",
+        });
+    }
+    Ok((where_sql(&clauses), params))
+}
+
+/// ` WHERE a AND b ...`, or nothing at all when there are no clauses: an
+/// unfiltered query must carry no `WHERE` (not even `WHERE 1`), or SQLite
+/// loses its optimized `COUNT(*)` and walks the whole index per page.
+fn where_sql(clauses: &[String]) -> String {
+    if clauses.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", clauses.join(" AND "))
+    }
+}
+
+/// `COUNT(*)` of `resource`'s rows matching every one of `predicates` (each
+/// must have an exact SQL form). The one count both a search handler's
+/// `totalItems` and its benchmark probe run.
+pub fn count_matching(
+    conn: &Connection,
+    resource: &ResourceDecl,
+    predicates: &[Predicate],
+) -> Result<u64, ReadModelError> {
+    let (filter, params) = exact_where(resource, predicates)?;
+    let sql = format!("SELECT COUNT(*) FROM {}{filter}", resource.table);
+    let n: i64 = conn.query_row(&sql, rusqlite::params_from_iter(params.iter()), |r| {
+        r.get(0)
+    })?;
+    Ok(u64::try_from(n).unwrap_or(0))
+}
+
+/// The sort value of the row `key`, if that row exists AND matches every one
+/// of `predicates`: the check a cursor must pass before a page seeks from it
+/// (a cursor naming a vanished or filtered-out row cannot be placed). The
+/// value is `sort_field`'s column, or the key itself when there is no sort.
+pub fn cursor_sort_value(
+    conn: &Connection,
+    resource: &ResourceDecl,
+    predicates: &[Predicate],
+    key: i64,
+    sort_field: Option<&str>,
+) -> Result<Option<Value>, ReadModelError> {
+    let column = match sort_field {
+        None => resource.key_column,
+        Some(name) => {
+            resource
+                .field(name)
+                .ok_or_else(|| ReadModelError::UnknownField {
+                    resource: resource.name,
+                    field: name.to_owned(),
+                })?
+                .column
+        }
+    };
+    let (filter, mut params) = exact_where(resource, predicates)?;
+    let key_clause = format!("{} = ?", resource.key_column);
+    let filter = if filter.is_empty() {
+        format!(" WHERE {key_clause}")
+    } else {
+        format!("{filter} AND {key_clause}")
+    };
+    let sql = format!(
+        "SELECT {} FROM {}{filter}",
+        super::compiler::operand(column),
+        resource.table,
+    );
+    params.push(Value::Int(key));
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(params.iter()))?;
+    match rows.next()? {
+        Some(r) => Ok(Some(Value::from_sql(r.get_ref(0)?, column)?)),
+        None => Ok(None),
+    }
+}
+
+/// Merges per-shard key pages of the same `spec` into one page, as if the
+/// shards were one table: the gateway's sharded read model runs the search on
+/// every shard (each bounded by the same page size) and merges here.
+pub fn merge_key_pages(
+    resource: &ResourceDecl,
+    spec: &QuerySpec,
+    pages: Vec<(Page<i64>, QueryStats)>,
+) -> (Page<i64>, QueryStats) {
+    let mut stats = QueryStats::default();
+    let mut rows: Vec<Cursor> = Vec::new();
+    let mut has_more = false;
+    for (page, s) in pages {
+        if stats.statements == 0 {
+            stats.plan = s.plan;
+        }
+        stats.rows_scanned = stats.rows_scanned.saturating_add(s.rows_scanned);
+        stats.statements = stats.statements.saturating_add(s.statements);
+        stats.residual_predicates = stats.residual_predicates.max(s.residual_predicates);
+        has_more |= page.has_more;
+        rows.extend(page.rows);
+    }
+    rows.sort_by(|a, b| {
+        row_order(
+            resource,
+            spec,
+            (&a.sort_value, a.key),
+            (&b.sort_value, b.key),
+        )
+    });
+    // Replicated resources (definitions, resources) live on several shards:
+    // one key is one row, so keep its first occurrence before paging.
+    let mut seen = std::collections::HashSet::new();
+    rows.retain(|c| seen.insert(c.key));
+    if rows.len() > spec.limit {
+        has_more = true;
+        match spec.direction {
+            PageDirection::After => rows.truncate(spec.limit),
+            PageDirection::Before => {
+                rows.drain(..rows.len() - spec.limit);
+            }
+        }
+    }
+    let items: Vec<i64> = rows.iter().map(|c| c.key).collect();
+    stats.rows_returned = items.len() as u64;
+    let page = Page {
+        first: rows.first().cloned(),
+        last: rows.last().cloned(),
+        items,
+        rows,
+        has_more,
+    };
+    (page, stats)
+}
+
+#[cfg(test)]
+mod where_sql_tests {
+    use super::where_sql;
+
+    #[test]
+    fn no_clauses_emit_no_where() {
+        assert_eq!(where_sql(&[]), "");
+    }
+
+    #[test]
+    fn clauses_join_with_and() {
+        assert_eq!(
+            where_sql(&["a = ?".into(), "b = ?".into()]),
+            " WHERE a = ? AND b = ?"
+        );
+    }
+}

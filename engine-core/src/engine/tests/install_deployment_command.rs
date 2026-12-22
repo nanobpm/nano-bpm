@@ -326,7 +326,10 @@ fn begin_discards_a_stale_partial_unit_and_publish_leaves_the_buffer_alone() {
     assert!(!plain
         .iter()
         .any(|e| matches!(e, Event::DeploymentInstallStagingCleared {})));
-    assert_eq!(p1.state().staged_deployment_install, batch1);
+    assert_eq!(
+        p1.state().staged_deployment_install,
+        batch1.iter().cloned().collect()
+    );
     // A new unit begins: the stale caller is discarded, never published.
     let begun = staged(&mut p1, &batch2, crate::InstallStage::Begin { unit: 2 });
     assert!(matches!(
@@ -336,7 +339,10 @@ fn begin_discards_a_stale_partial_unit_and_publish_leaves_the_buffer_alone() {
             Event::DeploymentInstallStaged { .. }
         ]
     ));
-    assert_eq!(p1.state().staged_deployment_install, batch2);
+    assert_eq!(
+        p1.state().staged_deployment_install,
+        batch2.iter().cloned().collect()
+    );
     assert!(p1
         .apply_command(Command::create_instance("caller"))
         .is_err());
@@ -397,7 +403,10 @@ fn an_interleaved_foreign_unit_neither_stages_nor_publishes() {
         stale.is_empty(),
         "a foreign Continue stages nothing: {stale:?}"
     );
-    assert_eq!(p1.state().staged_deployment_install, batch2);
+    assert_eq!(
+        p1.state().staged_deployment_install,
+        batch2.iter().cloned().collect()
+    );
     journal.extend(staged(
         &mut p1,
         &[],
@@ -514,7 +523,10 @@ fn a_staged_batch_that_would_outgrow_one_journal_frame_is_refused() {
             "{err:?}"
         );
         assert_eq!(err.problem().status, 400, "refused as a client error");
-        assert_eq!(p1.state().staged_deployment_install, batch1);
+        assert_eq!(
+            p1.state().staged_deployment_install,
+            batch1.iter().cloned().collect()
+        );
         assert!(p1.state().process_versions.is_empty(), "nothing published");
     }
     // A fresh `Begin` of another unit is measured from zero, so it fits.
@@ -679,7 +691,10 @@ fn a_commit_of_the_other_publication_mode_publishes_nothing() {
         crate::InstallStage::Commit { unit: 1, seq: 1 },
     );
     assert!(none.is_empty(), "{none:?}");
-    assert_eq!(p1.state().staged_deployment_install, batch1);
+    assert_eq!(
+        p1.state().staged_deployment_install,
+        batch1.iter().cloned().collect()
+    );
     let mut p2 = Engine::with_partition(1);
     staged(&mut p2, &batch1, crate::InstallStage::Begin { unit: 1 });
     let none = staged(

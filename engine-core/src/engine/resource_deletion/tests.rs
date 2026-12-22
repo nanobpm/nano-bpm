@@ -449,3 +449,47 @@ fn release_step_matches_the_legacy_decision_and_the_tombstone_wins() {
         }
     }
 }
+
+/// #3273: only a drain-stamped `deleteHistory` deletion of a process
+/// definition defers its history cleanup, exhaustively.
+#[test]
+fn defers_history_cleanup_is_exact() {
+    for kind in KINDS.into_iter().flatten() {
+        for delete_history in [false, true] {
+            for drain in [false, true] {
+                assert_eq!(
+                    defers_history_cleanup(kind, delete_history, drain),
+                    drain && delete_history && kind == DeletedResourceKind::Process,
+                    "{kind:?} {delete_history} {drain}"
+                );
+                // A deferral always names a kind whose intent is recorded.
+                if defers_history_cleanup(kind, delete_history, drain) {
+                    assert!(records_cleanup_intent(kind, delete_history));
+                }
+            }
+        }
+    }
+}
+
+/// #3273: the deferred cleanup completes exactly when it is deferred, the
+/// deployment partition holds the tombstone and no finalize is still owed.
+#[test]
+fn deferred_cleanup_step_is_exact_over_every_input() {
+    for deferred in [false, true] {
+        for tombstoned in [false, true] {
+            for copy_owed in [false, true] {
+                let expected = if !deferred {
+                    DeferredCleanupStep::NotDeferred
+                } else if tombstoned && !copy_owed {
+                    DeferredCleanupStep::Complete
+                } else {
+                    DeferredCleanupStep::Wait
+                };
+                assert_eq!(
+                    deferred_cleanup_step(deferred, tombstoned, copy_owed),
+                    expected
+                );
+            }
+        }
+    }
+}

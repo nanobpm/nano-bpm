@@ -69,7 +69,7 @@ fn redirect_uri_follows_the_host() {
     let h = |host: &str| {
         let mut m = HeaderMap::new();
         m.insert(header::HOST, host.parse().unwrap());
-        default_redirect_uri(&m)
+        default_redirect_uri(&m, None, &[])
     };
     assert_eq!(
         h("localhost:8080").as_deref(),
@@ -84,7 +84,49 @@ fn redirect_uri_follows_the_host() {
         Some("https://nano.example.com/console/auth/oidc/callback")
     );
     assert_eq!(h("user@evil.example"), None);
-    assert_eq!(default_redirect_uri(&HeaderMap::new()), None);
+    assert_eq!(default_redirect_uri(&HeaderMap::new(), None, &[]), None);
+}
+
+/// #3325: a TLS-terminating proxy in `NANOBPM_TRUSTED_PROXIES` that serves
+/// `https://localhost:<port>` gets an `https` redirect URI; the same header
+/// from an untrusted peer (or no peer) is ignored.
+#[test]
+fn redirect_uri_honours_a_trusted_proxys_forwarded_proto() {
+    let proxy: std::net::IpAddr = "10.0.0.9".parse().unwrap();
+    let mapped: std::net::IpAddr = "::ffff:10.0.0.9".parse().unwrap();
+    let h = |host: &str, proto: &str, peer: Option<std::net::IpAddr>| {
+        let mut m = HeaderMap::new();
+        m.insert(header::HOST, host.parse().unwrap());
+        m.insert("x-forwarded-proto", proto.parse().unwrap());
+        default_redirect_uri(&m, peer, &[proxy])
+    };
+    assert_eq!(
+        h("localhost:8443", "https", Some(proxy)).as_deref(),
+        Some("https://localhost:8443/console/auth/oidc/callback")
+    );
+    assert_eq!(
+        h("localhost:8443", "HTTPS, http", Some(mapped)).as_deref(),
+        Some("https://localhost:8443/console/auth/oidc/callback")
+    );
+    assert_eq!(
+        h("nano.example.com", "http", Some(proxy)).as_deref(),
+        Some("http://nano.example.com/console/auth/oidc/callback")
+    );
+    // Untrusted or unknown peer: the header is ignored.
+    let other: std::net::IpAddr = "10.0.0.7".parse().unwrap();
+    assert_eq!(
+        h("localhost:8443", "https", Some(other)).as_deref(),
+        Some("http://localhost:8443/console/auth/oidc/callback")
+    );
+    assert_eq!(
+        h("localhost:8443", "https", None).as_deref(),
+        Some("http://localhost:8443/console/auth/oidc/callback")
+    );
+    // A trusted proxy reporting a non-HTTP scheme falls back to the default.
+    assert_eq!(
+        h("localhost:8443", "ftp", Some(proxy)).as_deref(),
+        Some("http://localhost:8443/console/auth/oidc/callback")
+    );
 }
 
 #[test]
@@ -272,6 +314,7 @@ async fn login_redirect_captures_the_session_before_the_gate() {
     let app = apply_login_redirect(
         axum::Router::new().route("/x", axum::routing::get(handle_of)),
         login.clone(),
+        true,
     );
     let alice =
         crate::security::Principal::new("alice", crate::security::PrincipalKind::User, "basic");
@@ -348,6 +391,7 @@ async fn signed_out_browser_is_sent_to_the_login_page() {
             .route("/console/{*rest}", axum::routing::get(deny))
             .route("/v2/topology", axum::routing::get(deny)),
         login_with_basic(),
+        true,
     );
     let nav = |uri: &str| {
         Request::get(uri)
@@ -452,5 +496,49 @@ async fn discovery_is_single_flight_and_backs_off_after_failure() {
         hits.load(Ordering::SeqCst),
         1,
         "backed off after the failure"
+    );
+}
+
+/// #2854: a proxied app's response must never set, overwrite or clear a
+/// gateway cookie (session fixation / forced logout on the console origin).
+#[test]
+fn app_responses_cannot_set_gateway_cookies() {
+    for v in [
+        "__Host-nano_session=; Path=/; Max-Age=0; Secure; HttpOnly",
+        "__Host-nano_session=attacker; Path=/; Secure",
+        "__host-NANO_SESSION=x; Path=/; Secure",
+        " __Host-nano_login =x",
+        "nano_app=x; Path=/console/app-view/other/",
+        "__Host-nano_app=x; Path=/; Secure",
+        "__Host-nano_session",
+    ] {
+        assert!(sets_gateway_cookie(v.as_bytes()), "{v} must be dropped");
+    }
+    assert!(sets_gateway_cookie(b"\xff=x"), "unreadable fails closed");
+    for v in ["theme=dark; Path=/", "nano_session=x", "app_nano_app=1"] {
+        assert!(!sets_gateway_cookie(v.as_bytes()), "{v} is the app's own");
+    }
+}
+
+/// Review #3371 (round 4): request logging (`DEBUG_REST`) never prints the
+/// query or bodies of auth routes, which carry handoff handles and tokens,
+/// OIDC codes and passwords; other routes are logged in full.
+#[test]
+fn auth_routes_are_logged_without_query_or_bodies() {
+    let uri: axum::http::Uri = "/console/auth/app-handoff/acme/begin?h=secret&next=%2Fx"
+        .parse()
+        .unwrap();
+    let (shown, bodies) = loggable_request(&uri);
+    assert_eq!(shown, "/console/auth/app-handoff/acme/begin?<redacted>");
+    assert!(!bodies);
+    let uri: axum::http::Uri = "/console/auth/app-handoff/acme/redeem".parse().unwrap();
+    assert_eq!(
+        loggable_request(&uri),
+        ("/console/auth/app-handoff/acme/redeem".to_string(), false)
+    );
+    let uri: axum::http::Uri = "/v2/topology?x=1".parse().unwrap();
+    assert_eq!(
+        loggable_request(&uri),
+        ("/v2/topology?x=1".to_string(), true)
     );
 }

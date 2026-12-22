@@ -278,6 +278,16 @@ pub struct SequenceFlow {
     /// false — regardless of its document order among the outgoing flows.
     #[cfg_attr(feature = "serde", serde(default))]
     pub is_default: bool,
+    /// The BPMN `sequenceFlow` id (#3241), carried onto
+    /// [`crate::Event::SequenceFlowTaken`] so a taken flow is identified
+    /// exactly, even when two flows share endpoints. `None` for a
+    /// programmatically built flow without an id, or a definition persisted
+    /// before the field existed.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, rename = "flow_id", skip_serializing_if = "Option::is_none")
+    )]
+    pub id: Option<ElementId>,
 }
 
 /// A single `zeebe:input` / `zeebe:output` variable mapping: a FEEL `source`
@@ -1734,6 +1744,13 @@ pub struct AdHocInnerFlow {
     /// tool's completed scope. `None` is an unconditional flow.
     #[cfg_attr(feature = "serde", serde(default))]
     pub condition: Option<Condition>,
+    /// The BPMN `sequenceFlow` id (#3241); `None` for a definition persisted
+    /// before the field existed.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, rename = "flow_id", skip_serializing_if = "Option::is_none")
+    )]
+    pub id: Option<ElementId>,
 }
 
 /// A single activatable inner element ("tool") of an ad-hoc sub-process.
@@ -1756,7 +1773,7 @@ pub struct AdHocTool {
     pub io: IoMapping,
     /// The tool's own `zeebe:properties` (empty if none). Retained on the
     /// catalog for the same reason as `io`: the pruned tool element is gone
-    /// from the executable graph, so a re-emitter (processos edit/layout)
+    /// from the executable graph, so a re-emitter (a BPMN editor or layout tool)
     /// restores them from here instead of silently dropping them.
     #[cfg_attr(feature = "serde", serde(default))]
     pub properties: std::collections::BTreeMap<String, String>,
@@ -2040,10 +2057,13 @@ impl ProcessDefinition {
     /// derivation behind [`crate::Command::carries_receive_task`], the
     /// `receive_task_latched` state latch and the host's
     /// `receive-task-v1` rolling-upgrade gate.
+    ///
+    /// Derived from the model-capability registry
+    /// ([`crate::model_capability::element_kind_capability`], #3014), so the
+    /// cluster-version stamp, the latch and admission cannot drift from it.
     pub fn carries_receive_task(&self) -> bool {
-        self.elements
-            .values()
-            .any(|element| matches!(element.kind, ElementKind::ReceiveTask { .. }))
+        self.required_model_capabilities()
+            .contains(&crate::model_capability::RECEIVE_TASK_CAPABILITY)
     }
 
     /// Validates every [`ElementKind::EventSubProcess`] structurally (no
@@ -2252,6 +2272,7 @@ fn splice_call_activities(
                 to: pfx(&f.to),
                 condition: f.condition.clone(),
                 is_default: f.is_default,
+                id: f.id.as_deref().map(pfx),
             })
             .collect();
         if let ElementKind::CallActivity {
@@ -3396,6 +3417,7 @@ impl ProcessBuilder {
                 to: to.into(),
                 condition: None,
                 is_default: false,
+                id: None,
             },
         ));
         self
@@ -3412,6 +3434,7 @@ impl ProcessBuilder {
                 to: to.into(),
                 condition: None,
                 is_default: true,
+                id: None,
             },
         ));
         self
@@ -3432,8 +3455,18 @@ impl ProcessBuilder {
                 to: to.into(),
                 condition: Some(Condition::new(expression)),
                 is_default: false,
+                id: None,
             },
         ));
+        self
+    }
+
+    /// Names the most recently added sequence flow with its BPMN `id`
+    /// (#3241), so a taken flow reports it. A no-op before any flow is added.
+    pub fn flow_id(mut self, id: impl Into<String>) -> Self {
+        if let Some((_, flow)) = self.edges.last_mut() {
+            flow.id = Some(id.into());
+        }
         self
     }
 
@@ -3657,8 +3690,8 @@ pub(crate) fn validate_compensation_references(
 }
 
 /// Structural validation of every [`ElementKind::EventSubProcess`] — the single
-/// canonical check shared by the BPMN parser, the programmatic builder and the
-/// processos IR (all of which assemble through [`ProcessBuilder::build`]).
+/// canonical check shared by the BPMN parser, the programmatic builder and any
+/// external IR (all of which assemble through [`ProcessBuilder::build`]).
 ///
 /// An event sub-process is entered only by its trigger, so it must have no
 /// incoming or outgoing sequence flow; its `start_event` must name a start

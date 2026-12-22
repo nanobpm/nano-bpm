@@ -13,8 +13,22 @@
 // The pure pieces (`deleteActionState`, `DeleteDefinitionDialogView`,
 // `runDefinitionDeletion`) take plain inputs so they are unit-tested without a
 // DOM or a data source.
-import { useState } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useMemo,
+  useEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
+import {
+  useQuery,
+  useQueryClient,
+  type QueryClient,
+} from "@tanstack/react-query";
+import { invalidateAfterChange } from "./dataSource";
 import type { ProcessDefinitionVersion } from "./gen";
 import {
   useExplorerData,
@@ -22,12 +36,17 @@ import {
   type ExplorerDataSource,
 } from "./dataSource.tsx";
 import {
+  ANCESTOR_CHAIN_QUERY_KEY,
+  INSTANCE_QUERY_KEY,
   INSTANCES_QUERY_KEY,
+  PROCESS_XML_QUERY_KEY,
   PROCESSES_QUERY_KEY,
   SELECTED_VERSION_QUERY_KEY,
+  TRACE_QUERY_KEY,
   VERSIONS_QUERY_KEY,
 } from "./queryKeys.ts";
 import { Button, Modal } from "./ui";
+import { DEFINITIONS_PAGE_SIZE, findVersion } from "./DefinitionFilters.tsx";
 
 /** Query-key prefix of the running-instance count of one version. */
 export const RUNNING_COUNT_QUERY_KEY = "definition-running-count";
@@ -89,11 +108,17 @@ export type DeletionOutcome =
  * Delete one version through the data source, then refresh the lists. A
  * rejection (409 when an instance started meanwhile, 401/403, …) is returned
  * as an error message, never swallowed, and does not refresh.
+ *
+ * History is deleted asynchronously by a batch operation, so a refresh right
+ * after `deleteVersion` can refetch data the batch has not removed yet. With
+ * `awaitBatch`, a started batch is awaited in the background and `refresh`
+ * runs again when it completes (or fails: the state changed either way).
  */
 export async function runDefinitionDeletion(
   deleteVersion: (key: string) => Promise<DefinitionDeletionResult>,
   processDefinitionKey: string,
   refresh: () => void | Promise<void>,
+  awaitBatch?: (batchOperationKey: string) => Promise<unknown>,
 ): Promise<DeletionOutcome> {
   let result: DefinitionDeletionResult;
   try {
@@ -102,7 +127,63 @@ export async function runDefinitionDeletion(
     return { ok: false, error: deletionErrorMessage(e) };
   }
   await refresh();
+  const batchKey = result.batchOperationKey;
+  if (batchKey && awaitBatch) {
+    void Promise.resolve()
+      .then(() => awaitBatch(batchKey))
+      .catch(() => undefined)
+      .then(() => refresh())
+      .catch(() => undefined);
+  }
   return { ok: true, result };
+}
+
+/** Message shown when the version the dialog was opened for no longer exists. */
+export const TARGET_GONE_MESSAGE =
+  "This version no longer exists: it was deleted meanwhile. Nothing was deleted.";
+
+/** Message shown when the version number now resolves to another definition. */
+export function targetRedeployedMessage(version: number): string {
+  return `Version ${version} changed since this dialog opened (it was redeployed). Nothing was deleted; close the dialog and reopen it for the current version.`;
+}
+
+export type TargetResolution =
+  { ok: true; processDefinitionKey: string } | { ok: false; error: string };
+
+/**
+ * Re-resolve a deletion target right before deleting (nano-bpm#2897). The
+ * dialog captured the version when it opened; a redeploy or another client's
+ * deletion can change what that version number names meanwhile. The delete is
+ * keyed on the definition key, and only sent when the version number still
+ * resolves to that same key: a missing version or a different key is refused,
+ * never guessed.
+ */
+export async function resolveDeletionTarget(
+  listVersions: NonNullable<ExplorerDataSource["definitions"]>["listVersions"],
+  target: Pick<DeletionTarget, "processDefinitionId" | "version">,
+): Promise<TargetResolution> {
+  let current: ProcessDefinitionVersion | null;
+  try {
+    current = await findVersion(
+      (page) =>
+        listVersions({
+          processDefinitionId: target.processDefinitionId,
+          page,
+          pageSize: DEFINITIONS_PAGE_SIZE,
+        }),
+      target.version.version,
+    );
+  } catch (e) {
+    return { ok: false, error: deletionErrorMessage(e) };
+  }
+  if (current === null) return { ok: false, error: TARGET_GONE_MESSAGE };
+  if (current.key !== target.version.key) {
+    return {
+      ok: false,
+      error: targetRedeployedMessage(target.version.version),
+    };
+  }
+  return { ok: true, processDefinitionKey: current.key };
 }
 
 /** The dialog's dismiss handler: a no-op while the deletion is pending. */
@@ -231,17 +312,36 @@ export const LIVE_REFRESH_KEYS = [
   RUNNING_COUNT_QUERY_KEY,
 ] as const;
 
-/** Query-key prefixes refreshed after a deletion: the live keys plus the
- *  resolved selected-version identity, which a deletion can invalidate. */
+/** Query-key prefixes refreshed after a deletion: the live keys, the
+ *  resolved selected-version identity, and everything cached per definition or
+ *  per instance (nano-bpm#2897). The deletion refreshes these itself rather than
+ *  relying on the live feed: a source without `subscribe` would otherwise keep
+ *  showing deleted instances' details, and the definition XML (cached forever)
+ *  would be served stale to a redeploy. */
 export const DELETION_REFRESH_KEYS = [
   ...LIVE_REFRESH_KEYS,
   SELECTED_VERSION_QUERY_KEY,
+  INSTANCE_QUERY_KEY,
+  TRACE_QUERY_KEY,
+  ANCESTOR_CHAIN_QUERY_KEY,
+  PROCESS_XML_QUERY_KEY,
 ] as const;
+
+/** Invalidate every query a deletion can make stale (`DELETION_REFRESH_KEYS`).
+ *  A query whose fetch is in flight is refetched after it settles, never
+ *  reused: that fetch may have read the server before the deletion. */
+export async function refreshAfterDeletion(
+  queryClient: QueryClient,
+): Promise<void> {
+  await invalidateAfterChange(queryClient, DELETION_REFRESH_KEYS);
+}
 
 /** The version a delete dialog is open for, captured when it opened, so the
  *  dialog survives the version leaving the (refreshed) version list. */
 export interface DeletionTarget {
   processName: string;
+  /** The BPMN process id, used to re-resolve the version before deleting. */
+  processDefinitionId: string;
   version: ProcessDefinitionVersion;
   /** Whether this was the process's only version when the dialog opened. */
   isLastVersion: boolean;
@@ -307,19 +407,33 @@ export function DeleteDefinitionDialog({
   const [error, setError] = useState<string>();
   const [result, setResult] = useState<DefinitionDeletionResult>();
   if (!deleteVersion) return null;
+  const listVersions = source.definitions?.listVersions;
   const submit = async () => {
     setPending(true);
     setError(undefined);
+    const resolved = listVersions
+      ? await resolveDeletionTarget(
+          listVersions.bind(source.definitions),
+          target,
+        )
+      : ({ ok: false, error: TARGET_GONE_MESSAGE } as const);
+    if (!resolved.ok) {
+      // The cached target is stale: drop the cached version lists and the
+      // resolved selection, so a reopened dialog targets the current version.
+      await invalidateAfterChange(queryClient, [
+        VERSIONS_QUERY_KEY,
+        SELECTED_VERSION_QUERY_KEY,
+        RUNNING_COUNT_QUERY_KEY,
+      ]);
+      setPending(false);
+      setError(resolved.error);
+      return;
+    }
     const outcome = await runDefinitionDeletion(
       deleteVersion,
-      target.version.key,
-      async () => {
-        await Promise.all(
-          DELETION_REFRESH_KEYS.map((key) =>
-            queryClient.invalidateQueries({ queryKey: [key] }),
-          ),
-        );
-      },
+      resolved.processDefinitionKey,
+      () => refreshAfterDeletion(queryClient),
+      source.definitions?.awaitBatchOperation?.bind(source.definitions),
     );
     setPending(false);
     if (outcome.ok) setResult(outcome.result);
@@ -339,4 +453,75 @@ export function DeleteDefinitionDialog({
       onClose={() => onClose(result != null)}
     />
   );
+}
+
+/** Opens the delete dialog for a target; `onDeleted` runs once it was
+ *  deleted and the dialog closed. */
+export type OpenDeletion = (
+  target: DeletionTarget,
+  onDeleted: (target: DeletionTarget) => void,
+) => void;
+
+const DeletionHostContext = createContext<OpenDeletion | null>(null);
+
+/** The nearest `DefinitionDeletionHost`'s opener, or `null` outside one. */
+export function useDeletionHost(): OpenDeletion | null {
+  return useContext(DeletionHostContext);
+}
+
+/**
+ * Owns the open delete dialog for the controls below it (nano-bpm#2897). Put it
+ * above controls that can unmount while a deletion is in flight (the Explorer
+ * renders its filter controls once per breakpoint): the dialog and its pending
+ * request, rejection or result then outlive the control that opened it.
+ */
+export function DefinitionDeletionHost({ children }: { children: ReactNode }) {
+  const [open, setOpen] = useState<{
+    target: DeletionTarget;
+    onDeleted: (target: DeletionTarget) => void;
+  }>();
+  const openDeletion = useCallback<OpenDeletion>(
+    (target, onDeleted) => setOpen({ target, onDeleted }),
+    [],
+  );
+  const value = useMemo(() => openDeletion, [openDeletion]);
+  // After a successful delete the opener (the delete button) is gone with the
+  // deleted version, and the controls that opened the dialog may have been
+  // replaced across a breakpoint switch, so the host (which outlives both)
+  // moves focus to whichever selector is mounted now (nano-bpm#2897).
+  const box = useRef<HTMLDivElement>(null);
+  const [focusAfterDelete, setFocusAfterDelete] = useState(0);
+  useEffect(() => {
+    if (focusAfterDelete === 0) return;
+    focusAfterDeletion(box.current);
+  }, [focusAfterDelete]);
+  return (
+    <DeletionHostContext.Provider value={value}>
+      {open && (
+        <DeleteDefinitionDialog
+          target={open.target}
+          onClose={(deleted) => {
+            setOpen(undefined);
+            if (deleted) {
+              open.onDeleted(open.target);
+              setFocusAfterDelete((n) => n + 1);
+            }
+          }}
+        />
+      )}
+      <div ref={box} className="contents">
+        {children}
+      </div>
+    </DeletionHostContext.Provider>
+  );
+}
+
+/** Where keyboard focus goes after a successful delete: the version selector
+ *  (now "All versions"), or the process selector when the deleted version was
+ *  the process's last and the version selector left with it. */
+export function focusAfterDeletion(container: Element | null): void {
+  const target =
+    container?.querySelector<HTMLElement>('select[aria-label="Version"]') ??
+    container?.querySelector<HTMLElement>('select[aria-label="Process"]');
+  target?.focus();
 }

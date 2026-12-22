@@ -1,0 +1,689 @@
+//! The compiler: one API for every resource, filter -> SQL `WHERE`,
+//! `ORDER BY` and keyset pagination (`sort > ? OR (sort = ? AND key after ?)`,
+//! `LIMIT n + 1`; ties break by ascending unsigned key).
+//!
+//! Predicates on undeclared fields are rejected (fail closed). Predicates whose
+//! operator the field does not push down are returned as the *residual*: the
+//! read API evaluates them in memory over the pushed-down candidate set.
+
+use super::ReadModelError;
+use super::field::{ColumnType, FieldDecl, Op, ResourceDecl, Value};
+
+/// One filter predicate: `field op values`.
+///
+/// Arity: `IsNull`/`IsNotNull` take no value, `In`/`NotIn` any number, every
+/// other operator exactly one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Predicate {
+    pub field: String,
+    pub op: Op,
+    pub values: Vec<Value>,
+}
+
+impl Predicate {
+    pub fn new(field: impl Into<String>, op: Op, values: Vec<Value>) -> Self {
+        Self {
+            field: field.into(),
+            op,
+            values,
+        }
+    }
+}
+
+/// The sort key of a search. The key column is always the final tie-breaker,
+/// ascending in unsigned order whatever the sort direction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sort {
+    pub field: String,
+    pub descending: bool,
+}
+
+/// A keyset position: the sort value and key of a row on a page boundary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cursor {
+    pub sort_value: Value,
+    pub key: i64,
+}
+
+/// Whether the cursor is a `searchAfter` or a `searchBefore`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PageDirection {
+    #[default]
+    After,
+    Before,
+}
+
+/// A search request against one resource.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QuerySpec {
+    /// Conjunction of predicates.
+    pub predicates: Vec<Predicate>,
+    /// `None` sorts by the key column ascending.
+    pub sort: Option<Sort>,
+    pub cursor: Option<Cursor>,
+    pub direction: PageDirection,
+    /// Page size (`n`); the layer fetches `n + 1` to learn whether more exist.
+    pub limit: usize,
+}
+
+/// A compiled key-selection query (phase 1 of the two-phase read).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompiledQuery {
+    /// `SELECT key, sort FROM table WHERE … ORDER BY … LIMIT ?`.
+    pub sql: String,
+    /// Bound parameters, in order (the last one is the LIMIT).
+    pub params: Vec<Value>,
+    /// Predicates left for the in-memory matcher.
+    pub residual: Vec<Predicate>,
+}
+
+/// Checks a predicate's values against its field: arity, NULLs and type.
+fn check_values(f: &FieldDecl, p: &Predicate) -> Result<(), ReadModelError> {
+    let bad = |reason| ReadModelError::InvalidValue {
+        field: p.field.clone(),
+        reason,
+    };
+    match p.op {
+        Op::IsNull | Op::IsNotNull => {
+            if !p.values.is_empty() {
+                return Err(bad("null tests take no value"));
+            }
+        }
+        Op::In | Op::NotIn => {}
+        _ => {
+            if p.values.len() != 1 {
+                return Err(bad("operator takes exactly one value"));
+            }
+        }
+    }
+    for v in &p.values {
+        match (v, f.ty) {
+            (Value::Int(_), ColumnType::Integer | ColumnType::Key)
+            | (Value::Text(_), ColumnType::Text) => {}
+            (Value::Null, _) => return Err(bad("NULL is only expressible with IsNull")),
+            _ => return Err(bad("value type does not match the field")),
+        }
+    }
+    if p.op == Op::Like && f.ty != ColumnType::Text {
+        return Err(bad("like applies to text fields only"));
+    }
+    Ok(())
+}
+
+/// Checks a cursor's sort value against its (sortable, so NOT NULL) sort
+/// field: a NULL or mistyped value would make both SQL comparisons NULL and
+/// silently return an empty page while rows remain.
+fn check_cursor_value(f: &FieldDecl, v: &Value) -> Result<(), ReadModelError> {
+    let bad = |reason| ReadModelError::InvalidValue {
+        field: f.name.to_owned(),
+        reason,
+    };
+    match (v, f.ty) {
+        (Value::Int(_), ColumnType::Integer | ColumnType::Key)
+        | (Value::Text(_), ColumnType::Text) => Ok(()),
+        (Value::Null, _) => Err(bad("cursor sort value must not be NULL")),
+        _ => Err(bad("cursor sort value type does not match the sort field")),
+    }
+}
+
+/// A declared column may be a SQL expression (`n = 1 OR n = 2`): wrap
+/// anything but a plain identifier in parentheses before an operator is
+/// applied to it, so operator precedence can never change its meaning.
+pub(crate) fn operand(column: &str) -> String {
+    let plain = !column.is_empty()
+        && column
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '.');
+    if plain {
+        column.to_owned()
+    } else {
+        format!("({column})")
+    }
+}
+
+/// Result-column alias of the selected sort value (see [`compile`]).
+const SORT_ALIAS: &str = "nano_sort_v";
+/// The key column alias inside a multi-arm cursor query (see [`compile`]).
+const KEY_ALIAS: &str = "nano_key_v";
+
+fn placeholders(n: usize) -> String {
+    vec!["?"; n].join(", ")
+}
+
+/// Validates `spec` against `resource` exactly as [`compile`] does (unknown
+/// or unsortable fields, mistyped predicate and cursor values) without
+/// touching a store. A reader that may answer from no store at all (an
+/// observer's empty sharded read model) calls this so an invalid spec is
+/// rejected identically everywhere, never answered with an empty page.
+pub fn validate(resource: &ResourceDecl, spec: &QuerySpec) -> Result<(), ReadModelError> {
+    compile(resource, spec, None, 0).map(|_| ())
+}
+
+/// The SQL `WHERE` terms of `predicates` (ANDed), their bound parameters and
+/// the predicates the SQL cannot express (left for the in-memory matcher).
+pub struct WhereClauses {
+    pub clauses: Vec<String>,
+    pub params: Vec<Value>,
+    pub residual: Vec<Predicate>,
+}
+
+/// Compiles `predicates` into [`WhereClauses`]: the one predicate compiler
+/// behind [`compile`] and the layer's count and membership reads, so they
+/// can never disagree on what a predicate selects.
+pub fn predicate_clauses(
+    resource: &ResourceDecl,
+    predicates: &[Predicate],
+) -> Result<WhereClauses, ReadModelError> {
+    let mut clauses: Vec<String> = Vec::new();
+    let mut params: Vec<Value> = Vec::new();
+    let mut residual = Vec::new();
+
+    for p in predicates {
+        let f = resource
+            .field(&p.field)
+            .ok_or_else(|| ReadModelError::UnknownField {
+                resource: resource.name,
+                field: p.field.clone(),
+            })?;
+        check_values(f, p)?;
+        if !f.ops.contains(&p.op) {
+            residual.push(p.clone());
+            continue;
+        }
+        let c = &operand(f.column);
+        let n = p.values.len();
+        let range = |op: &str| match f.ty {
+            ColumnType::Key => unsigned_cmp_sql(c, op),
+            _ => format!("{c} {op} ?"),
+        };
+        let clause = match p.op {
+            Op::Eq => format!("{c} = ?"),
+            // Value operators never match an absent value (like the
+            // `nano-search` matchers): `$neq`/`$notIn` exclude NULL.
+            Op::Neq => format!("({c} IS NOT NULL AND {c} <> ?)"),
+            Op::Gt => range(">"),
+            Op::Gte => range(">="),
+            Op::Lt => range("<"),
+            Op::Lte => range("<="),
+            Op::In if n == 0 => "0".to_owned(),
+            Op::In => format!("{c} IN ({})", placeholders(n)),
+            Op::NotIn if n == 0 => format!("{c} IS NOT NULL"),
+            Op::NotIn => format!("({c} IS NOT NULL AND {c} NOT IN ({}))", placeholders(n)),
+            // SQLite `GLOB` stops at an embedded NUL, so it disagrees with
+            // the reference matcher on valid text: `$like` is always
+            // residual (the in-memory matcher decides it).
+            Op::Like => {
+                residual.push(p.clone());
+                continue;
+            }
+            Op::IsNull => format!("{c} IS NULL"),
+            Op::IsNotNull => format!("{c} IS NOT NULL"),
+        };
+        clauses.push(clause);
+        // A redundant literal term implied by the bound values, so a partial
+        // index on the same predicate is usable (#3978; see `LiteralGuard`).
+        if matches!(p.op, Op::Eq | Op::In) {
+            for g in resource.guards.iter().filter(|g| g.field == f.name) {
+                if g.implied_by(&p.values) {
+                    clauses.push(g.sql(c));
+                }
+            }
+        }
+        match (p.op, f.ty) {
+            (Op::Gt | Op::Gte | Op::Lt | Op::Lte, ColumnType::Key) => {
+                for _ in 0..3 {
+                    params.extend(p.values.iter().cloned());
+                }
+            }
+            _ => params.extend(p.values.iter().cloned()),
+        }
+    }
+    Ok(WhereClauses {
+        clauses,
+        params,
+        residual,
+    })
+}
+
+/// Compiles `spec` into the phase-1 key query, positioned at `cursor` (which
+/// overrides `spec.cursor`, so the read API can advance through candidate
+/// chunks) and fetching at most `fetch` rows.
+pub fn compile(
+    resource: &ResourceDecl,
+    spec: &QuerySpec,
+    cursor: Option<&Cursor>,
+    fetch: usize,
+) -> Result<CompiledQuery, ReadModelError> {
+    let key = resource.key_column;
+    let WhereClauses {
+        clauses,
+        mut params,
+        residual,
+    } = predicate_clauses(resource, &spec.predicates)?;
+
+    let sort_field = match &spec.sort {
+        None => None,
+        Some(s) => {
+            let f = resource
+                .field(&s.field)
+                .ok_or_else(|| ReadModelError::UnknownField {
+                    resource: resource.name,
+                    field: s.field.clone(),
+                })?;
+            if !f.sortable {
+                return Err(ReadModelError::UnsortableField {
+                    resource: resource.name,
+                    field: s.field.clone(),
+                });
+            }
+            Some(f)
+        }
+    };
+    let descending = spec.sort.as_ref().is_some_and(|s| s.descending);
+    // A `rowid` key is never negative (SQLite assigns rowids from 1 and no
+    // writer sets one explicitly), so its unsigned order is its signed
+    // order: ordering by the bare `rowid` lets any index, which ends in the
+    // rowid, serve the tie order without a temp sort (#3996). `rowid` cannot
+    // appear in an index expression, so `(rowid < 0)` would always sort.
+    let rowid_key = key == ROWID;
+    // A `searchBefore` walks backwards: flip the scan, the caller reverses.
+    let backwards = spec.direction == PageDirection::Before;
+    let ascending = descending == backwards;
+    let cmp = if ascending { ">" } else { "<" };
+    let dir = if ascending { "ASC" } else { "DESC" };
+    // Ties on the sort value always break by ascending key (the reference
+    // `sort_items` contract), whatever the sort direction.
+    let key_dir = if backwards { "DESC" } else { "ASC" };
+
+    let select_sort = match sort_field {
+        Some(f) => f.column,
+        None => key,
+    };
+    // Engine keys are `u64` stored as `i64`: unsigned order puts the
+    // non-negative half first, then the (high-partition) negative half.
+    let order_by = |k: &str, s: &str| {
+        let key_order = if rowid_key {
+            format!("{k} {key_dir}")
+        } else {
+            format!("({k} < 0) {key_dir}, {k} {key_dir}")
+        };
+        match sort_field {
+            Some(f) if f.ty == ColumnType::Key => {
+                format!(" ORDER BY ({s} < 0) {dir}, {s} {dir}, {key_order}")
+            }
+            Some(_) => format!(" ORDER BY {s} {dir}, {key_order}"),
+            None => format!(" ORDER BY {key_order}"),
+        }
+    };
+    let limit = Value::Int(i64::try_from(fetch).unwrap_or(i64::MAX));
+
+    // The cursor compiles to disjoint, seekable arms in scan order (#3881):
+    // an `OR` across the unsigned halves (or across "sort value beyond" and
+    // "tie, key beyond") makes SQLite scan the ordering index from its start,
+    // so a deep page would cost work proportional to the preceding history.
+    //
+    // Each arm also carries its own `ORDER BY`: within a key arm the key's
+    // unsigned half is fixed, and within a tie arm the sort value is too, so
+    // those arms order by the bare key. Ordering them by the full tuple would
+    // make SQLite sort the whole arm range before `LIMIT` whenever the index
+    // cannot prove the fixed terms constant (#3987 review).
+    let key_only = format!(" ORDER BY {KEY_ALIAS} {key_dir}");
+    let arms: Vec<(String, Vec<Value>, Option<String>)> = match cursor.or(spec.cursor.as_ref()) {
+        None => vec![(String::new(), Vec::new(), None)],
+        Some(cur) => {
+            let key_arms = if rowid_key {
+                rowid_beyond_arms(key, cur.key, backwards)
+            } else {
+                unsigned_beyond_arms(key, cur.key, backwards)
+            };
+            match sort_field {
+                None => key_arms
+                    .into_iter()
+                    .map(|a| (a, Vec::new(), Some(key_only.clone())))
+                    .collect(),
+                Some(f) => {
+                    check_cursor_value(f, &cur.sort_value)?;
+                    let s = &operand(f.column);
+                    let mut arms: Vec<(String, Vec<Value>, Option<String>)> = key_arms
+                        .into_iter()
+                        .map(|a| {
+                            (
+                                format!("{s} = ? AND {a}"),
+                                vec![cur.sort_value.clone()],
+                                Some(key_only.clone()),
+                            )
+                        })
+                        .collect();
+                    match (f.ty, &cur.sort_value) {
+                        (ColumnType::Key, Value::Int(v)) => arms.extend(
+                            unsigned_beyond_arms(s, *v, !ascending)
+                                .into_iter()
+                                .map(|a| (a, Vec::new(), None)),
+                        ),
+                        _ => {
+                            arms.push((format!("{s} {cmp} ?"), vec![cur.sort_value.clone()], None))
+                        }
+                    }
+                    arms
+                }
+            }
+        }
+    };
+
+    let arm_sql = |arm: &str, key_alias: &str| {
+        let mut sql = format!(
+            "SELECT {key}{key_alias}, {} AS {SORT_ALIAS} FROM {}",
+            operand(select_sort),
+            resource.table
+        );
+        let mut all: Vec<&str> = clauses.iter().map(String::as_str).collect();
+        if !arm.is_empty() {
+            all.push(arm);
+        }
+        if !all.is_empty() {
+            sql.push_str(" WHERE ");
+            sql.push_str(&all.join(" AND "));
+        }
+        sql
+    };
+    let sql = if let [(arm, arm_params, _)] = arms.as_slice() {
+        // The sort value is selected under an alias and ordered by that alias:
+        // SQLite reads a bare integer-literal `ORDER BY` term as a result-column
+        // position, so ordering by a constant-expression column (`"0"`, `"1"`)
+        // directly would fail or silently sort by the wrong column.
+        let mut sql = arm_sql(arm, "");
+        sql.push_str(&order_by(key, SORT_ALIAS));
+        sql.push_str(" LIMIT ?");
+        params.extend(arm_params.iter().cloned());
+        params.push(limit);
+        sql
+    } else {
+        // Each arm seeks its own range and stops after `fetch` rows; the outer
+        // sort merges at most `arms * fetch` rows. The key is aliased so the
+        // outer `ORDER BY` can name it (a subquery exposes no `rowid`).
+        //
+        // The predicate values are bound ONCE and referenced from every arm
+        // by number (`?1`..`?P`): repeating them per arm would multiply the
+        // bindings by the arm count, so a filter near the supported value cap
+        // that fits on the first page would exceed SQLite's variable limit
+        // when paginated (#3987 review). Arm values and the shared limit take
+        // the following numbers.
+        let pred_count = params.len();
+        let mut next = pred_count + 1;
+        let limit_no = next;
+        next += 1;
+        params.push(limit);
+        let mut parts = Vec::with_capacity(arms.len());
+        for (arm, arm_params, arm_order) in &arms {
+            let raw = arm_sql(arm, &format!(" AS {KEY_ALIAS}"));
+            let mut sql = number_placeholders(&raw, pred_count, &mut next);
+            match arm_order {
+                Some(o) => sql.push_str(o),
+                None => sql.push_str(&order_by(KEY_ALIAS, SORT_ALIAS)),
+            }
+            sql.push_str(&format!(" LIMIT ?{limit_no}"));
+            parts.push(format!("SELECT * FROM ({sql})"));
+            params.extend(arm_params.iter().cloned());
+        }
+        format!(
+            "SELECT * FROM ({}){} LIMIT ?{limit_no}",
+            parts.join(" UNION ALL "),
+            order_by(KEY_ALIAS, SORT_ALIAS)
+        )
+    };
+    Ok(CompiledQuery {
+        sql,
+        params,
+        residual,
+    })
+}
+
+/// Rewrites the anonymous `?` placeholders of `sql` (outside quoted spans)
+/// to numbered ones: the first `pred_count` map to `?1`..`?pred_count` (the
+/// shared predicate bindings), the rest take fresh numbers from `next`.
+fn number_placeholders(sql: &str, pred_count: usize, next: &mut usize) -> String {
+    let mut out = String::with_capacity(sql.len() + 16);
+    let mut seen = 0usize;
+    let mut quote: Option<char> = None;
+    for ch in sql.chars() {
+        match (quote, ch) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(ch),
+            (None, '?') => {
+                seen += 1;
+                let n = if seen <= pred_count {
+                    seen
+                } else {
+                    let n = *next;
+                    *next += 1;
+                    n
+                };
+                out.push('?');
+                out.push_str(&n.to_string());
+                continue;
+            }
+            (None, _) => {}
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// The disjoint arms, in scan order, of "`col` lies strictly beyond `cursor`
+/// in unsigned order", forwards (`>`) or, when `backwards`, (`<`). Each arm
+/// is a single seekable range on an ordering index `((col < 0), col)`: an
+/// equality on the half, then a one-sided bound (#3881). The cursor is
+/// inlined as an integer literal (no injection surface: it is an `i64`).
+fn unsigned_beyond_arms(col: &str, cursor: i64, backwards: bool) -> Vec<String> {
+    match (backwards, cursor >= 0) {
+        (false, true) => vec![
+            format!("({col} < 0) = 0 AND {col} > {cursor}"),
+            format!("({col} < 0) = 1"),
+        ],
+        (false, false) => vec![format!("({col} < 0) = 1 AND {col} > {cursor}")],
+        (true, true) => vec![format!("({col} < 0) = 0 AND {col} < {cursor}")],
+        (true, false) => vec![
+            format!("({col} < 0) = 1 AND {col} < {cursor}"),
+            format!("({col} < 0) = 0"),
+        ],
+    }
+}
+
+/// The `rowid` key column name: never negative, so ordered signed.
+pub const ROWID: &str = "rowid";
+
+/// [`unsigned_beyond_arms`] for a [`ROWID`] key, which is never negative:
+/// one seekable range on the rowid. A negative cursor (never issued for a
+/// rowid) keeps the unsigned meaning: every rowid precedes it.
+fn rowid_beyond_arms(col: &str, cursor: i64, backwards: bool) -> Vec<String> {
+    match (backwards, cursor >= 0) {
+        (false, true) => vec![format!("{col} > {cursor}")],
+        (true, true) => vec![format!("{col} < {cursor}")],
+        (false, false) => vec!["0".to_owned()],
+        (true, false) => vec![format!("{col} >= 0")],
+    }
+}
+
+/// SQL for "`col` `op` `?`" in unsigned order, for engine keys stored as
+/// `i64` (`op` is one of `<`, `<=`, `>`, `>=`). Binds the value three times.
+fn unsigned_cmp_sql(col: &str, op: &str) -> String {
+    let strict = op.trim_end_matches('=');
+    format!("((({col} < 0) {strict} (? < 0)) OR (({col} < 0) = (? < 0) AND {col} {op} ?))")
+}
+
+/// Unsigned order of engine keys stored as `i64`.
+pub fn key_cmp(a: i64, b: i64) -> std::cmp::Ordering {
+    (a as u64).cmp(&(b as u64))
+}
+
+/// The canonical display order of two `(sort value, key)` rows under `spec`
+/// (ignoring the page direction): sort value in the sort's direction, ties by
+/// ascending unsigned key. The SQL `ORDER BY`, the shard merge and the
+/// reference harness all follow this one definition.
+pub fn row_order(
+    resource: &ResourceDecl,
+    spec: &QuerySpec,
+    a: (&Value, i64),
+    b: (&Value, i64),
+) -> std::cmp::Ordering {
+    let by_sort = match &spec.sort {
+        None => std::cmp::Ordering::Equal,
+        Some(s) => {
+            let ty = resource
+                .field(&s.field)
+                .map_or(ColumnType::Integer, |f| f.ty);
+            let o = value_cmp(ty, a.0, b.0);
+            if s.descending { o.reverse() } else { o }
+        }
+    };
+    by_sort.then_with(|| key_cmp(a.1, b.1))
+}
+
+/// The one ordering of two values of a field of type `ty`: unsigned for
+/// engine keys, SQLite BINARY order otherwise.
+pub fn value_cmp(ty: ColumnType, a: &Value, b: &Value) -> std::cmp::Ordering {
+    match (ty, a, b) {
+        (ColumnType::Key, Value::Int(x), Value::Int(y)) => key_cmp(*x, *y),
+        _ => a.cmp(b),
+    }
+}
+
+/// Camunda wildcard match (`*` any run, `?` one character, `\` escapes).
+pub fn like_matches(pattern: &str, text: &str) -> bool {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Tok {
+        Any,
+        One,
+        Lit(char),
+    }
+    let mut toks = Vec::new();
+    let mut it = pattern.chars();
+    while let Some(c) = it.next() {
+        toks.push(match c {
+            '\\' => Tok::Lit(it.next().unwrap_or('\\')),
+            '*' => Tok::Any,
+            '?' => Tok::One,
+            o => Tok::Lit(o),
+        });
+    }
+    let text: Vec<char> = text.chars().collect();
+    // Greedy backtracking with a remembered `*` position: linear for patterns
+    // without `*`, O(pattern * text) only in the worst `*` case.
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star: Option<(usize, usize)> = None;
+    while ti < text.len() {
+        match toks.get(pi) {
+            Some(Tok::Any) => {
+                star = Some((pi, ti));
+                pi += 1;
+                continue;
+            }
+            Some(Tok::One) => {
+                pi += 1;
+                ti += 1;
+                continue;
+            }
+            Some(Tok::Lit(c)) if text.get(ti) == Some(c) => {
+                pi += 1;
+                ti += 1;
+                continue;
+            }
+            _ => {}
+        }
+        match star {
+            Some((sp, st)) => {
+                star = Some((sp, st + 1));
+                pi = sp + 1;
+                ti = st + 1;
+            }
+            None => return false,
+        }
+    }
+    while toks.get(pi) == Some(&Tok::Any) {
+        pi += 1;
+    }
+    pi == toks.len()
+}
+
+/// The reference (in-memory) semantics of one predicate over a field value:
+/// exactly what the compiled SQL computes. Used for residual evaluation and by
+/// the differential harness.
+pub fn eval_predicate(ty: ColumnType, value: &Value, p: &Predicate) -> bool {
+    let first = p.values.first();
+    let cmp = |want: fn(std::cmp::Ordering) -> bool| match (value, first) {
+        (Value::Null, _) | (_, None) => false,
+        (v, Some(x)) => want(value_cmp(ty, v, x)),
+    };
+    match p.op {
+        Op::Eq => cmp(|o| o.is_eq()),
+        Op::Neq => *value != Value::Null && first != Some(value),
+        Op::Gt => cmp(|o| o.is_gt()),
+        Op::Gte => cmp(|o| o.is_ge()),
+        Op::Lt => cmp(|o| o.is_lt()),
+        Op::Lte => cmp(|o| o.is_le()),
+        Op::In => *value != Value::Null && p.values.contains(value),
+        Op::NotIn => *value != Value::Null && !p.values.contains(value),
+        Op::Like => match (value, first) {
+            (Value::Text(t), Some(Value::Text(pat))) => like_matches(pat, t),
+            _ => false,
+        },
+        Op::IsNull => *value == Value::Null,
+        Op::IsNotNull => *value != Value::Null,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Over non-negative rowids the signed `rowid` arms select exactly the
+    /// rows the unsigned arms do, for every cursor sign and direction
+    /// (#3996), so dropping `(rowid < 0)` from the key order is sound.
+    #[test]
+    fn rowid_arms_match_unsigned_arms_on_rowids() {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE t (v INTEGER)").unwrap();
+        for _ in 0..8 {
+            c.execute_batch("INSERT INTO t (v) VALUES (0)").unwrap();
+        }
+        let rows = |arms: Vec<String>| -> Vec<i64> {
+            let mut out = Vec::new();
+            for a in arms {
+                let mut st = c
+                    .prepare(&format!("SELECT rowid FROM t WHERE {a} ORDER BY rowid"))
+                    .unwrap();
+                let got = st.query_map([], |r| r.get::<_, i64>(0)).unwrap();
+                out.extend(got.map(Result::unwrap));
+            }
+            out.sort_unstable();
+            out
+        };
+        for cursor in [-5, -1, 0, 1, 4, 8, 9, i64::MAX, i64::MIN] {
+            for backwards in [false, true] {
+                assert_eq!(
+                    rows(rowid_beyond_arms(ROWID, cursor, backwards)),
+                    rows(unsigned_beyond_arms(ROWID, cursor, backwards)),
+                    "cursor {cursor} backwards {backwards}"
+                );
+            }
+        }
+    }
+
+    /// A `rowid` key orders by the bare rowid; any other key keeps the
+    /// unsigned `(key < 0)` half first.
+    #[test]
+    fn rowid_key_orders_signed() {
+        use crate::query::resources::message_subscriptions::CORRELATED_MESSAGE_SUBSCRIPTIONS;
+        let spec = QuerySpec {
+            predicates: Vec::new(),
+            sort: None,
+            cursor: None,
+            direction: PageDirection::After,
+            limit: 10,
+        };
+        let q = compile(&CORRELATED_MESSAGE_SUBSCRIPTIONS, &spec, None, 11).unwrap();
+        assert!(q.sql.contains("ORDER BY rowid ASC"), "{}", q.sql);
+        assert!(!q.sql.contains("rowid < 0"), "{}", q.sql);
+    }
+}

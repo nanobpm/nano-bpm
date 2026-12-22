@@ -14,27 +14,73 @@
 // prints `{ "<ResponseSchema>": ["<field>", ...] }`. A strict validator run
 // against nano should accept exactly these extra fields and nothing else.
 // docs/camunda-compatibility.md lists them (guarded by the test).
+//
+// That JSON is a human-readable list, not something the camunda generator can
+// read: its validator (camunda/assert-json-body) has no allowance input and
+// flags every field missing from its route-keyed responses.json (#3232). So
+// the consumable form is a spec with the extensions declared:
+//
+//   node scripts/nano-response-extensions.mjs --apply-to-spec <specDir> --out <outDir>
+//
+// copies the upstream multi-file spec in <specDir> to <outDir> and adds only
+// the extension properties (and the schemas they $ref), taken verbatim from
+// the overlay. Extract the validator's schema from it as usual:
+// `assert-json-body extract --specFile=<outDir>/rest-api.yaml`.
 
-import { readFileSync, writeFileSync } from 'node:fs';
+import { cpSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { parse } from 'yaml';
+import { parse, parseDocument } from 'yaml';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 export const PATCHES_PATH = join(ROOT, 'spec-patches', 'patches.yaml');
 
 // A schema is a response schema when its name says so (upstream naming
-// convention: *Result for operation results, *Response for the rest).
+// convention: *Result for operation results, *Response for the rest), or when
+// such a schema reaches it through local `$ref`s in the upstream spec file (a
+// nested response schema, e.g. `Partition` inside `TopologyResponse`, #3591).
 const RESPONSE_SCHEMA = /(Result|Response)$/;
 const PROPERTIES_TARGET = /^components\.schemas\.([A-Za-z0-9_]+)\.properties$/;
+export const SPEC_DIR = join(ROOT, 'spec');
+
+/**
+ * The response schemas of one upstream spec file: every schema named
+ * `*Result`/`*Response`, plus every schema those reach through local `$ref`s.
+ * An unreadable file contributes nothing (name convention only).
+ */
+export function responseSchemas(file, specDir = SPEC_DIR) {
+  let schemas;
+  try {
+    schemas = parse(readFileSync(join(specDir, file), 'utf8'))?.components?.schemas ?? {};
+  } catch {
+    return new Set();
+  }
+  const pending = Object.keys(schemas).filter((n) => RESPONSE_SCHEMA.test(n));
+  const seen = new Set();
+  while (pending.length) {
+    const name = pending.shift();
+    if (seen.has(name) || !schemas[name]) continue;
+    seen.add(name);
+    for (const ref of localSchemaRefs(schemas[name])) pending.push(ref);
+  }
+  return seen;
+}
+
+function isResponseSchema(file, name, specDir, cache) {
+  if (RESPONSE_SCHEMA.test(name)) return true;
+  if (!file) return false;
+  if (!cache.has(file)) cache.set(file, responseSchemas(file, specDir));
+  return cache.get(file).has(name);
+}
 
 /** Derive `{ schema: [fields] }` from parsed patches (sorted, deterministic). */
-export function responseExtensions(patches) {
+export function responseExtensions(patches, specDir = SPEC_DIR) {
   const out = {};
+  const cache = new Map();
   for (const patch of patches ?? []) {
     const m = PROPERTIES_TARGET.exec(patch?.target ?? '');
-    if (!m || !RESPONSE_SCHEMA.test(m[1]) || !patch.merge) continue;
+    if (!m || !isResponseSchema(patch.file, m[1], specDir, cache) || !patch.merge) continue;
     const fields = (out[m[1]] ??= []);
     for (const field of Object.keys(patch.merge)) {
       if (!fields.includes(field)) fields.push(field);
@@ -49,9 +95,83 @@ export function loadResponseExtensions(path = PATCHES_PATH) {
   return responseExtensions(parse(readFileSync(path, 'utf8')));
 }
 
+const LOCAL_SCHEMA_REF = /^#\/components\/schemas\/([A-Za-z0-9_]+)$/;
+
+function localSchemaRefs(value, out = new Set()) {
+  if (Array.isArray(value)) {
+    for (const v of value) localSchemaRefs(v, out);
+  } else if (value && typeof value === 'object') {
+    for (const [k, v] of Object.entries(value)) {
+      const m = k === '$ref' && typeof v === 'string' ? LOCAL_SCHEMA_REF.exec(v) : null;
+      if (m) out.add(m[1]);
+      else localSchemaRefs(v, out);
+    }
+  }
+  return out;
+}
+
+/**
+ * The overlay edits that declare the response extensions, as
+ * `[{ file, path: [...], key, value }]`: each extension property, plus every
+ * overlay-defined schema it (transitively) references through a local $ref.
+ * Nothing else from the overlay (requests, statuses, required lists) is used.
+ */
+export function extensionEdits(patches, specDir = SPEC_DIR) {
+  const edits = [];
+  const pending = [];
+  const cache = new Map();
+  for (const patch of patches ?? []) {
+    const m = PROPERTIES_TARGET.exec(patch?.target ?? '');
+    if (!m || !isResponseSchema(patch.file, m[1], specDir, cache) || !patch.merge) continue;
+    for (const [key, value] of Object.entries(patch.merge)) {
+      edits.push({ file: patch.file, path: patch.target.split('.'), key, value });
+      for (const ref of localSchemaRefs(value)) pending.push({ file: patch.file, ref });
+    }
+  }
+  const seen = new Set();
+  while (pending.length) {
+    const { file, ref } = pending.shift();
+    if (seen.has(`${file}#${ref}`)) continue;
+    seen.add(`${file}#${ref}`);
+    const def = (patches ?? []).find(
+      (p) => p?.file === file && p.target === 'components.schemas' && p.merge?.[ref],
+    );
+    if (!def) continue; // an upstream schema: nothing to add
+    edits.push({ file, path: ['components', 'schemas'], key: ref, value: def.merge[ref] });
+    for (const r of localSchemaRefs(def.merge[ref])) pending.push({ file, ref: r });
+  }
+  return edits;
+}
+
+/** Copy `specDir` to `outDir` with the response extensions declared. */
+export function applyToSpec(specDir, outDir, patches = parse(readFileSync(PATCHES_PATH, 'utf8'))) {
+  cpSync(specDir, outDir, { recursive: true });
+  const docs = new Map();
+  for (const { file, path, key, value } of extensionEdits(patches, specDir)) {
+    if (!docs.has(file)) docs.set(file, parseDocument(readFileSync(join(outDir, file), 'utf8')));
+    const doc = docs.get(file);
+    if (!doc.hasIn(path)) throw new Error(`${file}: ${path.join('.')} not found in the spec`);
+    if (doc.hasIn([...path, key])) {
+      throw new Error(`${file}: ${[...path, key].join('.')} is already upstream; drop it from the overlay`);
+    }
+    doc.setIn([...path, key], doc.createNode(value));
+  }
+  for (const [file, doc] of docs) writeFileSync(join(outDir, file), doc.toString({ lineWidth: 0 }));
+}
+
+function arg(name) {
+  const i = process.argv.indexOf(name);
+  return i > 0 ? process.argv[i + 1] : undefined;
+}
+
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const json = `${JSON.stringify(loadResponseExtensions(), null, 2)}\n`;
-  const i = process.argv.indexOf('--out');
-  if (i > 0 && process.argv[i + 1]) writeFileSync(process.argv[i + 1], json);
-  else process.stdout.write(json);
+  const specDir = arg('--apply-to-spec');
+  if (specDir) {
+    if (!arg('--out')) throw new Error('--apply-to-spec needs --out <dir>');
+    applyToSpec(specDir, arg('--out'));
+  } else {
+    const json = `${JSON.stringify(loadResponseExtensions(), null, 2)}\n`;
+    if (arg('--out')) writeFileSync(arg('--out'), json);
+    else process.stdout.write(json);
+  }
 }

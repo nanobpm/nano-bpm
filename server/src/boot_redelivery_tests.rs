@@ -7,7 +7,7 @@ struct BlockingSink {
 }
 
 impl ProjectionSink for BlockingSink {
-    fn export(&self, events: &[&Event]) -> anyhow::Result<ExportOutcome> {
+    fn export_at(&self, _base: Option<u64>, events: &[&Event]) -> anyhow::Result<ExportOutcome> {
         assert!(
             tokio::runtime::Handle::try_current().is_err(),
             "boot redelivery ran inside an async context"
@@ -35,7 +35,7 @@ fn tail() -> Vec<Event> {
 #[tokio::test(flavor = "multi_thread")]
 async fn boot_redelivery_runs_off_the_async_context() {
     let delta = std::thread::spawn(|| {
-        redeliver_boot_tail(0, tail(), &BlockingSink { delta: 1 }).inflight_delta
+        redeliver_boot_tail(0, None, tail(), &BlockingSink { delta: 1 }).inflight_delta
     })
     .join()
     .unwrap();
@@ -50,7 +50,7 @@ struct FlakySink {
 }
 
 impl ProjectionSink for FlakySink {
-    fn export(&self, _events: &[&Event]) -> anyhow::Result<ExportOutcome> {
+    fn export_at(&self, _base: Option<u64>, _events: &[&Event]) -> anyhow::Result<ExportOutcome> {
         let call = self.calls.fetch_add(1, Ordering::Relaxed);
         if call < self.failures {
             anyhow::bail!("remote sink unavailable");
@@ -71,7 +71,7 @@ fn boot_redelivery_retries_an_unavailable_sink() {
         failures: 2,
         calls: AtomicUsize::new(0),
     };
-    let outcome = redeliver_boot_tail(0, tail(), &sink);
+    let outcome = redeliver_boot_tail(0, None, tail(), &sink);
     assert_eq!(outcome.terminal_keys, vec![7]);
     assert_eq!(sink.calls.load(Ordering::Relaxed), 3);
 }
@@ -84,13 +84,13 @@ fn boot_redelivery_delta_is_applied_to_inflight() {
     let gauge = AtomicUsize::new(0);
     inflight_saturating_add_signed(
         &gauge,
-        redeliver_boot_tail(0, tail(), &BlockingSink { delta: 1 }).inflight_delta,
+        redeliver_boot_tail(0, None, tail(), &BlockingSink { delta: 1 }).inflight_delta,
     );
     inflight_saturating_add_signed(&gauge, 1); // unrelated new create
     inflight_saturating_add_signed(&gauge, -1); // recovered instance completes
     assert_eq!(gauge.load(Ordering::Relaxed), 1);
     assert_eq!(
-        redeliver_boot_tail(0, Vec::new(), &BlockingSink { delta: 5 }).inflight_delta,
+        redeliver_boot_tail(0, None, Vec::new(), &BlockingSink { delta: 5 }).inflight_delta,
         0
     );
 }
@@ -115,7 +115,7 @@ fn remote_boot_delta_is_not_reapplied() {
     }
     // Transport blocked mid-tail: nothing returned yet, gauge already exact.
     assert_eq!(gauge.load(Ordering::Relaxed), 3);
-    let delta = redeliver_boot_tail(0, tail(), &BlockingSink { delta: 2 }).inflight_delta;
+    let delta = redeliver_boot_tail(0, None, tail(), &BlockingSink { delta: 2 }).inflight_delta;
     inflight_saturating_add_signed(&gauge, boot_inflight_delta(plan.apply_boot_delta, delta));
     assert_eq!(gauge.load(Ordering::Relaxed), 3);
 }
@@ -177,10 +177,10 @@ fn unaccounted_exporter_gauge_never_reads_as_drained() {
 /// the caller so it is evicted/retired like a live batch's terminal.
 #[test]
 fn boot_redelivery_returns_terminal_keys() {
-    let outcome = redeliver_boot_tail(0, tail(), &BlockingSink { delta: 0 });
+    let outcome = redeliver_boot_tail(0, None, tail(), &BlockingSink { delta: 0 });
     assert_eq!(outcome.terminal_keys, vec![1]);
     assert!(
-        redeliver_boot_tail(0, Vec::new(), &BlockingSink { delta: 0 })
+        redeliver_boot_tail(0, None, Vec::new(), &BlockingSink { delta: 0 })
             .terminal_keys
             .is_empty()
     );
@@ -188,10 +188,12 @@ fn boot_redelivery_returns_terminal_keys() {
 /// A sink recording every export call's batch (as instance keys).
 struct RecordingSink {
     calls: std::sync::Mutex<Vec<Vec<u64>>>,
+    bases: std::sync::Mutex<Vec<Option<u64>>>,
 }
 
 impl ProjectionSink for RecordingSink {
-    fn export(&self, events: &[&Event]) -> anyhow::Result<ExportOutcome> {
+    fn export_at(&self, base: Option<u64>, events: &[&Event]) -> anyhow::Result<ExportOutcome> {
+        self.bases.lock().unwrap().push(base);
         let keys: Vec<u64> = events
             .iter()
             .filter_map(|e| match e {
@@ -216,8 +218,9 @@ fn boot_redelivery_exports_bounded_windows_in_order() {
         .collect();
     let sink = RecordingSink {
         calls: std::sync::Mutex::new(Vec::new()),
+        bases: std::sync::Mutex::new(Vec::new()),
     };
-    let outcome = redeliver_boot_tail_windowed(0, tail, &sink, 3);
+    let outcome = redeliver_boot_tail_windowed(0, None, tail, &sink, 3);
     let calls = sink.calls.lock().unwrap().clone();
     assert_eq!(calls, vec![vec![0, 1, 2], vec![3, 4, 5], vec![6]]);
     assert_eq!(outcome.terminal_keys, (0..7).collect::<Vec<u64>>());
@@ -252,4 +255,42 @@ fn boot_tail_shrink_is_geometric_not_per_window() {
     assert_eq!(boot_tail_shrink_target(0, 4096), Some(0));
     assert_eq!(boot_tail_shrink_target(100, 4096), Some(200));
     assert_eq!(boot_tail_shrink_target(1500, 4096), None);
+}
+
+/// #3611: a positioned boot tail exports each window at its own journal
+/// position, so a position-keeping sink can skip an overlapping prefix.
+#[test]
+fn boot_redelivery_windows_carry_their_journal_position() {
+    let tail: Vec<Event> = (0..7)
+        .map(|k| Event::ProcessInstanceCompleted { instance_key: k })
+        .collect();
+    let sink = RecordingSink {
+        calls: std::sync::Mutex::new(Vec::new()),
+        bases: std::sync::Mutex::new(Vec::new()),
+    };
+    redeliver_boot_tail_windowed(0, Some(40), tail, &sink, 3);
+    assert_eq!(
+        *sink.bases.lock().unwrap(),
+        vec![Some(40), Some(43), Some(46)]
+    );
+}
+
+/// #3611: the base of a drained run of exporter batches is derived from the
+/// journal's stamped end positions; unstamped or inconsistent runs fall back
+/// to appending at the cursor.
+#[test]
+fn export_batch_base_derives_the_run_start() {
+    use crate::export_batch_base;
+    assert_eq!(export_batch_base([(3, Some(13)), (2, Some(15))]), Some(10));
+    // An unstamped marker (fence) and an unstamped batch before the stamp.
+    assert_eq!(
+        export_batch_base([(0, None), (2, None), (3, Some(20))]),
+        Some(15)
+    );
+    assert_eq!(export_batch_base([(2, None), (3, None)]), None);
+    assert_eq!(export_batch_base(Vec::<(u64, Option<u64>)>::new()), None);
+    // Stamps that are not one consecutive run.
+    assert_eq!(export_batch_base([(3, Some(13)), (2, Some(30))]), None);
+    // A stamp smaller than the events before it.
+    assert_eq!(export_batch_base([(5, Some(2))]), None);
 }

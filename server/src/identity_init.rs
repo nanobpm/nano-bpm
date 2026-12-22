@@ -197,7 +197,10 @@ fn principal_kinds(id: &str) -> Option<&'static [EntityType]> {
         id.strip_prefix(prefix)
             .is_some_and(|r| !r.trim().is_empty())
     };
-    if qualified("static:") {
+    // `cert:` (the client-certificate identity source, #2630) is a non-human
+    // caller, like a static token: a CLIENT.
+    let cert_prefix = format!("{}:", nano_server_net::security::client_cert::NAMESPACE);
+    if qualified("static:") || qualified(&cert_prefix) {
         Some(&[EntityType::Client])
     } else if qualified("oidc:") {
         Some(&[EntityType::User, EntityType::Client])
@@ -1033,6 +1036,45 @@ member = "mapping-rule:basic:eng"
         assert!(has(EntityType::MappingRule, "basic:eng"), "{ms:?}");
         assert!(has(EntityType::User, "root"), "{ms:?}");
         assert!(!has(EntityType::Group, "ops"), "{ms:?}");
+    }
+
+    /// `cert:` principals (the client-certificate identity source) are
+    /// CLIENT owners in admins, role memberships and migrated grants (#2630).
+    #[test]
+    fn certificate_principals_are_clients() {
+        let cfg = parse(
+            r#"
+[security.initialization]
+enabled = true
+admins = ["cert:root-ca/admin"]
+
+[[security.initialization.role-memberships]]
+role-id = "task-worker"
+member = "cert:root-ca/worker"
+
+[[security.authorizations.grants]]
+owner-type = "principal"
+owner-id = "cert:root-ca/worker"
+resource-type = "PROCESS_INSTANCE"
+permissions = ["CANCEL_PROCESS_INSTANCE"]
+"#,
+        );
+        let m = build(&cfg, None, &[], fake_hash).unwrap();
+        let ms = &m.init.memberships;
+        let client = |id: &str| {
+            ms.iter()
+                .any(|x| matches!(x.entity_type, EntityType::Client) && x.entity_id == id)
+        };
+        assert!(client("cert:root-ca/admin"), "{ms:?}");
+        assert!(client("cert:root-ca/worker"), "{ms:?}");
+        assert!(
+            m.init
+                .authorizations
+                .iter()
+                .any(|a| a.owner_type == OwnerType::Client && a.owner_id == "cert:root-ca/worker"),
+            "{:?}",
+            m.init.authorizations
+        );
     }
 
     #[test]

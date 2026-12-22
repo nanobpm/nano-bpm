@@ -76,8 +76,10 @@ pub fn is_self_authenticating_request(req: &nano_server_net::security::RequestPa
         || (is_app_view_agentic_upgrade(req.method, req.headers, req.path)
             // A request that presents gateway credentials is not exempted: the
             // chain verifies them (a bad one is a 401), so the proxy can trust
-            // a credentialed principal ([`has_gateway_credentials`]).
-            && !req.headers.contains_key(axum::http::header::AUTHORIZATION))
+            // a credentialed principal ([`has_gateway_credentials`]). A
+            // verified client certificate (#2630) is such a credential too.
+            && !req.headers.contains_key(axum::http::header::AUTHORIZATION)
+            && req.client_cert.is_none())
 }
 
 /// An app's agentic visibility WebSocket reached through the app-view proxy
@@ -177,25 +179,34 @@ pub fn remote_agentic_allowed(
     gateway_credentialed || (declared == AgenticMode::Secure && reported == AgenticMode::Secure)
 }
 
-/// Whether the gateway admitted this request on an `Authorization` credential
-/// it verified: the principal is a client or user, the request carries an
-/// `Authorization` header (so [`is_self_authenticating_request`] did not exempt
-/// it and the chain checked it), and no console session cookie (so the
-/// principal cannot have come from the session provider).
+/// Whether the gateway admitted this request on a credential it verified: the
+/// principal is a client or user minted by a credential-verifying provider
+/// (never a cookie-session provider: the console session or an app session,
+/// which do not check `Authorization`), it came from a verified client
+/// certificate (the `client-cert` provider, #2630, which only a TLS-verified
+/// leaf can produce) or the request carries an `Authorization` header (so
+/// [`is_self_authenticating_request`] did not exempt it and the chain checked
+/// it), and no session cookie of either kind (so the principal cannot have
+/// come from a session provider that claimed first).
 pub fn has_gateway_credentials(
     principal: Option<&nano_server_net::security::Principal>,
     headers: &axum::http::HeaderMap,
 ) -> bool {
-    use nano_server_net::security::PrincipalKind;
-    let credentialed_kind =
-        principal.is_some_and(|p| matches!(p.kind, PrincipalKind::Client | PrincipalKind::User));
-    let has_session_cookie = nano_server_net::security::session::cookie_value(
-        headers,
-        nano_server_net::security::session::SESSION_COOKIE,
-    )
-    .is_some();
-    credentialed_kind
-        && headers.contains_key(axum::http::header::AUTHORIZATION)
+    use nano_server_net::security::{PrincipalKind, app_origin, client_cert, session};
+    /// Providers that authenticate from a cookie, never from `Authorization`.
+    const SESSION_PROVIDERS: [&str; 2] = [session::NAME, app_origin::NAME];
+    /// Cookies whose presence means a session provider may have claimed.
+    const SESSION_COOKIES: [&str; 2] = [session::SESSION_COOKIE, app_origin::APP_COOKIE];
+    let credentialed = principal.is_some_and(|p| {
+        matches!(p.kind, PrincipalKind::Client | PrincipalKind::User)
+            && !SESSION_PROVIDERS.contains(&p.provider.as_str())
+    });
+    let has_session_cookie = SESSION_COOKIES
+        .iter()
+        .any(|c| session::cookie_values(headers, c).next().is_some());
+    let cert_principal = principal.is_some_and(|p| p.provider == client_cert::NAME);
+    credentialed
+        && (cert_principal || headers.contains_key(axum::http::header::AUTHORIZATION))
         && !has_session_cookie
 }
 
@@ -894,6 +905,73 @@ mod tests {
             format!("{SESSION_COOKIE}=s").parse().unwrap(),
         );
         assert!(!has_gateway_credentials(Some(&user), &cookie_only));
+        // A certificate principal (#2630) is credentialed with no
+        // `Authorization` header, but never alongside a session cookie.
+        let cert = Principal::new(
+            "spiffe://corp/w",
+            PrincipalKind::Client,
+            nano_server_net::security::client_cert::NAME,
+        );
+        assert!(has_gateway_credentials(
+            Some(&cert),
+            &axum::http::HeaderMap::new()
+        ));
+        assert!(!has_gateway_credentials(Some(&cert), &cookie_only));
+        // Another provider's principal without the header is not.
+        assert!(!has_gateway_credentials(
+            Some(&client),
+            &axum::http::HeaderMap::new()
+        ));
+    }
+
+    /// A certificate-only agentic upgrade (#2630) is not exempted: the chain's
+    /// `client-cert` provider must verify it.
+    #[test]
+    fn certificate_only_agentic_upgrade_is_not_exempt() {
+        let h = ws_headers();
+        let p = "/console/app-view/acme/agentic";
+        let get = axum::http::Method::GET;
+        let der = [0u8; 4];
+        let parts = nano_server_net::security::RequestParts::new(&h, None, p, None)
+            .with_method(&get)
+            .with_client_cert(&der);
+        assert!(!is_self_authenticating_request(&parts));
+    }
+
+    /// Issue #2854 review: an app session (cookie `nano_app`, provider
+    /// `app-session`) never verifies `Authorization`, so it must not qualify
+    /// for the remote `/agentic` header-credential exception, whether it is
+    /// recognised by its cookie or by its provider. The console-session
+    /// provider is excluded the same way.
+    #[test]
+    fn gateway_credentials_exclude_app_sessions() {
+        use nano_server_net::security::app_origin::{APP_COOKIE, NAME as APP_NAME};
+        use nano_server_net::security::session::NAME as SESSION_NAME;
+        use nano_server_net::security::{Principal, PrincipalKind};
+        let mut bearer = axum::http::HeaderMap::new();
+        bearer.insert(header::AUTHORIZATION, "Bearer x".parse().unwrap());
+        let mut with_app_cookie = bearer.clone();
+        with_app_cookie.insert(header::COOKIE, format!("{APP_COOKIE}=a").parse().unwrap());
+        let user = Principal::new("u", PrincipalKind::User, "basic");
+        assert!(has_gateway_credentials(Some(&user), &bearer));
+        assert!(!has_gateway_credentials(Some(&user), &with_app_cookie));
+        // Review #3371: an empty duplicate first must not hide a live session
+        // cookie behind it (parent-domain shadowing), for either cookie kind.
+        for name in [
+            APP_COOKIE,
+            nano_server_net::security::session::SESSION_COOKIE,
+        ] {
+            let mut dup = bearer.clone();
+            dup.insert(
+                header::COOKIE,
+                format!("{name}=; {name}=live").parse().unwrap(),
+            );
+            assert!(!has_gateway_credentials(Some(&user), &dup), "{name}");
+        }
+        for provider in [APP_NAME, SESSION_NAME] {
+            let p = Principal::new("u", PrincipalKind::User, provider);
+            assert!(!has_gateway_credentials(Some(&p), &bearer), "{provider}");
+        }
     }
 
     /// A credentialed agentic upgrade is not exempted from gateway auth: the

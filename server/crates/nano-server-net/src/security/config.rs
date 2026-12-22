@@ -23,6 +23,9 @@
 //! [security.basic]
 //! file = "/etc/nano/users.toml"
 //!
+//! [security.client-cert]
+//! identity = "san-uri"  # "san-uri" (default) | "san-dns" | "cn"
+//!
 //! [security.authorizations]
 //! enabled = true
 //! multi-tenancy-checks-enabled = false
@@ -101,15 +104,18 @@ pub enum ProviderName {
     StaticTokens,
     Oidc,
     Basic,
+    /// A verified client certificate on the public TLS listener (#2630).
+    ClientCert,
     None,
 }
 
 impl ProviderName {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Loopback,
         Self::StaticTokens,
         Self::Oidc,
         Self::Basic,
+        Self::ClientCert,
         Self::None,
     ];
 
@@ -120,6 +126,7 @@ impl ProviderName {
             Self::StaticTokens => "static-tokens",
             Self::Oidc => "oidc",
             Self::Basic => "basic",
+            Self::ClientCert => "client-cert",
             Self::None => "none",
         }
     }
@@ -144,7 +151,11 @@ pub struct SecurityConfig {
     #[serde(default)]
     pub basic: BasicSection,
     #[serde(default)]
+    pub client_cert: ClientCertSection,
+    #[serde(default)]
     pub authorizations: AuthorizationsSection,
+    #[serde(default)]
+    pub engine_enforcement: EngineEnforcementSection,
     #[serde(default)]
     pub metrics: MetricsSection,
     #[serde(default)]
@@ -164,6 +175,19 @@ pub struct ConsoleSection {
     /// token's `exp`, or after this, whichever is first.
     #[serde(default)]
     pub session_ttl_secs: Option<u64>,
+    /// A separate origin (`https://apps.example.com`) that embedded app UIs
+    /// are served from (#2854), so app JavaScript never runs with the
+    /// console session. Unset: app UIs share the console origin.
+    #[serde(default)]
+    pub app_origin: Option<String>,
+    /// The one console origin (`https://console.example.com`) allowed to
+    /// open app UIs on `app-origin` (#3747). The app origin holds one
+    /// credential cookie per browser, so only one console hostname may hand
+    /// off to it; a handoff started from any other console hostname is
+    /// refused. Unset: the first console hostname to complete a handoff
+    /// start is pinned until the gateway restarts. Needs `app-origin`.
+    #[serde(default)]
+    pub console_origin: Option<String>,
 }
 
 /// `[security.oidc.console-login]` (#2706): marks its issuer as the
@@ -269,6 +293,30 @@ pub struct BasicSection {
     pub file: Option<PathBuf>,
 }
 
+/// `[security.client-cert]` (#2630): how a verified client certificate on
+/// the public TLS listener maps to a principal.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct ClientCertSection {
+    /// Which field of the leaf certificate names the principal. Default
+    /// `san-uri`.
+    #[serde(default)]
+    pub identity: Option<CertIdentitySource>,
+}
+
+/// The leaf-certificate field a `client-cert` principal id is read from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CertIdentitySource {
+    /// The URI subject alternative name (e.g. a SPIFFE id).
+    #[default]
+    SanUri,
+    /// The DNS subject alternative name.
+    SanDns,
+    /// The subject common name.
+    Cn,
+}
+
 /// `[security.authorizations]`.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
@@ -279,6 +327,22 @@ pub struct AuthorizationsSection {
     pub multi_tenancy_checks_enabled: bool,
     #[serde(default)]
     pub grants: Vec<GrantSection>,
+}
+
+/// `[security.engine-enforcement]` (#4083): turns on authorization
+/// enforcement in the engine (the replicated policy of #2827), separately
+/// from `[security.authorizations] enabled`, which controls the gateway.
+/// The engine policy only rolls forward: once enabled it cannot be switched
+/// off, so it is never enabled implicitly (an upgrade alone changes
+/// nothing). `NANOBPMN_ENGINE_AUTHORIZATION_ENFORCEMENT` overrides it.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct EngineEnforcementSection {
+    /// Absent (the default): the policy is left as it is. `true`: the
+    /// partition 0 leader enables enforcement at start-up. `false`: an
+    /// already-enforcing cluster is reported, since it cannot be undone.
+    #[serde(default)]
+    pub enabled: Option<bool>,
 }
 
 /// Who a grant is given to.
@@ -553,6 +617,15 @@ impl FileConfig {
                 "`security.console.session-ttl-secs` must be greater than zero".into(),
             ));
         }
+        if let Some(o) = &self.security.console.app_origin {
+            super::app_origin::AppOrigin::parse(o)?;
+        }
+        if let Some(c) = &self.security.console.console_origin {
+            super::app_origin::validate_console_origin(
+                self.security.console.app_origin.as_deref(),
+                c,
+            )?;
+        }
         for g in &self.security.authorizations.grants {
             if g.owner_type == OwnerType::Principal {
                 validate_principal_owner(&g.owner_id)?;
@@ -577,6 +650,7 @@ pub fn validate_principal_owner(owner: &str) -> Result<(), ConfigError> {
             .is_some_and(|(issuer, id)| !issuer.is_empty() && !id.is_empty()),
         Some((ns, id)) if ns == super::basic::NAME => !id.is_empty(),
         Some((ns, id)) if ns == super::static_tokens::NAMESPACE => !id.is_empty(),
+        Some((ns, id)) if ns == super::client_cert::NAMESPACE => !id.is_empty(),
         _ => false,
     };
     if ok {
@@ -584,8 +658,8 @@ pub fn validate_principal_owner(owner: &str) -> Result<(), ConfigError> {
     } else {
         Err(ConfigError::Invalid(format!(
             "`security.authorizations.grants` principal owner-id `{owner}` must be \
-             provider-qualified: `oidc:<issuer-name>:<id>`, `basic:<username>` or \
-             `static:<token-name>` (or a built-in id: {})",
+             provider-qualified: `oidc:<issuer-name>:<id>`, `basic:<username>`, \
+             `static:<token-name>` or `cert:<certificate-identity>` (or a built-in id: {})",
             super::RESERVED_PRINCIPAL_IDS.join(", ")
         )))
     }

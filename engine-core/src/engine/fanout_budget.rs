@@ -89,6 +89,165 @@ pub fn admit_recipient(spent: u64, budget: u64, delivered: usize) -> bool {
     delivered == 0 || spent < budget
 }
 
+/// What a byte-bounded broadcast chunk does with an interrupting recipient
+/// whose trigger tears down call-activity descendants (#3049).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RecipientTeardown {
+    /// The teardown fits what the chunk has left: deliver as usual.
+    Deliver,
+    /// It does not fit what is left, but would fit a fresh chunk: end this
+    /// chunk and retry the recipient first in the next one.
+    Defer,
+    /// It exceeds a whole chunk on its own: tear the descendants down through
+    /// their own chunked-cancel continuations first, and retry the recipient
+    /// once what is left of them fits.
+    ChunkTeardown,
+}
+
+/// Decides [`RecipientTeardown`] from the measured journal bytes the
+/// recipient's call-activity descendant teardown would emit (`teardown`),
+/// the bytes the chunk has already spent and the chunk `budget`. A recipient
+/// whose teardown fits what is left is delivered; the first recipient of a
+/// chunk is otherwise chunked (it would never fit), a later one deferred to
+/// a fresh chunk. Total.
+pub fn plan_recipient_teardown(
+    teardown: u64,
+    spent: u64,
+    budget: u64,
+    delivered: usize,
+) -> RecipientTeardown {
+    if teardown == 0 || teardown <= budget.saturating_sub(spent) {
+        RecipientTeardown::Deliver
+    } else if delivered > 0 && teardown <= budget {
+        RecipientTeardown::Defer
+    } else {
+        RecipientTeardown::ChunkTeardown
+    }
+}
+
+/// Whether a chunk registers one more call-activity teardown continuation
+/// (#3589) costing `cost` bytes, after registering `registered` of them in
+/// this command having spent `spent` of `budget`, `delivered` recipients
+/// before it, under a fan-out `cap` (zero treated as one) shared by the
+/// delivered recipients and the registrations. The first
+/// registration of a chunk that has delivered nothing always goes, so the
+/// teardown progresses; every other one must fit the cap and what is left
+/// of the budget. Total.
+pub fn admit_registration(
+    spent: u64,
+    cost: u64,
+    budget: u64,
+    registered: usize,
+    delivered: usize,
+    cap: usize,
+) -> bool {
+    let cap = if cap == 0 { 1 } else { cap };
+    // Delivered recipients and registrations share the per-command cap.
+    if registered.saturating_add(delivered) >= cap {
+        false
+    } else if registered == 0 && delivered == 0 {
+        true
+    } else {
+        spent.saturating_add(cost) <= budget
+    }
+}
+
+/// Whether a byte-bounded chunked-cancel chunk emits one more record whose
+/// emission costs `cost` bytes, having spent `spent` of `budget` on
+/// `emitted` records (#3589). The first record always goes, so the chunk
+/// progresses. Total.
+pub fn admit_record(spent: u64, cost: u64, budget: u64, emitted: usize) -> bool {
+    emitted == 0 || spent.saturating_add(cost) <= budget
+}
+
+/// Whether a chunked-cancel chunk starts one more `canceling` listener
+/// chain, having spent `spent` bytes on `emitted` records under `budget`
+/// (`None`: not byte-bounded) (#3589). A chain start's output is only known
+/// once it runs, so it is admitted while the chunk is below the budget.
+/// Total.
+pub fn admit_listener_start(spent: u64, budget: Option<u64>, emitted: usize) -> bool {
+    match budget {
+        None => true,
+        Some(budget) => emitted == 0 || spent < budget,
+    }
+}
+
+/// How many of a scope-teardown chunk's members (#3559) to terminate, given
+/// each member's measured teardown bytes in emission order (`member_bytes`)
+/// and the chunk `budget`: the longest prefix whose total fits the budget,
+/// and always at least the first member (progress: one member whose own
+/// teardown exceeds the budget still goes, alone). Zero only when there is
+/// no member. Total.
+/// The engine walks members one at a time through
+/// [`scope_teardown_member_fits`]; this whole-chunk form is its specification
+/// for the tests and proofs.
+#[cfg(any(test, kani))]
+pub fn plan_scope_teardown_chunk(member_bytes: &[u64], budget: u64) -> usize {
+    let mut spent: u64 = 0;
+    let mut taken: usize = 0;
+    let mut i: usize = 0;
+    while i < member_bytes.len() {
+        let bytes = match member_bytes.get(i) {
+            Some(b) => *b,
+            None => return taken,
+        };
+        if !scope_teardown_member_fits(spent, bytes, budget, taken) {
+            return taken;
+        }
+        spent = spent.saturating_add(bytes);
+        taken = taken.saturating_add(1);
+        i = i.saturating_add(1);
+    }
+    taken
+}
+
+/// The per-member step of [`plan_scope_teardown_chunk`] (#3559): whether a
+/// member whose teardown measures `bytes` joins a chunk that has already
+/// `taken` members and `spent` bytes. The first member always goes
+/// (progress); a later one only while the total fits `budget` (an
+/// overflowing total fits no budget). Lets the engine walk members one at a
+/// time, materializing nothing past the first that does not fit. Total.
+pub fn scope_teardown_member_fits(spent: u64, bytes: u64, budget: u64, taken: usize) -> bool {
+    if taken == 0 {
+        return true;
+    }
+    matches!(spent.checked_add(bytes), Some(t) if t <= budget)
+}
+
+/// Whether a scope-teardown announcement stage (#3698) journals one more
+/// container's `ElementTerminating`, whose emission plus its entry in the
+/// stage's continuation record costs `cost` bytes, having spent `spent`
+/// (the record's fixed part included) on `taken` containers under
+/// `budget`. With `must_progress` (a `ContinueFanout` chunk that only
+/// announces) the first container always goes, so the chain progresses;
+/// otherwise (the stage riding on the command that starts the teardown)
+/// every container must fit what is left. An overflowing total fits no
+/// budget. Total.
+pub fn admit_announcement(
+    spent: u64,
+    cost: u64,
+    budget: u64,
+    taken: usize,
+    must_progress: bool,
+) -> bool {
+    if taken == 0 && must_progress {
+        return true;
+    }
+    matches!(spent.checked_add(cost), Some(t) if t <= budget)
+}
+
+/// Whether a broadcast chunk starts a scope teardown whose fixed metadata
+/// (continuation record and replay fence) costs `metadata` bytes, having
+/// spent `spent` of `budget` on `delivered` recipients before it (#4034
+/// review). The first recipient of a chunk always starts it, so the
+/// teardown progresses; a later one must fit what is left. Total.
+pub fn admit_teardown_start(spent: u64, metadata: u64, budget: u64, delivered: usize) -> bool {
+    if delivered == 0 {
+        return true;
+    }
+    matches!(spent.checked_add(metadata), Some(t) if t <= budget)
+}
+
 /// How many of `len` candidates a truncating fan-out processes under `cap`
 /// (zero treated as one, like [`plan_chunk`]). Total.
 pub fn truncate(len: usize, cap: usize) -> usize {

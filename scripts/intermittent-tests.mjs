@@ -14,13 +14,18 @@
 //    touches the test's file or the code it tests, the failure is most likely
 //    the change's own work in progress and is skipped. Otherwise it is a
 //    suspected intermittent failure.
-// 3. Track: one issue per test, labelled `intermittent-test`, keyed by the
+// 3. Group, recur, dedupe (#3659): a run with many suspects (or suspects in
+//    several files) is a run-level breakage of its branch and files nothing; a
+//    first sighting waits in a candidate ledger until it fails on a second
+//    branch or on the default branch; tests promoted with identical run lists
+//    share one issue. See planRun.
+// 4. Track: one issue per test, labelled `intermittent-test`, keyed by the
 //    test's full name in a hidden marker, listing every failing run (URL,
 //    branch, SHA). A second failure appends to the same issue. Issues are never
 //    closed automatically: a fix PR with a red/green reproduction closes them.
-// 4. List: `list` prints the open `intermittent-test` issues, for the nwf
+// 5. List: `list` prints the open `intermittent-test` issues, for the nwf
 //    operator and the stalled-PR check.
-// 5. Gate (#2531): `gate` reports every open `intermittent-test` issue older
+// 6. Gate (#2531): `gate` reports every open `intermittent-test` issue older
 //    than --max-age-days (default 3), except the issues the PR itself closes,
 //    so the fix can always merge. It is REPORT-ONLY (warning annotation + job
 //    summary, exit 0) unless `--enforce true` (CI: the repo variable
@@ -47,7 +52,9 @@ import { fileURLToPath } from "node:url";
 
 export const LABEL = "intermittent-test";
 export const markerFor = (name) => `<!-- intermittent-test: ${name} -->`;
-const MARKER_RE = /<!-- intermittent-test: (.+?) -->/;
+// Anchored to the whole line and greedy: a name containing ` -->` keeps its
+// full identity instead of collapsing to its prefix (#2965).
+const MARKER_RE = /^<!-- intermittent-test: (.+) -->$/m;
 const RUNS_BEGIN = "<!-- runs:begin -->";
 const RUNS_END = "<!-- runs:end -->";
 
@@ -465,6 +472,25 @@ export function namesPath(text, f) {
 }
 
 /**
+ * Whether `text` names the directory holding the repo path `f` as a whole
+ * path, repo-relative with or without a leading `/` (Dependabot's form), or
+ * under a GitHub runner checkout. A whole-tree guard can report the offending
+ * directory rather than the file (the dependabot coverage guard, #3425). The
+ * repository root is never matched: it would tie every failure to every change.
+ * A single-component directory (`server`) is also an ordinary word, so it
+ * matches only as a path: with a leading `/` or under a runner checkout, never
+ * bare (`Error: server closed the connection` names no directory).
+ */
+export function namesDir(text, f) {
+  const i = f.lastIndexOf("/");
+  if (i <= 0) return false;
+  const dir = f.slice(0, i);
+  const lead = dir.includes("/") ? "/?" : "/";
+  const re = new RegExp(`(?:^|[\\s'"\`(\\[=])${lead}${escapeRe(dir)}/?(?=$|[\\s'"\`:),\\]])|/home/runner/work/[^/\\s]+/[^/\\s]+/${escapeRe(dir)}/?(?=$|[\\s'"\`:),\\]])`, "m");
+  return re.test(text);
+}
+
+/**
  * The failure output of one test in a run log: the lines after its nextest
  * `FAIL` line, or after its node:test `✖ <leaf>` line, up to the next test
  * result. A guard test that scans the whole tree (lint matrix, TLS provider
@@ -673,7 +699,9 @@ export function harnessSource(workflowText, readAction) {
  * valid package (returned as ""). `readFile(path)` returns a file's text or
  * null. Returns [] when unknown or not a Playwright package.
  */
-const PLAYWRIGHT_CONFIGS = ["ts", "js", "mjs", "cjs", "mts", "cts"].map((e) => `playwright.config.${e}`);
+const PLAYWRIGHT_CONFIG_RE = /^playwright(\.[\w-]+)?\.config\.(ts|js|mjs|cjs|mts|cts)$/;
+/** A Playwright config file name: `playwright.config.<ext>` or `playwright.<name>.config.<ext>`. */
+export const isPlaywrightConfigName = (name) => PLAYWRIGHT_CONFIG_RE.test(name);
 /** `rel` resolved against repo dir `d`; null when it escapes the repository. */
 function resolveRel(d, rel) {
   const parts = d === "" ? [] : d.split("/");
@@ -715,6 +743,67 @@ function typescript() {
   }
   return tsModule;
 }
+
+/**
+ * True when a module may expose the shared `devices` registry: the trusted
+ * modules plus `playwright` / `playwright-core` (where the registry lives) and
+ * any of their subpaths (#3076).
+ */
+export function aliasesDeviceRegistry(spec) {
+  return PLAYWRIGHT_MODULES.has(spec) || /^(?:@playwright\/test|playwright|playwright-core)(?:\/.*)?$/.test(spec);
+}
+
+/**
+ * True when the file holds a handle on the device registry other than a
+ * trusted named import from an exact Playwright module (#3076).
+ */
+function playwrightModuleHandle(ts, sf) {
+  let found = false;
+  const isPw = (a) => !a || !ts.isStringLiteralLike(a) || aliasesDeviceRegistry(a.text);
+  const visit = (n) => {
+    if (found) return;
+    if (ts.isImportDeclaration(n) && ts.isStringLiteral(n.moduleSpecifier) && aliasesDeviceRegistry(n.moduleSpecifier.text)) {
+      const c = n.importClause;
+      const trustedModule = PLAYWRIGHT_MODULES.has(n.moduleSpecifier.text);
+      const defaultBinding = (b) => !b.isTypeOnly && (b.propertyName ?? b.name).text === "default";
+      const nb = c?.namedBindings;
+      if (c && !c.isTypeOnly && (c.name || (nb && (ts.isNamespaceImport(nb) || !trustedModule || nb.elements.some(defaultBinding))))) found = true;
+    } else if (ts.isImportEqualsDeclaration(n) && !n.isTypeOnly) {
+      const r = n.moduleReference;
+      if (ts.isExternalModuleReference(r) && isPw(r.expression)) found = true;
+    } else if (ts.isCallExpression(n) && n.expression.kind === ts.SyntaxKind.ImportKeyword && isPw(n.arguments[0])) {
+      found = true;
+    } else if (ts.isIdentifier(n) && LOADER_NAMES.has(n.text)) {
+      // Any mention of a CommonJS loader (a direct, wrapped, aliased or
+      // `createRequire`-made call, or `module.require`) can reach the registry
+      // through a computed specifier: fail closed instead of tracking it.
+      found = true;
+    } else if ((ts.isImportSpecifier(n) || ts.isExportSpecifier(n)) && [n.propertyName, n.name].some((x) => x && ts.isStringLiteralLike(x) && LOADER_NAMES.has(x.text))) {
+      // A string-named binding (`import { "createRequire" as mk } from
+      // "node:module"`) names a loader without an identifier: the local alias
+      // `mk` is the same handle, so fail closed (#3413).
+      found = true;
+    } else if (ts.isElementAccessExpression(n) && loaderKey(ts, n.argumentExpression)) {
+      // A string-keyed loader access (`module["require"](…)`) is the same
+      // handle, and so is any computed key we cannot read statically
+      // (`module[k](…)`): fail closed. A plain string value elsewhere (a
+      // project named "require") is data, not a loader access.
+      found = true;
+    }
+    ts.forEachChild(n, visit);
+  };
+  visit(sf);
+  return found;
+}
+
+/** True when an element-access key may name a loader: a loader-named string, or any non-literal key. */
+function loaderKey(ts, k) {
+  if (ts.isStringLiteralLike(k)) return LOADER_NAMES.has(k.text);
+  return !ts.isNumericLiteral(k);
+}
+
+/** Identifiers that name a CommonJS module loader. */
+const LOADER_NAMES = new Set(["require", "createRequire", "_load", "mainModule"]);
 
 /** The exact module specifiers whose `defineConfig` / `devices` we trust (no suffix match: `./playwright/test` is a local helper). */
 const PLAYWRIGHT_MODULES = new Set(["@playwright/test", "playwright/test"]);
@@ -900,11 +989,18 @@ export function playwrightTestDirs(text) {
     // nested N deep) is expanded once, not 2^N times. Cycle detection stays in
     // `enter`, which runs before a result is cached.
     const effectiveMemo = new Map();
+    const withDevice = new Set(); // effective maps that spread a device descriptor: an absent key is not provably absent
     const effective = (obj) => {
       if (effectiveMemo.has(obj)) return effectiveMemo.get(obj);
       const r = effectiveUncached(obj);
       effectiveMemo.set(obj, r);
       return r;
+    };
+    // A device descriptor may overwrite any earlier key except testDir/projects
+    // (which it never carries): an earlier literal value is no longer known, so
+    // drop it and let the opacity flag make it UNKNOWN (#3076).
+    const forgetDeviceOverwritable = (out) => {
+      for (const k of [...out.keys()]) if (k !== "testDir" && k !== "projects") out.delete(k);
     };
     const effectiveUncached = (obj) =>
       enter(obj, () => {
@@ -912,11 +1008,23 @@ export function playwrightTestDirs(text) {
         const out = new Map();
         for (const p of obj.properties) {
           if (ts.isSpreadAssignment(p)) {
-            if (isDevicesEntry(p.expression)) continue; // device descriptors carry no testDir/projects
-            for (const [k, v] of effective(toObject(p.expression))) out.set(k, v);
+            if (isDevicesEntry(p.expression)) {
+              withDevice.add(out); // device descriptors carry no testDir/projects (refs checked unmutated below)
+              forgetDeviceOverwritable(out);
+              continue;
+            }
+            const inner = effective(toObject(p.expression));
+            if (withDevice.has(inner)) {
+              withDevice.add(out); // opacity survives nested/indirect spreads
+              forgetDeviceOverwritable(out); // the nested descriptor may overwrite earlier keys too
+            }
+            for (const [k, v] of inner) out.set(k, v);
             continue;
           }
           const name = propName(p);
+          // `__proto__: x` sets the prototype: inherited getters/keys (`testDir`,
+          // `projects`, …) are invisible to an own-property reading (#3076).
+          if (name === "__proto__") fail();
           if (ts.isPropertyAssignment(p)) out.set(name, p.initializer);
           else if (ts.isShorthandPropertyAssignment(p)) out.set(name, p.name);
           else if (ts.isGetAccessorDeclaration(p) || ts.isSetAccessorDeclaration(p)) fail(); // any accessor runs code on spread/read (`this.testDir = …`)
@@ -949,6 +1057,23 @@ export function playwrightTestDirs(text) {
     // read-only position on the followed path.
     const checkFollowed = () => {
       for (const name of followed) for (const r of refsOf.get(name) ?? []) if (!readOnlyRef(r)) fail();
+      // A device descriptor is trusted to carry no testDir/projects only while
+      // nothing can mutate it: every reference to a trusted `devices` must be
+      // `devices[…]` spread directly into an object literal (#3076).
+      // Any other handle on a Playwright module (namespace/default import,
+      // `import x = require(…)`, `require(…)`, `import(…)`) reaches the same
+      // `devices` object unchecked, so it voids that trust (#3076).
+      if ([...trusted.values()].includes("devices") && playwrightModuleHandle(ts, sf)) fail();
+      for (const [local, orig] of trusted) {
+        if (orig !== "devices") continue;
+        for (const r of refsOf.get(local) ?? []) {
+          const q = r.parent;
+          if (!q || !ts.isElementAccessExpression(q) || q.expression !== r) fail();
+          let cur = q;
+          while (cur.parent && (ts.isParenthesizedExpression(cur.parent) || ts.isAsExpression(cur.parent) || ts.isSatisfiesExpression(cur.parent) || ts.isNonNullExpression(cur.parent))) cur = cur.parent;
+          if (!cur.parent || !ts.isSpreadAssignment(cur.parent)) fail();
+        }
+      }
     };
     const top = effective(toObject(exported));
     const topDir = top.has("testDir") ? str(top.get("testDir")) : ".";
@@ -974,6 +1099,9 @@ export function playwrightTestDirs(text) {
       pv = pv.expression.expression;
     }
     const elements = toElements(pv);
+    // An empty project list selects no spec at all; reading it as a known
+    // non-match could tie an unrelated failure to the change (#3076).
+    if (elements.length === 0) fail();
     const dirs = projectDirs(elements);
     if (predicate) {
       // A filter keeps an unknown subset — possibly none, in which case no
@@ -984,7 +1112,10 @@ export function playwrightTestDirs(text) {
       // https://github.com/nanobpm/nano-bpm/pull/3062).
       if (dirs.size !== 1) fail();
       let survivor = false;
-      for (const el of elements) if (predicateTruth(predicate, effective(toObject(el)), str) === true) survivor = true;
+      for (const el of elements) {
+        const p = effective(toObject(el));
+        if (predicateTruth(predicate, p, str, withDevice.has(p)) === true) survivor = true;
+      }
       if (!survivor) fail();
     }
     checkFollowed();
@@ -1018,7 +1149,7 @@ export function playwrightTestDirs(text) {
    * `===`/`!==`/`==`/`!=` and `&&`/`||` are understood; anything else (free
    * identifiers such as env flags, calls) is unknown.
    */
-  function predicateTruth(f, project, str) {
+  function predicateTruth(f, project, str, opaque) {
     if (f.parameters.length !== 1 || !ts.isIdentifier(f.parameters[0].name)) return undefined;
     const param = f.parameters[0].name.text;
     let body = f.body;
@@ -1034,7 +1165,7 @@ export function playwrightTestDirs(text) {
       if (e.kind === ts.SyntaxKind.FalseKeyword) return false;
       if (ts.isPropertyAccessExpression(e) && ts.isIdentifier(e.expression) && e.expression.text === param) {
         const k = e.name.text;
-        if (!project.has(k)) return undefined; // provably absent on a literal project
+        if (!project.has(k)) return opaque ? UNKNOWN : undefined; // provably absent on a literal project (not when a device descriptor may supply it)
         const v = project.get(k);
         if (v === null) return UNKNOWN;
         try {
@@ -1087,14 +1218,59 @@ export function playwrightTestDirs(text) {
     return pure;
   }
 }
+/**
+ * The Rust crate a browser e2e spec drives, or undefined (#2855, #3445).
+ *
+ * An e2e package declares the crates its suites drive in its own
+ * `package.json` — the single source of truth, next to the suite — as
+ * `"nanobpm": { "e2eCrates": { "<testDir>": "<crate>" } }`, where `<testDir>`
+ * is relative to the package (`"."` for every spec in it). A spec under such a
+ * testDir is attributed to the crate's whole Cargo path-dependency closure as
+ * well as its package's subject dirs, so a gateway (`server/`) change that
+ * breaks it is the change's own, never filed as intermittent. The deepest
+ * matching testDir wins. A declaration that cannot be read with certainty (an
+ * unreadable or malformed manifest, a malformed `e2eCrates`) THROWS (to
+ * failSafe: a real red), never silently drops the tie.
+ */
+export function e2eSuiteCrate(srcPath, repoFiles, readFile) {
+  if (!srcPath) return undefined;
+  const files = new Set(repoFiles ?? []);
+  let d = dirOf(srcPath);
+  while (d !== "" && !files.has(inDir(d, "package.json"))) d = dirOf(d);
+  const manifestPath = inDir(d, "package.json");
+  if (!files.has(manifestPath)) return undefined;
+  const text = readFile(manifestPath);
+  if (typeof text !== "string") throw new Error(`cannot read ${manifestPath}: e2e crate attribution is uncertain`);
+  let manifest;
+  try {
+    manifest = JSON.parse(text);
+  } catch {
+    throw new Error(`cannot parse ${manifestPath}: e2e crate attribution is uncertain`);
+  }
+  const decl = manifest?.nanobpm?.e2eCrates;
+  if (decl === undefined) return undefined;
+  if (!decl || typeof decl !== "object" || Array.isArray(decl)) throw new Error(`${manifestPath}: nanobpm.e2eCrates must be an object of testDir -> crate`);
+  let best;
+  for (const [rel, crate] of Object.entries(decl)) {
+    if (typeof crate !== "string" || crate === "") throw new Error(`${manifestPath}: nanobpm.e2eCrates["${rel}"] must be a crate name`);
+    const td = resolveRel(d, rel);
+    if (td === null) throw new Error(`${manifestPath}: nanobpm.e2eCrates testDir "${rel}" leaves the repository`);
+    if (!(td === "" || srcPath.startsWith(`${td}/`))) continue;
+    if (!best || td.length > best.td.length) best = { td, crate };
+  }
+  return best?.crate;
+}
+
 export function e2eSubjectDirs(srcPath, repoFiles, readFile) {
   if (!srcPath) return [];
   const files = new Set(repoFiles ?? []);
   let d = dirOf(srcPath);
   while (d !== "" && !files.has(inDir(d, "package.json"))) d = dirOf(d);
   if (!files.has(inDir(d, "package.json"))) return [];
-  const config = PLAYWRIGHT_CONFIGS.map((c) => inDir(d, c)).find((c) => files.has(c));
-  if (!config) return [];
+  // Every Playwright config in the package counts: `playwright.config.*` and
+  // named variants such as `playwright.tls.config.ts` (#2855).
+  const configs = [...files].filter((f) => dirOf(f) === d && isPlaywrightConfigName(f.slice(d === "" ? 0 : d.length + 1))).sort();
+  if (configs.length === 0) return [];
   // Only a spec Playwright selects is a browser test: a package's node:test or
   // vitest junit failures share it but are not (review of PR 2919). The spec
   // must lie under one of the config's `testDir`s (default: the config's
@@ -1105,8 +1281,12 @@ export function e2eSubjectDirs(srcPath, repoFiles, readFile) {
   // `[]` would be a known non-match, and classify would then still call the
   // failure intermittent when the change touches nothing else — uncertainty
   // must stay a real red (never suppress a failure; #2888, #2889, #2991).
-  const testDirs = playwrightTestDirs(readFile(config));
-  if (testDirs === null) throw new Error(`cannot determine the Playwright testDirs of ${config}: classification is uncertain`);
+  const testDirs = [];
+  for (const config of configs) {
+    const t = playwrightTestDirs(readFile(config));
+    if (t === null) throw new Error(`cannot determine the Playwright testDirs of ${config}: classification is uncertain`);
+    testDirs.push(...t);
+  }
   const under = testDirs.some((rel) => {
     const td = resolveRel(d, rel);
     return td !== null && (td === "" || srcPath.startsWith(`${td}/`));
@@ -1140,8 +1320,10 @@ export function e2eSubjectDirs(srcPath, repoFiles, readFile) {
  * dependencies. An engine-core change broke a nano-server-storage unit test
  * (it depends on engine-core by `path`), and the watcher filed it as
  * intermittent because the test's own crate was untouched. `readFile(path)`
- * returns a file's text or null. Returns undefined when unknown (no crate
- * directory found, or a manifest is unreadable): no dependency tie is made.
+ * returns a file's text or null. Returns undefined when no crate directory
+ * matches (no dependency tie is made); THROWS when any manifest it must read
+ * is unreadable or not valid TOML (#2991): the closure is then unknown, which
+ * `failSafe` turns into a real red.
  */
 export function rustPathDepDirs(crate, repoFiles, readFile) {
   const manifests = new Set((repoFiles ?? []).filter((f) => f === "Cargo.toml" || f.endsWith("/Cargo.toml")));
@@ -1152,14 +1334,6 @@ export function rustPathDepDirs(crate, repoFiles, readFile) {
   // Prefer the manifest's declared `[package] name` (`nanobpmn-search` lives in
   // `nano-search`); fall back to the directory-name heuristic.
   const norm = (n) => n.replace(/_/g, "-");
-  const byName = [];
-  for (const d of dirs) {
-    const text = readFile(inDir(d, "Cargo.toml"));
-    const pkg = typeof text === "string" ? text.match(/^\[package\]\s*$(?:(?!^\s*\[)[\s\S])*?^\s*name\s*=\s*(?:"([^"]+)"|'([^']+)')/m) : null;
-    if (pkg && norm(pkg[1] ?? pkg[2]) === norm(crate)) byName.push(d);
-  }
-  const roots = byName.length > 0 ? byName : dirs.filter((d) => d !== "" && crateDirMatches(d, crate));
-  if (roots.length === 0) return undefined;
   // Parse each manifest once into its dependency tables, so a workspace
   // root's own `[dependencies]` never leak into a member's closure (review of
   // PR 2934): only `[dependencies]`-family tables of crates in the closure,
@@ -1169,10 +1343,26 @@ export function rustPathDepDirs(crate, repoFiles, readFile) {
   const parse = (d) => {
     if (parsed.has(d)) return parsed.get(d);
     const text = readFile(inDir(d, "Cargo.toml"));
-    const out = typeof text === "string" ? parseCargoDeps(text) : null;
+    // An unreadable or unparsable manifest makes the closure unknown: throw
+    // (to failSafe: a real red), never shrink the closure to what was read (#2991).
+    if (typeof text !== "string") throw new Error(`cannot read ${inDir(d, "Cargo.toml")}: the Cargo closure is uncertain`);
+    let out;
+    try {
+      out = parseCargoDeps(text);
+    } catch (e) {
+      if (e instanceof MissingScriptsDepsError) throw e;
+      throw new Error(`cannot parse ${inDir(d, "Cargo.toml")}: the Cargo closure is uncertain (${e.message})`, { cause: e });
+    }
     parsed.set(d, out);
     return out;
   };
+  const byName = [];
+  for (const d of dirs) {
+    const name = parse(d).packageName;
+    if (name !== undefined && norm(name) === norm(crate)) byName.push(d);
+  }
+  const roots = byName.length > 0 ? byName : dirs.filter((d) => d !== "" && crateDirMatches(d, crate));
+  if (roots.length === 0) return undefined;
   const ancestors = (d) => {
     const out = [];
     if (d === "") return out;
@@ -1190,7 +1380,6 @@ export function rustPathDepDirs(crate, repoFiles, readFile) {
   for (const r of roots) {
     for (const a of [r, ...ancestors(r)]) {
       const am = parse(a);
-      if (am === null) return undefined;
       for (const pt of am.patches) rootPatches.push({ dir: a, pt });
     }
   }
@@ -1217,7 +1406,6 @@ export function rustPathDepDirs(crate, repoFiles, readFile) {
         // A workspace-root package resolves through its own manifest first.
         for (const a of [d, ...anc]) {
           const am = parse(a);
-          if (am === null) return undefined;
           const wd = am.workspaceDeps.find((w) => w.key === dep.key);
           if (wd) {
             if (wd.path !== undefined) push(resolveRel(a, wd.path));
@@ -1235,71 +1423,91 @@ export function rustPathDepDirs(crate, repoFiles, readFile) {
   return seen;
 }
 
+let tomlModule;
+/** smol-toml (pinned in scripts/package.json); a missing install is an environment fault (#3248). */
+function toml() {
+  if (tomlModule === undefined) {
+    try {
+      tomlModule = createRequire(import.meta.url)("smol-toml");
+    } catch (e) {
+      if (e?.code === "MODULE_NOT_FOUND") throw new MissingScriptsDepsError(`${MISSING_SCRIPTS_DEPS} (cannot load smol-toml)`, { cause: e });
+      throw e;
+    }
+  }
+  return tomlModule;
+}
+
 /**
- * Section-aware extraction of a Cargo manifest's dependency entries (#2816).
- * Returns `{ deps, workspaceDeps, patches }`, each a list of
- * `{ key, pkg, path?, workspace, dev }` (`dev`: from a `[dev-dependencies]` table). `deps` covers `[dependencies]`,
- * `[dev-dependencies]`, `[build-dependencies]` and their `[target.*.…]`
- * forms; `[lib]`/`[[bin]]` `path` keys are never dependencies.
+ * A Cargo manifest's dependency entries (#2816), read with a real TOML parser
+ * (#2991) rather than a lexical scan, so every TOML spelling of a key, string
+ * or table (quoted keys, literal strings, dotted keys, inline and standard
+ * tables) means what Cargo reads. Returns `{ deps, workspaceDeps, patches }`,
+ * each a list of `{ key, pkg, path?, workspace, dev }` (`dev`: from a
+ * `[dev-dependencies]` table), plus the `[package] name` as `packageName`. `deps` covers `[dependencies]`,
+ * `[dev-dependencies]`, `[build-dependencies]` (and the legacy `dev_`/`build_`
+ * spellings) and their `[target.*.…]` forms; `[lib]`/`[[bin]]` `path` keys are
+ * never dependencies.
+ *
+ * Fail-closed: a manifest that is not valid TOML, or whose dependency entry
+ * has a shape Cargo would not accept (a non-string `path`/`package`, a
+ * non-table section), THROWS — the closure is then unknown, which the caller
+ * turns into a real red, never a default. (`cargo metadata` is not used: the
+ * watcher reads manifests at a commit through the API, with no checkout.)
  */
 export function parseCargoDeps(text) {
+  const doc = toml().parse(text);
   const deps = [];
   const workspaceDeps = [];
   const patches = [];
-  let table = null; // the list the current section's entries go to
-  let sub = null; // `[dependencies.foo]`: the entry being filled
-  let dev = false; // the current section is a `[dev-dependencies]` table
-  const entry = (list, key) => {
-    const e = { key, pkg: key, workspace: false, dev: list === deps && dev };
-    list.push(e);
-    return e;
+  const isTable = (v) => v !== null && typeof v === "object" && !Array.isArray(v) && !(v instanceof Date);
+  const bad = (msg) => {
+    throw new Error(`Cargo manifest: ${msg}`);
   };
-  const fill = (e, body) => {
-    const p = body.match(/\bpath\s*=\s*(?:"([^"]+)"|'([^']+)')/);
-    if (p) e.path = p[1] ?? p[2];
-    const pk = body.match(/\bpackage\s*=\s*(?:"([^"]+)"|'([^']+)')/);
-    if (pk) e.pkg = pk[1] ?? pk[2];
-    if (/\bworkspace\s*=\s*true\b/.test(body)) e.workspace = true;
+  const table = (v, where) => {
+    if (v === undefined) return {};
+    if (!isTable(v)) bad(`${where} is not a table`);
+    return v;
   };
-  const DEP = "(?:dev-|build-)?dependencies";
-  // A TOML key: bare, basic-quoted or literal-quoted.
-  const KEY = `(?:[A-Za-z0-9_-]+|"[^"]+"|'[^']+')`;
-  const unq = (k) => (/^(["']).*\1$/.test(k) ? k.slice(1, -1) : k);
-  for (const raw of text.split("\n")) {
-    const line = raw.replace(/\s+#.*$/, "").trim();
-    if (line === "" || line.startsWith("#")) continue;
-    const h = line.match(/^\[\s*([^\]]+?)\s*\]$/);
-    if (h) {
-      const name = h[1];
-      table = null;
-      sub = null;
-      dev = new RegExp(`(?:^|\\.)dev-dependencies(?:\\.${KEY})?$`).test(name);
-      let m;
-      if (new RegExp(`^(?:target\\..+\\.)?${DEP}$`).test(name)) table = deps;
-      else if (name === "workspace.dependencies") table = workspaceDeps;
-      else if (/^patch\.[^.]+$/.test(name) || /^patch\.(?:"[^"]+"|'[^']+')$/.test(name)) table = patches;
-      else if ((m = name.match(new RegExp(`^(?:target\\..+\\.)?${DEP}\\.(${KEY})$`)))) sub = entry(deps, unq(m[1]));
-      else if ((m = name.match(new RegExp(`^workspace\\.dependencies\\.(${KEY})$`)))) sub = entry(workspaceDeps, unq(m[1]));
-      else if ((m = name.match(new RegExp(`^patch\\.(?:"[^"]+"|'[^']+'|[^.]+)\\.(${KEY})$`)))) sub = entry(patches, unq(m[1]));
-      continue;
+  const collect = (list, tbl, where, dev) => {
+    for (const [key, spec] of Object.entries(table(tbl, where))) {
+      const e = { key, pkg: key, workspace: false, dev };
+      if (typeof spec === "string") {
+        list.push(e);
+        continue;
+      }
+      if (!isTable(spec)) bad(`${where}.${key} is neither a version string nor a table`);
+      if (spec.path !== undefined) {
+        if (typeof spec.path !== "string") bad(`${where}.${key}.path is not a string`);
+        e.path = spec.path;
+      }
+      if (spec.package !== undefined) {
+        if (typeof spec.package !== "string") bad(`${where}.${key}.package is not a string`);
+        e.pkg = spec.package;
+      }
+      if (spec.workspace !== undefined) {
+        if (typeof spec.workspace !== "boolean") bad(`${where}.${key}.workspace is not a boolean`);
+        e.workspace = spec.workspace;
+      }
+      list.push(e);
     }
-    if (line.startsWith("[")) {
-      table = null;
-      sub = null;
-      continue;
-    }
-    if (sub) {
-      fill(sub, line);
-      continue;
-    }
-    if (!table) continue;
-    const kv = line.match(new RegExp(`^(${KEY})(\\.workspace)?\\s*=\\s*(.*)$`));
-    if (!kv) continue;
-    const e = entry(table, unq(kv[1]));
-    if (kv[2]) e.workspace = /^true\b/.test(kv[3]);
-    else fill(e, kv[3]);
+  };
+  const depTables = (scope, where) => {
+    collect(deps, scope.dependencies, `${where}dependencies`, false);
+    collect(deps, scope["build-dependencies"], `${where}build-dependencies`, false);
+    collect(deps, scope.build_dependencies, `${where}build_dependencies`, false);
+    collect(deps, scope["dev-dependencies"], `${where}dev-dependencies`, true);
+    collect(deps, scope.dev_dependencies, `${where}dev_dependencies`, true);
+  };
+  depTables(doc, "");
+  for (const [cfg, scope] of Object.entries(table(doc.target, "target"))) {
+    if (!isTable(scope)) bad(`target.${cfg} is not a table`);
+    depTables(scope, `target.${cfg}.`);
   }
-  return { deps, workspaceDeps, patches };
+  collect(workspaceDeps, table(doc.workspace, "workspace").dependencies, "workspace.dependencies", false);
+  for (const [src, tbl] of Object.entries(table(doc.patch, "patch"))) collect(patches, tbl, `patch.${src}`, false);
+  const pkgName = table(doc.package, "package").name;
+  if (pkgName !== undefined && typeof pkgName !== "string") bad("package.name is not a string");
+  return { deps, workspaceDeps, patches, packageName: pkgName };
 }
 
 function classifyByContext(t, changedFiles, { workflowPath, workflowSource, excerpt, repoFiles, source, subjectDirs, crateDirs }) {
@@ -1339,6 +1547,7 @@ function classifyByContext(t, changedFiles, { workflowPath, workflowSource, exce
       return `change touches ${f}, the CI harness that ran the test`;
     // A whole-tree guard names the offending file in its failure output.
     if (excerpt && namesPath(excerpt, f)) return `the failure output names ${f}, which the change touches`;
+    if (excerpt && namesDir(excerpt, f)) return `the failure output names the directory of ${f}, which the change touches`;
     // A dependency bump of the test's own package (or crate).
     const base = basename(f);
     if (MANIFESTS.has(base)) {
@@ -1491,27 +1700,271 @@ export function planUpsert(issues, t, run) {
   // unique same-named issue; a filed recurrence also matches a unique
   // same-named file-less (legacy/log-only) issue. Ambiguity creates fresh.
   const file = t.file ?? null;
-  const named = issues.filter((i) => trackedName(i) === t.name);
-  let existing = named.find((i) => trackedFile(i) === file);
-  if (!existing && named.length === 1 && (file === null || trackedFile(named[0]) === null)) existing = named[0];
+  const fileOf = (i) => trackedTests(i).find((x) => x.name === t.name)?.file ?? null;
+  const named = issues.filter((i) => trackedTests(i).some((x) => x.name === t.name));
+  let existing = named.find((i) => fileOf(i) === file);
+  if (!existing && named.length === 1 && (file === null || fileOf(named[0]) === null)) existing = named[0];
   if (!existing) return { action: "create", title: issueTitle(t), body: issueBody(t, [run]) };
   // A filed failure adopting a file-less issue records its file, so a
   // same-named test in another file no longer matches that issue — even when
   // the run is already listed (it gets its own issue instead of a noop).
   let body = String(existing.body ?? "");
-  const adopt = file !== null && trackedFile(existing) === null;
-  if (adopt) {
+  const grouped = trackedTests(existing).length > 1;
+  const adopt = file !== null && fileOf(existing) === null;
+  if (adopt && grouped) {
+    // A grouped issue records each test's file on a marker line right after
+    // that test's marker, so only this test adopts the file.
+    const lines = body.split("\n");
+    const at = lines.indexOf(markerFor(t.name));
+    lines.splice(at + 1, 0, `<!-- intermittent-test-file: ${file} -->`);
+    body = lines.join("\n");
+  } else if (adopt) {
     const fileLine = `Test file: \`${file}\``;
     const at = body.indexOf("## Failing runs");
     body = at >= 0 ? `${body.slice(0, at)}${fileLine}\n\n${body.slice(at)}` : `${body}\n\n${fileLine}`;
   }
-  const listed = body.includes(run.url);
+  // A whole-URL match: run `…/runs/123` is not the listed `…/runs/1234` (#2965).
+  const listed = new RegExp(`(?:^|\\s)${escapeRe(run.url)}(?=$|\\s)`, "m").test(body);
   if (listed && !adopt) return { action: "noop", number: existing.number, reason: "run already listed" };
   const line = runLine(run);
   const next = listed ? body : body.includes(RUNS_END) ? body.replace(RUNS_END, `${line}\n${RUNS_END}`) : `${body}\n${line}`;
   // Only a NEW failing run reopens a closed issue: drain/backfill revisits
   // historical runs, and recording a file must not resurrect a resolved issue.
   return { action: "update", number: existing.number, body: next, reopen: !listed && reopensOnRecurrence(existing) };
+}
+
+// ---------------------------------------------------------------------------
+// Run grouping, recurrence and dedupe (#3659)
+// ---------------------------------------------------------------------------
+//
+// A change that breaks the test RUNNER (kills the process tree, crashes a
+// worker, hangs a file) makes every test in the affected files fail on a run
+// whose diff touches none of them. Filed per test, one such branch produced 41
+// "intermittent" issues for pure functions that cannot be intermittent. So:
+//
+// 1. Group by run: a run with more than RUN_BREAKAGE_MAX_TESTS suspects, or
+//    suspects in more than one file, is a run-level breakage of that branch.
+//    Nothing is filed for it (the branch's own red CI is its signal).
+// 2. Require recurrence: a first sighting goes to the candidate ledger (one
+//    issue, label LEDGER_LABEL, not gated). It becomes an `intermittent-test`
+//    issue only once it has failed on two DIFFERENT branches, or once on the
+//    default branch. A single feature branch failing repeatedly is that
+//    branch's defect.
+// 3. Dedupe: tests promoted together with an identical failing-run list share
+//    one issue (one marker line per test).
+
+export const RUN_BREAKAGE_MAX_TESTS = 3;
+export const LEDGER_LABEL = "intermittent-test-ledger";
+export const LEDGER_TITLE = "Intermittent-test watcher: candidate ledger";
+export const LEDGER_MAX_AGE_DAYS = 30;
+export const LEDGER_MAX_ENTRIES = 400;
+// GitHub rejects issue bodies over 65,536 characters; keep headroom.
+export const LEDGER_MAX_BODY_CHARS = 60000;
+// A candidate needs at most a handful of runs to show recurrence.
+export const LEDGER_MAX_RUNS = 10;
+const LEDGER_BEGIN = "<!-- ledger:begin -->";
+const LEDGER_END = "<!-- ledger:end -->";
+const FILE_MARKER_RE = /^<!-- intermittent-test-file: (.+) -->$/;
+
+/** Whether one run's suspected failures are a run-level breakage, not flakes. */
+export function runBreakage(suspects) {
+  // An unknown file (a log-only sighting) is no evidence of a second file.
+  const files = new Set(suspects.map((t) => t.file ?? null).filter((f) => f !== null));
+  if (suspects.length > RUN_BREAKAGE_MAX_TESTS)
+    return { breakage: true, reason: `${suspects.length} tests failed in one run (more than ${RUN_BREAKAGE_MAX_TESTS})` };
+  if (files.size > 1) return { breakage: true, reason: `tests failed in ${files.size} files in one run` };
+  return { breakage: false };
+}
+
+/** Whether a candidate's runs make it a suspected intermittent failure. */
+export function recurs(runs, defaultBranch) {
+  // A default-branch sighting counts only from a run on the base repo itself:
+  // a fork's pull_request run can carry a head_branch named like the default
+  // branch. Old ledger runs without `onBase` count as not-on-base.
+  if (runs.some((r) => defaultBranch && r.onBase === true && r.branch === defaultBranch)) return true;
+  // A branch is its head repository plus its name (#3841): the same name in a
+  // fork and in the base repo is two branches. A legacy run without `headRepo`
+  // could be from any repo, so it never counts as a branch (fail closed).
+  const pairs = new Set();
+  for (const r of runs) {
+    if (r.headRepo) pairs.add(`${String(r.headRepo).toLowerCase()}:${r.branch}`);
+  }
+  const count = pairs.size;
+  return count >= 2;
+}
+
+/** Every test an issue tracks: [{ name, file }]. One per marker line. */
+export function trackedTests(issue) {
+  const lines = String(issue.body ?? "").split("\n");
+  const out = [];
+  for (let i = 0; i < lines.length; i++) {
+    const m = lines[i].match(MARKER_RE);
+    if (!m) continue;
+    const f = (lines[i + 1] ?? "").match(FILE_MARKER_RE);
+    out.push({ name: m[1], file: f ? f[1] : null });
+  }
+  // A single-test issue records its file in the visible `Test file:` line.
+  if (out.length === 1 && out[0].file === null) out[0].file = trackedFile(issue);
+  return out;
+}
+
+/** The body of one issue for several tests sharing an identical run list. */
+export function groupIssueBody(tests, runs) {
+  return [
+    ...tests.flatMap((t) => [markerFor(t.name), t.file ? `<!-- intermittent-test-file: ${t.file} -->` : null]),
+    `${tests.length} tests failed together on the same runs, whose changes touch neither the tests nor the code they test, so they are one suspected **intermittent** failure (probably a shared cause).`,
+    "",
+    "## Tests",
+    "",
+    ...tests.map((t) => `- \`${t.name}\`${t.file ? ` (\`${t.file}\`)` : ""}`),
+    "",
+    "AGENTS.md: there is no such thing as a flaky test, and no test retries. Root-cause it (product or test defect) and close this issue with a fix PR that carries a red/green reproduction. This issue is never closed automatically; the watcher appends every further failure below.",
+    "",
+    "## Failing runs",
+    "",
+    RUNS_BEGIN,
+    ...runs.map(runLine),
+    RUNS_END,
+    "",
+    "_Maintained by `scripts/intermittent-tests.mjs` (https://github.com/nanobpm/nano-bpm/issues/2528)._",
+  ]
+    .filter((l) => l !== null)
+    .join("\n");
+}
+
+/** Candidate entries [{ name, file, runs }] from the ledger issue body. */
+export function parseLedger(body) {
+  const s = String(body ?? "");
+  const a = s.indexOf(LEDGER_BEGIN);
+  const b = s.indexOf(LEDGER_END);
+  if (a < 0 || b < a) return [];
+  const json = s.slice(a + LEDGER_BEGIN.length, b).replace(/^\s*```json\s*/, "").replace(/\s*```\s*$/, "");
+  try {
+    const v = JSON.parse(json);
+    return Array.isArray(v) ? v.filter((e) => e && typeof e.name === "string" && Array.isArray(e.runs)) : [];
+  } catch {
+    return [];
+  }
+}
+
+/** The ledger issue body for these entries. */
+export function ledgerBody(entries) {
+  return [
+    "First sightings of suspected intermittent test failures (#3659). A test here has failed on only one feature branch, which is that branch's own defect until it recurs. It becomes an `intermittent-test` issue once it fails on a second branch or on the default branch. Maintained by `scripts/intermittent-tests.mjs`; do not edit by hand.",
+    "",
+    LEDGER_BEGIN,
+    "```json",
+    // Escape < and > so no test name can forge a ledger delimiter.
+    JSON.stringify(entries, null, 1).replace(/</g, "\\u003c").replace(/>/g, "\\u003e"),
+    "```",
+    LEDGER_END,
+  ].join("\n");
+}
+
+/**
+ * Drop stale candidates (no run in maxAgeDays), keep each candidate's newest
+ * maxRuns runs, and cap the ledger by entry count and by serialized body size
+ * (so saving never exceeds GitHub's issue-body limit), newest kept.
+ */
+export function pruneLedger(
+  entries,
+  today,
+  { maxAgeDays = LEDGER_MAX_AGE_DAYS, maxEntries = LEDGER_MAX_ENTRIES, maxRuns = LEDGER_MAX_RUNS, maxBodyChars = LEDGER_MAX_BODY_CHARS } = {},
+) {
+  const cutoff = new Date(Date.parse(today) - maxAgeDays * 86400000).toISOString().slice(0, 10);
+  const last = (e) => e.runs.reduce((m, r) => (String(r.date ?? "") > m ? String(r.date ?? "") : m), "");
+  const kept = entries
+    .filter((e) => last(e) >= cutoff)
+    .map((e) => {
+      // Chronological (stable for equal dates), so out-of-order drains and
+      // backfills never evict a newer run.
+      const runs = [...e.runs].sort((a, b) => (String(a.date ?? "") < String(b.date ?? "") ? -1 : String(a.date ?? "") > String(b.date ?? "") ? 1 : 0));
+      return runs.length > maxRuns ? { ...e, runs: runs.slice(runs.length - maxRuns) } : { ...e, runs };
+    })
+    .sort((x, y) => (last(y) > last(x) ? 1 : last(y) < last(x) ? -1 : 0))
+    .slice(0, maxEntries);
+  while (kept.length > 0 && ledgerBody(kept).length > maxBodyChars) kept.pop();
+  return kept;
+}
+
+/** The runs within LEDGER_MAX_AGE_DAYS of run (undated runs always count). */
+function windowRuns(runs, run) {
+  const t = Date.parse(run.date ?? "");
+  if (Number.isNaN(t)) return runs;
+  return runs.filter((r) => {
+    const u = Date.parse(r.date ?? "");
+    return Number.isNaN(u) || Math.abs(u - t) <= LEDGER_MAX_AGE_DAYS * 86400000;
+  });
+}
+
+const runKey = (runs) => [...new Set(runs.map((r) => r.url))].sort().join("\n");
+
+/**
+ * The ledger entry for test t, with the same identity rules as planUpsert:
+ * name + file, else a unique same-named entry when either side is file-less
+ * (a log-only sighting). A filed sighting adopts its file onto the entry.
+ */
+function ledgerEntryFor(entries, t) {
+  const file = t.file ?? null;
+  const named = entries.filter((e) => e.name === t.name);
+  let e = named.find((x) => (x.file ?? null) === file);
+  if (!e && named.length === 1 && (file === null || (named[0].file ?? null) === null)) e = named[0];
+  if (e && file !== null && (e.file ?? null) === null) e.file = file;
+  return e ?? null;
+}
+
+/**
+ * Pure plan for one run's suspected failures. Returns
+ *   { breakage: null | reason, actions: [{ tests, action, ... }], ledger }
+ * where `actions` are issue writes (create / update / noop, see planUpsert)
+ * and `ledger` the new candidate entries.
+ */
+export function planRun({ issues, ledger, suspects, run, defaultBranch }) {
+  const b = runBreakage(suspects);
+  if (b.breakage) return { breakage: b.reason, actions: [], ledger };
+  const actions = [];
+  // Expired candidates must not count towards recurrence: prune first.
+  const live = run.date ? pruneLedger(ledger, run.date) : ledger;
+  let next = live.map((e) => ({ ...e, runs: [...e.runs] }));
+  // Each update is applied to this view so a later suspect on the same issue
+  // (a grouped issue) builds on it instead of overwriting it.
+  const view = issues.map((i) => ({ ...i }));
+  const promote = [];
+  for (const t of suspects) {
+    const up = planUpsert(view, t, run);
+    if (up.action !== "create") {
+      if (up.action === "update") view.find((i) => i.number === up.number).body = up.body;
+      actions.push({ tests: [t.name], ...up });
+      continue;
+    }
+    let e = ledgerEntryFor(next, t);
+    if (!e) {
+      e = { name: t.name, file: t.file ?? null, runs: [] };
+      next.push(e);
+    }
+    if (!e.runs.some((r) => r.url === run.url)) e.runs.push(run);
+    if (recurs(windowRuns(e.runs, run), defaultBranch)) promote.push(e);
+    else actions.push({ tests: [t.name], action: "candidate", runs: e.runs.length });
+  }
+  next = next.filter((e) => !promote.includes(e));
+  const groups = new Map();
+  for (const e of promote) {
+    const k = runKey(e.runs);
+    if (!groups.has(k)) groups.set(k, []);
+    groups.get(k).push(e);
+  }
+  for (const g of groups.values()) {
+    const runs = g[0].runs;
+    if (g.length === 1) actions.push({ tests: [g[0].name], action: "create", title: issueTitle(g[0]), body: issueBody(g[0], runs) });
+    else
+      actions.push({
+        tests: g.map((e) => e.name),
+        action: "create",
+        title: issueTitle({ name: `${g.length} tests failing together (${g[0].name}, …)` }),
+        body: groupIssueBody(g, runs),
+      });
+  }
+  return { breakage: null, actions, ledger: next };
 }
 
 // ---------------------------------------------------------------------------
@@ -1522,6 +1975,42 @@ function gh(args, { input } = {}) {
   return execFileSync("gh", args, { encoding: "utf8", input, maxBuffer: 1 << 30, stdio: ["pipe", "pipe", "pipe"] });
 }
 const ghJson = (args) => JSON.parse(gh(args));
+
+const sleepMs = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+/**
+ * Run `fn` up to `attempts` times with a linear backoff (#3841). Each failure
+ * is logged as a ::warning:: annotation; the last one is rethrown, so a lasting
+ * failure still fails the caller loudly.
+ */
+export function withRetry(fn, { attempts = 3, label = "operation", log = console.error, sleep = sleepMs, backoffMs = 2000 } = {}) {
+  for (let i = 1; ; i++) {
+    try {
+      return fn();
+    } catch (e) {
+      const msg = String(e?.message ?? e).split("\n")[0];
+      log(`::warning::${label} failed (attempt ${i}/${attempts}): ${msg}`);
+      if (i >= attempts) throw e;
+      sleep(backoffMs * i);
+    }
+  }
+}
+
+/**
+ * The repository's default branch, read from the repository endpoint. The
+ * workflow-run payload's `repository` is a minimal object without
+ * `default_branch`, so it must not be the source. Never guesses `main`: an
+ * unreadable answer returns null, which disables the default-branch shortcut
+ * in `recurs` (fail closed: recurrence then needs two branches).
+ */
+export function repoDefaultBranch(repo, getJson) {
+  try {
+    const b = getJson(`repos/${repo}`)?.default_branch;
+    return typeof b === "string" && b.length > 0 ? b : null;
+  } catch {
+    return null;
+  }
+}
 
 function runLogs(repo, id) {
   try {
@@ -1896,10 +2385,21 @@ export function suspectClassifier({ changed, ctxFor, repoFiles: listFiles, fileA
     if ("err" in r) throw r.err;
     return r.ok;
   };
+  // One closure per crate in this run, its failure included (#3605): an
+  // unknown closure is rethrown for every later suspect of that crate (still a
+  // real red via `failSafe`) rather than re-resolved per suspect.
   const closures = new Map();
   const closureOf = (crate) => {
-    if (!closures.has(crate)) closures.set(crate, rustPathDepDirs(crate, repoFiles, cachedFileAt));
-    return closures.get(crate);
+    if (!closures.has(crate)) {
+      try {
+        closures.set(crate, { ok: rustPathDepDirs(crate, repoFiles, cachedFileAt) });
+      } catch (e) {
+        closures.set(crate, { err: e });
+      }
+    }
+    const r = closures.get(crate);
+    if ("err" in r) throw r.err;
+    return r.ok;
   };
   return (t) => {
     const ctx = ctxFor(t);
@@ -1919,7 +2419,13 @@ export function suspectClassifier({ changed, ctxFor, repoFiles: listFiles, fileA
     const browser = t.framework === "junit" || t.framework === "playwright";
     const subjectDirs = !browser ? [] : e2eSubjectDirs(srcPath, repoFiles, cachedFileAt);
     const rust = (t.framework === "nextest" || t.framework === "cargo") && t.binary;
-    const crateDirs = rust ? closureOf(t.binary.split("::")[0]) : undefined;
+    const suiteCrate = browser && subjectDirs.length > 0 ? e2eSuiteCrate(srcPath, repoFiles, cachedFileAt) : undefined;
+    let crateDirs = rust ? closureOf(t.binary.split("::")[0]) : undefined;
+    if (suiteCrate) {
+      crateDirs = closureOf(suiteCrate);
+      // Unknown closure: uncertain, so fail safe (a real red), never intermittent.
+      if (crateDirs === undefined) throw new Error(`cannot determine the Cargo closure of ${suiteCrate} for ${srcPath}: classification is uncertain`);
+    }
     return classify(t, changed, { ...ctx, repoFiles, subjectDirs, crateDirs, source: srcPath ? cachedFileAt(srcPath) : null });
   };
 }
@@ -1947,7 +2453,7 @@ export function workflowContext(workflowPath, readFile, excerptFor) {
 }
 
 /** Process one failed run. Returns the planned/applied actions. */
-export function processRun(repo, id, { dryRun = false, issues = null, log = console.log } = {}) {
+export function processRun(repo, id, { dryRun = false, issues = null, ledger = null, log = console.log } = {}) {
   const run = ghJson(["api", `repos/${repo}/actions/runs/${id}`]);
   if (run.conclusion !== "failure") {
     log(`run ${id}: conclusion ${run.conclusion}, nothing to do`);
@@ -1963,40 +2469,79 @@ export function processRun(repo, id, { dryRun = false, issues = null, log = cons
     return [];
   }
   const changed = changedFiles(repo, run);
-  const ref = { url: run.html_url, branch: run.head_branch, sha: run.head_sha, event: run.event, date: String(run.created_at).slice(0, 10) };
+  const ref = { url: run.html_url, branch: run.head_branch, headRepo: run.head_repository?.full_name, sha: run.head_sha, event: run.event, onBase: run.head_repository?.full_name === repo && run.event !== "pull_request", date: String(run.created_at).slice(0, 10) };
   const known = issues ?? trackedIssues(repo);
-  const actions = [];
+  const book = ledger ?? loadLedger(repo);
   const ctxFor = workflowContext(run.path, (path) => fileAt(repo, path, run.head_sha), (t) => failureExcerpt(logText, t, all));
-  if (!dryRun) ensureLabel(repo);
   const classifyOne = suspectClassifier({
     changed,
     ctxFor,
     repoFiles: () => repoFilesAt(repo, run.head_sha),
     fileAt: (path) => fileAt(repo, path, run.head_sha),
   });
+  const suspects = [];
   for (const { t, c } of runVerdicts(logText, all, classifyOne)) {
-    if (!c.intermittent) {
-      log(`run ${id}: skip ${t.name}: ${c.reason}`);
-      continue;
-    }
-    const plan = planUpsert(known, t, ref);
-    actions.push({ test: t.name, ...plan });
-    log(`run ${id}: ${plan.action} ${plan.number ? `#${plan.number} ` : ""}${t.name}`);
-    if (plan.action === "create") {
+    if (!c.intermittent) log(`run ${id}: skip ${t.name}: ${c.reason}`);
+    else suspects.push(t);
+  }
+  if (suspects.length === 0) return [];
+  const plan = planRun({ issues: known, ledger: book.entries, suspects, run: ref, defaultBranch: repoDefaultBranch(repo, (path) => ghJson(["api", path])) });
+  if (plan.breakage) {
+    log(`run ${id}: run-level breakage on branch ${ref.branch} (${plan.breakage}): filing nothing`);
+    return [{ action: "breakage", branch: ref.branch, reason: plan.breakage }];
+  }
+  if (!dryRun && plan.actions.some((a) => a.action === "create" || a.action === "update")) ensureLabel(repo);
+  for (const a of plan.actions) {
+    log(`run ${id}: ${a.action} ${a.number ? `#${a.number} ` : ""}${a.tests.join(", ")}`);
+    if (a.action === "create") {
       const number = dryRun
         ? -(known.length + 1)
-        : Number(gh(["issue", "create", "-R", repo, "--title", plan.title, "--label", LABEL, "--body-file", "-"], { input: plan.body }).trim().split("/").pop());
-      known.push({ number, state: "OPEN", body: plan.body });
-    } else if (plan.action === "update") {
+        : Number(gh(["issue", "create", "-R", repo, "--title", a.title, "--label", LABEL, "--body-file", "-"], { input: a.body }).trim().split("/").pop());
+      known.push({ number, state: "OPEN", body: a.body });
+    } else if (a.action === "update") {
       if (!dryRun) {
-        for (const [args, input] of updateCommands(repo, plan)) gh(args, { input });
+        for (const [args, input] of updateCommands(repo, a)) gh(args, { input });
       }
-      const i = known.find((x) => x.number === plan.number);
-      i.body = plan.body;
-      if (plan.reopen) i.state = "OPEN";
+      const i = known.find((x) => x.number === a.number);
+      i.body = a.body;
+      if (a.reopen) i.state = "OPEN";
     }
   }
-  return actions;
+  const entries = pruneLedger(plan.ledger, ref.date);
+  if (JSON.stringify(entries) !== JSON.stringify(book.entries)) {
+    book.entries = entries;
+    if (!dryRun) saveLedger(repo, book);
+  }
+  return plan.actions.map(({ tests, ...rest }) => ({ test: tests.join(", "), ...rest }));
+}
+
+/** The candidate ledger issue: { number | null, entries }. */
+function loadLedger(repo) {
+  const found = ghJson(["issue", "list", "-R", repo, "--label", LEDGER_LABEL, "--state", "open", "--limit", "5", "--json", "number,body"]);
+  const i = [...found].sort((a, b) => a.number - b.number)[0];
+  return { number: i ? i.number : null, entries: i ? parseLedger(i.body) : [] };
+}
+
+function saveLedger(repo, book) {
+  const body = ledgerBody(book.entries);
+  if (book.number) {
+    // An edit is idempotent, so a transient failure is safe to retry.
+    withRetry(() => gh(["issue", "edit", String(book.number), "-R", repo, "--body-file", "-"], { input: body }), { label: "ledger save" });
+    return;
+  }
+  try {
+    gh(["label", "create", LEDGER_LABEL, "-R", repo, "--color", "FBCA04", "--description", "Candidate intermittent-test sightings awaiting recurrence (#3659)"]);
+  } catch {
+    /* exists */
+  }
+  // Not retried: a create that failed after GitHub accepted it would file a
+  // duplicate ledger. Warn, then fail the run loudly.
+  try {
+    book.number = Number(gh(["issue", "create", "-R", repo, "--title", LEDGER_TITLE, "--label", LEDGER_LABEL, "--body-file", "-"], { input: body }).trim().split("/").pop());
+  } catch (e) {
+    console.error(`::warning::ledger create failed: ${String(e?.message ?? e).split("\n")[0]}`);
+    throw e;
+  }
 }
 
 /**
@@ -2025,6 +2570,44 @@ export function drainRuns({ runs, triggerId, workflows, process, log = console.e
     }
   }
   return failed;
+}
+
+/**
+ * Process backfill runs in the given order. A run that throws (expired logs,
+ * unfetchable compare) is logged and the remaining runs are still processed
+ * (#2966); a MissingScriptsDepsError is an environment fault and aborts.
+ * Returns the failed runs as [{ id, error }].
+ */
+export function backfillRuns({ ids, process, log = console.error }) {
+  const failed = [];
+  for (const id of ids) {
+    try {
+      process(id);
+    } catch (e) {
+      if (e instanceof MissingScriptsDepsError) throw e;
+      const error = String(e?.stderr || e?.message || e).trim();
+      log(`backfill: run ${id} failed: ${error}`);
+      failed.push({ id, error });
+    }
+  }
+  return failed;
+}
+
+/**
+ * Pure outcome of a backfill: each failed run becomes an ::error:: annotation
+ * and a summary line, and the exit code is 1 when any run failed (after every
+ * run was processed). Returns { exitCode, annotations, summary }.
+ */
+export function backfillOutcome({ repo, total, failed }) {
+  const url = (id) => `https://github.com/${repo}/actions/runs/${id}`;
+  const oneLine = (m) => String(m).split("\n")[0];
+  const annotations = failed.map((f) => `::error::backfill: run ${url(f.id)} could not be processed: ${oneLine(f.error)}`);
+  const head = failed.length
+    ? `${failed.length} of ${total} run(s) could not be processed:`
+    : `all ${total} run(s) processed`;
+  const lines = failed.map((f) => `- ${url(f.id)}: ${oneLine(f.error)}`);
+  const summary = `## intermittent-tests (backfill)\n\n${[head, ...lines].join("\n")}\n`;
+  return { exitCode: failed.length ? 1 : 0, annotations, summary };
 }
 
 /**
@@ -2242,7 +2825,8 @@ function main(argv) {
   if (o.cmd === "run") {
     if (!o.runId) throw new Error("--run-id is required");
     const issues = trackedIssues(o.repo);
-    processRun(o.repo, o.runId, { dryRun: o.dryRun, issues });
+    const ledger = loadLedger(o.repo);
+    processRun(o.repo, o.runId, { dryRun: o.dryRun, issues, ledger });
     // Drain: the per-repo concurrency group keeps only one pending watcher, so
     // a burst of failures (of ANY watched workflow) can cancel some. Each
     // watcher re-processes recent failed runs of every watched workflow (the
@@ -2255,7 +2839,7 @@ function main(argv) {
         ghJson(["run", "list", "-R", o.repo, "--status", "failure", "--limit", "100", "--created", `>=${since}`, "--workflow", w, "--json", "databaseId,workflowName"]),
       );
       runs.sort((a, b) => b.databaseId - a.databaseId);
-      const failed = drainRuns({ runs, triggerId: o.runId, workflows, process: (id) => processRun(o.repo, id, { dryRun: o.dryRun, issues }) });
+      const failed = drainRuns({ runs, triggerId: o.runId, workflows, process: (id) => processRun(o.repo, id, { dryRun: o.dryRun, issues, ledger }) });
       // Drained runs are best effort: a run that can never be processed
       // (expired logs, unfetchable compare) would otherwise fail every watcher
       // run for the whole window. Only the triggering run is fatal.
@@ -2267,7 +2851,12 @@ function main(argv) {
     if (o.workflow) args.push("--workflow", o.workflow);
     const ids = ghJson(args).map((r) => r.databaseId).reverse();
     const issues = trackedIssues(o.repo);
-    for (const id of ids) processRun(o.repo, id, { dryRun: o.dryRun, issues });
+    const ledger = loadLedger(o.repo);
+    const failed = backfillRuns({ ids, process: (id) => processRun(o.repo, id, { dryRun: o.dryRun, issues, ledger }) });
+    const out = backfillOutcome({ repo: o.repo, total: ids.length, failed });
+    for (const a of out.annotations) console.error(a);
+    if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, out.summary);
+    process.exitCode = out.exitCode;
   } else if (o.cmd === "list") {
     const open = trackedIssues(o.repo).filter((i) => i.state === "OPEN");
     for (const i of open) console.log(`https://github.com/${o.repo}/issues/${i.number}\t${trackedName(i) ?? i.title}`);

@@ -1,7 +1,11 @@
 //! Kani harness for the fan-out kernel (#2578). Run with
 //! `formal/kani/check.sh fanout_chunk_is_bounded_and_progresses`.
 
-use super::{admit_recipient, plan_chunk, truncate};
+use super::{
+    admit_announcement, admit_listener_start, admit_recipient, admit_record, admit_registration,
+    admit_teardown_start, plan_chunk, plan_recipient_teardown, plan_scope_teardown_chunk, truncate,
+    RecipientTeardown,
+};
 
 /// For any ascending key set of up to 4 keys and any cursor, watermark and
 /// cap, `plan_chunk` is total, stays in bounds, takes at most `cap` (at least
@@ -130,4 +134,131 @@ fn fanout_byte_cap_fits_the_budget() {
         assert!(admitted == (spent < budget));
     }
     kani::cover!(delivered > 0 && !admitted);
+}
+
+/// #3049: `plan_recipient_teardown` is total, delivers exactly when the
+/// teardown fits what the chunk has left, defers only a later recipient whose
+/// teardown fits a fresh chunk, and otherwise chunks it, so a chunk never
+/// takes a teardown past its budget and a deferred recipient always fits the
+/// next chunk.
+#[kani::proof]
+fn recipient_teardown_never_exceeds_the_budget() {
+    let teardown: u64 = kani::any();
+    let spent: u64 = kani::any();
+    let budget: u64 = kani::any();
+    let delivered: usize = kani::any();
+    let plan = plan_recipient_teardown(teardown, spent, budget, delivered);
+    let left = budget.saturating_sub(spent);
+    match plan {
+        RecipientTeardown::Deliver => assert!(teardown == 0 || teardown <= left),
+        RecipientTeardown::Defer => assert!(delivered > 0 && teardown > left && teardown <= budget),
+        RecipientTeardown::ChunkTeardown => assert!(teardown > left && teardown > 0),
+    }
+    kani::cover!(plan == RecipientTeardown::ChunkTeardown && delivered == 0);
+    kani::cover!(plan == RecipientTeardown::Defer);
+}
+
+/// #3589: the byte-bounded teardown admission kernels are total, never let a
+/// later registration, record or listener start past the budget (or a
+/// registration past the cap), and always admit a chunk's first unit, so a
+/// chain of chunks progresses.
+#[kani::proof]
+fn teardown_admission_is_bounded_and_progresses() {
+    let spent: u64 = kani::any();
+    let cost: u64 = kani::any();
+    let budget: u64 = kani::any();
+    let count: usize = kani::any();
+    let delivered: usize = kani::any();
+    let cap: usize = kani::any();
+    let registers = admit_registration(spent, cost, budget, count, delivered, cap);
+    if registers && !(count == 0 && delivered == 0) {
+        assert!(spent.saturating_add(cost) <= budget);
+    }
+    if registers {
+        assert!(count.saturating_add(delivered) < cap.max(1));
+    }
+    if count == 0 && delivered == 0 {
+        assert!(registers);
+    }
+    let records = admit_record(spent, cost, budget, count);
+    assert!(count == 0 || !records || spent.saturating_add(cost) <= budget);
+    assert!(count != 0 || records);
+    let starts = admit_listener_start(spent, Some(budget), count);
+    assert!(count == 0 || !starts || spent < budget);
+    assert!(admit_listener_start(spent, None, count));
+    kani::cover!(count > 0 && !records);
+    kani::cover!(count > 0 && registers);
+}
+
+/// #3559: `plan_scope_teardown_chunk` is total, takes at least one member
+/// when there is one (progress), and takes more than one only while their
+/// total fits the budget, so a scope-teardown chunk exceeds the budget only
+/// by a single oversized member. Bounded to 3 members.
+#[kani::proof]
+#[kani::unwind(5)]
+fn scope_teardown_chunk_fits_the_budget() {
+    let len: usize = kani::any();
+    kani::assume(len <= 3);
+    let bytes: [u64; 3] = [kani::any(), kani::any(), kani::any()];
+    let members = &bytes[..len];
+    let budget: u64 = kani::any();
+    let taken = plan_scope_teardown_chunk(members, budget);
+    assert!(taken <= len);
+    assert!(len == 0 || taken >= 1);
+    if taken > 1 {
+        let mut total: u128 = 0;
+        for b in &members[..taken] {
+            total += u128::from(*b);
+        }
+        assert!(total <= u128::from(budget));
+    }
+    if taken < len {
+        let mut total: u128 = 0;
+        for b in &members[..=taken] {
+            total += u128::from(*b);
+        }
+        assert!(total > u128::from(budget));
+    }
+    kani::cover!(taken > 1 && taken < len);
+}
+
+/// #3698: `admit_announcement` is total, never admits a container past the
+/// budget except the first of a chunk that must progress, and always admits
+/// that one, so an announcement stage exceeds the budget only by a single
+/// oversized container.
+#[kani::proof]
+fn announcement_stage_fits_the_budget() {
+    let spent: u64 = kani::any();
+    let cost: u64 = kani::any();
+    let budget: u64 = kani::any();
+    let taken: usize = kani::any();
+    let must_progress: bool = kani::any();
+    let admits = admit_announcement(spent, cost, budget, taken, must_progress);
+    if admits && !(taken == 0 && must_progress) {
+        assert!(u128::from(spent) + u128::from(cost) <= u128::from(budget));
+    }
+    if taken == 0 && must_progress {
+        assert!(admits);
+    }
+    kani::cover!(taken > 0 && !admits);
+    kani::cover!(!must_progress && taken == 0 && !admits);
+}
+
+/// #4034 review: `admit_teardown_start` is total, always lets the first
+/// recipient of a chunk start its scope teardown, and otherwise admits the
+/// start only when its fixed metadata fits what the chunk has left.
+#[kani::proof]
+fn teardown_start_metadata_fits_the_budget() {
+    let spent: u64 = kani::any();
+    let metadata: u64 = kani::any();
+    let budget: u64 = kani::any();
+    let delivered: usize = kani::any();
+    let admits = admit_teardown_start(spent, metadata, budget, delivered);
+    if delivered == 0 {
+        assert!(admits);
+    } else {
+        assert!(admits == matches!(spent.checked_add(metadata), Some(t) if t <= budget));
+    }
+    kani::cover!(delivered > 0 && !admits);
+    kani::cover!(delivered > 0 && admits);
 }

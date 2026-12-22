@@ -17,8 +17,8 @@ pub(super) struct NodeAcc {
     pub(super) job_type: Option<String>,
     /// For call activities: the `calledElement` / `zeebe:calledElement processId`
     /// of the invoked process. Executed natively as a child process instance;
-    /// inline expansion at assembly time is a legacy opt-in (used by the
-    /// processos harness).
+    /// inline expansion at assembly time is a legacy opt-in (for external
+    /// tooling).
     pub(super) called_process_id: Option<String>,
     /// For call activities: the `zeebe:calledElement propagateAllParentVariables`
     /// flag. `None` when the attribute is absent (defaults to `true` at build,
@@ -1402,6 +1402,7 @@ impl ProcessAcc {
                                         .condition
                                         .clone()
                                         .map(crate::model::Condition::new),
+                                    id: f.id.clone(),
                                 });
                         }
                     }
@@ -2563,6 +2564,9 @@ impl ProcessAcc {
                 (false, Some(expression)) => builder.connect_when(source, target, expression),
                 (false, None) => builder.connect(source, target),
             };
+            if let Some(id) = flow.id {
+                builder = builder.flow_id(id);
+            }
         }
         let mut def = builder.build().map_err(|e| ParseError::InvalidProcess {
             process_id: self.id,

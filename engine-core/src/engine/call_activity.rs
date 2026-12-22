@@ -29,7 +29,7 @@ impl Engine {
         // A parent under a chunked cancel (#2578) is terminating: its call
         // token is never released, so it takes no outgoing flow between
         // cancel chunks.
-        if self.cancel_is_pending(parent) {
+        if self.cancel_is_pending(parent) || self.scope_teardown_halts(parent, call_eik) {
             return None;
         }
         let parent_instance = self.state.instances.get(&parent)?;
@@ -51,7 +51,7 @@ impl Engine {
         let child = self.state.instances.get(&child_instance_key)?;
         let parent = child.parent_process_instance_key?;
         let call_eik = child.parent_element_instance_key?;
-        if self.cancel_is_pending(parent) {
+        if self.cancel_is_pending(parent) || self.scope_teardown_halts(parent, call_eik) {
             return None;
         }
         self.state.instances.get(&parent)?.active.get(&call_eik)?;
@@ -80,7 +80,7 @@ impl Engine {
     /// ever held multiple matches (a bug or partial-replay artifact),
     /// boundary-interrupt cancellation always targets the same child.
     pub(super) fn call_activity_child_of(&self, call_eik: Key) -> Option<Key> {
-        self.count_resource_scan();
+        self.count_resource_scan(self.state.instances.len());
         self.live_call_activity_children()
             .filter(|(parent, _)| *parent == call_eik)
             .map(|(_, child)| child)
@@ -691,7 +691,10 @@ impl Engine {
             .unwrap_or(false);
         // Defence in depth for any release route (#2578): a parent under a
         // chunked cancel never resumes.
-        if !still_active || self.cancel_is_pending(instance_key) {
+        if !still_active
+            || self.cancel_is_pending(instance_key)
+            || self.scope_teardown_halts(instance_key, element_instance_key)
+        {
             return (Vec::new(), Vec::new());
         }
         // A call activity used *as an ad-hoc tool* (issue #1159) is not a leaf on

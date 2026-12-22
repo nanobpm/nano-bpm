@@ -94,7 +94,12 @@ pub(crate) struct ControlFrame {
         alias = "fanout_control",
         alias = "policy_control",
         alias = "revision_control",
-        alias = "script_tools_control"
+        alias = "script_tools_control",
+        alias = "teardown_control",
+        alias = "enforcement_control",
+        alias = "boundary_listeners_control",
+        alias = "config_distribution_control",
+        alias = "scope_teardown_stages_control"
     )]
     control: EngineSnapshot,
     /// The rebase-floor identity this snapshot was stamped with (#1405), see
@@ -110,7 +115,15 @@ pub(crate) struct ControlFrame {
 /// fan-out continuation ever was, `policy_control` once the authorization
 /// enforcement policy was ever applied or staged (#2827), `revision_control`
 /// once the state depends on identity revisions (#2803), `script_tools_control`
-/// once a script-task ad-hoc tool definition ever was (#2906). A reader
+/// once a script-task ad-hoc tool definition ever was (#2906),
+/// `teardown_control` once a forced teardown continuation ever was (#3558,
+/// whose `forced` flag a pre-#3049 reader would drop), `enforcement_control`
+/// once the enforcement policy ever was (#3455, which supersedes
+/// `policy_control`: no longer written, still read),
+/// `boundary_listeners_control` once the boundary `canceling`-listener latch
+/// is recorded (#3464), `config_distribution_control` once a revisioned
+/// configuration write ever applied (#3606), `scope_teardown_stages_control`
+/// once a scope teardown was staged (#3698). A reader
 /// predating a latch requires one of
 /// the keys it knows, so it REFUSES a post-latch snapshot (missing field)
 /// instead of silently dropping the latched state (pending dispatches and
@@ -145,6 +158,18 @@ impl serde::Serialize for KeyedControlFrame<'_> {
 fn control_frame_key(state: &nanobpmn_engine_core::State) -> &'static str {
     let version = state.snapshot_format_version();
     if version >= nanobpmn_engine_core::SNAPSHOT_FORMAT_VERSION {
+        "scope_teardown_stages_control"
+    } else if version >= nanobpmn_engine_core::PRE_SCOPE_TEARDOWN_STAGES_SNAPSHOT_FORMAT_VERSION {
+        "config_distribution_control"
+    } else if version >= nanobpmn_engine_core::PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION {
+        "boundary_listeners_control"
+    } else if version
+        >= nanobpmn_engine_core::PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION
+    {
+        "enforcement_control"
+    } else if version >= nanobpmn_engine_core::PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION {
+        "teardown_control"
+    } else if version >= nanobpmn_engine_core::PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION {
         "script_tools_control"
     } else if version >= nanobpmn_engine_core::PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION {
         "revision_control"
@@ -320,6 +345,22 @@ where
     RC: FnMut(Key) -> std::io::Result<InstanceSnapshot>,
     RS: FnMut(&mut InstanceSnapshot) -> std::io::Result<()>,
 {
+    write_streaming_snapshot_retaining(req).map(drop)
+}
+
+/// [`write_streaming_snapshot`], returning the writable handle the body was
+/// fsynced through, still open on the promoted file (#3927 review). A caller
+/// that must prove a later path lookup names exactly the bytes it wrote takes
+/// the file identity from this handle (not from a racy pathname lookup) and
+/// retains it through publication.
+pub fn write_streaming_snapshot_retaining<I, RC, RS>(
+    req: StreamWrite<'_, I, RC, RS>,
+) -> std::io::Result<File>
+where
+    I: IntoIterator<Item = InstanceSnapshot>,
+    RC: FnMut(Key) -> std::io::Result<InstanceSnapshot>,
+    RS: FnMut(&mut InstanceSnapshot) -> std::io::Result<()>,
+{
     let StreamWrite {
         path,
         header_line,
@@ -346,29 +387,102 @@ where
         control_only,
     );
     match outcome {
-        Ok(()) => {
-            // fsync the file content before the rename so a crash cannot leave a
-            // renamed-but-torn snapshot; then atomically promote.
-            let f = File::open(&tmp)?;
-            f.sync_all()?;
-            drop(f);
-            std::fs::rename(&tmp, path)?;
-            // fsync the containing directory so the rename itself is durable
-            // across a crash/power loss (the file content fsync alone does not
-            // guarantee the directory entry is persisted).
-            if let Some(dir) = path.parent()
-                && let Ok(d) = File::open(dir)
-            {
-                let _ = d.sync_all();
-            }
-            Ok(())
-        }
+        Ok(f) => promote_snapshot(f, &tmp, path),
         Err(e) => {
             // Never leave a partial snapshot behind to be mistaken for a complete
             // one on recovery.
             let _ = std::fs::remove_file(&tmp);
             Err(e)
         }
+    }
+}
+
+/// Atomically promote a fully-written staging file `tmp` to `path` — the ONE
+/// promotion path for every streaming snapshot writer (#3925 review): fsync the
+/// content through a WRITABLE handle (Windows' FlushFileBuffers rejects a
+/// read-only one), rename, then fsync the containing directory so the rename
+/// itself is durable. Every failure propagates, so a caller never compacts or
+/// publishes a pointer to a body whose directory entry may not survive a crash.
+/// Off Unix std cannot open a directory handle, so there is no barrier to take.
+fn promote_snapshot(f: File, tmp: &Path, path: &Path) -> std::io::Result<File> {
+    promote_snapshot_with(f, tmp, path, sync_rename_dir)
+}
+
+/// The post-rename directory barrier: fsync the directory holding `path`.
+/// Off Unix std cannot open a directory handle, so there is nothing to sync.
+fn sync_rename_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    File::open(sync_dir_of(path))?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+/// [`promote_snapshot`] with an injectable directory barrier (for tests).
+///
+/// A barrier failure AFTER the rename always KEEPS the fsynced file at `path`
+/// — whether it replaced an older checkpoint or landed at a previously unused
+/// name (#3925 review). A caller such as a journal rebase may already have
+/// published a recovery floor (`checkpoint_base`) that only this snapshot
+/// satisfies, so deleting it could leave a normal restart with no usable
+/// checkpoint. The content is complete and fsynced; only the directory entry's
+/// durability is uncertain: after a crash `path` may hold either the
+/// pre-rename state or this replacement, so recovery must not assume a
+/// rollback. A previous checkpoint at `path` is not preserved separately
+/// (tracked in #4065). The error still propagates, so the caller skips compaction and
+/// pointer publication; a later successful write's own cleanup reaps the file.
+///
+/// `f` is the writer's OWN serialization handle (#3927 review), never a reopen
+/// of `tmp`: the content is fsynced through it, and the promotion refuses
+/// (removing nothing it did not write) if the `tmp` pathname no longer names
+/// that handle's file, so a staging path swapped after serialization can never
+/// be renamed into place as if it were the writer's output.
+fn promote_snapshot_with(
+    f: File,
+    tmp: &Path,
+    path: &Path,
+    dir_barrier: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> std::io::Result<File> {
+    f.sync_all()?;
+    ensure_path_names_handle(tmp, &f)?;
+    std::fs::rename(tmp, path)?;
+    // Re-check after the rename: a swap between the check and the rename must
+    // not be published as the writer's output either.
+    ensure_path_names_handle(path, &f)?;
+    dir_barrier(path)?;
+    Ok(f)
+}
+
+/// Fail unless `path` (not following a symlink) names the same on-disk file
+/// as the open handle `f`. Off Unix std exposes no portable file identity, so
+/// the check is a no-op there.
+fn ensure_path_names_handle(path: &Path, f: &File) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let (h, p) = (f.metadata()?, std::fs::symlink_metadata(path)?);
+        if (h.dev(), h.ino()) != (p.dev(), p.ino()) {
+            return Err(std::io::Error::other(format!(
+                "snapshot staging path {} no longer names the serialized file",
+                path.display()
+            )));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (path, f);
+    Ok(())
+}
+
+/// The directory whose entry a rename of `path` lands in. `Path::parent()`
+/// yields `Some("")` for a bare filename (and `None` for a root), neither of
+/// which `File::open` accepts, so both map to the current directory (#3925
+/// review). Unix-or-test only: off Unix the production caller is compiled
+/// out, and an ungated helper would be `dead_code` under deny-warnings.
+#[cfg(any(unix, test))]
+fn sync_dir_of(path: &Path) -> &Path {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
     }
 }
 
@@ -384,7 +498,7 @@ fn write_streaming_snapshot_inner<I, RC, RS>(
     read_cold: &mut RC,
     resolve_spilled: &mut RS,
     control_only: bool,
-) -> std::io::Result<()>
+) -> std::io::Result<File>
 where
     I: IntoIterator<Item = InstanceSnapshot>,
     RC: FnMut(Key) -> std::io::Result<InstanceSnapshot>,
@@ -461,7 +575,7 @@ where
     // Terminal frame: flushes any remainder and marks a clean end-of-stream.
     flush_chunk(&mut w, &mut chunk, true)?;
     w.flush()?;
-    Ok(())
+    w.into_inner().map_err(|e| e.into_error())
 }
 
 /// The off-heap stores a streaming write resolves against (#1337). Bundled to
@@ -495,6 +609,10 @@ pub struct SpillStores {
     /// lean payload as of the capture, never a newer re-spilled one. See
     /// [`crate::varstore::VarPin`].
     pub varstore_pin: Option<crate::varstore::VarPin>,
+    /// Receives the key of a captured off-heap row this write cannot resolve
+    /// (missing or unreadable), so the journal's next capture re-peeks it on
+    /// the engine actor (#3579).
+    pub revalidate: Option<crate::offheap_validation::RevalidateSignal>,
 }
 
 /// Store-backed streaming write (#1337): the production entry point. Streams
@@ -534,6 +652,7 @@ pub fn write_streaming_snapshot_from_stores(
         absences,
         pins,
         varstore_pin,
+        revalidate,
     } = stores;
     // Shared by both readers; held until the write is done (#1880, #1885).
     let pins = Arc::new(pins);
@@ -550,9 +669,14 @@ pub fn write_streaming_snapshot_from_stores(
         read_cold: {
             let absences = absences.clone();
             let pins = Arc::clone(&pins);
-            move |key| read_cold_from_store(key, cold_store.as_ref(), absences.as_ref(), &pins)
+            let revalidate = revalidate.clone();
+            move |key| {
+                read_cold_from_store(key, cold_store.as_ref(), absences.as_ref(), &pins)
+                    .inspect_err(|_| raise_revalidate(revalidate.as_ref(), key))
+            }
         },
         resolve_spilled: move |snap| {
+            let key = snap.instance.key;
             resolve_spilled_from_stores(
                 snap,
                 varstore.as_ref(),
@@ -562,6 +686,7 @@ pub fn write_streaming_snapshot_from_stores(
                 &pins,
                 varstore_pin.as_ref(),
             )
+            .inspect_err(|_| raise_revalidate(revalidate.as_ref(), key))
         },
         control_only,
     })
@@ -882,18 +1007,7 @@ pub fn write_multi_streaming_snapshot(
     let tmp = path.with_extension("tmp");
     let outcome = write_multi_streaming_snapshot_inner(&tmp, header_line, entries, base_ids);
     match outcome {
-        Ok(()) => {
-            let f = File::open(&tmp)?;
-            f.sync_all()?;
-            drop(f);
-            std::fs::rename(&tmp, path)?;
-            if let Some(dir) = path.parent()
-                && let Ok(d) = File::open(dir)
-            {
-                let _ = d.sync_all();
-            }
-            Ok(())
-        }
+        Ok(f) => promote_snapshot(f, &tmp, path).map(drop),
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
             Err(e)
@@ -906,7 +1020,7 @@ fn write_multi_streaming_snapshot_inner(
     header_line: &str,
     entries: Vec<(u64, u64, StreamingCapture, Vec<Key>, SpillStores, bool)>,
     base_ids: &std::collections::BTreeMap<u64, u64>,
-) -> std::io::Result<()> {
+) -> std::io::Result<File> {
     // Off the engine actor: decompose any deferred capture here (#3218).
     let entries: Vec<_> = entries
         .into_iter()
@@ -957,9 +1071,11 @@ fn write_multi_streaming_snapshot_inner(
             absences,
             pins,
             varstore_pin,
+            revalidate,
         } = stores;
         // Reuse the single-partition spill-resolution closure logic per row.
         let resolve = |snap: &mut InstanceSnapshot| {
+            let key = snap.instance.key;
             resolve_spilled_from_stores(
                 snap,
                 varstore.as_ref(),
@@ -969,6 +1085,7 @@ fn write_multi_streaming_snapshot_inner(
                 &pins,
                 varstore_pin.as_ref(),
             )
+            .inspect_err(|_| raise_revalidate(revalidate.as_ref(), key))
         };
         let push = |chunk: &mut Vec<(u64, InstanceSnapshot)>,
                     w: &mut BufWriter<File>,
@@ -989,13 +1106,14 @@ fn write_multi_streaming_snapshot_inner(
             push(&mut chunk, &mut w, snap)?;
         }
         for key in cold_keys {
-            let snap = read_cold_from_store(key, cold_store.as_ref(), absences.as_ref(), &pins)?;
+            let snap = read_cold_from_store(key, cold_store.as_ref(), absences.as_ref(), &pins)
+                .inspect_err(|_| raise_revalidate(revalidate.as_ref(), key))?;
             push(&mut chunk, &mut w, snap)?;
         }
     }
     flush_multi_chunk(&mut w, &mut chunk, true)?;
     w.flush()?;
-    Ok(())
+    w.into_inner().map_err(|e| e.into_error())
 }
 
 fn flush_multi_chunk(
@@ -1044,6 +1162,14 @@ fn flush_multi_chunk(
 /// (a lean var-store miss with a surviving legacy spill row is refused).
 /// Reads a cold instance's row, failing closed when absent or unreadable. A
 /// DEFINITIVE absence is recorded in `absences` first (#1447).
+/// Records `key` as a row the writer could not resolve, so the next capture
+/// re-peeks it on the engine actor (#3579).
+fn raise_revalidate(signal: Option<&crate::offheap_validation::RevalidateSignal>, key: Key) {
+    if let Some(signal) = signal {
+        signal.raise(key);
+    }
+}
+
 fn read_cold_from_store(
     key: Key,
     cold_store: Option<&Arc<VarSpillStore>>,
@@ -1244,6 +1370,83 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    /// #3927 review: a staging path replaced after serialization (the
+    /// writer's handle is no longer what `tmp` names) is never promoted.
+    #[cfg(unix)]
+    #[test]
+    fn swapped_staging_path_is_not_promoted() {
+        let d = tmp_path("promote-swap").parent().unwrap().to_path_buf();
+        let (tmp, fin) = (d.join("s.tmp"), d.join("snapshot.9.bin"));
+        std::fs::write(&tmp, b"captured").unwrap();
+        let held = std::fs::OpenOptions::new().write(true).open(&tmp).unwrap();
+        // Swap: unlink the serialized file and put different bytes at `tmp`.
+        std::fs::remove_file(&tmp).unwrap();
+        std::fs::write(&tmp, b"impostor").unwrap();
+        assert!(super::promote_snapshot_with(held, &tmp, &fin, |_| Ok(())).is_err());
+        assert!(!fin.exists(), "a swapped staging file must not be promoted");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn failed_dir_barrier_keeps_the_promoted_file() {
+        use std::path::Path;
+        let d = tmp_path("promote-barrier").parent().unwrap().to_path_buf();
+        let fail = |_: &Path| -> std::io::Result<()> { Err(std::io::Error::other("sync")) };
+        let wr = |p: &Path| std::fs::OpenOptions::new().write(true).open(p).unwrap();
+        // A fresh candidate at a previously unused name is KEPT when the
+        // barrier fails: a rebase may already have published a floor only it
+        // satisfies.
+        let (tmp, fin) = (d.join("a.tmp"), d.join("snapshot.1.bin"));
+        std::fs::write(&tmp, b"first").unwrap();
+        assert!(super::promote_snapshot_with(wr(&tmp), &tmp, &fin, fail).is_err());
+        assert_eq!(std::fs::read(&fin).unwrap(), b"first");
+        assert!(!tmp.exists());
+        // A file already at the final name is replaced, not rolled back.
+        std::fs::write(&tmp, b"new").unwrap();
+        assert!(super::promote_snapshot_with(wr(&tmp), &tmp, &fin, fail).is_err());
+        // ...and keeps the fsynced replacement: a rollback would discard the
+        // only snapshot matching a recovery floor the caller already published.
+        assert_eq!(std::fs::read(&fin).unwrap(), b"new");
+        assert!(!tmp.exists());
+        // A successful overwrite replaces the contents and leaves no backup.
+        std::fs::write(&tmp, b"new").unwrap();
+        super::promote_snapshot_with(wr(&tmp), &tmp, &fin, |_| Ok(())).unwrap();
+        assert_eq!(std::fs::read(&fin).unwrap(), b"new");
+        // Success leaves the promoted file.
+        let fin2 = d.join("snapshot.2.bin");
+        std::fs::write(&tmp, b"x").unwrap();
+        let held = super::promote_snapshot_with(wr(&tmp), &tmp, &fin2, |_| Ok(())).unwrap();
+        // #3927 review: the returned handle is open on the promoted file, so
+        // its identity is the writer's output, not whatever a later pathname
+        // lookup finds.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let (h, p) = (held.metadata().unwrap(), std::fs::metadata(&fin2).unwrap());
+            assert_eq!((h.dev(), h.ino()), (p.dev(), p.ino()));
+        }
+        drop(held);
+        assert_eq!(std::fs::read(&fin2).unwrap(), b"x");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn sync_dir_of_maps_bare_filename_to_current_dir() {
+        use std::path::Path;
+        assert_eq!(
+            super::sync_dir_of(Path::new("snapshot.bin")),
+            Path::new(".")
+        );
+        assert_eq!(
+            super::sync_dir_of(Path::new("d/snapshot.bin")),
+            Path::new("d")
+        );
+        // Opening a directory as a file is Unix-only (Windows needs
+        // FILE_FLAG_BACKUP_SEMANTICS), matching the production sync gate.
+        #[cfg(unix)]
+        assert!(std::fs::File::open(super::sync_dir_of(Path::new("snapshot.bin"))).is_ok());
+    }
+
     use nanobpmn_engine_core::{
         Command, Engine, EngineSnapshot, InstanceSnapshot, ProcessBuilder, State, Value,
     };
@@ -1428,13 +1631,81 @@ mod tests {
             )]
             control: EngineSnapshot,
         }
-        for mask in 0u8..32 {
-            let (start_ack, fanout, policy, revision, script) = (
+        /// Byte-for-byte the pre-#3558 (#2906, v0.21 through v0.24.1)
+        /// control frame shape.
+        #[derive(serde::Deserialize)]
+        #[allow(dead_code, reason = "decode-only witness of the old reader")]
+        struct PreTeardownControlFrame {
+            covered_events: u64,
+            #[serde(
+                alias = "latched_control",
+                alias = "fanout_control",
+                alias = "policy_control",
+                alias = "revision_control",
+                alias = "script_tools_control"
+            )]
+            control: EngineSnapshot,
+        }
+        /// Byte-for-byte the pre-#3455 (#3558) control frame shape: the
+        /// readers a node downgraded onto a policy-bearing snapshot would run.
+        #[derive(serde::Deserialize)]
+        #[allow(dead_code, reason = "decode-only witness of the old reader")]
+        struct PreEnforcementV2ControlFrame {
+            covered_events: u64,
+            #[serde(
+                alias = "latched_control",
+                alias = "fanout_control",
+                alias = "policy_control",
+                alias = "revision_control",
+                alias = "script_tools_control",
+                alias = "teardown_control"
+            )]
+            control: EngineSnapshot,
+        }
+        /// Byte-for-byte the pre-#3464 (#3455) control frame shape.
+        #[derive(serde::Deserialize)]
+        #[allow(dead_code, reason = "decode-only witness of the old reader")]
+        struct PreBoundaryListenersControlFrame {
+            covered_events: u64,
+            #[serde(
+                alias = "latched_control",
+                alias = "fanout_control",
+                alias = "policy_control",
+                alias = "revision_control",
+                alias = "script_tools_control",
+                alias = "teardown_control",
+                alias = "enforcement_control"
+            )]
+            control: EngineSnapshot,
+        }
+        /// Byte-for-byte the pre-#3606 (#3464) control frame shape.
+        #[derive(serde::Deserialize)]
+        #[allow(dead_code, reason = "decode-only witness of the old reader")]
+        struct PreConfigDistributionControlFrame {
+            covered_events: u64,
+            #[serde(
+                alias = "latched_control",
+                alias = "fanout_control",
+                alias = "policy_control",
+                alias = "revision_control",
+                alias = "script_tools_control",
+                alias = "teardown_control",
+                alias = "enforcement_control",
+                alias = "boundary_listeners_control"
+            )]
+            control: EngineSnapshot,
+        }
+        for mask in 0u16..512 {
+            let (start_ack, fanout, policy, revision, script, teardown, boundary, fenced, config) = (
                 mask & 1 != 0,
                 mask & 2 != 0,
                 mask & 4 != 0,
                 mask & 8 != 0,
                 mask & 16 != 0,
+                mask & 32 != 0,
+                mask & 64 != 0,
+                mask & 128 != 0,
+                mask & 256 != 0,
             );
             let engine = engine_with_instances(3);
             let (control, instances) =
@@ -1443,6 +1714,15 @@ mod tests {
             snap.state.start_dispatch_ack_latched = start_ack;
             snap.state.fanout_continuations_latched = fanout;
             snap.state.adhoc_script_tools_latched = script;
+            snap.state.fanout_teardown_latched = teardown;
+            snap.state.boundary_canceling_listeners_latched = boundary;
+            // #3597: the enforcement-policy downgrade fence.
+            snap.state.enforcement_policy_fenced = fenced;
+            // #3606: the configuration-distribution fence, set through a
+            // revision counter (sticky, survives snapshot recovery).
+            if config {
+                snap.state.cluster_variables.revision = 1;
+            }
             // #2827: the policy fence, set through the policy itself (the
             // snapshot-only recovery shape: no latch, policy in force).
             if policy {
@@ -1454,7 +1734,7 @@ mod tests {
                 snap.state.identity.revision = 1;
             }
             let path = tmp_path(&format!(
-                "latched-{start_ack}-{fanout}-{policy}-{revision}-{script}"
+                "latched-{start_ack}-{fanout}-{policy}-{revision}-{script}-{teardown}-{boundary}-{fenced}-{config}"
             ));
             write_streaming_snapshot(StreamWrite {
                 path: &path,
@@ -1474,40 +1754,167 @@ mod tests {
             let pre_latch = serde_json::from_str::<PreLatchControlFrame>(control_line);
             assert_eq!(
                 pre_latch.is_err(),
-                start_ack || fanout || policy || revision || script,
+                start_ack
+                    || fanout
+                    || policy
+                    || revision
+                    || script
+                    || teardown
+                    || boundary
+                    || fenced
+                    || config,
                 "a pre-#2404 reader must refuse iff any latch is set"
             );
             let pre_fanout = serde_json::from_str::<PreFanoutControlFrame>(control_line);
             assert_eq!(
                 pre_fanout.is_err(),
-                fanout || policy || revision || script,
+                fanout || policy || revision || script || teardown || boundary || fenced || config,
                 "a pre-#2578 reader must refuse iff the fan-out, policy, revision or script-tool latch is set"
             );
             let pre_policy = serde_json::from_str::<PrePolicyControlFrame>(control_line);
             assert_eq!(
                 pre_policy.is_err(),
-                policy || revision || script,
+                policy || revision || script || teardown || boundary || fenced || config,
                 "a pre-#2827 reader must refuse iff the policy, revisions or script-tool latch is set"
             );
             let pre_revision = serde_json::from_str::<PreRevisionControlFrame>(control_line);
             assert_eq!(
                 pre_revision.is_err(),
-                revision || script,
-                "a pre-#2803 reader must refuse iff revisions are held or the script-tool latch is set"
+                revision || script || teardown || boundary || fenced || config,
+                "a pre-#2803 reader must refuse iff the revisions, script-tool, teardown, boundary-listener, policy-fence or config-distribution latch is set"
             );
             let pre_script = serde_json::from_str::<PreScriptToolsControlFrame>(control_line);
             assert_eq!(
                 pre_script.is_err(),
-                script,
-                "a pre-#2906 reader must refuse iff the script-tool latch is set"
+                script || teardown || boundary || fenced || config,
+                "a pre-#2906 reader must refuse iff the script-tool, teardown, boundary-listener, policy-fence or config-distribution latch is set"
+            );
+            // #3597: until the downgrade fence, a policy-bearing snapshot
+            // keeps the format v0.24.1 (which enforces the policy) reads, so
+            // a rolling upgrade keeps quorum; once fenced, a pre-#3455
+            // reader must refuse it.
+            let pre_enforcement =
+                serde_json::from_str::<PreEnforcementV2ControlFrame>(control_line);
+            assert_eq!(
+                pre_enforcement.is_err(),
+                fenced || boundary || config,
+                "a pre-#3455 reader must refuse iff the policy-fence, boundary-listener or config-distribution latch is set"
+            );
+            let pre_teardown = serde_json::from_str::<PreTeardownControlFrame>(control_line);
+            assert_eq!(
+                pre_teardown.is_err(),
+                fenced || teardown || boundary || config,
+                "a pre-#3558 (v0.24.1) reader must refuse iff the policy-fence, forced-teardown, boundary-listener or config-distribution latch is set"
+            );
+            let pre_boundary =
+                serde_json::from_str::<PreBoundaryListenersControlFrame>(control_line);
+            assert_eq!(
+                pre_boundary.is_err(),
+                boundary || config,
+                "a pre-#3464 reader must refuse iff the boundary-listener or config-distribution latch is set"
+            );
+            let pre_config =
+                serde_json::from_str::<PreConfigDistributionControlFrame>(control_line);
+            assert_eq!(
+                pre_config.is_err(),
+                config,
+                "a pre-#3606 reader must refuse iff a configuration revision is held"
             );
             let restored = read_streaming_engine_snapshot(&path).expect("this build reads it");
             assert_eq!(restored.state.start_dispatch_ack_latched, start_ack);
             assert_eq!(restored.state.fanout_continuations_latched, fanout);
             assert_eq!(restored.state.adhoc_script_tools_latched, script);
+            assert_eq!(restored.state.fanout_teardown_latched, teardown);
+            assert_eq!(
+                restored.state.boundary_canceling_listeners_latched,
+                boundary
+            );
+            assert_eq!(restored.state.config_distribution_required(), config);
             assert_eq!(restored.state.enforcement_policy_required(), policy);
+            assert_eq!(restored.state.enforcement_policy_fenced, fenced);
             assert_eq!(restored.state.identity_revision_required(), revision);
             assert_eq!(restored.state.instances.len(), 3);
+            // #3455: a format-8 snapshot keyed `policy_control` (written by a
+            // release before `enforcement_control` superseded it) must still
+            // restore its policy through the production streaming reader.
+            if policy && control_frame_key(&restored.state) != "policy_control" {
+                let key = format!("\"{}\":", control_frame_key(&restored.state));
+                assert!(control_line.contains(&key), "frame keyed by {key}");
+                let legacy_line = control_line.replacen(&key, "\"policy_control\":", 1);
+                let legacy_text = text.replacen(control_line, &legacy_line, 1);
+                assert_ne!(legacy_text, text, "the legacy key was substituted");
+                let legacy_path = tmp_path(&format!(
+                    "legacy-policy-{start_ack}-{fanout}-{revision}-{script}-{teardown}-{boundary}-{fenced}-{config}"
+                ));
+                std::fs::write(&legacy_path, legacy_text).expect("write legacy");
+                let legacy = read_streaming_engine_snapshot(&legacy_path)
+                    .expect("this build reads the legacy policy_control key");
+                assert!(legacy.state.enforcement_policy_required());
+                assert!(legacy.state.identity.enforcement.authorizations_enabled);
+                assert_eq!(legacy.state.instances.len(), 3);
+                let _ = std::fs::remove_file(&legacy_path);
+            }
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    /// #3698: a partition that staged a scope teardown writes its control
+    /// frame under `scope_teardown_stages_control`, which a pre-#3698
+    /// reader (the #3606 frame shape) refuses, while one that did not stays
+    /// readable by it; this build restores both with the latch.
+    #[test]
+    fn a_staged_scope_teardown_fences_pre_3698_readers() {
+        /// Byte-for-byte the pre-#3698 (#3606) control frame shape.
+        #[derive(serde::Deserialize)]
+        #[allow(dead_code, reason = "decode-only witness of the old reader")]
+        struct PreScopeTeardownStagesControlFrame {
+            covered_events: u64,
+            #[serde(
+                alias = "latched_control",
+                alias = "fanout_control",
+                alias = "policy_control",
+                alias = "revision_control",
+                alias = "script_tools_control",
+                alias = "teardown_control",
+                alias = "enforcement_control",
+                alias = "boundary_listeners_control",
+                alias = "config_distribution_control"
+            )]
+            control: EngineSnapshot,
+        }
+        for (staged, config) in [(false, false), (false, true), (true, false), (true, true)] {
+            let engine = engine_with_instances(3);
+            let (control, instances) =
+                Engine::decompose_state_for_streaming(engine.state().clone());
+            let mut snap = control_snapshot(&control, &engine);
+            snap.state.scope_teardown_staged = staged;
+            if config {
+                snap.state.cluster_variables.revision = 1;
+            }
+            let path = tmp_path(&format!("scope-stages-{staged}-{config}"));
+            write_streaming_snapshot(StreamWrite {
+                path: &path,
+                header_line: &header_line(),
+                covered_events: 7,
+                base_id: None,
+                control: snap,
+                instances,
+                cold: &[],
+                read_cold: |_key| Err(invalid_data("no cold tier in this test")),
+                resolve_spilled: |_snap| Ok(()),
+                control_only: false,
+            })
+            .expect("streaming write");
+            let text = std::fs::read_to_string(&path).expect("read back");
+            let control_line = text.lines().nth(1).expect("control frame line");
+            assert_eq!(
+                serde_json::from_str::<PreScopeTeardownStagesControlFrame>(control_line).is_err(),
+                staged,
+                "a pre-#3698 reader must refuse iff a scope teardown was staged"
+            );
+            let restored = read_streaming_engine_snapshot(&path).expect("this build reads it");
+            assert_eq!(restored.state.scope_teardown_staged, staged);
+            assert_eq!(restored.state.config_distribution_required(), config);
             let _ = std::fs::remove_file(&path);
         }
     }
@@ -1922,6 +2329,7 @@ mod tests {
                 absences: None,
                 pins: Vec::new(),
                 varstore_pin: None,
+                revalidate: None,
             },
             false,
         );
@@ -1978,6 +2386,7 @@ mod tests {
                 absences: Some(absences.clone()),
                 pins: Vec::new(),
                 varstore_pin: None,
+                revalidate: None,
             },
             false,
         );
@@ -2064,6 +2473,7 @@ mod tests {
                 absences: None,
                 pins,
                 varstore_pin: None,
+                revalidate: None,
             },
             false,
         )
@@ -2163,6 +2573,7 @@ mod tests {
                 absences: None,
                 pins: Vec::new(),
                 varstore_pin,
+                revalidate: None,
             },
             false,
         )

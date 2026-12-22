@@ -141,7 +141,14 @@ impl PartitionRouter {
         match self.owners.get(p.0 as usize) {
             Some(Owner::Local(i)) => Location::Local(&self.local[*i]),
             Some(Owner::Remote(n)) => Location::Remote(*n),
-            None => Location::Local(&self.local[0]),
+            // Fall back through partition 0's *ownership slot*, not
+            // `self.local[0]`: an observer owns no partition, so its local
+            // list is empty and indexing it would panic.
+            None => match self.owners.first() {
+                Some(Owner::Local(i)) => Location::Local(&self.local[*i]),
+                Some(Owner::Remote(n)) => Location::Remote(*n),
+                None => unreachable!("PartitionRouter::new asserts at least one partition"),
+            },
         }
     }
 
@@ -619,14 +626,18 @@ impl Partitions {
     /// in-flight pipeline copies instead?). Runs the O(N) scan on each engine
     /// thread at `Low` priority so it never preempts completion work; awaited
     /// only by the ~1 Hz mem-pressure sampler, off the hot path.
-    pub async fn resident_variable_bytes_total(&self) -> u64 {
+    ///
+    /// `None` when any owned partition's engine actor is dead (#3670): the
+    /// sampler skips the tick rather than unwinding on the dead-actor `expect`.
+    pub async fn resident_variable_bytes_total(&self) -> Option<u64> {
         let mut total = 0u64;
         for h in self.all() {
-            total += h
-                .with_low(|j: &mut crate::journal::Journal| j.resident_variable_bytes())
-                .await;
+            let bytes = h
+                .try_with_low(|j: &mut crate::journal::Journal| j.resident_variable_bytes())
+                .await?;
+            total = total.saturating_add(bytes);
         }
-        total
+        Some(total)
     }
 
     /// All partition handles, for operations that must fan out (job activation,
@@ -651,26 +662,67 @@ impl Partitions {
     /// falcon worker roster to flag under-provisioned / starved job types). Runs
     /// each partition's cheap map walk at `Low` priority so it never preempts
     /// completion work, and awaited only off the hot path.
-    pub async fn activatable_job_counts(&self) -> std::collections::HashMap<String, u64> {
+    ///
+    /// `None` when any owned partition's engine actor is dead (#3670).
+    pub async fn activatable_job_counts(&self) -> Option<std::collections::HashMap<String, u64>> {
         let mut totals: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64);
         for h in self.all() {
             let per_partition = h
-                .with_low(move |j: &mut crate::journal::Journal| {
+                .try_with_low(move |j: &mut crate::journal::Journal| {
                     // Includes elapsed `retryBackOff` deferred jobs (#933).
                     j.state()
                         .waiting_job_counts(now)
                         .into_iter()
                         .collect::<Vec<_>>()
                 })
-                .await;
+                .await?;
             for (job_type, count) in per_partition {
-                *totals.entry(job_type).or_insert(0) += count;
+                let slot = totals.entry(job_type).or_insert(0);
+                *slot = slot.saturating_add(count);
             }
         }
-        totals
+        Some(totals)
+    }
+
+    /// Usage-metrics totals (#3278) over the inclusive `[start, end]` window,
+    /// merged across every partition this node owns. Each partition's usage
+    /// ledger lives in its engine state, so the counts include instances whose
+    /// history was since deleted. A gateway merges these with every peer's
+    /// answer for the cluster-wide figure. Runs at `Low` priority, off the hot
+    /// path.
+    ///
+    /// Returns `None` when any owned partition's engine actor is dead (#3357
+    /// review): the read is fallible so the caller answers an unavailable
+    /// error instead of the request panicking on the dead-actor `expect` (or
+    /// when the blocking aggregation task panics).
+    pub async fn usage_totals(
+        &self,
+        start: u64,
+        end: u64,
+    ) -> Option<nanobpmn_engine_core::UsageTotals> {
+        // #3357 review: the actor only takes an O(1) clone of each ledger
+        // (its buckets are a persistent `SharedMap`); the historical scan and
+        // the merge run on a blocking worker, so a wide window never holds
+        // the exclusive engine actor and blocks command processing.
+        let mut ledgers = Vec::new();
+        for h in self.all() {
+            ledgers.push(
+                h.try_with_low(|j: &mut crate::journal::Journal| j.state().usage.clone())
+                    .await?,
+            );
+        }
+        tokio::task::spawn_blocking(move || {
+            let mut totals = nanobpmn_engine_core::UsageTotals::default();
+            for ledger in &ledgers {
+                totals.merge(&ledger.totals(start, end));
+            }
+            totals
+        })
+        .await
+        .ok()
     }
 
     /// Total runnable (task-job) backlog: the count of *live* jobs — both
@@ -690,14 +742,17 @@ impl Partitions {
     /// cleared. See [`State::live_job_count`](nanobpmn_engine_core::State::live_job_count).
     /// Runs each partition's cheap `live_job_count()` at `Low` priority (never
     /// preempts completion) and is awaited only off the hot path.
-    pub async fn job_backlog(&self) -> usize {
+    ///
+    /// `None` when any owned partition's engine actor is dead (#3670).
+    pub async fn job_backlog(&self) -> Option<usize> {
         let mut total = 0usize;
         for h in self.all() {
-            total += h
-                .with_low(|j: &mut crate::journal::Journal| j.state().live_job_count())
-                .await;
+            let live = h
+                .try_with_low(|j: &mut crate::journal::Journal| j.state().live_job_count())
+                .await?;
+            total = total.saturating_add(live);
         }
-        total
+        Some(total)
     }
 }
 
@@ -725,12 +780,78 @@ mod tests {
             peers: vec!["http://n0".into(), "http://n1".into()],
             num_partitions: 1,
             replication_factor: 1,
+            observers: Vec::new(),
         };
         assert!(topology.local_partitions().is_empty());
         let parts = Partitions::with_topology(topology, Vec::new());
         assert!(parts.try_for_create().is_none());
         let parts = spawn_partitions(2);
         assert!(parts.try_for_create().is_some());
+    }
+
+    /// #3357 review: a dead partition actor must make `usage_totals` answer
+    /// `None` (the caller maps it to an unavailable error), never panic on the
+    /// infallible `with_low` dead-actor `expect`.
+    #[test]
+    fn usage_totals_is_none_not_a_panic_when_an_actor_is_dead() {
+        let parts = spawn_partitions(2);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        assert!(rt.block_on(parts.usage_totals(0, u64::MAX)).is_some());
+        parts.all()[1].spawn_job(|_journal| panic!("boom"));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while parts.all()[1].is_alive() {
+            assert!(std::time::Instant::now() < deadline, "actor never died");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(rt.block_on(parts.usage_totals(0, u64::MAX)).is_none());
+    }
+
+    /// #3670: every Low-priority aggregate must answer `None` on a dead
+    /// partition actor, never unwind the caller on the dead-actor `expect`.
+    #[test]
+    fn low_priority_aggregates_are_none_not_a_panic_when_an_actor_is_dead() {
+        let parts = spawn_partitions(2);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        assert!(rt.block_on(parts.resident_variable_bytes_total()).is_some());
+        assert!(rt.block_on(parts.activatable_job_counts()).is_some());
+        assert!(rt.block_on(parts.job_backlog()).is_some());
+        parts.all()[1].spawn_job(|_journal| panic!("boom"));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while parts.all()[1].is_alive() {
+            assert!(std::time::Instant::now() < deadline, "actor never died");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(rt.block_on(parts.resident_variable_bytes_total()).is_none());
+        assert!(rt.block_on(parts.activatable_job_counts()).is_none());
+        assert!(rt.block_on(parts.job_backlog()).is_none());
+    }
+
+    #[test]
+    fn out_of_range_partition_on_an_observer_resolves_without_panicking() {
+        // #3593 review: an observer owns no partition, so the out-of-range
+        // fallback must go through partition 0's ownership slot rather than
+        // index the empty local list.
+        let topology = Topology {
+            node_id: 3,
+            peers: vec!["a".into(), "b".into(), "c".into(), "d".into()],
+            num_partitions: 3,
+            replication_factor: 3,
+            observers: vec![3],
+        };
+        assert!(topology.local_partitions().is_empty());
+        let parts = Partitions::with_topology(topology, Vec::new());
+        for p in [0u64, 9, u64::MAX] {
+            assert!(matches!(
+                parts.router.resolve(PartitionId(p)),
+                Location::Remote(_)
+            ));
+        }
     }
 
     #[test]
@@ -827,6 +948,7 @@ mod tests {
             peers: vec!["http://n0".into(), "http://n1".into()],
             num_partitions: 4,
             replication_factor: 1,
+            observers: Vec::new(),
         };
         let owned = topology.local_partitions();
         assert_eq!(owned, vec![0, 2]);

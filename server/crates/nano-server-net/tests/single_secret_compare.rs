@@ -1,4 +1,5 @@
-//! Drift guard (issue #2302): `nano_server_net::secret_eq` is the only
+//! Drift guard (issue #2302): `nanobpmn_secret_eq::secret_eq` (re-exported as
+//! `nano_server_net::secret_eq`) is the only
 //! shared-secret comparison in the gateway (cluster secret, remote bearer,
 //! console triggers, exporter `/ingest`). Hand-rolled copies once existed,
 //! each returning early on a length mismatch; a fix to one never reached the
@@ -28,7 +29,7 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
 #[test]
 fn no_local_secret_comparison_outside_secret_eq() {
     let server = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let canonical = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/secret.rs");
+    let canonical = Path::new(env!("CARGO_MANIFEST_DIR")).join("../nano-secret-eq/src/lib.rs");
     let mut files = Vec::new();
     rust_files(&server.join("src"), &mut files);
     rust_files(&server.join("crates"), &mut files);
@@ -58,6 +59,6 @@ fn no_local_secret_comparison_outside_secret_eq() {
     }
     assert!(
         offenders.is_empty(),
-        "use nano_server_net::secret_eq instead of a local copy: {offenders:?}"
+        "use nanobpmn_secret_eq::secret_eq (nano_server_net::secret_eq) instead of a local copy: {offenders:?}"
     );
 }

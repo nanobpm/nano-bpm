@@ -278,6 +278,15 @@ pub enum Command {
     /// gated ([`Command::live_instance_gate`]), so a cold-spilled instance
     /// blocks it on every replica alike. Idempotent.
     FinalizeResourceDeletion { resource_key: Key },
+    /// Completes, on the deployment partition, the deferred `deleteHistory`
+    /// cleanup of a drain-stamped deletion (#3273) once every partition has
+    /// finalized the drain (`resource_deletion::deferred_cleanup_step`):
+    /// emits [`Event::HistoryCleanupDeferral`] `pending: false`. The host
+    /// proposes it only after it has scheduled the history batch, so a crash
+    /// in between re-drives the batch (idempotent) rather than losing it.
+    /// Emits nothing while the drain is still running somewhere, or when no
+    /// cleanup is deferred. Idempotent.
+    CompleteDeferredHistoryCleanup { resource_key: Key },
     /// Create a **cluster variable** (#1657; Zeebe `ClusterVariableIntent.CREATE`).
     /// `tenant_id` `None` is the global scope. Rejected with
     /// [`crate::EngineError::ClusterVariableAlreadyExists`] when one already
@@ -293,6 +302,13 @@ pub enum Command {
         kind: crate::cluster_vars::ClusterVariableKind,
         metadata: std::collections::BTreeMap<String, Value>,
         distributed: bool,
+        /// The authoritative revision a `distributed` copy carries (#3606);
+        /// a stale copy (not newer than the partition's last applied
+        /// revision for the record) is a no-op. Ignored on the authoritative
+        /// write, which is stamped with a fresh revision. Additive: `0` (a
+        /// legacy copy) keeps last-writer-wins.
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero"))]
+        revision: u64,
     },
     /// Replace an existing cluster variable's value and metadata (its id and
     /// kind are preserved). Rejected with
@@ -313,6 +329,59 @@ pub enum Command {
         tenant_id: Option<String>,
         name: String,
         distributed: bool,
+        /// The authoritative revision a `distributed` copy carries (#3606);
+        /// a stale copy (not newer than the partition's last applied
+        /// revision for the record) is a no-op. Ignored on the authoritative
+        /// write, which is stamped with a fresh revision. Additive: `0` (a
+        /// legacy copy) keeps last-writer-wins.
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero"))]
+        revision: u64,
+    },
+    /// Create a **global user-task listener** (#3277; Zeebe
+    /// `GlobalListenerIntent.CREATE`). Rejected with
+    /// [`crate::EngineError::GlobalTaskListenerAlreadyExists`] when one with
+    /// the id exists — unless `distributed`, which marks a fan-out copy of a
+    /// create/update already validated on the authoritative partition 0: it
+    /// then upserts the full record, idempotent under re-delivery.
+    CreateGlobalTaskListener {
+        listener: crate::global_listeners::GlobalTaskListener,
+        distributed: bool,
+        /// The authoritative revision a `distributed` copy carries (#3606);
+        /// a stale copy (not newer than the partition's last applied
+        /// revision for the record) is a no-op. Ignored on the authoritative
+        /// write, which is stamped with a fresh revision. Additive: `0` (a
+        /// legacy copy) keeps last-writer-wins.
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero"))]
+        revision: u64,
+    },
+    /// Replace an existing global task listener (its `source` is preserved).
+    /// Rejected with [`crate::EngineError::GlobalTaskListenerNotFound`] when
+    /// absent. Only processed on the authoritative partition; the fan-out
+    /// carries the result as a `distributed` create upsert.
+    UpdateGlobalTaskListener {
+        listener: crate::global_listeners::GlobalTaskListener,
+    },
+    /// Delete a global task listener. Rejected with
+    /// [`crate::EngineError::GlobalTaskListenerNotFound`] when absent — unless
+    /// `distributed` (a fan-out copy), which is then an idempotent no-op.
+    DeleteGlobalTaskListener {
+        id: String,
+        distributed: bool,
+        /// The authoritative revision a `distributed` copy carries (#3606);
+        /// a stale copy (not newer than the partition's last applied
+        /// revision for the record) is a no-op. Ignored on the authoritative
+        /// write, which is stamped with a fresh revision. Additive: `0` (a
+        /// legacy copy) keeps last-writer-wins.
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero"))]
+        revision: u64,
+    },
+    /// Acknowledge that every partition other than partition 0 holds the
+    /// copy of `target` at `revision` (#3606): clears partition 0's pending
+    /// distribution of it when `revision` covers it (a newer pending write
+    /// stays pending). A no-op when nothing is pending.
+    AcknowledgeDistribution {
+        target: crate::event::DistributionTarget,
+        revision: u64,
     },
     /// Evaluate a deployed decision on demand — the standalone EvaluateDecision
     /// API (Zeebe `DecisionEvaluation:EVALUATE`). Resolves the decision, evaluates
@@ -685,6 +754,19 @@ pub enum Command {
             serde(default, skip_serializing_if = "Option::is_none")
         )]
         deadline: Option<u64>,
+        /// The publication came from the synchronous `POST /messages/correlation`
+        /// endpoint (#3454), not `POST /messages/publication`. Changes only
+        /// the per-command authorization: a publication needs `MESSAGE:CREATE`,
+        /// a correlation needs `UPDATE_PROCESS_INSTANCE` on the process of each
+        /// subscription it matches (or `CREATE_PROCESS_INSTANCE` on each
+        /// definition it would start). `false` (and every command serialized
+        /// before the field existed) is a publication; omitted when `false`,
+        /// so a publication serializes byte-identically.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "crate::event::is_false")
+        )]
+        synchronous_correlation: bool,
     },
     /// Broadcast a signal and correlate it to **every** open subscription whose
     /// signal name matches, across all instances. A signal intermediate catch
@@ -717,6 +799,14 @@ pub enum Command {
     /// already-finished `key`s apply as a no-op, so a duplicate proposal
     /// (e.g. across a leader change) never runs a chunk twice.
     ContinueFanout { key: Key },
+    /// Move this partition to the #3455 enforcement-policy stamp and
+    /// snapshot format (#3597): records
+    /// [`crate::Event::EnforcementPolicyFenced`] once, when the partition
+    /// depends on the policy ([`crate::state::State::enforcement_policy_required`])
+    /// and is not fenced yet; otherwise a no-op. Internal: a Raft leader's
+    /// tick proposes it once every voter advertises
+    /// `authz-enforcement-policy-v3`. One-way.
+    FenceEnforcementPolicy,
     /// Evaluate root-level **conditional start events** (#932, Zeebe
     /// `ConditionalEvaluation:EVALUATE`, `POST /v2/conditionals/evaluation`).
     ///
@@ -772,6 +862,17 @@ pub enum Command {
             serde(default, skip_serializing_if = "Option::is_none")
         )]
         start_message_key: Option<Key>,
+        /// The subscribing instance's BPMN process id (#3595), so the message
+        /// partition can authorize a synchronous correlation against it while
+        /// the instance lives on another partition. `None` on a record written
+        /// before #3595 or routed while a peer lacked the capability (the
+        /// check then fails closed to a wildcard grant). Additive
+        /// (`serde(default)`, omitted when `None`).
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        process_id: Option<String>,
     },
     /// Deliver a correlation back to the **instance** partition: advance the token
     /// parked on an `Opening` subscription (the counterpart of a
@@ -1347,6 +1448,22 @@ pub enum Command {
     /// a no-op — lenience can never be cleared, so no replica can strand a
     /// leader-local activation its peers never saw.
     SetLenientCompletion { lenient: bool },
+    /// Set this partition's exporting phase (#3276, Zeebe `pauseExporting` /
+    /// `resumeExporting`): see [`crate::ExportingPhase`]. Proposed through
+    /// every partition's own replicated log, so every replica changes phase at
+    /// the same log index. Idempotent: emits
+    /// [`crate::Event::ExportingPhaseSet`] only when the phase changes. Never
+    /// rejected. Additive brand-new variant.
+    ///
+    /// `revision` (#3427) orders concurrent requests: a partition ignores a
+    /// revision older than the one it last applied (see
+    /// [`crate::engine::exporting_phase::applies`]), so a stale fan-out cannot
+    /// overwrite a newer one. `serde(default)`: an older record decodes at 0.
+    SetExportingPhase {
+        phase: crate::ExportingPhase,
+        #[cfg_attr(feature = "serde", serde(default))]
+        revision: u64,
+    },
     /// Record on the DEPLOYMENT partition (0) that this cluster has crossed
     /// the staged-deployment-install upgrade boundary (#2387). Proposed by
     /// partition 0's leader the first time it stages an install unit, so the
@@ -1604,7 +1721,9 @@ impl Command {
     pub fn carries_enforcement_policy(&self) -> bool {
         match self {
             Command::Identity {
-                command: crate::identity::IdentityCommand::SetEnforcementPolicy(_),
+                command:
+                    crate::identity::IdentityCommand::SetEnforcementPolicy(_)
+                    | crate::identity::IdentityCommand::SetEnforcementPolicyGuarded { .. },
                 ..
             } => true,
             Command::InstallDeployment { events, .. } => {
@@ -1640,6 +1759,118 @@ impl Command {
         }
     }
 
+    /// Whether this command carries ordered configuration distribution
+    /// (#3606): an authoritative cluster-variable / global-listener write
+    /// (partition 0 stamps a revision and records a pending distribution), a
+    /// revisioned distributed copy (applied only when newer), or an
+    /// acknowledgement. A peer predating it applies these differently (or
+    /// cannot decode the acknowledgement), so its replica and digest chain
+    /// would diverge; the transport requires `config-distribution-v1` from
+    /// it. The single derivation.
+    pub fn carries_config_distribution(&self) -> bool {
+        match self {
+            Command::AcknowledgeDistribution { .. }
+            | Command::UpdateClusterVariable { .. }
+            | Command::UpdateGlobalTaskListener { .. } => true,
+            Command::CreateClusterVariable {
+                distributed,
+                revision,
+                ..
+            }
+            | Command::DeleteClusterVariable {
+                distributed,
+                revision,
+                ..
+            }
+            | Command::CreateGlobalTaskListener {
+                distributed,
+                revision,
+                ..
+            }
+            | Command::DeleteGlobalTaskListener {
+                distributed,
+                revision,
+                ..
+            } => !*distributed || *revision != 0,
+            _ => false,
+        }
+    }
+
+    /// Whether this is a configuration lifecycle command (#3733): a
+    /// cluster-variable / global-task-listener create, update or delete —
+    /// authoritative write or distributed copy, revision `0` included — or an
+    /// acknowledgement. The propose batcher marks EVERY such command for the
+    /// ordered semantics once the cluster supports them, so a revision-0 copy
+    /// proposed then cannot bypass the stale-copy check. The single
+    /// eligibility predicate for the mark.
+    pub fn is_config_lifecycle(&self) -> bool {
+        matches!(
+            self,
+            Command::AcknowledgeDistribution { .. }
+                | Command::CreateClusterVariable { .. }
+                | Command::UpdateClusterVariable { .. }
+                | Command::DeleteClusterVariable { .. }
+                | Command::CreateGlobalTaskListener { .. }
+                | Command::UpdateGlobalTaskListener { .. }
+                | Command::DeleteGlobalTaskListener { .. }
+        )
+    }
+
+    /// Whether this is an authoritative configuration write (#3733): a
+    /// non-distributed cluster-variable / global-task-listener create, update
+    /// or delete. Under the ordered semantics it records the pending
+    /// distribution that fans it out; unmarked it would record none, so the
+    /// propose batcher refuses it (retryably) while the cluster cannot run
+    /// the ordered semantics rather than commit a write nothing distributes.
+    pub fn is_authoritative_config_write(&self) -> bool {
+        match self {
+            Command::UpdateClusterVariable { .. } | Command::UpdateGlobalTaskListener { .. } => {
+                true
+            }
+            Command::CreateClusterVariable { distributed, .. }
+            | Command::DeleteClusterVariable { distributed, .. }
+            | Command::CreateGlobalTaskListener { distributed, .. }
+            | Command::DeleteGlobalTaskListener { distributed, .. } => !*distributed,
+            _ => false,
+        }
+    }
+
+    /// Whether this command carries a *distribution* (#3606): a distributed
+    /// cluster-variable / global-listener copy stamped with an authoritative
+    /// revision, or an [`Command::AcknowledgeDistribution`]. A pre-#3606
+    /// binary decodes a revisioned copy by silently dropping the unknown
+    /// `revision` (applying it last-writer-wins) and cannot decode the
+    /// acknowledgement, so the transport stamps such an entry with the
+    /// config-distribution cluster version and an old decoder refuses it on
+    /// log reload. No legacy entry carries either shape, so retained legacy
+    /// logs keep their previous stamp. The single derivation.
+    pub fn carries_distribution_revision(&self) -> bool {
+        match self {
+            Command::AcknowledgeDistribution { .. } => true,
+            Command::CreateClusterVariable {
+                distributed: true,
+                revision,
+                ..
+            }
+            | Command::DeleteClusterVariable {
+                distributed: true,
+                revision,
+                ..
+            }
+            | Command::CreateGlobalTaskListener {
+                distributed: true,
+                revision,
+                ..
+            }
+            | Command::DeleteGlobalTaskListener {
+                distributed: true,
+                revision,
+                ..
+            } => *revision != 0,
+            _ => false,
+        }
+    }
+
     /// Whether this command carries partition 0's identity revisions
     /// (#2803): an identity command that stamps them, or an install whose
     /// records (nested staged ones included) hold a stamped
@@ -1660,6 +1891,38 @@ impl Command {
             }
             _ => false,
         }
+    }
+
+    /// Whether this is a synchronous message correlation (#3454): a
+    /// [`Command::CorrelateMessage`] marked `synchronous_correlation`, whose
+    /// authorization a release without the flag would read as a plain
+    /// publication. The Raft layer stamps such an entry with its own cluster
+    /// version so an older binary refuses it on log reload.
+    pub fn carries_synchronous_correlation(&self) -> bool {
+        matches!(
+            self,
+            Command::CorrelateMessage {
+                synchronous_correlation: true,
+                ..
+            }
+        )
+    }
+
+    /// Whether this is an [`Command::OpenMessageSubscription`] carrying the
+    /// subscribing process id (#3595, #3927), which a release without
+    /// `subscription-process-id-v1` would drop on decode. The Raft batcher
+    /// sets the entry's `subscription_process_id` bit only when every member
+    /// advertises `subscription-process-id-envelope-v1`, and the transport's
+    /// `required_features_for` keeps such an entry from replicating to a peer
+    /// without that capability.
+    pub fn carries_subscription_process_id(&self) -> bool {
+        matches!(
+            self,
+            Command::OpenMessageSubscription {
+                process_id: Some(_),
+                ..
+            }
+        )
     }
 
     /// Whether this command carries a process definition holding an
@@ -1705,6 +1968,7 @@ impl Command {
                 kind,
                 delivery_key,
                 start_message_key,
+                process_id,
             } => Some(Command::OpenMessageSubscription {
                 subscription_key: *subscription_key,
                 instance_key: *instance_key,
@@ -1715,6 +1979,7 @@ impl Command {
                 kind: kind.clone(),
                 delivery_key: *delivery_key,
                 start_message_key: *start_message_key,
+                process_id: process_id.clone(),
             }),
             _ => None,
         }
@@ -1785,6 +2050,29 @@ impl Command {
                 | Command::ReleaseResourceDeletionFenceThrough { .. }
                 | Command::AckResourceDeletionRelease { .. }
                 | Command::FinalizeResourceDeletion { .. }
+                | Command::CompleteDeferredHistoryCleanup { .. }
+                // #3277: a distributed delete copy that finds its record
+                // already gone applies eventlessly; it restates the original
+                // fan-out delete, which may still be awaiting fsync.
+                | Command::DeleteGlobalTaskListener {
+                    distributed: true,
+                    ..
+                }
+                | Command::DeleteClusterVariable {
+                    distributed: true,
+                    ..
+                }
+                // PR #3702 review: a stale/equal distributed CREATE copy is
+                // a no-op too, restating a fan-out write that may still be
+                // awaiting fsync — so every distributed copy family waits.
+                | Command::CreateGlobalTaskListener {
+                    distributed: true,
+                    ..
+                }
+                | Command::CreateClusterVariable {
+                    distributed: true,
+                    ..
+                }
         ) || self.routed_delivery_key().is_some()
     }
 
@@ -1804,6 +2092,10 @@ impl Command {
             Command::CorrelateMessageSubscription { .. }
                 | Command::DispatchStartInstance { .. }
                 | Command::CreateClusterVariable {
+                    distributed: true,
+                    ..
+                }
+                | Command::CreateGlobalTaskListener {
                     distributed: true,
                     ..
                 }
@@ -1875,7 +2167,8 @@ impl Command {
             Command::DeployDecisionRequirements(_)
             | Command::DeployForms(_)
             | Command::DeployGenericResources(_)
-            | Command::EvaluateConditionalStartEvents { .. } => {}
+            | Command::EvaluateConditionalStartEvents { .. }
+            | Command::FenceEnforcementPolicy => {}
             Command::DeleteDecisionInstance {
                 instance_key,
                 decision_evaluation_key,
@@ -1963,6 +2256,9 @@ impl Command {
             Command::FinalizeResourceDeletion { resource_key } => {
                 h.key(*resource_key);
             }
+            Command::CompleteDeferredHistoryCleanup { resource_key } => {
+                h.key(*resource_key);
+            }
             Command::CreateClusterVariable {
                 tenant_id, name, ..
             }
@@ -1974,6 +2270,19 @@ impl Command {
             } => {
                 h.str(tenant_id.as_deref().unwrap_or(""));
                 h.str(name);
+            }
+            Command::CreateGlobalTaskListener { listener, .. }
+            | Command::UpdateGlobalTaskListener { listener } => h.str(&listener.id),
+            Command::DeleteGlobalTaskListener { id, .. } => h.str(id),
+            Command::AcknowledgeDistribution { target, revision } => {
+                match target {
+                    crate::event::DistributionTarget::ClusterVariable { tenant_id, name } => {
+                        h.str(tenant_id.as_deref().unwrap_or(""));
+                        h.str(name);
+                    }
+                    crate::event::DistributionTarget::GlobalTaskListener { id } => h.str(id),
+                }
+                h.key(*revision);
             }
             Command::EvaluateDecision { decision, .. } => match decision {
                 DecisionReference::Id(id) => h.str(id),
@@ -2186,6 +2495,17 @@ impl Command {
             | Command::QuarantineOffheapOrphan { instance_key, .. }
             | Command::QuarantineColdOrphan { instance_key } => h.key(*instance_key),
             Command::SetLenientCompletion { lenient } => h.str(if *lenient { "1" } else { "0" }),
+            Command::SetExportingPhase { phase, revision } => {
+                h.str(match phase {
+                    crate::ExportingPhase::Exporting => "exporting",
+                    crate::ExportingPhase::Paused => "paused",
+                    crate::ExportingPhase::SoftPaused => "soft_paused",
+                });
+                // Revision 0 (legacy) keeps its pre-#3427 hash.
+                if *revision != 0 {
+                    h.key(*revision);
+                }
+            }
             Command::ActivateDeploymentInstallStaging {} => {}
             Command::RecoverStrandedCompletions {
                 instance_keys,
@@ -2295,9 +2615,14 @@ impl Command {
             }
             Command::AckResourceDeletionRelease { .. } => "ack_resource_deletion_release",
             Command::FinalizeResourceDeletion { .. } => "finalize_resource_deletion",
+            Command::CompleteDeferredHistoryCleanup { .. } => "complete_deferred_history_cleanup",
             Command::CreateClusterVariable { .. } => "create_cluster_variable",
             Command::UpdateClusterVariable { .. } => "update_cluster_variable",
             Command::DeleteClusterVariable { .. } => "delete_cluster_variable",
+            Command::CreateGlobalTaskListener { .. } => "create_global_task_listener",
+            Command::UpdateGlobalTaskListener { .. } => "update_global_task_listener",
+            Command::DeleteGlobalTaskListener { .. } => "delete_global_task_listener",
+            Command::AcknowledgeDistribution { .. } => "acknowledge_distribution",
             Command::EvaluateDecision { .. } => "evaluate_decision",
             Command::CreateInstance { .. } => "create_instance",
             Command::CompleteJob { .. } => Command::COMPLETE_JOB_KIND,
@@ -2320,6 +2645,7 @@ impl Command {
             Command::CorrelateMessage { .. } => "correlate_message",
             Command::BroadcastSignal { .. } => "broadcast_signal",
             Command::ContinueFanout { .. } => "continue_fanout",
+            Command::FenceEnforcementPolicy => "fence_enforcement_policy",
             Command::EvaluateConditionalStartEvents { .. } => "evaluate_conditional_start_events",
             Command::OpenMessageSubscription { .. } => "open_message_subscription",
             Command::CorrelateMessageSubscription { .. } => "correlate_message_subscription",
@@ -2349,6 +2675,7 @@ impl Command {
             Command::QuarantineOffheapOrphan { .. } => "quarantine_offheap_orphan",
             Command::QuarantineColdOrphan { .. } => "quarantine_cold_orphan",
             Command::SetLenientCompletion { .. } => "set_lenient_completion",
+            Command::SetExportingPhase { .. } => "set_exporting_phase",
             Command::ActivateDeploymentInstallStaging {} => "activate_deployment_install_staging",
             Command::RecoverStrandedCompletions { .. } => "recover_stranded_completions",
         }
@@ -2439,7 +2766,12 @@ impl Command {
             | Command::ReleaseResourceDeletionFenceThrough { .. }
             | Command::AckResourceDeletionRelease { .. }
             | Command::FinalizeResourceDeletion { .. }
+            | Command::CompleteDeferredHistoryCleanup { .. }
             | Command::DeleteClusterVariable { .. }
+            | Command::CreateGlobalTaskListener { .. }
+            | Command::UpdateGlobalTaskListener { .. }
+            | Command::DeleteGlobalTaskListener { .. }
+            | Command::AcknowledgeDistribution { .. }
             | Command::AssignUserTask { .. }
             | Command::UnassignUserTask { .. }
             | Command::UpdateUserTask { .. }
@@ -2474,9 +2806,11 @@ impl Command {
             | Command::QuarantineOffheapOrphan { .. }
             | Command::QuarantineColdOrphan { .. }
             | Command::SetLenientCompletion { .. }
+            | Command::SetExportingPhase { .. }
             | Command::ActivateDeploymentInstallStaging { .. }
             | Command::RecoverStrandedCompletions { .. }
-            | Command::ContinueFanout { .. } => {}
+            | Command::ContinueFanout { .. }
+            | Command::FenceEnforcementPolicy => {}
         }
     }
 
@@ -2630,6 +2964,13 @@ impl Command {
             Command::DeleteClusterVariable {
                 tenant_id, name, ..
             } => tenant_id.as_ref().map_or(0, |t| t.len() as u64) + name.len() as u64,
+            Command::CreateGlobalTaskListener { listener, .. }
+            | Command::UpdateGlobalTaskListener { listener } => {
+                listener.id.len() as u64
+                    + listener.job_type.len() as u64
+                    + listener.event_types.len() as u64
+            }
+            Command::DeleteGlobalTaskListener { id, .. } => id.len() as u64,
             // An initialization carries the whole initial config (#2701).
             Command::Identity {
                 command: crate::identity::IdentityCommand::Initialize(init),
@@ -3058,6 +3399,7 @@ impl Command {
         correlation_key: impl Into<String>,
     ) -> Self {
         Command::CorrelateMessage {
+            synchronous_correlation: false,
             message_name: message_name.into(),
             correlation_key: correlation_key.into(),
             variables: BTreeMap::new(),
@@ -3077,6 +3419,7 @@ impl Command {
         variables: BTreeMap<String, Value>,
     ) -> Self {
         Command::CorrelateMessage {
+            synchronous_correlation: false,
             message_name: message_name.into(),
             correlation_key: correlation_key.into(),
             variables,
@@ -3269,6 +3612,7 @@ mod kind_tests {
                 kind: crate::cluster_vars::ClusterVariableKind::default(),
                 metadata: meta.clone(),
                 distributed,
+                revision: 0,
             };
             assert!(
                 c.approx_bytes() >= 62_000,
@@ -3286,6 +3630,7 @@ mod kind_tests {
             tenant_id: tenant,
             name,
             distributed: false,
+            revision: 0,
         };
         assert!(d.approx_bytes() >= 2_000);
     }

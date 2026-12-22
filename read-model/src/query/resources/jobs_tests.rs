@@ -1,0 +1,452 @@
+//! `jobs` declarations: every declared filter is index-served, and the layer
+//! matches the in-memory reference for every operator, sort and page.
+
+use std::collections::BTreeMap;
+
+use rusqlite::Connection;
+
+use super::*;
+use crate::ReadStore;
+use crate::query::testing::{
+    differential_walk, explain_spec, plan_scans, plan_uses_index, spec_matches,
+};
+use crate::query::{PageDirection, Predicate, QuerySpec, Sort, Value, compile};
+
+const STATES: [JobState; 6] = [
+    JobState::Created,
+    JobState::Activated,
+    JobState::Failed,
+    JobState::Errored,
+    JobState::Completed,
+    JobState::Canceled,
+];
+
+/// Deterministic jobs: keys straddle the signed boundary (unsigned order),
+/// texts repeat so ties exercise the key tiebreak.
+fn seed(c: &Connection) -> rusqlite::Result<()> {
+    let texts = ["a", "ab", "B", "", "ä", "a*b"];
+    let mut s: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next = || {
+        s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (s >> 33) as usize
+    };
+    for i in 0..48i64 {
+        let key = if i % 7 == 0 { -1 - i } else { i * 3 + 1 };
+        c.execute(
+            "INSERT INTO jobs (key, instance_key, element_instance_key, element_id, \
+             job_type, state, retries, process_definition_id, process_definition_key, \
+             created_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 3, ?7, ?8, ?9)",
+            rusqlite::params![
+                key,
+                (next() % 5) as i64 + 100,
+                if i % 11 == 0 {
+                    -5
+                } else {
+                    (next() % 6) as i64 + 200
+                },
+                texts[next() % texts.len()],
+                texts[next() % texts.len()],
+                state_code(STATES[next() % STATES.len()]),
+                texts[next() % texts.len()],
+                ["7", "8", "07"][next() % 3],
+                // Negative timestamps (a corrupt row) read clamped to 0: the SQL
+                // order must agree with that clamp, ties included.
+                (next() % 4) as i64 * 1000 - 1000,
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+fn value_of(j: &JobRow, field: &str) -> Value {
+    let t = |s: &str| Value::Text(s.to_owned());
+    match field {
+        "jobKey" => Value::Int(j.key as i64),
+        "processInstanceKey" => Value::Int(j.instance_key as i64),
+        "elementInstanceKey" => Value::Int(j.element_instance_key as i64),
+        "processDefinitionKey" => t(&j.process_definition_key),
+        "type" => t(&j.job_type),
+        "elementId" => t(&j.element_id),
+        "processDefinitionId" => t(&j.process_definition_id),
+        "state" => Value::Int(state_code(j.state)),
+        "creationTime" => Value::Int(j.created_at_ms as i64),
+        other => panic!("undeclared field {other}"),
+    }
+}
+
+fn samples(field: &FieldDecl) -> Vec<Value> {
+    let t = |s: &str| Value::Text(s.to_owned());
+    match field.ty {
+        ColumnType::Text => vec![t("a"), t("B"), t(""), t("07"), t("7")],
+        ColumnType::Key => vec![
+            Value::Int(101),
+            Value::Int(-5),
+            Value::Int(4),
+            Value::Int(-8),
+        ],
+        ColumnType::Integer => vec![Value::Int(0), Value::Int(4), Value::Int(1)],
+    }
+}
+
+fn all_rows(c: &Connection) -> Vec<JobRow> {
+    let mut st = c
+        .prepare(&format!("SELECT {} FROM jobs", crate::store::JOB_COLS))
+        .unwrap();
+    st.query_map([], crate::store::map_job)
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+}
+
+fn walk(c: &Connection, rows: &[JobRow], spec: &QuerySpec) {
+    let by_key: BTreeMap<i64, u64> = rows.iter().map(|r| (r.key as i64, r.key)).collect();
+    let sort = spec.sort.as_ref().map_or("jobKey", |s| s.field.as_str());
+    differential_walk(
+        c,
+        &JOBS,
+        spec,
+        rows,
+        |r| r.key as i64,
+        |r| value_of(r, sort),
+        |r| spec_matches(&JOBS, r, &spec.predicates, value_of),
+        |conn: &Connection, k, preds: &[Predicate]| {
+            // The production residual reads the row through `job_on`.
+            let row = job_on(conn, k)?;
+            assert_eq!(row.as_ref().map(|r| r.key), by_key.get(&k).copied());
+            Ok(row.is_some_and(|r| spec_matches(&JOBS, &r, preds, value_of)))
+        },
+    )
+    .unwrap_or_else(|e| panic!("{spec:?}: {e}"));
+}
+
+#[test]
+fn every_declared_operator_and_sort_matches_the_reference() {
+    let store = ReadStore::open(None).unwrap();
+    store
+        .with_read_conn(|c| {
+            seed(c)?;
+            let rows = all_rows(c);
+            let mut sorts: Vec<Option<Sort>> = vec![None];
+            for f in JOBS.fields.iter().filter(|f| f.sortable) {
+                for descending in [false, true] {
+                    sorts.push(Some(Sort {
+                        field: f.name.to_owned(),
+                        descending,
+                    }));
+                }
+            }
+            for f in JOBS.fields {
+                let vals = samples(f);
+                for &op in f.ops {
+                    let values = match op {
+                        Op::In | Op::NotIn => vals.clone(),
+                        _ => vals[..1].to_vec(),
+                    };
+                    for sort in &sorts {
+                        for limit in [1, 4, 50] {
+                            let spec = QuerySpec {
+                                predicates: vec![Predicate {
+                                    field: f.name.to_owned(),
+                                    op,
+                                    values: values.clone(),
+                                }],
+                                sort: sort.clone(),
+                                cursor: None,
+                                direction: PageDirection::After,
+                                limit,
+                            };
+                            walk(c, &rows, &spec);
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// Every declared filter seeks an index for its selective operators (`=`,
+/// `IN`): no SCAN of `jobs`.
+#[test]
+fn every_declared_filter_uses_an_index() {
+    let store = ReadStore::open(None).unwrap();
+    store
+        .with_read_conn(|c| {
+            seed(c)?;
+            for f in JOBS.fields.iter().filter(|f| !f.ops.is_empty()) {
+                for op in [Op::Eq, Op::In] {
+                    let v = samples(f);
+                    let spec = QuerySpec {
+                        predicates: vec![Predicate {
+                            field: f.name.to_owned(),
+                            op,
+                            values: if op == Op::In { v } else { v[..1].to_vec() },
+                        }],
+                        sort: None,
+                        cursor: None,
+                        direction: PageDirection::After,
+                        limit: 50,
+                    };
+                    let plan = explain_spec(c, &JOBS, &spec)?;
+                    assert!(!plan_scans(&plan, "jobs"), "{} {op:?}: {plan:?}", f.name);
+                    let served = INDEXES
+                        .iter()
+                        .map(|i| i.name)
+                        .chain(["idx_jobs_instance", "idx_jobs_open"])
+                        .any(|i| plan_uses_index(&plan, i))
+                        || plan.iter().any(|l| l.contains("INTEGER PRIMARY KEY"));
+                    assert!(served, "{} {op:?}: {plan:?}", f.name);
+                    if op == Op::Eq {
+                        assert!(
+                            !plan.iter().any(|l| l.contains("TEMP B-TREE")),
+                            "{} = sorts in a temp B-tree: {plan:?}",
+                            f.name
+                        );
+                    }
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// Each sortable field's sort walks an index in page order: no temp B-tree,
+/// so a page reads `limit + 1` index entries, not every row.
+#[test]
+fn every_sortable_field_is_index_ordered() {
+    let store = ReadStore::open(None).unwrap();
+    store
+        .with_read_conn(|c| {
+            seed(c)?;
+            for f in JOBS.fields.iter().filter(|f| f.sortable) {
+                let spec = QuerySpec {
+                    predicates: vec![],
+                    sort: Some(Sort {
+                        field: f.name.to_owned(),
+                        descending: false,
+                    }),
+                    cursor: None,
+                    direction: PageDirection::After,
+                    limit: 50,
+                };
+                let plan = explain_spec(c, &JOBS, &spec)?;
+                assert!(!plan_scans(&plan, "jobs"), "{}: {plan:?}", f.name);
+                assert!(
+                    !plan.iter().any(|l| l.contains("TEMP B-TREE")),
+                    "{} sorts in a temp B-tree: {plan:?}",
+                    f.name
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn every_job_state_has_a_distinct_code() {
+    let mut codes: Vec<i64> = STATES.iter().map(|s| state_code(*s)).collect();
+    codes.sort_unstable();
+    codes.dedup();
+    assert_eq!(codes.len(), STATES.len());
+}
+
+/// `jobs_on` reads every requested row, in request order, when the keys span
+/// several `PUSHDOWN_MAX_IN` chunks (a page above the bind/IN limit must
+/// neither fail nor widen to the whole table).
+#[test]
+fn jobs_on_reads_every_key_across_the_chunk_boundary() {
+    let store = ReadStore::open(None).unwrap();
+    let n = crate::PUSHDOWN_MAX_IN as i64 * 2 + 1;
+    store
+        .with_read_conn(|c| {
+            for key in 1..=n + 10 {
+                c.execute(
+                    "INSERT INTO jobs (key, instance_key, element_instance_key, element_id, \
+                     job_type, state, retries, process_definition_id, process_definition_key, \
+                     created_at_ms) VALUES (?1, 1, 2, 'e', 't', 0, 3, 'p', '7', 0)",
+                    [key],
+                )?;
+            }
+            // Descending, with one absent key: order follows the request.
+            let mut keys: Vec<i64> = (1..=n).rev().collect();
+            keys.insert(3, n + 1_000);
+            let rows = jobs_on(c, &keys)?;
+            let got: Vec<i64> = rows.iter().map(|r| r.key as i64).collect();
+            let want: Vec<i64> = (1..=n).rev().collect();
+            assert_eq!(got, want);
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// Seeds `completed` completed `probe` jobs and a fixed set of open jobs
+/// (3 `probe`, 2 `other`), keys interleaved so the open rows are spread
+/// through the key order, as on a long-lived node.
+fn seed_history(c: &Connection, completed: i64) -> rusqlite::Result<()> {
+    let ins = |key: i64, ty: &str, state: JobState| {
+        c.execute(
+            "INSERT INTO jobs (key, instance_key, element_instance_key, element_id, \
+             job_type, state, retries, process_definition_id, process_definition_key, \
+             created_at_ms) VALUES (?1, 1, 2, 'e', ?2, ?3, 3, 'p', '7', 0)",
+            rusqlite::params![key, ty, state_code(state)],
+        )
+    };
+    for i in 0..completed {
+        ins(i * 2 + 1, "probe", JobState::Completed)?;
+    }
+    for (i, (ty, st)) in [
+        ("probe", JobState::Created),
+        ("probe", JobState::Activated),
+        ("probe", JobState::Created),
+        ("other", JobState::Created),
+        ("other", JobState::Activated),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let at = completed / 5 * i as i64;
+        ins(at * 2 + 2, ty, st)?;
+    }
+    Ok(())
+}
+
+/// The open-state searches nano-workforce issues (#3978): `state IN
+/// (CREATED, ACTIVATED)`, alone and with a `type`.
+fn open_specs() -> Vec<QuerySpec> {
+    let open = vec![
+        Value::Int(state_code(JobState::Created)),
+        Value::Int(state_code(JobState::Activated)),
+    ];
+    let state = Predicate {
+        field: "state".to_owned(),
+        op: Op::In,
+        values: open,
+    };
+    let ty = Predicate {
+        field: "type".to_owned(),
+        op: Op::Eq,
+        values: vec![Value::Text("probe".to_owned())],
+    };
+    [vec![state.clone()], vec![ty, state]]
+        .into_iter()
+        .map(|predicates| QuerySpec {
+            predicates,
+            sort: None,
+            cursor: None,
+            direction: PageDirection::After,
+            limit: 50,
+        })
+        .collect()
+}
+
+/// SQLite VM steps to run `spec`'s phase-1 query to completion.
+fn vm_steps(c: &Connection, spec: &QuerySpec) -> i32 {
+    let q = compile(&JOBS, spec, None, spec.limit + 1).unwrap();
+    let mut stmt = c.prepare(&q.sql).unwrap();
+    let mut rows = stmt
+        .query(rusqlite::params_from_iter(q.params.iter()))
+        .unwrap();
+    while rows.next().unwrap().is_some() {}
+    drop(rows);
+    stmt.get_status(rusqlite::StatementStatus::VmStep)
+}
+
+/// #3978: an open-state search (alone or with a `type`) costs O(open jobs),
+/// not O(every job ever completed). On a node with 1.26M completed jobs and
+/// ~120 open ones it walked the whole key-order (or type) index: 28 s/call.
+/// The cost must not grow with completed history.
+#[test]
+fn open_job_searches_do_not_scale_with_completed_history() {
+    for spec in open_specs() {
+        let steps = |completed| {
+            let store = ReadStore::open(None).unwrap();
+            store
+                .with_read_conn(|c| {
+                    seed_history(c, completed)?;
+                    Ok(vm_steps(c, &spec))
+                })
+                .unwrap()
+        };
+        let (small, large) = (steps(2_000), steps(8_000));
+        assert!(
+            large <= small + small / 10,
+            "{:?}: {small} VM steps at 2k completed jobs, {large} at 8k",
+            spec.predicates
+        );
+    }
+}
+
+/// #3978: the open-state searches read through an open-jobs partial index.
+#[test]
+fn open_job_searches_use_an_open_partial_index() {
+    let store = ReadStore::open(None).unwrap();
+    store
+        .with_read_conn(|c| {
+            seed_history(c, 200)?;
+            for spec in open_specs() {
+                let plan = explain_spec(c, &JOBS, &spec)?;
+                let open = INDEXES
+                    .iter()
+                    .filter(|i| i.where_clause.is_some())
+                    .any(|i| plan_uses_index(&plan, i.name));
+                assert!(open, "{:?}: {plan:?}", spec.predicates);
+                assert!(
+                    !plan.iter().any(|l| l.contains("TEMP B-TREE")),
+                    "{:?} sorts in a temp B-tree: {plan:?}",
+                    spec.predicates
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// The open partial indexes' predicate is exactly the guard's literal term,
+/// so the planner can match them (a drifted string silently disables them).
+#[test]
+fn open_partial_indexes_match_the_open_guard() {
+    let column = JOBS.field(OPEN_GUARD.field).unwrap().column;
+    assert_eq!(OPEN_WHERE, OPEN_GUARD.sql(column));
+    let partial: Vec<_> = INDEXES
+        .iter()
+        .filter(|i| i.where_clause.is_some())
+        .collect();
+    assert!(!partial.is_empty());
+    for i in partial {
+        assert_eq!(i.where_clause, Some(OPEN_WHERE), "{}", i.name);
+    }
+}
+
+/// The open guard is emitted only when the bound values imply it: `=`/`IN`
+/// over open codes only. A mixed set, a negation or another field never
+/// gains it (it would wrongly narrow the result).
+#[test]
+fn the_open_guard_is_emitted_only_when_implied() {
+    let sql = |field: &str, op: Op, values: Vec<Value>| {
+        let spec = QuerySpec {
+            predicates: vec![Predicate {
+                field: field.to_owned(),
+                op,
+                values,
+            }],
+            sort: None,
+            cursor: None,
+            direction: PageDirection::After,
+            limit: 10,
+        };
+        compile(&JOBS, &spec, None, 11).unwrap().sql
+    };
+    let code = |s| Value::Int(state_code(s));
+    let (created, activated, completed) = (
+        code(JobState::Created),
+        code(JobState::Activated),
+        code(JobState::Completed),
+    );
+    assert!(sql("state", Op::In, vec![created.clone(), activated.clone()]).contains(OPEN_WHERE));
+    assert!(sql("state", Op::Eq, vec![activated.clone()]).contains(OPEN_WHERE));
+    assert!(!sql("state", Op::In, vec![created.clone(), completed.clone()]).contains(OPEN_WHERE));
+    assert!(!sql("state", Op::Eq, vec![completed]).contains(OPEN_WHERE));
+    assert!(!sql("state", Op::Neq, vec![created.clone()]).contains(OPEN_WHERE));
+    assert!(!sql("state", Op::NotIn, vec![created, activated]).contains(OPEN_WHERE));
+    assert!(!sql("type", Op::Eq, vec![Value::Text("0".to_owned())]).contains(OPEN_WHERE));
+}

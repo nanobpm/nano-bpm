@@ -1594,6 +1594,31 @@ impl Engine {
                 })
                 .map(|inc| inc.element_instance_key),
         );
+        // An interrupting timer boundary deferred behind `canceling` task
+        // listeners (#3464) disarmed its element and everything nested in it:
+        // a trigger the migration newly adds there must stay unarmed too, or
+        // it could fire mid-chain and interrupt synchronously, discarding the
+        // deferred boundary's resumption.
+        for task in self.state.user_tasks.values() {
+            let Some(deferral) = task
+                .pending
+                .as_ref()
+                .and_then(|p| p.interrupting_boundary.as_ref())
+            else {
+                continue;
+            };
+            for &host in hosts.keys() {
+                if host == deferral.element_instance_key
+                    || self.is_ancestor_element_instance(
+                        task.instance_key,
+                        deferral.element_instance_key,
+                        host,
+                    )
+                {
+                    blocked.insert(host);
+                }
+            }
+        }
         blocked
     }
 }

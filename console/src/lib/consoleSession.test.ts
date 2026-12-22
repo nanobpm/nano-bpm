@@ -1,10 +1,13 @@
 import { afterEach, describe, it, mock } from "node:test";
 import assert from "node:assert/strict";
 import {
+  checkSessionOnFrameLoad,
   consoleFetch,
   fetchCurrentUser,
   fetchLoginConfig,
   initConsoleSession,
+  loadConsoleSession,
+  loadLoginConfig,
   loginUrl,
   logout,
   redirectToLoginOn401,
@@ -14,7 +17,12 @@ import {
 } from "./consoleSession";
 
 const json = (status: number, body: unknown) =>
-  Promise.resolve(new Response(JSON.stringify(body), { status }));
+  Promise.resolve(
+    new Response(JSON.stringify(body), {
+      status,
+      headers: { "content-type": "application/json" },
+    }),
+  );
 
 const loc = (pathname = "/console/instances", search = "?x=1") => ({
   pathname,
@@ -27,7 +35,10 @@ afterEach(() => resetConsoleSessionForTests());
 
 describe("console session (#2706)", () => {
   it("is off when the gateway has no login routes", async () => {
-    assert.equal(await fetchLoginConfig(() => json(404, {})), null);
+    assert.equal(
+      await fetchLoginConfig(() => json(200, { loginEnabled: false })),
+      null,
+    );
     assert.equal(
       await fetchLoginConfig(() => Promise.reject(new Error("x"))),
       null,
@@ -78,6 +89,117 @@ describe("console session (#2706)", () => {
     await initConsoleSession(fetcher);
     assert.equal(fetcher.mock.callCount(), 1, "memoized");
     assert.equal(redirectToLoginOn401(401, loc()), true);
+  });
+
+  it("does not memoize a transient config failure", async () => {
+    let n = 0;
+    const fetcher = mock.fn(() => {
+      n += 1;
+      return n === 1
+        ? json(503, {})
+        : json(200, {
+            loginEnabled: true,
+            basic: true,
+            oidc: null,
+            appOrigin: "https://apps.example.com",
+          });
+    });
+    await assert.rejects(loadConsoleSession(fetcher));
+    const cfg = await loadConsoleSession(fetcher);
+    assert.equal(cfg?.appOrigin, "https://apps.example.com");
+    assert.equal(fetcher.mock.callCount(), 2, "retried after the failure");
+  });
+
+  it("retries a rate-limited config read instead of caching login-off", async () => {
+    let n = 0;
+    const fetcher = mock.fn(() => {
+      n += 1;
+      return n === 1
+        ? json(429, {})
+        : json(200, {
+            loginEnabled: true,
+            basic: true,
+            oidc: null,
+            appOrigin: "https://apps.example.com",
+          });
+    });
+    await assert.rejects(loadConsoleSession(fetcher));
+    const cfg = await loadConsoleSession(fetcher);
+    assert.equal(cfg?.appOrigin, "https://apps.example.com");
+  });
+
+  it("retries an HTML page (a proxy's maintenance page) instead of caching login-off", async () => {
+    let n = 0;
+    const fetcher = mock.fn(() => {
+      n += 1;
+      return n === 1
+        ? Promise.resolve(
+            new Response("<!doctype html><html></html>", {
+              status: 200,
+              headers: { "content-type": "text/html; charset=utf-8" },
+            }),
+          )
+        : json(200, {
+            loginEnabled: true,
+            basic: true,
+            oidc: null,
+            appOrigin: "https://apps.example.com",
+          });
+    });
+    await assert.rejects(loadConsoleSession(fetcher));
+    const cfg = await loadConsoleSession(fetcher);
+    assert.equal(cfg?.appOrigin, "https://apps.example.com");
+  });
+
+  it("retries a JSON body without a boolean loginEnabled", async () => {
+    for (const bad of [{}, { loginEnabled: "yes" }, null]) {
+      resetConsoleSessionForTests();
+      let n = 0;
+      const fetcher = mock.fn(() => {
+        n += 1;
+        return n === 1
+          ? json(200, bad)
+          : json(200, {
+              loginEnabled: true,
+              basic: true,
+              oidc: null,
+              appOrigin: "https://apps.example.com",
+            });
+      });
+      await assert.rejects(loadConsoleSession(fetcher), JSON.stringify(bad));
+      const cfg = await loadConsoleSession(fetcher);
+      assert.equal(cfg?.appOrigin, "https://apps.example.com");
+    }
+    assert.equal(
+      await loadLoginConfig(() => json(200, { loginEnabled: false })),
+      null,
+    );
+    // #2854: a 404 (e.g. a proxy in front of the gateway) is a failed read the
+    // caller retries, never "login disabled"; the gateway says so explicitly.
+    await assert.rejects(
+      loadLoginConfig(() => json(404, {})),
+      /HTTP 404/,
+    );
+  });
+
+  it("a config read that stalls (headers sent, body never ends) times out", async () => {
+    const stalled = () =>
+      Promise.resolve(
+        new Response(new ReadableStream({ start() {} }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    await assert.rejects(loadLoginConfig(stalled, 20), /timed out/);
+    const hung = () => new Promise<Response>(() => {});
+    await assert.rejects(loadLoginConfig(hung, 20), /timed out/);
+  });
+
+  it("init resolves null on a network error", async () => {
+    assert.equal(
+      await initConsoleSession(() => Promise.reject(new Error("offline"))),
+      null,
+    );
   });
 
   it("init leaves the redirect off without console login", async () => {
@@ -200,5 +322,40 @@ describe("expired console session (#2706)", () => {
     } finally {
       g.window = savedWindow;
     }
+  });
+});
+
+describe("embedded app frame with an expired session (#3482)", () => {
+  it("a 401 session check sends the top window to sign-in", async () => {
+    setLoginEnabled(true);
+    const l = loc("/console/app-view/acme", "");
+    const fetcher = mock.fn((_u: string, _i?: RequestInit) =>
+      Promise.resolve(new Response(null, { status: 401 })),
+    );
+    assert.equal(await checkSessionOnFrameLoad(fetcher, l), true);
+    assert.equal(fetcher.mock.calls[0].arguments[0], "/console/auth/session");
+    assert.deepEqual(l.assign.mock.calls.at(-1)?.arguments, [
+      "/console/auth/login?return=%2Fconsole%2Fapp-view%2Facme",
+    ]);
+  });
+
+  it("a live session, an outage or login off leaves the page alone", async () => {
+    const l = loc("/console/app-view/acme", "");
+    setLoginEnabled(true);
+    assert.equal(
+      await checkSessionOnFrameLoad(() => json(200, { username: "u" }), l),
+      false,
+    );
+    assert.equal(
+      await checkSessionOnFrameLoad(() => Promise.reject(new Error("x")), l),
+      false,
+    );
+    setLoginEnabled(false);
+    const fetcher = mock.fn(() =>
+      Promise.resolve(new Response(null, { status: 401 })),
+    );
+    assert.equal(await checkSessionOnFrameLoad(fetcher, l), false);
+    assert.equal(fetcher.mock.callCount(), 0);
+    assert.equal(l.assign.mock.callCount(), 0);
   });
 });

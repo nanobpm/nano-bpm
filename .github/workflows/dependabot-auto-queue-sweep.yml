@@ -12,6 +12,13 @@
 # crons by 15h+ (02:17Z nightlies start ~17:40Z) and dropped every hourly slot,
 # so the sweep also runs on every push to main (each merge lands one). The
 # shared concurrency group in the called job collapses bursts of pushes.
+# Root cause (#3185): scheduler load shedding, not config. Once the cron sat in
+# a workflow without `workflow_run`, `--event schedule` runs did appear
+# (2026-12-18 06:40Z, 13:56Z, 18:58Z, 22:50Z; 2026-12-19 02:15Z), ~1 run every
+# 3-7h for 24 hourly slots, and every other cron here is equally late. GitHub
+# documents that schedule events may be delayed or dropped under load, so the
+# push trigger stays as the delivery guarantee and the cron as a best-effort
+# backstop.
 # scripts/schedule-liveness.mjs (run daily by
 # workflow-startup-guard.yml) fails when any scheduled workflow stops firing.
 

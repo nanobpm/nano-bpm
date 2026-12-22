@@ -264,6 +264,12 @@ pub fn build_public_tls(
 ) -> Result<Option<Arc<nano_server_net::public_tls::ServerConfigTls>>, ConfigError> {
     use nano_server_net::public_tls;
     let section = public_tls::effective(&file.server.tls, public_tls::from_lookup(env))?;
+    nano_server_net::security::client_cert::require_client_ca(
+        file.security
+            .provider_order()
+            .contains(&nano_server_net::security::config::ProviderName::ClientCert),
+        section.client_ca.is_some(),
+    )?;
     public_tls::server_config(&section, files)
 }
 
@@ -286,6 +292,19 @@ mod tests {
         assert!(matches!(cert_only, Err(ConfigError::Invalid(_))));
         let file = parse("[server.tls]\nkey = \"/k.pem\"\n").unwrap();
         assert!(build_public_tls(&file, |_| None, &files).is_err());
+    }
+
+    /// #2630: listing `client-cert` without a client CA refuses startup (it
+    /// could never admit anyone).
+    #[test]
+    fn client_cert_provider_needs_a_client_ca() {
+        let files = WatchedFileFactory::default();
+        let file = parse("[security]\nproviders = [\"client-cert\"]\n").unwrap();
+        let err = build_public_tls(&file, |_| None, &files).unwrap_err();
+        assert!(
+            matches!(&err, ConfigError::Invalid(m) if m.contains("client-ca")),
+            "{err:?}"
+        );
     }
 
     const TOKEN: &str = "0123456789abcdef0123456789abcdef";

@@ -2074,6 +2074,23 @@ async fn nested_call_activity_chain_surfaces_parent_and_root_keys() {
         "filtering wait states by the top-level root includes the leaf's job"
     );
 
+    // The wait-states route records its per-route metrics (#3830): one more
+    // search adds a query, at least its returned rows, and the rows it read.
+    let route = "searchElementInstanceWaitStates";
+    let (scanned_before, returned_before, queries_before) =
+        crate::metrics::search_query_totals(route);
+    let once = wait_states_until(&server, None, 1).await;
+    let (scanned_after, returned_after, queries_after) = crate::metrics::search_query_totals(route);
+    assert!(queries_after > queries_before, "the search is observed");
+    assert!(
+        returned_after - returned_before >= once.len() as u64,
+        "its returned rows are recorded"
+    );
+    assert!(
+        scanned_after - scanned_before >= once.len() as u64,
+        "its scanned rows are recorded"
+    );
+
     // Element instances under the leaf child report the true root, not the
     // leaf's own instance key.
     let leaf_key: Key = leaf.process_instance_key.0.parse().unwrap();
@@ -2903,4 +2920,39 @@ fn ms_to_datetime_clamps_out_of_range_stamps_to_the_epoch() {
         "an out-of-i64-range epoch stamp must clamp to the epoch, not wrap negative"
     );
     assert_eq!(ms_to_datetime(u64::MAX), epoch());
+}
+
+/// The observer replication-lag gauge (#3591, ADR 0072) renders one series
+/// per (partition, observer) and nothing when this node leads no partition
+/// with an observer.
+#[test]
+fn render_observer_lag_emits_per_partition_per_observer_gauge() {
+    assert_eq!(render_observer_lag(&[]), "");
+    let body = render_observer_lag(&[
+        ObserverLagRow {
+            partition: 0,
+            observer: 3,
+            lag: 0,
+        },
+        ObserverLagRow {
+            partition: 2,
+            observer: 4,
+            lag: 17,
+        },
+    ]);
+    assert_eq!(
+        body.matches("# TYPE nanobpm_observer_replication_lag_entries gauge\n")
+            .count(),
+        1
+    );
+    assert!(
+        body.contains(
+            "nanobpm_observer_replication_lag_entries{partition=\"0\",observer=\"3\"} 0\n"
+        )
+    );
+    assert!(
+        body.contains(
+            "nanobpm_observer_replication_lag_entries{partition=\"2\",observer=\"4\"} 17\n"
+        )
+    );
 }

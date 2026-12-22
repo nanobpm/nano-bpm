@@ -1669,6 +1669,7 @@ dependencies = [
  "jsonwebtoken",
  "nano-tls",
  "nanobpmn-request-diagnostics",
+ "nanobpmn-secret-eq",
  "proptest",
  "rcgen",
  "reqwest",
@@ -1684,6 +1685,7 @@ dependencies = [
  "tokio-rustls",
  "toml",
  "tower",
+ "tower-http 0.7.0",
  "tracing",
  "tracing-subscriber",
  "tracing-test",
@@ -1827,7 +1829,7 @@ dependencies = [
 
 [[package]]
 name = "nanobpm-gateway-rest-server"
-version = "0.23.0"
+version = "0.27.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1856,6 +1858,7 @@ dependencies = [
  "nanobpm-console-api",
  "nanobpm-gateway-rest",
  "nanobpmn-agent-command",
+ "nanobpmn-document-store",
  "nanobpmn-engine-core",
  "nanobpmn-engine-wasm",
  "nanobpmn-read-model",
@@ -1898,6 +1901,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "nanobpmn-document-store"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "nanobpm-gateway-rest",
+ "nanobpmn-secret-eq",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "nanobpmn-engine-core"
 version = "0.1.0"
 dependencies = [
@@ -1916,6 +1932,7 @@ dependencies = [
  "mime",
  "multer",
  "nanobpmn-agent-command",
+ "nanobpmn-document-store",
  "nanobpmn-engine-core",
  "nanobpmn-read-model",
  "nanobpmn-request-diagnostics",
@@ -1956,6 +1973,14 @@ dependencies = [
  "serde",
  "serde_json",
  "validator",
+]
+
+[[package]]
+name = "nanobpmn-secret-eq"
+version = "0.1.0"
+dependencies = [
+ "sha2",
+ "subtle",
 ]
 
 [[package]]

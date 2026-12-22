@@ -12,7 +12,7 @@
 //! / adequate) and size the suggested worker delta by Little's Law.
 //!
 //! The classification thresholds are therefore defined exactly once, in the shared
-//! advisor crate the ProcessOS cockpit also consumes — never reimplemented in the
+//! advisor crate the optimization cockpit also consumes — never reimplemented in the
 //! console's TypeScript. The console `/console/api/provisioning` endpoint just
 //! serves the [`latest`] advice as JSON.
 //!

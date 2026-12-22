@@ -1,4 +1,4 @@
-// Guards the homepage's Camunda 8 SDK language chips (langChips() in build.mjs):
+// Guards the workforce page's Camunda 8 SDK language chips (langChips() in build.mjs):
 // every chip ships an inlined logo from website/logos/, every logo there is
 // rendered (no orphaned or forgotten files), and inlined logos can't share SVG
 // ids. Ids are page-global once inlined, so a duplicate makes one logo silently
@@ -12,9 +12,9 @@ import { buildSite } from "./test-build.mjs";
 const LOGOS = new URL("./logos/", import.meta.url);
 
 function chips() {
-  const html = buildSite()("index.html");
+  const html = buildSite()("workforce/index.html");
   const band = html.match(/<div class="provs langs"[^>]*>([\s\S]*?)<\/div>/);
-  assert.ok(band, "homepage renders the SDK language band");
+  assert.ok(band, "workforce page renders the SDK language band");
   return [...band[1].matchAll(/<span class="lang lang-([a-z]+)">(<svg[\s\S]*?<\/svg>)([^<]+)<\/span>/g)].map(
     ([, id, svg, label]) => ({ id, svg, label: label.trim() }),
   );

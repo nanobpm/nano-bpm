@@ -19,6 +19,8 @@ export interface LoginConfig {
   oidc: string | null;
   loginPath: string;
   logoutPath: string;
+  /** The separate origin embedded app UIs are served from (#2854), if any. */
+  appOrigin?: string | null;
 }
 
 /** The subset of Camunda's `CamundaUserResult` the console shows. */
@@ -41,16 +43,63 @@ export async function fetchLoginConfig(
   fetcher: FetchLike = fetch,
 ): Promise<LoginConfig | null> {
   try {
-    const r = await fetcher("/console/auth/config", {
-      credentials: "same-origin",
-      headers: { Accept: "application/json" },
-    });
-    if (!r.ok) return null;
-    const body = (await r.json()) as Partial<LoginConfig>;
-    return body.loginEnabled ? (body as LoginConfig) : null;
+    return await loadLoginConfig(fetcher);
   } catch {
     return null;
   }
+}
+
+/** How long one read of `/console/auth/config` (headers and body) may take. */
+export const LOGIN_CONFIG_DEADLINE_MS = 10_000;
+
+/**
+ * The login configuration, or `null` when the gateway has no console login
+ * (it answers an explicit `loginEnabled: false`). Rejects on a transient
+ * failure (network error, a `404` or any other error status, an HTML or other
+ * non-JSON page such as a proxy's maintenance page, a body without a boolean
+ * `loginEnabled`, or a read that outlasts `deadlineMs`), so a caller never
+ * mistakes an outage for "no login, no app origin" and can retry.
+ */
+export async function loadLoginConfig(
+  fetcher: FetchLike = fetch,
+  deadlineMs: number = LOGIN_CONFIG_DEADLINE_MS,
+): Promise<LoginConfig | null> {
+  const ctl = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      ctl.abort();
+      reject(new Error("login config: timed out"));
+    }, deadlineMs);
+  });
+  try {
+    return await Promise.race([readLoginConfig(fetcher, ctl.signal), deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function readLoginConfig(
+  fetcher: FetchLike,
+  signal: AbortSignal,
+): Promise<LoginConfig | null> {
+  const r = await fetcher("/console/auth/config", {
+    credentials: "same-origin",
+    headers: { Accept: "application/json" },
+    signal,
+  });
+  // A gateway without console login answers `{ loginEnabled: false }`
+  // explicitly; a 404 is a proxy or routing fault, never "login disabled".
+  if (!r.ok) throw new Error(`login config: HTTP ${r.status}`);
+  const type = r.headers.get("content-type") ?? "";
+  if (!type.includes("json")) {
+    throw new Error(`login config: unexpected ${type || "body"}`);
+  }
+  const body = (await r.json()) as Partial<LoginConfig> | null;
+  if (typeof body?.loginEnabled !== "boolean") {
+    throw new Error("login config: missing loginEnabled");
+  }
+  return body.loginEnabled ? (body as LoginConfig) : null;
 }
 
 /** The signed-in user (`/v2/authentication/me`), or `null` if unavailable. */
@@ -109,10 +158,27 @@ let loginConfig: Promise<LoginConfig | null> | null = null;
 export function initConsoleSession(
   fetcher: FetchLike = fetch,
 ): Promise<LoginConfig | null> {
-  loginConfig ??= fetchLoginConfig(fetcher).then((cfg) => {
-    if (cfg) setLoginEnabled(true);
-    return cfg;
-  });
+  return loadConsoleSession(fetcher).catch(() => null);
+}
+
+/**
+ * [`initConsoleSession`], but rejecting on a transient failure. Only a
+ * definitive answer is memoized: a failed read is forgotten, so the next call
+ * retries instead of caching the outage as "login off".
+ */
+export function loadConsoleSession(
+  fetcher: FetchLike = fetch,
+): Promise<LoginConfig | null> {
+  if (!loginConfig) {
+    const p = loadLoginConfig(fetcher).then((cfg) => {
+      if (cfg) setLoginEnabled(true);
+      return cfg;
+    });
+    loginConfig = p;
+    p.catch(() => {
+      if (loginConfig === p) loginConfig = null;
+    });
+  }
   return loginConfig;
 }
 
@@ -180,4 +246,32 @@ export function resetConsoleSessionForTests(): void {
   loginConfig = null;
   loginEnabled = false;
   redirecting = false;
+}
+
+/**
+ * Called when an embedded app's iframe loads (issue #3482). With an expired or
+ * missing console session the gateway answers the frame with its login page,
+ * which refuses to be framed (`frame-ancestors 'none'`), so the app pane goes
+ * blank and nothing inside the frame can tell the shell. The shell therefore
+ * re-checks its own session: a `401` while console login is on sends the TOP
+ * window to sign-in, returning to the current console URL. Resolves to
+ * whether it redirected; a network failure or any other status changes
+ * nothing.
+ */
+export async function checkSessionOnFrameLoad(
+  fetcher: FetchLike = fetch,
+  location?: Pick<Location, "pathname" | "search" | "hash" | "assign">,
+): Promise<boolean> {
+  if (!loginEnabled || redirecting) return false;
+  let status: number;
+  try {
+    const r = await fetcher(SESSION_PATH, {
+      credentials: "same-origin",
+      headers: { Accept: "application/json" },
+    });
+    status = r.status;
+  } catch {
+    return false;
+  }
+  return redirectToLoginOn401(status, location);
 }

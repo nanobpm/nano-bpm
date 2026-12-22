@@ -121,7 +121,7 @@ impl Named {
             Named::Tenant => None,
         }
     }
-    fn map(self, state: &IdentityState) -> &std::collections::BTreeMap<String, NamedEntity> {
+    fn map(self, state: &IdentityState) -> &crate::shared_map::SharedMap<String, NamedEntity> {
         match self {
             Named::Group => &state.groups,
             Named::Role => &state.roles,
@@ -768,19 +768,45 @@ fn decide_indexed(
         }
         IdentityCommand::Initialize(init) => initialize(state, init, local_users, mint),
         IdentityCommand::SetEnforcementPolicy(requested) => {
-            match enforcement_transition(state.enforcement, *requested) {
-                PolicyTransition::Unchanged => Ok(Vec::new()),
-                PolicyTransition::Forward => {
-                    Ok(vec![IdentityRecord::EnforcementPolicySet(*requested)])
-                }
-                PolicyTransition::Downgrade => Err(IdentityRejection::invalid_state(format!(
-                    "Expected to set the authorization enforcement policy to {}, but it would \
-                     disable a check that is enabled ({}); the policy only rolls forward.",
-                    describe_policy(*requested),
-                    describe_policy(state.enforcement)
-                ))),
-            }
+            set_enforcement_policy(state, *requested)
         }
+        IdentityCommand::SetEnforcementPolicyGuarded {
+            policy,
+            forwarded_claims,
+        } => {
+            let enables_authorizations =
+                !state.enforcement.authorizations_enabled && policy.authorizations_enabled;
+            let has_administrator = enables_authorizations
+                && super::admin_access::has_reachable_administrator(state, |claim| {
+                    forwarded_claims.iter().any(|c| c == claim)
+                });
+            if policy_transition::guard_refuses(enables_authorizations, has_administrator) {
+                return Err(IdentityRejection::invalid_state(format!(
+                    "Expected to set the authorization enforcement policy to {}, but no \
+                     principal could administer authorizations once it is enforced; grant one \
+                     first.",
+                    describe_policy(*policy)
+                )));
+            }
+            set_enforcement_policy(state, *policy)
+        }
+    }
+}
+
+/// The unguarded roll-forward-only policy change.
+fn set_enforcement_policy(
+    state: &IdentityState,
+    requested: AuthorizationPolicy,
+) -> Result<Vec<IdentityRecord>, IdentityRejection> {
+    match enforcement_transition(state.enforcement, requested) {
+        PolicyTransition::Unchanged => Ok(Vec::new()),
+        PolicyTransition::Forward => Ok(vec![IdentityRecord::EnforcementPolicySet(requested)]),
+        PolicyTransition::Downgrade => Err(IdentityRejection::invalid_state(format!(
+            "Expected to set the authorization enforcement policy to {}, but it would \
+             disable a check that is enabled ({}); the policy only rolls forward.",
+            describe_policy(requested),
+            describe_policy(state.enforcement)
+        ))),
     }
 }
 

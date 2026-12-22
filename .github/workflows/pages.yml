@@ -29,6 +29,8 @@ on:
       - 'engine-core/**'
       - '.github/actions/engine-wasm-pkg/**'
       - 'read-model/**'
+      - 'server/crates/nano-document-store/**'
+      - 'server/crates/nano-secret-eq/**'
       - 'spec/**'
       - 'Makefile'
       - 'scripts/**'
@@ -89,7 +91,7 @@ jobs:
         # build; ci.yml's `site (pages build)` job runs the same action on PRs
         # (#2592), so a PR that breaks the deploy goes red before merge.
         uses: ./.github/actions/site-build
-      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           path: website/_site
 

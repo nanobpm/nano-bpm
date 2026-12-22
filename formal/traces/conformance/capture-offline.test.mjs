@@ -53,10 +53,12 @@ test('unbuilt checkout: cache miss, not a cold Maven build', () => {
   assert.match(r.stderr, /engine build is absent/)
 })
 
-test('offline harvest builds processos with cargo --offline', () => {
+// The harvest lays out DI in-process (Layout.java, #3608): capture.sh builds no
+// Rust binary, so an offline capture never reaches a cargo registry. If a cargo
+// build comes back, it must honour offline mode like every other step (#2693).
+test('offline harvest: any cargo invocation honours offline mode', () => {
   const sh = fs.readFileSync(capture, 'utf8')
   const builds = sh.split('\n').filter((l) => /\bcargo\s+(build|run)\b/.test(l) && !l.trim().startsWith('#'))
-  assert.ok(builds.length > 0)
   for (const l of builds) assert.match(l, /cargo_offline\[@\]/, `every cargo invocation must honour offline mode: ${l}`)
 })
 

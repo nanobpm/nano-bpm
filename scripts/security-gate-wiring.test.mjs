@@ -135,7 +135,7 @@ test('the guard is not vacuous: the known release workflows are seen as publishi
   const publishing = workflowFiles().flatMap((f) => jobsOf(readWorkflow(f)).filter(publishes).map((j) => `${f}:${j.id}`));
   for (const f of [
     'publish-c8ctl-binaries.yml',
-    'publish-processos-binaries.yml',
+    'publish-release-notes.yml',
     'release-ai-assert-npm.yml',
     'release-bojtos-npm.yml',
     'release-engine-testkit-npm.yml',

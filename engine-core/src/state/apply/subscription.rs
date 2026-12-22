@@ -71,28 +71,32 @@ pub(super) fn apply_subscription(state: &mut State, event: &Event) {
             correlation_key,
             kind,
             start_message_key,
+            process_id,
         } => {
-            state.message_subscriptions.insert(
-                *subscription_key,
-                MessageSubscription {
-                    key: *subscription_key,
-                    instance_key: *instance_key,
-                    element_instance_key: *element_instance_key,
-                    element_id: element_id.clone(),
-                    message_name: message_name.clone(),
-                    correlation_key: correlation_key.clone(),
-                    state: MessageSubscriptionState::Open,
-                    kind: kind.clone(),
-                    correlated_message_keys: Default::default(),
-                    start_message_key: *start_message_key,
-                    awaiting_ack: None,
-                    rescan_from: None,
-                    resume_pending: false,
-                    resume_generation: 0,
-                    deferred: false,
-                    last_answered_delivery: 0,
-                },
-            );
+            // #3927: an id-bearing subscription (canonical or opening) makes
+            // the retained state depend on `subscription-process-id-v1`.
+            if process_id.is_some() {
+                state.subscription_process_id_latched = true;
+            }
+            state.put_message_subscription(MessageSubscription {
+                key: *subscription_key,
+                instance_key: *instance_key,
+                element_instance_key: *element_instance_key,
+                element_id: element_id.clone(),
+                message_name: message_name.clone(),
+                correlation_key: correlation_key.clone(),
+                state: MessageSubscriptionState::Open,
+                kind: kind.clone(),
+                correlated_message_keys: Default::default(),
+                start_message_key: *start_message_key,
+                process_id: process_id.clone(),
+                awaiting_ack: None,
+                rescan_from: None,
+                resume_pending: false,
+                resume_generation: 0,
+                deferred: false,
+                last_answered_delivery: 0,
+            });
         }
 
         // The instance partition's pending view of a subscription whose canonical
@@ -107,29 +111,33 @@ pub(super) fn apply_subscription(state: &mut State, event: &Event) {
             correlation_key,
             kind,
             start_message_key,
+            process_id,
             ..
         } => {
-            state.message_subscriptions.insert(
-                *subscription_key,
-                MessageSubscription {
-                    key: *subscription_key,
-                    instance_key: *instance_key,
-                    element_instance_key: *element_instance_key,
-                    element_id: element_id.clone(),
-                    message_name: message_name.clone(),
-                    correlation_key: correlation_key.clone(),
-                    state: MessageSubscriptionState::Opening,
-                    kind: kind.clone(),
-                    correlated_message_keys: Default::default(),
-                    start_message_key: *start_message_key,
-                    awaiting_ack: None,
-                    rescan_from: None,
-                    resume_pending: false,
-                    resume_generation: 0,
-                    deferred: false,
-                    last_answered_delivery: 0,
-                },
-            );
+            // #3927: an id-bearing subscription (canonical or opening) makes
+            // the retained state depend on `subscription-process-id-v1`.
+            if process_id.is_some() {
+                state.subscription_process_id_latched = true;
+            }
+            state.put_message_subscription(MessageSubscription {
+                key: *subscription_key,
+                instance_key: *instance_key,
+                element_instance_key: *element_instance_key,
+                element_id: element_id.clone(),
+                message_name: message_name.clone(),
+                correlation_key: correlation_key.clone(),
+                state: MessageSubscriptionState::Opening,
+                kind: kind.clone(),
+                correlated_message_keys: Default::default(),
+                start_message_key: *start_message_key,
+                process_id: process_id.clone(),
+                awaiting_ack: None,
+                rescan_from: None,
+                resume_pending: false,
+                resume_generation: 0,
+                deferred: false,
+                last_answered_delivery: 0,
+            });
         }
 
         Event::MessageCorrelated {
@@ -148,6 +156,7 @@ pub(super) fn apply_subscription(state: &mut State, event: &Event) {
                     subscription.state = MessageSubscriptionState::Correlated;
                 }
             }
+            state.resync_live_message_subscription(*subscription_key);
         }
 
         Event::MessageSubscriptionCanceled {
@@ -156,6 +165,7 @@ pub(super) fn apply_subscription(state: &mut State, event: &Event) {
             if let Some(subscription) = state.message_subscriptions.get_mut(subscription_key) {
                 subscription.state = MessageSubscriptionState::Canceled;
             }
+            state.resync_live_message_subscription(*subscription_key);
         }
 
         // A signal subscription was opened on a signal intermediate catch event
@@ -168,18 +178,15 @@ pub(super) fn apply_subscription(state: &mut State, event: &Event) {
             signal_name,
             kind,
         } => {
-            state.signal_subscriptions.insert(
-                *subscription_key,
-                SignalSubscription {
-                    key: *subscription_key,
-                    instance_key: *instance_key,
-                    element_instance_key: *element_instance_key,
-                    element_id: element_id.clone(),
-                    signal_name: signal_name.clone(),
-                    state: MessageSubscriptionState::Open,
-                    kind: kind.clone(),
-                },
-            );
+            state.put_signal_subscription(SignalSubscription {
+                key: *subscription_key,
+                instance_key: *instance_key,
+                element_instance_key: *element_instance_key,
+                element_id: element_id.clone(),
+                signal_name: signal_name.clone(),
+                state: MessageSubscriptionState::Open,
+                kind: kind.clone(),
+            });
         }
 
         // A broadcast signal correlated to an open subscription. Settles it
@@ -193,6 +200,7 @@ pub(super) fn apply_subscription(state: &mut State, event: &Event) {
                     subscription.state = MessageSubscriptionState::Correlated;
                 }
             }
+            state.resync_live_signal_subscription(*subscription_key);
         }
 
         // An open signal subscription was cancelled because the element it
@@ -203,6 +211,7 @@ pub(super) fn apply_subscription(state: &mut State, event: &Event) {
             if let Some(subscription) = state.signal_subscriptions.get_mut(subscription_key) {
                 subscription.state = MessageSubscriptionState::Canceled;
             }
+            state.resync_live_signal_subscription(*subscription_key);
         }
 
         Event::ConditionalSubscriptionCreated {
@@ -214,19 +223,16 @@ pub(super) fn apply_subscription(state: &mut State, event: &Event) {
             referenced_vars,
             kind,
         } => {
-            state.conditional_subscriptions.insert(
-                *subscription_key,
-                ConditionalSubscription {
-                    key: *subscription_key,
-                    instance_key: *instance_key,
-                    element_instance_key: *element_instance_key,
-                    element_id: element_id.clone(),
-                    condition: condition.clone(),
-                    referenced_vars: referenced_vars.clone(),
-                    state: MessageSubscriptionState::Open,
-                    kind: kind.clone(),
-                },
-            );
+            state.put_conditional_subscription(ConditionalSubscription {
+                key: *subscription_key,
+                instance_key: *instance_key,
+                element_instance_key: *element_instance_key,
+                element_id: element_id.clone(),
+                condition: condition.clone(),
+                referenced_vars: referenced_vars.clone(),
+                state: MessageSubscriptionState::Open,
+                kind: kind.clone(),
+            });
         }
 
         // A conditional subscription's condition became true. Settles it (unless
@@ -240,6 +246,7 @@ pub(super) fn apply_subscription(state: &mut State, event: &Event) {
                     subscription.state = MessageSubscriptionState::Correlated;
                 }
             }
+            state.resync_live_conditional_subscription(*subscription_key);
         }
 
         // An open conditional subscription was cancelled because the element it
@@ -250,6 +257,7 @@ pub(super) fn apply_subscription(state: &mut State, event: &Event) {
             if let Some(subscription) = state.conditional_subscriptions.get_mut(subscription_key) {
                 subscription.state = MessageSubscriptionState::Canceled;
             }
+            state.resync_live_conditional_subscription(*subscription_key);
         }
 
         // A signal was broadcast: records no durable state (signals are not
@@ -291,6 +299,7 @@ pub(super) fn apply_subscription(state: &mut State, event: &Event) {
             if let Some(subscription) = state.message_subscriptions.get_mut(subscription_key) {
                 subscription.state = MessageSubscriptionState::Canceled;
             }
+            state.resync_live_message_subscription(*subscription_key);
         }
 
         // A match found on the message partition for a subscription whose instance
@@ -322,6 +331,7 @@ pub(super) fn apply_subscription(state: &mut State, event: &Event) {
                     });
                 }
             }
+            state.resync_live_message_subscription(*subscription_key);
         }
 
         // The instance partition answered an ack-paced delivery (#1949). An
@@ -382,20 +392,23 @@ pub(super) fn apply_subscription(state: &mut State, event: &Event) {
                         // skipped this message while it was reserved: its next
                         // scan must not resume past it.
                         let entry = (message.seq, *message_key);
-                        for other in state.message_subscriptions.values_mut() {
-                            if other.key != *subscription_key
-                                && other.instance_key == instance_key
-                                && other.awaiting_ack.is_some()
-                                && other.message_name == index_key.0
-                                && other.correlation_key == index_key.1
-                            {
+                        state.message_subscriptions.update_where(
+                            |_, other| {
+                                other.key != *subscription_key
+                                    && other.instance_key == instance_key
+                                    && other.awaiting_ack.is_some()
+                                    && other.message_name == index_key.0
+                                    && other.correlation_key == index_key.1
+                            },
+                            |_, other| {
                                 other.rescan_from =
                                     Some(other.rescan_from.map_or(entry, |r| r.min(entry)));
-                            }
-                        }
+                            },
+                        );
                     }
                 }
             }
+            state.resync_live_message_subscription(*subscription_key);
         }
 
         // The instance partition's answer to an ack-paced delivery (#1949),
@@ -490,6 +503,9 @@ pub(super) fn apply_subscription(state: &mut State, event: &Event) {
         }
         Event::EventGatewayRuntimeActivated { .. } => {
             state.event_gateway_runtime_latched = true;
+        }
+        Event::BoundaryCancelingListenersActivated { .. } => {
+            state.boundary_canceling_listeners_latched = true;
         }
         Event::MessageCorrelationAckV2Activated { .. } => {
             state.message_correlation_ack_v2_latched = true;

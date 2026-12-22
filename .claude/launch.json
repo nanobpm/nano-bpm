@@ -4,14 +4,13 @@
     {
       "name": "console",
       "runtimeExecutable": "npm",
-      "runtimeArgs": ["run", "dev", "--prefix", "console"],
+      "runtimeArgs": [
+        "run",
+        "dev",
+        "--prefix",
+        "console"
+      ],
       "port": 5173
-    },
-    {
-      "name": "processos",
-      "runtimeExecutable": "./processos/target/debug/processos",
-      "runtimeArgs": [],
-      "port": 8090
     }
   ]
 }

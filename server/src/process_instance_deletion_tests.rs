@@ -213,6 +213,7 @@ fn history_row(key: u64, def: &str, state: ProcessInstanceState) -> readstore::P
         parent_process_instance_key: None,
         parent_element_instance_key: None,
         suspended_date_ms: None,
+        end_date_ms: None,
     }
 }
 
@@ -547,5 +548,222 @@ async fn batch_deletion_of_10k_ended_instances_shrinks_the_read_model() {
             .element_instances()
             .iter()
             .all(|e| e.instance_key == live)
+    );
+}
+
+async fn usage(
+    server: &ServerImpl,
+    start: &str,
+    end: &str,
+    with_tenants: bool,
+) -> apis::system::GetUsageMetricsResponse {
+    server
+        .get_usage_metrics_impl(&models::GetUsageMetricsQueryParams {
+            start_time: start.parse().expect("start"),
+            end_time: end.parse().expect("end"),
+            tenant_id: None,
+            with_tenants: Some(with_tenants),
+        })
+        .await
+        .expect("handler returns a response")
+}
+
+/// #3278: `getUsageMetrics` counts started root instances from the durable
+/// usage ledger, so an instance whose history was deleted still counts; a
+/// window outside the start excludes it, and an inverted window is a 400.
+#[tokio::test]
+async fn usage_metrics_count_instances_whose_history_was_deleted() {
+    use apis::system::GetUsageMetricsResponse as Resp;
+    let server = ServerImpl::default();
+    deploy(&server, straight()).await;
+    let key = create(&server, "straight").await;
+    eventually("instance completes", || {
+        server
+            .store
+            .process_instance(key)
+            .is_some_and(|r| r.state == ProcessInstanceState::Completed)
+    })
+    .await;
+    assert!(matches!(
+        delete(&server, &key.to_string()).await,
+        apis::process_instance::DeleteProcessInstanceResponse::Status204_TheProcessInstanceIsMarkedForDeletion
+    ));
+    eventually("history is gone", || {
+        server.store.process_instance(key).is_none()
+    })
+    .await;
+
+    match usage(
+        &server,
+        "2000-01-01T00:00:00Z",
+        "2999-01-01T00:00:00Z",
+        true,
+    )
+    .await
+    {
+        Resp::Status200_TheUsageMetricsSearchResult(r) => {
+            assert_eq!(r.process_instances, 1, "{r:?}");
+            assert_eq!(r.decision_instances, 0);
+            assert_eq!(r.assignees, 0);
+            assert_eq!(r.active_tenants, 1);
+            assert_eq!(r.tenants["<default>"].process_instances, 1);
+        }
+        other => panic!("expected 200, got {other:?}"),
+    }
+    match usage(
+        &server,
+        "2000-01-01T00:00:00Z",
+        "2000-01-02T00:00:00Z",
+        false,
+    )
+    .await
+    {
+        Resp::Status200_TheUsageMetricsSearchResult(r) => {
+            assert_eq!(r.process_instances, 0);
+            assert!(r.tenants.is_empty());
+        }
+        other => panic!("expected 200, got {other:?}"),
+    }
+    assert!(matches!(
+        usage(
+            &server,
+            "2000-01-02T00:00:00Z",
+            "2000-01-01T00:00:00Z",
+            false
+        )
+        .await,
+        Resp::Status400_TheProvidedDataIsNotValid(_)
+    ));
+}
+
+/// #3357 review: a node whose owned partitions cannot confirm a
+/// leader-applied position (a lagging follower, an isolated former leader)
+/// answers usage metrics with an error — as gateway and as peer — never
+/// counts that may be stale.
+#[tokio::test]
+async fn usage_metrics_fail_closed_when_the_raft_fence_fails() {
+    use apis::system::GetUsageMetricsResponse as Resp;
+    let server = ServerImpl::default();
+    server
+        .owned_partitions_raft_fence_fault
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(matches!(
+        usage(
+            &server,
+            "2000-01-01T00:00:00Z",
+            "2999-01-01T00:00:00Z",
+            false
+        )
+        .await,
+        Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(_)
+    ));
+    let peer = server.local_usage_page(0, u64::MAX, None, None).await;
+    assert!(matches!(peer, Err((503, _))), "{peer:?}");
+}
+
+/// #3357 review: a peer reply is a page; anything but a 200 with a
+/// well-formed page fails closed.
+#[test]
+fn usage_metrics_peer_page_decodes_or_fails_closed() {
+    let page = usage_metrics_page_from_peer(
+        2,
+        200,
+        Some(serde_json::json!({"totals": {"tenants": {}}, "next": ["t", "ann"]})),
+    )
+    .expect("page");
+    assert_eq!(page.next, Some(("t".to_string(), "ann".to_string())));
+    assert!(usage_metrics_page_from_peer(2, 503, Some(serde_json::json!("x"))).is_err());
+    assert!(usage_metrics_page_from_peer(2, 200, None).is_err());
+    assert!(
+        usage_metrics_page_from_peer(2, 200, Some(serde_json::json!({"tenants": {}}))).is_err(),
+        "a bare totals body (pre-paging shape) is malformed"
+    );
+}
+
+/// #3357 review: a continuation page is served only from the snapshot its
+/// first page took; an unknown or missing snapshot id is refused (409),
+/// never answered from a different snapshot.
+#[tokio::test]
+async fn usage_metrics_continuation_is_bound_to_its_snapshot() {
+    let server = ServerImpl::default();
+    let first = server
+        .local_usage_page(0, u64::MAX, None, None)
+        .await
+        .expect("first page");
+    let id = first.snapshot.expect("first page names its snapshot");
+    let cursor = Some((String::new(), String::new()));
+    let same = server
+        .local_usage_page(0, u64::MAX, cursor.clone(), Some(id))
+        .await
+        .expect("continuation of a held snapshot");
+    assert_eq!(same.snapshot, Some(id));
+    for (window_end, snap) in [
+        (u64::MAX, Some(id.wrapping_add(1))),
+        (u64::MAX, None),
+        (5, Some(id)),
+    ] {
+        let gone = server
+            .local_usage_page(0, window_end, cursor.clone(), snap)
+            .await;
+        assert!(
+            matches!(gone, Err((409, _))),
+            "{snap:?}/{window_end}: {gone:?}"
+        );
+    }
+}
+
+/// #3357 review: the gateway restarts nothing mid-way — a peer that loses
+/// its snapshot yields `SnapshotGone`, a page from another snapshot or with
+/// no snapshot id fails, and a full pass merges every page.
+#[tokio::test]
+async fn usage_metrics_peer_paging_never_mixes_snapshots() {
+    use nano_server_raft::peer::PeerResult;
+    let page = |snapshot: Option<u64>, next: Option<(&str, &str)>, user: &str| PeerResult {
+        status: 200,
+        body: Some(serde_json::json!({
+            "totals": {"tenants": {"t": {"process_instances": 0, "decision_instances": 0, "assignees": [user]}}},
+            "next": next,
+            "snapshot": snapshot,
+        })),
+    };
+    let run = |replies: Vec<PeerResult>| {
+        let replies = std::sync::Mutex::new(replies.into_iter());
+        async move {
+            collect_peer_usage_pages(2, |_, _| {
+                let r = replies.lock().unwrap().next().expect("reply");
+                async move { Ok::<_, String>(r) }
+            })
+            .await
+        }
+    };
+    let ok = run(vec![
+        page(Some(7), Some(("t", "a")), "a"),
+        page(Some(7), None, "b"),
+    ])
+    .await
+    .expect("one snapshot");
+    assert_eq!(ok.tenants["t"].assignees.len(), 2);
+    let gone = run(vec![
+        page(Some(7), Some(("t", "a")), "a"),
+        PeerResult {
+            status: 409,
+            body: Some(serde_json::json!("gone")),
+        },
+    ])
+    .await;
+    assert!(
+        matches!(gone, Err(PeerUsageError::SnapshotGone)),
+        "{gone:?}"
+    );
+    let mixed = run(vec![
+        page(Some(7), Some(("t", "a")), "a"),
+        page(Some(8), None, "b"),
+    ])
+    .await;
+    assert!(matches!(mixed, Err(PeerUsageError::Failed(_))), "{mixed:?}");
+    let unnamed = run(vec![page(None, None, "a")]).await;
+    assert!(
+        matches!(unnamed, Err(PeerUsageError::Failed(_))),
+        "{unnamed:?}"
     );
 }

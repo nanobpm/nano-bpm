@@ -92,6 +92,7 @@ async fn peer_set_dials_lazily_and_forwards() {
         // at the join handshake (#1661).
         num_partitions: 1,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let peers = PeerSet::new(topology);
     assert!(peers.has_peers());
@@ -118,6 +119,7 @@ async fn serve_multi_partition_peer(num_partitions: u64) -> String {
         peers: vec!["http://n0".to_string()],
         num_partitions,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let journals: Vec<crate::Journal> = topology
         .local_partitions()
@@ -200,6 +202,7 @@ async fn publish_message_only_partitions_scopes_the_peer_apply() {
             None,
             None,
             None,
+            false,
         )
         .await
         .expect("scoped publish returns a result");
@@ -224,6 +227,7 @@ async fn publish_message_only_partitions_scopes_the_peer_apply() {
             None,
             None,
             None,
+            false,
         )
         .await
         .expect("unscoped publish returns a result");
@@ -257,6 +261,7 @@ async fn forwarded_publish_persists_operation_reference_on_the_peer() {
         peers: vec!["http://n0".to_string()],
         num_partitions: 4,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let owned = topology.local_partitions();
     let varstore = Arc::new(crate::varstore::VarStore::open(None).expect("varstore"));
@@ -329,6 +334,7 @@ async fn forwarded_publish_persists_operation_reference_on_the_peer() {
             None,
             None,
             None,
+            false,
         )
         .await
         .expect("forwarded publish returns a result");
@@ -421,6 +427,7 @@ async fn forwarded_create_persists_operation_reference_on_the_peer() {
         peers: vec!["http://n0".to_string()],
         num_partitions: 4,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let owned = topology.local_partitions();
     let varstore = Arc::new(crate::varstore::VarStore::open(None).expect("varstore"));
@@ -593,6 +600,7 @@ fn cluster_topology(peers: Vec<String>) -> crate::cluster::Topology {
         peers,
         num_partitions: n,
         replication_factor: 1,
+        observers: Vec::new(),
     }
 }
 
@@ -604,6 +612,7 @@ fn create_var(name: &str) -> nanobpmn_engine_core::Command {
         kind: Default::default(),
         metadata: Default::default(),
         distributed: false,
+        revision: 0,
     }
 }
 
@@ -710,6 +719,7 @@ async fn serve_peer_lenient(lenient: bool) -> String {
             peers: vec!["http://self-unused".into(), "http://other-unused".into()],
             num_partitions: 1,
             replication_factor: 1,
+            observers: Vec::new(),
         },
     );
     for handle in server.engine.all() {
@@ -1063,6 +1073,7 @@ async fn cross_node_publish_forwards_one_message_key_to_every_peer() {
         peers: vec!["http://self".into()],
         num_partitions: 3,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let (n0_base, _n0) = serve_cluster_node(standalone.clone(), 0).await;
     let (n1_base, n1) = serve_cluster_node(standalone, 0).await;
@@ -1165,6 +1176,7 @@ async fn forwarded_instance_mutations_persist_operation_reference_on_the_peer() 
         peers: vec!["http://n0".to_string()],
         num_partitions: 4,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let owned = topology.local_partitions();
     let varstore = Arc::new(crate::varstore::VarStore::open(None).expect("varstore"));
@@ -1325,6 +1337,7 @@ async fn serve_definition_owner(advertise: bool) -> (String, crate::ServerImpl, 
         peers: vec!["http://self".into()],
         num_partitions: 2,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let (base, owner) = serve_cluster_node(standalone, 0).await;
     owner
@@ -1759,4 +1772,60 @@ async fn mixed_version_identity_delete_is_refused_naming_legacy_peer() {
     assert_eq!(status, 503);
     assert!(message.contains("node 1"), "{message}");
     assert_eq!(owner.identity_stamp_decision(false).await, Ok(false));
+}
+
+/// #3476 review: the owner's `deleteHistory` cleanup disposition rides the
+/// PeerLink → Falcon forward back to a gateway that does not replicate
+/// partition 0. While the owner defers the cleanup the gateway is told
+/// "deferred" (no batch); a re-trigger after the deferral completed is told
+/// "not deferred" (a batch), never a sticky drain-stamp prediction.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn forwarded_delete_history_carries_the_owner_disposition() {
+    use nanobpmn_engine_core::DeletedResourceKind;
+    let (owner_base, owner, key) = serve_definition_owner(true).await;
+    let gateway = non_owner_gateway(owner_base);
+    assert!(
+        gateway.engine_handle_for(0).is_none(),
+        "the gateway does not replicate partition 0"
+    );
+    let deferred = gateway
+        .apply_resource_deletion(key, None, true)
+        .await
+        .expect("forwarded deletion succeeds");
+    let owner_pending = owner
+        .engine_handle_for(0)
+        .expect("owner hosts partition 0")
+        .try_with(move |j| j.engine().state().has_deferred_history_cleanup(key))
+        .await
+        .expect("engine alive");
+    assert_eq!(
+        deferred,
+        (DeletedResourceKind::Process, Some(owner_pending)),
+        "the gateway receives the owner's disposition, not a guess"
+    );
+    assert!(owner_pending, "a deleteHistory deletion defers its cleanup");
+    // Complete the deferral on the owner, then re-trigger via the gateway.
+    for _ in 0..500 {
+        owner.drain_resource_deletion_release_outbox().await;
+        owner.resource_deletion_reconcile_tick().await;
+        let pending = owner
+            .engine_handle_for(0)
+            .expect("owner hosts partition 0")
+            .try_with(move |j| j.engine().state().has_deferred_history_cleanup(key))
+            .await
+            .expect("engine alive");
+        if !pending {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let retrigger = gateway
+        .apply_resource_deletion(key, None, true)
+        .await
+        .expect("forwarded re-trigger succeeds");
+    assert_eq!(
+        retrigger,
+        (DeletedResourceKind::Process, Some(false)),
+        "after the deferral completed the owner reports no deferral, so a batch is minted"
+    );
 }

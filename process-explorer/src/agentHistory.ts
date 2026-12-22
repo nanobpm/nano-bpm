@@ -379,12 +379,49 @@ function isHistoryFinal(status: AgentInstanceStatusEnum): boolean {
  *  filter (`historyMayChange`) will now skip: one refresh after observing the
  *  final status, started after it and cancelling any older in-flight fetch,
  *  seals the history at its final snapshot. `prev` is `undefined` when the
- *  panel first observes the run (its first fetch already follows the status). */
+ *  panel first observes the run (e.g. on remount): its own fetch follows the
+ *  status, UNLESS a history fetch started earlier (before an unmount, so
+ *  possibly before completion) is still in flight — mounting reuses that
+ *  request rather than refetching, so its stale snapshot would stick
+ *  (nano-bpm#3261). `historyInFlight` reports such a fetch. */
 export function needsFinalRefresh(
   prev: AgentInstanceStatusEnum | undefined,
   next: AgentInstanceStatusEnum,
+  historyInFlight = false,
 ): boolean {
-  return prev !== undefined && !isHistoryFinal(prev) && isHistoryFinal(next);
+  if (!isHistoryFinal(next)) return false;
+  if (prev === undefined) return historyInFlight;
+  return !isHistoryFinal(prev);
+}
+
+/** The last status a mounted `useAgentHistory` observed for a run. */
+export interface SeenStatus {
+  key: string | undefined;
+  status?: AgentInstanceStatusEnum;
+}
+
+/** A fresh mount has observed NO status yet, even when the run is already
+ *  final: seeding it with the current status would make a remount onto a
+ *  COMPLETED run look like a final→final no-op and skip refreshing an
+ *  inherited in-flight (pre-completion) history fetch (nano-bpm#3261). */
+export function initialSeenStatus(key: string | undefined): SeenStatus {
+  return { key, status: undefined };
+}
+
+/** Record `status` for `key` in `seen` and decide whether the run's history
+ *  needs its one final refresh. A key change counts as a first observation. */
+export function observeStatus(
+  seen: SeenStatus,
+  key: string | undefined,
+  status: AgentInstanceStatusEnum | undefined,
+  historyInFlight: boolean,
+): { seen: SeenStatus; refresh: boolean } {
+  const prev = seen.key === key ? seen.status : undefined;
+  const refresh =
+    key !== undefined &&
+    status !== undefined &&
+    needsFinalRefresh(prev, status, historyInFlight);
+  return { seen: { key, status }, refresh };
 }
 
 /** The slice of a React Query client that {@link refreshFinalHistory} uses. */

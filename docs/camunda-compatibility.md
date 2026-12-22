@@ -109,7 +109,7 @@ event) — are rejected at deploy.
 | `subProcess` (embedded) | **executed** | `ElementKind::SubProcess`; scope tree helpers in `engine/flow_scope.rs`. |
 | `subProcess triggeredByEvent="true"` (event sub-process) | **executed** | `ElementKind::EventSubProcess { trigger, interrupting }` (`engine/event_subprocess.rs`). Triggers: message, timer, signal, conditional, escalation (interrupting or non-interrupting) and error (interrupting only, as in BPMN). The start must carry exactly one trigger (`build.rs` `resolve_esp_trigger`). A compensation event sub-process is rejected (see above). |
 | `multiInstanceLoopCharacteristics` (sequential + parallel) | **executed** | `engine/multi_instance.rs`, `engine/mi_start.rs`; driven by `zeebe:loopCharacteristics inputCollection` (without one the activity runs once). `completionCondition`, `outputCollection` / `outputElement` honoured. |
-| `callActivity` | **executed (native child instance)** | A token reaching a call activity spawns a distinct **child process instance** of its `calledElement` / `zeebe:calledElement processId`, linked back via `parentProcessInstanceKey` / `parentElementInstanceKey`, and completes when the child finishes (`engine/call_activity.rs`, #808/#868). Variables cross the boundary per Zeebe parity (#1057): `propagateAllParentVariables` / `propagateAllChildVariables` both default to `true` (child wins on collision); `="false"` narrows each direction, and `zeebe:ioMapping` input/output mappings apply on top. A missing/misdeployed callee raises a recoverable `CalledElementError` incident. Legacy inline expansion (`ProcessDefinition::inline_call_activities`) is used only by the `processos` replay harness. |
+| `callActivity` | **executed (native child instance)** | A token reaching a call activity spawns a distinct **child process instance** of its `calledElement` / `zeebe:calledElement processId`, linked back via `parentProcessInstanceKey` / `parentElementInstanceKey`, and completes when the child finishes (`engine/call_activity.rs`, #808/#868). Variables cross the boundary per Zeebe parity (#1057): `propagateAllParentVariables` / `propagateAllChildVariables` both default to `true` (child wins on collision); `="false"` narrows each direction, and `zeebe:ioMapping` input/output mappings apply on top. A missing/misdeployed callee raises a recoverable `CalledElementError` incident. Legacy inline expansion (`ProcessDefinition::inline_call_activities`) is kept only for external replay tooling. |
 | `adHocSubProcess` | **executed** (see the gaps below) | Container parsed by the `walk.rs` `adHocSubProcess` arm; runtime in `engine/adhoc.rs` ([ADR 0023](adr/0023-adhoc-subprocess-execution-parity.md)). Two modes, as in Camunda: **declarative** — `zeebe:adHoc activeElementsCollection` selects the tools to activate (`eval_adhoc_active_elements`); and **job-worker / AI Agent** — the container carries a `zeebe:taskDefinition`, and its worker completes the container job with `activateElements`, `completionConditionFulfilled` and `cancelRemainingInstances`, so the loop runs turn by turn (`enqueue_adhoc_turn`, `activate_adhoc_tool`, `adhoc_completion_after_tool`). Tools can also be activated over REST with `POST /v2/element-instances/ad-hoc-activities/{adHocSubProcessInstanceKey}/activation` (`activateAdHocSubProcessActivities`). `completionCondition` and `cancelRemainingInstances` (default `true`) are honoured; `outputCollection` / `outputElement` collect each tool's result; tools may be tasks, embedded sub-processes (run by token flow), call activities or **nested ad-hoc sub-processes**. Boundary events on tools (service/user task, call activity and embedded sub-process tools; timer, message, signal, conditional and error, interrupting or not) arm on tool activation; an interrupting boundary releases the tool with no output and continues its execution path through the boundary's inner flows, a non-interrupting one spawns its targets as additional tools (#632; an escalation boundary, or one carrying listeners, on a tool is still rejected at deploy; script, send and business-rule task tools are classified as job-based service-task tools, so their boundaries are armed too; a boundary on any other leaf tool, such as a manual task, is a gap: it is not armed and is dropped at deploy). **Deviation:** a script or business-rule task tool always runs as a job (its job type is the `zeebe:taskDefinition` type, or the element id), so an inline `zeebe:script` or a `zeebe:calledDecision` on a tool is not evaluated in-engine. Pinned by `adhoc_script_send_and_rule_tools_are_job_tools_whose_boundaries_are_kept` (`bpmn/tests.rs`). Deploy rules: at least one activity, no start/end events, `outputCollection` and `outputElement` set together. |
 
 Ad-hoc sub-process gaps (real, still open):
@@ -130,10 +130,10 @@ Ad-hoc sub-process gaps (real, still open):
 
 ### Engine element-kind index (drift-guarded)
 
-Every executable element kind in the canonical registry (`ELEMENT_KIND_SPECS`
-in `processos/src/ir_spec.rs`, one entry per `ElementKind` variant) appears
+Every executable element kind in the canonical registry (`ElementKind` in
+`engine-core/src/model.rs`, one entry per variant) appears
 below, mapped to the BPMN construct this section documents it under. The test
-`compatibility_doc_lists_every_element_kind` in `processos/src/ir_spec.rs`
+`compatibility_doc_lists_every_element_kind` in `engine-core/tests/compatibility_doc.rs`
 fails when this list and the registry disagree, so a new element kind cannot
 land without this document being updated.
 
@@ -329,9 +329,31 @@ deliberate nano extensions, declared in `spec-patches/patches.yaml` (the single
 source of truth), so a strict response-schema validator run against the
 **upstream** spec (for example the suite generated by
 [camunda/api-test-generator](https://github.com/camunda/api-test-generator))
-reports them as undeclared. Give such a validator this allowance, derived from
-the overlay: `node scripts/nano-response-extensions.mjs --out allowance.json`
-(`{ "<schema>": ["<field>", ...] }`). Any other undeclared field is a real defect.
+reports them as undeclared. Any other undeclared field is a real defect.
+
+The allowance is derived from the overlay. `node scripts/nano-response-extensions.mjs
+--out allowance.json` lists it (`{ "<schema>": ["<field>", ...] }`), but that list
+is for people: the generator's validator,
+[camunda/assert-json-body](https://github.com/camunda/assert-json-body), has no
+allowance input. It flags (`[EXTRA]`) every field missing from the
+`responses.json` it extracts from a spec, keyed by route rather than schema name
+(#3232). Give it the allowance as a spec instead:
+
+```bash
+node scripts/nano-response-extensions.mjs --apply-to-spec <upstream-spec-dir> --out nano-spec
+npx assert-json-body extract --specFile=nano-spec/rest-api.yaml
+```
+
+`--apply-to-spec` copies the upstream multi-file spec and declares only the fields
+below (and the `NanoEngineInfo` schema that `nano` references), copied unchanged
+from the overlay. Every other undeclared field is still flagged, including one
+nested in an extension (for example `/nano/bogus`). Verified against
+assert-json-body 1.8.1: with the upstream schema, `processCompleted` and `nano` fail
+as `[EXTRA]`. With the derived schema they pass. The retired `jobs/0/leaseToken`
+alias is not declared, so the derived schema still rejects it.
+`scripts/assert-json-body-consumer.test.mjs` runs these cases in CI with the
+consumer's own validator (assert-json-body pinned to 1.8.1 in
+`scripts/package.json`, extracting from both specs).
 `scripts/nano-response-extensions.test.mjs` keeps this table, the allowance and
 the overlay in sync.
 
@@ -339,8 +361,12 @@ the overlay in sync.
 |---|---|---|---|
 | `CreateProcessInstanceResult` | `processCompleted` | `createProcessInstance` | Tells the caller whether the instance completed (an `awaitCompletion` timeout returns `200` + `false`, not `504`). |
 | `AgentInstanceHistoryItemResult` | `jobLease` | `searchAgentInstanceHistory` | Deprecated alias of `jobLeaseToken`, kept for workers that still read it. (The `activateJobs` `leaseToken` alias was retired in https://github.com/nanobpm/nano-bpm/issues/3230.) |
+| `BrokerInfo` | `nanoObserver` | `getTopology` | Optional; `true` on a non-voting observer broker ([ADR 0072](adr/0072-observer-nodes.md)), which lists every partition as `follower`. |
+| `Partition` | `nanoReplicationLag` | `getTopology` | Optional; an observer replica's Raft lag in log entries ([ADR 0072](adr/0072-observer-nodes.md)), reported by the partition leader. |
 | `TopologyResponse` | `nano` | `getTopology` | Optional; its presence tells an SDK it talks to a nanobpmn gateway (Falcon upgrade). |
 | `JobSearchResult` | `fetchedVariables` | `searchJobs` | The worker's declared read-set (#986), engine-native read provenance. |
+| `UsageMetricsResponse` | `incomplete` | `getUsageMetrics` | Optional; `true` when the window starts before the usage ledger's coverage, so counts may omit older usage (https://github.com/nanobpm/nano-bpm/issues/3278). |
+| `UsageMetricsResponse` | `coverageStartTime` | `getUsageMetrics` | Optional; with `incomplete`, the earliest instant from which every node's usage ledger is complete. |
 
 ---
 
@@ -468,8 +494,19 @@ cannot be updated or deleted nor their authorizations deleted
   `USER`/`CLIENT`/`GROUP`/`ROLE`/`MAPPING_RULE` owners), they never grant
   access in the engine authorization check (`ResolvedCaller::owns`). Grant
   tenant members access through a group or role instead.
-- **Mapping rules** are stored and joinable; claim evaluation lands with the
-  engine-side enforcement slice of ADR 0071.
+- **Mapping rules** are stored and joinable, and matched against the
+  command's token claims by the engine authorization check (#2828).
+- **Engine authorization deviations (#2828).** Under the replicated
+  enforcement policy the engine checks each client command as Camunda's
+  processors do (see `docs/security/authorizations.md`), with these
+  differences: job activation is not filtered by process permission (the
+  gateway grant still gates it); signal broadcasts, ad-hoc activations and
+  Nano-only surfaces (agent instances) have no engine check; a command
+  without caller claims is treated as engine-internal rather than refused
+  with `No authenticated user or client could be determined` (the gateway
+  refuses unauthenticated requests first); deletion of a non-process
+  resource checks `RESOURCE` `DELETE_RESOURCE` on `*`; and, with no tenancy
+  model for process execution, no command carries a tenant check yet.
 
 ### The command caller — a lead record, not a record-envelope field
 
@@ -696,8 +733,8 @@ Camunda 8 platform. The following are intentionally not present:
 - **Elasticsearch / an exporter data lake.** Nano keeps a built-in read model; there
   is no Elasticsearch dependency and no Camunda exporter protocol.
 - **Authorization enforcement, multi-tenancy.** The C8 identity-management
-  endpoints are served (§4) but grants are not yet enforced by the engine
-  (ADR 0071). There is no tenancy
+  endpoints are served (§4); the engine enforces grants per command once the
+  replicated enforcement policy is on (ADR 0071, #2828). There is no tenancy
   model for process execution or isolation; tenancy exists only as a scope for
   cluster variables (§4). Treat Nano as single-tenant.
 - **Zeebe gRPC.** Nano serves the **v2 REST** API (and a Falcon WebSocket command

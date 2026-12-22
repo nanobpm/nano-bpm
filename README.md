@@ -275,12 +275,15 @@ engine, not settings, so every replica of a partition applies the same ones:
 **Resource deletion.** `POST /v2/resources/{resourceKey}/deletion` deletes a
 deployed process definition, decision requirements definition, form or
 generic resource. A process definition that still has running instances is
-rejected. With `{"deleteHistory": true}` the response carries a
-`batchOperation` that removes the definition's history: a
-`DELETE_PROCESS_INSTANCE` batch over a process definition's ended instances,
-or a `DELETE_DECISION_INSTANCE` batch over every decision instance evaluated
-from a decision requirements definition. `deleteHistory` is ignored for forms
-and generic resources.
+accepted and drains (Camunda 8.10): it refuses new instances and is removed
+once its last instance ends. With `{"deleteHistory": true}` on a decision
+requirements definition the response carries a `DELETE_DECISION_INSTANCE`
+`batchOperation` over every decision instance evaluated from it. On a process
+definition the history of its ended instances is deleted by a
+`DELETE_PROCESS_INSTANCE` batch once the drain has finished on every
+partition, so no batch is returned; re-triggering the deletion of a fully
+deleted definition with `deleteHistory` returns that batch at once.
+`deleteHistory` is ignored for forms and generic resources.
 
 ```bash
 curl -X POST http://127.0.0.1:8080/v2/resources/2251799813685249/deletion \
@@ -622,7 +625,7 @@ behaviour.
 > topology variables below for you — `c8ctl nano start 3 --rf 3` brings up a
 > 3-node, Raft-replicated cluster on localhost. It passes your environment
 > through to every node, so export `NANOBPMN_CLUSTER_SECRET` first (see
-> [`docs/upgrading.md`](docs/upgrading.md#c8ctl-plugin-c8-nano-start)).
+> [`docs/upgrading/v0.15-to-v0.16.md`](docs/upgrading/v0.15-to-v0.16.md#c8ctl-plugin-c8-nano-start)).
 
 Two independent axes:
 
@@ -709,7 +712,7 @@ the full design rationale.
 Every TLS connection Nano makes or serves itself — native TLS on the public
 listener (when configured, see below), peer TLS on `/cluster`, the
 raft `wss://` uplink, the console's outbound HTTPS, the remote export sink and
-ProcessOS's model clients — uses one rustls provider, `aws-lc-rs`, built in one
+the optimization plane's model clients — uses one rustls provider, `aws-lc-rs`, built in one
 place (`server/crates/nano-tls`). It negotiates the hybrid post-quantum key
 exchange **`X25519MLKEM768`** (X25519 + ML-KEM-768) by default, which protects
 recorded traffic against "harvest now, decrypt later".
@@ -1249,7 +1252,7 @@ GET /console/api/traces/{instanceKey}
 | `NANOBPMN_TRACE_FILE_FLUSH_MS` | 1000 | How often the writer thread flushes its buffer to the file, on an absolute deadline that does not move when new traces arrive. A crash can lose at most one flush interval of traces. |
 
 > **Roadmap:** beyond the Camunda-compatible engine, see
-> [`docs/process-optimization-design.md`](docs/process-optimization-design.md) for
+> [ProcessOS](https://github.com/nanobpm/processos), its own repository, for
 > the closed-loop **runtime process optimization** direction — execution trace
 > export, deterministic recorded-input replay, WASM-powered simulation, a cost/SLA
 > model, canary experiments, and an LLM-in-the-loop reasoning plane built on the

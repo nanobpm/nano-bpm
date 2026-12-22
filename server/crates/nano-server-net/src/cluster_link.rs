@@ -657,6 +657,40 @@ mod tests {
         assert_eq!(gate.admit(peer).await, Ok(()));
     }
 
+    /// #2900: one source floods handshakes while real peers reconnect. The
+    /// flood exhausts only its own bucket (every refusal is per-source, never
+    /// the node-wide ceiling), so each peer's reconnects are all admitted.
+    #[tokio::test]
+    async fn a_single_source_flood_does_not_block_reconnecting_peers() {
+        // Default node-wide ceiling; a small per-source burst, no refill.
+        let gate = Admission::rate_limit_only(0, 5);
+        let flooder: IpAddr = "10.0.1.66".parse().unwrap();
+        let mut flood_admitted = 0;
+        let mut peers_admitted = 0;
+        for round in 0..5 {
+            for _ in 0..200 {
+                match gate.admit(flooder).await {
+                    Ok(()) => flood_admitted += 1,
+                    Err(r) => assert_eq!(r, Refusal::RateLimited, "round {round}"),
+                }
+            }
+            for peer in 0..10u8 {
+                assert_eq!(
+                    gate.admit(v4(peer)).await,
+                    Ok(()),
+                    "peer {peer} round {round}"
+                );
+                peers_admitted += 1;
+            }
+        }
+        assert_eq!(flood_admitted, 5, "the flooder gets its burst only");
+        assert_eq!(peers_admitted, 50);
+        assert!(
+            flood_admitted + peers_admitted < DEFAULT_GLOBAL_HANDSHAKE_BURST,
+            "the ceiling was never reached"
+        );
+    }
+
     /// #2746: the node-wide ceiling bounds the handshakes of many sources
     /// together, after each one's own bucket admitted.
     #[tokio::test]

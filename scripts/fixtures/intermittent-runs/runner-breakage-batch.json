@@ -1,0 +1,1649 @@
+{
+ "_comment": "Replay of the jwulf/c8ctl-plugin-nano #567-#607 incident (2026-12-17), reconstructed from the filed issues: each issue (test name from its title, file from its Test file line) and every run URL/branch/SHA its Failing runs list recorded. #590 is an unrelated issue in that range. Per-run suspect sets are the issues that listed that run.",
+ "defaultBranch": "main",
+ "runs": [
+  {
+   "ref": {
+    "url": "https://github.com/jwulf/c8ctl-plugin-nano/actions/runs/49966830146",
+    "branch": "feat/issue-407",
+    "sha": "4c7335df2a55",
+    "event": "pull_request",
+    "date": "2026-12-17"
+   },
+   "suspects": [
+    {
+     "issue": 567,
+     "name": "runAgentJob (host) idle-timeout kills a silent harness",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 568,
+     "name": "runAgentJob (host) idle-timeout does NOT kill a harness that keeps producing output",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 569,
+     "name": "sampleSubtreeCpu reports descendants + advancing CPU for a working subtree",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 570,
+     "name": "sampleSubtreeCpu: no descendants for a childless process; null for a bogus pid",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 571,
+     "name": "parsePsTime parses ps CPU time fields into seconds",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 572,
+     "name": "sampleWorkspaceCpuProc filters by cwd prefix and sums utime+stime",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 573,
+     "name": "sampleWorkspaceCpu returns null on unsupported platforms and a shaped sample on linux/darwin",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 574,
+     "name": "runAgentJob (host) idle-timeout does NOT kill when a workspace-cwd process outside the tree burns CPU",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 575,
+     "name": "runAgentJob (host) idle-timeout does NOT kill a silent harness with a CPU-active descendant",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 576,
+     "name": "runAgentJob (host) idle-timeout DOES kill a silent, CPU-idle tree",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 577,
+     "name": "normalizeTaskEnvelope carries per-task idle/recovery/timeout overrides",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 578,
+     "name": "resolveLivenessOverrides: envelope overrides worker defaults; absent → unchanged; over-max → clamped",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 579,
+     "name": "derivePollTimeoutMs: defaults to 30s but honours 0 and negative",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 580,
+     "name": "applyAssign unions new capabilities into an existing profile (canonical, additive)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 581,
+     "name": "applyAssign is idempotent: assigning existing capabilities is a no-op (added is empty)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 582,
+     "name": "applyAssign accepts an array of capabilities and adds to an empty set",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 583,
+     "name": "diffJobTypes: added-only (capability gained via assign) — no drains",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 584,
+     "name": "diffJobTypes: removed-only (capability revoked) — no spawns",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 585,
+     "name": "diffJobTypes: no-op when the sets match (unchanged types untouched)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 586,
+     "name": "diffJobTypes: preserves --job-type extras as unchanged (they live in both sets)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 587,
+     "name": "resolveAssignInputs: positional name — first positional is the name, rest are capabilities",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 588,
+     "name": "resolveAssignInputs: --name — every positional is a capability (no first-cap drop)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 589,
+     "name": "resolveAssignInputs: --name with --capabilities and positionals are all unioned",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 591,
+     "name": "resolveAssignInputs: positional name with only --capabilities (no capability positionals)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 592,
+     "name": "ghAuthEnv: pins GH_HOST to github.com and drops ambient GH_REPO on both paths (#477)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 593,
+     "name": "ghAuthEnv: token path sets the job token and non-interactive flags",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 594,
+     "name": "ghAuthEnv: no-token path scrubs ambient credentials and isolates GH_CONFIG_DIR",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 595,
+     "name": "ghAuthEnv: no-token path fails closed — GH_CONFIG_DIR is set even when the dir cannot be created",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 596,
+     "name": "sampleWorkspaceCpuLsof matches nested and physical (realpath) cwds",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 597,
+     "name": "sampleWorkspaceCpuProc matches the physical cwd of a symlinked root",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 598,
+     "name": "pidSetChanged detects child exit/spawn turnover and ignores identical sets (#308)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 599,
+     "name": "sampleSubtreeCpuPs returns sorted descendant pids alongside cpu (#308)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 600,
+     "name": "createIdleLivenessMonitor survives a real silent subtree cycling short-lived CPU-busy children via ps sampler (#308)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 601,
+     "name": "runAgentJob (host) #320 exports the four fence vars, which beat profile/setup env",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 602,
+     "name": "runAgentJob (container) #320 forwards only the mounted /nano-agent fence, never the host socket/token",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 603,
+     "name": "finalizeGit opens the recovered-delivery PR from the agent's failed gh pr create (#477)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 604,
+     "name": "finalizeGit never replays an attempt aimed at another head; no report ⇒ no PR (#477 review)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 605,
+     "name": "finalizeGit keeps a recovered PR draft for blocked/failed/unfinished runs (#477 review)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 606,
+     "name": "finalizeGit falls back to commit subject/body + report and never re-opens an existing PR (#477)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 607,
+     "name": "#477: postAgentAttribution skips once the lease deadline is exhausted (no gh spawn)",
+     "file": "agent-workers.test.mjs"
+    }
+   ]
+  },
+  {
+   "ref": {
+    "url": "https://github.com/jwulf/c8ctl-plugin-nano/actions/runs/49970611718",
+    "branch": "feat/issue-393",
+    "sha": "88b9e43b33ef",
+    "event": "pull_request",
+    "date": "2026-12-17"
+   },
+   "suspects": [
+    {
+     "issue": 567,
+     "name": "runAgentJob (host) idle-timeout kills a silent harness",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 568,
+     "name": "runAgentJob (host) idle-timeout does NOT kill a harness that keeps producing output",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 569,
+     "name": "sampleSubtreeCpu reports descendants + advancing CPU for a working subtree",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 570,
+     "name": "sampleSubtreeCpu: no descendants for a childless process; null for a bogus pid",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 571,
+     "name": "parsePsTime parses ps CPU time fields into seconds",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 572,
+     "name": "sampleWorkspaceCpuProc filters by cwd prefix and sums utime+stime",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 573,
+     "name": "sampleWorkspaceCpu returns null on unsupported platforms and a shaped sample on linux/darwin",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 574,
+     "name": "runAgentJob (host) idle-timeout does NOT kill when a workspace-cwd process outside the tree burns CPU",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 575,
+     "name": "runAgentJob (host) idle-timeout does NOT kill a silent harness with a CPU-active descendant",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 576,
+     "name": "runAgentJob (host) idle-timeout DOES kill a silent, CPU-idle tree",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 577,
+     "name": "normalizeTaskEnvelope carries per-task idle/recovery/timeout overrides",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 578,
+     "name": "resolveLivenessOverrides: envelope overrides worker defaults; absent → unchanged; over-max → clamped",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 579,
+     "name": "derivePollTimeoutMs: defaults to 30s but honours 0 and negative",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 580,
+     "name": "applyAssign unions new capabilities into an existing profile (canonical, additive)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 581,
+     "name": "applyAssign is idempotent: assigning existing capabilities is a no-op (added is empty)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 582,
+     "name": "applyAssign accepts an array of capabilities and adds to an empty set",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 583,
+     "name": "diffJobTypes: added-only (capability gained via assign) — no drains",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 584,
+     "name": "diffJobTypes: removed-only (capability revoked) — no spawns",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 585,
+     "name": "diffJobTypes: no-op when the sets match (unchanged types untouched)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 586,
+     "name": "diffJobTypes: preserves --job-type extras as unchanged (they live in both sets)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 587,
+     "name": "resolveAssignInputs: positional name — first positional is the name, rest are capabilities",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 588,
+     "name": "resolveAssignInputs: --name — every positional is a capability (no first-cap drop)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 589,
+     "name": "resolveAssignInputs: --name with --capabilities and positionals are all unioned",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 591,
+     "name": "resolveAssignInputs: positional name with only --capabilities (no capability positionals)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 592,
+     "name": "ghAuthEnv: pins GH_HOST to github.com and drops ambient GH_REPO on both paths (#477)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 593,
+     "name": "ghAuthEnv: token path sets the job token and non-interactive flags",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 594,
+     "name": "ghAuthEnv: no-token path scrubs ambient credentials and isolates GH_CONFIG_DIR",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 595,
+     "name": "ghAuthEnv: no-token path fails closed — GH_CONFIG_DIR is set even when the dir cannot be created",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 596,
+     "name": "sampleWorkspaceCpuLsof matches nested and physical (realpath) cwds",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 597,
+     "name": "sampleWorkspaceCpuProc matches the physical cwd of a symlinked root",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 598,
+     "name": "pidSetChanged detects child exit/spawn turnover and ignores identical sets (#308)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 599,
+     "name": "sampleSubtreeCpuPs returns sorted descendant pids alongside cpu (#308)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 600,
+     "name": "createIdleLivenessMonitor survives a real silent subtree cycling short-lived CPU-busy children via ps sampler (#308)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 601,
+     "name": "runAgentJob (host) #320 exports the four fence vars, which beat profile/setup env",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 602,
+     "name": "runAgentJob (container) #320 forwards only the mounted /nano-agent fence, never the host socket/token",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 603,
+     "name": "finalizeGit opens the recovered-delivery PR from the agent's failed gh pr create (#477)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 604,
+     "name": "finalizeGit never replays an attempt aimed at another head; no report ⇒ no PR (#477 review)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 605,
+     "name": "finalizeGit keeps a recovered PR draft for blocked/failed/unfinished runs (#477 review)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 606,
+     "name": "finalizeGit falls back to commit subject/body + report and never re-opens an existing PR (#477)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 607,
+     "name": "#477: postAgentAttribution skips once the lease deadline is exhausted (no gh spawn)",
+     "file": "agent-workers.test.mjs"
+    }
+   ]
+  },
+  {
+   "ref": {
+    "url": "https://github.com/jwulf/c8ctl-plugin-nano/actions/runs/49971804418",
+    "branch": "feat/issue-407",
+    "sha": "a1cb1141a273",
+    "event": "pull_request",
+    "date": "2026-12-17"
+   },
+   "suspects": [
+    {
+     "issue": 567,
+     "name": "runAgentJob (host) idle-timeout kills a silent harness",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 568,
+     "name": "runAgentJob (host) idle-timeout does NOT kill a harness that keeps producing output",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 569,
+     "name": "sampleSubtreeCpu reports descendants + advancing CPU for a working subtree",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 570,
+     "name": "sampleSubtreeCpu: no descendants for a childless process; null for a bogus pid",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 571,
+     "name": "parsePsTime parses ps CPU time fields into seconds",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 572,
+     "name": "sampleWorkspaceCpuProc filters by cwd prefix and sums utime+stime",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 573,
+     "name": "sampleWorkspaceCpu returns null on unsupported platforms and a shaped sample on linux/darwin",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 574,
+     "name": "runAgentJob (host) idle-timeout does NOT kill when a workspace-cwd process outside the tree burns CPU",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 575,
+     "name": "runAgentJob (host) idle-timeout does NOT kill a silent harness with a CPU-active descendant",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 576,
+     "name": "runAgentJob (host) idle-timeout DOES kill a silent, CPU-idle tree",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 577,
+     "name": "normalizeTaskEnvelope carries per-task idle/recovery/timeout overrides",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 578,
+     "name": "resolveLivenessOverrides: envelope overrides worker defaults; absent → unchanged; over-max → clamped",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 579,
+     "name": "derivePollTimeoutMs: defaults to 30s but honours 0 and negative",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 580,
+     "name": "applyAssign unions new capabilities into an existing profile (canonical, additive)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 581,
+     "name": "applyAssign is idempotent: assigning existing capabilities is a no-op (added is empty)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 582,
+     "name": "applyAssign accepts an array of capabilities and adds to an empty set",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 583,
+     "name": "diffJobTypes: added-only (capability gained via assign) — no drains",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 584,
+     "name": "diffJobTypes: removed-only (capability revoked) — no spawns",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 585,
+     "name": "diffJobTypes: no-op when the sets match (unchanged types untouched)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 586,
+     "name": "diffJobTypes: preserves --job-type extras as unchanged (they live in both sets)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 587,
+     "name": "resolveAssignInputs: positional name — first positional is the name, rest are capabilities",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 588,
+     "name": "resolveAssignInputs: --name — every positional is a capability (no first-cap drop)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 589,
+     "name": "resolveAssignInputs: --name with --capabilities and positionals are all unioned",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 591,
+     "name": "resolveAssignInputs: positional name with only --capabilities (no capability positionals)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 592,
+     "name": "ghAuthEnv: pins GH_HOST to github.com and drops ambient GH_REPO on both paths (#477)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 593,
+     "name": "ghAuthEnv: token path sets the job token and non-interactive flags",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 594,
+     "name": "ghAuthEnv: no-token path scrubs ambient credentials and isolates GH_CONFIG_DIR",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 595,
+     "name": "ghAuthEnv: no-token path fails closed — GH_CONFIG_DIR is set even when the dir cannot be created",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 596,
+     "name": "sampleWorkspaceCpuLsof matches nested and physical (realpath) cwds",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 597,
+     "name": "sampleWorkspaceCpuProc matches the physical cwd of a symlinked root",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 598,
+     "name": "pidSetChanged detects child exit/spawn turnover and ignores identical sets (#308)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 599,
+     "name": "sampleSubtreeCpuPs returns sorted descendant pids alongside cpu (#308)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 600,
+     "name": "createIdleLivenessMonitor survives a real silent subtree cycling short-lived CPU-busy children via ps sampler (#308)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 601,
+     "name": "runAgentJob (host) #320 exports the four fence vars, which beat profile/setup env",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 602,
+     "name": "runAgentJob (container) #320 forwards only the mounted /nano-agent fence, never the host socket/token",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 603,
+     "name": "finalizeGit opens the recovered-delivery PR from the agent's failed gh pr create (#477)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 604,
+     "name": "finalizeGit never replays an attempt aimed at another head; no report ⇒ no PR (#477 review)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 605,
+     "name": "finalizeGit keeps a recovered PR draft for blocked/failed/unfinished runs (#477 review)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 606,
+     "name": "finalizeGit falls back to commit subject/body + report and never re-opens an existing PR (#477)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 607,
+     "name": "#477: postAgentAttribution skips once the lease deadline is exhausted (no gh spawn)",
+     "file": "agent-workers.test.mjs"
+    }
+   ]
+  },
+  {
+   "ref": {
+    "url": "https://github.com/jwulf/c8ctl-plugin-nano/actions/runs/49982085781",
+    "branch": "feat/issue-393",
+    "sha": "d049db9ac899",
+    "event": "pull_request",
+    "date": "2026-12-17"
+   },
+   "suspects": [
+    {
+     "issue": 567,
+     "name": "runAgentJob (host) idle-timeout kills a silent harness",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 568,
+     "name": "runAgentJob (host) idle-timeout does NOT kill a harness that keeps producing output",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 569,
+     "name": "sampleSubtreeCpu reports descendants + advancing CPU for a working subtree",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 570,
+     "name": "sampleSubtreeCpu: no descendants for a childless process; null for a bogus pid",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 571,
+     "name": "parsePsTime parses ps CPU time fields into seconds",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 572,
+     "name": "sampleWorkspaceCpuProc filters by cwd prefix and sums utime+stime",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 573,
+     "name": "sampleWorkspaceCpu returns null on unsupported platforms and a shaped sample on linux/darwin",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 574,
+     "name": "runAgentJob (host) idle-timeout does NOT kill when a workspace-cwd process outside the tree burns CPU",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 575,
+     "name": "runAgentJob (host) idle-timeout does NOT kill a silent harness with a CPU-active descendant",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 576,
+     "name": "runAgentJob (host) idle-timeout DOES kill a silent, CPU-idle tree",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 577,
+     "name": "normalizeTaskEnvelope carries per-task idle/recovery/timeout overrides",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 578,
+     "name": "resolveLivenessOverrides: envelope overrides worker defaults; absent → unchanged; over-max → clamped",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 579,
+     "name": "derivePollTimeoutMs: defaults to 30s but honours 0 and negative",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 580,
+     "name": "applyAssign unions new capabilities into an existing profile (canonical, additive)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 581,
+     "name": "applyAssign is idempotent: assigning existing capabilities is a no-op (added is empty)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 582,
+     "name": "applyAssign accepts an array of capabilities and adds to an empty set",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 583,
+     "name": "diffJobTypes: added-only (capability gained via assign) — no drains",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 584,
+     "name": "diffJobTypes: removed-only (capability revoked) — no spawns",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 585,
+     "name": "diffJobTypes: no-op when the sets match (unchanged types untouched)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 586,
+     "name": "diffJobTypes: preserves --job-type extras as unchanged (they live in both sets)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 587,
+     "name": "resolveAssignInputs: positional name — first positional is the name, rest are capabilities",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 588,
+     "name": "resolveAssignInputs: --name — every positional is a capability (no first-cap drop)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 589,
+     "name": "resolveAssignInputs: --name with --capabilities and positionals are all unioned",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 591,
+     "name": "resolveAssignInputs: positional name with only --capabilities (no capability positionals)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 592,
+     "name": "ghAuthEnv: pins GH_HOST to github.com and drops ambient GH_REPO on both paths (#477)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 593,
+     "name": "ghAuthEnv: token path sets the job token and non-interactive flags",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 594,
+     "name": "ghAuthEnv: no-token path scrubs ambient credentials and isolates GH_CONFIG_DIR",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 595,
+     "name": "ghAuthEnv: no-token path fails closed — GH_CONFIG_DIR is set even when the dir cannot be created",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 596,
+     "name": "sampleWorkspaceCpuLsof matches nested and physical (realpath) cwds",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 597,
+     "name": "sampleWorkspaceCpuProc matches the physical cwd of a symlinked root",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 598,
+     "name": "pidSetChanged detects child exit/spawn turnover and ignores identical sets (#308)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 599,
+     "name": "sampleSubtreeCpuPs returns sorted descendant pids alongside cpu (#308)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 600,
+     "name": "createIdleLivenessMonitor survives a real silent subtree cycling short-lived CPU-busy children via ps sampler (#308)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 601,
+     "name": "runAgentJob (host) #320 exports the four fence vars, which beat profile/setup env",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 602,
+     "name": "runAgentJob (container) #320 forwards only the mounted /nano-agent fence, never the host socket/token",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 603,
+     "name": "finalizeGit opens the recovered-delivery PR from the agent's failed gh pr create (#477)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 604,
+     "name": "finalizeGit never replays an attempt aimed at another head; no report ⇒ no PR (#477 review)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 605,
+     "name": "finalizeGit keeps a recovered PR draft for blocked/failed/unfinished runs (#477 review)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 606,
+     "name": "finalizeGit falls back to commit subject/body + report and never re-opens an existing PR (#477)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 607,
+     "name": "#477: postAgentAttribution skips once the lease deadline is exhausted (no gh spawn)",
+     "file": "agent-workers.test.mjs"
+    }
+   ]
+  },
+  {
+   "ref": {
+    "url": "https://github.com/jwulf/c8ctl-plugin-nano/actions/runs/49992894788",
+    "branch": "feat/issue-393",
+    "sha": "6241f8dc1038",
+    "event": "pull_request",
+    "date": "2026-12-17"
+   },
+   "suspects": [
+    {
+     "issue": 576,
+     "name": "runAgentJob (host) idle-timeout DOES kill a silent, CPU-idle tree",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 577,
+     "name": "normalizeTaskEnvelope carries per-task idle/recovery/timeout overrides",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 578,
+     "name": "resolveLivenessOverrides: envelope overrides worker defaults; absent → unchanged; over-max → clamped",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 579,
+     "name": "derivePollTimeoutMs: defaults to 30s but honours 0 and negative",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 580,
+     "name": "applyAssign unions new capabilities into an existing profile (canonical, additive)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 581,
+     "name": "applyAssign is idempotent: assigning existing capabilities is a no-op (added is empty)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 582,
+     "name": "applyAssign accepts an array of capabilities and adds to an empty set",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 583,
+     "name": "diffJobTypes: added-only (capability gained via assign) — no drains",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 584,
+     "name": "diffJobTypes: removed-only (capability revoked) — no spawns",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 585,
+     "name": "diffJobTypes: no-op when the sets match (unchanged types untouched)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 586,
+     "name": "diffJobTypes: preserves --job-type extras as unchanged (they live in both sets)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 587,
+     "name": "resolveAssignInputs: positional name — first positional is the name, rest are capabilities",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 588,
+     "name": "resolveAssignInputs: --name — every positional is a capability (no first-cap drop)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 589,
+     "name": "resolveAssignInputs: --name with --capabilities and positionals are all unioned",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 591,
+     "name": "resolveAssignInputs: positional name with only --capabilities (no capability positionals)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 592,
+     "name": "ghAuthEnv: pins GH_HOST to github.com and drops ambient GH_REPO on both paths (#477)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 593,
+     "name": "ghAuthEnv: token path sets the job token and non-interactive flags",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 594,
+     "name": "ghAuthEnv: no-token path scrubs ambient credentials and isolates GH_CONFIG_DIR",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 595,
+     "name": "ghAuthEnv: no-token path fails closed — GH_CONFIG_DIR is set even when the dir cannot be created",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 596,
+     "name": "sampleWorkspaceCpuLsof matches nested and physical (realpath) cwds",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 597,
+     "name": "sampleWorkspaceCpuProc matches the physical cwd of a symlinked root",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 598,
+     "name": "pidSetChanged detects child exit/spawn turnover and ignores identical sets (#308)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 599,
+     "name": "sampleSubtreeCpuPs returns sorted descendant pids alongside cpu (#308)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 600,
+     "name": "createIdleLivenessMonitor survives a real silent subtree cycling short-lived CPU-busy children via ps sampler (#308)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 601,
+     "name": "runAgentJob (host) #320 exports the four fence vars, which beat profile/setup env",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 602,
+     "name": "runAgentJob (container) #320 forwards only the mounted /nano-agent fence, never the host socket/token",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 603,
+     "name": "finalizeGit opens the recovered-delivery PR from the agent's failed gh pr create (#477)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 604,
+     "name": "finalizeGit never replays an attempt aimed at another head; no report ⇒ no PR (#477 review)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 605,
+     "name": "finalizeGit keeps a recovered PR draft for blocked/failed/unfinished runs (#477 review)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 606,
+     "name": "finalizeGit falls back to commit subject/body + report and never re-opens an existing PR (#477)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 607,
+     "name": "#477: postAgentAttribution skips once the lease deadline is exhausted (no gh spawn)",
+     "file": "agent-workers.test.mjs"
+    }
+   ]
+  },
+  {
+   "ref": {
+    "url": "https://github.com/jwulf/c8ctl-plugin-nano/actions/runs/50005443351",
+    "branch": "feat/issue-393",
+    "sha": "5e444c0ac833",
+    "event": "pull_request",
+    "date": "2026-12-17"
+   },
+   "suspects": [
+    {
+     "issue": 567,
+     "name": "runAgentJob (host) idle-timeout kills a silent harness",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 568,
+     "name": "runAgentJob (host) idle-timeout does NOT kill a harness that keeps producing output",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 569,
+     "name": "sampleSubtreeCpu reports descendants + advancing CPU for a working subtree",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 570,
+     "name": "sampleSubtreeCpu: no descendants for a childless process; null for a bogus pid",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 571,
+     "name": "parsePsTime parses ps CPU time fields into seconds",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 572,
+     "name": "sampleWorkspaceCpuProc filters by cwd prefix and sums utime+stime",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 573,
+     "name": "sampleWorkspaceCpu returns null on unsupported platforms and a shaped sample on linux/darwin",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 574,
+     "name": "runAgentJob (host) idle-timeout does NOT kill when a workspace-cwd process outside the tree burns CPU",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 575,
+     "name": "runAgentJob (host) idle-timeout does NOT kill a silent harness with a CPU-active descendant",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 576,
+     "name": "runAgentJob (host) idle-timeout DOES kill a silent, CPU-idle tree",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 577,
+     "name": "normalizeTaskEnvelope carries per-task idle/recovery/timeout overrides",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 578,
+     "name": "resolveLivenessOverrides: envelope overrides worker defaults; absent → unchanged; over-max → clamped",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 579,
+     "name": "derivePollTimeoutMs: defaults to 30s but honours 0 and negative",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 580,
+     "name": "applyAssign unions new capabilities into an existing profile (canonical, additive)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 581,
+     "name": "applyAssign is idempotent: assigning existing capabilities is a no-op (added is empty)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 582,
+     "name": "applyAssign accepts an array of capabilities and adds to an empty set",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 583,
+     "name": "diffJobTypes: added-only (capability gained via assign) — no drains",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 584,
+     "name": "diffJobTypes: removed-only (capability revoked) — no spawns",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 585,
+     "name": "diffJobTypes: no-op when the sets match (unchanged types untouched)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 586,
+     "name": "diffJobTypes: preserves --job-type extras as unchanged (they live in both sets)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 587,
+     "name": "resolveAssignInputs: positional name — first positional is the name, rest are capabilities",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 588,
+     "name": "resolveAssignInputs: --name — every positional is a capability (no first-cap drop)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 589,
+     "name": "resolveAssignInputs: --name with --capabilities and positionals are all unioned",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 591,
+     "name": "resolveAssignInputs: positional name with only --capabilities (no capability positionals)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 592,
+     "name": "ghAuthEnv: pins GH_HOST to github.com and drops ambient GH_REPO on both paths (#477)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 593,
+     "name": "ghAuthEnv: token path sets the job token and non-interactive flags",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 594,
+     "name": "ghAuthEnv: no-token path scrubs ambient credentials and isolates GH_CONFIG_DIR",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 595,
+     "name": "ghAuthEnv: no-token path fails closed — GH_CONFIG_DIR is set even when the dir cannot be created",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 596,
+     "name": "sampleWorkspaceCpuLsof matches nested and physical (realpath) cwds",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 597,
+     "name": "sampleWorkspaceCpuProc matches the physical cwd of a symlinked root",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 598,
+     "name": "pidSetChanged detects child exit/spawn turnover and ignores identical sets (#308)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 599,
+     "name": "sampleSubtreeCpuPs returns sorted descendant pids alongside cpu (#308)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 600,
+     "name": "createIdleLivenessMonitor survives a real silent subtree cycling short-lived CPU-busy children via ps sampler (#308)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 601,
+     "name": "runAgentJob (host) #320 exports the four fence vars, which beat profile/setup env",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 602,
+     "name": "runAgentJob (container) #320 forwards only the mounted /nano-agent fence, never the host socket/token",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 603,
+     "name": "finalizeGit opens the recovered-delivery PR from the agent's failed gh pr create (#477)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 604,
+     "name": "finalizeGit never replays an attempt aimed at another head; no report ⇒ no PR (#477 review)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 605,
+     "name": "finalizeGit keeps a recovered PR draft for blocked/failed/unfinished runs (#477 review)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 606,
+     "name": "finalizeGit falls back to commit subject/body + report and never re-opens an existing PR (#477)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 607,
+     "name": "#477: postAgentAttribution skips once the lease deadline is exhausted (no gh spawn)",
+     "file": "agent-workers.test.mjs"
+    }
+   ]
+  },
+  {
+   "ref": {
+    "url": "https://github.com/jwulf/c8ctl-plugin-nano/actions/runs/50014127901",
+    "branch": "feat/issue-393",
+    "sha": "91303512cf5a",
+    "event": "pull_request",
+    "date": "2026-12-17"
+   },
+   "suspects": [
+    {
+     "issue": 567,
+     "name": "runAgentJob (host) idle-timeout kills a silent harness",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 568,
+     "name": "runAgentJob (host) idle-timeout does NOT kill a harness that keeps producing output",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 569,
+     "name": "sampleSubtreeCpu reports descendants + advancing CPU for a working subtree",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 570,
+     "name": "sampleSubtreeCpu: no descendants for a childless process; null for a bogus pid",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 571,
+     "name": "parsePsTime parses ps CPU time fields into seconds",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 572,
+     "name": "sampleWorkspaceCpuProc filters by cwd prefix and sums utime+stime",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 573,
+     "name": "sampleWorkspaceCpu returns null on unsupported platforms and a shaped sample on linux/darwin",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 574,
+     "name": "runAgentJob (host) idle-timeout does NOT kill when a workspace-cwd process outside the tree burns CPU",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 575,
+     "name": "runAgentJob (host) idle-timeout does NOT kill a silent harness with a CPU-active descendant",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 576,
+     "name": "runAgentJob (host) idle-timeout DOES kill a silent, CPU-idle tree",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 577,
+     "name": "normalizeTaskEnvelope carries per-task idle/recovery/timeout overrides",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 578,
+     "name": "resolveLivenessOverrides: envelope overrides worker defaults; absent → unchanged; over-max → clamped",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 579,
+     "name": "derivePollTimeoutMs: defaults to 30s but honours 0 and negative",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 580,
+     "name": "applyAssign unions new capabilities into an existing profile (canonical, additive)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 581,
+     "name": "applyAssign is idempotent: assigning existing capabilities is a no-op (added is empty)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 582,
+     "name": "applyAssign accepts an array of capabilities and adds to an empty set",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 583,
+     "name": "diffJobTypes: added-only (capability gained via assign) — no drains",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 584,
+     "name": "diffJobTypes: removed-only (capability revoked) — no spawns",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 585,
+     "name": "diffJobTypes: no-op when the sets match (unchanged types untouched)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 586,
+     "name": "diffJobTypes: preserves --job-type extras as unchanged (they live in both sets)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 587,
+     "name": "resolveAssignInputs: positional name — first positional is the name, rest are capabilities",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 588,
+     "name": "resolveAssignInputs: --name — every positional is a capability (no first-cap drop)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 589,
+     "name": "resolveAssignInputs: --name with --capabilities and positionals are all unioned",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 591,
+     "name": "resolveAssignInputs: positional name with only --capabilities (no capability positionals)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 592,
+     "name": "ghAuthEnv: pins GH_HOST to github.com and drops ambient GH_REPO on both paths (#477)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 593,
+     "name": "ghAuthEnv: token path sets the job token and non-interactive flags",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 594,
+     "name": "ghAuthEnv: no-token path scrubs ambient credentials and isolates GH_CONFIG_DIR",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 595,
+     "name": "ghAuthEnv: no-token path fails closed — GH_CONFIG_DIR is set even when the dir cannot be created",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 596,
+     "name": "sampleWorkspaceCpuLsof matches nested and physical (realpath) cwds",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 597,
+     "name": "sampleWorkspaceCpuProc matches the physical cwd of a symlinked root",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 598,
+     "name": "pidSetChanged detects child exit/spawn turnover and ignores identical sets (#308)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 599,
+     "name": "sampleSubtreeCpuPs returns sorted descendant pids alongside cpu (#308)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 600,
+     "name": "createIdleLivenessMonitor survives a real silent subtree cycling short-lived CPU-busy children via ps sampler (#308)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 601,
+     "name": "runAgentJob (host) #320 exports the four fence vars, which beat profile/setup env",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 602,
+     "name": "runAgentJob (container) #320 forwards only the mounted /nano-agent fence, never the host socket/token",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 603,
+     "name": "finalizeGit opens the recovered-delivery PR from the agent's failed gh pr create (#477)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 604,
+     "name": "finalizeGit never replays an attempt aimed at another head; no report ⇒ no PR (#477 review)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 605,
+     "name": "finalizeGit keeps a recovered PR draft for blocked/failed/unfinished runs (#477 review)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 606,
+     "name": "finalizeGit falls back to commit subject/body + report and never re-opens an existing PR (#477)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 607,
+     "name": "#477: postAgentAttribution skips once the lease deadline is exhausted (no gh spawn)",
+     "file": "agent-workers.test.mjs"
+    }
+   ]
+  },
+  {
+   "ref": {
+    "url": "https://github.com/jwulf/c8ctl-plugin-nano/actions/runs/50022350352",
+    "branch": "feat/issue-393",
+    "sha": "169ba5616c2a",
+    "event": "pull_request",
+    "date": "2026-12-17"
+   },
+   "suspects": [
+    {
+     "issue": 567,
+     "name": "runAgentJob (host) idle-timeout kills a silent harness",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 568,
+     "name": "runAgentJob (host) idle-timeout does NOT kill a harness that keeps producing output",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 569,
+     "name": "sampleSubtreeCpu reports descendants + advancing CPU for a working subtree",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 570,
+     "name": "sampleSubtreeCpu: no descendants for a childless process; null for a bogus pid",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 571,
+     "name": "parsePsTime parses ps CPU time fields into seconds",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 572,
+     "name": "sampleWorkspaceCpuProc filters by cwd prefix and sums utime+stime",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 573,
+     "name": "sampleWorkspaceCpu returns null on unsupported platforms and a shaped sample on linux/darwin",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 574,
+     "name": "runAgentJob (host) idle-timeout does NOT kill when a workspace-cwd process outside the tree burns CPU",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 575,
+     "name": "runAgentJob (host) idle-timeout does NOT kill a silent harness with a CPU-active descendant",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 576,
+     "name": "runAgentJob (host) idle-timeout DOES kill a silent, CPU-idle tree",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 577,
+     "name": "normalizeTaskEnvelope carries per-task idle/recovery/timeout overrides",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 578,
+     "name": "resolveLivenessOverrides: envelope overrides worker defaults; absent → unchanged; over-max → clamped",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 579,
+     "name": "derivePollTimeoutMs: defaults to 30s but honours 0 and negative",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 580,
+     "name": "applyAssign unions new capabilities into an existing profile (canonical, additive)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 581,
+     "name": "applyAssign is idempotent: assigning existing capabilities is a no-op (added is empty)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 582,
+     "name": "applyAssign accepts an array of capabilities and adds to an empty set",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 583,
+     "name": "diffJobTypes: added-only (capability gained via assign) — no drains",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 584,
+     "name": "diffJobTypes: removed-only (capability revoked) — no spawns",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 585,
+     "name": "diffJobTypes: no-op when the sets match (unchanged types untouched)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 586,
+     "name": "diffJobTypes: preserves --job-type extras as unchanged (they live in both sets)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 587,
+     "name": "resolveAssignInputs: positional name — first positional is the name, rest are capabilities",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 588,
+     "name": "resolveAssignInputs: --name — every positional is a capability (no first-cap drop)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 589,
+     "name": "resolveAssignInputs: --name with --capabilities and positionals are all unioned",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 591,
+     "name": "resolveAssignInputs: positional name with only --capabilities (no capability positionals)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 592,
+     "name": "ghAuthEnv: pins GH_HOST to github.com and drops ambient GH_REPO on both paths (#477)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 593,
+     "name": "ghAuthEnv: token path sets the job token and non-interactive flags",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 594,
+     "name": "ghAuthEnv: no-token path scrubs ambient credentials and isolates GH_CONFIG_DIR",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 595,
+     "name": "ghAuthEnv: no-token path fails closed — GH_CONFIG_DIR is set even when the dir cannot be created",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 596,
+     "name": "sampleWorkspaceCpuLsof matches nested and physical (realpath) cwds",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 597,
+     "name": "sampleWorkspaceCpuProc matches the physical cwd of a symlinked root",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 598,
+     "name": "pidSetChanged detects child exit/spawn turnover and ignores identical sets (#308)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 599,
+     "name": "sampleSubtreeCpuPs returns sorted descendant pids alongside cpu (#308)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 600,
+     "name": "createIdleLivenessMonitor survives a real silent subtree cycling short-lived CPU-busy children via ps sampler (#308)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 601,
+     "name": "runAgentJob (host) #320 exports the four fence vars, which beat profile/setup env",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 602,
+     "name": "runAgentJob (container) #320 forwards only the mounted /nano-agent fence, never the host socket/token",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 603,
+     "name": "finalizeGit opens the recovered-delivery PR from the agent's failed gh pr create (#477)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 604,
+     "name": "finalizeGit never replays an attempt aimed at another head; no report ⇒ no PR (#477 review)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 605,
+     "name": "finalizeGit keeps a recovered PR draft for blocked/failed/unfinished runs (#477 review)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 606,
+     "name": "finalizeGit falls back to commit subject/body + report and never re-opens an existing PR (#477)",
+     "file": "agent-workers.test.mjs"
+    },
+    {
+     "issue": 607,
+     "name": "#477: postAgentAttribution skips once the lease deadline is exhausted (no gh spawn)",
+     "file": "agent-workers.test.mjs"
+    }
+   ]
+  }
+ ]
+}

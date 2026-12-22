@@ -234,6 +234,7 @@ paths:
         - { name: incidentKey, in: path, required: true, schema: { type: string } }
       responses:
         '204': { description: The incident was resolved }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
         '500': { $ref: '#/components/responses/InternalError' }
@@ -255,6 +256,7 @@ paths:
         - { name: key, in: path, required: true, schema: { type: string } }
       responses:
         '204': { description: The instance was cancelled }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '500': { $ref: '#/components/responses/InternalError' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
@@ -277,6 +279,7 @@ paths:
       responses:
         '204': { description: The instance was suspended }
         '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '500': { $ref: '#/components/responses/InternalError' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
@@ -298,6 +301,7 @@ paths:
       responses:
         '204': { description: The instance was resumed }
         '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '500': { $ref: '#/components/responses/InternalError' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
@@ -321,6 +325,7 @@ paths:
       responses:
         '204': { description: The variables were merged }
         '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '500': { $ref: '#/components/responses/InternalError' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
@@ -1648,14 +1653,30 @@ components:
     # ---- Cluster / topology (snake_case wire fields) ----------------------
     NodeInfo:
       type: object
-      required: [node_id, address, is_self]
+      required: [node_id, address, is_self, is_observer]
       properties:
         node_id: { type: integer, format: int64 }
         address: { type: string }
         is_self: { type: boolean }
+        is_observer:
+          type: boolean
+          description: A non-voting observer node (ADR 0072); it never owns, leads or votes.
+    ObserverReplica:
+      type: object
+      required: [node_id, replication_lag]
+      properties:
+        node_id: { type: integer, format: int64 }
+        replication_lag:
+          type: integer
+          format: int64
+          nullable: true
+          description: >
+            Raft log entries the observer is behind the partition leader. Only
+            the leader knows it, so null when the answering gateway does not
+            lead the partition.
     PartitionInfo:
       type: object
-      required: [partition_id, replicas, owner, leader, raft_term, recovering]
+      required: [partition_id, replicas, owner, leader, raft_term, recovering, observers]
       properties:
         partition_id: { type: integer, format: int64 }
         replicas:
@@ -1665,6 +1686,10 @@ components:
         leader: { type: integer, format: int64, nullable: true }
         raft_term: { type: integer, format: int64, nullable: true }
         recovering: { type: boolean }
+        observers:
+          type: array
+          description: Observer nodes replicating this partition as learners (never in `replicas`).
+          items: { $ref: '#/components/schemas/ObserverReplica' }
     Topology:
       type: object
       required: [node_id, num_nodes, num_partitions, replication_factor, raft_enabled, gateway_version, nodes, partitions]

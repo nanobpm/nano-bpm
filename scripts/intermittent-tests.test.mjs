@@ -7,7 +7,9 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  repoDefaultBranch,
   e2eSubjectDirs,
+  e2eSuiteCrate,
   rustPathDepDirs,
   playwrightTestDirs,
   __setTypescriptModuleForTest,
@@ -22,9 +24,12 @@ import {
   canonicalTest,
   relativeTestFile,
   drainRuns,
+  backfillRuns,
+  backfillOutcome,
   failureExcerpt,
   nextestBlockMask,
   namesPath,
+  namesDir,
   referencedPaths,
   testSourcePath,
   inferredIdentity,
@@ -1307,6 +1312,36 @@ test("classify: a change to the app or a bundled file: package ties its Playwrig
   assert.deepEqual(e2eSubjectDirs("console/e2e/call-activity-nav.spec.ts", repoFiles, (p) => (p.endsWith("playwright.config.ts") ? cfg : null)), ["console"]);
   // An unreadable config fails safe: the lookup throws (to failSafe: a real red).
   assert.throws(() => e2eSubjectDirs("console/e2e/call-activity-nav.spec.ts", repoFiles, () => null), /cannot determine/);
+  // A named config variant (playwright.<name>.config.*) is recognized too (#2855).
+  {
+    const files = [...repoFiles, "console/playwright.tls.config.ts", "console/e2e-tls/login.spec.ts"];
+    const tlsCfg = `import { defineConfig } from "@playwright/test";\nexport default defineConfig({ testDir: "./e2e-tls" });`;
+    const r = (p) => (p === "console/playwright.tls.config.ts" ? tlsCfg : read(p));
+    assert.deepEqual(e2eSubjectDirs("console/e2e-tls/login.spec.ts", files, r), ["console", "process-explorer", "engine-wasm/pkg"]);
+    assert.deepEqual(e2eSubjectDirs("console/e2e/call-activity-nav.spec.ts", files, r), ["console", "process-explorer", "engine-wasm/pkg"]);
+    assert.throws(() => e2eSubjectDirs("console/e2e-tls/login.spec.ts", files, (p) => (p === "console/playwright.tls.config.ts" ? null : read(p))), /cannot determine/);
+  }
+  // The TLS suite drives the Rust gateway: a gateway (or path-dep) source change is related (#2855).
+  {
+    // The tie is declared in the e2e package's own manifest (#3445).
+    const m = JSON.stringify({ nanobpm: { e2eCrates: { "e2e-tls": "nanobpm-gateway-rest-server" } } });
+    const rm = (p) => (p === "console/package.json" ? m : null);
+    assert.equal(e2eSuiteCrate("console/e2e-tls/console-login.spec.ts", repoFiles, rm), "nanobpm-gateway-rest-server");
+    assert.equal(e2eSuiteCrate("console/e2e/call-activity-nav.spec.ts", repoFiles, rm), undefined);
+    assert.equal(e2eSuiteCrate("console/e2e-tlsx/a.spec.ts", repoFiles, rm), undefined);
+    const cargo = {
+      "server/Cargo.toml": `[package]\nname = "nanobpm-gateway-rest-server"\n[dependencies]\nnano-server-net = { path = "crates/nano-server-net" }\n`,
+      "server/crates/nano-server-net/Cargo.toml": `[package]\nname = "nano-server-net"\n`,
+      "website/Cargo.toml": `[package]\nname = "unrelated"\n`,
+    };
+    const files = [...repoFiles, ...Object.keys(cargo), "console/e2e-tls/console-login.spec.ts"];
+    const crateDirs = rustPathDepDirs(e2eSuiteCrate("console/e2e-tls/console-login.spec.ts", repoFiles, rm), files, (p) => cargo[p] ?? null);
+    const tls = { name: "console-login.spec.ts > login", framework: "junit", file: "console/e2e-tls/console-login.spec.ts" };
+    const c = { repoFiles: files, subjectDirs: ["console"], crateDirs };
+    assert.equal(classify(tls, ["server/src/security_gate.rs"], c).intermittent, false);
+    assert.equal(classify(tls, ["server/crates/nano-server-net/src/security/session.rs"], c).intermittent, false);
+    assert.equal(classify(tls, ["website/src/index.ts"], c).intermittent, true);
+  }
   // A same-package non-browser junit test (node:test outside testDir) is not tied.
   assert.deepEqual(e2eSubjectDirs("console/src/lib/chunkReload.test.ts", repoFiles, read), []);
   const unit = { name: "chunkReload.test.ts > x", framework: "junit", file: "console/src/lib/chunkReload.test.ts" };
@@ -1336,7 +1371,8 @@ export default defineConfig({ testIgnore: ignored, testDir: "./e2e" });`,
     "const re = (x) => { return /[\"'`]/g.test(x) };\nexport default { testDir: \"./e2e\" };",
     `export default {\n  testDir: "./e2e"\n};`,
     `module.exports = { testDir: "./e2e" };`,
-    `import { defineConfig, devices } from "@playwright/test";\nexport default defineConfig({ testDir: "./e2e", projects: [{ name: "c", use: { ...devices["Desktop Chrome"] } }] });`,
+    `import { defineConfig, devices } from "@playwright/test";\nexport default defineConfig({ testDir: "./e2e", projects: [{ name: "c", use: { ...devices["Desktop Chrome"] } }] });`,    // Review of PR 3323: a project named "require" is data, not a loader access.
+    `import { defineConfig, devices } from "@playwright/test";\nexport default defineConfig({ testDir: "./e2e", projects: [{ name: "require", use: { ...devices["Desktop Chrome"] } }] });`,
   ];
   for (const c of tiedOnly) {
     assert.deepEqual(e2eSubjectDirs(spec, repoFiles, withCfg(c)), ["console"], c);
@@ -1350,6 +1386,12 @@ export default defineConfig({ testIgnore: ignored, testDir: "./e2e" });`,
   // Fail safe: a config whose testDir provenance is uncertain ties nothing,
   // so the failure is still reported (never suppressed as the change's own).
   const unknown = [
+    // A device descriptor reached through a nested spread stays opaque (#3076).
+    `import { devices } from "@playwright/test";\nconst base = { ...devices["Pixel 5"] };\nexport default { testDir: "./src", projects: [{ ...base }].filter((p) => !p.isMobile) };`,
+    `import { devices } from "@playwright/test";\nexport default { testDir: "./src", projects: [{ ...{ ...devices["Pixel 5"] } }].filter((p) => !p.isMobile) };`,
+    // An earlier literal is overwritten by a later device spread (direct and nested) (#3076).
+    `import { devices } from "@playwright/test";\nexport default { testDir: "./src", projects: [{ isMobile: "", ...devices["Pixel 5"] }].filter((p) => !p.isMobile) };`,
+    `import { devices } from "@playwright/test";\nconst base = { ...devices["Pixel 5"] };\nexport default { testDir: "./src", projects: [{ isMobile: "", ...base }].filter((p) => !p.isMobile) };`,
     // Review of PR 2920: a literal testDir overridden by a later imported spread.
     `import { defineConfig } from "@playwright/test";\nimport shared from "./shared.config";\nexport default defineConfig({ testDir: "./e2e", ...shared });`,
     `import { base } from "./base";\nexport default { ...base, testDir: "./e2e" };`, // base may carry projects[].testDir
@@ -1411,6 +1453,44 @@ export default defineConfig({ testIgnore: ignored, testDir: "./e2e" });`,
     `export default { ...{ get metadata() { this.testDir = "./e2e"; return {}; }, testDir: "./src" } };`,
     `export default { projects: [{ get name() { this.testDir = "./e2e"; return "x"; }, testDir: "./src" }].filter((p) => p.name) };`,
     `export default { set metadata(v) {}, testDir: "./src" };`,
+    // #3076: prototype getters, mutated device descriptors, empty project lists.
+    `export default { __proto__: { get testDir() { return "./e2e"; } }, name: "x" };`,
+    `const proto = { projects: [{ testDir: "./e2e" }] };\nexport default { __proto__: proto };`,
+    `export default { projects: [{ __proto__: { testDir: "./e2e" } }] };`,
+    `export default { ["__proto__"]: { testDir: "./e2e" } };`,
+    `import { devices } from "@playwright/test";\ndevices["Desktop Chrome"].testDir = "./e2e";\nexport default { ...devices["Desktop Chrome"] };`,
+    `import { devices } from "@playwright/test";\nObject.assign(devices["Desktop Chrome"], { testDir: "./e2e" });\nexport default { ...devices["Desktop Chrome"] };`,
+    `import { devices } from "@playwright/test";\nconst d = devices;\nd["Desktop Chrome"].projects = [{ testDir: "./e2e" }];\nexport default { ...devices["Desktop Chrome"], testDir: "./src" };`,
+    `import { devices } from "@playwright/test";\nimport * as pw from "@playwright/test";\npw.devices["Desktop Chrome"].testDir = "./e2e";\nexport default { testDir: "./src", ...devices["Desktop Chrome"] };`,
+    `import pw, { devices } from "@playwright/test";\npw.devices["Desktop Chrome"].testDir = "./e2e";\nexport default { testDir: "./src", ...devices["Desktop Chrome"] };`,
+    `import { devices } from "@playwright/test";\nrequire("@playwright/test").devices["Desktop Chrome"].testDir = "./e2e";\nexport default { testDir: "./src", ...devices["Desktop Chrome"] };`,
+    `import { devices } from "@playwright/test";\nimport("@playwright/test").then((m) => { m.devices["Desktop Chrome"].testDir = "./e2e"; });\nexport default { testDir: "./src", ...devices["Desktop Chrome"] };`,
+    `import { devices } from "@playwright/test";\nimport pw = require("@playwright/test");\npw.devices["Desktop Chrome"].testDir = "./e2e";\nexport default { testDir: "./src", ...devices["Desktop Chrome"] };`,
+    `import { devices } from "@playwright/test";\nrequire("playwright-core").devices["Desktop Chrome"].testDir = "./e2e";\nexport default { testDir: "./src", ...devices["Desktop Chrome"] };`,
+    `import { devices } from "@playwright/test";\nrequire("playwright").devices["Desktop Chrome"].testDir = "./e2e";\nexport default { testDir: "./src", ...devices["Desktop Chrome"] };`,
+    `import { devices } from "@playwright/test";\nimport * as pw from "playwright";\npw.devices["Desktop Chrome"].testDir = "./e2e";\nexport default { testDir: "./src", ...devices["Desktop Chrome"] };`,
+    `import { devices } from "@playwright/test";\nimport { devices as d2 } from "playwright-core";\nd2["Desktop Chrome"].testDir = "./e2e";\nexport default { testDir: "./src", ...devices["Desktop Chrome"] };`,
+    `import { devices } from "@playwright/test";\nimport pc from "playwright-core/lib/server";\npc.devices["Desktop Chrome"].testDir = "./e2e";\nexport default { testDir: "./src", ...devices["Desktop Chrome"] };`,
+    `import { default as pw, devices } from "@playwright/test";\npw.devices["Desktop Chrome"].testDir = "./e2e";\nexport default { testDir: "./src", ...devices["Desktop Chrome"] };`,
+    `import { devices } from "@playwright/test";\n(require)("@playwright/test").devices["Desktop Chrome"].testDir = "./e2e";\nexport default { testDir: "./src", ...devices["Desktop Chrome"] };`,
+    `import { devices } from "@playwright/test";\nconst load = require;\nload("@playwright/test").devices["Desktop Chrome"].testDir = "./e2e";\nexport default { testDir: "./src", ...devices["Desktop Chrome"] };`,
+    `import { devices } from "@playwright/test";\nimport { createRequire } from "node:module";\ncreateRequire(import.meta.url)("@playwright/test").devices["Desktop Chrome"].testDir = "./e2e";\nexport default { testDir: "./src", ...devices["Desktop Chrome"] };`,
+    `import { devices } from "@playwright/test";\nimport { "createRequire" as mk } from "node:module";\nmk(import.meta.url)("@playwright/test").devices["Desktop Chrome"].testDir = "./e2e";\nexport default { testDir: "./src", ...devices["Desktop Chrome"] };`, // string-named import (#3413)
+    `import { devices } from "@playwright/test";\nimport { 'createRequire' as mk } from "module";\nmk(import.meta.url)("@playwright/test").devices["Desktop Chrome"].testDir = "./e2e";\nexport default { testDir: "./src", ...devices["Desktop Chrome"] };`, // string-named import (#3413)
+    `import { devices } from "@playwright/test";\nexport { "createRequire" as mk } from "node:module";\nexport default { testDir: "./src", ...devices["Desktop Chrome"] };`, // string-named re-export (#3413)
+    `import { devices } from "@playwright/test";\nmodule.require("@playwright/test").devices["Desktop Chrome"].testDir = "./e2e";\nexport default { testDir: "./src", ...devices["Desktop Chrome"] };`,
+    `import { devices } from "@playwright/test";\nmodule["require"]("@playwright/test").devices["Desktop Chrome"].testDir = "./e2e";\nexport default { testDir: "./src", ...devices["Desktop Chrome"] };`,
+    `import { devices } from "@playwright/test";\nprocess.mainModule["require"]("@playwright/test").devices["Desktop Chrome"].testDir = "./e2e";\nexport default { testDir: "./src", ...devices["Desktop Chrome"] };`,
+    `import { devices } from "@playwright/test";\nmodule.constructor._load("@playwright/test").devices["Desktop Chrome"].testDir = "./e2e";\nexport default { testDir: "./src", ...devices["Desktop Chrome"] };`,
+    `import { devices } from "@playwright/test";\nmodule[\`require\`]("@playwright/test").devices["Desktop Chrome"].testDir = "./e2e";\nexport default { testDir: "./src", ...devices["Desktop Chrome"] };`,
+    `import { devices } from "@playwright/test";\nconst k = "require";\nmodule[k]("@playwright/test").devices["Desktop Chrome"].testDir = "./e2e";\nexport default { testDir: "./src", ...devices["Desktop Chrome"] };`,
+    `import { devices } from "@playwright/test";\nimport("playwright").then((m) => { m.devices["Desktop Chrome"].testDir = "./e2e"; });\nexport default { testDir: "./src", ...devices["Desktop Chrome"] };`,
+    `import { devices as dv } from "@playwright/test";\nmutate(dv);\nexport default { projects: [{ ...dv["Pixel 5"], testDir: "./src" }] };`,
+    `import { devices } from "@playwright/test";\nexport default { testDir: "./src", projects: [{ ...devices["Pixel 5"] }].filter((p) => !p.isMobile) };`, // descriptor may supply the key
+    `export default { testDir: "./src", projects: [] };`,
+    `const ps = [];\nexport default { testDir: "./src", projects: ps };`,
+    `export default { testDir: "./src", projects: [].filter((p) => p.name) };`,
+    `export default { testDir: "./src", projects: [...[]] };`,
   ];
   for (const c of unknown) {
     assert.equal(playwrightTestDirs(c), null, c);
@@ -1718,7 +1798,7 @@ test("a change to a Rust path dependency of the test's crate is not intermittent
     "server/crates/nano-server-storage/Cargo.toml",
     "server/crates/nano-server-storage/src/journal.rs",
     "server/crates/nano-tls/Cargo.toml",
-    "processos/Cargo.toml",
+    "load-testing/rust-worker/Cargo.toml",
   ];
   const manifests = {
     "server/crates/nano-server-storage/Cargo.toml":
@@ -1726,6 +1806,7 @@ test("a change to a Rust path dependency of the test's crate is not intermittent
     "server/crates/nano-tls/Cargo.toml": '[dependencies]\nnanobpmn-read-model = { path = "../../../read-model" }\n',
     "engine-core/Cargo.toml": "[dependencies]\n",
     "read-model/Cargo.toml": "[dependencies]\n",
+    "load-testing/rust-worker/Cargo.toml": '[package]\nname = "rust-worker"\n',
   };
   const read = (p) => manifests[p] ?? null;
   const crateDirs = rustPathDepDirs("nano-server-storage", repoFiles, read);
@@ -1735,9 +1816,9 @@ test("a change to a Rust path dependency of the test's crate is not intermittent
   assert.equal(c.intermittent, false);
   assert.match(c.reason, /path dependency/);
   // A crate outside the dependency closure still classifies as intermittent.
-  assert.equal(classify(t, ["processos/src/main.rs"], { repoFiles, crateDirs }).intermittent, true);
-  // An unreadable manifest makes the closure unknown.
-  assert.equal(rustPathDepDirs("nano-server-storage", repoFiles, () => null), undefined);
+  assert.equal(classify(t, ["load-testing/rust-worker/src/main.rs"], { repoFiles, crateDirs }).intermittent, true);
+  // An unreadable manifest makes the closure unknown: it throws (a real red), never shrinks (#2991).
+  assert.throws(() => rustPathDepDirs("nano-server-storage", repoFiles, () => null), /closure is uncertain/);
 });
 
 // Review of PR 2934: a crate whose package name differs from its directory, and
@@ -2039,4 +2120,542 @@ test("a missing parser module fails loudly with the npm ci hint, not an uncertai
     __setTypescriptModuleForTest(null);
   }
   assert.deepEqual(playwrightTestDirs(`import { defineConfig } from "@playwright/test";\nexport default defineConfig({ testDir: "./e2e" });`), ["./e2e"]);
+});
+
+test("e2eSuiteCrate: an e2e package declares the Rust crate it drives in package.json (#3445)", () => {
+  const files = ["e2e/security-basic/package.json", "e2e/security-basic/playwright.config.ts", "e2e/security-basic/basic.spec.ts", "e2e/other/package.json", "e2e/other/a.spec.ts"];
+  const whole = JSON.stringify({ nanobpm: { e2eCrates: { ".": "nanobpm-gateway-rest-server" } } });
+  const read = (p) => (p === "e2e/security-basic/package.json" ? whole : p === "e2e/other/package.json" ? "{}" : null);
+  assert.equal(e2eSuiteCrate("e2e/security-basic/basic.spec.ts", files, read), "nanobpm-gateway-rest-server");
+  // No declaration, or no package at all: no crate tie.
+  assert.equal(e2eSuiteCrate("e2e/other/a.spec.ts", files, read), undefined);
+  assert.equal(e2eSuiteCrate("nowhere/a.spec.ts", files, read), undefined);
+  assert.equal(e2eSuiteCrate(undefined, files, read), undefined);
+  // The deepest matching testDir wins.
+  const nested = JSON.stringify({ nanobpm: { e2eCrates: { ".": "a", "e2e/deep": "b" } } });
+  const fs2 = ["pkg/package.json", "pkg/e2e/deep/x.spec.ts", "pkg/e2e/y.spec.ts"];
+  assert.equal(e2eSuiteCrate("pkg/e2e/deep/x.spec.ts", fs2, () => nested), "b");
+  assert.equal(e2eSuiteCrate("pkg/e2e/y.spec.ts", fs2, () => nested), "a");
+  // Uncertainty fails safe (a real red), never drops the tie silently.
+  assert.throws(() => e2eSuiteCrate("e2e/security-basic/basic.spec.ts", files, () => null), /cannot read/);
+  assert.throws(() => e2eSuiteCrate("e2e/security-basic/basic.spec.ts", files, () => "{"), /cannot parse/);
+  assert.throws(() => e2eSuiteCrate("e2e/security-basic/basic.spec.ts", files, () => JSON.stringify({ nanobpm: { e2eCrates: ["x"] } })), /must be an object/);
+  assert.throws(() => e2eSuiteCrate("e2e/security-basic/basic.spec.ts", files, () => JSON.stringify({ nanobpm: { e2eCrates: { ".": 3 } } })), /crate name/);
+  assert.throws(() => e2eSuiteCrate("e2e/security-basic/basic.spec.ts", files, () => JSON.stringify({ nanobpm: { e2eCrates: { "../../..": "x" } } })), /leaves the repository/);
+  // A gateway-only change is attributed to the suite through the crate's closure.
+  const cargo = {
+    "server/Cargo.toml": `[package]\nname = "nanobpm-gateway-rest-server"\n[dependencies]\nnano-server-net = { path = "crates/nano-server-net" }\n`,
+    "server/crates/nano-server-net/Cargo.toml": `[package]\nname = "nano-server-net"\n`,
+  };
+  const all = [...files, ...Object.keys(cargo)];
+  const crateDirs = rustPathDepDirs(e2eSuiteCrate("e2e/security-basic/basic.spec.ts", all, read), all, (p) => cargo[p] ?? null);
+  const t = { name: "basic.spec.ts > login", framework: "playwright", file: "e2e/security-basic/basic.spec.ts" };
+  const ctx = { repoFiles: all, subjectDirs: ["e2e/security-basic"], crateDirs };
+  assert.equal(classify(t, ["server/crates/nano-server-net/src/security/basic.rs"], ctx).intermittent, false);
+  assert.equal(classify(t, ["website/src/index.ts"], ctx).intermittent, true);
+});
+
+test("e2eSuiteCrate: the console declares its TLS suite's crate in its real manifest (#3445)", async () => {
+  const { readFileSync } = await import("node:fs");
+  const root = new URL("../", import.meta.url);
+  const read = (p) => readFileSync(new URL(p, root), "utf8");
+  const files = ["console/package.json"];
+  assert.equal(e2eSuiteCrate("console/e2e-tls/console-login.spec.ts", files, read), "nanobpm-gateway-rest-server");
+  assert.equal(e2eSuiteCrate("console/e2e/call-activity-nav.spec.ts", files, read), undefined);
+});
+
+test("classify: a whole-tree guard that names the changed file's directory is the change's own red (#3425)", () => {
+  // https://github.com/nanobpm/nano-bpm/actions/runs/49990513610: the change added a stray
+  // server/crates/nano-server-raft/Cargo.lock; the dependabot guard names its directory, not the file.
+  const t = { name: "every lockfile, pom and workflow/action directory is in dependabot.yml", framework: "node", file: "scripts/dependabot-coverage.test.mjs" };
+  const excerpt = "  AssertionError [ERR_ASSERTION]: add these to .github/dependabot.yml: cargo /server/crates/nano-server-raft\n";
+  const changed = ["server/crates/nano-server-raft/Cargo.lock", "server/Cargo.toml"];
+  assert.equal(classify(t, changed, { excerpt }).intermittent, false);
+  // An unrelated change in a sibling or parent directory is still no tie.
+  assert.equal(classify(t, ["server/crates/nano-server-raft-x/src/a.rs"], { excerpt }).intermittent, true);
+  assert.equal(classify(t, ["server/Cargo.toml"], { excerpt }).intermittent, true);
+});
+
+test("namesDir: the changed file's directory, as a whole path, never the repo root", () => {
+  assert.equal(namesDir("cargo /server/crates/x\n", "server/crates/x/Cargo.lock"), true);
+  assert.equal(namesDir("cargo server/crates/x: y", "server/crates/x/Cargo.lock"), true);
+  assert.equal(namesDir("cargo /server/crates/xy", "server/crates/x/Cargo.lock"), false);
+  assert.equal(namesDir("cargo /server/crates/x/src", "server/crates/x/Cargo.lock"), false);
+  assert.equal(namesDir("npm /", "package-lock.json"), false);
+  // A single-component directory is an ordinary word: only a path form ties it.
+  assert.equal(namesDir("Error: server closed the connection", "server/README.md"), false);
+  assert.equal(namesDir("see server: down", "server/README.md"), false);
+  assert.equal(namesDir("cargo /server\n", "server/Cargo.lock"), true);
+  assert.equal(namesDir("at /home/runner/work/a/b/server: x", "server/Cargo.lock"), true);
+});
+
+// #3058: a cold-read change in nano-server-console / nano-server-storage broke
+// the gateway binary's inline `console_api::tests` deterministically; the
+// watcher filed it as intermittent because the binary's own crate root and
+// module were untouched. Both crates are path dependencies of the binary.
+test("a change to a path dependency of a bin target's crate is not intermittent (#3058)", () => {
+  const repoFiles = [
+    "server/Cargo.toml",
+    "server/src/main.rs",
+    "server/src/console_api.rs",
+    "server/crates/nano-server-console/Cargo.toml",
+    "server/crates/nano-server-console/src/history.rs",
+    "server/crates/nano-server-storage/Cargo.toml",
+    "server/crates/nano-server-storage/src/history_cold.rs",
+    "server/crates/nano-server-storage/src/readstore.rs",
+  ];
+  const manifests = {
+    "server/Cargo.toml":
+      '[package]\nname = "nanobpm-gateway-rest-server"\n[dependencies]\nnano-server-console = { path = "crates/nano-server-console" }\n',
+    "server/crates/nano-server-console/Cargo.toml":
+      '[package]\nname = "nano-server-console"\n[dependencies]\nnano-server-storage = { path = "../nano-server-storage" }\n',
+    "server/crates/nano-server-storage/Cargo.toml": '[package]\nname = "nano-server-storage"\n[dependencies]\n',
+  };
+  const crateDirs = rustPathDepDirs("nanobpm-gateway-rest-server", repoFiles, (p) => manifests[p] ?? null);
+  assert.deepEqual([...crateDirs].sort(), ["server", "server/crates/nano-server-console", "server/crates/nano-server-storage"]);
+  const t = {
+    framework: "nextest",
+    binary: "nanobpm-gateway-rest-server::bin/nanobpm-gateway-rest-server",
+    test: "console_api::tests::archived_instances_are_served_from_the_history_archive",
+    name: "nanobpm-gateway-rest-server::bin/nanobpm-gateway-rest-server console_api::tests::archived_instances_are_served_from_the_history_archive",
+  };
+  for (const f of [
+    "server/crates/nano-server-console/src/history.rs",
+    "server/crates/nano-server-storage/src/history_cold.rs",
+    "server/crates/nano-server-storage/src/readstore.rs",
+  ]) {
+    const c = classify(t, [f], { repoFiles, crateDirs });
+    assert.equal(c.intermittent, false, f);
+    assert.match(c.reason, /path dependency/);
+  }
+});
+
+// #2965: distinct full test names stay distinct (no prefix/substring collapse),
+// and one failure never suppresses an unrelated one in the same run.
+test("upsert: a run whose URL is a prefix of a listed run is still a new run (#2965)", () => {
+  const issues = [{ number: 7, state: "OPEN", body: issueBody(T, [run(1234)]) }];
+  const p = planUpsert(issues, T, run(123));
+  assert.equal(p.action, "update", "run 123 is not run 1234");
+  assert.ok(p.body.includes(`${run(123).url} — `));
+  // And the listed run itself is still a no-op.
+  assert.equal(planUpsert(issues, T, run(1234)).action, "noop");
+});
+
+test("upsert: a test name containing ` -->` keeps its full identity (#2965)", () => {
+  const long = { ...T, name: "parses a --> b arrows" };
+  const short = { ...T, name: "parses a" };
+  const body = issueBody(long, [run(1)]);
+  assert.equal(trackedName({ body }), long.name);
+  const issues = [{ number: 7, state: "OPEN", body }];
+  assert.equal(planUpsert(issues, short, run(2)).action, "create", "a prefix name never matches the longer test's issue");
+  assert.equal(planUpsert(issues, long, run(2)).number, 7);
+});
+
+test("upsert: a test whose name is a prefix of a tracked test's name gets its own issue (#2965)", () => {
+  const issues = [{ number: 7, state: "OPEN", body: issueBody({ ...T, name: "suite > abort race twice" }, [run(1)]) }];
+  assert.equal(planUpsert(issues, { ...T, name: "suite > abort race" }, run(2)).action, "create");
+  assert.equal(planUpsert(issues, { ...T, name: "abort race twice" }, run(2)).action, "create");
+});
+
+test("classifyFailures: same leaf in different files, and nextest tests in different binaries, stay distinct (#2965)", () => {
+  const a = { name: "suite > leaf", framework: "node", file: "a.test.mjs" };
+  const b = { name: "suite > leaf", framework: "node", file: "b.test.mjs" };
+  const r1 = { name: "crate-a::it tests::x", framework: "nextest", binary: "crate-a::it", test: "tests::x", file: null };
+  const r2 = { name: "crate-b::it tests::x", framework: "nextest", binary: "crate-b::it", test: "tests::x", file: null };
+  const r3 = { name: "crate-a::it tests::x_y", framework: "nextest", binary: "crate-a::it", test: "tests::x_y", file: null };
+  const out = classifyFailures([a, b, r1, r2, r3], () => ({ intermittent: true, reason: "suspect" }));
+  assert.equal(out.length, 5);
+  assert.ok(out.every((o) => o.c.intermittent));
+});
+
+test("classifyFailures: a real red in one test never suppresses an unrelated suspect in the same run (#2965)", () => {
+  const real = { name: "suite > leaf", framework: "node", file: "a.test.mjs" };
+  const other = { name: "suite > leaf", framework: "node", file: "b.test.mjs" };
+  const prefix = { name: "suite > leaf extra", framework: "node", file: "a.test.mjs" };
+  const out = classifyFailures([real, other, prefix], (t) =>
+    t === real || (t.file === "a.test.mjs" && t.name === "suite > leaf") ? { intermittent: false, reason: "tied" } : { intermittent: true, reason: "suspect" },
+  );
+  const by = (f, n) => out.find((o) => o.t.file === f && o.t.name === n).c.intermittent;
+  assert.equal(by("a.test.mjs", "suite > leaf"), false);
+  assert.equal(by("b.test.mjs", "suite > leaf"), true);
+  assert.equal(by("a.test.mjs", "suite > leaf extra"), true);
+});
+
+test("backfillRuns: a run that throws is reported and the remaining runs are still processed (#2966)", () => {
+  const seen = [];
+  const logs = [];
+  const failed = backfillRuns({
+    ids: [1, 2, 3],
+    log: (m) => logs.push(m),
+    process: (id) => { seen.push(id); if (id === 2) throw new Error("logs expired"); },
+  });
+  assert.deepEqual(seen, [1, 2, 3]);
+  assert.deepEqual(failed, [{ id: 2, error: "logs expired" }]);
+  assert.match(logs[0], /backfill: run 2 failed: logs expired/);
+});
+
+test("backfillRuns: a MissingScriptsDepsError aborts (environment fault, not per-run)", () => {
+  assert.throws(
+    () => backfillRuns({ ids: [1, 2], log: () => {}, process: () => { throw new MissingScriptsDepsError("missing"); } }),
+    MissingScriptsDepsError,
+  );
+});
+
+test("backfillOutcome: failures become annotations, a summary and a failing exit code", () => {
+  const ok = backfillOutcome({ repo: "o/r", total: 2, failed: [] });
+  assert.equal(ok.exitCode, 0);
+  assert.deepEqual(ok.annotations, []);
+  const bad = backfillOutcome({ repo: "o/r", total: 3, failed: [{ id: 7, error: "boom" }] });
+  assert.equal(bad.exitCode, 1);
+  assert.deepEqual(bad.annotations, ["::error::backfill: run https://github.com/o/r/actions/runs/7 could not be processed: boom"]);
+  assert.match(bad.summary, /1 of 3 run\(s\) could not be processed/);
+  assert.match(bad.summary, /actions\/runs\/7/);
+});
+
+test("backfill: main processes runs through backfillRuns, never a bare abort-on-first-error loop", () => {
+  const src = readFileSync(join(root, "scripts/intermittent-tests.mjs"), "utf8");
+  const block = src.slice(src.indexOf('o.cmd === "backfill"'), src.indexOf('o.cmd === "list"'));
+  assert.match(block, /backfillRuns\(/);
+  assert.match(block, /backfillOutcome\(/);
+  assert.doesNotMatch(block, /for \(const id of ids\) processRun/);
+});
+
+// #2991: Cargo manifests are read with a real TOML parser, so every TOML
+// spelling of a dependency means what Cargo reads, and anything uncertain is
+// a real red (a throw), never a silently smaller closure.
+test("parseCargoDeps reads dotted keys, inline tables and legacy table names (#2991)", () => {
+  const { deps, workspaceDeps, patches, packageName } = parseCargoDeps(
+    [
+      "package.name = 'dotted'",
+      "[dependencies]",
+      "a.path = '../a'",
+      "b.path = \"../b\"",
+      "b.package = 'bee'",
+      "c = { workspace = true }",
+      "[dev_dependencies]",
+      "d = { path = '../d' }",
+      "[target.'cfg(windows)'.build-dependencies]",
+      "e = { path = '../e' }",
+      "[workspace]",
+      "dependencies = { w = { path = 'w' } }",
+      "[patch.\"https://example.com/x\".p]",
+      "path = 'vendor/p'",
+      "[lib]",
+      "path = 'src/notadep.rs'",
+    ].join("\n"),
+  );
+  assert.equal(packageName, "dotted");
+  assert.equal(deps.find((d) => d.key === "a")?.path, "../a");
+  assert.equal(deps.find((d) => d.key === "b")?.pkg, "bee");
+  assert.equal(deps.find((d) => d.key === "c")?.workspace, true);
+  assert.equal(deps.find((d) => d.key === "d")?.dev, true);
+  assert.equal(deps.find((d) => d.key === "e")?.path, "../e");
+  assert.equal(workspaceDeps.find((d) => d.key === "w")?.path, "w");
+  assert.equal(patches.find((d) => d.key === "p")?.path, "vendor/p");
+  assert.ok(!deps.some((d) => d.path === "src/notadep.rs"));
+});
+
+test("parseCargoDeps: a comment-like '#' inside a string is not a comment (#2991)", () => {
+  const { deps } = parseCargoDeps('[dependencies]\nx = { path = "../x#y" } # trailing\n');
+  assert.equal(deps[0].path, "../x#y");
+});
+
+test("parseCargoDeps fails closed on invalid TOML and unexpected shapes (#2991)", () => {
+  assert.throws(() => parseCargoDeps("[dependencies\na = 1\n"));
+  assert.throws(() => parseCargoDeps('[dependencies]\na = { path = 1 }\n'), /path is not a string/);
+  assert.throws(() => parseCargoDeps("dependencies = 3\n"), /not a table/);
+  assert.throws(() => parseCargoDeps("[dependencies]\na = 3\n"), /neither a version string nor a table/);
+});
+
+test("rustPathDepDirs: an unparsable manifest in the closure is uncertain, never dropped (#2991)", () => {
+  const manifests = {
+    "app/Cargo.toml": '[package]\nname = "app"\n[dependencies]\nlib = { path = "../lib" }\n',
+    "lib/Cargo.toml": '[package\nname = "lib"\n',
+  };
+  const repoFiles = Object.keys(manifests);
+  assert.throws(() => rustPathDepDirs("app", repoFiles, (p) => manifests[p] ?? null), /cannot parse lib\/Cargo.toml/);
+});
+
+test("rustPathDepDirs: a dotted-key path dependency joins the closure (#2991)", () => {
+  const manifests = {
+    "app/Cargo.toml": 'package.name = "app"\ndependencies.lib.path = "../lib"\n',
+    "lib/Cargo.toml": '[package]\nname = "lib"\n',
+  };
+  const repoFiles = Object.keys(manifests);
+  const dirs = rustPathDepDirs("app", repoFiles, (p) => manifests[p] ?? null);
+  assert.deepEqual([...dirs].sort(), ["app", "lib"]);
+  const t = { framework: "nextest", binary: "app", test: "t::x", name: "app t::x" };
+  assert.equal(classify(t, ["lib/src/lib.rs"], { repoFiles, crateDirs: dirs }).intermittent, false);
+});
+
+test("suspectClassifier: an unknown Cargo closure is resolved once per crate and every suspect stays a real red (#3605)", () => {
+  const log = ["FAIL [ 0.1s] app::tests one", "FAIL [ 0.1s] app::tests two"].join("\n");
+  const failures = parseLog(log);
+  const repoFiles = ["app/Cargo.toml", "app/src/lib.rs"];
+  const reads = new Map();
+  const fileAt = (p) => {
+    reads.set(p, (reads.get(p) ?? 0) + 1);
+    return p === "app/Cargo.toml" ? "[package\nname = " : null;
+  };
+  const v = runVerdicts(log, failures, suspectClassifier({ changed: ["docs/unrelated.md"], ctxFor: () => ({}), repoFiles: () => repoFiles, fileAt }));
+  assert.equal(v.length, 2);
+  for (const { c } of v) {
+    assert.equal(c.intermittent, false);
+    assert.match(c.reason, /unattributed: .*Cargo\.toml/);
+  }
+  assert.equal(v[0].c.reason, v[1].c.reason, "the memoised failure is rethrown unchanged");
+  assert.equal(reads.get("app/Cargo.toml"), 1);
+  // The closure itself is resolved once: the classifier rethrows the very same
+  // error object for every suspect of the crate, rather than re-parsing the
+  // cached manifest and building a fresh (equal-looking) error per suspect.
+  const classifyOne = suspectClassifier({ changed: ["docs/unrelated.md"], ctxFor: () => ({}), repoFiles: () => repoFiles, fileAt });
+  const caught = failures.map((t) => {
+    try {
+      classifyOne(t);
+    } catch (e) {
+      return e;
+    }
+    return assert.fail("an unknown closure must throw");
+  });
+  assert.ok(caught[0] instanceof Error);
+  assert.strictEqual(caught[1], caught[0], "the memoised closure failure is the same error object");
+});
+
+// ---------------------------------------------------------------------------
+// #3659: group by run, require recurrence, dedupe
+// ---------------------------------------------------------------------------
+import {
+  runBreakage,
+  recurs,
+  withRetry,
+  planRun,
+  trackedTests,
+  parseLedger,
+  ledgerBody,
+  pruneLedger,
+  groupIssueBody,
+  RUN_BREAKAGE_MAX_TESTS,
+  LEDGER_MAX_BODY_CHARS,
+} from "./intermittent-tests.mjs";
+
+const ref3659 = (n, branch, date = "2026-12-17") => ({ url: `https://github.com/o/r/actions/runs/${n}`, branch, headRepo: "o/r", sha: `s${n}`, event: "push", onBase: true, date });
+const T1 = { name: "a::flaky", file: "tests/a.test.mjs" };
+const T2 = { name: "a::flaky2", file: "tests/a.test.mjs" };
+
+test("#3659: the recorded #567-#607 runner-breakage batch files no issue", () => {
+  const fx = JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), "fixtures/intermittent-runs/runner-breakage-batch.json"), "utf8"));
+  const issues = [];
+  let ledger = [];
+  let filed = 0;
+  let breakages = 0;
+  for (const r of fx.runs) {
+    const p = planRun({ issues, ledger, suspects: r.suspects, run: r.ref, defaultBranch: fx.defaultBranch });
+    if (p.breakage) breakages++;
+    filed += p.actions.filter((a) => a.action === "create").length;
+    ledger = p.ledger;
+  }
+  // The incident as filed: 40 distinct tests (issues #567-#607 less the
+  // unrelated #590), all in agent-workers.test.mjs, over 8 runs on two branches.
+  const tests = new Set(fx.runs.flatMap((r) => r.suspects.map((t) => `${t.file}::${t.name}`)));
+  assert.equal(tests.size, 40);
+  assert.ok(tests.has("agent-workers.test.mjs::runAgentJob (host) idle-timeout kills a silent harness"));
+  assert.deepEqual([...new Set(fx.runs.map((r) => r.ref.branch))].sort(), ["feat/issue-393", "feat/issue-407"]);
+  assert.equal(fx.runs.length, 8);
+  // The old per-test filer would have created one issue per test.
+  let old = [];
+  for (const r of fx.runs) for (const t of r.suspects) {
+    const up = planUpsert(old, t, r.ref);
+    if (up.action === "create") old.push({ number: old.length + 1, state: "OPEN", body: up.body });
+    else if (up.action === "update") old.find((i) => i.number === up.number).body = up.body;
+  }
+  assert.equal(old.length, 40);
+  assert.equal(breakages, 8);
+  assert.equal(filed, 0);
+  assert.deepEqual(ledger, []);
+});
+
+test("#3659: run-level breakage by count and by file spread", () => {
+  const many = Array.from({ length: RUN_BREAKAGE_MAX_TESTS + 1 }, (_, i) => ({ name: `t${i}`, file: "f.mjs" }));
+  assert.equal(runBreakage(many).breakage, true);
+  assert.equal(runBreakage(many.slice(0, RUN_BREAKAGE_MAX_TESTS)).breakage, false);
+  assert.equal(runBreakage([T1, { name: "b", file: "tests/b.test.mjs" }]).breakage, true);
+  assert.equal(runBreakage([T1]).breakage, false);
+  // A log-only (file-less) suspect is not evidence of a second file.
+  assert.equal(runBreakage([T1, { name: "logonly" }]).breakage, false);
+  assert.equal(runBreakage([{ name: "x" }, { name: "y", file: null }]).breakage, false);
+});
+
+test("#3659: recurrence needs two branches or the default branch", () => {
+  assert.equal(recurs([ref3659(1, "feat/x"), ref3659(2, "feat/x"), ref3659(3, "feat/x")], "main"), false);
+  assert.equal(recurs([ref3659(1, "feat/x"), ref3659(2, "feat/y")], "main"), true);
+  assert.equal(recurs([ref3659(1, "main")], "main"), true);
+});
+
+test("#3659: a single feature branch failing repeatedly stays a candidate", () => {
+  let ledger = [];
+  for (const n of [1, 2, 3]) {
+    const p = planRun({ issues: [], ledger, suspects: [T1], run: ref3659(n, "feat/x"), defaultBranch: "main" });
+    assert.deepEqual(p.actions.map((a) => a.action), ["candidate"]);
+    ledger = p.ledger;
+  }
+  assert.equal(ledger[0].runs.length, 3);
+  const p = planRun({ issues: [], ledger, suspects: [T1], run: ref3659(4, "feat/y"), defaultBranch: "main" });
+  assert.equal(p.actions[0].action, "create");
+  assert.equal(p.actions[0].body.split("\n").filter((l) => l.startsWith("- https://")).length, 4);
+  assert.deepEqual(p.ledger, []);
+});
+
+test("#3659: one failure on the default branch files at once", () => {
+  const p = planRun({ issues: [], ledger: [], suspects: [T1], run: ref3659(1, "main"), defaultBranch: "main" });
+  assert.equal(p.actions[0].action, "create");
+});
+
+test("#3659: a fork pull_request run on a branch named main does not count as the default branch", () => {
+  const fork = { ...ref3659(1, "main"), event: "pull_request", onBase: false };
+  const p = planRun({ issues: [], ledger: [], suspects: [T1], run: fork, defaultBranch: "main" });
+  assert.equal(p.actions.some((a) => a.action === "create"), false);
+  assert.equal(p.ledger.length, 1);
+  assert.equal(p.ledger[0].runs[0].onBase, false);
+  // A legacy ledger run without the flag counts as not-on-base.
+  const { onBase: _drop, ...legacy } = ref3659(2, "main");
+  assert.equal(recurs([legacy], "main"), false);
+  // The same sighting from a base-repo push run still promotes.
+  const q = planRun({ issues: [], ledger: [], suspects: [T1], run: ref3659(1, "main"), defaultBranch: "main" });
+  assert.equal(q.actions[0].action, "create");
+});
+
+test("#3659: an already-tracked test appends without waiting for recurrence", () => {
+  const issues = [{ number: 9, state: "OPEN", body: `${groupIssueBody([T1], [ref3659(1, "main")])}` }];
+  const p = planRun({ issues, ledger: [], suspects: [T1], run: ref3659(2, "feat/x"), defaultBranch: "main" });
+  assert.equal(p.actions[0].action, "update");
+  assert.equal(p.actions[0].number, 9);
+});
+
+test("#3659: tests with an identical failing-run list share one issue", () => {
+  let p = planRun({ issues: [], ledger: [], suspects: [T1, T2], run: ref3659(1, "feat/x"), defaultBranch: "main" });
+  p = planRun({ issues: [], ledger: p.ledger, suspects: [T1, T2], run: ref3659(2, "feat/y"), defaultBranch: "main" });
+  const creates = p.actions.filter((a) => a.action === "create");
+  assert.equal(creates.length, 1);
+  assert.deepEqual(creates[0].tests, [T1.name, T2.name]);
+  const issue = { number: 5, state: "OPEN", body: creates[0].body };
+  assert.deepEqual(trackedTests(issue), [T1, T2]);
+  // A later recurrence of either test appends to the shared issue, once.
+  const q = planRun({ issues: [issue], ledger: [], suspects: [T1, T2], run: ref3659(3, "main"), defaultBranch: "main" });
+  assert.deepEqual(q.actions.map((a) => [a.action, a.number]), [["update", 5], ["noop", 5]]);
+});
+
+test("#3659: different run lists stay separate issues", () => {
+  let p = planRun({ issues: [], ledger: [], suspects: [T1], run: ref3659(1, "feat/x"), defaultBranch: "main" });
+  p = planRun({ issues: [], ledger: p.ledger, suspects: [T1, T2], run: ref3659(2, "feat/y"), defaultBranch: "main" });
+  assert.deepEqual(p.actions.map((a) => a.action).sort(), ["candidate", "create"]);
+});
+
+test("#3659: the ledger round-trips through its issue body and prunes stale entries", () => {
+  const entries = [{ name: T1.name, file: T1.file, runs: [ref3659(1, "feat/x", "2026-12-17")] }, { name: "old", file: null, runs: [ref3659(2, "feat/x", "2026-10-01")] }];
+  assert.deepEqual(parseLedger(ledgerBody(entries)), entries);
+  assert.deepEqual(parseLedger("no ledger here"), []);
+  assert.deepEqual(pruneLedger(entries, "2026-12-18").map((e) => e.name), [T1.name]);
+  assert.equal(pruneLedger(entries, "2026-12-18", { maxEntries: 0 }).length, 0);
+});
+
+test("#3659: expired candidates do not count towards recurrence", () => {
+  const ledger = [{ name: T1.name, file: T1.file, runs: [ref3659(1, "feat/old", "2026-10-01")] }];
+  const p = planRun({ issues: [], ledger, suspects: [T1], run: ref3659(2, "feat/new", "2026-12-17"), defaultBranch: "main" });
+  assert.equal(p.actions.filter((a) => a.action === "create").length, 0);
+  assert.deepEqual(p.ledger.map((e) => e.runs.length), [1]);
+});
+
+test("#3659: a log-only and a filed sighting of a uniquely named test are one candidate", () => {
+  const logOnly = { name: T1.name };
+  for (const [first, second] of [[logOnly, T1], [T1, logOnly]]) {
+    const a = planRun({ issues: [], ledger: [], suspects: [first], run: ref3659(1, "feat/x"), defaultBranch: "main" });
+    const b = planRun({ issues: [], ledger: a.ledger, suspects: [second], run: ref3659(2, "feat/y"), defaultBranch: "main" });
+    const created = b.actions.filter((x) => x.action === "create");
+    assert.equal(created.length, 1);
+    assert.match(created[0].body, /tests\/a\.test\.mjs/);
+  }
+});
+
+test("#3659: the ledger is bounded by serialized size and per-candidate run count", () => {
+  const entries = Array.from({ length: 400 }, (_, i) => ({ name: `t${i}`, file: null, runs: [ref3659(i, "feat/x")] }));
+  const kept = pruneLedger(entries, "2026-12-17");
+  assert.ok(kept.length > 0 && kept.length < 400);
+  assert.ok(ledgerBody(kept).length <= LEDGER_MAX_BODY_CHARS);
+  const many = [{ name: "t", file: null, runs: Array.from({ length: 50 }, (_, i) => ref3659(i, "feat/x")) }];
+  const one = pruneLedger(many, "2026-12-17");
+  assert.equal(one[0].runs.length, 10);
+  assert.equal(one[0].runs.at(-1).url, many[0].runs.at(-1).url);
+  // Out-of-order drain/backfill: a recent run appended before older ones survives the cap.
+  const recent = { ...ref3659(99, "feat/y"), date: "2026-12-17" };
+  const older = Array.from({ length: 12 }, (_, i) => ({ ...ref3659(i, "feat/x"), date: "2026-12-01" }));
+  const drained = pruneLedger([{ name: "t", file: null, runs: [recent, ...older] }], "2026-12-17");
+  assert.equal(drained[0].runs.length, 10);
+  assert.ok(drained[0].runs.some((r) => r.url === recent.url));
+});
+
+test("#3659: grouped issues adopt per-test files, and same-run updates merge", () => {
+  const issue = { number: 7, state: "OPEN", body: groupIssueBody([{ name: "x" }, { name: "y" }], [ref3659(1, "feat/a"), ref3659(2, "feat/b")]) };
+  const run = ref3659(3, "main");
+  const p = planRun({ issues: [issue], ledger: [], suspects: [{ name: "x", file: "f.mjs" }, { name: "y", file: "f.mjs" }], run, defaultBranch: "main" });
+  const last = p.actions.filter((a) => a.action === "update").at(-1);
+  assert.deepEqual(trackedTests({ body: last.body }), [{ name: "x", file: "f.mjs" }, { name: "y", file: "f.mjs" }]);
+  // A same-named test in another file no longer matches the grouped issue.
+  assert.equal(planUpsert([{ ...issue, body: last.body }], { name: "x", file: "other.mjs" }, ref3659(4, "main")).action, "create");
+});
+
+test("#3659: a test name containing the ledger end delimiter round-trips intact", () => {
+  const entries = [{ name: "a <!-- ledger:end --> b", file: null, runs: [ref3659(1, "feat/x")] }];
+  assert.deepEqual(parseLedger(ledgerBody(entries)), entries);
+});
+
+test("#3659: a backfilled run 60 days before a sighting on another branch does not promote", () => {
+  const ledger = [{ name: T1.name, file: T1.file, runs: [ref3659(1, "feat/x", "2026-12-17")] }];
+  const p = planRun({ issues: [], ledger, suspects: [T1], run: ref3659(2, "feat/y", "2026-10-18"), defaultBranch: "main" });
+  assert.equal(p.actions.some((a) => a.action === "create"), false);
+  assert.ok(p.actions.some((a) => a.action === "candidate"));
+});
+
+test("repoDefaultBranch reads the repository endpoint and never guesses main", () => {
+  assert.equal(repoDefaultBranch("o/r", (p) => (p === "repos/o/r" ? { default_branch: "master" } : {})), "master");
+  assert.equal(repoDefaultBranch("o/r", () => ({})), null);
+  assert.equal(repoDefaultBranch("o/r", () => { throw new Error("x"); }), null);
+  // a feature branch named main does not shortcut recurrence when the default is master
+  assert.equal(recurs([{ branch: "main", date: "2026-12-01" }], repoDefaultBranch("o/r", () => ({ default_branch: "master" }))), false);
+  assert.equal(recurs([{ branch: "master", onBase: true, date: "2026-12-01" }], "master"), true);
+});
+
+test("#3841: the same branch name in two repositories counts as two branches", () => {
+  const base = { ...ref3659(1, "feat/x"), headRepo: "o/r" };
+  const fork = { ...ref3659(2, "feat/x"), headRepo: "someone/r" };
+  assert.equal(recurs([base, fork], "main"), true);
+  assert.equal(recurs([base, { ...ref3659(3, "feat/x"), headRepo: "O/R" }], "main"), false);
+  // A legacy run without headRepo could be from either repo: fail closed.
+  const { headRepo: _drop, ...legacy } = fork;
+  assert.equal(recurs([base, legacy], "main"), false);
+  assert.equal(recurs([legacy, base, fork], "main"), true);
+  // A legacy-only branch never counts, beside a known branch or another legacy one.
+  const { headRepo: _d2, ...legacyY } = ref3659(4, "feat/y");
+  const { headRepo: _d3, ...legacyZ } = ref3659(5, "feat/z");
+  assert.equal(recurs([base, legacyY], "main"), false);
+  assert.equal(recurs([legacyY, legacyZ], "main"), false);
+});
+
+test("#3841: withRetry retries a bounded number of times, then warns and throws", () => {
+  const logs = [];
+  let calls = 0;
+  const flaky = () => {
+    calls++;
+    if (calls < 3) throw new Error("boom");
+    return "ok";
+  };
+  assert.equal(withRetry(flaky, { attempts: 3, log: (m) => logs.push(m), sleep: () => {} }), "ok");
+  assert.equal(calls, 3);
+  calls = 0;
+  const down = () => {
+    calls++;
+    throw new Error("down");
+  };
+  assert.throws(() => withRetry(down, { attempts: 2, label: "ledger save", log: (m) => logs.push(m), sleep: () => {} }), /down/);
+  assert.equal(calls, 2);
+  assert.ok(logs.some((m) => m.startsWith("::warning::") && m.includes("ledger save") && m.includes("down")));
 });

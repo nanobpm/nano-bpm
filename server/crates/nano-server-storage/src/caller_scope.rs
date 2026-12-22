@@ -24,17 +24,33 @@ use std::sync::Arc;
 
 use nanobpmn_engine_core::CallerClaims;
 
+/// The ambient context one ingress scopes on its task: the caller and
+/// whether the work is a client's inbound command (#4020). One task-local, so
+/// a scope adds a single future layer (deep request futures are stack-bound).
+#[derive(Clone, Default)]
+struct Ambient {
+    caller: Option<Arc<CallerClaims>>,
+    /// Set by [`ingress`], carried by [`spawn`], cleared by [`internal`].
+    /// Every queue in front of the engine bounds the queue wait of client
+    /// commands only; engine-generated work is never shed.
+    client: bool,
+}
+
 tokio::task_local! {
-    static CALLER: Option<Arc<CallerClaims>>;
+    static AMBIENT: Ambient;
 }
 
 thread_local! {
     static ENGINE_CALLER: RefCell<Option<Arc<CallerClaims>>> = const { RefCell::new(None) };
 }
 
+fn ambient() -> Ambient {
+    AMBIENT.try_with(Clone::clone).unwrap_or_default()
+}
+
 /// The caller scoped on this task, shared (cheap to capture into a job).
 pub fn current_shared() -> Option<Arc<CallerClaims>> {
-    CALLER.try_with(Clone::clone).ok().flatten()
+    AMBIENT.try_with(|a| a.caller.clone()).ok().flatten()
 }
 
 /// The caller of the command being handled on this task, if any.
@@ -44,9 +60,39 @@ pub fn current() -> Option<CallerClaims> {
 
 /// Runs `fut` as `caller`: every command funnel it reaches attributes its
 /// command to `caller` (or to no one, for `None`, which also shadows an outer
-/// scope).
+/// scope). Whether the work is a client command is inherited.
 pub async fn scope<F: Future>(caller: Option<CallerClaims>, fut: F) -> F::Output {
-    CALLER.scope(caller.map(Arc::new), fut).await
+    let client = is_client_command();
+    AMBIENT
+        .scope(
+            Ambient {
+                caller: caller.map(Arc::new),
+                client,
+            },
+            fut,
+        )
+        .await
+}
+
+/// Runs `fut` as a client's inbound command (the REST request, the Falcon
+/// frame) issued by `caller` (#2700, #4020): like [`scope`], and also marks
+/// the work as a client command, so the bounded command admission applies to
+/// every queue it reaches ([`is_client_command`]).
+pub async fn ingress<F: Future>(caller: Option<CallerClaims>, fut: F) -> F::Output {
+    AMBIENT
+        .scope(
+            Ambient {
+                caller: caller.map(Arc::new),
+                client: true,
+            },
+            fut,
+        )
+        .await
+}
+
+/// Whether this task runs a client's inbound command (see [`ingress`]).
+pub fn is_client_command() -> bool {
+    AMBIENT.try_with(|a| a.client).unwrap_or(false)
 }
 
 /// `tokio::spawn` that carries the current caller into the spawned task, for
@@ -56,15 +102,14 @@ where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    let caller = current_shared();
-    tokio::spawn(CALLER.scope(caller, fut))
+    tokio::spawn(AMBIENT.scope(ambient(), fut))
 }
 
 /// Runs `fut` with no caller: internal work a request triggers but that is
 /// not the requester's own command (routing, distribution, partition copies,
 /// ADR 0071 rule 1) — even when it runs inside a caller-carrying [`spawn`].
 pub async fn internal<F: Future>(fut: F) -> F::Output {
-    CALLER.scope(None, fut).await
+    AMBIENT.scope(Ambient::default(), fut).await
 }
 
 /// Runs the synchronous engine job `f` as `caller` on this (engine) thread,
@@ -128,6 +173,22 @@ mod tests {
             cleared, None,
             "internal work inside a spawned scope has no caller"
         );
+    }
+
+    #[tokio::test]
+    async fn the_client_command_mark_is_carried_by_spawn_and_cleared_by_internal() {
+        assert!(!is_client_command(), "engine work is not a client command");
+        let (inside, spawned, bare, cleared) = ingress(None, async {
+            let spawned = spawn(async { is_client_command() }).await.unwrap();
+            let bare = tokio::spawn(async { is_client_command() }).await.unwrap();
+            let cleared = internal(async { is_client_command() }).await;
+            (is_client_command(), spawned, bare, cleared)
+        })
+        .await;
+        assert!(inside && spawned);
+        assert!(!bare, "a plain spawn is engine work");
+        assert!(!cleared, "internal work is not the client's command");
+        assert!(!scope(None, async { is_client_command() }).await);
     }
 
     #[test]

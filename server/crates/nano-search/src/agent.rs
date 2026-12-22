@@ -1,6 +1,8 @@
 //! `searchAgentInstances` / `searchAgentInstanceHistory`: the single
 //! spec-derived implementation both the gateway and `engine-wasm` call.
 
+use std::collections::HashMap;
+
 use agent_model::Key;
 use nanobpmn_engine_core as agent_model;
 use nanobpmn_read_model as readstore;
@@ -12,14 +14,133 @@ use crate::{
 };
 
 /// `POST /v2/agent-instances/search`: filter (every spec operator), sort and
-/// paginate agent instances. `fetch` yields the candidate rows (all agent
-/// instances in the read model).
+/// paginate agent instances.
+///
+/// Two phases, so a search never reads the prompt payload of a row it does not
+/// return (#3398): `fetch` yields the candidate SUMMARY rows admitted by the
+/// filter's indexed [`readstore::AgentInstancePushdown`] (a superset of the
+/// result; every filter/sort column is real), the full spec matcher, sort and
+/// page run over those, and `load` re-reads only the returned page's full rows.
+///
+/// Callers run both phases inside one read snapshot per shard
+/// ([`readstore::AgentSearchSnapshot`]), so the candidates and the page come
+/// from the same commit. The closures do not enforce that, so the search is
+/// also optimistic as a defence in depth: it accepts the page only
+/// when every loaded row still has exactly the summary it was matched, sorted
+/// and paged on ([`readstore::AgentInstanceRow::search_summary`]), which makes
+/// the response identical to one read from the phase-one snapshot. Otherwise
+/// it re-runs both phases, up to [`AGENT_SEARCH_ATTEMPTS`] times; if the rows
+/// keep changing, the last attempt drops every row that changed rather than
+/// serve one that may no longer match the filter.
+///
+/// This composes [`search_agent_instance_page`] and
+/// [`AgentInstanceSearchPage::into_result`]. A caller that holds read
+/// snapshots should call the two separately: the page inside the snapshot,
+/// the projection after releasing it (#3657).
 pub fn search_agent_instances<E>(
     body: Option<&models::AgentInstanceSearchQuery>,
-    fetch: impl FnOnce() -> Result<Vec<readstore::AgentInstanceRow>, E>,
+    fetch: impl FnMut(&readstore::AgentInstancePushdown) -> Result<Vec<readstore::AgentInstanceRow>, E>,
+    load: impl FnMut(&[Key]) -> Result<Vec<readstore::AgentInstanceRow>, E>,
 ) -> Result<models::AgentInstanceSearchQueryResult, SearchError<E>> {
+    search_agent_instance_page(body, fetch, load)?
+        .into_result()
+        .map_err(SearchError::Projection)
+}
+
+/// The SQL-bound part of an agent-instance search: the page envelope and the
+/// page's full rows, in page order. Every row is owned, so no read snapshot is
+/// needed to turn it into the REST result with
+/// [`AgentInstanceSearchPage::into_result`]. Callers holding shard read
+/// snapshots run only this inside them, so decoding tools and copying prompt
+/// content does not keep the snapshots pinned (#3657).
+#[derive(Debug, Clone)]
+pub struct AgentInstanceSearchPage {
+    pub response: models::SearchQueryPageResponse,
+    pub rows: Vec<readstore::AgentInstanceRow>,
+}
+
+impl AgentInstanceSearchPage {
+    /// Project the page rows into the REST search result. Pure: no I/O.
+    pub fn into_result(self) -> Result<models::AgentInstanceSearchQueryResult, serde_json::Error> {
+        let items = self
+            .rows
+            .iter()
+            .map(agent_instance_result)
+            .collect::<Result<_, _>>()?;
+        Ok(models::AgentInstanceSearchQueryResult::new(
+            self.response,
+            items,
+        ))
+    }
+}
+
+/// Phase one and two of [`search_agent_instances`] (see there): filter, sort,
+/// page and consistency-check, returning the owned page rows without building
+/// the REST result.
+pub fn search_agent_instance_page<E>(
+    body: Option<&models::AgentInstanceSearchQuery>,
+    mut fetch: impl FnMut(
+        &readstore::AgentInstancePushdown,
+    ) -> Result<Vec<readstore::AgentInstanceRow>, E>,
+    mut load: impl FnMut(&[Key]) -> Result<Vec<readstore::AgentInstanceRow>, E>,
+) -> Result<AgentInstanceSearchPage, SearchError<E>> {
     let filter = body.and_then(|q| q.filter.as_ref());
-    let rows = fetch().map_err(SearchError::Store)?;
+    let pushdown = filter
+        .map(crate::pushdown::agent_instance_pushdown)
+        .unwrap_or_default();
+    let mut attempt = 1;
+    loop {
+        let summaries = fetch(&pushdown).map_err(SearchError::Store)?;
+        let (response, page_keys) =
+            agent_instance_page(body, &summaries).map_err(SearchError::InvalidCursor)?;
+        let mut full: HashMap<Key, readstore::AgentInstanceRow> = if page_keys.is_empty() {
+            HashMap::new()
+        } else {
+            load(&page_keys)
+                .map_err(SearchError::Store)?
+                .into_iter()
+                .map(|row| (row.agent_instance_key, row))
+                .collect()
+        };
+        // Membership through the `full` map (O(1)), not a scan of the page: a
+        // page row missing from `full` fails the consistency check below.
+        let matched: HashMap<Key, &readstore::AgentInstanceRow> = summaries
+            .iter()
+            .filter(|row| full.contains_key(&row.agent_instance_key))
+            .map(|row| (row.agent_instance_key, row))
+            .collect();
+        let unchanged = |key: &Key, row: &readstore::AgentInstanceRow| {
+            matched.get(key).is_some_and(|summary| {
+                row.search_summary(pushdown.element_instance_keys) == **summary
+            })
+        };
+        let consistent = page_keys
+            .iter()
+            .all(|key| full.get(key).is_some_and(|row| unchanged(key, row)));
+        if !consistent && attempt < AGENT_SEARCH_ATTEMPTS {
+            attempt += 1;
+            continue;
+        }
+        full.retain(|key, row| unchanged(key, row));
+        let rows: Vec<readstore::AgentInstanceRow> = page_keys
+            .iter()
+            .filter_map(|key| full.remove(key))
+            .collect();
+        return Ok(AgentInstanceSearchPage { response, rows });
+    }
+}
+
+/// How many times [`search_agent_instances`] runs its two phases before it
+/// gives up on a consistent page and drops the rows that changed.
+pub const AGENT_SEARCH_ATTEMPTS: usize = 4;
+
+/// The single filter → sort → page pipeline of an agent-instance search over
+/// candidate rows: the page envelope and the returned rows' keys, in order.
+pub fn agent_instance_page(
+    body: Option<&models::AgentInstanceSearchQuery>,
+    rows: &[readstore::AgentInstanceRow],
+) -> Result<(models::SearchQueryPageResponse, Vec<Key>), query::InvalidCursor> {
+    let filter = body.and_then(|q| q.filter.as_ref());
     let mut matched: Vec<&readstore::AgentInstanceRow> = rows
         .iter()
         .filter(|row| filter.is_none_or(|f| match_agent_instance_filter(row, f)))
@@ -36,21 +157,12 @@ pub fn search_agent_instances<E>(
         |row| row.agent_instance_key,
     );
 
-    let sorted: Vec<(u64, &readstore::AgentInstanceRow)> = matched
+    let sorted: Vec<(u64, Key)> = matched
         .into_iter()
-        .map(|row| (row.agent_instance_key, row))
+        .map(|row| (row.agent_instance_key, row.agent_instance_key))
         .collect();
-    let page = query::paginate(sorted, body.and_then(|q| q.page.as_ref()));
-    let items: Vec<models::AgentInstanceResult> = page
-        .items
-        .into_iter()
-        .map(agent_instance_result)
-        .collect::<Result<_, _>>()
-        .map_err(SearchError::Projection)?;
-    Ok(models::AgentInstanceSearchQueryResult::new(
-        page.response,
-        items,
-    ))
+    let page = query::paginate(sorted, body.and_then(|q| q.page.as_ref()))?;
+    Ok((page.response, page.items))
 }
 
 /// The commit statuses an agent's history search selects: the request's
@@ -109,7 +221,8 @@ pub fn search_agent_instance_history<E>(
         .into_iter()
         .map(|row| (row.agent_history_key, row))
         .collect();
-    let page = query::paginate(sorted, body.and_then(|q| q.page.as_ref()));
+    let page = query::paginate(sorted, body.and_then(|q| q.page.as_ref()))
+        .map_err(SearchError::InvalidCursor)?;
     let items: Vec<models::AgentInstanceHistoryItemResult> = page
         .items
         .into_iter()
@@ -544,5 +657,338 @@ pub fn match_agent_history_role(
                     .as_ref()
                     .is_none_or(|list| list.contains(&actual))
         }
+    }
+}
+
+#[cfg(test)]
+mod search_pushdown_tests {
+    //! #3398: the pushed-down, two-phase agent-instance search returns exactly
+    //! what the original whole-table in-memory search returned, for every
+    //! filter operator, sort and paging mode.
+
+    use agent_model::{
+        AgentDefinition, AgentHistoryContent, AgentHistoryContentType, AgentInstance,
+        AgentInstanceLimits, AgentInstanceMetrics, AgentInstanceStatus, AgentType, Event,
+    };
+
+    use super::*;
+
+    const STATUSES: [AgentInstanceStatus; 4] = [
+        AgentInstanceStatus::Initializing,
+        AgentInstanceStatus::Idle,
+        AgentInstanceStatus::Thinking,
+        AgentInstanceStatus::Completed,
+    ];
+
+    fn agent(key: Key) -> AgentInstance {
+        let status = STATUSES[(key % 4) as usize];
+        AgentInstance {
+            agent_instance_key: key,
+            agent_definition_key: 7 + key % 2,
+            element_instance_key: key + 100_000,
+            element_instance_keys: vec![key + 100_000, 500 + key % 3],
+            element_id: format!("agent{}", key % 3),
+            process_instance_key: 1_000 + key % 10,
+            root_process_instance_key: 2_000 + key % 5,
+            bpmn_process_id: format!("proc{}", key % 2),
+            process_definition_key: 99 + key % 3,
+            process_definition_version: (1 + key % 2) as i32,
+            process_definition_version_tag: key.is_multiple_of(5).then(|| "v1".to_string()),
+            tenant_id: if key.is_multiple_of(7) {
+                "t7"
+            } else {
+                "<default>"
+            }
+            .to_string(),
+            agent_type: AgentType::AiAgentTask,
+            status,
+            definition: AgentDefinition {
+                model: Some("gpt".to_string()),
+                provider: Some("openai".to_string()),
+                system_prompt: Some(vec![AgentHistoryContent {
+                    content_type: AgentHistoryContentType::Text,
+                    text: Some(format!("prompt {key}")),
+                    document_reference: None,
+                    object: None,
+                }]),
+            },
+            limits: AgentInstanceLimits::default(),
+            metrics: AgentInstanceMetrics::default(),
+            tools: Vec::new(),
+            job_key: 0,
+            job_lease: String::new(),
+            created_at: 1_000 + (key * 37) % 101,
+            last_updated_at: 2_000 + key,
+            completed_at: if status == AgentInstanceStatus::Completed {
+                3_000 + key
+            } else {
+                0
+            },
+        }
+    }
+
+    fn store() -> readstore::ReadStore {
+        let store = readstore::ReadStore::open(None).unwrap();
+        let events: Vec<Event> = (1..=120)
+            .map(|k| Event::AgentInstanceCreated {
+                instance_key: 1_000 + k % 10,
+                agent_instance: agent(k),
+            })
+            .collect();
+        let refs: Vec<&Event> = events.iter().collect();
+        store.export(&refs).unwrap();
+        store
+    }
+
+    /// The pre-#3398 search: every full row, filtered/sorted/paged in memory.
+    fn reference(
+        store: &readstore::ReadStore,
+        body: Option<&models::AgentInstanceSearchQuery>,
+    ) -> models::AgentInstanceSearchQueryResult {
+        let rows = store.try_agent_instances().unwrap();
+        let (response, keys) = agent_instance_page(body, &rows).unwrap();
+        let items = keys
+            .iter()
+            .map(|k| {
+                let row = rows.iter().find(|r| r.agent_instance_key == *k).unwrap();
+                agent_instance_result(row).unwrap()
+            })
+            .collect();
+        models::AgentInstanceSearchQueryResult::new(response, items)
+    }
+
+    fn pushed(
+        store: &readstore::ReadStore,
+        body: Option<&models::AgentInstanceSearchQuery>,
+    ) -> models::AgentInstanceSearchQueryResult {
+        search_agent_instances(
+            body,
+            |p| store.try_agent_instance_summaries(p),
+            |k| store.try_agent_instances_by_keys(k),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn page_rows_are_owned_in_page_order_and_project_like_the_search() {
+        // #3657: the snapshot-bound phase returns owned rows in page order, so
+        // the REST projection can run after the read snapshots are released.
+        let store = store();
+        let body: models::AgentInstanceSearchQuery = serde_json::from_value(
+            serde_json::json!({"sort": [{"field": "agentInstanceKey", "order": "DESC"}], "page": {"limit": 3}}),
+        )
+        .unwrap();
+        let page = search_agent_instance_page(
+            Some(&body),
+            |p| store.try_agent_instance_summaries(p),
+            |k| store.try_agent_instances_by_keys(k),
+        )
+        .unwrap();
+        let all = store.try_agent_instances().unwrap();
+        let (_, keys) = agent_instance_page(Some(&body), &all).unwrap();
+        let got: Vec<Key> = page.rows.iter().map(|r| r.agent_instance_key).collect();
+        assert_eq!(got, keys);
+        assert!(!got.is_empty());
+        assert_eq!(
+            serde_json::to_value(page.into_result().unwrap()).unwrap(),
+            serde_json::to_value(reference(&store, Some(&body))).unwrap()
+        );
+    }
+
+    #[test]
+    fn pushed_search_matches_the_in_memory_search() {
+        let store = store();
+        let filters = [
+            serde_json::json!({}),
+            serde_json::json!({"status": "IDLE"}),
+            serde_json::json!({"status": "INITIALIZING"}),
+            serde_json::json!({"status": {"$in": ["IDLE", "COMPLETED"]}, "processInstanceKey": "1003"}),
+            serde_json::json!({"status": {"$neq": "IDLE"}}),
+            serde_json::json!({"status": {"$like": "*ING"}}),
+            serde_json::json!({"status": {"$exists": true}}),
+            serde_json::json!({"agentInstanceKey": "17"}),
+            serde_json::json!({"agentInstanceKey": {"$in": ["17", "18", "nope"]}}),
+            serde_json::json!({"agentInstanceKey": {"$notIn": ["17"]}}),
+            serde_json::json!({"agentInstanceKey": {"$eq": "nope"}}),
+            serde_json::json!({"agentDefinitionKey": "8"}),
+            serde_json::json!({"processInstanceKey": {"$in": ["1001", "1002"]}}),
+            serde_json::json!({"rootProcessInstanceKey": "2003", "status": "THINKING"}),
+            serde_json::json!({"processDefinitionKey": {"$eq": "100"}}),
+            serde_json::json!({"processDefinitionId": "proc1", "tenantId": "t7"}),
+            serde_json::json!({"processDefinitionId": {"$like": "proc*"}}),
+            serde_json::json!({"tenantId": {"$in": ["<default>"]}}),
+            serde_json::json!({"elementId": "agent1"}),
+            serde_json::json!({"elementInstanceKeys": ["501"]}),
+            serde_json::json!({"processDefinitionVersion": 2}),
+            serde_json::json!({"processDefinitionVersionTag": "v1"}),
+            serde_json::json!({"completionDate": {"$exists": true}}),
+            serde_json::json!({"creationDate": {"$gt": "1970-01-01T00:00:01.050Z"}}),
+        ];
+        let shapes = [
+            serde_json::json!({}),
+            serde_json::json!({"page": {"limit": 5}}),
+            serde_json::json!({"page": {"from": 3, "limit": 4}}),
+            serde_json::json!({"sort": [{"field": "creationDate", "order": "DESC"}], "page": {"limit": 7}}),
+            serde_json::json!({"sort": [{"field": "status"}, {"field": "elementId", "order": "DESC"}]}),
+            serde_json::json!({"sort": [{"field": "completionDate"}], "page": {"from": 10, "limit": 10}}),
+        ];
+        let mut compared = 0;
+        for filter in &filters {
+            for shape in &shapes {
+                let mut q = shape.clone();
+                q["filter"] = filter.clone();
+                let body: models::AgentInstanceSearchQuery =
+                    serde_json::from_value(q.clone()).unwrap();
+                let want = reference(&store, Some(&body));
+                assert_eq!(pushed(&store, Some(&body)), want, "query {q}");
+                // Follow the forward cursor too, so `after` paging is covered.
+                if let types::Nullable::Present(end) = want.page.end_cursor.clone()
+                    && shape.get("sort").is_some()
+                {
+                    let mut next = q.clone();
+                    next["page"] = serde_json::json!({"after": end, "limit": 3});
+                    let body: models::AgentInstanceSearchQuery =
+                        serde_json::from_value(next.clone()).unwrap();
+                    assert_eq!(
+                        pushed(&store, Some(&body)),
+                        reference(&store, Some(&body)),
+                        "query {next}"
+                    );
+                }
+                compared += 1;
+            }
+        }
+        assert_eq!(pushed(&store, None), reference(&store, None));
+        assert!(compared > 100);
+    }
+
+    fn idle_query() -> models::AgentInstanceSearchQuery {
+        serde_json::from_value(
+            serde_json::json!({"filter": {"status": "IDLE"}, "page": {"limit": 5}}),
+        )
+        .unwrap()
+    }
+
+    /// Runs the search with `between` applied to the store between phase one
+    /// and phase two of the FIRST attempt only.
+    fn raced(
+        store: &readstore::ReadStore,
+        body: &models::AgentInstanceSearchQuery,
+        between: impl Fn(&readstore::ReadStore, &[Key]),
+    ) -> (models::AgentInstanceSearchQueryResult, usize) {
+        let fetches = std::cell::Cell::new(0);
+        let result = search_agent_instances(
+            Some(body),
+            |p| {
+                fetches.set(fetches.get() + 1);
+                store.try_agent_instance_summaries(p)
+            },
+            |k| {
+                if fetches.get() == 1 {
+                    between(store, k);
+                }
+                store.try_agent_instances_by_keys(k)
+            },
+        )
+        .unwrap();
+        (result, fetches.get())
+    }
+
+    fn reexport(store: &readstore::ReadStore, ai: AgentInstance) {
+        let event = Event::AgentInstanceCreated {
+            instance_key: ai.process_instance_key,
+            agent_instance: ai,
+        };
+        store.export(&[&event]).unwrap();
+    }
+
+    /// #3398 race: a returned row changes status between the phases. The
+    /// search must not serve a THINKING row for an IDLE filter (nor its stale
+    /// order/cursor); it re-runs and answers from a consistent read.
+    #[test]
+    fn a_row_updated_between_phases_is_not_served_stale() {
+        let store = store();
+        let body = idle_query();
+        let (result, fetches) = raced(&store, &body, |s, keys| {
+            let mut ai = agent(keys[0]);
+            ai.status = AgentInstanceStatus::Thinking;
+            reexport(s, ai);
+        });
+        assert_eq!(fetches, 2, "an inconsistent page must re-run the search");
+        assert_eq!(result, reference(&store, Some(&body)));
+        let items = serde_json::to_value(&result.items).unwrap();
+        assert!(
+            items
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|i| i["status"] == "IDLE"),
+            "{items}"
+        );
+    }
+
+    /// #3398 race: a returned row is deleted between the phases (phase two
+    /// cannot find it). The page and its cursors must come from a read in
+    /// which every returned row exists, so the search re-runs.
+    #[test]
+    fn a_row_deleted_between_phases_does_not_leave_a_dangling_cursor() {
+        let store = store();
+        let body = idle_query();
+        let fetches = std::cell::Cell::new(0);
+        let result = search_agent_instances(
+            Some(&body),
+            |p| {
+                fetches.set(fetches.get() + 1);
+                store.try_agent_instance_summaries(p)
+            },
+            |k| {
+                let mut rows = store.try_agent_instances_by_keys(k)?;
+                if fetches.get() == 1 {
+                    rows.retain(|r| r.agent_instance_key != k[0]);
+                }
+                Ok(rows)
+            },
+        )
+        .unwrap();
+        assert_eq!(fetches.get(), 2);
+        assert_eq!(result, reference(&store, Some(&body)));
+        assert_eq!(result.items.len(), 5);
+    }
+
+    /// A row that changes on EVERY attempt is dropped, never served stale.
+    #[test]
+    fn a_row_that_keeps_changing_is_dropped_after_the_last_attempt() {
+        let store = store();
+        let body = idle_query();
+        let target: std::cell::Cell<Option<Key>> = std::cell::Cell::new(None);
+        let fetches = std::cell::Cell::new(0);
+        let result = search_agent_instances(
+            Some(&body),
+            |p| {
+                fetches.set(fetches.get() + 1);
+                store.try_agent_instance_summaries(p)
+            },
+            |k| {
+                let key = target.get().unwrap_or(k[0]);
+                target.set(Some(key));
+                let mut ai = agent(key);
+                ai.last_updated_at += fetches.get() as u64 * 1_000;
+                reexport(&store, ai);
+                store.try_agent_instances_by_keys(k)
+            },
+        )
+        .unwrap();
+        assert_eq!(fetches.get(), AGENT_SEARCH_ATTEMPTS);
+        let key = target.get().unwrap();
+        assert_eq!(result.items.len(), 4);
+        let items = serde_json::to_value(&result.items).unwrap();
+        assert!(
+            items
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|i| i["agentInstanceKey"].as_str() != Some(key.to_string().as_str())),
+            "{items}"
+        );
     }
 }

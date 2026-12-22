@@ -259,7 +259,13 @@ pub(super) fn offending_sites(
 
 #[test]
 fn no_direct_engine_apply_in_durable_mutation_handlers() {
-    let offenders = offending_sites(include_str!("main.rs"), is_direct_apply_call, ALLOWED);
+    let offenders = {
+        let mut offenders = offending_sites(include_str!("main.rs"), is_direct_apply_call, ALLOWED);
+        for (_, src) in crate::search::FAMILY_SOURCES {
+            offenders.extend(offending_sites(src, is_direct_apply_call, ALLOWED));
+        }
+        offenders
+    };
     assert!(
         offenders.is_empty(),
         "direct `apply_command_at`/`apply_command` in non-allowlisted production function(s): \

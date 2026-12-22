@@ -23,7 +23,9 @@ set -euo pipefail
 # Bash clears errexit inside $(...) by default, so a failing producer inside a
 # command substitution would be masked by a later successful command (e.g. the
 # digest printf). Make every substitution inherit errexit (bash >= 4.4).
-shopt -s inherit_errexit 2>/dev/null || true
+# shellcheck source=scripts/lib-require-bash.sh
+. "$(dirname "${BASH_SOURCE[0]}")/lib-require-bash.sh"
+shopt -s inherit_errexit
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ENGINE="$ROOT/engine-core"
@@ -312,12 +314,25 @@ mixed_binary_split() {
   # task the previous release completed or canceled carries none on the
   # upgraded replica. It is erased from user-task state only; the terminal
   # events (and their instants) stay compared strictly.
-  local inert='(if .state.state.user_tasks then
+  # Likewise a pre-#3391 binary never records an instance's migration log
+  # (`migrations`): a migration the previous release applied before the
+  # handoff is absent from the upgraded replica's log. The log only steers
+  # read-model snapshot adoption (an empty log falls back to the legacy
+  # re-home), so it is erased from instance state only; the migration
+  # events themselves stay compared strictly.
+  # Likewise a pre-#3278 binary never records the usage ledger (`usage`):
+  # the upgraded replica restores it with unknown coverage and only the
+  # usage folded after the handoff, so it legitimately differs from a
+  # HEAD-only replica's. It is erased from state only; the usage-creating
+  # events stay compared strictly.
+  local inert='del(.state.state.usage)
+    | (if .state.state.user_tasks then
       .state.state.user_tasks |= map_values(del(.terminal_at))
     else . end)
     | if .state.state.instances then
       .state.state.instances |= map_values(
         del(.start_message_key)
+        | del(.migrations)
         | if (.active // {}) != {} then del(.last_root_completed) else . end)
     else . end'
   jq -c "$inert" "$out/mixed-boundary.jsonl" >"$out/mixed-boundary.norm.jsonl"

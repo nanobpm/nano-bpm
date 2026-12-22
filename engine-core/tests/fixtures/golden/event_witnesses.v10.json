@@ -1,5 +1,12 @@
 [
   {
+    "UserTaskCanceled": {
+      "canceled_at": 1700000000042,
+      "instance_key": 122,
+      "user_task_key": 125
+    }
+  },
+  {
     "EventSubProcessPayloadHeld": {
       "instance_key": 30,
       "scope_key": 31,
@@ -443,6 +450,41 @@
     }
   },
   {
+    "FanoutContinuationRecorded": {
+      "continuation": {
+        "ScopeTeardown": {
+          "announced": [],
+          "instance_key": 41,
+          "operation_reference": null,
+          "scope_element_instance_key": 43,
+          "signal_key": 44,
+          "subscription_key": 42
+        }
+      },
+      "key": 42,
+      "partition": 0
+    }
+  },
+  {
+    "FanoutContinuationRecorded": {
+      "continuation": {
+        "ScopeTeardown": {
+          "announced": [
+            43,
+            45
+          ],
+          "instance_key": 41,
+          "operation_reference": null,
+          "scope_element_instance_key": 43,
+          "signal_key": 44,
+          "subscription_key": 42
+        }
+      },
+      "key": 42,
+      "partition": 0
+    }
+  },
+  {
     "FanoutContinuationCleared": {
       "key": 40,
       "partition": 0
@@ -684,6 +726,7 @@
   },
   {
     "ClusterVariableCreated": {
+      "distributed": true,
       "kind": "JSON",
       "metadata": {
         "k": {
@@ -691,6 +734,7 @@
         }
       },
       "name": "region",
+      "revision": 4,
       "tenant_id": null,
       "value": {
         "Str": "EMEA"
@@ -699,6 +743,7 @@
   },
   {
     "ClusterVariableUpdated": {
+      "distributed": true,
       "kind": "SECRET_REFERENCE",
       "metadata": {
         "k": {
@@ -706,6 +751,7 @@
         }
       },
       "name": "region",
+      "revision": 5,
       "tenant_id": "t1",
       "value": {
         "Str": "APAC"
@@ -714,8 +760,73 @@
   },
   {
     "ClusterVariableDeleted": {
+      "distributed": true,
       "name": "region",
+      "revision": 6,
       "tenant_id": "t1"
+    }
+  },
+  {
+    "GlobalTaskListenerCreated": {
+      "distributed": true,
+      "listener": {
+        "afterNonGlobal": true,
+        "eventTypes": [
+          "creating",
+          "completing"
+        ],
+        "id": "audit",
+        "jobType": "audit-job",
+        "priority": 7,
+        "retries": 5,
+        "source": "CONFIGURATION"
+      },
+      "revision": 7
+    }
+  },
+  {
+    "GlobalTaskListenerUpdated": {
+      "distributed": true,
+      "listener": {
+        "afterNonGlobal": true,
+        "eventTypes": [
+          "all"
+        ],
+        "id": "audit",
+        "jobType": "audit-job-2",
+        "priority": -3,
+        "retries": 1,
+        "source": "API"
+      },
+      "revision": 8
+    }
+  },
+  {
+    "GlobalTaskListenerDeleted": {
+      "distributed": true,
+      "id": "audit",
+      "revision": 9
+    }
+  },
+  {
+    "DistributionAcknowledged": {
+      "revision": 6,
+      "target": {
+        "ClusterVariable": {
+          "name": "region",
+          "tenant_id": "t1"
+        }
+      }
+    }
+  },
+  {
+    "DistributionAcknowledged": {
+      "revision": 9,
+      "target": {
+        "GlobalTaskListener": {
+          "id": "audit"
+        }
+      }
     }
   },
   {
@@ -751,6 +862,21 @@
       "delete_history": true,
       "kind": "Process",
       "partition": 1,
+      "resource_key": 28
+    }
+  },
+  {
+    "HistoryCleanupDeferral": {
+      "operation_reference": 77,
+      "partition": 0,
+      "pending": true,
+      "resource_key": 28
+    }
+  },
+  {
+    "HistoryCleanupDeferral": {
+      "partition": 0,
+      "pending": false,
       "resource_key": 28
     }
   },
