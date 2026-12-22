@@ -14826,8 +14826,7 @@ impl ServerImpl {
                                     && instance.is_none()
                                     && completed.is_empty())
                                     || (buffering.synchronous_correlation
-                                        && (is_definite_rejection(res.status)
-                                            || res.status == 403)
+                                        && is_definite_rejection(res.status)
                                         && instance.is_none()
                                         && !correlated
                                         && !ambiguous) =>
@@ -18490,6 +18489,17 @@ impl ServerImpl {
                     rejection(ProblemKind::AlreadyExists, detail),
                 ));
             }
+            // The engine's authorization refusal (#4084). No typed 403
+            // variant: the FORBIDDEN problem in the 500 variant is answered
+            // as 403 by the `engine_forbidden` layer (#2828).
+            Err(CorrelateError::Rejected(403, detail)) => {
+                return Ok(
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(rejection(
+                        ProblemKind::Forbidden,
+                        detail,
+                    )),
+                );
+            }
             // A definite refusal by a partition that applied nothing (#2609).
             Err(CorrelateError::Rejected(_, detail)) => {
                 return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
@@ -18622,7 +18632,18 @@ impl ServerImpl {
             // the unknown outcome without advising one (mirrors the create
             // path, #1582).
             // A definite refusal applied nothing anywhere (#2609).
-            SignalBroadcastReply::Rejected(detail) => {
+            // The engine's authorization refusal (#4084): no typed 403
+            // variant, so the FORBIDDEN problem rides the 500 variant and the
+            // `engine_forbidden` layer answers it as 403 (#2828).
+            SignalBroadcastReply::Rejected(403, detail) => {
+                return Ok(
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(rejection(
+                        ProblemKind::Forbidden,
+                        detail,
+                    )),
+                );
+            }
+            SignalBroadcastReply::Rejected(_, detail) => {
                 return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
                     ProblemKind::InvalidArgument,
                     detail,
@@ -40820,8 +40841,9 @@ enum SignalBroadcastReply {
     /// so none is advised (500).
     Unknown,
     /// Definitely refused before applying anywhere (#2609): the rejection's
-    /// detail, answered as a 400 — never as an unknown outcome.
-    Rejected(String),
+    /// status and detail, answered as a 400 (403 for an authorization
+    /// refusal, #4084) — never as an unknown outcome.
+    Rejected(u16, String),
 }
 
 impl SignalBroadcastOutcome {
@@ -40830,7 +40852,7 @@ impl SignalBroadcastOutcome {
             (Some(key), _, _) => SignalBroadcastReply::Delivered(key),
             // Another partition may still have committed: unknown wins.
             (None, true, _) => SignalBroadcastReply::Unknown,
-            (None, false, Some((_, detail))) => SignalBroadcastReply::Rejected(detail),
+            (None, false, Some((status, detail))) => SignalBroadcastReply::Rejected(status, detail),
             (None, false, None) => SignalBroadcastReply::NotDelivered,
         }
     }
@@ -47093,17 +47115,23 @@ fn buffered_deadline_of(events: &[Event]) -> Option<u64> {
 /// task) may have committed. The same split [`RouteAttempt::from_status`]
 /// makes for routed follow-ups.
 ///
-/// Only 400 (invalid data) and 409 (a duplicate/conflict) qualify — exactly
-/// the statuses the fan-out callers map a rejection to. Any other 4xx is NOT
-/// definite: 408/429 are transient back-pressure (falcon answers 429 when the
-/// submission window or await cap is exhausted) and must stay retryable, and
-/// a 403/404 from a peer is a routing/auth fault, not "invalid data".
+/// Only 400 (invalid data), 403 (the engine's authorization refusal, #4084)
+/// and 409 (a duplicate/conflict) qualify — exactly the statuses the fan-out
+/// callers map a rejection to. Any other 4xx is NOT definite: 408/429 are
+/// transient back-pressure (falcon answers 429 when the submission window or
+/// await cap is exhausted) and must stay retryable, and a 404 from a peer is
+/// a routing fault, not "invalid data".
 fn is_definite_rejection(status: u16) -> bool {
-    matches!(status, 400 | 409)
+    // 403: the engine's authorization refusal (`AuthorizationRejected`),
+    // decided before anything applied (#4084) — never a retryable 503.
+    matches!(status, 400 | 403 | 409)
 }
 
 #[cfg(test)]
 mod definite_rejection_tests;
+
+#[cfg(test)]
+mod publication_authz_403_tests;
 
 #[cfg(test)]
 mod keyed_continuation_scope_tests;
@@ -47186,11 +47214,9 @@ where
                 out.events.extend(events)
             }
             RoutedApply::NotHere => {}
-            // A synchronous correlation's 403 (#3454) is the engine's
-            // authorization refusal, decided before anything applied.
-            RoutedApply::Failed(status, message)
-                if is_definite_rejection(status) || (reauthorize_each && status == 403) =>
-            {
+            // A 403 (#3454, #4084) is the engine's authorization refusal,
+            // decided before anything applied.
+            RoutedApply::Failed(status, message) if is_definite_rejection(status) => {
                 tracing::debug!("keyed apply on partition {target} rejected ({status}): {message}");
                 out.rejected = Some((status, message));
                 break;
