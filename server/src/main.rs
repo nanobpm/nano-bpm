@@ -29849,6 +29849,7 @@ impl ServerImpl {
             FEATURE_RESOURCE_DELETION_HISTORY_INTENT as RDH, FEATURE_SCOPE_TEARDOWN_STAGES as STS,
             FEATURE_STAGED_DEPLOYMENT_INSTALL as SDI, FEATURE_START_DISPATCH_ACK as SDA,
             FEATURE_SUBSCRIPTION_PROCESS_ID as SPI,
+            FEATURE_SUBSCRIPTION_PROCESS_ID_ENVELOPE as SPIE,
         };
         // A single node never replicates its log to anyone, so its local state
         // places no requirement on a peer.
@@ -29870,8 +29871,14 @@ impl ServerImpl {
         // stamp-17 policy entry it replicates — including historical,
         // unfenced ones. Preserve an already-latched `-v3` so `/cluster`
         // admission never accepts a peer the outbound transport rejects.
-        if self.peers.requires_feature(EP) {
-            required.push(EP);
+        // #3927: likewise the subscription process id envelope bit, latched by
+        // the transport for every entry it replicates with the bit set.
+        // Every transport-latched capability without an engine-state
+        // predicate belongs in this list.
+        for latched in [EP, SPIE] {
+            if self.peers.requires_feature(latched) {
+                required.push(latched);
+            }
         }
         // #2750: no early return once every fixed feature is required — the
         // model-shape capabilities of the retained state (definitions a

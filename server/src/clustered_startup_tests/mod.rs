@@ -29363,6 +29363,46 @@ async fn latched_enforcement_policy_v3_survives_unfenced_admission() {
     assert!(required.contains(&EP), "latched -v3 dropped: {required:?}");
 }
 
+/// #3927 review: an already-latched `subscription-process-id-envelope-v1`
+/// requirement (the transport latches it for every entry it replicates with
+/// the envelope bit set) survives into `/cluster` admission, so inbound
+/// admission never accepts a peer outbound replication rejects.
+#[tokio::test]
+async fn latched_subscription_process_id_envelope_survives_admission() {
+    use nano_falcon_protocol::cluster_join::FEATURE_SUBSCRIPTION_PROCESS_ID_ENVELOPE as SPIE;
+    let topology = cluster::Topology {
+        node_id: 0,
+        peers: vec![
+            "http://127.0.0.1:1".to_string(),
+            "http://127.0.0.1:2".to_string(),
+        ],
+        num_partitions: 1,
+        replication_factor: 2,
+        observers: Vec::new(),
+    };
+    let server = build_server_in_memory(
+        vec![Journal::in_memory_from_events(0, Vec::new())],
+        topology,
+    );
+    let required = server
+        .required_cluster_features()
+        .await
+        .expect("engine answered");
+    assert!(
+        !required.contains(&SPIE),
+        "required before latch: {required:?}"
+    );
+    server.peers.require_feature(SPIE).await;
+    let required = server
+        .required_cluster_features()
+        .await
+        .expect("engine answered");
+    assert!(
+        required.contains(&SPIE),
+        "latched envelope dropped: {required:?}"
+    );
+}
+
 /// #3597 review: the leader-tick fencing gate. The fence is proposed only by
 /// the current leader, only while the policy is in force and unfenced, and
 /// only once every member decodes the fence — never prematurely in a
