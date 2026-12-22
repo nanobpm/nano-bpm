@@ -142,6 +142,9 @@ struct Cluster {
     root: PathBuf,
     nodes: String,
     members: Vec<Member>,
+    /// Extra environment for every member boot (a binary that does not know a
+    /// variable ignores it).
+    env: Vec<(&'static str, &'static str)>,
 }
 
 impl Cluster {
@@ -180,6 +183,7 @@ impl Cluster {
             root,
             nodes,
             members,
+            env: Vec::new(),
         }
     }
 
@@ -233,6 +237,7 @@ impl Cluster {
             // its own disk; admission control is not what this harness tests.
             // Binaries without the knob ignore it.
             .env("NANOBPMN_TIER1", "0")
+            .envs(self.env.iter().copied())
             .stdin(Stdio::null())
             .stdout(file.try_clone().unwrap())
             .stderr(file);
@@ -1368,6 +1373,10 @@ fn drive_until_covered(
 #[test]
 #[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
 fn capability_latch_survives_a_real_mixed_binary_rolling_upgrade() {
+    if feature() == ENFORCEMENT_FEATURE {
+        eprintln!("[upgrade] skipped: {ENFORCEMENT_FEATURE} is a setting, not a capability latch");
+        return;
+    }
     envelope_field(); // fail fast on an unsupported NANO_UPGRADE_FEATURE
     assert_old_binary_predates_feature();
     let mut c = Cluster::new("latch");
@@ -2562,6 +2571,244 @@ fn adhoc_script_tools_survive_a_real_rolling_upgrade() {
     keys.extend(create_instances(&c, 0, 2));
     c.kill(2);
     c.assert_no_divergence("after the rollback attempts");
+}
+
+/// Old binary of the #3954 enforcement scenario: the newest release that has
+/// the replicated enforcement policy (`authz-enforcement-policy-v3`) but no
+/// operator setting to turn it on (#4083). Selected by
+/// `NANO_UPGRADE_FEATURE=engine-authorization-enforcement` with the release
+/// pinned in `.github/workflows/upgrade-harness-nightly.yml`, since the
+/// setting is not a cluster capability `scripts/upgrade-harness.sh old-ref`
+/// can derive a release from.
+const ENFORCEMENT_FEATURE: &str = "engine-authorization-enforcement";
+/// The setting's environment variable (`server/src/engine_enforcement.rs`).
+const ENFORCEMENT_ENV: &str = "NANOBPMN_ENGINE_AUTHORIZATION_ENFORCEMENT";
+/// A process the harness's caller is never granted to start: creating one is
+/// the unauthorized write.
+const ENFORCEMENT_PROBE: &str = "upg_enforcement_probe";
+
+/// One JSON `POST` through `via`; `None` when the member did not answer.
+fn post(c: &Cluster, via: usize, path: &str, body: &str) -> Option<(u16, String)> {
+    request(c.port(via), "POST", path, Some(body))
+}
+
+/// Grants the harness's caller (the gateway's built-in `loopback` principal,
+/// an engine `CLIENT`) `permissions` on `resource_type`/`resource_id`,
+/// retrying until the grant commits.
+fn grant_loopback(c: &Cluster, via: usize, resource_type: &str, resource_id: &str, perms: &[&str]) {
+    let body = serde_json::json!({
+        "ownerId": "loopback",
+        "ownerType": "CLIENT",
+        "resourceType": resource_type,
+        "resourceId": resource_id,
+        "permissionTypes": perms,
+    })
+    .to_string();
+    wait_for(
+        &format!("a {resource_type} grant to loopback through node {via}"),
+        Duration::from_secs(60),
+        || post(c, via, "/v2/authorizations", &body).is_some_and(|(s, _)| (200..300).contains(&s)),
+        c,
+    );
+}
+
+/// A definite answer to creating an instance of `process` through `via`: the
+/// status once it is not a transient 5xx / no answer.
+fn create_answer(c: &Cluster, via: usize, process: &str) -> (u16, String) {
+    let body = format!(r#"{{"processDefinitionId":"{process}"}}"#);
+    let mut answer = None;
+    wait_for(
+        &format!("a definite answer to creating {process} via node {via}"),
+        Duration::from_secs(90),
+        || {
+            answer = post(c, via, "/v2/process-instances", &body).filter(|(s, _)| *s < 500);
+            answer.is_some()
+        },
+        c,
+    );
+    answer.expect("answered")
+}
+
+/// An authorization write by the administrator (the `loopback` client holds
+/// every `AUTHORIZATION` permission on `*`) through `via`: its definite status.
+fn admin_write_answer(c: &Cluster, via: usize, n: usize) -> (u16, String) {
+    let body = serde_json::json!({
+        "ownerId": format!("upg-granted-{n}"),
+        "ownerType": "USER",
+        "resourceType": "MESSAGE",
+        "resourceId": "*",
+        "permissionTypes": ["CREATE"],
+    })
+    .to_string();
+    let mut answer = None;
+    wait_for(
+        &format!("a definite answer to an administrator write via node {via}"),
+        Duration::from_secs(90),
+        || {
+            answer = post(c, via, "/v2/authorizations", &body).filter(|(s, _)| *s < 500);
+            answer.is_some()
+        },
+        c,
+    );
+    answer.expect("answered")
+}
+
+/// Engine enforcement holds through every running member: the administrator's
+/// write and a granted create commit, an ungranted create is refused with 403.
+fn assert_enforcing_everywhere(c: &mut Cluster, phase: &str, writes: &mut usize) {
+    for id in 0..NODES {
+        if !c.running(id) {
+            continue;
+        }
+        *writes += 1;
+        let (status, body) = admin_write_answer(c, id, *writes);
+        assert!(
+            (200..300).contains(&status),
+            "{phase}: an authorized write via node {id} was refused ({status})\n{body}"
+        );
+        let (status, body) = create_answer(c, id, "demo");
+        assert_eq!(
+            status, 200,
+            "{phase}: a granted create via node {id} was refused\n{body}"
+        );
+        let (status, body) = create_answer(c, id, ENFORCEMENT_PROBE);
+        assert_eq!(
+            status, 403,
+            "{phase}: an ungranted create via node {id} was not rejected\n{body}"
+        );
+    }
+}
+
+/// #3954 case 1: the opt-in engine enforcement setting (#4083) on a rolling
+/// upgrade from a release that predates it.
+///
+/// 0. **old cluster** — every member runs the old release (enforcement off);
+///    the harness's caller is made administrator (every `AUTHORIZATION`
+///    permission on `*`) and granted to start `demo` instances and read them,
+///    and an ungranted create still commits (nothing is enforced yet);
+/// 1. **rolling upgrade** — each member restarts on HEAD with the setting on.
+///    While an old member remains, the granted workload keeps committing
+///    through every member and no replica diverges, whether or not the
+///    partition-0 reconcile has already turned the policy on;
+/// 2. **fully upgraded** — the policy is on: through every member an
+///    authorized write commits and an unauthorized one is rejected with 403;
+/// 3. **rollback of one member** — a member restarted on the old release over
+///    the enforcing data rejoins without divergence and still enforces: the
+///    old release knows the replicated policy, so the rollback does not open
+///    the cluster.
+///
+/// Case 2 of #3954 (an enforcing cluster rolled from an old release that
+/// itself enforces) needs a release that ships the setting.
+#[test]
+#[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
+fn engine_enforcement_turns_on_across_a_real_rolling_upgrade() {
+    if feature() != ENFORCEMENT_FEATURE {
+        eprintln!(
+            "[upgrade] skipped: NANO_UPGRADE_FEATURE={} (this scenario needs \
+             NANO_UPGRADE_FEATURE={ENFORCEMENT_FEATURE})",
+            feature()
+        );
+        return;
+    }
+    let old = std::fs::read(Bin::Old.path()).expect("read the old binary");
+    assert!(
+        !binary_carries_feature(&old, ENFORCEMENT_ENV),
+        "harness precondition: the old binary already ships the {ENFORCEMENT_ENV} setting"
+    );
+    assert!(
+        binary_carries_feature(&old, "authz-enforcement-policy-v3"),
+        "harness precondition: the old binary predates the replicated enforcement policy, \
+         so a member rolled back onto enforcing data could not apply it"
+    );
+    let mut c = Cluster::new("engine-enforcement");
+    c.env.push((ENFORCEMENT_ENV, "true"));
+    for id in 0..NODES {
+        c.start(id, Bin::Old);
+    }
+    for id in 0..NODES {
+        wait_ready(&c, id);
+    }
+    wait_all_partitions_led(&c);
+
+    // ---- Phase 0: the administrator and the grants exist before the setting.
+    deploy_demo(&c, 0);
+    deploy_resource(
+        &c,
+        0,
+        "enforcement-probe.bpmn",
+        &parked_bpmn(ENFORCEMENT_PROBE),
+    );
+    grant_loopback(
+        &c,
+        0,
+        "AUTHORIZATION",
+        "*",
+        &["CREATE", "READ", "UPDATE", "DELETE"],
+    );
+    grant_loopback(
+        &c,
+        0,
+        "PROCESS_DEFINITION",
+        "demo",
+        &["CREATE_PROCESS_INSTANCE"],
+    );
+    grant_loopback(
+        &c,
+        0,
+        "PROCESS_DEFINITION",
+        "*",
+        &["READ_PROCESS_DEFINITION", "READ_PROCESS_INSTANCE"],
+    );
+    let (status, body) = create_answer(&c, 1, ENFORCEMENT_PROBE);
+    assert_eq!(
+        status, 200,
+        "an ungranted create was refused before enforcement was turned on\n{body}"
+    );
+    let mut keys = create_instances(&c, 0, 6);
+    assert_visible_everywhere(&mut c, &keys);
+
+    // ---- Phase 1: rolling upgrade onto HEAD with the setting on.
+    for id in 0..NODES {
+        kill_and_await_reelection(&mut c, id);
+        c.start(id, Bin::New);
+        wait_ready(&c, id);
+        for via in 0..NODES {
+            keys.extend(create_instances(&c, via, 1));
+        }
+        assert_visible_everywhere(&mut c, &keys);
+        c.assert_no_divergence(&format!("after upgrading node {id}"));
+    }
+
+    // ---- Phase 2: fully upgraded; the reconcile has turned the policy on.
+    wait_for(
+        "the partition-0 reconcile to turn engine enforcement on",
+        Duration::from_secs(120),
+        || {
+            post(
+                &c,
+                0,
+                "/v2/process-instances",
+                &format!(r#"{{"processDefinitionId":"{ENFORCEMENT_PROBE}"}}"#),
+            )
+            .is_some_and(|(s, _)| s == 403)
+        },
+        &c,
+    );
+    let mut writes = 0;
+    assert_enforcing_everywhere(&mut c, "after the rolling upgrade", &mut writes);
+    assert_visible_everywhere(&mut c, &keys);
+    c.assert_no_divergence("after enforcement turned on");
+
+    // ---- Phase 3: one member rolled back onto the enforcing data.
+    c.kill(2);
+    c.start(2, Bin::Old);
+    wait_ready(&c, 2);
+    wait_all_partitions_led(&c);
+    keys.extend(create_instances(&c, 2, 2));
+    assert_visible_everywhere(&mut c, &keys);
+    assert_enforcing_everywhere(&mut c, "after rolling node 2 back", &mut writes);
+    c.kill(2);
+    c.assert_no_divergence("after the rollback");
 }
 
 /// #2691 defect class: the latch precondition must recognise a binary that
