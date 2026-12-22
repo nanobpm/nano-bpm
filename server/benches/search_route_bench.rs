@@ -62,26 +62,6 @@ const ITERATIONS: usize = 3;
 /// Budget of the keyed point read used as the always-in-budget control route.
 const POINT_READ_BUDGET: Duration = Duration::from_millis(50);
 
-fn deadline() -> Duration {
-    let secs = std::env::var("NANOBPMN_BENCH_DEADLINE_S")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(1_800);
-    Duration::from_secs(secs)
-}
-
-/// Enforces the deadline independently of the benchmark thread: a fixture
-/// build, probe, point read or worker join that blocks can never return to
-/// check a deadline itself, so a watchdog thread exits the process
-/// unsuccessfully once it passes.
-fn spawn_watchdog(limit: Duration) {
-    std::thread::spawn(move || {
-        std::thread::sleep(limit);
-        eprintln!("FAIL deadline of {limit:?} exceeded (watchdog)");
-        std::process::exit(1);
-    });
-}
-
 fn median(route: &SearchRoute, store: &ReadStore) -> (Duration, ProbeOutcome) {
     median_of(route.probe, store)
 }
@@ -131,8 +111,8 @@ fn point_read(store: &ReadStore) -> Duration {
 
 fn main() {
     let scale = fixture::Scale::from_env();
-    let deadline = deadline();
-    spawn_watchdog(deadline);
+    let deadline = fixture::deadline();
+    fixture::spawn_watchdog(deadline);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("read-model.db");
     let t = Instant::now();

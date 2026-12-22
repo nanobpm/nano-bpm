@@ -17,7 +17,8 @@
 //!   `make bench-search-routes`) builds the fixture at
 //!   `NANOBPMN_BENCH_SCALE` (default nwf scale), checks each shape's median
 //!   against its budget alone, then again while every shape loops
-//!   concurrently as background load.
+//!   concurrently as background load, under the same
+//!   `NANOBPMN_BENCH_DEADLINE_S` watchdog as the query-layer bench.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -242,6 +243,10 @@ async fn measure(server: &ServerImpl, limit: u64, context: &str) -> Vec<String> 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "nwf-scale benchmark: run with `make bench-search-routes`"]
 async fn search_handler_bench() {
+    // This phase runs in its own process, after the query-layer bench's
+    // watchdog has gone, so it enforces the deadline itself, before the
+    // fixture build and through load-task shutdown.
+    fixture::spawn_watchdog(fixture::deadline());
     let scale = fixture::Scale::from_env();
     let dir = tempfile::tempdir().expect("tempdir");
     let t = Instant::now();
