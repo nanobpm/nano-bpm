@@ -90,6 +90,56 @@ pub fn select_page<T>(
     mut residual: impl FnMut(&Connection, i64, &[Predicate]) -> Result<bool, ReadModelError>,
     fetch: impl FnOnce(&Connection, &[i64]) -> Result<Vec<T>, ReadModelError>,
 ) -> Result<(Page<T>, QueryStats), ReadModelError> {
+    select_page_in_batches(
+        conn,
+        resource,
+        spec,
+        opts,
+        1,
+        |c, keys, p| {
+            let mut out = Vec::with_capacity(keys.len());
+            for k in keys {
+                out.push(residual(c, *k, p)?);
+            }
+            Ok(out)
+        },
+        fetch,
+    )
+}
+
+/// Candidates whose residual predicates [`select_page_batched`] decides in
+/// one `residual` call.
+pub const RESIDUAL_BATCH: usize = 64;
+
+/// [`select_page`] with a batched residual: `residual(conn, keys,
+/// predicates)` decides up to [`RESIDUAL_BATCH`] candidates at once and
+/// returns one verdict per key, in `keys` order, so the caller reads the
+/// matcher's rows in one statement per batch instead of one per candidate
+/// (#3880). The page, cursor and stats are exactly [`select_page`]'s.
+pub fn select_page_batched<T>(
+    conn: &Connection,
+    resource: &ResourceDecl,
+    spec: &QuerySpec,
+    opts: ReadOptions,
+    residual: impl FnMut(&Connection, &[i64], &[Predicate]) -> Result<Vec<bool>, ReadModelError>,
+    fetch: impl FnOnce(&Connection, &[i64]) -> Result<Vec<T>, ReadModelError>,
+) -> Result<(Page<T>, QueryStats), ReadModelError> {
+    select_page_in_batches(conn, resource, spec, opts, RESIDUAL_BATCH, residual, fetch)
+}
+
+/// The one phase-1/phase-2 implementation behind [`select_page`] and
+/// [`select_page_batched`]: residual verdicts are asked for `batch`
+/// candidates at a time, in scan order, and only as far as the page needs.
+fn select_page_in_batches<T>(
+    conn: &Connection,
+    resource: &ResourceDecl,
+    spec: &QuerySpec,
+    opts: ReadOptions,
+    batch: usize,
+    mut residual: impl FnMut(&Connection, &[i64], &[Predicate]) -> Result<Vec<bool>, ReadModelError>,
+    fetch: impl FnOnce(&Connection, &[i64]) -> Result<Vec<T>, ReadModelError>,
+) -> Result<(Page<T>, QueryStats), ReadModelError> {
+    let batch = batch.max(1);
     let want = spec.limit.saturating_add(1);
     let mut stats = QueryStats::default();
     let mut hits: Vec<(i64, Value)> = Vec::new();
@@ -133,13 +183,31 @@ pub fn select_page<T>(
         stats.rows_scanned = scanned as u64;
         let full_chunk = rows.len() == fetch_n;
         let mut done = false;
-        for (k, s) in rows {
+        let mut verdicts: Vec<bool> = Vec::new();
+        for (i, (k, s)) in rows.iter().enumerate() {
             cursor = Some(Cursor {
                 sort_value: s.clone(),
-                key: k,
+                key: *k,
             });
-            if q.residual.is_empty() || residual(conn, k, &q.residual)? {
-                hits.push((k, s));
+            let keep = if q.residual.is_empty() {
+                true
+            } else {
+                let at = i % batch;
+                if at == 0 {
+                    let end = rows.len().min(i.saturating_add(batch));
+                    let keys: Vec<i64> = rows[i..end].iter().map(|(k, _)| *k).collect();
+                    verdicts = residual(conn, &keys, &q.residual)?;
+                    if verdicts.len() != keys.len() {
+                        return Err(ReadModelError::InvalidValue {
+                            field: resource.key_column.to_owned(),
+                            reason: "the batched residual must return one verdict per key",
+                        });
+                    }
+                }
+                verdicts.get(at).copied().unwrap_or(false)
+            };
+            if keep {
+                hits.push((*k, s.clone()));
                 if hits.len() >= want {
                     done = true;
                     break;
@@ -225,6 +293,35 @@ pub fn count_matching(
         r.get(0)
     })?;
     Ok(u64::try_from(n).unwrap_or(0))
+}
+
+/// `COUNT(*)` of `resource`'s rows matching every one of `predicates`, read
+/// no further than `cap` rows: `(count, capped)`, where `capped` means more
+/// than `cap` rows match and `count` is `cap` (a lower bound, as
+/// `hasMoreTotalItems` reports it). Like [`count_matching`] it carries no
+/// `ORDER BY`, so SQLite counts through whichever index filters cheapest
+/// (#3880). The cap limits *matching* rows, not rows examined: a filter no
+/// index can seek may still scan non-matching history before reaching the
+/// cap, the same contract as the page read (#4111 tracks bounding that).
+pub fn count_matching_capped(
+    conn: &Connection,
+    resource: &ResourceDecl,
+    predicates: &[Predicate],
+    cap: u64,
+) -> Result<(u64, bool), ReadModelError> {
+    let (filter, mut params) = exact_where(resource, predicates)?;
+    let sql = format!(
+        "SELECT COUNT(*) FROM (SELECT 1 FROM {}{filter} LIMIT ?)",
+        resource.table
+    );
+    params.push(Value::Int(
+        i64::try_from(cap.saturating_add(1)).unwrap_or(i64::MAX),
+    ));
+    let n: i64 = conn.query_row(&sql, rusqlite::params_from_iter(params.iter()), |r| {
+        r.get(0)
+    })?;
+    let n = u64::try_from(n).unwrap_or(0);
+    Ok(if n > cap { (cap, true) } else { (n, false) })
 }
 
 /// The sort value of the row `key`, if that row exists AND matches every one
