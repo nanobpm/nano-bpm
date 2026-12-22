@@ -1537,7 +1537,7 @@ pub fn multi_snapshot_format_version<'a>(
         .map(nanobpmn_engine_core::State::snapshot_format_version)
         .max()
         .unwrap_or(nanobpmn_engine_core::snapshot_format_version(
-            false, false, false, false, false, false, false, false, false, false,
+            false, false, false, false, false, false, false, false, false, false, false,
         ))
 }
 
@@ -5028,6 +5028,7 @@ mod tests {
         PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION,
         PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION, PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION,
         PRE_SCOPE_TEARDOWN_STAGES_SNAPSHOT_FORMAT_VERSION,
+        PRE_SIGNAL_OUTPUT_STAGING_SNAPSHOT_FORMAT_VERSION,
         PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION, ProcessBuilder,
     };
 
@@ -10575,7 +10576,11 @@ mod tests {
     #[test]
     fn latched_snapshot_is_written_at_the_format_its_latch_requires() {
         const {
-            assert!(SNAPSHOT_FORMAT_VERSION > PRE_SCOPE_TEARDOWN_STAGES_SNAPSHOT_FORMAT_VERSION);
+            assert!(SNAPSHOT_FORMAT_VERSION > PRE_SIGNAL_OUTPUT_STAGING_SNAPSHOT_FORMAT_VERSION);
+            assert!(
+                PRE_SIGNAL_OUTPUT_STAGING_SNAPSHOT_FORMAT_VERSION
+                    > PRE_SCOPE_TEARDOWN_STAGES_SNAPSHOT_FORMAT_VERSION
+            );
             assert!(
                 PRE_SCOPE_TEARDOWN_STAGES_SNAPSHOT_FORMAT_VERSION
                     > PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION
@@ -10614,7 +10619,7 @@ mod tests {
             );
         };
         type Latch = fn(&mut EngineSnapshot);
-        let cases: [(&str, Latch, u32); 17] = [
+        let cases: [(&str, Latch, u32); 19] = [
             (
                 "start-dispatch",
                 |s| s.state.start_dispatch_ack_latched = true,
@@ -10734,18 +10739,34 @@ mod tests {
                 PRE_SCOPE_TEARDOWN_STAGES_SNAPSHOT_FORMAT_VERSION,
             ),
             // #3698: a staged scope teardown ever recorded selects the
-            // current format, which a pre-#3698 build refuses instead of
+            // pre-#3611 format, which a pre-#3698 build refuses instead of
             // misreading the announcement-stage records.
             (
                 "scope-teardown-stages",
                 |s| s.state.scope_teardown_staged = true,
-                SNAPSHOT_FORMAT_VERSION,
+                PRE_SIGNAL_OUTPUT_STAGING_SNAPSHOT_FORMAT_VERSION,
             ),
             (
                 "scope-teardown-stages-and-config",
                 |s| {
                     s.state.global_task_listeners.revision = 2;
                     s.state.scope_teardown_staged = true;
+                },
+                PRE_SIGNAL_OUTPUT_STAGING_SNAPSHOT_FORMAT_VERSION,
+            ),
+            // #4052: a signal recipient output ever staged selects the
+            // current format, which a pre-#3611 build refuses instead of
+            // dropping the staging buffer.
+            (
+                "signal-output-staging",
+                |s| s.state.signal_output_staging_latched = true,
+                SNAPSHOT_FORMAT_VERSION,
+            ),
+            (
+                "signal-output-staging-and-scope",
+                |s| {
+                    s.state.scope_teardown_staged = true;
+                    s.state.signal_output_staging_latched = true;
                 },
                 SNAPSHOT_FORMAT_VERSION,
             ),

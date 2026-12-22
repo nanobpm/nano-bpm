@@ -124,6 +124,7 @@ impl Engine {
             fanout_byte_budget: super::fanout::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND,
             fanout_teardown_continuations: false,
             scope_teardown_stages: true,
+            signal_output_staging: true,
             adhoc_tool_boundaries: true,
             adhoc_script_tools: true,
             deployment_reused_definition: true,
@@ -399,6 +400,31 @@ impl Engine {
     /// call registrations re-record the teardown, as the previous release.
     pub fn set_scope_teardown_stages(&mut self, enabled: bool) {
         self.scope_teardown_stages = enabled;
+    }
+
+    /// Sets whether a byte-bounded broadcast may stage an oversized signal
+    /// recipient's output across commands (#3611, #4052). On by default; a
+    /// replicated host sets it per command from the entry's mark, decided
+    /// once by the leader (`true` only while every member advertises
+    /// `signal-output-staging-v1`), so every replica emits alike. Off, and
+    /// unless the partition already staged an output
+    /// ([`Self::signal_output_staging_required`]), the recipient is
+    /// delivered whole in one command, as the previous release.
+    pub fn set_signal_output_staging(&mut self, enabled: bool) {
+        self.signal_output_staging = enabled;
+    }
+
+    /// Whether the next command may stage signal recipient output (see
+    /// [`Self::set_signal_output_staging`]).
+    pub fn signal_output_staging(&self) -> bool {
+        self.signal_output_staging
+    }
+
+    /// Whether this partition's retained log/snapshot depends on
+    /// `signal-output-staging-v1` (#4052): a `SignalOutputStaged` was ever
+    /// journaled here, which a pre-#3611 peer cannot decode. One-way.
+    pub fn signal_output_staging_required(&self) -> bool {
+        self.state.signal_output_staging_latched
     }
 
     /// Whether the next command stages scope-teardown announcements (see
@@ -1251,6 +1277,7 @@ impl Engine {
             fanout_byte_budget: super::fanout::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND,
             fanout_teardown_continuations: false,
             scope_teardown_stages: true,
+            signal_output_staging: true,
             adhoc_tool_boundaries: true,
             adhoc_script_tools: true,
             deployment_reused_definition: true,

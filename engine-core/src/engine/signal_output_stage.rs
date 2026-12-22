@@ -275,9 +275,18 @@ impl Engine {
             }
         }
         let pinned = staged.map(|(_, now_ms, rng_state)| (now_ms, rng_state));
-        let Some(plan) =
+        // #4052: staging journals `SignalOutputStaged`, which a pre-#3611
+        // replica cannot decode, so it runs only under the leader-decided
+        // envelope bit or once the partition already latched it; otherwise
+        // the recipient is delivered whole, as the previous release.
+        let staging_enabled =
+            self.signal_output_staging || self.state.signal_output_staging_latched;
+        let plan = if staging_enabled {
             self.signal_output_stage_plan(subscription_key, &pending.variables, pinned)
-        else {
+        } else {
+            None
+        };
+        let Some(plan) = plan else {
             // Not stageable (or it fits): anything staged earlier is stale.
             if let Some(stale) = self.state.staged_signal_outputs.get(&subscription_key) {
                 let (instance_key, stale_signal) = (stale.instance_key, stale.signal_key);

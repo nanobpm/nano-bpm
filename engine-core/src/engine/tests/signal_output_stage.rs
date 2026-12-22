@@ -1438,3 +1438,90 @@ fn deferred_staging_draws_case(conditional: bool) {
     let replayed = Engine::replay(log.iter().cloned());
     assert_eq!(replayed.state(), engine.state());
 }
+
+/// #4052 red/green: while the leader leaves the `signal-output-staging-v1`
+/// envelope bit off (a mixed-version cluster), an oversized recipient is
+/// delivered whole, as the previous release: no `SignalOutputStaged` (nor
+/// any other #3611 record) reaches the journal, nothing latches, and the
+/// instance ends exactly as without a budget.
+#[test]
+fn staging_disabled_by_the_envelope_never_journals_a_staged_record() {
+    let (mut engine, ik) = engine_with(BUDGET);
+    engine.set_signal_output_staging(false);
+    let mut commands = vec![engine.apply_command(broadcast()).unwrap()];
+    continue_all(&mut engine, &mut commands);
+    assert_eq!(
+        count(&commands, |e| matches!(
+            e,
+            Event::SignalOutputStaged { .. }
+                | Event::SignalOutputCommitted { .. }
+                | Event::SignalOutputStagingCleared { .. }
+        )),
+        0,
+        "a mixed-version cluster never receives a staged record"
+    );
+    assert_eq!(
+        count(&commands, |e| matches!(e, Event::SignalCorrelated { .. })),
+        1
+    );
+    assert!(!engine.signal_output_staging_required());
+    assert!(engine.state().snapshot_format_version() < crate::SNAPSHOT_FORMAT_VERSION);
+    let instance = engine.state().instances.get(&ik).unwrap();
+    assert_eq!(*instance.variables, unbounded_variables());
+}
+
+/// #4052: the first staged record latches the capability requirement; the
+/// latch is one-way (it outlives the commit), survives a snapshot round trip
+/// and journal replay, selects the current snapshot format, and keeps
+/// staging enabled once the envelope bit is off again.
+#[test]
+fn the_staging_latch_survives_snapshot_and_replay() {
+    let (mut engine, _ik, mut log) = engine_with_log(BUDGET);
+    assert!(!engine.signal_output_staging_required());
+    let first = engine.apply_command(broadcast()).unwrap();
+    assert!(
+        count(&[first.clone()], |e| matches!(
+            e,
+            Event::SignalOutputStaged { .. }
+        )) > 0
+    );
+    assert!(engine.signal_output_staging_required());
+    log.extend(first);
+    let mut commands = Vec::new();
+    continue_all(&mut engine, &mut commands);
+    log.extend(commands.into_iter().flatten());
+    assert!(engine.state().staged_signal_outputs.is_empty());
+    assert!(
+        engine.signal_output_staging_required(),
+        "the latch outlives the commit"
+    );
+    assert_eq!(
+        engine.state().snapshot_format_version(),
+        crate::SNAPSHOT_FORMAT_VERSION
+    );
+    let replayed = Engine::replay(log.iter().cloned());
+    assert!(
+        replayed.signal_output_staging_required(),
+        "replay restores it"
+    );
+    let restored = Engine::from_snapshot(engine.snapshot());
+    assert!(
+        restored.signal_output_staging_required(),
+        "snapshot keeps it"
+    );
+    let json = serde_json::to_string(&engine.snapshot()).unwrap();
+    let decoded: crate::EngineSnapshot = serde_json::from_str(&json).unwrap();
+    assert!(Engine::from_snapshot(decoded).signal_output_staging_required());
+
+    // Latched: a later broadcast stages even with the envelope bit off.
+    let mut restored = restored;
+    restored.set_fanout_byte_budget(BUDGET);
+    restored.set_signal_output_staging(false);
+    restored
+        .apply_command(Command::create_instance_with("await-signal", blob()))
+        .unwrap();
+    let out = restored.apply_command(broadcast()).unwrap();
+    let mut commands = vec![out];
+    continue_all(&mut restored, &mut commands);
+    assert!(count(&commands, |e| matches!(e, Event::SignalOutputStaged { .. })) > 0);
+}
