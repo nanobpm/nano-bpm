@@ -13323,11 +13323,17 @@ impl ServerImpl {
         let visible = self
             .read_scope(crate::read_authz::ReadFamily::ProcessDefinition)
             .await;
-        if self
-            .store
-            .process_definition_by_key(key)
-            .is_some_and(|row| !visible.admits(&row.process_id))
-        {
+        // A key with no metadata row is `404` here, before any XML read: the
+        // XML is only ever returned for a row whose id was authorized.
+        let Some(row) = self.store.process_definition_by_key(key) else {
+            return Ok(
+                Resp::Status404_TheProcessDefinitionWithTheGivenKeyWasNotFound(rejection(
+                    ProblemKind::NotFound,
+                    format!("No process definition with key {key}."),
+                )),
+            );
+        };
+        if !visible.admits(&row.process_id) {
             return Ok(Resp::Status403_Forbidden(
                 crate::read_authz::ReadFamily::ProcessDefinition.forbidden(),
             ));
@@ -19476,11 +19482,17 @@ impl ServerImpl {
         let visible = self
             .read_scope(crate::read_authz::ReadFamily::DecisionDefinition)
             .await;
-        if self
-            .store
-            .decision_definition_by_key(key)
-            .is_some_and(|row| !visible.admits(&row.decision_id))
-        {
+        // A key with no metadata row is `404` here, before any XML read: the
+        // XML is only ever returned for a row whose id was authorized.
+        let Some(row) = self.store.decision_definition_by_key(key) else {
+            return Ok(
+                Resp::Status404_TheDecisionDefinitionWithTheGivenKeyWasNotFound(rejection(
+                    ProblemKind::NotFound,
+                    format!("No decision definition with key {key}."),
+                )),
+            );
+        };
+        if !visible.admits(&row.decision_id) {
             return Ok(Resp::Status403_Forbidden(
                 crate::read_authz::ReadFamily::DecisionDefinition.forbidden(),
             ));

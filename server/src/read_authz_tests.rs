@@ -202,9 +202,11 @@ async fn get_instance_status(server: &ServerImpl, key: u64) -> u16 {
     match server.get_process_instance_impl(&params).await {
         Ok(Resp::Status200_TheProcessInstanceIsSuccessfullyReturned(_)) => 200,
         Ok(Resp::Status403_Forbidden(p)) => {
-            assert!(
-                p.detail.contains("READ_PROCESS_INSTANCE"),
-                "Camunda's unauthorized detail: {p:?}"
+            assert_eq!(
+                p.detail,
+                "Unauthorized to perform operation 'READ_PROCESS_INSTANCE' on resource \
+                 'PROCESS_DEFINITION'",
+                "Camunda's search-client unauthorized detail"
             );
             403
         }

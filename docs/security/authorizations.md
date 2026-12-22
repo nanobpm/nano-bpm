@@ -190,11 +190,14 @@ on search filtering, https://github.com/nanobpm/nano-bpm/issues/2704 (below).
 
 ### Read filtering of searches and gets (#2704)
 
-With the enforcement policy on, every search and get returns only what the
-caller may read, as Camunda's search client applies its authorized-ids filter.
+With the enforcement policy on, the top-level searches and gets of each
+family below return only what the caller may read, as Camunda's search client applies its authorized-ids filter.
 The decision is the engine's (`engine-core/src/identity/read_scope.rs`), over
 the same replicated identity state and policy as the command check; the server
 maps each read family to its permission once (`server/src/read_authz.rs`).
+Not yet filtered: element-instance-scoped incident searches, user-task form
+reads and sequence-flow reads
+(https://github.com/nanobpm/nano-bpm/issues/4121).
 
 | Read family | Permission needed |
 |---|---|

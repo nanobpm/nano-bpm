@@ -15,7 +15,7 @@
 //!   '<TYPE>'` detail (Camunda's `ResourceAccessDeniedException`).
 
 use nanobpmn_engine_core::ProblemKind;
-use nanobpmn_engine_core::identity::authz::{AuthorizationRejection, RequiredAuthorization};
+use nanobpmn_engine_core::identity::authz::RequiredAuthorization;
 use nanobpmn_engine_core::identity::read_scope::{
     ReadScope, UserTaskReadScope, read_scope, user_task_read_scope,
 };
@@ -63,11 +63,19 @@ impl ReadFamily {
     }
 }
 
-/// The `403` problem for a refused read of `required`.
+/// The `403` problem for a refused read of `required`: Camunda's search
+/// client wording (`ResourceAccessDeniedException`), not the command
+/// path's `Insufficient permissions ...` rejection.
 pub(crate) fn forbidden(required: &RequiredAuthorization) -> models::ProblemDetail {
-    crate::rejection(
-        ProblemKind::Forbidden,
-        AuthorizationRejection::permission(required).message,
+    crate::rejection(ProblemKind::Forbidden, forbidden_detail(required))
+}
+
+/// The detail of a refused read of `required`.
+pub(crate) fn forbidden_detail(required: &RequiredAuthorization) -> String {
+    format!(
+        "Unauthorized to perform operation '{}' on resource '{}'",
+        required.permission.as_str(),
+        required.resource_type.as_str()
     )
 }
 

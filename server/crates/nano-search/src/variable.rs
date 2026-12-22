@@ -18,8 +18,8 @@ pub fn search_variables<S: ReadSource + ?Sized>(
 
 /// [`search_variables`] restricted to variables of instances whose process
 /// id `visible` admits (#2704: `PROCESS_DEFINITION` `READ_PROCESS_INSTANCE`),
-/// inside the match so totals and pages count only visible variables. Each
-/// distinct instance is resolved once.
+/// inside the match so totals and pages count only visible variables. The
+/// row's own `process_definition_id` decides, with no per-instance lookup.
 pub fn search_variables_visible<S: ReadSource + ?Sized>(
     store: &S,
     truncate: bool,
@@ -32,17 +32,9 @@ pub fn search_variables_visible<S: ReadSource + ?Sized>(
     // full-scanning the table; the matcher below keeps full semantics.
     let vars = store.variables_matching(&variable_search_pushdown(filter));
 
-    let mut instance_visible = std::collections::HashMap::<u64, bool>::new();
     let mut matched: Vec<&readstore::VariableRow> = vars
         .iter()
-        .filter(|v| {
-            visible.is_all()
-                || *instance_visible.entry(v.instance_key).or_insert_with(|| {
-                    store
-                        .process_instance(v.instance_key)
-                        .is_some_and(|i| visible.admits(&i.process_id))
-                })
-        })
+        .filter(|v| visible.admits(&v.process_definition_id))
         .filter(|v| match filter {
             None => true,
             Some(f) => {

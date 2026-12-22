@@ -219,6 +219,9 @@ pub(crate) fn visible_pushdown(
         Op::In,
         ids.iter().map(|id| Value::Text(id.clone())).collect(),
     ));
+    // Re-cap after the scope's ids: a dropped predicate (possibly this one)
+    // only widens SQL's candidates; the residual matcher checks visibility.
+    cap_bind_params(&mut pushdown, MAX_FILTER_PARAMS);
     Some(pushdown)
 }
 
