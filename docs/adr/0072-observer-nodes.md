@@ -157,10 +157,16 @@ never promotes itself.
     marked unseeded and the preflight refuses to promote it until a leader reseeds it. The mark
     clears once the rebuilt member applies any entry from a leader; that entry is not yet
     required to come from an authoritative baseline (a snapshot or the full log), so the check is
-    a guard, not a proof of completeness (https://github.com/nanobpm/nano-bpm/issues/3774). No
-    authoritative recovery snapshot is published before returning voters are added, so a
-    returning voter whose engine is ahead of the recovery point can apply new commands over stale
-    state (https://github.com/nanobpm/nano-bpm/issues/3705).
+    a guard, not a proof of completeness (https://github.com/nanobpm/nano-bpm/issues/3774). After a
+    manual promotion, `announce_promoted_partition` calls `ensure_promotion_seed_snapshot`, which
+    snapshots the seeded engine and purges the log up to it, and `add_learner_through_stepdown`
+    refuses to add a returning voter as a learner until that snapshot and compaction have
+    succeeded, so a returning voter is always rebuilt from the recovery point
+    (https://github.com/nanobpm/nano-bpm/issues/3689). If the compaction keeps failing, the
+    promoted observer still serves writes, but returning voters stay out of the group: the log
+    warns `partition <p> has not snapshotted its seeded engine ... deferring learner admission to
+    the recovery tick` and every recovery tick retries. The operator fixes the cause (usually
+    disk space or I/O on the promoted node); the voters then rejoin on the next tick.
   - **Returning voters.** A returning voter adopts the higher epoch and rebuilds as a receiver of
     the promoted lineage, discarding its own log and every entry past `appliedIndex`. Its
     adoption is recorded per `(epoch, leader)`, not yet bound to the live receiver member, so a
