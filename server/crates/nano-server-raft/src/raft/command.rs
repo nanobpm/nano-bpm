@@ -220,6 +220,18 @@ pub struct ReplicatedCommand {
     /// previous release's records; omitted when `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub config_distribution: bool,
+    /// Whether this command's routed openings may carry the canonical
+    /// subscription's process id (#3927,
+    /// [`Engine::set_subscription_process_id`](nanobpmn_engine_core::Engine::set_subscription_process_id)).
+    /// Decided once by the proposing leader — `true` only while every member
+    /// advertises
+    /// [`FEATURE_SUBSCRIPTION_PROCESS_ID_ENVELOPE`](nano_falcon_protocol::cluster_join::FEATURE_SUBSCRIPTION_PROCESS_ID_ENVELOPE)
+    /// — and applied as written on every replica. Never set while a binary
+    /// that would drop it on decode is a member: such a binary re-encodes its
+    /// log without the field, so the committed bytes would diverge (upgrade
+    /// harness). Additive: absent decodes as `false`, omitted when `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub subscription_process_id: bool,
     /// Whether this entry stamps `UserTaskAssigned::assigned_at` (#3278, the
     /// usage ledger's task-user timestamp; see
     /// [`Engine::set_usage_assigned_at`](nanobpmn_engine_core::Engine::set_usage_assigned_at)).
@@ -341,6 +353,8 @@ pub(super) struct ReplicatedCommandWireOut<'a> {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     config_distribution: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
+    subscription_process_id: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     usage_assigned_at: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     scope_teardown_stages: bool,
@@ -387,6 +401,7 @@ impl Serialize for ReplicatedCommand {
             fanout_teardown_continuations: self.fanout_teardown_continuations,
             deployment_reused_definition: self.deployment_reused_definition,
             config_distribution: self.config_distribution,
+            subscription_process_id: self.subscription_process_id,
             usage_assigned_at: self.usage_assigned_at,
             scope_teardown_stages: self.scope_teardown_stages,
             cluster_version: self.cluster_version_latches().stamp(),
@@ -637,6 +652,8 @@ pub const CLUSTER_VERSION_CONFIG_DISTRIBUTION: u32 = 19;
 /// Serialized size of `,"cluster_version":19` (#3606): charged whenever an
 /// entry carries a distribution, an upper bound whatever other latch is set.
 pub(super) const CONFIG_DISTRIBUTION_CLUSTER_VERSION_FIELD_BYTES: u64 = 21;
+/// Serialized size of `,"subscription_process_id":true` (#3927).
+pub(super) const SUBSCRIPTION_PROCESS_ID_FIELD_BYTES: u64 = 31;
 /// Serialized size of `,"config_distribution":true` (#3733); the cluster
 /// version it implies is charged with [`CONFIG_DISTRIBUTION_CLUSTER_VERSION_FIELD_BYTES`].
 pub(super) const CONFIG_DISTRIBUTION_FIELD_BYTES: u64 = 27;
@@ -1093,6 +1110,11 @@ impl ReplicatedCommand {
         } else {
             0
         };
+        let subscription_carried = if self.subscription_process_id {
+            SUBSCRIPTION_PROCESS_ID_FIELD_BYTES
+        } else {
+            0
+        };
         let config_mark = if self.config_distribution {
             CONFIG_DISTRIBUTION_FIELD_BYTES
         } else {
@@ -1144,6 +1166,7 @@ impl ReplicatedCommand {
             0
         };
         self.command.approx_bytes()
+            + subscription_carried
             + scope_stages
             + distribution
             + config_mark
@@ -1335,6 +1358,14 @@ impl ReplicatedCommand {
         }
     }
 
+    /// Marks this command to let routed openings carry the canonical
+    /// subscription's process id (#3927): called by the propose batcher only
+    /// once every member advertises
+    /// [`FEATURE_SUBSCRIPTION_PROCESS_ID_ENVELOPE`](nano_falcon_protocol::cluster_join::FEATURE_SUBSCRIPTION_PROCESS_ID_ENVELOPE).
+    pub(super) fn enable_subscription_process_id(&mut self) {
+        self.subscription_process_id = true;
+    }
+
     /// Marks this command to stamp `UserTaskAssigned::assigned_at` (#3278):
     /// called by the propose batcher only once every member advertises
     /// [`FEATURE_USAGE_METRICS`](nano_falcon_protocol::cluster_join::FEATURE_USAGE_METRICS).
@@ -1431,6 +1462,8 @@ pub(super) struct ReplicatedCommandWire {
     deployment_reused_definition: bool,
     #[serde(default)]
     config_distribution: bool,
+    #[serde(default)]
+    subscription_process_id: bool,
     #[serde(default)]
     usage_assigned_at: bool,
     #[serde(default)]
@@ -1571,6 +1604,7 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
             fanout_teardown_continuations: wire.fanout_teardown_continuations,
             deployment_reused_definition: wire.deployment_reused_definition,
             config_distribution: wire.config_distribution,
+            subscription_process_id: wire.subscription_process_id,
             usage_assigned_at: wire.usage_assigned_at,
             scope_teardown_stages: wire.scope_teardown_stages,
             enforcement_policy_fenced,
@@ -1605,6 +1639,7 @@ impl ReplicatedCommand {
             fanout_teardown_continuations: false,
             deployment_reused_definition: false,
             config_distribution: false,
+            subscription_process_id: false,
             usage_assigned_at: false,
             scope_teardown_stages: false,
             enforcement_policy_fenced: false,

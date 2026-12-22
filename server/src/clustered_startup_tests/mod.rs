@@ -1219,6 +1219,86 @@ async fn raft_start_requires_exporting_control_from_recovered_state() {
     assert_eq!(server.required_cluster_features().await, Some(vec![F]));
 }
 
+/// #3927: a partition that ever recorded a canonical subscription's process
+/// id requires `subscription-process-id-v1` from its recovered state, even
+/// after the subscription closed and from a snapshot alone, so a pre-#3595
+/// peer can never install a snapshot (or replay a log) and drop the id its
+/// peers authorize against.
+#[tokio::test]
+async fn raft_start_requires_subscription_process_id_from_recovered_state() {
+    use nano_falcon_protocol::cluster_join::FEATURE_SUBSCRIPTION_PROCESS_ID as F;
+    let mut journal = Journal::in_memory();
+    let ids = (
+        nanobpmn_engine_core::compose_key(1, 10),
+        nanobpmn_engine_core::compose_key(1, 11),
+        nanobpmn_engine_core::compose_key(1, 12),
+    );
+    journal
+        .apply_command_at(
+            Command::OpenMessageSubscription {
+                subscription_key: ids.0,
+                instance_key: ids.1,
+                element_instance_key: ids.2,
+                element_id: "catch".into(),
+                message_name: "m".into(),
+                correlation_key: "k".into(),
+                kind: nanobpmn_engine_core::MessageSubscriptionKind::IntermediateCatch,
+                delivery_key: 0,
+                start_message_key: None,
+                process_id: Some("p".into()),
+            },
+            1,
+        )
+        .expect("open")
+        .1
+        .blocking_wait();
+    journal
+        .apply_command_at(
+            Command::CloseMessageSubscription {
+                subscription_key: ids.0,
+                instance_key: ids.1,
+                element_instance_key: ids.2,
+                element_id: "catch".into(),
+                delivery_key: 0,
+            },
+            2,
+        )
+        .expect("close")
+        .1
+        .blocking_wait();
+    assert!(
+        journal.engine().subscription_process_id_required(),
+        "precondition: kept after close"
+    );
+    // Snapshot-only restart: compaction covered the open and the close, and
+    // the snapshot no longer holds the subscription record itself.
+    let mut snapshot = journal.engine_snapshot();
+    snapshot.state.message_subscriptions = Default::default();
+    let mut journal = Journal::in_memory();
+    journal
+        .restore_engine_from_snapshot(snapshot)
+        .expect("restore");
+    assert!(
+        journal.engine().subscription_process_id_required(),
+        "precondition: the latch survives the snapshot"
+    );
+    let topology = cluster::Topology {
+        node_id: 0,
+        peers: vec![
+            "http://127.0.0.1:1".to_string(),
+            "http://127.0.0.1:2".to_string(),
+        ],
+        num_partitions: 1,
+        replication_factor: 2,
+        observers: Vec::new(),
+    };
+    let server = build_server_in_memory(vec![journal], topology);
+    assert!(!server.peers.requires_feature(F), "precondition");
+    let _transport = server.raft_transport_for_start().await;
+    assert!(server.peers.requires_feature(F));
+    assert_eq!(server.required_cluster_features().await, Some(vec![F]));
+}
+
 /// #3430: a partition that ever applied a revisioned soft pause requires
 /// `exporting-soft-pause-v1` and `exporting-revision-v1` from its recovered
 /// state, even after a resume and with the `SetExportingPhase` entries gone,
@@ -18950,10 +19030,12 @@ async fn rf3_mixed_version_cutover_gates_replicated_lenience() {
     // latch, the #2906 ad-hoc script tools latch, the #3049 fan-out
     // teardown continuations latch, the boundary canceling-listeners
     // latch and the #3698 scope-teardown stages latch, so all are
-    // required too.
+    // required too. The #3927 transport latches the subscription
+    // process-id envelope for entries it replicates with the envelope bit.
     assert_eq!(
         n0.required_cluster_features().await,
         Some(vec![
+            nano_falcon_protocol::cluster_join::FEATURE_SUBSCRIPTION_PROCESS_ID_ENVELOPE,
             F,
             nano_falcon_protocol::cluster_join::FEATURE_MESSAGE_CORRELATION_ACK,
             nano_falcon_protocol::cluster_join::FEATURE_EVENT_GATEWAY_RUNTIME,
@@ -29281,6 +29363,46 @@ async fn latched_enforcement_policy_v3_survives_unfenced_admission() {
         .await
         .expect("engine answered");
     assert!(required.contains(&EP), "latched -v3 dropped: {required:?}");
+}
+
+/// #3927 review: an already-latched `subscription-process-id-envelope-v1`
+/// requirement (the transport latches it for every entry it replicates with
+/// the envelope bit set) survives into `/cluster` admission, so inbound
+/// admission never accepts a peer outbound replication rejects.
+#[tokio::test]
+async fn latched_subscription_process_id_envelope_survives_admission() {
+    use nano_falcon_protocol::cluster_join::FEATURE_SUBSCRIPTION_PROCESS_ID_ENVELOPE as SPIE;
+    let topology = cluster::Topology {
+        node_id: 0,
+        peers: vec![
+            "http://127.0.0.1:1".to_string(),
+            "http://127.0.0.1:2".to_string(),
+        ],
+        num_partitions: 1,
+        replication_factor: 2,
+        observers: Vec::new(),
+    };
+    let server = build_server_in_memory(
+        vec![Journal::in_memory_from_events(0, Vec::new())],
+        topology,
+    );
+    let required = server
+        .required_cluster_features()
+        .await
+        .expect("engine answered");
+    assert!(
+        !required.contains(&SPIE),
+        "required before latch: {required:?}"
+    );
+    server.peers.require_feature(SPIE).await;
+    let required = server
+        .required_cluster_features()
+        .await
+        .expect("engine answered");
+    assert!(
+        required.contains(&SPIE),
+        "latched envelope dropped: {required:?}"
+    );
 }
 
 /// #3597 review: the leader-tick fencing gate. The fence is proposed only by

@@ -1,0 +1,32 @@
+# Process id on canonical message subscriptions (#3927)
+
+A message subscription whose canonical copy lives on another partition
+records the subscribing process id (capability `subscription-process-id-v1`,
+first shipped in v0.27.0), so a synchronous correlation is authorized against
+a process-scoped grant. This change does not bump the cluster version: it
+stays at the current cluster version 20, and the new behaviour is gated instead
+by the capability `subscription-process-id-envelope-v1`.
+
+- **The leader decides, in the committed entry.** A routed subscription
+  opening carries the process id only when the entry's
+  `subscription_process_id` bit is set. The leader sets it only once every
+  member advertises `subscription-process-id-envelope-v1` (this release and
+  later), and an entry carrying it never ships to a peer without that
+  capability. Every replica applies the bit as committed, so the group
+  journals identical bytes whoever leads.
+- **While some member lacks the envelope capability**, entries carry no bit
+  and openings omit the process id (the message partition fails closed to a
+  wildcard grant), as a pre-#3595 member journals them. The bit is never
+  written while such a member is present, and an entry carrying it is never
+  sent to a peer lacking the capability: the transport
+  (`required_features_for`) refuses it. The reason for this gate is that an
+  older binary would drop the bit on decode and re-encode its log without it,
+  so its committed bytes would diverge from the leader's.
+- **v0.27.0 journals the process id unconditionally**, so in a group mixing
+  v0.27.0 with this release routed openings differ between the two binaries
+  until every member runs this release. Finish such a rolling upgrade before
+  message catch events open subscriptions on other partitions.
+- **Once a partition has recorded a process id** (live, from a retained log or
+  from a snapshot alone), the node keeps requiring the capability from every
+  peer, even after the subscription closes, and routed openings keep carrying
+  it.

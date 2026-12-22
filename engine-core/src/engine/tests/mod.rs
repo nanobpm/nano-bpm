@@ -74,6 +74,7 @@ mod spill_index;
 mod start_admission;
 mod start_dispatch_redelivery;
 mod step_budget;
+mod subscription_process_id;
 mod terminal_timing;
 mod timer_cycle_bounds;
 mod timer_cycle_parity;

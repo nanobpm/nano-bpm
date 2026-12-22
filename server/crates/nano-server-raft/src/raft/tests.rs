@@ -4212,6 +4212,149 @@ async fn snapshot_captures_compact_state_and_installs_into_a_fresh_replica() {
     );
 }
 
+/// #3927 review: a replica that recorded the `subscription-process-id-v1`
+/// latch and installs a pre-latch (v0.27.0) leader's snapshot persists the
+/// latch must survive a RESTART that restores from that snapshot (the
+/// covered log compacted away) — not only in memory — AND every snapshot
+/// this replica later forwards as leader: the install rewrites the body
+/// with the latch, so a fresh receiver of the forwarded body gets it too.
+#[tokio::test]
+async fn installed_legacy_snapshot_keeps_the_subscription_latch_across_restart() {
+    // Leader: a pre-latch state.
+    let src = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+    let src_sm: Arc<PartitionStateMachine> =
+        Arc::new(PartitionStateMachine::new_temp(src.clone(), 0).expect("snapshot dir"));
+    let mut src_sm = src_sm;
+    let mut builder = src_sm.get_snapshot_builder().await;
+    let snap = builder.build_snapshot().await.expect("build snapshot");
+    let mut reader = snap.snapshot;
+    let mut bytes = Vec::new();
+    {
+        use tokio::io::AsyncReadExt;
+        reader.read_to_end(&mut bytes).await.expect("read body");
+    }
+    let body: nanobpmn_engine_core::EngineSnapshot =
+        nano_server_storage::snapstream::read_streaming_engine_snapshot_from(std::io::Cursor::new(
+            &bytes,
+        ))
+        .expect("decode body");
+    assert!(
+        !body.state.subscription_process_id_latched,
+        "a pre-latch body"
+    );
+
+    // Follower: already recorded the latch (an in-memory journal, durable
+    // Raft snapshot storage).
+    let dst = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+    dst.with(|j| {
+        let mut latched = j.engine_snapshot();
+        latched.state.subscription_process_id_latched = true;
+        j.restore_engine_from_snapshot(latched).expect("latch");
+    })
+    .await;
+    let mut dst_sm: Arc<PartitionStateMachine> =
+        Arc::new(PartitionStateMachine::new_temp(dst.clone(), 0).expect("snapshot dir"));
+    let mut received = dst_sm
+        .begin_receiving_snapshot()
+        .await
+        .expect("begin receiving");
+    {
+        use tokio::io::AsyncWriteExt;
+        received.write_all(&bytes).await.expect("write body");
+        received.flush().await.expect("flush body");
+    }
+    dst_sm
+        .install_snapshot(&snap.meta, received)
+        .await
+        .expect("install snapshot");
+    assert!(
+        dst.with(|j| j.state().subscription_process_id_latched)
+            .await,
+        "the install keeps the latch in memory"
+    );
+
+    // Restart: a fresh in-memory journal over the same snapshot dir.
+    let restarted = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+    let reopened = dst_sm
+        .new_continuation_for_test(restarted.clone())
+        .expect("reopen snapshot dir");
+    reopened
+        .restore_from_current_snapshot()
+        .await
+        .expect("boot restore");
+    assert!(
+        restarted
+            .with(|j| j.state().subscription_process_id_latched)
+            .await,
+        "a restart from the installed legacy snapshot must keep the latch"
+    );
+
+    // Forward: this replica becomes leader and ships its current snapshot
+    // to a FRESH receiver with no latch of its own. The forwarded body
+    // must carry the latch itself.
+    let fwd = dst_sm
+        .get_current_snapshot()
+        .await
+        .expect("current snapshot")
+        .expect("a published snapshot");
+    let mut fwd_reader = fwd.snapshot;
+    let mut fwd_bytes = Vec::new();
+    {
+        use tokio::io::AsyncReadExt;
+        fwd_reader
+            .read_to_end(&mut fwd_bytes)
+            .await
+            .expect("read forwarded body");
+    }
+    let fwd_body: nanobpmn_engine_core::EngineSnapshot =
+        nano_server_storage::snapstream::read_streaming_engine_snapshot_from(std::io::Cursor::new(
+            &fwd_bytes,
+        ))
+        .expect("decode forwarded body");
+    assert!(
+        fwd_body.state.subscription_process_id_latched,
+        "the forwarded snapshot body carries the latch"
+    );
+    let fresh = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+    let mut fresh_sm: Arc<PartitionStateMachine> =
+        Arc::new(PartitionStateMachine::new_temp(fresh.clone(), 0).expect("snapshot dir"));
+    let mut fresh_received = fresh_sm
+        .begin_receiving_snapshot()
+        .await
+        .expect("begin receiving");
+    {
+        use tokio::io::AsyncWriteExt;
+        fresh_received
+            .write_all(&fwd_bytes)
+            .await
+            .expect("write body");
+        fresh_received.flush().await.expect("flush body");
+    }
+    fresh_sm
+        .install_snapshot(&fwd.meta, fresh_received)
+        .await
+        .expect("fresh install");
+    assert!(
+        fresh
+            .with(|j| j.state().subscription_process_id_latched)
+            .await,
+        "a fresh receiver of the forwarded snapshot gets the latch"
+    );
+    let fresh_restarted = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+    fresh_sm
+        .new_continuation_for_test(fresh_restarted.clone())
+        .expect("reopen snapshot dir")
+        .restore_from_current_snapshot()
+        .await
+        .expect("fresh boot restore");
+    assert!(
+        fresh_restarted
+            .with(|j| j.state().subscription_process_id_latched)
+            .await,
+        "the fresh receiver keeps the latch across its own restart"
+    );
+}
+
 /// #1337 durability proof at the Raft surface: a snapshot built from a
 /// journal whose instances are **cold** (wholly off-heap in the spill store)
 /// must stream them straight from disk — never materializing the cold set in
@@ -10885,6 +11028,58 @@ fn synchronous_correlation_entry_is_rejected_by_previous_release_decoder() {
         serde_json::from_str::<ReplicatedCommand>(&forged).is_err(),
         "{forged}"
     );
+}
+
+/// #3927 wire shape: the envelope bit and the id-bearing open stay
+/// within the cluster version a v0.27.0 (#3923) binary supports (the bit
+/// itself is kept off any peer lacking its capability by
+/// `required_features_for`); absent, the bit decodes as `false`, and the
+/// byte charge covers it.
+#[test]
+fn subscription_process_id_entries_stay_decodable_by_v0_27_0() {
+    const V0_27_0_SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_CONFIG_DISTRIBUTION;
+    let cluster_version = |json: &str| -> u32 {
+        serde_json::from_str::<serde_json::Value>(json).unwrap()["cluster_version"]
+            .as_u64()
+            .unwrap_or(0) as u32
+    };
+    let command = Command::OpenMessageSubscription {
+        subscription_key: 10,
+        instance_key: 11,
+        element_instance_key: 12,
+        element_id: "catch".into(),
+        message_name: "m".into(),
+        correlation_key: "k".into(),
+        kind: nanobpmn_engine_core::MessageSubscriptionKind::IntermediateCatch,
+        delivery_key: 0,
+        start_message_key: None,
+        process_id: Some("p".into()),
+    };
+    assert!(command.carries_subscription_process_id());
+    let bearing = ReplicatedCommand::new(command.clone(), 1);
+    let json = serde_json::to_string(&bearing).unwrap();
+    assert!(
+        cluster_version(&json) <= V0_27_0_SUPPORTED_CLUSTER_VERSION,
+        "{json}"
+    );
+    assert!(!json.contains("subscription_process_id"), "{json}");
+    let back: ReplicatedCommand = serde_json::from_str(&json).unwrap();
+    assert_eq!(back.command, command);
+    assert!(!back.subscription_process_id);
+
+    let mut carried = ReplicatedCommand::new(Command::create_instance("p"), 1);
+    let plain_json = serde_json::to_string(&carried).unwrap();
+    let plain_bytes = carried.approx_bytes();
+    carried.enable_subscription_process_id();
+    let json = serde_json::to_string(&carried).unwrap();
+    assert!(json.contains(r#""subscription_process_id":true"#), "{json}");
+    assert!(
+        cluster_version(&json) <= V0_27_0_SUPPORTED_CLUSTER_VERSION,
+        "{json}"
+    );
+    let back: ReplicatedCommand = serde_json::from_str(&json).unwrap();
+    assert!(back.subscription_process_id);
+    assert!(carried.approx_bytes() - plain_bytes >= (json.len() - plain_json.len()) as u64);
 }
 
 /// #3606 previous-release decoder regression: a release supporting at

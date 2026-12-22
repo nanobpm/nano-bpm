@@ -750,14 +750,14 @@ impl PartitionStateMachine {
         // on-disk identity now and refuse the rename below if `path` no longer
         // names that same file (a swap between open and promotion would
         // otherwise publish a body that was never deserialized).
-        let handle_identity = std_file
+        let mut handle_identity = std_file
             .metadata()
             .map(|m| FileIdentity::of(&m))
             .map_err(|e| StorageIOError::read_snapshot(Some(meta.signature()), &e))?;
         // The handle is returned (not dropped) and held through the rename, so
         // its inode cannot be freed and reused by a replacement file while the
         // identity checks below run.
-        let (captured, _held_handle): (nanobpmn_engine_core::EngineSnapshot, std::fs::File) =
+        let (mut captured, _held_handle): (nanobpmn_engine_core::EngineSnapshot, std::fs::File) =
             tokio::task::spawn_blocking(
                 move || -> std::io::Result<(nanobpmn_engine_core::EngineSnapshot, std::fs::File)> {
                     use std::io::Seek;
@@ -828,6 +828,55 @@ impl PartitionStateMachine {
         // BEFORE the adoption below — adoption takes the journal's checkpoint
         // permit, a different lock domain that must never be held together
         // with the publication lock.
+        // #3927 review: the latch this replica must carry over the installed
+        // body. It is written INTO the published `.bin` (re-serialized before
+        // publication), so the one body this replica holds is the truth for a
+        // local restart AND for every snapshot it later forwards as leader
+        // (`get_current_snapshot` streams this file): no side record that a
+        // forwarded snapshot could drop.
+        let carry_latch = !captured.state.subscription_process_id_latched
+            && self
+                .engine
+                .with(|journal| journal.subscription_process_id_latch_to_carry())
+                .await;
+        let mut _rewritten_handle: Option<std::fs::File> = None;
+        if carry_latch {
+            captured.state.subscription_process_id_latched = true;
+            let _in_flight_tmp = InFlightSnapshot::register(
+                &self.in_flight_snapshots,
+                &current_path.with_extension("tmp"),
+            );
+            let body = captured.clone();
+            let write_path = current_path.clone();
+            let covered = meta.last_log_id.map(|l| l.index).unwrap_or(0);
+            let rewritten = tokio::task::spawn_blocking(move || {
+                rewrite_installed_snapshot_body(&write_path, covered, body)
+            })
+            .await
+            .map_err(|e| {
+                StorageIOError::write_snapshot(Some(meta.signature()), &std::io::Error::other(e))
+            })?;
+            let rewritten_handle = match rewritten {
+                Ok(f) => f,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&current_path);
+                    return Err(StorageIOError::write_snapshot(Some(meta.signature()), &e).into());
+                }
+            };
+            // The rewrite atomically replaced the promoted body. Take the
+            // identity from the writer's own handle (not a pathname lookup a
+            // swap could win), and retain it through publication, so the
+            // final check names exactly the latch-carrying bytes the engine
+            // adopts (#3925 x #3927).
+            handle_identity = match rewritten_handle.metadata() {
+                Ok(m) => FileIdentity::of(&m),
+                Err(e) => {
+                    let _ = std::fs::remove_file(&current_path);
+                    return Err(StorageIOError::write_snapshot(Some(meta.signature()), &e).into());
+                }
+            };
+            _rewritten_handle = Some(rewritten_handle);
+        }
         let publish_guard: SnapshotPublishGuard = self.engine.snapshot_publish_lock().await;
         // A latched divergence (#1664 review) refuses publication under the
         // lock the latch is set under: never publish onto a diverged member.
@@ -1523,6 +1572,7 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 fanout_teardown_continuations,
                                 deployment_reused_definition,
                                 config_distribution,
+                                subscription_process_id,
                                 usage_assigned_at,
                                 scope_teardown_stages,
                                 // #3597: only the entry's stamp; apply is
@@ -1624,6 +1674,11 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 journal
                                     .set_boundary_canceling_listeners(boundary_canceling_listeners);
                                 journal.set_message_correlation_ack_v2(message_correlation_ack_v2);
+                                // #3927: the leader's replicated decision
+                                // whether this command's routed openings
+                                // carry the subscribing process id, applied
+                                // exactly as committed.
+                                journal.set_subscription_process_id(subscription_process_id);
                                 // #2404: the leader's replicated decision
                                 // whether this command may latch the
                                 // start-dispatch acknowledgement protocol.

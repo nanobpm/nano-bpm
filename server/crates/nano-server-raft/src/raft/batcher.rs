@@ -468,6 +468,25 @@ impl Batcher {
                         .iter_mut()
                         .for_each(ReplicatedCommand::enable_boundary_canceling_listeners);
                 }
+                // Rolling-upgrade gate for the canonical subscription's
+                // process id (#3927): a routed opening carries it only once
+                // every member, of this group and of the cluster, advertises
+                // the envelope bit. The decision rides in the committed entry
+                // and is applied as written, never re-derived on replay. A
+                // member without the bit would drop it on decode and re-encode
+                // its log without it (the upgrade harness caught exactly that
+                // for an explicit "withheld" bit), so it never receives it.
+                if cluster_capability_gate(
+                    &raft,
+                    transport.as_ref(),
+                    nano_falcon_protocol::cluster_join::FEATURE_SUBSCRIPTION_PROCESS_ID_ENVELOPE,
+                )
+                .await
+                {
+                    items
+                        .iter_mut()
+                        .for_each(ReplicatedCommand::enable_subscription_process_id);
+                }
                 // Rolling-upgrade gate for the v2 ack output (#2037): the
                 // same cluster-wide decision, for the v2 capability, so a v1
                 // member never receives an ack carrying the resolved element.
@@ -940,6 +959,7 @@ impl Batcher {
                 // Decided by the batcher at proposal time (#3080).
                 deployment_reused_definition: false,
                 config_distribution: false,
+                subscription_process_id: false,
                 // Decided by the batcher at proposal time (#3278).
                 usage_assigned_at: false,
                 // Decided by the batcher at proposal time (#3698).
