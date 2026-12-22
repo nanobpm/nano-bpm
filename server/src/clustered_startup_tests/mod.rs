@@ -29415,6 +29415,75 @@ async fn reserved_self_promotion_is_fenced_until_installed() {
     parity_shutdown(nodes, serve).await;
 }
 
+/// #3590 review: a formed-epoch watermark raises a self-promotion's requested
+/// epoch (1 becomes 2). The announcement must carry the EFFECTIVE epoch: a
+/// peer already following epoch 1 would otherwise acknowledge a duplicate,
+/// keep the retired lineage and never receive the fresh log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn watermark_bumped_self_promotion_announces_the_effective_epoch() {
+    let (node0, node1, node2, mut handles) = boot_rf3_intake_cluster_cfg2(false, true).await;
+
+    // First promotion: node 1 forms a fresh log at epoch 1 (its formed
+    // watermark is now 1) and node 0 follows it.
+    node1.promote_partition(0, 1).await;
+    let mut follows = false;
+    for _ in 0..1500 {
+        let leader = node0
+            .raft_registry()
+            .get(0)
+            .and_then(|part| part.raft.metrics().borrow().current_leader);
+        if node0.promotion_epoch.lock().unwrap().get(&0).copied() == Some((1, 1))
+            && leader == Some(1)
+        {
+            follows = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(follows, "node 0 follows node 1's epoch-1 lineage");
+    let epoch1_member = node0.raft_registry().get(0).expect("node 0 hosts p0");
+
+    // Second promotion requested at epoch 1 again: the watermark forces 2.
+    node1.promote_partition(0, 1).await;
+    assert_eq!(
+        node1.promotion_epoch.lock().unwrap().get(&0).copied(),
+        Some((2, 1)),
+        "the fresh log carries the bumped epoch"
+    );
+
+    // The peer adopts the effective epoch and rebuilds onto the fresh log.
+    let mut rebuilt = false;
+    for _ in 0..500 {
+        let adopted = node0.promotion_epoch.lock().unwrap().get(&0).copied() == Some((2, 1));
+        let fresh = node0
+            .raft_registry()
+            .get(0)
+            .is_some_and(|cur| !Arc::ptr_eq(&cur, &epoch1_member));
+        if adopted && fresh {
+            rebuilt = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        rebuilt,
+        "a peer following epoch 1 must adopt epoch 2 and rebuild onto the fresh log, \
+         register {:?}",
+        node0.promotion_epoch.lock().unwrap().get(&0).copied()
+    );
+
+    for node in [&node0, &node1, &node2] {
+        for p in 0..3u64 {
+            if let Some(part) = node.raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+    for h in handles.drain(..) {
+        h.abort();
+    }
+}
+
 /// #3479 review: a shutdown recovery that resumes its durable log after a
 /// promotion was adopted keeps the OLD lineage, so it must not clear the
 /// adoption mark; only a fresh receiver binds the adopted epoch.

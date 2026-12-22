@@ -28075,16 +28075,27 @@ impl ServerImpl {
     /// partition is the inherent acks=1 limit: a partitioned-but-alive old leader
     /// may keep acking writes that are later discarded when it sees the higher
     /// epoch — bounded loss, never permanent divergence (higher epoch always wins).
-    async fn promote_partition(&self, p: u64, epoch: u64) {
-        if let Some(part) = self.promote_partition_local(p, epoch, false).await {
+    async fn promote_partition(&self, p: u64, requested_epoch: u64) {
+        // The announcement carries the EFFECTIVE epoch the fresh log was
+        // formed at (#3590 review): the reservation may raise the requested
+        // one past the formed watermark, and a peer already following the
+        // requested epoch would otherwise acknowledge a duplicate without
+        // rebuilding onto the fresh log.
+        if let Some((part, epoch)) = self
+            .promote_partition_local(p, requested_epoch, false)
+            .await
+        {
             self.announce_promoted_partition(&part, p, epoch).await;
         }
     }
 
     /// The LOCAL half of [`Self::promote_partition`]: retires this node's
     /// member of `p` and forms a fresh single-voter group led by this node at
-    /// `epoch`, without telling any peer. Returns the new group once this node
-    /// leads it, or `None` when the promotion failed (the predecessor did not
+    /// `requested_epoch`, without telling any peer. Returns the new group and
+    /// the EFFECTIVE epoch its fresh log carries (the reservation may raise
+    /// the requested one past the formed watermark; every later step of the
+    /// promotion must use the returned epoch) once this node leads it, or
+    /// `None` when the promotion failed (the predecessor did not
     /// retire, the group could not be built or initialized, or it did not elect
     /// itself). Split out so a multi-partition promotion (#3590) can promote
     /// every partition locally first and roll back before any peer learns of
@@ -28096,10 +28107,9 @@ impl ServerImpl {
     async fn promote_partition_local(
         &self,
         p: u64,
-        epoch: u64,
+        requested_epoch: u64,
         require_seeded: bool,
-    ) -> Option<Arc<crate::raft::RaftPartition>> {
-        use crate::raft::RaftPartition;
+    ) -> Option<(Arc<crate::raft::RaftPartition>, u64)> {
         // Serialize the rebuild against any concurrent rebuild/recover of the SAME
         // partition (issue #1455): the old core is fully shut down and awaited,
         // then the new core is built and registered — never two live cores for one
@@ -28115,17 +28125,16 @@ impl ServerImpl {
         // newer announcement may have installed its receiver meanwhile.
         // Re-validate under the installation lock and never replace a newer
         // lineage with an obsolete one.
-        if require_seeded && !self.holds_recovery_reservation(p, epoch) {
+        if require_seeded && !self.holds_recovery_reservation(p, requested_epoch) {
             tracing::error!(
-                "observer promotion: partition {p} epoch {epoch} was superseded before \
+                "observer promotion: partition {p} epoch {requested_epoch} was superseded before \
                  installation; refusing to lead it (#3590)"
             );
             return None;
         }
         #[cfg(test)]
         let _depth_guard = RebuildDepthGuard::enter(&self.rebuild_depth_probe);
-        let topology = self.engine.topology().clone();
-        let me = topology.node_id as u64;
+        let me = u64::from(self.engine.topology().node_id);
         // #3479 review: re-validate the claim now that the rebuild lock is
         // held. A peer promotion adopted while this one queued supersedes it
         // (abort), and a fresh log never reuses an epoch an earlier fresh log
@@ -28139,20 +28148,44 @@ impl ServerImpl {
             // identity a peer holds. Raise the formed watermark so a later
             // leader-durable self-promotion steps past this lineage; a
             // watermark that cannot be persisted fails closed.
-            if self.note_assigned_promotion_epoch(p, epoch).is_err() {
+            if self
+                .note_assigned_promotion_epoch(p, requested_epoch)
+                .is_err()
+            {
                 return None;
             }
-            epoch
+            requested_epoch
         } else {
-            let Some(formed) = self.reserve_self_promotion_epoch(p, epoch, me) else {
+            let Some(formed) = self.reserve_self_promotion_epoch(p, requested_epoch, me) else {
                 tracing::warn!(
-                    "leader-durable: promote partition {p} (epoch {epoch}) aborted: a peer's \
+                    "leader-durable: promote partition {p} (epoch {requested_epoch}) aborted: a peer's \
                      promotion superseded it before the rebuild started"
                 );
                 return None;
             };
             formed
         };
+        // From here on only the effective epoch is in scope (#3590 review):
+        // the requested one must never reach the install, the logs or the
+        // announcement, so the rest of the promotion runs in a function that
+        // never sees it.
+        self.form_promoted_partition(p, epoch, require_seeded)
+            .await
+            .map(|part| (part, epoch))
+    }
+
+    /// The rest of [`Self::promote_partition_local`] once the reservation
+    /// fixed the EFFECTIVE `epoch` (#3590 review). Called with the rebuild
+    /// lock held by the caller.
+    async fn form_promoted_partition(
+        &self,
+        p: u64,
+        epoch: u64,
+        require_seeded: bool,
+    ) -> Option<Arc<crate::raft::RaftPartition>> {
+        use crate::raft::RaftPartition;
+        let topology = self.engine.topology().clone();
+        let me = topology.node_id as u64;
 
         // Tear down the stale group (a learner of the dead leader) before
         // replacing it, so its openraft task and sockets are released. This also
@@ -28442,13 +28475,18 @@ impl ServerImpl {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = held;
             }
-            let part = if injected || prev.is_none() {
+            let promoted = if injected || prev.is_none() {
                 None
             } else {
                 self.promote_partition_local(p, epoch, true).await
             };
-            match part {
-                Some(part) if self.i_lead_raft(p) => {
+            match promoted {
+                // Everything published after the local promotion (the
+                // announcement, learner admission, the fence and the
+                // operator report) uses the EFFECTIVE epoch the fresh log
+                // carries (#3590 review), never the requested one.
+                Some((part, effective)) if self.i_lead_raft(p) => {
+                    let epoch = effective;
                     promoted_parts.push((p, epoch, part));
                     out.push(ObserverPromotion {
                         partition: p,
