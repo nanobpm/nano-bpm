@@ -233,6 +233,20 @@ pub struct ReplicatedCommand {
     /// log reload. Additive: absent decodes as `false`; omitted when `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub usage_assigned_at: bool,
+    /// Whether a scope teardown this entry starts stages its containers'
+    /// `ElementTerminating` announcements within the fan-out byte budget
+    /// (#3698,
+    /// [`Engine::set_scope_teardown_stages`](nanobpmn_engine_core::Engine::set_scope_teardown_stages)).
+    /// Decided once by the proposing leader — `true` only on an entry also
+    /// marked `fanout_teardown_continuations`, while every member advertises
+    /// [`FEATURE_SCOPE_TEARDOWN_STAGES`](nano_falcon_protocol::cluster_join::FEATURE_SCOPE_TEARDOWN_STAGES)
+    /// — and applied as written on every replica; a marked entry is stamped
+    /// [`CLUSTER_VERSION_SCOPE_TEARDOWN_STAGES`] so an older binary refuses
+    /// it on log reload. Additive: absent decodes as `false` and announces
+    /// every container at once, as the previous release did; omitted when
+    /// `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scope_teardown_stages: bool,
     /// Whether a policy-bearing entry carries the #3455 policy stamp
     /// [`CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY_V2`] (#3597). Not a wire
     /// field of its own: it IS the stamp, decided once by the proposing
@@ -328,6 +342,8 @@ pub(super) struct ReplicatedCommandWireOut<'a> {
     config_distribution: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     usage_assigned_at: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    scope_teardown_stages: bool,
     #[serde(skip_serializing_if = "is_base_cluster_version")]
     cluster_version: u32,
     #[serde(skip_serializing_if = "is_legacy_entry_version")]
@@ -372,6 +388,7 @@ impl Serialize for ReplicatedCommand {
             deployment_reused_definition: self.deployment_reused_definition,
             config_distribution: self.config_distribution,
             usage_assigned_at: self.usage_assigned_at,
+            scope_teardown_stages: self.scope_teardown_stages,
             cluster_version: self.cluster_version_latches().stamp(),
             entry_version: self.entry_version,
         }
@@ -532,7 +549,7 @@ pub const CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2: u32 = 4;
 /// implies; because Raft log entries are decoded when a node reloads its log,
 /// such a node refuses to start with [`cluster_version_error`]'s message.
 /// A future one-way latch bumps this and [`ClusterVersionLatches::stamp`] together.
-pub const SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_CONFIG_DISTRIBUTION;
+pub const SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_SCOPE_TEARDOWN_STAGES;
 /// The cluster version of an entry marked for the #2578 fan-out bounds.
 /// A binary supporting at most [`CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2`]
 /// ignores the unknown `fanout_bounds` flag, so without this stamp it could
@@ -623,6 +640,18 @@ pub(super) const CONFIG_DISTRIBUTION_CLUSTER_VERSION_FIELD_BYTES: u64 = 21;
 /// Serialized size of `,"config_distribution":true` (#3733); the cluster
 /// version it implies is charged with [`CONFIG_DISTRIBUTION_CLUSTER_VERSION_FIELD_BYTES`].
 pub(super) const CONFIG_DISTRIBUTION_FIELD_BYTES: u64 = 27;
+/// The cluster version of an entry marked for the #3698 staged scope-teardown
+/// announcements (`scope_teardown_stages`). A binary supporting at most
+/// [`CLUSTER_VERSION_CONFIG_DISTRIBUTION`] ignores the unknown flag and would
+/// journal every container's `ElementTerminating` in the starting command
+/// where upgraded replicas stage them within the byte budget, so its journal
+/// would diverge. Stamping it past that release makes the old decoder fail
+/// closed on log reload; the outbound capability gate protects replication.
+pub const CLUSTER_VERSION_SCOPE_TEARDOWN_STAGES: u32 = 20;
+/// Serialized size of `,"scope_teardown_stages":true,"cluster_version":20`
+/// (#3698): the mark plus the cluster version it implies, an upper bound
+/// whatever other latch is also set.
+pub(super) const SCOPE_TEARDOWN_STAGES_FIELD_BYTES: u64 = 50;
 /// Serialized size of `,"deployment_reused_definition":true,"cluster_version":13`
 /// (#3080): the mark plus the cluster version it implies, an upper bound
 /// whatever other latch is also set.
@@ -748,6 +777,7 @@ pub struct ClusterVersionLatches {
     pub boundary_canceling_listeners: bool,
     pub enforcement_policy_fenced: bool,
     pub distribution_revision: bool,
+    pub scope_teardown_stages: bool,
 }
 
 impl ClusterVersionLatches {
@@ -755,7 +785,12 @@ impl ClusterVersionLatches {
     /// single derivation used when encoding an entry and when validating a
     /// decoded one, so the stamp cannot drift from the flags.
     pub fn stamp(&self) -> u32 {
-        if self.distribution_revision {
+        if self.scope_teardown_stages {
+            // #3698: newer than every latch, so a release that predates the
+            // staged announcements refuses a marked entry whatever else it
+            // carries.
+            CLUSTER_VERSION_SCOPE_TEARDOWN_STAGES
+        } else if self.distribution_revision {
             // #3606: a configuration distribution outranks every latch,
             // the boundary deferral and the policy included.
             CLUSTER_VERSION_CONFIG_DISTRIBUTION
@@ -782,7 +817,8 @@ impl ClusterVersionLatches {
     pub fn legacy_stamp(&self) -> Option<u32> {
         (self.enforcement_policy
             && !self.boundary_canceling_listeners
-            && !self.distribution_revision)
+            && !self.distribution_revision
+            && !self.scope_teardown_stages)
             .then(|| self.pre_enforcement_stamp())
     }
 
@@ -792,7 +828,8 @@ impl ClusterVersionLatches {
     pub fn fenced_stamp(&self) -> Option<u32> {
         (self.enforcement_policy
             && !self.boundary_canceling_listeners
-            && !self.distribution_revision)
+            && !self.distribution_revision
+            && !self.scope_teardown_stages)
             .then_some(CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY_V2)
     }
 
@@ -874,6 +911,7 @@ pub struct EnvelopeLatchFlags {
     pub boundary_canceling_listeners: bool,
     pub enforcement_policy_fenced: bool,
     pub config_distribution: bool,
+    pub scope_teardown_stages: bool,
 }
 
 impl ClusterVersionLatches {
@@ -898,6 +936,7 @@ impl ClusterVersionLatches {
             boundary_canceling_listeners,
             enforcement_policy_fenced,
             config_distribution,
+            scope_teardown_stages,
         } = flags;
         ClusterVersionLatches {
             start_dispatch_ack,
@@ -921,6 +960,7 @@ impl ClusterVersionLatches {
             // #3733: a marked configuration entry runs the ordered
             // semantics, which a previous-release binary cannot reproduce.
             distribution_revision: config_distribution || command.carries_distribution_revision(),
+            scope_teardown_stages,
         }
     }
 }
@@ -960,6 +1000,7 @@ impl ReplicatedCommand {
             boundary_canceling_listeners: self.boundary_canceling_listeners,
             enforcement_policy_fenced: self.enforcement_policy_fenced,
             config_distribution: self.config_distribution,
+            scope_teardown_stages: self.scope_teardown_stages,
         }
     }
 
@@ -1092,12 +1133,18 @@ impl ReplicatedCommand {
         } else {
             0
         };
+        let scope_stages = if self.scope_teardown_stages {
+            SCOPE_TEARDOWN_STAGES_FIELD_BYTES
+        } else {
+            0
+        };
         let sync_correlation = if self.command.carries_synchronous_correlation() {
             MESSAGE_CORRELATION_AUTHZ_CLUSTER_VERSION_FIELD_BYTES
         } else {
             0
         };
         self.command.approx_bytes()
+            + scope_stages
             + distribution
             + config_mark
             + sync_correlation
@@ -1258,6 +1305,18 @@ impl ReplicatedCommand {
         self.fanout_teardown_continuations = true;
     }
 
+    /// Marks this command for the #3698 staged scope-teardown announcements:
+    /// called by the propose batcher only once every member advertises
+    /// [`FEATURE_SCOPE_TEARDOWN_STAGES`](nano_falcon_protocol::cluster_join::FEATURE_SCOPE_TEARDOWN_STAGES).
+    /// Only an entry already marked for the #3049 teardown continuations is
+    /// marked (an unsplit teardown never stages), so every other entry's
+    /// stamp is unchanged.
+    pub(super) fn enable_scope_teardown_stages(&mut self) {
+        if self.fanout_teardown_continuations {
+            self.scope_teardown_stages = true;
+        }
+    }
+
     /// Marks this command for the #3080 reused-definition record: called by
     /// the propose batcher only once every member advertises
     /// [`FEATURE_DEPLOYMENT_REUSED_DEFINITION`](nano_falcon_protocol::cluster_join::FEATURE_DEPLOYMENT_REUSED_DEFINITION).
@@ -1374,6 +1433,8 @@ pub(super) struct ReplicatedCommandWire {
     config_distribution: bool,
     #[serde(default)]
     usage_assigned_at: bool,
+    #[serde(default)]
+    scope_teardown_stages: bool,
     /// Committed cluster version (#2404); absent decodes as the base version.
     #[serde(default)]
     cluster_version: u32,
@@ -1466,6 +1527,7 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
                 // Recovered from the stamp below, so it does not decide it.
                 enforcement_policy_fenced: false,
                 config_distribution: wire.config_distribution,
+                scope_teardown_stages: wire.scope_teardown_stages,
             },
         );
         if !latches.accepts(wire.cluster_version) {
@@ -1510,6 +1572,7 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
             deployment_reused_definition: wire.deployment_reused_definition,
             config_distribution: wire.config_distribution,
             usage_assigned_at: wire.usage_assigned_at,
+            scope_teardown_stages: wire.scope_teardown_stages,
             enforcement_policy_fenced,
             entry_version: wire.entry_version,
             budget_semantics,
@@ -1543,6 +1606,7 @@ impl ReplicatedCommand {
             deployment_reused_definition: false,
             config_distribution: false,
             usage_assigned_at: false,
+            scope_teardown_stages: false,
             enforcement_policy_fenced: false,
             budget_semantics: BUDGET_SEMANTICS_CURRENT,
         }

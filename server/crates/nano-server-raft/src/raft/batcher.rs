@@ -640,6 +640,22 @@ impl Batcher {
                     items
                         .iter_mut()
                         .for_each(ReplicatedCommand::enable_fanout_teardown_continuations);
+                    // Rolling-upgrade boundary of the #3698 staged scope-
+                    // teardown announcements (`CLUSTER_VERSION` 20): a scope
+                    // teardown stages its containers' announcements within
+                    // the byte budget only once every member does too. Until
+                    // then every replica announces them all at once.
+                    if cluster_capability_gate(
+                        &raft,
+                        transport.as_ref(),
+                        nano_falcon_protocol::cluster_join::FEATURE_SCOPE_TEARDOWN_STAGES,
+                    )
+                    .await
+                    {
+                        items
+                            .iter_mut()
+                            .for_each(ReplicatedCommand::enable_scope_teardown_stages);
+                    }
                 }
                 // #3278: an assignment journals its `assigned_at` only once
                 // every member of this group and of the cluster journals it
@@ -926,6 +942,8 @@ impl Batcher {
                 config_distribution: false,
                 // Decided by the batcher at proposal time (#3278).
                 usage_assigned_at: false,
+                // Decided by the batcher at proposal time (#3698).
+                scope_teardown_stages: false,
                 // Decided by the batcher at proposal time (#3597).
                 enforcement_policy_fenced: false,
                 budget_semantics: BUDGET_SEMANTICS_CURRENT,

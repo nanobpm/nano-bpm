@@ -1524,6 +1524,7 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 deployment_reused_definition,
                                 config_distribution,
                                 usage_assigned_at,
+                                scope_teardown_stages,
                                 // #3597: only the entry's stamp; apply is
                                 // identical either way (the fence itself is
                                 // the replicated `FenceEnforcementPolicy`).
@@ -1604,6 +1605,11 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 // timestamp, applied as written (unmarked:
                                 // the previous release's event bytes).
                                 journal.set_usage_assigned_at(usage_assigned_at);
+                                // #3698: the staged scope-teardown
+                                // announcements the leader marked, applied as
+                                // written (unmarked: every container
+                                // announced at once, as the previous release).
+                                journal.set_scope_teardown_stages(scope_teardown_stages);
                                 // The leader's replicated rolling-upgrade
                                 // decisions (#1949, #2037), re-armed before
                                 // EVERY apply so no command inherits another's.
