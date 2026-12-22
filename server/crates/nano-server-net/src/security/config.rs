@@ -343,6 +343,13 @@ pub struct EngineEnforcementSection {
     /// already-enforcing cluster is reported, since it cannot be undone.
     #[serde(default)]
     pub enabled: Option<bool>,
+    /// Strict mode (#4092), off by default: until the policy is in force on
+    /// every partition this node hosts, refuse ordinary client writes `503`
+    /// (identity set-up, reads, operator and cluster traffic still pass).
+    /// Requires `enabled = true`.
+    /// `NANOBPMN_ENGINE_AUTHORIZATION_ENFORCEMENT_STRICT` overrides it.
+    #[serde(default)]
+    pub strict: Option<bool>,
 }
 
 /// Who a grant is given to.
