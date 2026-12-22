@@ -839,6 +839,7 @@ impl PartitionStateMachine {
                 .engine
                 .with(|journal| journal.subscription_process_id_latch_to_carry())
                 .await;
+        let mut _rewritten_handle: Option<std::fs::File> = None;
         if carry_latch {
             captured.state.subscription_process_id_latched = true;
             let _in_flight_tmp = InFlightSnapshot::register(
@@ -855,20 +856,26 @@ impl PartitionStateMachine {
             .map_err(|e| {
                 StorageIOError::write_snapshot(Some(meta.signature()), &std::io::Error::other(e))
             })?;
-            if let Err(e) = rewritten {
-                let _ = std::fs::remove_file(&current_path);
-                return Err(StorageIOError::write_snapshot(Some(meta.signature()), &e).into());
-            }
-            // The rewrite atomically replaced the promoted body, so the file
-            // the engine adopts (the latch-carrying body) is the one the
-            // final identity check must name (#3925 x #3927).
-            handle_identity = match std::fs::metadata(&current_path) {
+            let rewritten_handle = match rewritten {
+                Ok(f) => f,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&current_path);
+                    return Err(StorageIOError::write_snapshot(Some(meta.signature()), &e).into());
+                }
+            };
+            // The rewrite atomically replaced the promoted body. Take the
+            // identity from the writer's own handle (not a pathname lookup a
+            // swap could win), and retain it through publication, so the
+            // final check names exactly the latch-carrying bytes the engine
+            // adopts (#3925 x #3927).
+            handle_identity = match rewritten_handle.metadata() {
                 Ok(m) => FileIdentity::of(&m),
                 Err(e) => {
                     let _ = std::fs::remove_file(&current_path);
                     return Err(StorageIOError::write_snapshot(Some(meta.signature()), &e).into());
                 }
             };
+            _rewritten_handle = Some(rewritten_handle);
         }
         let publish_guard: SnapshotPublishGuard = self.engine.snapshot_publish_lock().await;
         // A latched divergence (#1664 review) refuses publication under the

@@ -345,6 +345,22 @@ where
     RC: FnMut(Key) -> std::io::Result<InstanceSnapshot>,
     RS: FnMut(&mut InstanceSnapshot) -> std::io::Result<()>,
 {
+    write_streaming_snapshot_retaining(req).map(drop)
+}
+
+/// [`write_streaming_snapshot`], returning the writable handle the body was
+/// fsynced through, still open on the promoted file (#3927 review). A caller
+/// that must prove a later path lookup names exactly the bytes it wrote takes
+/// the file identity from this handle (not from a racy pathname lookup) and
+/// retains it through publication.
+pub fn write_streaming_snapshot_retaining<I, RC, RS>(
+    req: StreamWrite<'_, I, RC, RS>,
+) -> std::io::Result<File>
+where
+    I: IntoIterator<Item = InstanceSnapshot>,
+    RC: FnMut(Key) -> std::io::Result<InstanceSnapshot>,
+    RS: FnMut(&mut InstanceSnapshot) -> std::io::Result<()>,
+{
     let StreamWrite {
         path,
         header_line,
@@ -388,7 +404,7 @@ where
 /// itself is durable. Every failure propagates, so a caller never compacts or
 /// publishes a pointer to a body whose directory entry may not survive a crash.
 /// Off Unix std cannot open a directory handle, so there is no barrier to take.
-fn promote_snapshot(tmp: &Path, path: &Path) -> std::io::Result<()> {
+fn promote_snapshot(tmp: &Path, path: &Path) -> std::io::Result<File> {
     promote_snapshot_with(tmp, path, sync_rename_dir)
 }
 
@@ -419,12 +435,12 @@ fn promote_snapshot_with(
     tmp: &Path,
     path: &Path,
     dir_barrier: impl FnOnce(&Path) -> std::io::Result<()>,
-) -> std::io::Result<()> {
+) -> std::io::Result<File> {
     let f = std::fs::OpenOptions::new().write(true).open(tmp)?;
     f.sync_all()?;
-    drop(f);
     std::fs::rename(tmp, path)?;
-    dir_barrier(path)
+    dir_barrier(path)?;
+    Ok(f)
 }
 
 /// The directory whose entry a rename of `path` lands in. `Path::parent()`
@@ -961,7 +977,7 @@ pub fn write_multi_streaming_snapshot(
     let tmp = path.with_extension("tmp");
     let outcome = write_multi_streaming_snapshot_inner(&tmp, header_line, entries, base_ids);
     match outcome {
-        Ok(()) => promote_snapshot(&tmp, path),
+        Ok(()) => promote_snapshot(&tmp, path).map(drop),
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
             Err(e)
@@ -1351,7 +1367,17 @@ mod tests {
         // Success leaves the promoted file.
         let fin2 = d.join("snapshot.2.bin");
         std::fs::write(&tmp, b"x").unwrap();
-        super::promote_snapshot_with(&tmp, &fin2, |_| Ok(())).unwrap();
+        let held = super::promote_snapshot_with(&tmp, &fin2, |_| Ok(())).unwrap();
+        // #3927 review: the returned handle is open on the promoted file, so
+        // its identity is the writer's output, not whatever a later pathname
+        // lookup finds.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let (h, p) = (held.metadata().unwrap(), std::fs::metadata(&fin2).unwrap());
+            assert_eq!((h.dev(), h.ino()), (p.dev(), p.ino()));
+        }
+        drop(held);
         assert_eq!(std::fs::read(&fin2).unwrap(), b"x");
         let _ = std::fs::remove_dir_all(&d);
     }

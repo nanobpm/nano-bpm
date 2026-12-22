@@ -12,9 +12,10 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const page = readFileSync(join(root, 'docs', 'upgrading', 'subscription-process-id.md'), 'utf8')
   .replace(/\s+/g, ' ');
 const raft = readFileSync(
-  join(root, 'server', 'crates', 'nano-server-raft', 'src', 'raft.rs'), 'utf8');
-const current = Math.max(
-  ...[...raft.matchAll(/pub const CLUSTER_VERSION_[A-Z0-9_]+: u32 = (\d+);/g)].map((m) => Number(m[1])));
+  join(root, 'server', 'crates', 'nano-server-raft', 'src', 'raft', 'command.rs'), 'utf8');
+const versions = [...raft.matchAll(/pub const CLUSTER_VERSION_[A-Z0-9_]+: u32 = (\d+);/g)].map((m) => Number(m[1]));
+if (versions.length === 0) throw new Error("no CLUSTER_VERSION_* constants found in raft/command.rs");
+const current = Math.max(...versions);
 
 test('the note names the current cluster version and no other', () => {
   const named = [...page.matchAll(/cluster version (\d+)/gi)].map((m) => Number(m[1]));
