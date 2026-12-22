@@ -27313,6 +27313,13 @@ impl ServerImpl {
                     if !leads {
                         continue;
                     }
+                    // A manually promoted observer (#3590) is the partition's
+                    // sole voter by operator command: never demote it here.
+                    // Handing voting back to returning voters is an operator
+                    // action; its fence re-adds them as learners.
+                    if server.leads_published_manual_promotion(p) {
+                        continue;
+                    }
                     match action {
                         ObserverReconcile::Full => {
                             server.reconcile_leader_durable_learners(p, &topology).await;
@@ -31189,11 +31196,12 @@ impl ServerImpl {
     /// ADR 0072 (#3620): a configured OBSERVER never serves, even when a stale
     /// membership left it voting and it won (or kept) leadership — this is the
     /// fence for a group whose voting cannot yet be transferred off it.
+    ///
+    /// A PUBLISHED manual observer promotion (#3590) is the exception: the
+    /// promoted observer serves the partitions it leads through it
+    /// ([`node_may_serve_led_partition`]).
     fn led_partitions(&self) -> Vec<u64> {
         let topology = self.engine.topology();
-        if !node_may_serve_led_partitions(topology) {
-            return Vec::new();
-        }
         let node_id = topology.node_id as u64;
         (0..topology.num_partitions)
             .filter(|&p| {
@@ -31201,9 +31209,28 @@ impl ServerImpl {
                     // A staged observer lineage (#3590) is not served yet.
                     !part.proposals_held()
                         && part.raft.metrics().borrow().current_leader == Some(node_id)
+                        && node_may_serve_led_partition(
+                            topology.is_local_observer(),
+                            self.current_app_epoch(p),
+                            self.observer_lineage_staged(p),
+                        )
                 })
             })
             .collect()
+    }
+
+    /// Whether this node leads partition `p` through a PUBLISHED manual
+    /// observer promotion (#3590, [`published_manual_promotion`]).
+    fn leads_published_manual_promotion(&self, p: u64) -> bool {
+        let me = u64::from(self.engine.topology().node_id);
+        self.raft.get(p).is_some_and(|part| {
+            part.raft.metrics().borrow().current_leader == Some(me)
+                && published_manual_promotion(
+                    self.engine.topology().is_local_observer(),
+                    self.current_app_epoch(p),
+                    self.observer_lineage_staged(p) || part.proposals_held(),
+                )
+        })
     }
 
     /// The engine actor materializing partition `p` on this node: the owned actor
@@ -43286,8 +43313,27 @@ const OBSERVER_DEMOTE_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 /// ADR 0072 serving fence (#3620): whether this node may serve (activate jobs,
 /// tick timers) the partitions it leads. A configured observer never may, so a
 /// stale membership that still has it voting cannot let it propose mutations.
-fn node_may_serve_led_partitions(topology: &cluster::Topology) -> bool {
-    !topology.is_observer(topology.node_id)
+///
+/// The one exception is a PUBLISHED manual observer promotion (#3590): an
+/// observer whose promotion register names it leader of `p` (`my_epoch`
+/// non-zero) and whose lineage is no longer staged is the partition's sole
+/// voter after every voter was lost, and it must serve (activate jobs, fire
+/// timers, take creates) or the promotion recovers nothing. A staged lineage
+/// (`staged`) and a stale voting membership (no register naming this node,
+/// `my_epoch == 0`) stay fenced. Pure, so the decision is unit-tested.
+fn node_may_serve_led_partition(is_observer: bool, my_epoch: u64, staged: bool) -> bool {
+    !is_observer || published_manual_promotion(is_observer, my_epoch, staged)
+}
+
+/// Whether this node's member of a partition is a PUBLISHED manual observer
+/// promotion (#3590): an observer whose promotion register names it leader
+/// (`my_epoch`, [`ServerImpl::current_app_epoch`], non-zero), and whose
+/// lineage is no longer staged (`staged`: still in the promotion's phase 1,
+/// or holding proposals). The single predicate both the serving fence
+/// ([`node_may_serve_led_partition`]) and the observer reconciliation loop
+/// (which must not demote such a leader) key on. Pure and total.
+fn published_manual_promotion(is_observer: bool, my_epoch: u64, staged: bool) -> bool {
+    is_observer && my_epoch != 0 && !staged
 }
 
 /// ADR 0072 membership validation (#3620): the voter set partition leaders

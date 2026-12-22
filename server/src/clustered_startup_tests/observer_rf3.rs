@@ -1206,17 +1206,22 @@ fn voters_without_observers_demotes_only_observers() {
 /// `led_partitions` had no observer gate.
 #[test]
 fn observer_never_serves_led_partitions() {
-    let topo = |node_id: u32| cluster::Topology {
-        node_id,
-        peers: (0..4)
-            .map(|i| format!("http://localhost:{}", 9000 + i))
-            .collect(),
-        num_partitions: 3,
-        replication_factor: 3,
-        observers: vec![3],
-    };
-    assert!(!crate::node_may_serve_led_partitions(&topo(3)));
-    assert!(crate::node_may_serve_led_partitions(&topo(0)));
+    // (is_observer, my_epoch, staged) -> may serve.
+    // A voter always serves what it leads.
+    assert!(crate::node_may_serve_led_partition(false, 0, false));
+    assert!(crate::node_may_serve_led_partition(false, 7, true));
+    // A stale voting observer membership (no register naming it) never does.
+    assert!(!crate::node_may_serve_led_partition(true, 0, false));
+    assert!(!crate::node_may_serve_led_partition(true, 0, true));
+    // #3590: a STAGED manual promotion does not serve yet ...
+    assert!(!crate::node_may_serve_led_partition(true, 7, true));
+    // ... a PUBLISHED one does: it is the partition's sole voter.
+    assert!(crate::node_may_serve_led_partition(true, 7, false));
+    // The shared predicate the reconciliation loop also keys on.
+    assert!(crate::published_manual_promotion(true, 7, false));
+    assert!(!crate::published_manual_promotion(false, 7, false));
+    assert!(!crate::published_manual_promotion(true, 0, false));
+    assert!(!crate::published_manual_promotion(true, 7, true));
 }
 
 /// #3620 review: the observer reconciliation (whose first step demotes
@@ -1695,11 +1700,22 @@ async fn manual_observer_promotion_recovers_every_partition_after_losing_all_vot
         .connect("t", "e")
         .build()
         .expect("valid process");
+    // #3590 review: a timer process, so the promoted lineage's timer serving
+    // is exercised through the production clock tick.
+    let timed = ProcessBuilder::new("obs-timed")
+        .start_event("s")
+        .timer_intermediate_catch_event("wait", 1)
+        .end_event("e")
+        .connect("s", "wait")
+        .connect("wait", "e")
+        .build()
+        .expect("valid timer process");
     let mut names = std::collections::HashMap::new();
     names.insert("obs".to_string(), "obs.bpmn".to_string());
+    names.insert("obs-timed".to_string(), "obs-timed.bpmn".to_string());
     nodes[leader_view(&nodes[0], 0).expect("p0 leader") as usize]
         .deploy_resources_locally(
-            vec![proc],
+            vec![proc, timed],
             &names,
             Vec::new(),
             &std::collections::HashMap::new(),
@@ -2013,6 +2029,105 @@ async fn manual_observer_promotion_recovers_every_partition_after_losing_all_vot
     for p in 0..3u64 {
         assert!(observer.i_lead_raft(p), "the observer leads p{p} again");
         assert_eq!(obs_jobs(observer, p).await, 2, "p{p} state kept");
+    }
+
+    // #3590 review: the PUBLISHED promotion is served through the normal
+    // server paths. Red before the fix: the observer serving fence emptied
+    // `led_partitions`, so a create was forwarded to a dead voter, activation
+    // returned nothing and the clock tick fired no timer.
+    let mut created = 0;
+    for _ in 0..3 {
+        observer
+            .create_via_raft(Some("obs".into()), None, std::collections::BTreeMap::new())
+            .await
+            .expect("a create is served by the promoted observer");
+        created += 1;
+    }
+    let mut total = 0;
+    for p in 0..3u64 {
+        total += obs_jobs(observer, p).await;
+    }
+    assert_eq!(
+        total,
+        6 + created,
+        "every create landed on a promoted lineage"
+    );
+    let activated = observer
+        .try_activate("obs-job", "w", 100, 60_000, None, false)
+        .await;
+    assert!(
+        !activated.is_empty(),
+        "job activation is served by the promoted observer"
+    );
+    observer
+        .create_via_raft(
+            Some("obs-timed".into()),
+            None,
+            std::collections::BTreeMap::new(),
+        )
+        .await
+        .expect("a timer create is served by the promoted observer");
+    let outcomes = observer
+        .clock_tick(crate::TickPath::Raft, now_millis() + 60_000, true)
+        .await;
+    assert!(
+        outcomes.iter().any(|(produced, _)| *produced),
+        "the clock tick fires the promoted lineage's timer: {outcomes:?}"
+    );
+
+    // #3590 review: with the production reconciliation loop running, a
+    // returning voter rejoins as a learner and is NOT handed voting back:
+    // that hand-back stays an operator action. Red before the fix: the loop
+    // demoted the promoted observer to the caught-up learner.
+    let loops = spawn_scheduled_reconcile(std::slice::from_ref(observer), ReplicationMode::Quorum);
+    nodes[0].peers.heal_node(OBSERVER).await;
+    observer.peers.heal_node(0).await;
+    let learner_of = |p: u64| {
+        observer.raft_registry().get(p).is_some_and(|part| {
+            part.raft
+                .metrics()
+                .borrow()
+                .membership_config
+                .membership()
+                .learner_ids()
+                .any(|n| n == 0)
+        })
+    };
+    assert!(
+        eventually(|| (0..3).all(learner_of)).await,
+        "the returning voter rejoins every promoted lineage as a learner"
+    );
+    for p in 0..3u64 {
+        let idx = observer
+            .raft_registry()
+            .get(p)
+            .expect("promoted group")
+            .raft
+            .metrics()
+            .borrow()
+            .last_log_index;
+        nodes[0]
+            .raft_registry()
+            .get(p)
+            .expect("the returning voter hosts p")
+            .raft
+            .wait(Some(std::time::Duration::from_secs(30)))
+            .applied_index_at_least(idx, "the returning voter catches up")
+            .await
+            .unwrap_or_else(|e| panic!("returning voter p{p} up to {idx:?}: {e}"));
+    }
+    // Several reconcile periods with an eligible caught-up learner.
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    for p in 0..3u64 {
+        assert_eq!(
+            voters_of(observer, p),
+            vec![u64::from(OBSERVER)],
+            "the promoted observer stays the sole voter of p{p}"
+        );
+        assert!(observer.i_lead_raft(p), "the observer still leads p{p}");
+    }
+    for h in loops {
+        h.abort();
     }
 
     for node in &nodes {

@@ -118,6 +118,13 @@ never promotes itself.
   re-adds every member missing from the fresh group through the step-down barrier for as long as
   it leads at that epoch. A returning voter therefore adopts the higher epoch and rebuilds as a
   **receiver** of the promoted lineage, discarding its own log, instead of re-forming the old group.
+- **Serving.** A published promotion is served: the promoted observer takes creates, activates
+  jobs and fires timers on the partitions it leads. The observer serving fence
+  (`node_may_serve_led_partition`) admits exactly that lineage, through the one predicate
+  `published_manual_promotion` (an observer whose promotion register names it leader, with a
+  lineage no longer staged). A staged lineage and a stale voting membership stay fenced. The
+  observer reconciliation loop keys on the same predicate and never demotes such a leader:
+  handing voting back to returning voters is an operator action.
 - **Data-loss bound.** Every entry the voters committed that the observer had not yet applied
   when they were lost is gone: the partition recovers up to `appliedIndex`, and nothing after it.
   The bound is the observer's replication lag at the moment of the disaster (a lost completion
@@ -157,7 +164,9 @@ never promotes itself.
   3 voters + 1 observer, promotion refused on a voter and while voters are reachable, then every
   voter is killed, an injected failure on the last partition rolls the others back, the retry
   promotes the observer and every partition recovers its applied state and
-  takes writes.
+  takes writes. It then creates, activates a job and fires a timer through the normal server
+  paths, and a returning voter rejoins as a learner while the production reconciliation loop
+  runs, without being handed voting back.
 
 ### Not in this decision's first slice
 
