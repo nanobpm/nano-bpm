@@ -28,6 +28,20 @@ const MARKER_FILE: &str = "observer-promotion.json";
 /// File name of the staging record under `<data_dir>/raft`.
 const STAGING_FILE: &str = "observer-promotion.staging";
 
+/// Serializes every read/modify/write of the marker and staging record on
+/// this node (#3703 review): retirements of different partitions run under
+/// different rebuild locks, so without one node-wide lock a concurrent
+/// rewrite could restore an entry another retirement already dropped.
+static MARKER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Proof that the caller holds the node-wide marker lock.
+pub(crate) struct MarkerGuard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+/// Takes the node-wide marker lock. Held only across synchronous code.
+pub(crate) fn marker_lock() -> MarkerGuard {
+    MarkerGuard(MARKER_LOCK.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 /// One partition the promoted observer leads as sole voter.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct PromotedPartition {
@@ -51,6 +65,12 @@ impl PromotionMarker {
             .iter()
             .find(|e| e.partition == p)
             .map(|e| e.epoch)
+    }
+
+    /// Whether the marker covers every partition `0..num_partitions`: only
+    /// then is it a completed promotion rather than a partly retired one.
+    pub(crate) fn covers_all(&self, num_partitions: u64) -> bool {
+        (0..num_partitions).all(|p| self.epoch_of(p).is_some())
     }
 }
 
@@ -95,6 +115,12 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     sync_dir(dir)
 }
 
+/// Syncs `dir` when it exists; a never-created directory has nothing to
+/// make durable.
+fn sync_dir_if_present(dir: &Path) -> std::io::Result<()> {
+    if dir.is_dir() { sync_dir(dir) } else { Ok(()) }
+}
+
 fn remove_dir_if_present(dir: &Path) -> std::io::Result<()> {
     match std::fs::remove_dir_all(dir) {
         Ok(()) => Ok(()),
@@ -116,6 +142,7 @@ fn remove_file_if_present(path: &Path) -> std::io::Result<()> {
 /// observer never uses these directories (it replicates onto volatile logs),
 /// so anything there is a leftover.
 pub(crate) fn begin_staging(root: &Path, partitions: &[u64]) -> std::io::Result<()> {
+    let _guard = marker_lock();
     let dir = raft_dir(root);
     let created = !dir.exists();
     std::fs::create_dir_all(&dir)?;
@@ -138,11 +165,32 @@ pub(crate) fn begin_staging(root: &Path, partitions: &[u64]) -> std::io::Result<
 
 /// Step 3, the commit point: writes `marker` atomically, then drops the
 /// staging record.
+#[cfg(test)]
 pub(crate) fn commit_marker(root: &Path, marker: &PromotionMarker) -> std::io::Result<()> {
+    commit_marker_if(root, marker, |_| true).map(|_| ())
+}
+
+/// Step 3 with revalidation (#3703 review): under the marker lock, commits
+/// `marker` only when `still_ours` holds for every partition, so a
+/// partition that adopted a newer lineage while the baselines were
+/// snapshotted (its retirement found no marker yet) is never published at
+/// its obsolete epoch. Retirement takes the same lock across its register
+/// move, so the check and the write are atomic against it. `Ok(false)`
+/// when a partition was superseded: nothing was written.
+pub(crate) fn commit_marker_if(
+    root: &Path,
+    marker: &PromotionMarker,
+    still_ours: impl Fn(&PromotedPartition) -> bool,
+) -> std::io::Result<bool> {
+    let _guard = marker_lock();
+    if !marker.partitions.iter().all(still_ours) {
+        return Ok(false);
+    }
     let bytes = serde_json::to_vec_pretty(marker).map_err(std::io::Error::other)?;
     write_atomic(&marker_path(root), &bytes)?;
     remove_file_if_present(&staging_path(root))?;
-    sync_dir(&raft_dir(root))
+    sync_dir(&raft_dir(root))?;
+    Ok(true)
 }
 
 /// Undoes a staged promotion that did not commit (or whose commit failed
@@ -151,6 +199,7 @@ pub(crate) fn commit_marker(root: &Path, marker: &PromotionMarker) -> std::io::R
 /// staging record. A marker never outlives its directories: when the marker
 /// cannot be invalidated, no directory is deleted.
 pub(crate) fn abort_staging(root: &Path) -> std::io::Result<()> {
+    let _guard = marker_lock();
     let staging = staging_path(root);
     let text = match std::fs::read_to_string(&staging) {
         Ok(t) => t,
@@ -182,13 +231,27 @@ pub(crate) fn abort_staging(root: &Path) -> std::io::Result<()> {
 /// before this node adopts another node's higher-epoch lineage of `p`, so a
 /// restart never resumes the superseded sole-voter lineage. The marker is
 /// rewritten atomically without `p`, or removed when `p` was its last
-/// partition. A no-op when no marker covers `p`.
+/// partition. When no marker covers `p` the directory is still synced, so a
+/// retry after a retirement whose rename/unlink landed but whose sync failed
+/// re-runs the durability barrier before acknowledging (#3703 review).
+#[cfg(test)]
 pub(crate) fn retire_partition(root: &Path, p: u64) -> std::io::Result<()> {
+    retire_partition_locked(&marker_lock(), root, p)
+}
+
+/// [`retire_partition`] under a marker lock the caller already holds, so
+/// it can keep the lock across the register move that follows.
+pub(crate) fn retire_partition_locked(
+    _guard: &MarkerGuard,
+    root: &Path,
+    p: u64,
+) -> std::io::Result<()> {
+    let dir = raft_dir(root);
     let Some(mut marker) = read_marker(root).map_err(std::io::Error::other)? else {
-        return Ok(());
+        return sync_dir_if_present(&dir);
     };
     if marker.epoch_of(p).is_none() {
-        return Ok(());
+        return sync_dir_if_present(&dir);
     }
     marker.partitions.retain(|e| e.partition != p);
     if marker.partitions.is_empty() {
@@ -413,6 +476,76 @@ mod tests {
         retire_partition(root.path(), 1).expect("retire 1");
         assert_eq!(read_marker(root.path()), Ok(None));
         assert_eq!(recover_at_boot(root.path(), 3, 2), Ok(None));
+    }
+
+    #[test]
+    fn concurrent_retirements_of_different_partitions_never_restore_an_entry() {
+        for _ in 0..20 {
+            let root = tempfile::tempdir().expect("tempdir");
+            std::fs::create_dir_all(raft_dir(root.path())).expect("mkdir");
+            let mut m = marker(3);
+            for p in 2..8 {
+                m.partitions.push(PromotedPartition {
+                    partition: p,
+                    epoch: 7,
+                });
+            }
+            commit_marker(root.path(), &m).expect("commit");
+            let path = root.path().to_path_buf();
+            let handles: Vec<_> = (0..7)
+                .map(|p| {
+                    let path = path.clone();
+                    std::thread::spawn(move || retire_partition(&path, p).expect("retire"))
+                })
+                .collect();
+            for h in handles {
+                h.join().expect("join");
+            }
+            let left = read_marker(root.path()).expect("read").expect("marker");
+            assert_eq!(left.partitions.len(), 1, "{left:?}");
+            assert_eq!(left.epoch_of(7), Some(7));
+        }
+    }
+
+    #[test]
+    fn a_retirement_retry_after_the_entry_is_gone_still_succeeds_and_tolerates_no_raft_dir() {
+        let root = tempfile::tempdir().expect("tempdir");
+        // Never-created raft directory: nothing to sync, no error.
+        retire_partition(root.path(), 0).expect("no raft dir");
+        std::fs::create_dir_all(raft_dir(root.path())).expect("mkdir");
+        commit_marker(root.path(), &marker(3)).expect("commit");
+        retire_partition(root.path(), 0).expect("retire");
+        // A retry (the earlier sync may have failed) re-runs the barrier.
+        retire_partition(root.path(), 0).expect("retry");
+        assert_eq!(
+            read_marker(root.path())
+                .expect("read")
+                .expect("m")
+                .epoch_of(0),
+            None
+        );
+    }
+
+    #[test]
+    fn a_commit_is_refused_when_a_partition_was_superseded_meanwhile() {
+        let root = tempfile::tempdir().expect("tempdir");
+        begin_staging(root.path(), &[0, 1]).expect("stage");
+        let committed =
+            commit_marker_if(root.path(), &marker(3), |e| e.partition != 1).expect("commit");
+        assert!(!committed);
+        assert_eq!(read_marker(root.path()), Ok(None));
+        assert!(staging_path(root.path()).exists(), "left for the rollback");
+        assert!(commit_marker_if(root.path(), &marker(3), |_| true).expect("commit"));
+        assert_eq!(read_marker(root.path()), Ok(Some(marker(3))));
+    }
+
+    #[test]
+    fn only_a_marker_covering_every_partition_is_complete() {
+        let mut m = marker(3);
+        assert!(m.covers_all(2));
+        assert!(!m.covers_all(3));
+        m.partitions.retain(|e| e.partition != 0);
+        assert!(!m.covers_all(2));
     }
 
     #[test]

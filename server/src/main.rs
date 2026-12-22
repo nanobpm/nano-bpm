@@ -28761,11 +28761,28 @@ impl ServerImpl {
                     })
                     .collect(),
             };
-            if failed.is_none()
-                && let Err(e) = promoted_lineage::commit_marker(root, &marker)
-            {
-                tracing::error!("observer promotion: cannot commit the promotion marker: {e}");
-                failed = Some(n.saturating_sub(1));
+            if failed.is_none() {
+                // Revalidated under the marker lock (#3703 review): a
+                // partition that adopted a newer lineage while the baselines
+                // were snapshotted must not be published at its old epoch.
+                match promoted_lineage::commit_marker_if(root, &marker, |e| {
+                    self.holds_recovery_reservation(e.partition, e.epoch)
+                }) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        tracing::error!(
+                            "observer promotion: a partition adopted a newer lineage before \
+                             the promotion marker committed"
+                        );
+                        failed = Some(n.saturating_sub(1));
+                    }
+                    Err(e) => {
+                        tracing::error!(
+                            "observer promotion: cannot commit the promotion marker: {e}"
+                        );
+                        failed = Some(n.saturating_sub(1));
+                    }
+                }
             }
             if let Some(p) = failed {
                 tracing::error!(
@@ -28882,10 +28899,17 @@ impl ServerImpl {
                 durable: true,
             })
             .collect();
-        *self.observer_promotion.lock().await = Some(CompletedObserverPromotion {
-            generation: marker.generation,
-            report,
-        });
+        // Only a marker covering EVERY partition is a completed promotion
+        // (#3703 review): after a partial retirement, caching the remainder
+        // would answer a higher-generation request `AlreadyPromoted` while the
+        // retired partition is led elsewhere. The remaining lineages are
+        // still resumed and fenced.
+        if marker.covers_all(self.engine.topology().num_partitions) {
+            *self.observer_promotion.lock().await = Some(CompletedObserverPromotion {
+                generation: marker.generation,
+                report,
+            });
+        }
         self.spawn_promoted_observer_fence(
             marker
                 .partitions
@@ -30037,58 +30061,68 @@ impl ServerImpl {
         // so a restart never resumes the superseded sole-voter lineage beside
         // the new leader. Decided under the rebuild lock, which serializes
         // every register move of `p`; a failed retirement refuses to ack.
-        if leader_node != me {
-            let would_win = {
-                let map = self
+        // The marker lock is held from the retirement through the register
+        // move (#3703 review), so a promotion commit revalidating its
+        // reservations under the same lock sees either the old register with
+        // the marker not yet retired, or the new register.
+        let (adopt, i_lead_here, adopted_generation) = {
+            let marker_guard = promoted_lineage::marker_lock();
+            if leader_node != me {
+                let would_win = {
+                    let map = self
+                        .promotion_epoch
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let (cur_epoch, cur_leader) =
+                        map.get(&p).copied().unwrap_or((0, crate::fence::NO_LEADER));
+                    crate::fence::wins(cur_epoch, cur_leader, epoch, leader_node)
+                };
+                if would_win
+                    && let Some(root) = self.observer_promotion_root()
+                    && let Err(e) =
+                        promoted_lineage::retire_partition_locked(&marker_guard, &root, p)
+                {
+                    tracing::error!(
+                        "observer promotion: node {me} cannot retire partition {p} from its \
+                     promotion marker before adopting node {leader_node}'s epoch {epoch}: {e}"
+                    );
+                    return false;
+                }
+            }
+            // Fence decision under the lock: wins(epoch, leader) iff strictly newer, or
+            // same epoch with a lower node id. `cur_leader` defaults to u64::MAX so any
+            // real promotion at epoch >= 1 beats the implicit (0, _) incumbent state.
+            let decided = {
+                let mut map = self
                     .promotion_epoch
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 let (cur_epoch, cur_leader) =
                     map.get(&p).copied().unwrap_or((0, crate::fence::NO_LEADER));
-                crate::fence::wins(cur_epoch, cur_leader, epoch, leader_node)
-            };
-            if would_win
-                && let Some(root) = self.observer_promotion_root()
-                && let Err(e) = promoted_lineage::retire_partition(&root, p)
-            {
-                tracing::error!(
-                    "observer promotion: node {me} cannot retire partition {p} from its \
-                     promotion marker before adopting node {leader_node}'s epoch {epoch}: {e}"
-                );
-                return false;
-            }
-        }
-        // Fence decision under the lock: wins(epoch, leader) iff strictly newer, or
-        // same epoch with a lower node id. `cur_leader` defaults to u64::MAX so any
-        // real promotion at epoch >= 1 beats the implicit (0, _) incumbent state.
-        let (adopt, i_lead_here, adopted_generation) = {
-            let mut map = self
-                .promotion_epoch
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let (cur_epoch, cur_leader) =
-                map.get(&p).copied().unwrap_or((0, crate::fence::NO_LEADER));
-            let wins = crate::fence::wins(cur_epoch, cur_leader, epoch, leader_node);
-            if wins {
-                map.insert(p, (epoch, leader_node));
-                let mut adopted_generation = 0;
-                if leader_node != me {
-                    // Marked under the epoch lock, so no fence can read the
-                    // new epoch on the old group without seeing the mark.
-                    let generation = self
-                        .promotion_adoption_generation
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                        .saturating_add(1);
-                    self.promotion_adoption_pending
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(p, generation);
-                    adopted_generation = generation;
+                let wins = crate::fence::wins(cur_epoch, cur_leader, epoch, leader_node);
+                if wins {
+                    map.insert(p, (epoch, leader_node));
+                    let mut adopted_generation = 0;
+                    if leader_node != me {
+                        // Marked under the epoch lock, so no fence can read the
+                        // new epoch on the old group without seeing the mark.
+                        let generation = self
+                            .promotion_adoption_generation
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                            .saturating_add(1);
+                        self.promotion_adoption_pending
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(p, generation);
+                        adopted_generation = generation;
+                    }
+                    (true, false, adopted_generation)
+                } else {
+                    (false, cur_epoch == epoch && cur_leader == me, 0)
                 }
-                (true, false, adopted_generation)
-            } else {
-                (false, cur_epoch == epoch && cur_leader == me, 0)
-            }
+            };
+            drop(marker_guard);
+            decided
         };
 
         // #3479 review: a duplicate announcement of the promotion we already
