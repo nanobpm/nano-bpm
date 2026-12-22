@@ -3397,8 +3397,16 @@ mod tests {
         store.ckpt_write_bytes = 256 * 1024;
         let mut vars = BTreeMap::new();
         vars.insert("payload".to_string(), Value::Str("x".repeat(10_000)));
+        // `put` only queues work for the background worker, so without a
+        // barrier the peak would also measure worker scheduling lag (#4070
+        // review). Flush at a fixed write interval (~1 MB, a few checkpoint
+        // budgets) to bound that lag. The barrier requests no checkpoint
+        // itself, so disabled write-driven checkpoints still grow the WAL.
         for key in 0..rows {
             store.put(key, &vars).unwrap();
+            if (key + 1) % 100 == 0 {
+                assert!(store.flush_forgets(), "forget worker alive");
+            }
         }
         assert!(store.flush_forgets(), "forget worker alive");
         let peak = std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
