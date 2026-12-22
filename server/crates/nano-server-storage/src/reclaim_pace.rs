@@ -51,6 +51,15 @@ pub struct PaceDecision {
     pub unproductive: u32,
 }
 
+impl PaceDecision {
+    /// The rest the worker applies: exactly `rest_ms`. The kernel already caps
+    /// only the unproductive back-off; the duty-cycle rest is never capped, or a
+    /// long pass would exceed `duty_pct`.
+    pub fn rest(self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.rest_ms)
+    }
+}
+
 const MIB: u64 = 1024 * 1024;
 
 /// Whether a pass that took `elapsed_ms` and freed `freed_bytes` was worth its cost.
@@ -107,6 +116,16 @@ mod tests {
                 unproductive: 0
             }
         );
+    }
+
+    #[test]
+    fn long_pass_duty_rest_is_not_capped_by_backoff_max() {
+        // 120 s productive pass at 25% duty needs 360 s rest (> 300 s backoff cap).
+        let d = after_pass(DEFAULT_PACE, 120_000, u64::MAX / 2, 0);
+        assert_eq!(d.rest(), std::time::Duration::from_secs(360));
+        // Same for an unproductive long pass.
+        let d = after_pass(DEFAULT_PACE, 120_000, 0, 10);
+        assert_eq!(d.rest(), std::time::Duration::from_secs(360));
     }
 
     #[test]

@@ -1036,7 +1036,7 @@ impl VarSpillStore {
                         let decision =
                             reclaim_pace::after_pass(pace, elapsed_ms, freed, unproductive);
                         unproductive = decision.unproductive;
-                        let rest = Duration::from_millis(decision.rest_ms.min(pace.max_backoff_ms));
+                        let rest = decision.rest();
                         let rest_start = Instant::now();
                         while !stop.load(Ordering::Relaxed) && rest_start.elapsed() < rest {
                             std::thread::sleep(poll.min(rest.saturating_sub(rest_start.elapsed())));
