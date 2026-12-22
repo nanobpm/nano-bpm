@@ -47,7 +47,7 @@ runs:
       shell: bash
       working-directory: console
       run: node scripts/build-whitepaper.mjs
-    - name: Install website build deps (markdown-it for /nano-coder/docs/)
+    - name: Install Astro and website publishing dependencies
       shell: bash
       run: npm ci --prefix website
     - name: Build site

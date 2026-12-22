@@ -1,0 +1,25 @@
+---
+import {siteNav,whitepaperPresent} from '../../presentation.mjs';
+import css from '../styles/site.css?raw';
+import '../../factory.css';
+const {title, factory = false} = Astro.props;
+---
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>{title}</title>
+<meta name="description" content={`${title}. Coordinate coding agents, code and people with durable, executable processes.`} />
+<style is:inline set:html={css}></style>
+</head>
+<body>
+<Fragment set:html={siteNav()} />
+{factory ? <main class="factory"><slot /></main> : <slot />}
+<slot name="extras" />
+{factory && <footer class="site-foot wrap">
+  <p><a href="/architecture/">Architecture</a> · <a href="/agent-graph-engine/#compare">Compare</a> · <a href="/#videos">Videos</a> · <a href="/schemas/">Published schemas</a>{whitepaperPresent && <a href="/whitepaper/"> · Whitepaper</a>}</p>
+  <p class="muted">Nano is an Advanced Research Prototype. Nano Agent Graph Engine is Apache-2.0; the Nano server is free for personal or evaluation use.</p>
+</footer>}
+</body>
+</html>

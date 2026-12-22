@@ -1,0 +1,6 @@
+---
+import Site from '../layouts/Site.astro';
+import {architectureHtml} from '../../presentation.mjs';
+const {title,body} = architectureHtml();
+---
+<Site title={title}><Fragment set:html={body} /></Site>

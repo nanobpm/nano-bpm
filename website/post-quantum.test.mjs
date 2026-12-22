@@ -1,4 +1,4 @@
-// Guards the homepage's "Post-quantum encrypted" callout against claiming
+// Guards the workforce page's "Post-quantum encrypted" callout against claiming
 // more than the Nano server ships. The README section it links to is the
 // single source of truth: the anchor must resolve, and every setting the
 // callout names must be documented there. Until the post-quantum TLS change
@@ -20,9 +20,9 @@ function slug(heading) {
 }
 
 test("the post-quantum callout links to a README section that exists", () => {
-  const html = buildSite()("index.html");
+  const html = buildSite()("workforce/index.html");
   const callout = html.match(/<p class="pq-callout"[\s\S]*?<\/p>/);
-  assert.ok(callout, "the homepage renders the post-quantum callout");
+  assert.ok(callout, "the workforce page renders the post-quantum callout");
   const link = callout[0].match(/href="https:\/\/github\.com\/nanobpm\/nano-bpm#([^"]+)"/);
   assert.ok(link, "the callout links to the nano-bpm README");
   const anchors = [...readme.matchAll(/^#{1,6} (.+)$/gm)].map((m) => slug(m[1]));
@@ -30,7 +30,7 @@ test("the post-quantum callout links to a README section that exists", () => {
 });
 
 test("every setting the callout names is documented in the README", () => {
-  const html = buildSite()("index.html");
+  const html = buildSite()("workforce/index.html");
   const callout = html.match(/<p class="pq-callout"[\s\S]*?<\/p>/)[0];
   const vars = [...callout.matchAll(/<code>([A-Z0-9_]+)=([a-z]+)<\/code>/g)];
   assert.ok(vars.length > 0, "the callout names its policy setting");
@@ -42,7 +42,7 @@ test("every setting the callout names is documented in the README", () => {
 });
 
 test("the callout's ML-DSA claim is backed by the README (#2454)", () => {
-  const html = buildSite()("index.html");
+  const html = buildSite()("workforce/index.html");
   const callout = html.match(/<p class="pq-callout"[\s\S]*?<\/p>/)[0].replace(/\s+/g, " ");
   assert.match(callout, /ML-DSA-65/, "the callout names the signature algorithm");
   assert.match(callout, /public API listener stays classical/, "and scopes it to cluster peers");
@@ -54,7 +54,7 @@ test("the callout's ML-DSA claim is backed by the README (#2454)", () => {
 test("the callout does not claim post-quantum protection unconditionally", () => {
   // The default policy is `prefer`, which falls back to classical groups
   // for classical-only peers; the copy must say so and not claim every connection.
-  const html = buildSite()("index.html");
+  const html = buildSite()("workforce/index.html");
   const callout = html.match(/<p class="pq-callout"[\s\S]*?<\/p>/)[0].replace(/\s+/g, " ");
   assert.doesNotMatch(callout, /\b(every|all)\b[^.]*\bconnection/i, "no unconditional 'every connection' claim");
   assert.match(callout, /classical/i, "names the classical fallback");
