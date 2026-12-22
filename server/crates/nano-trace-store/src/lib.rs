@@ -199,14 +199,21 @@ fn coalesce_variable_updates(records: Vec<Event>) -> Vec<Event> {
     out
 }
 
+/// How many committed generations a subscription remembers to recognise a
+/// replayed (already-applied) broadcast. Bounded so a long-lived
+/// subscription never grows its trace buffer without limit.
+const COMMITTED_MEMORY: usize = 64;
+
 /// One subscription's staged signal output generation (#3611).
 ///
-/// Generations (`signal_key`s) are monotonic per subscription, so a record
-/// of an older generation, or of the current one once it finished, is a
-/// stale replay and is ignored: it must neither clear the live buffer nor
-/// re-apply a committed output. The entry outlives its generation as a
-/// tombstone (`finished`, no chunks) for that check, and is dropped with its
-/// instance's trace.
+/// `signal_key`s are NOT ordered across broadcasts (a broadcast carries the
+/// key of whichever partition minted it first), so freshness is decided by
+/// identity, never by numeric order: a record of a generation that already
+/// committed is a stale replay and is ignored, so it neither clears the live
+/// buffer nor re-applies a committed output. A `SignalOutputStagingCleared`
+/// only drops the current attempt's chunks: the engine may restart staging
+/// under the same key, and those chunks and their commit still apply. The
+/// entry is dropped with its instance's trace.
 struct StagedSignal {
     instance_key: u64,
     signal_key: u64,
@@ -214,19 +221,36 @@ struct StagedSignal {
     /// A chunk was not buffered (capture off, or the trace not retained):
     /// the commit cannot reconstruct the output.
     incomplete: bool,
-    /// Committed or cleared.
+    /// The current generation committed.
     finished: bool,
+    /// The current attempt was cleared and no chunk restaged since: a commit
+    /// now cannot be reconstructed (e.g. a replayed clear after a restart).
+    cleared: bool,
+    /// Recently committed generations (bounded by [`COMMITTED_MEMORY`]).
+    committed: VecDeque<u64>,
 }
 
 impl StagedSignal {
+    fn new(instance_key: u64, signal_key: u64) -> Self {
+        StagedSignal {
+            instance_key,
+            signal_key,
+            chunks: BTreeMap::new(),
+            incomplete: false,
+            finished: false,
+            cleared: false,
+            committed: VecDeque::new(),
+        }
+    }
+
     /// Whether a record of generation `signal_key` is stale for this entry.
     fn is_stale(&self, signal_key: u64) -> bool {
-        signal_key < self.signal_key || (signal_key == self.signal_key && self.finished)
+        self.committed.contains(&signal_key)
     }
 
     /// The buffered tokens when every chunk `0..n` is present.
     fn tokens(&self) -> Option<Vec<nanobpmn_engine_core::staged_output::StagedToken>> {
-        if self.incomplete {
+        if self.incomplete || self.cleared {
             return None;
         }
         let mut out = Vec::new();
@@ -242,6 +266,12 @@ impl StagedSignal {
     fn finish(&mut self) {
         self.chunks.clear();
         self.finished = true;
+        if !self.committed.contains(&self.signal_key) {
+            if self.committed.len() >= COMMITTED_MEMORY {
+                self.committed.pop_front();
+            }
+            self.committed.push_back(self.signal_key);
+        }
     }
 }
 
@@ -655,27 +685,18 @@ impl Inner {
                 let entry = self
                     .staged_signal
                     .entry(*subscription_key)
-                    .or_insert_with(|| StagedSignal {
-                        instance_key: *instance_key,
-                        signal_key: *signal_key,
-                        chunks: BTreeMap::new(),
-                        incomplete: false,
-                        finished: false,
-                    });
+                    .or_insert_with(|| StagedSignal::new(*instance_key, *signal_key));
                 if entry.is_stale(*signal_key) {
                     return;
                 }
-                // A chunk of a newer generation replaces the older one, as
-                // the engine's applier does.
+                // A chunk of another generation replaces the current one, as
+                // the engine's applier does (keeping the committed memory).
                 if entry.signal_key != *signal_key {
-                    *entry = StagedSignal {
-                        instance_key: *instance_key,
-                        signal_key: *signal_key,
-                        chunks: BTreeMap::new(),
-                        incomplete: false,
-                        finished: false,
-                    };
+                    let committed = std::mem::take(&mut entry.committed);
+                    *entry = StagedSignal::new(*instance_key, *signal_key);
+                    entry.committed = committed;
                 }
+                entry.cleared = false;
                 if retain && !entry.incomplete {
                     entry.chunks.entry(*seq).or_insert_with(|| tokens.clone());
                 } else {
@@ -692,7 +713,11 @@ impl Inner {
                     && entry.signal_key == *signal_key
                     && !entry.finished
                 {
-                    entry.finish();
+                    // Drop only this attempt: staging may restart under the
+                    // same key, and a fresh attempt is complete again.
+                    entry.chunks.clear();
+                    entry.incomplete = false;
+                    entry.cleared = true;
                 }
             }
             Event::SignalOutputCommitted {
@@ -3258,6 +3283,39 @@ mod staged_signal_output_tests {
         store.ingest(&[&a0, &a1, &a_commit, &b_commit], 1);
         let vars = current(&store, ik).unwrap();
         assert_eq!(vars.get("v"), Some(&Value::Str("from-b".into())));
+    }
+
+    /// Signal keys are monotonic only per partition, so a later broadcast
+    /// can carry a smaller key: it must still be buffered and committed.
+    #[test]
+    fn a_later_broadcast_with_a_smaller_key_is_committed() {
+        let (store, ik) = live_instance(true);
+        let (a0, a1, a_commit) = generation(ik, 20, "from-a");
+        let (b0, b1, b_commit) = generation(ik, 10, "from-b");
+        store.ingest(&[&a0, &a1, &a_commit, &b0, &b1, &b_commit], 1);
+        let vars = current(&store, ik).unwrap();
+        assert_eq!(vars.get("v"), Some(&Value::Str("from-b".into())));
+        // A replay of both committed generations changes nothing.
+        store.ingest(&[&a0, &a1, &a_commit, &b0, &b1, &b_commit], 1);
+        let vars = current(&store, ik).unwrap();
+        assert_eq!(vars.get("v"), Some(&Value::Str("from-b".into())));
+    }
+
+    /// The engine may clear an inconsistent staged prefix and restart under
+    /// the same signal key: the restarted chunks and their commit apply.
+    #[test]
+    fn a_cleared_attempt_restarts_under_the_same_key() {
+        let (store, ik) = live_instance(true);
+        let (stale0, ..) = generation(ik, 10, "stale");
+        let (c0, c1, commit) = generation(ik, 10, "fresh");
+        let clear = Event::SignalOutputStagingCleared {
+            instance_key: ik,
+            subscription_key: SUB,
+            signal_key: 10,
+        };
+        store.ingest(&[&stale0, &clear, &c0, &c1, &commit], 1);
+        let vars = current(&store, ik).expect("the restarted output is published");
+        assert_eq!(vars.get("v"), Some(&Value::Str("fresh".into())));
     }
 
     /// With capture off nothing is buffered, and enabling capture mid-staging
