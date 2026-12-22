@@ -1282,9 +1282,14 @@ async fn session_watchdog(
 /// correlation id so the caller can match the denial to its pending request
 /// (`0` is reserved for uncorrelated frames and unparseable input).
 fn reject_frame(frame: &ClientFrame, reason: &str) -> ServerFrame {
+    reject_frame_with(frame, 403, reason)
+}
+
+/// [`reject_frame`] with an explicit status.
+fn reject_frame_with(frame: &ClientFrame, status: u16, reason: &str) -> ServerFrame {
     ServerFrame::CommandResult {
         corr: frame.corr(),
-        status: 403,
+        status,
         body: Some(Value::String(reason.to_string())),
     }
 }
@@ -1368,14 +1373,13 @@ async fn reader_loop(
                 }
                 // #4092: strict engine enforcement holds a client's ordinary
                 // write frames until the policy is in force on this node.
-                if channel == Channel::Client && !strict_admits(server, &frame) {
-                    refuse_frame(
-                        server,
-                        conn,
-                        &frame,
-                        "rejected_enforcement_pending",
-                        crate::engine_enforcement::STRICT_REFUSAL,
-                    );
+                // Checked on both channels: a peer forwarding a client's
+                // create or cancellation reaches this node on `/cluster`, and
+                // this node may not have the policy yet even when the
+                // forwarding node does. Intra-cluster frames classify as
+                // `ClusterPeer`, which strict mode never holds.
+                if !strict_admits(server, &frame) {
+                    refuse_frame(server, conn, &frame, Refusal::EnforcementPending);
                     continue;
                 }
                 // #2700: the frame's command records its caller. On the
@@ -4205,7 +4209,45 @@ fn reserve_await_slot(conn: &Connection, corr: u64) -> Option<tokio::sync::Owned
 /// the client's window with denied creates, and its later creates would hang
 /// waiting for credits instead of getting their `403`.
 fn refuse_forbidden_frame(server: &ServerImpl, conn: &Arc<Connection>, frame: &ClientFrame) {
-    refuse_frame(server, conn, frame, "rejected_forbidden", "forbidden");
+    refuse_frame(server, conn, frame, Refusal::Forbidden);
+}
+
+/// Why a frame is refused before it runs: each reason carries its own status,
+/// so a temporary hold is never reported as an authorization denial.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Refusal {
+    /// The principal is not authorized: `403`.
+    Forbidden,
+    /// Strict mode holds the write until enforcement is in force (#4092):
+    /// `503`, retryable.
+    EnforcementPending,
+}
+
+impl Refusal {
+    fn status(self) -> u16 {
+        match self {
+            Refusal::Forbidden => 403,
+            Refusal::EnforcementPending => 503,
+        }
+    }
+
+    fn metric(self) -> &'static str {
+        match self {
+            Refusal::Forbidden => "rejected_forbidden",
+            Refusal::EnforcementPending => "rejected_enforcement_pending",
+        }
+    }
+
+    fn reason(self) -> &'static str {
+        match self {
+            Refusal::Forbidden => "forbidden",
+            Refusal::EnforcementPending => crate::engine_enforcement::STRICT_REFUSAL,
+        }
+    }
+
+    fn frame(self, frame: &ClientFrame) -> ServerFrame {
+        reject_frame_with(frame, self.status(), self.reason())
+    }
 }
 
 /// Whether strict engine enforcement (#4092) admits this client frame.
@@ -4224,10 +4266,9 @@ fn refuse_frame(
     server: &ServerImpl,
     conn: &Arc<Connection>,
     frame: &ClientFrame,
-    metric: &'static str,
-    reason: &str,
+    refusal: Refusal,
 ) {
-    crate::metrics::record_stream_frame(metric);
+    crate::metrics::record_stream_frame(refusal.metric());
     if matches!(frame, ClientFrame::CreateInstance { .. })
         && consume_submission_credit(
             &conn.submission_outstanding,
@@ -4237,7 +4278,7 @@ fn refuse_frame(
     {
         grant_submission_credit_if_clear(server, conn, 1);
     }
-    conn.send(reject_frame(frame, reason));
+    conn.send(refusal.frame(frame));
 }
 
 /// Grants `n` submission credits to a connection unless intake is hard-blocked,
@@ -8978,6 +9019,29 @@ mod reject_frame_tests {
         match reject_frame(&ClientFrame::Heartbeat, "forbidden") {
             ServerFrame::CommandResult { corr, .. } => assert_eq!(corr, 0),
             other => panic!("unexpected frame {other:?}"),
+        }
+    }
+
+    /// #4092: a strict-mode hold is a retryable `503`, a denial a `403`; both
+    /// keep the correlation id.
+    #[test]
+    fn refusals_carry_their_own_status() {
+        let frame = ClientFrame::GetByKey {
+            corr: 9,
+            kind: ReadKind::Incident,
+            key: 7,
+        };
+        for (refusal, want) in [
+            (Refusal::Forbidden, 403),
+            (Refusal::EnforcementPending, 503),
+        ] {
+            match refusal.frame(&frame) {
+                ServerFrame::CommandResult { corr, status, body } => {
+                    assert_eq!((corr, status), (9, want));
+                    assert_eq!(body, Some(Value::String(refusal.reason().to_string())));
+                }
+                other => panic!("unexpected frame {other:?}"),
+            }
         }
     }
 }

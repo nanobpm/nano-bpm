@@ -23855,14 +23855,23 @@ impl ServerImpl {
 
     /// Re-reads whether engine enforcement is in force on every partition
     /// this node hosts (#4092) and latches it into the status; returns the
-    /// latched value. A partition that does not answer counts as not in force.
+    /// latched value. A partition that does not answer, or that this node is
+    /// configured to host but has not registered yet, counts as not in force.
     pub(crate) async fn refresh_engine_enforcement_effective(&self) -> bool {
         if self.engine_enforcement.effective() {
             return true;
         }
         let mut policies = Vec::new();
+        let hosted = self.engine.topology().hosted_partitions();
         for p in 0..self.engine.partition_count() as u64 {
             let Some(handle) = self.engine_handle_for(p) else {
+                // A configured member whose actor `raft_bootstrap` has not
+                // registered yet is unknown, never skipped: skipping it would
+                // latch `effective` before that partition is ready.
+                if let Some(missing) = engine_enforcement::unregistered_policy(hosted.contains(&p))
+                {
+                    policies.push(missing);
+                }
                 continue;
             };
             let on = tokio::time::timeout(

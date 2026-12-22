@@ -102,6 +102,14 @@ pub fn all_enforce(policies: &[Option<bool>]) -> bool {
     !policies.is_empty() && policies.iter().all(|p| *p == Some(true))
 }
 
+/// The entry [`all_enforce`] gets for a partition with no engine actor on
+/// this node: `Some(None)` (unknown, so not in force) when this node is
+/// configured to host it — its actor is still being registered — and `None`
+/// (skip) when the partition lives elsewhere.
+pub fn unregistered_policy(configured_here: bool) -> Option<Option<bool>> {
+    configured_here.then_some(None)
+}
+
 /// This node's view of the setting and of whether it is in force (#4092).
 /// `effective` only latches on: the policy only rolls forward.
 #[derive(Debug, Default)]
@@ -313,6 +321,19 @@ mod tests {
         assert!(!all_enforce(&[Some(true), None]));
         assert!(!all_enforce(&[Some(true), Some(false)]));
         assert!(all_enforce(&[Some(true), Some(true)]));
+    }
+
+    /// #4092: a hosted partition whose actor is not registered yet (a paused
+    /// raft bootstrap) holds `effective` off even when every registered
+    /// partition enforces; a partition hosted elsewhere is skipped.
+    #[test]
+    fn an_unregistered_hosted_partition_is_not_in_force() {
+        let mut policies = vec![Some(true)];
+        policies.extend(unregistered_policy(true));
+        assert!(!all_enforce(&policies));
+        let mut remote = vec![Some(true)];
+        remote.extend(unregistered_policy(false));
+        assert!(all_enforce(&remote));
         let status = Status::default();
         status.configure(Setting {
             desired: Some(true),
