@@ -2155,9 +2155,17 @@ impl Engine {
         let outputs = self.io_outputs(instance_key, &element_id);
         // #3611: a signal recipient's staged output was already applied by
         // its `SignalOutputCommitted` in this command.
-        let output_updates = if outputs.is_empty()
-            || self.take_preapplied_signal_output(instance_key, &element_id)
-        {
+        let output_updates = if outputs.is_empty() {
+            BTreeMap::new()
+        } else if self.take_preapplied_signal_output(instance_key, &element_id) {
+            // The staged writes were evaluated under the pinned environment,
+            // which can equal this command's (a deferred first chunk with no
+            // clock or key movement since). Consume the output's random draws
+            // from this command's stream as the unbounded delivery would, so
+            // a later `uuid()` here never repeats a committed one. The result
+            // is discarded: the committed writes are already applied.
+            let visible = self.variables_for_element(instance_key, element_instance_key);
+            let _ = self.eval_io_mappings_in(&visible, &outputs);
             BTreeMap::new()
         } else {
             let visible = self.variables_for_element(instance_key, element_instance_key);

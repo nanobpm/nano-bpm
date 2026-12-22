@@ -1366,3 +1366,54 @@ fn an_adhoc_tool_boundary_is_not_staged() {
         assert_eq!(bounded, unbounded, "interrupting={interrupting}");
     }
 }
+
+/// Review finding (random stream reuse): when the first chunk is deferred
+/// to a `ContinueFanout`, staging and commit can share a timestamp and
+/// allocator position, so the pinned environment equals the commit
+/// command's. The committed output's draws must still be consumed from the
+/// commit's stream, so a downstream `uuid()` never repeats the output's.
+#[test]
+fn a_deferred_staging_does_not_reuse_the_outputs_random_draws() {
+    let mut mappings = copy_outputs().outputs;
+    mappings.push(mapping("id", "=uuid()"));
+    let def = ProcessBuilder::new("await-signal")
+        .start_event("start")
+        .parallel_gateway("fork")
+        .signal_intermediate_catch_event("plain", "all-clear")
+        .user_task("after_plain")
+        .signal_intermediate_catch_event("await", "all-clear")
+        .task("next")
+        .user_task("after_signal")
+        .connect("start", "fork")
+        .connect("fork", "await")
+        .connect("fork", "plain")
+        .connect("plain", "after_plain")
+        .connect("await", "next")
+        .connect("next", "after_signal")
+        .with_io("await", outputs(mappings))
+        .with_io("next", outputs(vec![mapping("id2", "=uuid()")]))
+        .build()
+        .unwrap();
+    // An unstaged recipient ("plain") merges a broadcast payload large
+    // enough that the broadcast command cannot hold the first chunk:
+    // staging starts in a continuation.
+    let signal = Command::BroadcastSignal {
+        signal_name: "all-clear".into(),
+        variables: vars(&[("pad", Value::Str("p".repeat(98_000)))]),
+        signal_key: None,
+    };
+    let (commands, actual, engine, log) = run_shape_full(&def, BUDGET, blob(), signal, |_| {});
+    assert_eq!(
+        count(&commands[..1], |e| matches!(
+            e,
+            Event::SignalOutputStaged { .. }
+        )),
+        0,
+        "the first chunk is deferred"
+    );
+    assert!(count(&commands, |e| matches!(e, Event::SignalOutputStaged { .. })) > 1);
+    let (id, id2) = (actual.get("id").unwrap(), actual.get("id2").unwrap());
+    assert_ne!(id, id2, "the downstream uuid() reuses the output's draw");
+    let replayed = Engine::replay(log.iter().cloned());
+    assert_eq!(replayed.state(), engine.state());
+}

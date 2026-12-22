@@ -663,14 +663,22 @@ impl TraceStore {
 impl Inner {
     /// Folds `events` as journal positions `base + 1 ..`, under the caller's
     /// lock, so cursor and fold can never interleave with another batch.
-    /// The cursor ends at the high-water mark: a replay that overlaps already
-    /// ingested positions never rewinds it, so a later `ingest` cannot reuse
-    /// an old position.
+    /// Positions at or below the high-water mark were already folded and are
+    /// skipped, and the cursor ends at the high-water mark: a replay that
+    /// overlaps already ingested positions never rewinds it, so a later
+    /// `ingest` cannot reuse an old position.
     fn fold_from(&mut self, events: &[&Event], base: u64, now: u64) {
         let high_water = self.position;
         self.position = base;
         for ev in events {
             self.position = self.position.saturating_add(1);
+            // Fence EVERY already-folded position, not only staged records:
+            // re-applying an ordinary event (e.g. `ProcessInstanceCreated`)
+            // while its staged output stays fenced would rewind the trace
+            // to pre-commit state (#3611).
+            if self.position <= high_water {
+                continue;
+            }
             self.apply(ev, now);
         }
         self.position = self.position.max(high_water);
@@ -3110,6 +3118,13 @@ mod staged_signal_output_tests {
     /// Runs one broadcast to completion under `budget`; `replay_twice`
     /// re-ingests every batch (an overlapping exporter replay).
     fn run(budget: u64, replay_twice: bool) -> (InstanceTraceDto, usize) {
+        run_with(budget, replay_twice, false)
+    }
+
+    /// As [`run`]; `replay_prefix` re-ingests the whole journal from
+    /// position 1 at the end (a full-prefix exporter replay).
+    fn run_with(budget: u64, replay_twice: bool, replay_prefix: bool) -> (InstanceTraceDto, usize) {
+        let mut journal: Vec<Event> = Vec::new();
         let outputs = (0..12)
             .map(|i| Mapping {
                 source: "=blob".into(),
@@ -3142,6 +3157,7 @@ mod staged_signal_output_tests {
                 .count();
             let refs: Vec<&Event> = evs.iter().collect();
             let base = cursor(store);
+            journal.extend(evs.iter().cloned());
             store.ingest(&refs, 1);
             if replay_twice {
                 // The replay carries the batch's original positions.
@@ -3182,6 +3198,10 @@ mod staged_signal_output_tests {
                 &store,
             );
         }
+        if replay_prefix {
+            let refs: Vec<&Event> = journal.iter().collect();
+            store.ingest_at(&refs, 0, 1);
+        }
         (store.get(ik).unwrap(), staged)
     }
 
@@ -3219,6 +3239,21 @@ mod staged_signal_output_tests {
             );
             assert_eq!(staged.outcome, baseline.outcome);
             assert_eq!(staged.path, baseline.path);
+        }
+    }
+
+    /// A full-prefix replay re-delivers `ProcessInstanceCreated` (variables
+    /// before the output) with the staged chunks and commit at their original
+    /// positions. Every already-folded position is fenced, not only the staged
+    /// ones, so the replayed creation cannot reset the committed variables.
+    #[test]
+    fn full_prefix_replay_keeps_the_committed_terminal_state() {
+        let (baseline, _) = run(u64::MAX, false);
+        for budget in [u64::MAX, 100_000] {
+            let (replayed, _) = run_with(budget, false, true);
+            assert_eq!(terminal(&replayed), terminal(&baseline), "budget={budget}");
+            assert_eq!(stimuli(&replayed), stimuli(&baseline), "budget={budget}");
+            assert_eq!(replayed.path, baseline.path, "budget={budget}");
         }
     }
 
