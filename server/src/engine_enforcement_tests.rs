@@ -452,3 +452,31 @@ async fn the_guarded_policy_waits_for_every_peer() {
     }
     assert_eq!(server.identity_cluster_ready(&guarded).await, Ok(()));
 }
+
+/// #4092 defect class: a console mutation that drops operator provenance is
+/// exempt locally but refused (503) by a remote owner while strict mode is
+/// pending. Every console call into a shared mutation core must therefore run
+/// inside `operator_origin`, so a forwarded frame carries the exemption.
+#[test]
+fn every_console_mutation_core_runs_with_operator_origin() {
+    let src = include_str!("console_api.rs");
+    let mut checked = 0;
+    for (i, line) in src.lines().enumerate() {
+        let calls_core = line.contains("_core(") || line.contains("resolve_incident_operator(");
+        if !calls_core || line.trim_start().starts_with("//") || line.contains("fn ") {
+            continue;
+        }
+        checked += 1;
+        let start = i.saturating_sub(2);
+        let window: Vec<&str> = src.lines().skip(start).take(i - start + 1).collect();
+        assert!(
+            window.iter().any(|l| l.contains("operator_origin(")),
+            "console_api.rs:{} calls a mutation core without operator_origin: {line}",
+            i + 1
+        );
+    }
+    assert!(
+        checked >= 5,
+        "expected the five console mutations, found {checked}"
+    );
+}

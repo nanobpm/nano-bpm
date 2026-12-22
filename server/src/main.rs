@@ -41529,9 +41529,14 @@ async fn metrics_body(server: &ServerImpl) -> String {
     // actors sequentially, so it is bounded scrape-wide: a slow actor must not
     // push the scrape past the console peer scraper's timeout. On timeout the
     // last latched value is reported (the strict-mode watch keeps refreshing).
+    // The refresh runs as a detached task so a timed-out scrape only stops
+    // waiting: the probe still completes and records its observation, rather
+    // than being cancelled and discarding its progress (strict mode off has no
+    // other refresher).
+    let refresher = server.clone();
     let _ = tokio::time::timeout(
         ENFORCEMENT_METRICS_REFRESH_BOUND,
-        server.refresh_engine_enforcement_effective(),
+        tokio::spawn(async move { refresher.refresh_engine_enforcement_effective().await }),
     )
     .await;
     body.push_str(&server.engine_enforcement.prometheus_text());
