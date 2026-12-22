@@ -44,7 +44,7 @@ pub use open_waits::{OpenWait, OpenWaitKinds, OpenWaitQuery, merge_open_wait_pag
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 48;
+const SCHEMA_VERSION: i64 = 49;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -247,7 +247,7 @@ const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = -1988669718128703782;
+const SCHEMA_FINGERPRINT: i64 = 8182941382139306957;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -606,6 +606,10 @@ CREATE TABLE staged_signal_generation (
     position     INTEGER NOT NULL,
     floor        INTEGER NOT NULL DEFAULT 0
 );
+-- Prune candidates (#4089): finished-shaped generations in position order,
+-- so the bounded prune scan walks only these rows instead of the table.
+CREATE INDEX idx_staged_signal_generation_prunable
+    ON staged_signal_generation(position) WHERE position > 0 AND floor = 0;
 CREATE TABLE decision_definition_versions (
     decision_key              INTEGER PRIMARY KEY,
     decision_id               TEXT NOT NULL,
@@ -40111,12 +40115,14 @@ mod staged_signal_output_tests {
                 .collect()
         };
         // An unfinished staging, then many finished (committed or cleared)
-        // generations: more than one prune batch's worth.
+        // generations — more than two prune batches' worth — exported in ONE
+        // batch, so the eligible backlog really exceeds the batch limit.
         one(&stage(9_999, "pending"));
+        let base = store.exported_position() as u64;
+        let mut batch = Vec::new();
         let mut replays = Vec::new();
         for sub in 1..=150u64 {
             let s = stage(sub, &format!("v{sub}"));
-            let p_stage = one(&s);
             let end = if sub % 3 == 0 {
                 Event::SignalOutputStagingCleared {
                     instance_key: ik,
@@ -40130,22 +40136,35 @@ mod staged_signal_output_tests {
                     signal_key: 5,
                 }
             };
-            let p_end = one(&end);
-            replays.push((s, p_stage, end, p_end));
+            let p = base + batch.len() as u64 + 1;
+            replays.push((s.clone(), p, end.clone(), p + 1));
+            batch.push(s);
+            batch.push(end);
         }
-        // Maintenance passes: each export batch prunes a bounded batch.
-        let noop = Event::SignalOutputStagingCleared {
+        store.export(&batch.iter().collect::<Vec<_>>()).unwrap();
+        assert_eq!(
+            generations().len(),
+            151,
+            "nothing pruned within its own batch"
+        );
+        // Maintenance passes: each export batch prunes at most one batch.
+        let noop = |sub: u64| Event::SignalOutputStagingCleared {
             instance_key: ik,
-            subscription_key: 424_242,
+            subscription_key: sub,
             signal_key: 1,
         };
-        for _ in 0..8 {
-            one(&noop);
+        let mut counts = Vec::new();
+        for sub in 0..4u64 {
+            one(&noop(424_242 + sub));
+            counts.push(generations().len());
         }
+        // 151 - 64 + 1 noop row, then - 64 + 1, then the last 22 and both
+        // earlier noop rows go, leaving each later pass one fresh noop row.
+        assert_eq!(counts, [88, 25, 2, 2], "bounded per-batch pruning");
         assert_eq!(
             generations(),
-            [9_999, 424_242],
-            "only the unfinished staging and the row still within reach remain"
+            [9_999, 424_245],
+            "only the unfinished staging and the rows still within reach remain"
         );
         let before = names(&store, ik);
         let staged_rows = || -> i64 {
@@ -40166,7 +40185,7 @@ mod staged_signal_output_tests {
         }
         assert_eq!(names(&store, ik), before, "replay republished nothing");
         assert_eq!(staged_rows(), staged_before, "replay re-staged nothing");
-        assert_eq!(generations(), [9_999, 424_242], "replay recreated no row");
+        assert_eq!(generations(), [9_999, 424_245], "replay recreated no row");
         // The unfinished staging still commits.
         one(&Event::SignalOutputCommitted {
             instance_key: ik,
