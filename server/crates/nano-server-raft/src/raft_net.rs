@@ -537,13 +537,20 @@ pub async fn dispatch(
         RaftRpcRequest::Vote(r) => r.vote.leader_id().voted_for(),
         RaftRpcRequest::InstallSnapshot(r) => r.vote.leader_id().voted_for(),
     };
-    let (me, voters) = {
-        let metrics = raft.metrics();
-        let m = metrics.borrow();
-        let voters: Vec<NodeId> = m.membership_config.membership().voter_ids().collect();
-        (m.id, voters)
-    };
-    if crate::lineage_guard::refuses(me, &voters, sender) {
+    // Read the membership from the Raft core itself, not its metrics: right
+    // after `initialize()` the metrics may not be published yet, and an
+    // empty voter set would let a superseded lineage's RPC through.
+    // The node id is fixed at construction, so the metrics always carry it.
+    let me = raft.metrics().borrow().id;
+    let (voters, committed) = raft
+        .with_raft_state(|s| {
+            let ms = &s.membership_state;
+            let voters: Vec<NodeId> = ms.effective().membership().voter_ids().collect();
+            let committed: Vec<NodeId> = ms.committed().membership().voter_ids().collect();
+            (voters, committed)
+        })
+        .await?;
+    if crate::lineage_guard::refuses(me, &voters, &committed, sender) {
         anyhow::bail!(
             "raft rpc from node {sender:?} refused: node {me} is the sole voter of this \
              group, so the sender leads another lineage (#4105)"
