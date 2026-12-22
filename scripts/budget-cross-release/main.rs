@@ -1,6 +1,6 @@
 //! Fixture generator for the #2370 cross-release replica test
 //! (`budget_semantics_cross_release_events_and_keys_match_previous_release`
-//! in `server/crates/nano-server-raft/src/raft.rs`).
+//! in `server/crates/nano-server-raft/src/raft/tests.rs`).
 //!
 //! Compiled by `gen.sh` against the PREVIOUS release's `engine-core` (the
 //! pre-#2370 source, extracted from git), it applies the cross-release command
