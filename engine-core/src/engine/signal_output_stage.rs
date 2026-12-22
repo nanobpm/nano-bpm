@@ -79,6 +79,11 @@ struct StagePlan {
     /// The chunk budget left for tokens after the envelope.
     budget: u64,
     env: EvalEnv,
+    /// The pre-commit variable view (payload overlaid) the outputs were
+    /// evaluated against, and the outputs: the commit consumes their random
+    /// draws from the command's stream against this view (#3611).
+    view: BTreeMap<String, Value>,
+    outputs: Vec<crate::model::Mapping>,
 }
 
 impl Engine {
@@ -308,6 +313,15 @@ impl Engine {
             .get(&subscription_key)
             .map_or((0, 0), |s| (s.tokens.len(), s.chunks));
         if done > 0 && done >= plan.tokens.len() {
+            // The staged writes were evaluated under the pinned environment,
+            // which can equal this command's (a deferred first chunk with no
+            // clock or key movement since). Consume the output's random
+            // draws from this command's stream as the unbounded delivery
+            // would, against the PRE-commit view the staging evaluated (the
+            // committed writes can change which branches draw), so a later
+            // `uuid()` never repeats a committed one. The result is
+            // discarded: the committed writes apply through the commit.
+            let _ = self.eval_io_mappings_in(&plan.view, &plan.outputs);
             self.emit(
                 log,
                 Event::SignalOutputCommitted {
@@ -532,6 +546,8 @@ impl Engine {
             sizes,
             budget,
             env,
+            view,
+            outputs,
         })
     }
 

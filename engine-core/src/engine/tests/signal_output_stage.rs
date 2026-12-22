@@ -1374,8 +1374,22 @@ fn an_adhoc_tool_boundary_is_not_staged() {
 /// commit's stream, so a downstream `uuid()` never repeats the output's.
 #[test]
 fn a_deferred_staging_does_not_reuse_the_outputs_random_draws() {
+    // Unconditional, and conditional on a value the output itself commits:
+    // the draws counted must be the pre-commit view's (`flag` is unset
+    // there, so `uuid()` runs), not the committed view's (`flag` true).
+    for conditional in [false, true] {
+        deferred_staging_draws_case(conditional);
+    }
+}
+
+fn deferred_staging_draws_case(conditional: bool) {
     let mut mappings = copy_outputs().outputs;
-    mappings.push(mapping("id", "=uuid()"));
+    if conditional {
+        mappings.push(mapping("flag", "=true"));
+        mappings.push(mapping("id", "=if flag = true then null else uuid()"));
+    } else {
+        mappings.push(mapping("id", "=uuid()"));
+    }
     let def = ProcessBuilder::new("await-signal")
         .start_event("start")
         .parallel_gateway("fork")
@@ -1413,7 +1427,14 @@ fn a_deferred_staging_does_not_reuse_the_outputs_random_draws() {
     );
     assert!(count(&commands, |e| matches!(e, Event::SignalOutputStaged { .. })) > 1);
     let (id, id2) = (actual.get("id").unwrap(), actual.get("id2").unwrap());
-    assert_ne!(id, id2, "the downstream uuid() reuses the output's draw");
+    assert!(
+        matches!(id, Value::Str(_)),
+        "conditional={conditional}: {id:?}"
+    );
+    assert_ne!(
+        id, id2,
+        "conditional={conditional}: the downstream uuid() reuses the output's draw"
+    );
     let replayed = Engine::replay(log.iter().cloned());
     assert_eq!(replayed.state(), engine.state());
 }

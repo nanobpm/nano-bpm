@@ -1497,6 +1497,7 @@ pub const ENGINE_TYPE_SOURCES: &[&str] = &[
     include_str!("../../src/engine/adhoc.rs"),
     include_str!("../../src/engine/command.rs"),
     include_str!("../../src/engine/install_stage.rs"),
+    include_str!("../../src/engine/signal_output_stage.rs"),
     include_str!("../../src/engine/boundary.rs"),
     include_str!("../../src/bpmn/build.rs"),
     // `NsScopes::by_prefix` (#2794), parser-transient; not serialized, listed

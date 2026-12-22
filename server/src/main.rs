@@ -6421,11 +6421,12 @@ fn spawn_exporter(
                         let evs: Vec<&Event> = b.events.iter().collect();
                         match b.position {
                             Some(end) => trace_store.ingest_at(
+                                partition,
                                 &evs,
                                 end.saturating_sub(evs.len() as u64),
                                 now,
                             ),
-                            None => trace_store.ingest(&evs, now),
+                            None => trace_store.ingest_on(partition, &evs, now),
                         }
                     }
                 }

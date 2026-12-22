@@ -176,6 +176,11 @@ struct Inner {
     /// A replayed event carries the position it had the first time, so
     /// staged-output freshness is decided by it (#3611).
     position: u64,
+    /// Per-partition journal cursor (the high-water mark of folded
+    /// positions). Positions are partition-local, so every partition's
+    /// exporter fences its own replays only: a single shared cursor would
+    /// discard another partition's fresh positions as replays (#3611).
+    cursors: BTreeMap<u64, u64>,
 }
 
 /// Re-joins the consecutive same-instance `VariablesUpdated` records a staged
@@ -484,6 +489,7 @@ impl TraceStore {
                 finished_tail: VecDeque::new(),
                 staged_signal: BTreeMap::new(),
                 position: 0,
+                cursors: BTreeMap::new(),
             }),
         }
     }
@@ -532,25 +538,33 @@ impl TraceStore {
     }
 
     /// Folds one exporter batch into the trace store, continuing the journal
-    /// position from the previous batch. `now` is the server's observation
-    /// time for this batch (ms since the Unix epoch).
+    /// position from the previous batch of partition 0. `now` is the server's
+    /// observation time for this batch (ms since the Unix epoch).
     pub fn ingest(&self, events: &[&Event], now: u64) {
+        self.ingest_on(0, events, now);
+    }
+
+    /// Folds one unstamped exporter batch of `partition`, continuing that
+    /// partition's journal cursor.
+    pub fn ingest_on(&self, partition: u64, events: &[&Event], now: u64) {
         // Read the cursor and fold under ONE lock acquisition: releasing it
         // between the two lets a concurrent exporter's `ingest_at` move the
         // cursor, so this batch would reset it from a stale base and fresh
         // staged output would be fenced as a replay (#3611).
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let base = inner.position;
-        inner.fold_from(events, base, now);
+        let base = inner.cursors.get(&partition).copied().unwrap_or(0);
+        inner.fold_from(partition, events, base, now);
     }
 
-    /// Folds one exporter batch whose first event sits at absolute, 1-based
-    /// position `base + 1` of its partition's journal (the exporter batch's
-    /// stamped position), so a replayed event carries the position it had
-    /// the first time and its staged signal output is fenced by it (#3611).
-    pub fn ingest_at(&self, events: &[&Event], base: u64, now: u64) {
+    /// Folds one exporter batch of `partition` whose first event sits at
+    /// absolute, 1-based position `base + 1` of that partition's journal (the
+    /// exporter batch's stamped position), so a replayed event carries the
+    /// position it had the first time and its staged signal output is fenced
+    /// by it (#3611). Cursors are per partition: positions of different
+    /// partitions never fence each other.
+    pub fn ingest_at(&self, partition: u64, events: &[&Event], base: u64, now: u64) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.fold_from(events, base, now);
+        inner.fold_from(partition, events, base, now);
     }
 
     /// Records a batch of job activations — `(instance_key, job_key)` pairs all
@@ -667,8 +681,8 @@ impl Inner {
     /// skipped, and the cursor ends at the high-water mark: a replay that
     /// overlaps already ingested positions never rewinds it, so a later
     /// `ingest` cannot reuse an old position.
-    fn fold_from(&mut self, events: &[&Event], base: u64, now: u64) {
-        let high_water = self.position;
+    fn fold_from(&mut self, partition: u64, events: &[&Event], base: u64, now: u64) {
+        let high_water = self.cursors.get(&partition).copied().unwrap_or(0);
         self.position = base;
         for ev in events {
             self.position = self.position.saturating_add(1);
@@ -681,7 +695,8 @@ impl Inner {
             }
             self.apply(ev, now);
         }
-        self.position = self.position.max(high_water);
+        self.cursors
+            .insert(partition, self.position.max(high_water));
     }
 
     fn config(&self) -> TraceConfigDto {
@@ -3161,7 +3176,7 @@ mod staged_signal_output_tests {
             store.ingest(&refs, 1);
             if replay_twice {
                 // The replay carries the batch's original positions.
-                store.ingest_at(&refs, base, 1);
+                store.ingest_at(0, &refs, base, 1);
             }
         };
         feed(
@@ -3200,7 +3215,7 @@ mod staged_signal_output_tests {
         }
         if replay_prefix {
             let refs: Vec<&Event> = journal.iter().collect();
-            store.ingest_at(&refs, 0, 1);
+            store.ingest_at(0, &refs, 0, 1);
         }
         (store.get(ik).unwrap(), staged)
     }
@@ -3331,7 +3346,14 @@ mod staged_signal_output_tests {
     }
 
     fn cursor(store: &TraceStore) -> u64 {
-        store.inner.lock().unwrap().position
+        store
+            .inner
+            .lock()
+            .unwrap()
+            .cursors
+            .get(&0)
+            .copied()
+            .unwrap_or(0)
     }
 
     fn buffered(store: &TraceStore) -> usize {
@@ -3349,16 +3371,93 @@ mod staged_signal_output_tests {
         let base = cursor(&store);
         store.ingest(&[&a0, &a1, &a_commit, &b0, &b1], 1);
         // The overlapping replay: A's whole generation, then B's chunk 0.
-        store.ingest_at(&[&a0, &a1, &a_commit, &b0], base, 1);
+        store.ingest_at(0, &[&a0, &a1, &a_commit, &b0], base, 1);
         assert_eq!(buffered(&store), 2, "B's chunks survive the replay");
         // B's commit follows the five originally folded records.
-        store.ingest_at(&[&b_commit], base + 5, 1);
+        store.ingest_at(0, &[&b_commit], base + 5, 1);
         let vars = current(&store, ik).expect("a complete output is published");
         assert_eq!(vars.get("v"), Some(&Value::Str("from-b".into())));
         // A replayed commit after B's commit does not roll the value back.
-        store.ingest_at(&[&a0, &a1, &a_commit, &b0, &b1, &b_commit], base, 1);
+        store.ingest_at(0, &[&a0, &a1, &a_commit, &b0, &b1, &b_commit], base, 1);
         let vars = current(&store, ik).unwrap();
         assert_eq!(vars.get("v"), Some(&Value::Str("from-b".into())));
+    }
+
+    /// Journal positions are partition-local: partition A folding positions
+    /// 1..n must not fence partition B's fresh positions 1..n as replays
+    /// (instance creation and staged output commits alike).
+    #[test]
+    fn partitions_keep_separate_journal_cursors() {
+        let def = ProcessBuilder::new("p")
+            .start_event("s")
+            .signal_intermediate_catch_event("await", "go")
+            .end_event("e")
+            .connect("s", "await")
+            .connect("await", "e")
+            .build()
+            .unwrap();
+        let store = TraceStore::with_capture(8, 4 << 20, 1024);
+        let fold = |partition: u64| {
+            let mut engine = Engine::with_partition(partition);
+            let mut evs = engine
+                .apply_command(Command::DeployProcess(def.clone()))
+                .unwrap();
+            evs.extend(
+                engine
+                    .apply_command(Command::create_instance_with("p", BTreeMap::new()))
+                    .unwrap(),
+            );
+            let ik = evs
+                .iter()
+                .find_map(|e| match e {
+                    Event::ProcessInstanceCreated { instance_key, .. } => Some(*instance_key),
+                    _ => None,
+                })
+                .unwrap();
+            let refs: Vec<&Event> = evs.iter().collect();
+            store.ingest_at(partition, &refs, 0, 1);
+            (ik, evs.len() as u64)
+        };
+        let (ik1, n1) = fold(1);
+        let (ik2, n2) = fold(2);
+        assert_ne!(ik1, ik2);
+        assert!(
+            store.otel(ik1).is_some(),
+            "partition 1's instance is traced"
+        );
+        assert!(
+            store.otel(ik2).is_some(),
+            "partition 2's instance is traced"
+        );
+        // Interleave staged outputs: partition 1 first, at higher positions.
+        let (a0, a1, a_commit) = generation(ik1, 10, "from-1");
+        store.ingest_at(1, &[&a0, &a1, &a_commit], n1, 1);
+        // Subscription keys are global (partition-minted), so partition 2's
+        // subscription is a different one.
+        let resub = |mut e: Event| {
+            match &mut e {
+                Event::SignalOutputStaged {
+                    subscription_key, ..
+                }
+                | Event::SignalOutputCommitted {
+                    subscription_key, ..
+                } => *subscription_key = SUB + 1,
+                _ => {}
+            }
+            e
+        };
+        let (b0, b1, b_commit) = generation(ik2, 20, "from-2");
+        let (b0, b1, b_commit) = (resub(b0), resub(b1), resub(b_commit));
+        store.ingest_at(2, &[&b0, &b1, &b_commit], n2, 1);
+        assert_eq!(
+            current(&store, ik2).and_then(|v| v.get("v").cloned()),
+            Some(Value::Str("from-2".into())),
+            "partition 2's commit is not fenced by partition 1's cursor"
+        );
+        assert_eq!(
+            current(&store, ik1).and_then(|v| v.get("v").cloned()),
+            Some(Value::Str("from-1".into()))
+        );
     }
 
     /// An overlapping `ingest_at` replay must not rewind the cursor a later
@@ -3369,7 +3468,7 @@ mod staged_signal_output_tests {
         let (a0, a1, a_commit) = generation(ik, 10, "from-a");
         let base = cursor(&store);
         store.ingest(&[&a0, &a1], 1);
-        store.ingest_at(&[&a0], base, 1);
+        store.ingest_at(0, &[&a0], base, 1);
         assert_eq!(
             cursor(&store),
             base + 2,
@@ -3392,7 +3491,7 @@ mod staged_signal_output_tests {
         let vars = current(&store, ik).unwrap();
         assert_eq!(vars.get("v"), Some(&Value::Str("from-b".into())));
         // A replay of both committed generations changes nothing.
-        store.ingest_at(&[&a0, &a1, &a_commit, &b0, &b1, &b_commit], base, 1);
+        store.ingest_at(0, &[&a0, &a1, &a_commit, &b0, &b1, &b_commit], base, 1);
         let vars = current(&store, ik).unwrap();
         assert_eq!(vars.get("v"), Some(&Value::Str("from-b".into())));
     }
@@ -3429,10 +3528,10 @@ mod staged_signal_output_tests {
         };
         let base = cursor(&store);
         store.ingest(&[&stale0, &clear, &fresh0, &fresh1], 1);
-        store.ingest_at(&[&stale0, &clear, &fresh0], base, 1);
+        store.ingest_at(0, &[&stale0, &clear, &fresh0], base, 1);
         assert_eq!(buffered(&store), 2, "fresh0 and fresh1 survive the replay");
         // The commit follows the four originally folded records.
-        store.ingest_at(&[&commit], base + 4, 1);
+        store.ingest_at(0, &[&commit], base + 4, 1);
         let vars = current(&store, ik).expect("the complete output is published");
         assert_eq!(vars.get("v"), Some(&Value::Str("fresh".into())));
     }
@@ -3452,7 +3551,7 @@ mod staged_signal_output_tests {
         }
         let latest = Some(&Value::Str("gen-65".into()));
         assert_eq!(current(&store, ik).unwrap().get("v"), latest);
-        store.ingest_at(&[&first0, &first1, &first_commit], base, 1);
+        store.ingest_at(0, &[&first0, &first1, &first_commit], base, 1);
         assert_eq!(buffered(&store), 0, "the replayed stage is not buffered");
         assert_eq!(
             current(&store, ik).unwrap().get("v"),
