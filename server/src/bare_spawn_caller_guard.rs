@@ -39,6 +39,8 @@ const ALLOWED: &[&str] = &[
     "ServerImpl::request_identity_sync",
     "ServerImpl::spawn_raft_bootstrap",
     "ServerImpl::spawn_leader_durable_recovery",
+    "ServerImpl::spawn_observer_learner_reconcile",
+    "ServerImpl::spawn_promoted_observer_fence",
     "ServerImpl::spawn_observer_reconcile_loop",
     "ServerImpl::spawn_observer_definition_mirror",
     "ServerImpl::spawn_pressure_gossip",
