@@ -30,3 +30,14 @@ by the capability `subscription-process-id-envelope-v1`.
   from a snapshot alone), the node keeps requiring the capability from every
   peer, even after the subscription closes, and routed openings keep carrying
   it.
+- **There is no command-derived Raft version fence for id-bearing openings
+  (#4062).** Such a fence would make the entries undecodable by v0.27.0,
+  which journals the process id unconditionally and must keep decoding them
+  for a rolling upgrade from it. Instead, the transport refuses to ship an
+  id-bearing `OpenMessageSubscription` to a peer without
+  `subscription-process-id-v1`, or an entry carrying the envelope bit to a peer
+  without `subscription-process-id-envelope-v1`, and the sticky latch keeps
+  requiring the capability after compaction and snapshot install. A
+  pre-#3595 binary therefore never receives an id-bearing entry. Once a member
+  has journaled one, do not roll that member back to a release before v0.27.0:
+  it would drop the process id from its unapplied entries.
