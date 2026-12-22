@@ -664,3 +664,86 @@ fn capped_count_is_exact_below_the_cap_and_flags_above_it() {
         })
         .unwrap();
 }
+
+/// #4111: a sparse filter no index seeks (`state != COMPLETED` over a
+/// growing completed history) stays within the count's VM step budget, and a
+/// spent budget reports a lower bound with `capped`. Below the budget the
+/// count is exact.
+#[test]
+fn capped_count_bounds_vm_steps_while_excluded_history_grows() {
+    use crate::query::step_budget::{STEP_GRANULARITY, steps_for_rows};
+    use crate::query::{count_matching, count_matching_capped, count_matching_capped_steps};
+    let open = vec![Predicate {
+        field: "state".to_owned(),
+        op: Op::Neq,
+        values: vec![Value::Int(state_code(JobState::Completed))],
+    }];
+    let cap = 100;
+    let budget = steps_for_rows(cap);
+    let mut spent = Vec::new();
+    for history in [100, 10_000, 60_000] {
+        let store = ReadStore::open(None).unwrap();
+        store
+            .with_read_conn(|c| {
+                seed_history(c, history)?;
+                let exact = count_matching(c, &JOBS, &open)?;
+                assert_eq!(exact, 5);
+                let (n, capped, steps) = count_matching_capped_steps(c, &JOBS, &open, cap, budget)?;
+                assert!(steps <= budget + STEP_GRANULARITY, "{history}: {steps}");
+                if capped {
+                    assert!(n <= exact, "a capped count is a lower bound");
+                } else {
+                    assert_eq!(n, exact);
+                }
+                if history == 100 {
+                    assert_eq!(count_matching_capped(c, &JOBS, &open, cap)?, (5, false));
+                }
+                if history == 60_000 {
+                    assert!(capped, "the scan must be cut short, not finished");
+                }
+                spent.push(steps);
+                Ok(())
+            })
+            .unwrap();
+    }
+    // The bound holds however much history is excluded.
+    assert!(spent[2] <= budget + STEP_GRANULARITY);
+}
+
+/// #4111: the page read is bounded the same way: a sparse SQL filter that
+/// would examine far more rows than the row budget pays for fails closed.
+#[test]
+fn page_scan_behind_a_sparse_filter_fails_closed_on_the_step_budget() {
+    use crate::query::{ReadModelError, ReadOptions, RowBudget, select_page};
+    let store = ReadStore::open(None).unwrap();
+    store
+        .with_read_conn(|c| {
+            seed_history(c, 60_000)?;
+            let spec = QuerySpec {
+                predicates: vec![Predicate {
+                    field: "state".to_owned(),
+                    op: Op::Neq,
+                    values: vec![Value::Int(state_code(JobState::Completed))],
+                }],
+                limit: 10,
+                ..QuerySpec::default()
+            };
+            let r = select_page(
+                c,
+                &JOBS,
+                &spec,
+                ReadOptions {
+                    budget: RowBudget(100),
+                    explain: false,
+                },
+                |_, _, _| Ok(true),
+                |_, k| Ok(k.to_vec()),
+            );
+            assert!(
+                matches!(r, Err(ReadModelError::RowBudgetExceeded { budget: 100 })),
+                "{r:?}"
+            );
+            Ok(())
+        })
+        .unwrap();
+}
