@@ -524,10 +524,31 @@ pub trait RaftTransport: Send + Sync + 'static {
 /// Feeds an inbound RPC into a local Raft instance and returns its response. The
 /// receiving half of any transport — the falcon server handler will call
 /// this with the partition's hosted Raft once leader routing mounts the groups.
+///
+/// An RPC from another lineage's leader or candidate to a group whose sole
+/// voter is this node is refused before openraft sees it (#4105, see
+/// [`crate::lineage_guard`]).
 pub async fn dispatch(
     raft: &openraft::Raft<RaftConfig>,
     req: RaftRpcRequest,
 ) -> anyhow::Result<RaftRpcResponse> {
+    let sender = match &req {
+        RaftRpcRequest::AppendEntries(r) => r.vote.leader_id().voted_for(),
+        RaftRpcRequest::Vote(r) => r.vote.leader_id().voted_for(),
+        RaftRpcRequest::InstallSnapshot(r) => r.vote.leader_id().voted_for(),
+    };
+    let (me, voters) = {
+        let metrics = raft.metrics();
+        let m = metrics.borrow();
+        let voters: Vec<NodeId> = m.membership_config.membership().voter_ids().collect();
+        (m.id, voters)
+    };
+    if crate::lineage_guard::refuses(me, &voters, sender) {
+        anyhow::bail!(
+            "raft rpc from node {sender:?} refused: node {me} is the sole voter of this \
+             group, so the sender leads another lineage (#4105)"
+        );
+    }
     Ok(match req {
         RaftRpcRequest::AppendEntries(r) => {
             RaftRpcResponse::AppendEntries(raft.append_entries(r).await?)

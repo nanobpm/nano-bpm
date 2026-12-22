@@ -12388,3 +12388,67 @@ impl Drop for DirGuard {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
+
+/// #4105: a superseded lineage's leader must not reach into a fresh
+/// single-voter lineage. A reclaiming owner forms a fresh group (sole voter,
+/// low term) while the failover incumbent still leads the previous lineage
+/// at a higher term and still lists the owner as its learner. Its
+/// AppendEntries carry a log id from a different lineage at an index the
+/// fresh group has already committed: openraft's `has_log_id` then trips
+/// `Some(log_id) <= committed` (a debug assertion that kills the core; in
+/// release it silently accepts the foreign log), and the higher vote alone
+/// would make the fresh leader step down to a node outside its membership.
+/// The transport's receiving half must refuse it before openraft sees it.
+#[tokio::test]
+async fn sole_voter_refuses_append_entries_from_a_superseded_lineage() {
+    use openraft::raft::AppendEntriesRequest;
+    use openraft::{CommittedLeaderId, LogId, Vote};
+
+    let part = RaftPartition::bootstrap_single(
+        0,
+        0,
+        "http://self".into(),
+        DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
+    )
+    .await
+    .expect("bootstrap single-voter raft");
+    part.propose(deploy_command(), 1_000).await.expect("deploy");
+    let before = part.raft.metrics().borrow().clone();
+    assert_eq!(before.current_leader, Some(0));
+    let own_term = before.vote.leader_id().term;
+    let committed = before.last_applied.expect("committed entries").index;
+
+    // The incumbent of the superseded lineage: node 1 at a higher term.
+    let foreign_term = own_term + 5;
+    let req = AppendEntriesRequest {
+        vote: Vote::new_committed(foreign_term, 1),
+        prev_log_id: Some(LogId::new(
+            CommittedLeaderId::new(foreign_term, 1),
+            committed,
+        )),
+        entries: Vec::new(),
+        leader_commit: Some(LogId::new(
+            CommittedLeaderId::new(foreign_term, 1),
+            committed,
+        )),
+    };
+    let res = crate::raft_net::dispatch(
+        &part.raft,
+        crate::raft_net::RaftRpcRequest::AppendEntries(req),
+    )
+    .await;
+    assert!(
+        res.is_err(),
+        "a sole voter refuses another leader's AppendEntries (got {res:?})"
+    );
+
+    // The fresh lineage is untouched: still led by node 0 at its own term,
+    // and it still commits.
+    part.propose(deploy_command(), 2_000)
+        .await
+        .expect("the fresh lineage still commits");
+    let after = part.raft.metrics().borrow().clone();
+    assert_eq!(after.current_leader, Some(0));
+    assert_eq!(after.vote.leader_id().term, own_term);
+    part.raft.shutdown().await.ok();
+}
