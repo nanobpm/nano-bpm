@@ -257,7 +257,9 @@ other value refuses to start). It is separate from
   reconcile, so a leader change or a restart hands it over; once the policy is
   in force it is a no-op. During a mixed-version rolling upgrade the
   rolling-upgrade gate (#3958) refuses the command with a retryable `503`
-  until every peer supports it: start-up waits and retries, it does not fail.
+  until every peer supports it (the guarded form also needs every peer to
+  advertise `authz-enforcement-policy-guard-v1`): start-up waits and retries,
+  it does not fail.
 - **It cannot be undone.** The policy only rolls forward. Setting `false` on a
   cluster that already enforces logs an error saying the policy cannot be
   switched off, and enforcement stays on.
@@ -266,7 +268,11 @@ other value refuses to start). It is separate from
   role it is a member of, a group or a mapping rule, as the built-in `admin`
   role grants): the node logs an error and re-checks, so enforcement switches
   on as soon as an administrator exists. A single-user deployment stays
-  possible: make that one user the administrator.
+  possible: make that one user the administrator. The engine itself
+  re-checks this when it applies the guarded command (#4091), on the state it
+  applies it to, so an administrator revoked between the node's check and the
+  command cannot leave enforcement on with nobody to administer it: the
+  command is rejected and the node keeps re-checking.
 - Tenant checks are not switched on: command checks supply no target tenant
   yet.
 

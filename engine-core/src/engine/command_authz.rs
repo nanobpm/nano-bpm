@@ -617,7 +617,9 @@ fn identity_requirement(command: &IdentityCommand) -> CommandRequirement {
             };
             identity(resource_type, P::Update, &m.target_id)
         }
-        I::Initialize(_) | I::SetEnforcementPolicy(_) => CommandRequirement::None,
+        I::Initialize(_) | I::SetEnforcementPolicy(_) | I::SetEnforcementPolicyGuarded { .. } => {
+            CommandRequirement::None
+        }
     }
 }
 

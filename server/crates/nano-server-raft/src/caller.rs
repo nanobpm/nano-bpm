@@ -44,6 +44,11 @@ impl TokenClaimAllowList {
         Self(names.into_iter().collect())
     }
 
+    /// The forwarded claim names.
+    pub fn names(&self) -> &[String] {
+        &self.0
+    }
+
     /// Whether the claim `name` is forwarded to the engine.
     pub fn forwards(&self, name: &str) -> bool {
         self.0.iter().any(|n| n == name)
