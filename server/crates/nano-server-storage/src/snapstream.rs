@@ -410,8 +410,10 @@ fn sync_rename_dir(path: &Path) -> std::io::Result<()> {
 /// published a recovery floor (`checkpoint_base`) that only this snapshot
 /// satisfies, so deleting it could leave a normal restart with no usable
 /// checkpoint. The content is complete and fsynced; only the directory entry's
-/// durability is uncertain, which a crash resolves to the pre-rename state
-/// anyway. The error still propagates, so the caller skips compaction and
+/// durability is uncertain: after a crash `path` may hold either the
+/// pre-rename state or this replacement, so recovery must not assume a
+/// rollback. A previous checkpoint at `path` is not preserved separately
+/// (tracked in #4065). The error still propagates, so the caller skips compaction and
 /// pointer publication; a later successful write's own cleanup reaps the file.
 fn promote_snapshot_with(
     tmp: &Path,

@@ -12111,6 +12111,7 @@ async fn install_refuses_when_the_received_path_is_swapped_before_promotion() {
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .map(|s| s.path().to_path_buf());
+    let ptr_before = std::fs::read(dir.join("current-snapshot.json")).ok();
     std::fs::remove_file(&received_path).expect("unlink received path");
     std::fs::write(&received_path, b"an impostor body").expect("swap in impostor");
 
@@ -12129,6 +12130,11 @@ async fn install_refuses_when_the_received_path_is_swapped_before_promotion() {
         .as_ref()
         .map(|s| s.path().to_path_buf());
     assert_eq!(published_before, published_after, "nothing was published");
+    assert_eq!(
+        ptr_before,
+        std::fs::read(dir.join("current-snapshot.json")).ok(),
+        "the on-disk pointer is unchanged"
+    );
     let installed = std::fs::read_dir(&dir)
         .expect("read snapshot dir")
         .flatten()
