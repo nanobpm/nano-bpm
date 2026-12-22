@@ -4281,6 +4281,12 @@ pub(crate) fn strict_admits_on(
     text: &str,
     frame: &ClientFrame,
 ) -> bool {
+    // Strict off (the default) or policy in force: admit without re-parsing
+    // the frame text, so the hot forwarding path pays no second parse.
+    let status = &server.engine_enforcement;
+    if !status.strict() || status.effective() {
+        return true;
+    }
     let operator =
         matches!(channel, Channel::Cluster) && nano_falcon_protocol::decode_frame_operator(text);
     operator || strict_admits(server, frame)
@@ -5426,6 +5432,24 @@ mod registry_tests {
             rx.try_recv().is_err(),
             "the intra-cluster peer wire is never reconciled or rejected"
         );
+    }
+
+    /// #4092 review: with strict mode off the gate admits a cluster frame
+    /// before reading its text, so a forwarded frame is never parsed twice.
+    #[test]
+    fn strict_off_admits_a_cluster_frame_without_parsing_it() {
+        let server = crate::ServerImpl::default();
+        assert!(!server.engine_enforcement.strict());
+        let cancel: ClientFrame = serde_json::from_value(serde_json::json!({
+            "type": "cancelInstance", "corr": 1, "instanceKey": "1"
+        }))
+        .expect("a cancel frame");
+        assert!(strict_admits_on(
+            &server,
+            Channel::Cluster,
+            "not json {",
+            &cancel
+        ));
     }
 
     /// Review on #2841: a halted dispatcher sweep counts a withheld create only
