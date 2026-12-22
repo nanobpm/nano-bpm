@@ -18022,11 +18022,7 @@ impl ServerImpl {
                 ))
             }
             ForwardCreateOutcome::Error(status, detail) => {
-                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                    "Peer error",
-                    status,
-                    detail,
-                ))
+                create_failure("Peer error", status, detail)
             }
         }
     }
@@ -18088,6 +18084,9 @@ impl ServerImpl {
             // A business-ID uniqueness conflict is deterministic: preserve the
             // 409 end to end, never collapse it into a 500 (#1981 review).
             Ok(r) if r.status == 409 => ForwardCreateOutcome::Conflict409(peer_detail(&r)),
+            // An engine authorization rejection is deterministic: keep its 403
+            // (#3954), never collapse it into a 500.
+            Ok(r) if r.status == 403 => ForwardCreateOutcome::Error(403, peer_detail(&r)),
             // The peer self-protected and shed this create back for rerouting
             // (ADR 0014): a 503 tagged with the placement-shed marker.
             Ok(r) if r.status == 503 => {
@@ -18270,13 +18269,7 @@ impl ServerImpl {
                     )));
                 }
                 ForwardCreateOutcome::Error(status, detail) => {
-                    return Some(
-                        Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                            "Peer error",
-                            status,
-                            detail,
-                        )),
-                    );
+                    return Some(create_failure("Peer error", status, detail));
                 }
                 // Rerouteable: the owner shed (saturated) or was unreachable.
                 ForwardCreateOutcome::Shed(_) | ForwardCreateOutcome::Unreachable(_) => {
@@ -18393,6 +18386,10 @@ impl ServerImpl {
                         ProblemKind::InvalidArgument,
                         peer_detail(&r),
                     ));
+                }
+                // Deterministic authorization rejection (#3954): do not retry.
+                Ok(r) if r.status == 403 => {
+                    return create_failure("Peer error", 403, peer_detail(&r));
                 }
                 Ok(r) if r.status == 409 => {
                     return Resp::Status409_TheProcessInstanceCreationWasRejectedDueToABusinessIDUniquenessConflict(
@@ -34191,9 +34188,7 @@ impl ServerImpl {
                     ));
                 }
                 Err((status, message)) => {
-                    return Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                        problem("Internal error", status, message),
-                    );
+                    return create_failure("Internal error", status, message);
                 }
             };
 
@@ -40028,6 +40023,25 @@ fn peer_detail(res: &crate::peer::PeerResult) -> String {
 /// recognises it to distinguish a rerouteable placement shed from an ordinary
 /// 503, and reroutes the create to another owner instead of failing the client.
 const PLACEMENT_SHED_MARKER: &str = "PLACEMENT_SHED:";
+
+/// The create response for a terminal create failure with `status`: an engine
+/// authorization rejection (`403`, from a local Raft apply or a peer) keeps
+/// the engine's `FORBIDDEN` problem, which [`engine_forbidden`] answers with
+/// 403 (#3954); anything else is a `500` titled `title`. Every create failure
+/// arm goes through here, so none can drop the 403 again.
+fn create_failure(
+    title: &str,
+    status: u16,
+    detail: String,
+) -> apis::process_instance::CreateProcessInstanceResponse {
+    use apis::process_instance::CreateProcessInstanceResponse as Resp;
+    let body = if status == ProblemKind::Forbidden.status() {
+        rejection(ProblemKind::Forbidden, detail)
+    } else {
+        problem(title, status, detail)
+    };
+    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(body)
+}
 
 /// Classification of a forwarded-create attempt (ADR 0014). Lets the ingress
 /// reroute loop distinguish a rerouteable **placement shed** / unreachable owner

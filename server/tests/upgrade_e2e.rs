@@ -2692,10 +2692,10 @@ fn assert_enforcing_everywhere(c: &mut Cluster, phase: &str, writes: &mut usize)
 ///    partition-0 reconcile has already turned the policy on;
 /// 2. **fully upgraded** — the policy is on: through every member an
 ///    authorized write commits and an unauthorized one is rejected with 403;
-/// 3. **rollback of one member** — a member restarted on the old release over
-///    the enforcing data rejoins without divergence and still enforces: the
-///    old release knows the replicated policy, so the rollback does not open
-///    the cluster.
+/// 3. **rollback refusal** — a member restarted on the old release refuses
+///    the enforcing data (it carries a committed cluster version the old
+///    release does not support), so a rollback cannot serve the partitions
+///    without the policy; the member then rejoins on HEAD and enforces.
 ///
 /// Case 2 of #3954 (an enforcing cluster rolled from an old release that
 /// itself enforces) needs a release that ships the setting.
@@ -2717,8 +2717,8 @@ fn engine_enforcement_turns_on_across_a_real_rolling_upgrade() {
     );
     assert!(
         binary_carries_feature(&old, "authz-enforcement-policy-v3"),
-        "harness precondition: the old binary predates the replicated enforcement policy, \
-         so a member rolled back onto enforcing data could not apply it"
+        "harness precondition: the old binary predates the replicated enforcement policy \
+         (authz-enforcement-policy-v3); this scenario covers the release after it"
     );
     let mut c = Cluster::new("engine-enforcement");
     c.env.push((ENFORCEMENT_ENV, "true"));
@@ -2780,35 +2780,41 @@ fn engine_enforcement_turns_on_across_a_real_rolling_upgrade() {
     }
 
     // ---- Phase 2: fully upgraded; the reconcile has turned the policy on.
-    wait_for(
-        "the partition-0 reconcile to turn engine enforcement on",
-        Duration::from_secs(120),
-        || {
-            post(
-                &c,
-                0,
-                "/v2/process-instances",
-                &format!(r#"{{"processDefinitionId":"{ENFORCEMENT_PROBE}"}}"#),
-            )
-            .is_some_and(|(s, _)| s == 403)
-        },
-        &c,
-    );
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let last = post(
+            &c,
+            0,
+            "/v2/process-instances",
+            &format!(r#"{{"processDefinitionId":"{ENFORCEMENT_PROBE}"}}"#),
+        );
+        if last.as_ref().is_some_and(|(s, _)| *s == 403) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "engine enforcement never rejected an ungranted create; last answer {last:?}\n{}",
+            tail(&c.all_logs())
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
     let mut writes = 0;
     assert_enforcing_everywhere(&mut c, "after the rolling upgrade", &mut writes);
     assert_visible_everywhere(&mut c, &keys);
     c.assert_no_divergence("after enforcement turned on");
 
-    // ---- Phase 3: one member rolled back onto the enforcing data.
+    // ---- Phase 3: rollback refusal. The old release cannot host the
+    // enforcing data; the member rejoins on HEAD and enforces.
     c.kill(2);
     c.start(2, Bin::Old);
+    await_rollback_refusal(&mut c, 2, "enforcing post-upgrade data");
+    c.start(2, Bin::New);
     wait_ready(&c, 2);
     wait_all_partitions_led(&c);
     keys.extend(create_instances(&c, 2, 2));
     assert_visible_everywhere(&mut c, &keys);
-    assert_enforcing_everywhere(&mut c, "after rolling node 2 back", &mut writes);
-    c.kill(2);
-    c.assert_no_divergence("after the rollback");
+    assert_enforcing_everywhere(&mut c, "after node 2 rejoined on HEAD", &mut writes);
+    c.assert_no_divergence("after the rollback attempt");
 }
 
 /// #2691 defect class: the latch precondition must recognise a binary that
