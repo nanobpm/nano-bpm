@@ -360,6 +360,15 @@ pub fn install_token_claims(names: Vec<String>) -> bool {
 
 /// Whether the token claim `name` is forwarded to the engine
 /// (`[security.caller-claims] token-claims`; none before installation).
+/// The token claims forwarded to the engine, carried by the guarded
+/// enforcement-policy command (#4091) so every replica decides alike.
+pub fn forwarded_token_claims() -> Vec<String> {
+    TOKEN_CLAIMS
+        .get()
+        .map(|a| a.names().to_vec())
+        .unwrap_or_default()
+}
+
 pub fn token_claim_forwarded(name: &str) -> bool {
     TOKEN_CLAIMS.get().is_some_and(|a| a.forwards(name))
 }

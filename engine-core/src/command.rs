@@ -1721,7 +1721,9 @@ impl Command {
     pub fn carries_enforcement_policy(&self) -> bool {
         match self {
             Command::Identity {
-                command: crate::identity::IdentityCommand::SetEnforcementPolicy(_),
+                command:
+                    crate::identity::IdentityCommand::SetEnforcementPolicy(_)
+                    | crate::identity::IdentityCommand::SetEnforcementPolicyGuarded { .. },
                 ..
             } => true,
             Command::InstallDeployment { events, .. } => {

@@ -32,6 +32,13 @@ pub(crate) fn decide(current: PolicyFlags, requested: PolicyFlags) -> PolicyTran
     }
 }
 
+/// The lock-out guard (#4091): a guarded policy change that turns
+/// authorization checks on is refused when no principal could administer
+/// authorizations afterwards. Total: no state, no allocation, no panic.
+pub(crate) fn guard_refuses(enables_authorizations: bool, has_administrator: bool) -> bool {
+    enables_authorizations && !has_administrator
+}
+
 #[cfg(kani)]
 mod kani_harness {
     use super::*;
@@ -54,5 +61,17 @@ mod kani_harness {
         kani::cover!(out == PolicyTransition::Downgrade);
         kani::cover!(out == PolicyTransition::Unchanged);
         kani::cover!(out == PolicyTransition::Forward);
+    }
+
+    /// #4091: the guard refuses exactly an enabling change with no
+    /// administrator.
+    #[kani::proof]
+    fn policy_guard_refuses_only_lockout() {
+        let enables: bool = kani::any();
+        let has_admin: bool = kani::any();
+        let refused = guard_refuses(enables, has_admin);
+        assert!(refused == (enables && !has_admin));
+        kani::cover!(refused);
+        kani::cover!(!refused);
     }
 }
