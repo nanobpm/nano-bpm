@@ -7683,6 +7683,21 @@ const LEADER_DURABLE_PROMOTE_HOLDDOWN_TICKS: u32 = 2;
 /// default 1000ms) with margin for a starved runtime.
 const LEADER_DURABLE_PROMOTE_LEADERSHIP_WAIT_MS: u64 = 3000;
 
+/// Budget for `promote_partition` to snapshot the seeded engine and purge the
+/// fresh lineage's log up to it (#3689), before it adds learners.
+const LEADER_DURABLE_PROMOTE_SNAPSHOT_WAIT_MS: u64 = 5000;
+
+/// Learner-admission gate for a promoted lineage (#3689): admit only once the
+/// log has been purged up to a seed snapshot (`purged`), or the compaction
+/// attempted just now succeeded. An attempt that failed or timed out, or no
+/// attempt at all on an unpurged log, fails closed.
+fn seed_snapshot_admits_learners(purged: bool, compaction_ok: Option<bool>) -> bool {
+    purged || compaction_ok == Some(true)
+}
+
+#[cfg(test)]
+mod seed_snapshot_gate_tests;
+
 /// Upper bound on the engine-liveness probe a partition rebuild runs before
 /// reusing the predecessor's engine handle (#1473). A healthy actor answers a
 /// fence check in microseconds; the bound only trips when the actor is wedged
@@ -27810,6 +27825,11 @@ impl ServerImpl {
         tracing::info!(
             "leader-durable: node {me} promoted itself leader of partition {p} (epoch {epoch})"
         );
+        // Seed snapshot (#3689): try it now so the first learner adds below are
+        // fast; `add_learner_through_stepdown` re-checks and gates every
+        // admission on it, so a timed-out attempt here defers learners to the
+        // recovery tick instead of admitting them onto a replay-only log.
+        self.ensure_promotion_seed_snapshot(&part, p).await;
 
         // Announce so peers rejoin as learners and any stale leader steps down,
         // then ship the fresh lineage to the surviving replicas — but through a
@@ -27839,6 +27859,32 @@ impl ServerImpl {
         }
     }
 
+    /// Ensures the lineage `part` leads has published a snapshot of its seeded
+    /// engine and purged its log up to it (#3689), attempting the compaction
+    /// (bounded) when it has not. Returns whether learners may be admitted.
+    async fn ensure_promotion_seed_snapshot(
+        &self,
+        part: &crate::raft::RaftPartition,
+        p: u64,
+    ) -> bool {
+        let purged = part.raft.metrics().borrow().purged.is_some();
+        let compaction = if purged {
+            None
+        } else {
+            Some(
+                part.compact_to_applied(LEADER_DURABLE_PROMOTE_SNAPSHOT_WAIT_MS)
+                    .await,
+            )
+        };
+        if let Some(Err(e)) = &compaction {
+            tracing::warn!(
+                "leader-durable: partition {p} has not snapshotted its seeded engine ({e}); \
+                 deferring learner admission to the recovery tick (#3689)"
+            );
+        }
+        seed_snapshot_admits_learners(purged, compaction.as_ref().map(|r| r.is_ok()))
+    }
+
     /// Adds node `n` as a learner of the fresh lineage of partition `p` (which
     /// this node leads at promotion `epoch`) through the STEP-DOWN BARRIER
     /// (issue #228): a synchronous promote first tears down `n`'s prior-epoch
@@ -27854,6 +27900,13 @@ impl ServerImpl {
         topology: &cluster::Topology,
         my_addr: &str,
     ) {
+        // Fail closed (#3689): never admit a member to a lineage whose log
+        // still replays from the fresh start, or a receiver that missed a prior
+        // lineage reports caught up over a stale state. Deferred members are
+        // retried by the recovery tick, which re-attempts the compaction.
+        if !self.ensure_promotion_seed_snapshot(part, p).await {
+            return;
+        }
         let me = topology.node_id as u64;
         let addr = topology.peer_addr(n).unwrap_or("").to_string();
         let stepped_down = match self.peers.link(n).await {
@@ -28105,6 +28158,15 @@ impl ServerImpl {
             return Err((false, format!("no raft group for partition {partition}")));
         };
         let node = openraft::BasicNode::new(requester_addr);
+        // Fail closed (#3689): the returning owner must install a seed
+        // snapshot, never replay a promoted lineage's fresh log over its stale
+        // state. Abort before any membership change (so not joint-suspected).
+        if !self.ensure_promotion_seed_snapshot(&part, partition).await {
+            return Err((
+                false,
+                "seed snapshot not published; deferring handoff (#3689)".to_string(),
+            ));
+        }
         // Set up replication to the returning owner (non-blocking).
         if let Err(e) = part.add_learner(requester_node, node).await {
             return Err((false, format!("add_learner: {e}")));
@@ -28875,6 +28937,9 @@ impl ServerImpl {
                     .peer_addr(leader_node as u32)
                     .map(str::to_string)
                 && let Some(part) = self.raft.get(p)
+                // Fail closed (#3689): same seed-snapshot gate as every other
+                // admission to a promoted lineage.
+                && self.ensure_promotion_seed_snapshot(&part, p).await
             {
                 part.add_learner(leader_node, openraft::BasicNode::new(addr))
                     .await
