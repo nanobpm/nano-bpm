@@ -408,7 +408,10 @@ fn signal_broadcast_reply_maps_a_definite_rejection_to_rejected() {
         }
         .reply()
     };
-    assert_eq!(o(None, false, rej.clone()), R::Rejected("too deep".into()));
+    assert_eq!(
+        o(None, false, rej.clone()),
+        R::Rejected(400, "too deep".into())
+    );
     assert_eq!(o(None, true, rej.clone()), R::Unknown);
     assert_eq!(o(Some(3), false, rej), R::Delivered(3));
 }
