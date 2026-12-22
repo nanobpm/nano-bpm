@@ -13691,6 +13691,14 @@ fn project_event(
                     "DELETE FROM staged_signal_output WHERE subscription = ?1 AND signal = ?2",
                     params![*subscription_key as i64, *signal_key as i64],
                 )?;
+                // The adopted snapshot buffer is gone with the attempt: a
+                // same-key restart stages afresh from chunk 0, so the replay
+                // floor no longer applies. The position fence still rejects
+                // replays of the cleared attempt's chunks.
+                tx.cexecute(
+                    "UPDATE staged_signal_generation SET floor = 0 WHERE subscription = ?1",
+                    params![*subscription_key as i64],
+                )?;
             }
         }
         // A leading record fragment (#2420) projects nothing: the record it
@@ -39923,6 +39931,78 @@ mod staged_signal_output_tests {
                 .map(|v| v.value)
         };
         assert_eq!(value(&store), value(&baseline));
+    }
+
+    /// Review finding (reseed -> clear -> same-key restart): a reseed adopts
+    /// a partial staging with a nonzero replay floor. A fresh clear of that
+    /// generation starts a new attempt under the same key from chunk 0, so
+    /// the clear must reset the floor or the restarted chunks are dropped
+    /// (#3611).
+    #[test]
+    fn a_clear_after_a_reseed_lets_a_same_key_restart_stage_from_zero() {
+        use nanobpmn_engine_core::staged_output;
+
+        use super::read_surface_tests::replay_at;
+        let broadcast = Command::BroadcastSignal {
+            signal_name: "go".into(),
+            variables: BTreeMap::new(),
+            signal_key: None,
+        };
+        let (mut engine, log, ik) = setup(100_000);
+        let mut staged = engine.apply_command(broadcast).unwrap();
+        let key = engine.pending_fanout_keys()[0];
+        staged.extend(
+            engine
+                .apply_command(Command::ContinueFanout { key })
+                .unwrap(),
+        );
+        let (sub, own) = staged
+            .iter()
+            .find_map(|e| match e {
+                Event::SignalOutputStaged {
+                    subscription_key,
+                    signal_key,
+                    ..
+                } => Some((*subscription_key, *signal_key)),
+                _ => None,
+            })
+            .unwrap();
+        let store = ReadStore::open(None).unwrap();
+        store.export(&log.iter().collect::<Vec<_>>()).unwrap();
+        store.seed_from_engine_state(engine.state()).unwrap();
+        let tokens = staged_output::encode(
+            &[Event::VariablesUpdated {
+                instance_key: ik,
+                variables: BTreeMap::from([("x".to_owned(), Value::Int(3))]),
+            }],
+            64,
+        )
+        .unwrap();
+        let restart = [
+            Event::SignalOutputStagingCleared {
+                instance_key: ik,
+                subscription_key: sub,
+                signal_key: own,
+            },
+            Event::SignalOutputStaged {
+                instance_key: ik,
+                subscription_key: sub,
+                signal_key: own,
+                seq: 0,
+                now_ms: 0,
+                rng_state: 0,
+                tokens,
+            },
+            Event::SignalOutputCommitted {
+                instance_key: ik,
+                subscription_key: sub,
+                signal_key: own,
+            },
+        ];
+        for (i, e) in restart.iter().enumerate() {
+            replay_at(&store, e, 1_000 + i as u64, 0);
+        }
+        assert_eq!(names(&store, ik), ["blob", "x"]);
     }
 
     /// Review finding (snapshot position fence): a reseed adopts partially
