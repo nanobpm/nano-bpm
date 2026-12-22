@@ -12553,3 +12553,25 @@ impl Drop for DirGuard {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
+
+/// #3590: a held member refuses every proposal with the retryable
+/// `ProposeError::Leader` (nothing reaches the log), and accepts again
+/// once released.
+#[tokio::test]
+async fn held_proposals_are_refused_until_released() {
+    let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+    let part = RaftPartition::bootstrap_single(0, 0, "http://self".into(), engine.clone())
+        .await
+        .expect("bootstrap single-voter raft");
+    part.hold_proposals();
+    let before = part.raft.metrics().borrow().last_log_index;
+    assert!(matches!(
+        part.propose_result(wait_process_command(), 1).await,
+        Err(ProposeError::Leader)
+    ));
+    assert_eq!(part.raft.metrics().borrow().last_log_index, before);
+    part.release_proposals();
+    part.propose(wait_process_command(), 2)
+        .await
+        .expect("released member accepts proposals");
+}

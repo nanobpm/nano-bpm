@@ -349,3 +349,63 @@ fn spec_scenarios() {
     stale.role[idx(3)] = Role::Follower; // rebuild_as_receiver / fencing
     assert!(leader_owns_fence(&stale));
 }
+
+/// #3590: a STALE observer's recovery epoch at a generation above what it
+/// saw beats every lineage a returning voter can hold within a stride of
+/// overtakes past what the observer saw, whatever the voter's node id.
+#[test]
+fn recovery_epoch_supersedes_a_stale_observers_missed_promotions() {
+    for seen in [0u64, 1, 7, 1_000] {
+        let rec = super::recovery_epoch(1, seen).expect("generation 1 is above epoch < 2^32");
+        for missed in [0u64, 1, 2, 100, 10_000] {
+            let voter_epoch = seen + missed;
+            for voter in [0u64, 1, 2, NO_LEADER] {
+                assert!(wins(voter_epoch, voter, rec, u64::from(u32::MAX)));
+            }
+        }
+    }
+}
+
+/// #3590 review: two observers that both last saw epoch 0 and are given
+/// DIFFERENT generations claim different epochs, so the later recovery fences
+/// the earlier one whatever the node ids (no node-id tie to lose).
+#[test]
+fn distinct_recovery_generations_never_tie() {
+    let first = super::recovery_epoch(1, 0).expect("g1");
+    let second = super::recovery_epoch(2, 0).expect("g2");
+    assert_ne!(first, second);
+    // Observer 4 (the later recovery) outranks observer 3 although 3 has the
+    // lower node id.
+    assert!(wins(first, 3, second, 4));
+    assert!(!wins(second, 4, first, 3));
+}
+
+/// #3590 review: the generation is operator-supplied and fails closed when
+/// it is 0, overflows, or does not supersede the epoch already seen, naming
+/// the minimum generation to choose.
+#[test]
+fn recovery_generation_fails_closed() {
+    use super::RecoveryGenerationError as E;
+    assert_eq!(super::recovery_epoch(0, 0), Err(E::Zero));
+    let max = u64::MAX / super::RECOVERY_EPOCH_STRIDE;
+    assert!(super::recovery_epoch(max, 0).is_ok());
+    assert_eq!(super::recovery_epoch(max + 1, 0), Err(E::TooLarge { max }));
+    assert_eq!(super::recovery_epoch(u64::MAX, 0), Err(E::TooLarge { max }));
+    let seen = super::recovery_epoch(3, 0).expect("g3");
+    for g in [1u64, 2, 3] {
+        assert_eq!(
+            super::recovery_epoch(g, seen),
+            Err(E::NotAbove {
+                seen_epoch: seen,
+                min: 4
+            })
+        );
+    }
+    assert!(super::recovery_epoch(4, seen).is_ok_and(|e| e > seen));
+    let msg = E::NotAbove {
+        seen_epoch: seen,
+        min: 4,
+    }
+    .to_string();
+    assert!(msg.contains("at least 4"), "{msg}");
+}
