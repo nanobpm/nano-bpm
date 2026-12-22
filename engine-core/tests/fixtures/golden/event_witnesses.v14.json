@@ -503,56 +503,6 @@
     }
   },
   {
-    "SignalOutputStaged": {
-      "instance_key": 41,
-      "now_ms": 1700000000000,
-      "rng_state": 7,
-      "seq": 0,
-      "signal_key": 40,
-      "subscription_key": 46,
-      "tokens": [
-        {
-          "Record": {
-            "instance_key": 41,
-            "scope_key": 42
-          }
-        },
-        {
-          "Str": "res"
-        },
-        {
-          "StrMore": "ult"
-        },
-        "MapStart",
-        {
-          "Str": "copy0"
-        },
-        "ListStart",
-        {
-          "Scalar": {
-            "Int": 1
-          }
-        },
-        "End",
-        "End"
-      ]
-    }
-  },
-  {
-    "SignalOutputCommitted": {
-      "instance_key": 41,
-      "signal_key": 40,
-      "subscription_key": 46
-    }
-  },
-  {
-    "SignalOutputStagingCleared": {
-      "instance_key": 41,
-      "signal_key": 40,
-      "subscription_key": 46
-    }
-  },
-  {
     "FanoutTeardownForced": {
       "key": 41,
       "partition": 0
