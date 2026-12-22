@@ -390,6 +390,21 @@ pub enum IdentityCommand {
     /// `CLUSTER_VERSION` that introduced it, so an older binary refuses the
     /// log instead of deciding without the policy.
     SetEnforcementPolicy(authz::AuthorizationPolicy),
+    /// [`Self::SetEnforcementPolicy`] with the lock-out guard (#4091): when
+    /// it would turn authorization checks on, the engine first checks, on
+    /// the state it applies the change to, that some principal could still
+    /// administer authorizations
+    /// ([`admin_access::has_reachable_administrator`], counting a mapping
+    /// rule only when its claim is in `forwarded_claims`). Without one it is
+    /// rejected (`INVALID_STATE`) and the policy is left as it was, so a
+    /// concurrent revocation of the last administrator can never enable an
+    /// enforcement nobody can administer. The forwarded claims travel in the
+    /// command so every replica decides the same.
+    SetEnforcementPolicyGuarded {
+        policy: authz::AuthorizationPolicy,
+        /// The token claims the gateway forwards to the engine.
+        forwarded_claims: Vec<String>,
+    },
 }
 
 impl IdentityCommand {
@@ -418,6 +433,9 @@ impl IdentityCommand {
             IdentityCommand::RemoveMember(_) => "remove_member",
             IdentityCommand::Initialize(_) => "initialize_identity",
             IdentityCommand::SetEnforcementPolicy(_) => "set_enforcement_policy",
+            IdentityCommand::SetEnforcementPolicyGuarded { .. } => {
+                "set_enforcement_policy_guarded"
+            }
         }
     }
 
@@ -449,7 +467,8 @@ impl IdentityCommand {
             }
             IdentityCommand::DeleteAuthorization { .. }
             | IdentityCommand::Initialize(_)
-            | IdentityCommand::SetEnforcementPolicy(_) => Vec::new(),
+            | IdentityCommand::SetEnforcementPolicy(_)
+            | IdentityCommand::SetEnforcementPolicyGuarded { .. } => Vec::new(),
             IdentityCommand::AddMember(m) | IdentityCommand::RemoveMember(m) => {
                 vec![m.target.noun(), &m.target_id, &m.entity_id]
             }
