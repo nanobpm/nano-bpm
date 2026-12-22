@@ -64,9 +64,11 @@ calling `deployDecision`), so a `businessRuleTask` carrying a
 `zeebe:calledDecision` can resolve its decision. `evaluateDecision(decisionId,
 variablesJson)` evaluates a deployed decision standalone.
 
-To deploy the same BPMN into many engines without re-parsing it, parse it once
-with `ParsedDefinitions.parse(xml)` and pass the handle to
-`engine.deployParsed(handle)` on each engine. Parses are also memoised by
+To deploy the same BPMN or DMN into many engines without re-parsing it, parse
+it once with `ParsedDefinitions.parse(xml)` and pass the handle to
+`engine.deployParsed(handle)` on each engine; it returns the same JSON as
+`deploy` of that document. `handle.processIds()` / `handle.decisionIds()` list
+what the document defines. Parses are also memoised by
 content hash, so parsing identical XML again reuses the cached parse
 (`ParsedDefinitions.clearCache()` drops it).
 
