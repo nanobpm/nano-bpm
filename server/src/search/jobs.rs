@@ -25,6 +25,7 @@
 //! fallback: the matching rows, at most [`FALLBACK_MAX_ROWS`], are sorted and
 //! paged in memory with the shared `nano-search` pipeline.
 
+use nanobpmn_engine_core::identity::read_scope::ReadScope;
 use nanobpmn_read_model::query::resources::jobs::{JOBS, job_on, jobs_on, state_code};
 use nanobpmn_read_model::query::rusqlite::Connection;
 use nanobpmn_read_model::query::{
@@ -37,7 +38,6 @@ use nanobpmn_read_model::query::{
     reason = "handlers moved verbatim from main.rs share its imports"
 )]
 use crate::*;
-use nanobpmn_engine_core::identity::read_scope::ReadScope;
 
 /// Rows one job search may read in phase 1 (candidates scanned, residual
 /// included). Above the nwf-scale jobs table, so no request the loader path
@@ -204,7 +204,10 @@ fn state_values(name: &str) -> Vec<Value> {
 /// (#2704), as an exact `IN` predicate, so the restriction runs inside the
 /// query and the total counts only visible jobs. `None` when no process is
 /// visible (no job can match).
-pub(crate) fn visible_pushdown(mut pushdown: JobPushdown, visible: &ReadScope) -> Option<JobPushdown> {
+pub(crate) fn visible_pushdown(
+    mut pushdown: JobPushdown,
+    visible: &ReadScope,
+) -> Option<JobPushdown> {
     let ReadScope::Only(ids) = visible else {
         return Some(pushdown);
     };

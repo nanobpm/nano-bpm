@@ -14,13 +14,10 @@
 use std::collections::BTreeSet;
 
 use super::authz::{
-    AuthorizationPolicy, CommandCaller, PROP_ASSIGNEE, PROP_CANDIDATE_GROUPS, PROP_CANDIDATE_USERS,
-    RequiredAuthorization, ResolvedCaller, check, resolve_caller,
+    check, resolve_caller, AuthorizationPolicy, CommandCaller, RequiredAuthorization,
+    ResolvedCaller, PROP_ASSIGNEE, PROP_CANDIDATE_GROUPS, PROP_CANDIDATE_USERS,
 };
-use super::{
-    AuthorizationResourceType, IdentityState, OwnerType, PermissionType,
-    ResourceMatcher,
-};
+use super::{AuthorizationResourceType, IdentityState, OwnerType, PermissionType, ResourceMatcher};
 use crate::caller::CallerClaims;
 
 /// The ids of one resource type a caller may read.
@@ -117,7 +114,15 @@ pub fn read_scope(
             let wildcard = RequiredAuthorization::any(rt, permission);
             // The wildcard decision is the command check itself, so the two
             // cannot drift.
-            if check(state, policy, CommandCaller::Client(caller), &wildcard, None).is_ok() {
+            if check(
+                state,
+                policy,
+                CommandCaller::Client(caller),
+                &wildcard,
+                None,
+            )
+            .is_ok()
+            {
                 ReadScope::All
             } else {
                 ReadScope::Only(granted_ids(state, &resolved, rt, permission))

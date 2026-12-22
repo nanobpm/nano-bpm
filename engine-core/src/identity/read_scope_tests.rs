@@ -4,7 +4,8 @@
 use super::*;
 use crate::identity::authz::AuthorizationPolicy;
 use crate::identity::{
-    AuthorizationSpec, EntityType, IdentityCommand, IdentityInitialization, Membership, MembershipTarget,
+    AuthorizationSpec, EntityType, IdentityCommand, IdentityInitialization, Membership,
+    MembershipTarget,
 };
 
 const ENABLED: AuthorizationPolicy = AuthorizationPolicy {
@@ -72,7 +73,10 @@ fn skip_logic_sees_everything() {
         authorized_anonymous_user: true,
         ..CallerClaims::default()
     };
-    assert_eq!(read_scope(&s, &ENABLED, Some(&anon), PD, RPI), ReadScope::All);
+    assert_eq!(
+        read_scope(&s, &ENABLED, Some(&anon), PD, RPI),
+        ReadScope::All
+    );
     assert_eq!(
         read_scope(&s, &ENABLED, Some(&CallerClaims::default()), PD, RPI),
         ReadScope::none()
@@ -82,9 +86,30 @@ fn skip_logic_sees_everything() {
 #[test]
 fn wildcard_specific_and_no_grant() {
     let mut s = initialized();
-    grant(&mut s, OwnerType::User, "wild", PD, ResourceMatcher::Any, RPI);
-    grant(&mut s, OwnerType::User, "some", PD, ResourceMatcher::Id("a".into()), RPI);
-    grant(&mut s, OwnerType::User, "some", PD, ResourceMatcher::Id("b".into()), RPI);
+    grant(
+        &mut s,
+        OwnerType::User,
+        "wild",
+        PD,
+        ResourceMatcher::Any,
+        RPI,
+    );
+    grant(
+        &mut s,
+        OwnerType::User,
+        "some",
+        PD,
+        ResourceMatcher::Id("a".into()),
+        RPI,
+    );
+    grant(
+        &mut s,
+        OwnerType::User,
+        "some",
+        PD,
+        ResourceMatcher::Id("b".into()),
+        RPI,
+    );
     // Another permission on another id is not a read grant.
     grant(
         &mut s,
@@ -121,7 +146,14 @@ fn grants_through_groups_and_roles_count() {
             entity_id: "bob".into(),
         }),
     );
-    grant(&mut s, OwnerType::Group, "g", PD, ResourceMatcher::Id("p".into()), RPI);
+    grant(
+        &mut s,
+        OwnerType::Group,
+        "g",
+        PD,
+        ResourceMatcher::Id("p".into()),
+        RPI,
+    );
     assert_eq!(
         read_scope(&s, &ENABLED, Some(&CallerClaims::user("bob")), PD, RPI),
         ids(&["p"])
@@ -133,10 +165,38 @@ fn user_tasks_by_process_key_and_property() {
     let mut s = initialized();
     let ut = AuthorizationResourceType::UserTask;
     let read = PermissionType::Read;
-    grant(&mut s, OwnerType::User, "pd", PD, ResourceMatcher::Id("p".into()), PermissionType::ReadUserTask);
-    grant(&mut s, OwnerType::User, "key", ut, ResourceMatcher::Id("7".into()), read);
-    grant(&mut s, OwnerType::User, "me", ut, ResourceMatcher::Property(PROP_ASSIGNEE.into()), read);
-    grant(&mut s, OwnerType::User, "wild", ut, ResourceMatcher::Any, read);
+    grant(
+        &mut s,
+        OwnerType::User,
+        "pd",
+        PD,
+        ResourceMatcher::Id("p".into()),
+        PermissionType::ReadUserTask,
+    );
+    grant(
+        &mut s,
+        OwnerType::User,
+        "key",
+        ut,
+        ResourceMatcher::Id("7".into()),
+        read,
+    );
+    grant(
+        &mut s,
+        OwnerType::User,
+        "me",
+        ut,
+        ResourceMatcher::Property(PROP_ASSIGNEE.into()),
+        read,
+    );
+    grant(
+        &mut s,
+        OwnerType::User,
+        "wild",
+        ut,
+        ResourceMatcher::Any,
+        read,
+    );
     let scope = |who: &str| user_task_read_scope(&s, &ENABLED, Some(&CallerClaims::user(who)));
     let admits = |who: &str, key: u64, p: &str, assignee: Option<&str>| {
         scope(who).admits(key, p, assignee, &[], &[])
@@ -146,5 +206,10 @@ fn user_tasks_by_process_key_and_property() {
     assert!(admits("key", 7, "q", None) && !admits("key", 8, "q", None));
     assert!(admits("me", 1, "q", Some("me")) && !admits("me", 1, "q", Some("other")));
     assert!(!admits("nobody", 7, "p", Some("nobody")));
-    assert!(user_task_read_scope(&s, &AuthorizationPolicy::default(), Some(&CallerClaims::user("x"))).is_all());
+    assert!(user_task_read_scope(
+        &s,
+        &AuthorizationPolicy::default(),
+        Some(&CallerClaims::user("x"))
+    )
+    .is_all());
 }

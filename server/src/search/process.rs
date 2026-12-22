@@ -371,14 +371,16 @@ impl ServerImpl {
             .read_scope(crate::read_authz::ReadFamily::ProcessInstance)
             .await;
         if !visible.is_all() {
-            return Ok(Resp::Status200_TheProcessInstanceSearchResult(page_or_400!(
-                nanobpmn_search::process_instance::search_process_instances_visible(
-                    &self.read_source(),
-                    query_body,
-                    &visible,
+            return Ok(Resp::Status200_TheProcessInstanceSearchResult(
+                page_or_400!(
+                    nanobpmn_search::process_instance::search_process_instances_visible(
+                        &self.read_source(),
+                        query_body,
+                        &visible,
+                    ),
+                    Resp
                 ),
-                Resp
-            )));
+            ));
         }
         let filter = query_body.and_then(|q| q.filter.as_ref());
         let unfiltered = filter.is_none_or(|f| *f == models::ProcessInstanceFilter::new());

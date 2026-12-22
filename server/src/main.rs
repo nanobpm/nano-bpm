@@ -30,7 +30,6 @@ mod config_file;
 mod console_api;
 mod engine_enforcement;
 mod exporting_gate;
-mod read_authz;
 mod forwarded_evaluation_dedupe;
 mod identity_api;
 mod identity_forward;
@@ -39,6 +38,7 @@ mod instance_collection;
 #[cfg(test)]
 mod instance_collection_tests;
 mod keep_alive;
+mod read_authz;
 mod route_metrics;
 // Always built (not console-gated): the REST poll registry feeds the published
 // `nanobpm_job_type_workers` gauge on every build — only the console *routes*
@@ -13328,7 +13328,9 @@ impl ServerImpl {
             .process_definition_by_key(key)
             .is_some_and(|row| !visible.admits(&row.process_id))
         {
-            return Ok(Resp::Status403_Forbidden(crate::read_authz::ReadFamily::ProcessDefinition.forbidden()));
+            return Ok(Resp::Status403_Forbidden(
+                crate::read_authz::ReadFamily::ProcessDefinition.forbidden(),
+            ));
         }
         match self.store.process_definition_xml(key) {
             Some(xml) if !xml.is_empty() => {
@@ -19052,9 +19054,9 @@ impl ServerImpl {
             .read_scope(crate::read_authz::ReadFamily::DecisionInstance)
             .await;
         match self.store.decision_instance(key) {
-            Some(row) if !visible.admits(&row.decision_id) => {
-                Ok(Resp::Status403_Forbidden(crate::read_authz::ReadFamily::DecisionInstance.forbidden()))
-            }
+            Some(row) if !visible.admits(&row.decision_id) => Ok(Resp::Status403_Forbidden(
+                crate::read_authz::ReadFamily::DecisionInstance.forbidden(),
+            )),
             Some(row) => Ok(Resp::Status200_TheDecisionInstanceIsSuccessfullyReturned(
                 decision_instance_get_result(&row),
             )),
@@ -19436,9 +19438,9 @@ impl ServerImpl {
             .read_scope(crate::read_authz::ReadFamily::DecisionDefinition)
             .await;
         match self.store.decision_definition_by_key(key) {
-            Some(row) if !visible.admits(&row.decision_id) => {
-                Ok(Resp::Status403_Forbidden(crate::read_authz::ReadFamily::DecisionDefinition.forbidden()))
-            }
+            Some(row) if !visible.admits(&row.decision_id) => Ok(Resp::Status403_Forbidden(
+                crate::read_authz::ReadFamily::DecisionDefinition.forbidden(),
+            )),
             Some(row) => Ok(Resp::Status200_TheDecisionDefinitionIsSuccessfullyReturned(
                 decision_definition_result(&row),
             )),
@@ -19479,7 +19481,9 @@ impl ServerImpl {
             .decision_definition_by_key(key)
             .is_some_and(|row| !visible.admits(&row.decision_id))
         {
-            return Ok(Resp::Status403_Forbidden(crate::read_authz::ReadFamily::DecisionDefinition.forbidden()));
+            return Ok(Resp::Status403_Forbidden(
+                crate::read_authz::ReadFamily::DecisionDefinition.forbidden(),
+            ));
         }
         match self.store.decision_definition_xml(key) {
             Some(xml) => {
@@ -25242,9 +25246,9 @@ impl ServerImpl {
             .read_scope(crate::read_authz::ReadFamily::ProcessDefinition)
             .await;
         match self.store.process_definition_by_key(key) {
-            Some(row) if !visible.admits(&row.process_id) => {
-                Ok(Resp::Status403_Forbidden(crate::read_authz::ReadFamily::ProcessDefinition.forbidden()))
-            }
+            Some(row) if !visible.admits(&row.process_id) => Ok(Resp::Status403_Forbidden(
+                crate::read_authz::ReadFamily::ProcessDefinition.forbidden(),
+            )),
             Some(row) => Ok(Resp::Status200_TheProcessDefinitionIsSuccessfullyReturned(
                 process_definition_result(&row),
             )),
@@ -47270,6 +47274,8 @@ mod definite_rejection_tests;
 
 #[cfg(test)]
 mod publication_authz_403_tests;
+#[cfg(test)]
+mod read_authz_tests;
 
 #[cfg(test)]
 mod keyed_continuation_scope_tests;

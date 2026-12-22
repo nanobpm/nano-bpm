@@ -4,12 +4,13 @@
 //! impl in `stub_impls.rs`) only dispatch here. A family migration onto the
 //! read-model query layer edits this file, never `main.rs`.
 
+use nanobpmn_engine_core::identity::read_scope::ReadScope;
+
 #[allow(
     unused_imports,
     reason = "handlers moved verbatim from main.rs share its imports"
 )]
 use crate::*;
-use nanobpmn_engine_core::identity::read_scope::ReadScope;
 
 impl ServerImpl {
     /// Searches incidents scoped to a single "root" element instance (path

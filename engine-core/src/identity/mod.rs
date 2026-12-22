@@ -33,9 +33,9 @@
 pub mod admin_access;
 pub mod authz;
 pub mod authz_kernel;
-pub mod read_scope;
 mod permissions;
 mod policy_transition;
+pub mod read_scope;
 pub mod revision;
 mod validate;
 

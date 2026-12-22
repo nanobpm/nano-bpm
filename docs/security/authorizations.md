@@ -186,7 +186,35 @@ endpoint, whatever response variants the generated handler declares.
 
 The gateway's simplified authorizer stays in force: reducing it to the checks
 that are not commands (console, cluster peer, Falcon session upgrade) is gated
-on search filtering, https://github.com/nanobpm/nano-bpm/issues/2704.
+on search filtering, https://github.com/nanobpm/nano-bpm/issues/2704 (below).
+
+### Read filtering of searches and gets (#2704)
+
+With the enforcement policy on, every search and get returns only what the
+caller may read, as Camunda's search client applies its authorized-ids filter.
+The decision is the engine's (`engine-core/src/identity/read_scope.rs`), over
+the same replicated identity state and policy as the command check; the server
+maps each read family to its permission once (`server/src/read_authz.rs`).
+
+| Read family | Permission needed |
+|---|---|
+| Process instances, variables, incidents, jobs, element instances | `PROCESS_DEFINITION` `READ_PROCESS_INSTANCE` on the BPMN process id |
+| Process definitions (and their XML) | `PROCESS_DEFINITION` `READ_PROCESS_DEFINITION` |
+| User tasks | `PROCESS_DEFINITION` `READ_USER_TASK`, or `USER_TASK` `READ` on the task key or by property (`assignee`, `candidateUsers`, `candidateGroups`) |
+| Decision definitions (and their XML) | `DECISION_DEFINITION` `READ_DECISION_DEFINITION` on the decision id |
+| Decision instances | `DECISION_DEFINITION` `READ_DECISION_INSTANCE` on the decision id |
+
+- **Searches** restrict rows inside the query, before sorting and paging, so
+  `totalItems` and pages count only visible rows. Jobs push the restriction
+  into SQL as an `IN` predicate on `processDefinitionId`; the other families
+  apply it in the match over the candidate rows (a restricted caller skips
+  the query-layer fast path, which has no restriction predicate). With
+  enforcement off, or a wildcard grant, every read is unchanged and keeps the
+  fast path.
+- **Gets** of a row the caller cannot read answer `403` with Camunda's
+  `Unauthorized to perform operation '<PERMISSION>' on resource '<TYPE>'`
+  detail, as Camunda does (`ResourceAccessDeniedException`). A row forwarded
+  from a peer is checked on the gateway the same way.
 
 ### Replicated enforcement policy (ADR 0071 rule 4, #2827)
 

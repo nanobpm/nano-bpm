@@ -113,10 +113,7 @@ impl ServerImpl {
         if status != 200 {
             return None;
         }
-        body?
-            .get("processDefinitionId")?
-            .as_str()
-            .map(String::from)
+        body?.get("processDefinitionId")?.as_str().map(String::from)
     }
 
     /// Whether `scope` admits the instance `instance_key`. An instance whose

@@ -1,9 +1,8 @@
 //! `searchVariables`: the single spec-derived implementation both the gateway
 //! and `engine-wasm` call.
 
-use nanobpmn_read_model::{self as readstore, VARIABLE_VALUE_PREVIEW_LEN};
-
 use nanobpmn_engine_core::identity::read_scope::ReadScope;
+use nanobpmn_read_model::{self as readstore, VARIABLE_VALUE_PREVIEW_LEN};
 
 use crate::{models, query, source::ReadSource, types};
 

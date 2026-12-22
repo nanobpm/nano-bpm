@@ -33,7 +33,9 @@ pub fn search_incidents_visible<S: ReadSource + ?Sized>(
         Some(f) => store.incidents_matching(&crate::pushdown::incident_pushdown(f)),
         None => store.incidents(),
     };
-    search_incident_rows(&rows, body, |inc| visible.admits(&inc.process_definition_id))
+    search_incident_rows(&rows, body, |inc| {
+        visible.admits(&inc.process_definition_id)
+    })
 }
 
 /// Runs the incident search pipeline over `rows`, pre-restricted by `scope`

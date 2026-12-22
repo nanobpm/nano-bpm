@@ -355,7 +355,6 @@ impl ServerImpl {
             LayerRead::Fallback
         };
         match layer {
-        
             LayerRead::Page(page) => {
                 // Phase 2: wide rows for the returned page only.
                 // A key replaced by a concurrent redeployment between the
