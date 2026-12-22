@@ -10094,6 +10094,167 @@ async fn scope_teardown_stages_mark_reaches_raft_apply() {
     assert_eq!(latched, vec![true; 3]);
 }
 
+/// Boots a 3-voter p0 group over `transport` with a fan-out byte ceiling
+/// of 100 KB, parks one instance at a signal catch whose output mappings
+/// copy an 8 KiB variable 12 times (so they alone exceed the budget),
+/// broadcasts the signal and returns: whether the leader's gate marks
+/// `signal_output_staging`, whether any replicated command journaled a
+/// #3611 staged-output record, and each replica's
+/// `signal_output_staging_required` latch. The replicas are asserted
+/// byte-identical.
+async fn signal_output_staging_on_group(
+    cluster: crate::raft_net::LocalCluster,
+    transport: Arc<dyn RaftTransport>,
+) -> (bool, bool, Vec<bool>) {
+    use nanobpmn_engine_core::{IoMapping, Mapping, Value};
+    let mut parts = Vec::new();
+    let mut engines = Vec::new();
+    for id in 0u64..3 {
+        let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+        engine
+            .with(|j| j.set_fanout_byte_budget_ceiling_for_test(100_000))
+            .await;
+        let p =
+            RaftPartition::bootstrap_member(id, 0, engine.clone(), transport.clone(), None, false)
+                .await
+                .expect("boot member");
+        cluster.register(0, id, p.raft.clone());
+        parts.push(p);
+        engines.push(engine);
+    }
+    let mut members = BTreeMap::new();
+    for id in 0u64..3 {
+        members.insert(id, BasicNode::new(format!("local-{id}")));
+    }
+    parts[0].initialize(members).await.expect("form group");
+    assert!(
+        wait_until(3_000, || parts[0].raft.metrics().borrow().current_leader
+            == Some(0))
+        .await
+    );
+    let io = IoMapping {
+        inputs: Vec::new(),
+        outputs: (0..12)
+            .map(|i| Mapping {
+                source: "=blob".into(),
+                target: format!("copy{i}"),
+            })
+            .collect(),
+    };
+    let model = ProcessBuilder::new("await-signal")
+        .start_event("start")
+        .signal_intermediate_catch_event("await", "all-clear")
+        .user_task("after_signal")
+        .connect("start", "await")
+        .connect("await", "after_signal")
+        .with_io("await", io)
+        .build()
+        .expect("valid model");
+    parts[0]
+        .propose(Command::DeployProcess(model), 1_000)
+        .await
+        .expect("deploy");
+    let blob = BTreeMap::from([("blob".to_string(), Value::Str("\u{1}".repeat(8 * 1024)))]);
+    parts[0]
+        .propose(Command::create_instance_with("await-signal", blob), 1_001)
+        .await
+        .expect("create");
+    let staged_record = |events: &[Event]| {
+        events.iter().any(|e| {
+            matches!(
+                e,
+                Event::SignalOutputStaged { .. }
+                    | Event::SignalOutputCommitted { .. }
+                    | Event::SignalOutputStagingCleared { .. }
+            )
+        })
+    };
+    let mut staged = staged_record(
+        &parts[0]
+            .propose(
+                Command::BroadcastSignal {
+                    signal_name: "all-clear".into(),
+                    variables: BTreeMap::new(),
+                    signal_key: None,
+                },
+                2_000,
+            )
+            .await
+            .expect("broadcast"),
+    );
+    let mut rounds = 0;
+    loop {
+        let pending = engines[0]
+            .with(|j| j.engine().pending_fanout_keys().first().copied())
+            .await;
+        let Some(key) = pending else { break };
+        rounds += 1;
+        assert!(rounds < 100, "the chain terminates");
+        let events = parts[0]
+            .propose(Command::ContinueFanout { key }, 2_000 + rounds)
+            .await
+            .expect("continue");
+        staged |= staged_record(&events);
+    }
+    let idx = last_log_index(&parts[0]);
+    for p in &parts {
+        assert!(applied_at_least(p, idx).await, "every replica applies");
+    }
+    let mut latched = Vec::new();
+    for e in &engines {
+        latched.push(
+            e.with(|j| j.engine().signal_output_staging_required())
+                .await,
+        );
+    }
+    assert_byte_identical(
+        &[&engines[0], &engines[1], &engines[2]],
+        "after the signal output broadcast",
+    )
+    .await;
+    let marked = cluster_capability_gate(
+        &parts[0].raft,
+        transport.as_ref(),
+        nano_falcon_protocol::cluster_join::FEATURE_SIGNAL_OUTPUT_STAGING,
+    )
+    .await;
+    for p in &parts {
+        p.raft.shutdown().await.ok();
+    }
+    (marked, staged, latched)
+}
+
+/// #4052: the `signal_output_staging` entry mark, driven through Raft apply
+/// in a mixed-version group. While a member lacks
+/// `signal-output-staging-v1` the leader marks nothing and every replica
+/// delivers the oversized recipient whole (no staged record reaches the
+/// log, nothing latches), as the previous release does; in an all-capable
+/// group the mark reaches every replica's apply, which stages the output.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn signal_output_staging_mark_reaches_raft_apply() {
+    use crate::raft_net::LocalCluster;
+    let cluster = LocalCluster::default();
+    let mixed: Arc<dyn RaftTransport> = Arc::new(LacksFeature {
+        inner: cluster.clone(),
+        legacy: 2,
+        feature: nano_falcon_protocol::cluster_join::FEATURE_SIGNAL_OUTPUT_STAGING,
+    });
+    let (marked, staged, latched) = signal_output_staging_on_group(cluster, mixed).await;
+    assert!(!marked, "a mixed-version group never marks an entry");
+    assert!(
+        !staged,
+        "a mixed-version cluster never receives a staged record"
+    );
+    assert_eq!(latched, vec![false; 3]);
+
+    let cluster = LocalCluster::default();
+    let all_new: Arc<dyn RaftTransport> = Arc::new(cluster.clone());
+    let (marked, staged, latched) = signal_output_staging_on_group(cluster, all_new).await;
+    assert!(marked, "an all-new group marks the entry");
+    assert!(staged, "the marked entry stages the output");
+    assert_eq!(latched, vec![true; 3]);
+}
+
 /// #2700 mixed-version fence: an older replica ignores the replicated
 /// `caller` and journals no `CallerAttributed` record, so its entry
 /// digest chain would diverge from an upgraded replica's. While any group
@@ -10828,7 +10989,11 @@ fn fanout_cluster_version_is_single_sourced() {
     );
     assert_eq!(
         SUPPORTED_CLUSTER_VERSION,
-        CLUSTER_VERSION_SCOPE_TEARDOWN_STAGES
+        CLUSTER_VERSION_SIGNAL_OUTPUT_STAGING
+    );
+    assert_eq!(
+        CLUSTER_VERSION_SIGNAL_OUTPUT_STAGING,
+        CLUSTER_VERSION_SCOPE_TEARDOWN_STAGES + 1
     );
     assert_eq!(
         CLUSTER_VERSION_SCOPE_TEARDOWN_STAGES,

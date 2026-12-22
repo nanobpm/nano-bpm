@@ -286,6 +286,21 @@ pub const FEATURE_FANOUT_TEARDOWN_CONTINUATIONS: &str = "fanout-teardown-continu
 /// teardown also requires it of every peer (its snapshot and journal carry
 /// announcement-stage records an older reader would misread).
 pub const FEATURE_SCOPE_TEARDOWN_STAGES: &str = "scope-teardown-stages-v1";
+/// Staged signal recipient output (#3611, #4052): a byte-bounded broadcast
+/// stages an oversized recipient's output-mapping writes across commands as
+/// `SignalOutputStaged` / `SignalOutputCommitted` /
+/// `SignalOutputStagingCleared` records, which a previous release cannot
+/// decode (it would reject them as `UnknownVariant` and fail closed). The
+/// Raft leader marks an entry `signal_output_staging` only while every
+/// member advertises this, every replica applies the entry under its mark
+/// (an unmarked entry delivers the recipient whole, as before), a marked
+/// entry never ships to a peer that does not advertise it, and it carries
+/// `CLUSTER_VERSION` 21
+/// (`nano_server_raft::raft::CLUSTER_VERSION_SIGNAL_OUTPUT_STAGING`), which a
+/// previous release refuses on log reload. A partition that ever staged an
+/// output also requires it of every peer (its journal and snapshot carry the
+/// records and the staging buffer).
+pub const FEATURE_SIGNAL_OUTPUT_STAGING: &str = "signal-output-staging-v1";
 /// Ad-hoc script tools (#2906): an ad-hoc container may carry an inline-FEEL
 /// script-task tool (a definition shape a previous release cannot decode), and
 /// an ad-hoc tool's job result lands in the tool's own scope (Zeebe's
@@ -740,6 +755,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_INSTANCE_LESS_CREATE_FORWARD,
     FEATURE_FANOUT_TEARDOWN_CONTINUATIONS,
     FEATURE_SCOPE_TEARDOWN_STAGES,
+    FEATURE_SIGNAL_OUTPUT_STAGING,
     FEATURE_RAFT_READ_INDEX,
     FEATURE_USAGE_METRICS,
     FEATURE_INSTANCE_LESS_CREATE_DEDUPE,

@@ -592,6 +592,22 @@ impl Batcher {
                     items
                         .iter_mut()
                         .for_each(ReplicatedCommand::enable_fanout_byte_bounds);
+                    // Rolling-upgrade boundary of the #3611 staged signal
+                    // recipient output (`CLUSTER_VERSION` 21, #4052): a
+                    // broadcast journals `SignalOutputStaged` records only
+                    // once every member decodes them. Until then every
+                    // replica delivers the recipient whole.
+                    if cluster_capability_gate(
+                        &raft,
+                        transport.as_ref(),
+                        nano_falcon_protocol::cluster_join::FEATURE_SIGNAL_OUTPUT_STAGING,
+                    )
+                    .await
+                    {
+                        items
+                            .iter_mut()
+                            .for_each(ReplicatedCommand::enable_signal_output_staging);
+                    }
                 }
                 // Rolling-upgrade boundary of the #2906 ad-hoc script-tool
                 // semantics (`CLUSTER_VERSION` 11): an entry routes a tool's
@@ -964,6 +980,8 @@ impl Batcher {
                 usage_assigned_at: false,
                 // Decided by the batcher at proposal time (#3698).
                 scope_teardown_stages: false,
+                // Decided by the batcher at proposal time (#4052).
+                signal_output_staging: false,
                 // Decided by the batcher at proposal time (#3597).
                 enforcement_policy_fenced: false,
                 budget_semantics: BUDGET_SEMANTICS_CURRENT,
