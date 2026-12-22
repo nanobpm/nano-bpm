@@ -55,6 +55,17 @@ impl ServerImpl {
             );
         };
 
+        // #2704: incidents of a process the caller cannot read are `403`,
+        // as the top-level incident search hides them.
+        let visible = self
+            .read_scope(crate::read_authz::ReadFamily::ProcessInstance)
+            .await;
+        if !visible.admits(&root.process_definition_id) {
+            return Ok(Resp::Status403_Forbidden(
+                crate::read_authz::ReadFamily::ProcessInstance.forbidden(),
+            ));
+        }
+
         // Transitive scope-subtree closure rooted at `root_key`: an element
         // instance is contained if it *is* the root or its enclosing scope is
         // already contained. All descendants share the root's process instance,
@@ -401,11 +412,27 @@ impl ServerImpl {
     ) -> Result<apis::process_definition::GetProcessDefinitionStatisticsResponse, ()> {
         use apis::process_definition::GetProcessDefinitionStatisticsResponse as Resp;
         let raw = &path_params.process_definition_key;
-        if raw.parse::<u64>().is_err() {
+        let Ok(def_key) = raw.parse::<u64>() else {
             return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
                 ProblemKind::InvalidArgument,
                 format!("Process definition key '{raw}' is not a valid key."),
             )));
+        };
+        // #2704: element statistics count a definition's instances, so they
+        // need `READ_PROCESS_INSTANCE` on its process (fail closed for a key
+        // that does not resolve).
+        let visible = self
+            .read_scope(crate::read_authz::ReadFamily::ProcessInstance)
+            .await;
+        if !visible.is_all()
+            && !self
+                .store
+                .process_definition_by_key(def_key)
+                .is_some_and(|d| visible.admits(&d.process_id))
+        {
+            return Ok(Resp::Status403_Forbidden(
+                crate::read_authz::ReadFamily::ProcessInstance.forbidden(),
+            ));
         }
         let filter =
             match statistics_instance_filter(body.as_ref().and_then(|q| q.filter.as_ref()), raw) {
@@ -459,6 +486,10 @@ impl ServerImpl {
                 format!("Process instance key '{raw}' is not a valid key."),
             )));
         };
+        // #2704: an instance the caller cannot read is `403`.
+        if let Some(p) = self.instance_read_denied(key).await {
+            return Ok(Resp::Status403_Forbidden(p));
+        }
         let Some(owner) = self.read_route(key) else {
             return Ok(match self.local_instance_statistics(key) {
                 Ok(stats) => Resp::Status200_TheProcessInstanceStatisticsResult(

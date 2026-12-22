@@ -195,8 +195,16 @@ family below return only what the caller may read, as Camunda's search client ap
 The decision is the engine's (`engine-core/src/identity/read_scope.rs`), over
 the same replicated identity state and policy as the command check; the server
 maps each read family to its permission once (`server/src/read_authz.rs`).
-Not yet filtered: element-instance-scoped incident searches, user-task form
-reads and sequence-flow reads
+The instance-keyed reads take the same scope and `403` as the instance get:
+sequence flows, element and wait-state statistics, the call hierarchy (which
+stops at the first ancestor the caller cannot read), element-instance incident
+searches, and a definition's element statistics (`READ_PROCESS_INSTANCE` on
+its process). A user task's form takes the user-task scope of the task get.
+Not yet filtered: the aggregate job and process statistics, wait-state,
+agent-instance, message-subscription, audit-log and batch-operation searches,
+and form reads by key or start form
+(https://github.com/nanobpm/nano-bpm/issues/4136). A restricted
+process-instance search still loads every instance before filtering
 (https://github.com/nanobpm/nano-bpm/issues/4121).
 
 | Read family | Permission needed |

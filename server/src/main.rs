@@ -18973,6 +18973,10 @@ impl ServerImpl {
                 ),
             )));
         };
+        // #2704: an instance the caller cannot read is `403`.
+        if let Some(p) = self.instance_read_denied(key).await {
+            return Ok(Resp::Status403_Forbidden(p));
+        }
         // Scoped to this instance through the `instance_key` indexes; the
         // filter below is a belt-and-braces guard on the scoped read.
         let states = self.collect_wait_states(&|_| true, Some(key));
@@ -19006,6 +19010,10 @@ impl ServerImpl {
                 ),
             )));
         };
+        // #2704: an instance the caller cannot read is `403`.
+        if let Some(p) = self.instance_read_denied(key).await {
+            return Ok(Resp::Status403_Forbidden(p));
+        }
         let Some(instance) = self.store.process_instance(key) else {
             return Ok(Resp::Status200_TheProcessInstanceSequenceFlowsResult(
                 models::ProcessInstanceSequenceFlowsQueryResult { items: Vec::new() },
@@ -21060,7 +21068,14 @@ impl ServerImpl {
         // Resolve the task's form key: locally first, then from the owning node
         // for a task on a remote partition (forms are replicated to every node,
         // so the form itself is always resolvable locally once we know its key).
+        // #2704: the form of a user task the caller cannot read is `403`,
+        // as the task get is.
+        let visible = self.user_task_read_scope().await;
+        let forbidden = || Resp::Status403_Forbidden(crate::read_authz::user_task_forbidden());
         let form_key: Option<u64> = match self.store.user_task(user_task_key) {
+            Some(task) if !nanobpmn_search::user_task::user_task_visible(&visible, &task) => {
+                return Ok(forbidden());
+            }
             Some(task) => task.form_key,
             None => {
                 if let Some(node) = self.read_route(user_task_key) {
@@ -21069,6 +21084,9 @@ impl ServerImpl {
                         .await;
                     match (status, body) {
                         (200, Some(b)) => match decode_peer_body::<models::UserTaskResult>(b) {
+                            Ok(r) if !crate::read_authz::user_task_result_visible(&visible, &r) => {
+                                return Ok(forbidden());
+                            }
                             Ok(r) => match r.form_key {
                                 types::Nullable::Present(fk) => match fk.0.parse::<u64>() {
                                     Ok(k) => Some(k),
@@ -36728,6 +36746,11 @@ impl ServerImpl {
                 detail,
             ))
         };
+        // #2704: an instance the caller cannot read is `403`; the walk
+        // below stops at the first ancestor the caller cannot read.
+        let visible = self
+            .read_scope(crate::read_authz::ReadFamily::ProcessInstance)
+            .await;
         // Each hop resolves through its key's owner (#3206 review): a call
         // activity's parent can live on another partition, so a local-only
         // walk would 404 or truncate the chain on a cluster.
@@ -36741,6 +36764,11 @@ impl ServerImpl {
             }
             Err(detail) => return Ok(fail(detail)),
         };
+        if !visible.admits(&first.process_definition_id) {
+            return Ok(Resp::Status403_Forbidden(
+                crate::read_authz::ReadFamily::ProcessInstance.forbidden(),
+            ));
+        }
         let mut chain = vec![first];
         // Bounded walk (a corrupt parent cycle cannot loop forever).
         while chain.len() < CALL_HIERARCHY_MAX_DEPTH {
@@ -36751,6 +36779,7 @@ impl ServerImpl {
                 break;
             }
             match self.call_hierarchy_node(parent_key).await {
+                Ok(Some(parent)) if !visible.admits(&parent.process_definition_id) => break,
                 Ok(Some(parent)) => chain.push(parent),
                 // A parent whose history is gone ends the chain at the
                 // oldest ancestor still known.

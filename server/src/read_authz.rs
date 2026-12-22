@@ -136,6 +136,26 @@ impl ServerImpl {
     }
 }
 
+impl ServerImpl {
+    /// `Some(403 problem)` when the request's caller may not read process
+    /// instance `instance_key` (enforcement on, and its process is not in
+    /// the caller's `READ_PROCESS_INSTANCE` scope, or cannot be resolved:
+    /// fail closed). `None` = readable. One check shared by every
+    /// instance-keyed read (sequence flows, statistics, call hierarchy), so
+    /// they cannot drift from the instance get.
+    pub(crate) async fn instance_read_denied(
+        &self,
+        instance_key: u64,
+    ) -> Option<models::ProblemDetail> {
+        let visible = self.read_scope(ReadFamily::ProcessInstance).await;
+        if self.instance_readable(&visible, instance_key).await {
+            None
+        } else {
+            Some(ReadFamily::ProcessInstance.forbidden())
+        }
+    }
+}
+
 /// Whether `visible` admits a user task a peer returned.
 pub(crate) fn user_task_result_visible(
     visible: &UserTaskReadScope,
