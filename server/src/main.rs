@@ -28155,6 +28155,15 @@ impl ServerImpl {
             return Err((false, format!("no raft group for partition {partition}")));
         };
         let node = openraft::BasicNode::new(requester_addr);
+        // Fail closed (#3689): the returning owner must install a seed
+        // snapshot, never replay a promoted lineage's fresh log over its stale
+        // state. Abort before any membership change (so not joint-suspected).
+        if !self.ensure_promotion_seed_snapshot(&part, partition).await {
+            return Err((
+                false,
+                "seed snapshot not published; deferring handoff (#3689)".to_string(),
+            ));
+        }
         // Set up replication to the returning owner (non-blocking).
         if let Err(e) = part.add_learner(requester_node, node).await {
             return Err((false, format!("add_learner: {e}")));
@@ -28925,6 +28934,9 @@ impl ServerImpl {
                     .peer_addr(leader_node as u32)
                     .map(str::to_string)
                 && let Some(part) = self.raft.get(p)
+                // Fail closed (#3689): same seed-snapshot gate as every other
+                // admission to a promoted lineage.
+                && self.ensure_promotion_seed_snapshot(&part, p).await
             {
                 part.add_learner(leader_node, openraft::BasicNode::new(addr))
                     .await
