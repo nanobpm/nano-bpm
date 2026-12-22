@@ -495,6 +495,221 @@ pub fn correlations(
     )
 }
 
+/// A native column of the correlation history that a correlated search can
+/// walk in order (#4126). A search sorted by one of these (or unsorted, which
+/// orders by `messageKey`) reads its page with [`correlations_in_order`]
+/// instead of materialising every candidate first. The order is exactly the
+/// reference `sort_items` order: unsigned for key columns, byte order for
+/// text (SQLite `BINARY`), ties broken by `(message_key, subscription_key)`
+/// ascending, both unsigned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CorrelationOrder {
+    MessageKey,
+    SubscriptionKey,
+    InstanceKey,
+    ElementInstanceKey,
+    ElementId,
+    MessageName,
+    CorrelationKey,
+    CorrelationTime,
+    PartitionId,
+}
+
+impl CorrelationOrder {
+    /// The order for the Camunda sort field `field`; `None` for a field that
+    /// is not a native column of the history (joined or constant fields).
+    pub fn from_field(field: &str) -> Option<Self> {
+        Some(match field {
+            "messageKey" => Self::MessageKey,
+            "subscriptionKey" => Self::SubscriptionKey,
+            "processInstanceKey" => Self::InstanceKey,
+            "elementInstanceKey" => Self::ElementInstanceKey,
+            "elementId" => Self::ElementId,
+            "messageName" => Self::MessageName,
+            "correlationKey" => Self::CorrelationKey,
+            "correlationTime" => Self::CorrelationTime,
+            "partitionId" => Self::PartitionId,
+            _ => return None,
+        })
+    }
+
+    /// The column and whether it holds a `u64` engine key as its `i64` bits
+    /// (ordered unsigned: the non-negative half first).
+    fn column(self) -> (&'static str, bool) {
+        match self {
+            Self::MessageKey => ("message_key", true),
+            Self::SubscriptionKey => ("subscription_key", true),
+            Self::InstanceKey => ("instance_key", true),
+            Self::ElementInstanceKey => ("element_instance_key", true),
+            Self::ElementId => ("element_id", false),
+            Self::MessageName => ("message_name", false),
+            Self::CorrelationKey => ("correlation_key", false),
+            Self::CorrelationTime => ("correlation_time_ms", false),
+            Self::PartitionId => ("partition_id", false),
+        }
+    }
+
+    /// The stored value of this column in `row`.
+    fn value(self, row: &CorrelatedMessageSubscriptionRow) -> Value {
+        let key = |k: u64| Value::Int(k as i64);
+        match self {
+            Self::MessageKey => key(row.message_key),
+            Self::SubscriptionKey => key(row.subscription_key),
+            Self::InstanceKey => key(row.instance_key),
+            Self::ElementInstanceKey => key(row.element_instance_key),
+            Self::ElementId => Value::Text(row.element_id.clone()),
+            Self::MessageName => Value::Text(row.message_name.clone()),
+            Self::CorrelationKey => Value::Text(row.correlation_key.clone()),
+            Self::CorrelationTime => Value::Int(row.correlation_time_ms as i64),
+            Self::PartitionId => Value::Int(i64::from(row.partition_id)),
+        }
+    }
+}
+
+/// One ordering term: an SQL expression, its scan direction and the value
+/// the walk's start position holds for it.
+struct OrderTerm {
+    expr: String,
+    ascending: bool,
+    at: Option<Value>,
+}
+
+/// The ordering terms of `order` (then the `(message_key, subscription_key)`
+/// tiebreak) for a walk that is `backwards` or not, positioned at `from`.
+fn order_terms(
+    order: CorrelationOrder,
+    descending: bool,
+    backwards: bool,
+    from: Option<&CorrelatedMessageSubscriptionRow>,
+) -> Vec<OrderTerm> {
+    let mut terms = Vec::new();
+    let mut push = |column: &str, is_key: bool, ascending: bool, at: Option<Value>| {
+        if is_key {
+            let neg = at.as_ref().map(|v| match v {
+                Value::Int(i) => Value::Int(i64::from(*i < 0)),
+                other => other.clone(),
+            });
+            terms.push(OrderTerm {
+                expr: format!("({column} < 0)"),
+                ascending,
+                at: neg,
+            });
+        }
+        terms.push(OrderTerm {
+            expr: column.to_owned(),
+            ascending,
+            at,
+        });
+    };
+    let (column, is_key) = order.column();
+    push(
+        column,
+        is_key,
+        descending == backwards,
+        from.map(|r| order.value(r)),
+    );
+    for tie in [
+        CorrelationOrder::MessageKey,
+        CorrelationOrder::SubscriptionKey,
+    ] {
+        let (column, is_key) = tie.column();
+        push(column, is_key, !backwards, from.map(|r| tie.value(r)));
+    }
+    terms
+}
+
+/// The correlations matching `predicates`, in `order` (`descending` or not),
+/// starting strictly after the row `from` in walk order, at most `limit`
+/// rows (#4126). `backwards` walks the order in reverse (a `searchBefore`
+/// page; the caller restores ascending order). Every predicate must be
+/// pushed into SQL (a residual is an error): the caller's matcher checks the
+/// rest over each bounded chunk, so a search never reads every candidate to
+/// serve one page.
+pub fn correlations_in_order(
+    conn: &Connection,
+    predicates: &[Predicate],
+    order: CorrelationOrder,
+    descending: bool,
+    backwards: bool,
+    from: Option<&CorrelatedMessageSubscriptionRow>,
+    limit: usize,
+) -> Result<Vec<CorrelatedMessageSubscriptionRow>, ReadModelError> {
+    let where_ = crate::query::predicate_clauses(&CORRELATED_MESSAGE_SUBSCRIPTIONS, predicates)?;
+    if let Some(p) = where_.residual.first() {
+        return Err(ReadModelError::InvalidValue {
+            field: p.field.clone(),
+            reason: "ordered correlation reads push every predicate into SQL",
+        });
+    }
+    let terms = order_terms(order, descending, backwards, from);
+    let mut clauses = where_.clauses;
+    let mut params = where_.params;
+    if from.is_some() {
+        // Strictly after the start position, lexicographically over the terms.
+        let mut arms = Vec::new();
+        for (i, t) in terms.iter().enumerate() {
+            let mut conj: Vec<String> = Vec::new();
+            for prev in terms.iter().take(i) {
+                conj.push(format!("{} = ?", prev.expr));
+                params.push(prev.at.clone().unwrap_or(Value::Null));
+            }
+            let op = if t.ascending { ">" } else { "<" };
+            conj.push(format!("{} {op} ?", t.expr));
+            params.push(t.at.clone().unwrap_or(Value::Null));
+            arms.push(format!("({})", conj.join(" AND ")));
+        }
+        clauses.push(format!("({})", arms.join(" OR ")));
+    }
+    if params.len().saturating_add(1) > MAX_CANDIDATE_PARAMS {
+        return Err(ReadModelError::InvalidValue {
+            field: predicates
+                .iter()
+                .max_by_key(|p| p.values.len())
+                .map(|p| p.field.clone())
+                .unwrap_or_default(),
+            reason: TOO_MANY_VALUES,
+        });
+    }
+    let order_by: Vec<String> = terms
+        .iter()
+        .map(|t| format!("{} {}", t.expr, if t.ascending { "ASC" } else { "DESC" }))
+        .collect();
+    let where_sql = if clauses.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", clauses.join(" AND "))
+    };
+    params.push(Value::Int(i64::try_from(limit).unwrap_or(i64::MAX)));
+    let sql = format!(
+        "SELECT {CORRELATED_MESSAGE_SUBSCRIPTION_COLS} FROM {HIST}{where_sql} ORDER BY {} LIMIT ?",
+        order_by.join(", ")
+    );
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let rows = stmt.query_map(
+        rusqlite::params_from_iter(params.iter()),
+        map_correlated_message_subscription,
+    )?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// The correlation `(message_key, subscription_key)` on this shard, by
+/// primary key (the row a correlated-search cursor names).
+pub fn correlation_by_key(
+    conn: &Connection,
+    message_key: u64,
+    subscription_key: u64,
+) -> Result<Option<CorrelatedMessageSubscriptionRow>, ReadModelError> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {CORRELATED_MESSAGE_SUBSCRIPTION_COLS} FROM {HIST} \
+         WHERE message_key = ? AND subscription_key = ?"
+    ))?;
+    let mut rows = stmt.query_map(
+        [message_key as i64, subscription_key as i64],
+        map_correlated_message_subscription,
+    )?;
+    Ok(rows.next().transpose()?)
+}
+
 /// The process instances among `keys` projected on this shard, in chunked
 /// keyed reads on `conn` (no per-key statement, no writer lock). Absent keys
 /// are simply missing from the result.

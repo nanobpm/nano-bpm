@@ -592,3 +592,147 @@ fn chunked_reads_return_each_row_once_for_duplicates_across_chunks() {
         })
         .unwrap();
 }
+
+/// The reference order of [`CorrelationOrder`]: the gateway's `sort_items`
+/// over `SortVal`s (unsigned keys, byte-ordered text), ties broken by
+/// `(message_key, subscription_key)` ascending.
+fn reference_cmp(
+    order: CorrelationOrder,
+    descending: bool,
+    a: &CorrelatedMessageSubscriptionRow,
+    b: &CorrelatedMessageSubscriptionRow,
+) -> std::cmp::Ordering {
+    let v = |r: &CorrelatedMessageSubscriptionRow| -> (u64, String) {
+        match order {
+            CorrelationOrder::MessageKey => (r.message_key, String::new()),
+            CorrelationOrder::SubscriptionKey => (r.subscription_key, String::new()),
+            CorrelationOrder::InstanceKey => (r.instance_key, String::new()),
+            CorrelationOrder::ElementInstanceKey => (r.element_instance_key, String::new()),
+            CorrelationOrder::ElementId => (0, r.element_id.clone()),
+            CorrelationOrder::MessageName => (0, r.message_name.clone()),
+            CorrelationOrder::CorrelationKey => (0, r.correlation_key.clone()),
+            CorrelationOrder::CorrelationTime => (r.correlation_time_ms, String::new()),
+            CorrelationOrder::PartitionId => (r.partition_id as u64, String::new()),
+        }
+    };
+    let ord = v(a).cmp(&v(b));
+    let ord = if descending { ord.reverse() } else { ord };
+    ord.then((a.message_key, a.subscription_key).cmp(&(b.message_key, b.subscription_key)))
+}
+
+/// #4126: walking the history in bounded ordered chunks from each row (both
+/// directions, both sort directions, with and without a pushed filter)
+/// yields exactly the reference order, including high-partition (negative
+/// stored) keys, which sort after every non-negative key.
+#[test]
+fn ordered_correlation_walks_match_the_reference_sort() {
+    with_seeded(|c| {
+        // High-partition keys: stored negative, ordered last (unsigned).
+        let high = ((5000u64 << 51) | 3) as i64;
+        c.execute(
+            "INSERT INTO correlated_message_subscriptions (message_key, subscription_key, \
+             instance_key, element_instance_key, element_id, message_name, correlation_key, \
+             correlation_time_ms, partition_id) VALUES (?1, ?1, ?1, ?1, 'el1', 'msg1', 'ck1', 7, 2)",
+            [high],
+        )?;
+        let orders = [
+            CorrelationOrder::MessageKey,
+            CorrelationOrder::SubscriptionKey,
+            CorrelationOrder::InstanceKey,
+            CorrelationOrder::ElementInstanceKey,
+            CorrelationOrder::ElementId,
+            CorrelationOrder::MessageName,
+            CorrelationOrder::CorrelationKey,
+            CorrelationOrder::CorrelationTime,
+            CorrelationOrder::PartitionId,
+        ];
+        let filters = [
+            vec![],
+            vec![Predicate::new(
+                "messageName",
+                Op::In,
+                vec![Value::Text("msg1".into()), Value::Text("msg2".into())],
+            )],
+        ];
+        for preds in &filters {
+            let all = correlations(c, preds.clone(), 10_000, false)?;
+            for order in orders {
+                for descending in [false, true] {
+                    let mut want = all.clone();
+                    want.sort_by(|a, b| reference_cmp(order, descending, a, b));
+                    // Forward, in chunks of 7.
+                    let mut got = Vec::new();
+                    loop {
+                        let chunk = correlations_in_order(
+                            c,
+                            preds,
+                            order,
+                            descending,
+                            false,
+                            got.last(),
+                            7,
+                        )?;
+                        let done = chunk.len() < 7;
+                        got.extend(chunk);
+                        if done {
+                            break;
+                        }
+                    }
+                    assert_eq!(got, want, "{order:?} desc={descending} {preds:?}");
+                    // From every row, one step in each direction.
+                    for (i, row) in want.iter().enumerate() {
+                        let next = correlations_in_order(
+                            c,
+                            preds,
+                            order,
+                            descending,
+                            false,
+                            Some(row),
+                            1,
+                        )?;
+                        assert_eq!(next.first(), want.get(i + 1), "{order:?} after {i}");
+                        let prev =
+                            correlations_in_order(c, preds, order, descending, true, Some(row), 1)?;
+                        let expected = i.checked_sub(1).and_then(|j| want.get(j));
+                        assert_eq!(prev.first(), expected, "{order:?} before {i}");
+                    }
+                }
+            }
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn correlation_by_key_reads_one_row_by_primary_key() {
+    with_seeded(|c| {
+        let all = correlations(c, vec![], 10_000, false)?;
+        let row = &all[3];
+        assert_eq!(
+            correlation_by_key(c, row.message_key, row.subscription_key)?.as_ref(),
+            Some(row)
+        );
+        assert_eq!(correlation_by_key(c, 1, 1)?, None);
+        Ok(())
+    });
+}
+
+#[test]
+fn ordered_correlation_reads_reject_residual_predicates() {
+    with_seeded(|c| {
+        let like = Predicate::new("messageName", Op::Like, vec![Value::Text("m*".into())]);
+        assert!(matches!(
+            correlations_in_order(
+                c,
+                &[like],
+                CorrelationOrder::MessageKey,
+                false,
+                false,
+                None,
+                5
+            ),
+            Err(ReadModelError::InvalidValue { .. })
+        ));
+        Ok(())
+    });
+}
