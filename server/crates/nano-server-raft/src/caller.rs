@@ -15,6 +15,24 @@ use nano_server_net::security::{Principal, PrincipalKind};
 pub use nano_server_storage::caller_scope::{current, ingress, scope, spawn};
 use nanobpmn_engine_core::CallerClaims;
 
+tokio::task_local! {
+    /// Set while a trusted operator action of this node runs (#4092).
+    static OPERATOR_ORIGIN: ();
+}
+
+/// Runs `f` as a trusted operator action of this node (#4092: a console or
+/// debug-endpoint cancellation), so a frame it forwards to a peer carries
+/// [`nano_falcon_protocol::OPERATOR_MEMBER`] and the owner exempts it from
+/// strict engine enforcement exactly as this node did.
+pub async fn operator_origin<F: std::future::Future>(f: F) -> F::Output {
+    OPERATOR_ORIGIN.scope((), f).await
+}
+
+/// Whether the current task runs inside [`operator_origin`].
+pub fn is_operator_origin() -> bool {
+    OPERATOR_ORIGIN.try_with(|_| ()).is_ok()
+}
+
 /// The token-claim allow-list (`[security.caller-claims] token-claims`).
 /// Token claims are persisted in the replicated log, snapshots and exports,
 /// so only the claims named here are recorded; the default records none.
@@ -88,6 +106,13 @@ pub fn claims_of(principal: &Principal, allow: &TokenClaimAllowList) -> Option<C
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn operator_origin_is_scoped_to_its_future() {
+        assert!(!is_operator_origin());
+        assert!(operator_origin(async { is_operator_origin() }).await);
+        assert!(!is_operator_origin());
+    }
 
     fn oidc_user() -> Principal {
         let mut p =

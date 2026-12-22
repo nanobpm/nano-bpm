@@ -2704,14 +2704,52 @@ pub fn encode_attributed_frame(
     frame: &ClientFrame,
     caller: Option<&nanobpmn_engine_core::CallerClaims>,
 ) -> serde_json::Result<String> {
-    let Some(caller) = caller else {
+    encode_forwarded_frame(frame, caller, false)
+}
+
+/// Marks a forwarded frame as a trusted operator action of the forwarding
+/// node (#4092: a console or debug-endpoint cancellation), never a client's
+/// write. Additive like [`CALLER_MEMBER`]: an older peer ignores it, and it is
+/// honoured ONLY on the authenticated cluster channel; a client-supplied
+/// member is ignored.
+pub const OPERATOR_MEMBER: &str = "operatorOrigin";
+
+/// [`encode_attributed_frame`], plus `"operatorOrigin": true` when
+/// `operator`. Without a caller and operator flag this is exactly the frame's
+/// own wire form.
+pub fn encode_forwarded_frame(
+    frame: &ClientFrame,
+    caller: Option<&nanobpmn_engine_core::CallerClaims>,
+    operator: bool,
+) -> serde_json::Result<String> {
+    if caller.is_none() && !operator {
         return serde_json::to_string(frame);
-    };
+    }
     let mut value = serde_json::to_value(frame)?;
     if let Value::Object(members) = &mut value {
-        members.insert(CALLER_MEMBER.to_string(), serde_json::to_value(caller)?);
+        if let Some(caller) = caller {
+            members.insert(CALLER_MEMBER.to_string(), serde_json::to_value(caller)?);
+        }
+        if operator {
+            members.insert(OPERATOR_MEMBER.to_string(), Value::Bool(true));
+        }
     }
     serde_json::to_string(&value)
+}
+
+/// Whether a received frame's text carries `"operatorOrigin": true`. Fails
+/// closed: an absent, non-boolean or unparsable member is `false`, so the
+/// frame is treated as an ordinary client write.
+pub fn decode_frame_operator(text: &str) -> bool {
+    #[derive(Deserialize)]
+    struct Probe {
+        #[serde(default, rename = "operatorOrigin")]
+        operator: Option<Value>,
+    }
+    serde_json::from_str::<Probe>(text)
+        .ok()
+        .and_then(|p| p.operator)
+        .is_some_and(|v| v == Value::Bool(true))
 }
 
 /// The [`CALLER_MEMBER`] of a received frame's text, if any. Only the
@@ -2751,6 +2789,29 @@ mod caller_member_tests {
         ));
         assert_eq!(decode_frame_caller(&text).unwrap(), Some(alice));
         assert!(decode_frame_caller(r#"{"type":"heartbeat","caller":7}"#).is_err());
+    }
+
+    /// #4092: the operator-origin member round-trips, is additive, and fails
+    /// closed on anything but `true`.
+    #[test]
+    fn operator_member_round_trips_and_fails_closed() {
+        let frame = ClientFrame::Heartbeat;
+        let plain = encode_forwarded_frame(&frame, None, false).unwrap();
+        assert_eq!(plain, serde_json::to_string(&frame).unwrap());
+        assert!(!decode_frame_operator(&plain));
+        let marked = encode_forwarded_frame(&frame, None, true).unwrap();
+        assert!(decode_frame_operator(&marked));
+        assert!(matches!(
+            serde_json::from_str::<ClientFrame>(&marked).unwrap(),
+            ClientFrame::Heartbeat
+        ));
+        assert!(!decode_frame_operator(
+            r#"{"type":"heartbeat","operatorOrigin":"true"}"#
+        ));
+        assert!(!decode_frame_operator(
+            r#"{"type":"heartbeat","operatorOrigin":1}"#
+        ));
+        assert!(!decode_frame_operator("not json"));
     }
 
     #[test]

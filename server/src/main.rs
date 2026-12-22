@@ -23862,7 +23862,14 @@ impl ServerImpl {
             return true;
         }
         let mut policies = Vec::new();
-        let hosted = self.engine.topology().hosted_partitions();
+        // Without Raft, `spawn_raft_bootstrap` builds no follower actors, so
+        // only partitions that already have an actor are expected; with Raft a
+        // hosted replica whose actor has not registered yet is still pending.
+        let hosted = if raft_enabled() {
+            self.engine.topology().hosted_partitions()
+        } else {
+            Default::default()
+        };
         for p in 0..self.engine.partition_count() as u64 {
             let Some(handle) = self.engine_handle_for(p) else {
                 // A configured member whose actor `raft_bootstrap` has not
@@ -41440,6 +41447,10 @@ fn render_raft_progress(rows: &[RaftProgressRow]) -> String {
 /// computed here, on scrape — never in the engine tick loop — so a scrape is
 /// full-fidelity yet imposes zero steady-state cost and never perturbs a running
 /// perf demo.
+/// Scrape-wide bound on the engine-enforcement refresh in `/metrics` (#4092).
+const ENFORCEMENT_METRICS_REFRESH_BOUND: std::time::Duration =
+    std::time::Duration::from_millis(250);
+
 async fn metrics_body(server: &ServerImpl) -> String {
     use std::fmt::Write as _;
     let mut body = metrics::gather();
@@ -41460,8 +41471,15 @@ async fn metrics_body(server: &ServerImpl) -> String {
         );
     }
 
-    // Engine enforcement requested vs in force (#4092).
-    server.refresh_engine_enforcement_effective().await;
+    // Engine enforcement requested vs in force (#4092). The refresh probes
+    // actors sequentially, so it is bounded scrape-wide: a slow actor must not
+    // push the scrape past the console peer scraper's timeout. On timeout the
+    // last latched value is reported (the strict-mode watch keeps refreshing).
+    let _ = tokio::time::timeout(
+        ENFORCEMENT_METRICS_REFRESH_BOUND,
+        server.refresh_engine_enforcement_effective(),
+    )
+    .await;
     body.push_str(&server.engine_enforcement.prometheus_text());
 
     // `/cluster` TLS link security (#2454): negotiated signature scheme and
@@ -41912,7 +41930,8 @@ async fn snapshot_blocker_cancel_handler(
     server: ServerImpl,
     axum::extract::Path(key): axum::extract::Path<Key>,
 ) -> Response {
-    let outcome = server.cancel_instance_core(key, None).await;
+    let outcome =
+        nano_server_raft::caller::operator_origin(server.cancel_instance_core(key, None)).await;
     let status = snapshot_blocker_cancel_status(&outcome);
     let detail = match &outcome {
         CancelInstanceOutcome::Canceled => format!("cancelled instance {key}"),

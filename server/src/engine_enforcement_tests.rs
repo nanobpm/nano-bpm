@@ -207,6 +207,61 @@ async fn assert_strict_gate(server: &ServerImpl, holding: bool) {
         !holding,
         "the Falcon frame is held exactly like its REST twin"
     );
+    assert_forwarded_operator_exemption(server, holding);
+    assert_mcp_gate(server, holding).await;
+}
+
+/// A cancellation forwarded on `/cluster` keeps a trusted operator action's
+/// exemption on the owner, but a forwarded client cancellation, or a client
+/// claiming the operator member on `/falcon`, is held (#4092).
+fn assert_forwarded_operator_exemption(server: &ServerImpl, holding: bool) {
+    use nano_falcon_protocol::{Channel, ClientFrame, encode_forwarded_frame};
+    let cancel: ClientFrame = serde_json::from_value(serde_json::json!({
+        "type": "cancelInstance", "corr": 1, "instanceKey": "1"
+    }))
+    .expect("a cancel frame");
+    let alice = CallerClaims::user("alice");
+    let client = encode_forwarded_frame(&cancel, Some(&alice), false).expect("encodes");
+    let operator = encode_forwarded_frame(&cancel, None, true).expect("encodes");
+    let admits =
+        |channel, text: &str| crate::falcon::strict_admits_on(server, channel, text, &cancel);
+    assert_eq!(
+        admits(Channel::Cluster, &client),
+        !holding,
+        "forwarded client write"
+    );
+    assert!(
+        admits(Channel::Cluster, &operator),
+        "forwarded operator cancel"
+    );
+    assert_eq!(
+        admits(Channel::Client, &operator),
+        !holding,
+        "client cannot claim operator"
+    );
+}
+
+/// MCP write tools are held like their REST twins; read tools run (#4092).
+async fn assert_mcp_gate(server: &ServerImpl, holding: bool) {
+    let refused =
+        |v: &serde_json::Value| v.to_string().contains(engine_enforcement::STRICT_REFUSAL);
+    let cluster = crate::mcp::cluster_tools::cluster_tool_servers().remove(0);
+    let call = |name: &str| {
+        crate::mcp::handle_tool_call(
+            server,
+            &cluster,
+            serde_json::json!(1),
+            serde_json::json!({ "name": name, "arguments": {} }),
+        )
+    };
+    for write in [
+        "createProcessInstance",
+        "resolveIncident",
+        "completeUserTask",
+    ] {
+        assert_eq!(refused(&call(write).await), holding, "{write}");
+    }
+    assert!(!refused(&call("getTopology").await), "a read tool runs");
 }
 
 #[tokio::test]

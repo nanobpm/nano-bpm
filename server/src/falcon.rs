@@ -1378,7 +1378,7 @@ async fn reader_loop(
                 // this node may not have the policy yet even when the
                 // forwarding node does. Intra-cluster frames classify as
                 // `ClusterPeer`, which strict mode never holds.
-                if !strict_admits(server, &frame) {
+                if !strict_admits_on(server, channel, &text, &frame) {
                     refuse_frame(server, conn, &frame, Refusal::EnforcementPending);
                     continue;
                 }
@@ -4258,6 +4258,22 @@ pub(crate) fn strict_admits(server: &ServerImpl, frame: &ClientFrame) -> bool {
     }
     let (action, resource) = crate::security_mapping::falcon(frame);
     status.admits(action, resource.kind)
+}
+
+/// [`strict_admits`] for a frame received on `channel` (#4092): a frame a
+/// peer forwarded on the authenticated cluster channel as a trusted operator
+/// action ([`nano_falcon_protocol::OPERATOR_MEMBER`]) keeps the exemption it
+/// had on the forwarding node. The member is ignored on the client channel,
+/// so a client can never claim it.
+pub(crate) fn strict_admits_on(
+    server: &ServerImpl,
+    channel: Channel,
+    text: &str,
+    frame: &ClientFrame,
+) -> bool {
+    let operator =
+        matches!(channel, Channel::Cluster) && nano_falcon_protocol::decode_frame_operator(text);
+    operator || strict_admits(server, frame)
 }
 
 /// Refuses a frame before it runs, handing back a create's submission credit

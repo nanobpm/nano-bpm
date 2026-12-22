@@ -758,11 +758,14 @@ impl PeerLink {
         // node's identity. Every forward funnels through here, so the caller
         // of the task forwarding it rides on every request frame.
         let caller = crate::caller::current();
+        // #4092: a trusted operator action keeps its strict-mode exemption
+        // on the owner it is forwarded to.
+        let operator = crate::caller::is_operator_origin();
         #[allow(
             clippy::expect_used,
             reason = "ClientFrame and CallerClaims are derived-Serialize wire types with no fallible fields; serialization cannot fail"
         )]
-        let txt = nano_falcon_protocol::encode_attributed_frame(&frame, caller.as_ref())
+        let txt = nano_falcon_protocol::encode_forwarded_frame(&frame, caller.as_ref(), operator)
             .expect("ClientFrame serializes");
 
         let (tx, rx) = oneshot::channel();

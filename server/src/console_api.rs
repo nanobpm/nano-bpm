@@ -627,13 +627,19 @@ impl apis::instances::Instances for ServerImpl {
 
         // Console operator action: reuses the same engine-command + leader-forward
         // core as `POST /v2/process-instances/{key}/cancellation`.
-        Ok(match self.cancel_instance_core(instance_key, None).await {
-            Out::Canceled => Resp::Status204_TheInstanceWasCancelled,
-            Out::NotFound(d) => Resp::Status404_NotFound(d),
-            Out::Unavailable(d) => Resp::Status503_TheServiceIsCurrentlyUnavailable(d),
-            Out::Forbidden(d) => Resp::Status403_Forbidden(d),
-            Out::Internal(d) => Resp::Status500_InternalError(d),
-        })
+        Ok(
+            match nano_server_raft::caller::operator_origin(
+                self.cancel_instance_core(instance_key, None),
+            )
+            .await
+            {
+                Out::Canceled => Resp::Status204_TheInstanceWasCancelled,
+                Out::NotFound(d) => Resp::Status404_NotFound(d),
+                Out::Unavailable(d) => Resp::Status503_TheServiceIsCurrentlyUnavailable(d),
+                Out::Forbidden(d) => Resp::Status403_Forbidden(d),
+                Out::Internal(d) => Resp::Status500_InternalError(d),
+            },
+        )
     }
 
     async fn suspend_instance(
