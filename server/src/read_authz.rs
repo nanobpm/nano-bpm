@@ -237,3 +237,74 @@ mod peer_process_id_tests {
         );
     }
 }
+
+/// The internal field an owner attaches to a forwarded row so the gateway
+/// authorizes the row's own process id: the id of the same snapshot the
+/// value was read from, not a second read the instance may have migrated
+/// between. Not part of the public schema (the gateway decodes into the
+/// generated model, which drops it).
+pub(crate) const PEER_ROW_PROCESS_ID: &str = "nanoRowProcessDefinitionId";
+
+/// Serialize `row` and attach its own process id under
+/// [`PEER_ROW_PROCESS_ID`].
+pub(crate) fn with_row_process_id<T: serde::Serialize>(
+    row: T,
+    process_id: &str,
+) -> Result<serde_json::Value, serde_json::Error> {
+    let mut v = serde_json::to_value(row)?;
+    if let Some(o) = v.as_object_mut() {
+        o.insert(
+            PEER_ROW_PROCESS_ID.to_string(),
+            serde_json::Value::String(process_id.to_string()),
+        );
+    }
+    Ok(v)
+}
+
+/// Whether `scope` admits a forwarded row by the process id its owner
+/// attached. A restricted caller fails closed (`Err`, a server error, not a
+/// denial) when the owner omitted it (an older peer); an unrestricted
+/// caller needs no id.
+pub(crate) fn peer_row_readable(
+    scope: &ReadScope,
+    body: &serde_json::Value,
+) -> Result<bool, String> {
+    if scope.is_all() {
+        return Ok(true);
+    }
+    body.get(PEER_ROW_PROCESS_ID)
+        .and_then(|v| v.as_str())
+        .map(|p| scope.admits(p))
+        .ok_or_else(|| "peer returned a row without its process id".to_string())
+}
+
+#[cfg(test)]
+mod peer_row_tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+
+    fn only(p: &str) -> ReadScope {
+        ReadScope::Only(BTreeSet::from([p.to_string()]))
+    }
+
+    /// The forwarded row is authorized by the process id the owner read it
+    /// with (a source-process variable is refused to a target-only reader,
+    /// whatever the instance migrated to since).
+    #[test]
+    fn forwarded_row_is_authorized_by_its_own_process_id() {
+        let body = with_row_process_id(serde_json::json!({"name": "x"}), "A").unwrap();
+        assert_eq!(peer_row_readable(&only("B"), &body), Ok(false));
+        assert_eq!(peer_row_readable(&only("A"), &body), Ok(true));
+        assert_eq!(peer_row_readable(&ReadScope::All, &body), Ok(true));
+    }
+
+    /// An older owner that omits the id fails closed for a restricted
+    /// caller (a server error, never data), and is unchanged for `All`.
+    #[test]
+    fn forwarded_row_without_its_process_id_fails_closed() {
+        let body = serde_json::json!({"name": "x"});
+        assert!(peer_row_readable(&only("A"), &body).is_err());
+        assert_eq!(peer_row_readable(&ReadScope::All, &body), Ok(true));
+    }
+}

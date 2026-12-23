@@ -17105,10 +17105,12 @@ impl ServerImpl {
                     &readstore::RootResolver::new(|k| self.store.process_instance(k)),
                 ))
             }),
-            ReadKind::Variable => self
-                .store
-                .variable(key)
-                .map(|v| serde_json::to_value(variable_result(&v))),
+            ReadKind::Variable => self.store.variable(key).map(|v| {
+                crate::read_authz::with_row_process_id(
+                    variable_result(&v),
+                    &v.process_definition_id,
+                )
+            }),
             ReadKind::ProcessInstanceElementStatistics => {
                 let rows = self.store.element_instances_of_instance(key);
                 (!rows.is_empty() || self.store.process_instance(key).is_some())
@@ -21573,46 +21575,34 @@ impl ServerImpl {
             Resp::Status403_Forbidden(crate::read_authz::ReadFamily::ProcessInstance.forbidden())
         };
         match self.store.variable(key) {
-            Some(v) => match self.instance_readable(&visible, v.instance_key).await {
-                Ok(false) => Ok(forbidden()),
-                Err(e) => Ok(
-                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                        "Peer error",
-                        500,
-                        e,
-                    )),
-                ),
-                Ok(true) => Ok(Resp::Status200_TheVariableIsSuccessfullyReturned(
-                    variable_result(&v),
-                )),
-            },
+            // Authorize the row being returned by its own process id (the
+            // same check `search_variables_visible` applies), never a
+            // second read of the instance that may have migrated since.
+            Some(v) if !visible.admits(&v.process_definition_id) => Ok(forbidden()),
+            Some(v) => Ok(Resp::Status200_TheVariableIsSuccessfullyReturned(
+                variable_result(&v),
+            )),
             None => {
                 if let Some(node) = self.read_route(key) {
                     let (status, body) = self
                         .forward_get(node, crate::falcon::ReadKind::Variable, key)
                         .await;
                     return Ok(match (status, body) {
-                        (200, Some(b)) => match decode_peer_body::<models::VariableResult>(b) {
-                            Ok(r) => match self
-                                .instance_readable(
-                                    &visible,
-                                    r.process_instance_key.0.parse().unwrap_or(0),
+                        (200, Some(b)) => match crate::read_authz::peer_row_readable(&visible, &b) {
+                            Ok(false) => forbidden(),
+                            Err(e) => {
+                                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                                    problem("Peer error", 500, e),
                                 )
-                                .await
-                            {
-                                Ok(true) => Resp::Status200_TheVariableIsSuccessfullyReturned(r),
-                                Ok(false) => forbidden(),
+                            }
+                            Ok(true) => match decode_peer_body::<models::VariableResult>(b) {
+                                Ok(r) => Resp::Status200_TheVariableIsSuccessfullyReturned(r),
                                 Err(e) => {
                                     Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                                        problem("Peer error", 500, e),
+                                        problem("Peer error", 500, e.to_string()),
                                     )
                                 }
                             },
-                            Err(e) => {
-                                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                                    problem("Peer error", 500, e.to_string()),
-                                )
-                            }
                         },
                         (404, _) => Resp::Status404_NotFound(rejection(
                             ProblemKind::NotFound,
