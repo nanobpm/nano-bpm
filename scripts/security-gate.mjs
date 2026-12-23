@@ -321,6 +321,9 @@ export function sarifAlerts(sarif, url, number = null) {
         rule: id,
         path: res.locations?.[0]?.physicalLocation?.artifactLocation?.uri,
         url,
+        // The code scanning alert this result belongs to (#4146), when the
+        // analysis SARIF carries it: the stable identity for dismissals.
+        alertNumber: Number.isInteger(res.properties?.["github/alertNumber"]) ? res.properties["github/alertNumber"] : null,
       });
     }
   }
@@ -789,7 +792,23 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
         message = message ? `${message} Also, ${text}, so its own findings were not checked.` : `${text}, so its own findings were not checked.`;
         continue;
       }
-      alerts.push(...sarifAlerts(sarif.data, `https://github.com/${repo}/security/code-scanning`, `analysis-${own.id}`));
+      // The SARIF carries no dismissals (#4146): look each result's alert up
+      // by its number and drop it only when that alert is dismissed. A result
+      // without an alert number cannot be matched and still blocks; an alert
+      // that cannot be read fails closed.
+      const states = new Map();
+      for (const a of sarifAlerts(sarif.data, `https://github.com/${repo}/security/code-scanning`, `analysis-${own.id}`)) {
+        const { alertNumber, ...alert } = a;
+        if (alertNumber !== null) {
+          if (!states.has(alertNumber)) {
+            const res = overBudget() ? budgetExhausted() : api([`repos/${repo}/code-scanning/alerts/${alertNumber}`]);
+            if (!res.ok) return apiError(res, `reading code scanning alert ${alertNumber} (${key}) of ${sha.slice(0, 12)} failed: ${res.message}, so its dismissal cannot be checked.`);
+            states.set(alertNumber, res.data?.state);
+          }
+          if (states.get(alertNumber) === "dismissed") continue;
+        }
+        alerts.push(alert);
+      }
       const text = `code scanning analysed ${key} out of order (an ancestor's analysis finished after ${sha.slice(0, 12)}'s), so its results were read from analysis ${own.id} of ${sha.slice(0, 12)}.`;
       message = message ? `${message} ${text}` : text;
     }
