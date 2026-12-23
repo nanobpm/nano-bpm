@@ -472,6 +472,10 @@ pub const JOBS_COLD: ResourceDecl = ResourceDecl {
     ..JOBS
 };
 
+/// The cost guard's twins of this family (#3982): search pages and counts
+/// read `jobs_cold` too, so it is measured with [`JOBS`]' gaps and ratchet.
+pub const COST_TWINS: &[(&str, ResourceDecl)] = &[(JOBS.name, JOBS_COLD)];
+
 /// The tables holding job rows: hot first, then cold (#3979).
 pub const JOB_TABLES: &[&str] = &[JOBS.table, JOBS_COLD.table];
 

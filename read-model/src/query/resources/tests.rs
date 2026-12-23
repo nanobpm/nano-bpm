@@ -248,30 +248,49 @@ fn family_costs_are_flat_or_listed(name: &str) {
     let family = FAMILIES.iter().find(|f| f.name == name).unwrap();
     let store = ReadStore::open(None).unwrap();
     let mut failures = Vec::new();
+    // Every measured resource with the name its gaps and ratchet are keyed
+    // on: the family's own resources, then each twin under its base.
+    let measured: Vec<(&str, &ResourceDecl)> = family
+        .resources
+        .iter()
+        .map(|r| (r.name, r))
+        .chain(family.cost_twins.iter().map(|(base, t)| (*base, t)))
+        .collect();
+    for (base, t) in family.cost_twins {
+        assert!(
+            family
+                .resources
+                .iter()
+                .any(|r| r.name == *base && std::ptr::eq(r.fields, t.fields)),
+            "cost twin {} must share the fields of family resource {base}",
+            t.name
+        );
+    }
+    // Per (gap key, shape): whether any measured resource grew on it, so a
+    // gap is stale only when it is flat on the base and every twin.
+    let mut grew: Vec<(String, String, bool)> = Vec::new();
     store
         .with_read_conn(|c| {
-            for r in family.resources {
+            for &(key, r) in &measured {
                 let listed = |id: &str| {
                     family
                         .cost_gaps
                         .iter()
-                        .any(|g| g.resource == r.name && g.shape == id)
+                        .any(|g| g.resource == key && g.shape == id)
                 };
                 let shapes = cost_shapes(r);
                 for s in &shapes {
                     let v = measure(c, r, s, HISTORY).unwrap_or_else(|e| panic!("{} {}: {e}", r.name, s.id()));
-                    match (v.is_flat(), listed(&s.id())) {
-                        (false, false) => failures.push(format!(
+                    if !v.is_flat() && !listed(&s.id()) {
+                        failures.push(format!(
                             "{} `{}` is not flat in history ({v:?}): fix it, or list it in COST_GAPS with a reason and an issue",
                             r.name,
                             s.id()
-                        )),
-                        (true, true) => failures.push(format!(
-                            "{} `{}` is flat now ({v:?}): drop its COST_GAPS entry",
-                            r.name,
-                            s.id()
-                        )),
-                        _ => {}
+                        ));
+                    }
+                    match grew.iter_mut().find(|(k, id, _)| k == key && *id == s.id()) {
+                        Some(e) => e.2 |= !v.is_flat(),
+                        None => grew.push((key.to_string(), s.id(), !v.is_flat())),
                     }
                 }
                 let mut grows = 0usize;
@@ -284,7 +303,7 @@ fn family_costs_are_flat_or_listed(name: &str) {
                 let want = family
                     .pair_cost_ratchet
                     .iter()
-                    .find(|(n, _, _)| *n == r.name)
+                    .find(|(n, _, _)| *n == key)
                     .map_or(0, |(_, n, _)| *n);
                 if grows != want {
                     failures.push(format!(
@@ -292,7 +311,7 @@ fn family_costs_are_flat_or_listed(name: &str) {
                         r.name
                     ));
                 }
-                for g in family.cost_gaps.iter().filter(|g| g.resource == r.name) {
+                for g in family.cost_gaps.iter().filter(|g| g.resource == key) {
                     if !shapes.iter().any(|s| s.id() == g.shape) {
                         failures.push(format!("{}: COST_GAPS names unknown shape `{}`", r.name, g.shape));
                     }
@@ -301,6 +320,18 @@ fn family_costs_are_flat_or_listed(name: &str) {
             Ok(())
         })
         .unwrap();
+    for (key, id, grows) in &grew {
+        if !grows
+            && family
+                .cost_gaps
+                .iter()
+                .any(|g| g.resource == key && g.shape == id)
+        {
+            failures.push(format!(
+                "{key} `{id}` is flat now: drop its COST_GAPS entry"
+            ));
+        }
+    }
     for g in family.cost_gaps {
         assert!(
             family.resources.iter().any(|r| r.name == g.resource),
