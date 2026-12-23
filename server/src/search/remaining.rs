@@ -2873,11 +2873,11 @@ mod audit_logs_layer_tests {
             .unwrap();
     }
 
-    fn seed(store: &ReadStore, salt: u64) {
+    fn seed(store: &ReadStore, offset: u64) {
         for k in 1..=24u64 {
-            insert(store, k, k + salt);
+            insert(store, k, k + offset);
         }
-        insert(store, AUDIT_FAIL_KEY_BASE + 1, 3 + salt);
+        insert(store, AUDIT_FAIL_KEY_BASE + 1, 3 + offset);
     }
 
     fn store() -> ReadStore {
