@@ -291,9 +291,9 @@ fn try_create(c: &Cluster, via: usize) -> Result<u64, String> {
     }
 }
 
-/// The partition that owns a key (the key's high bits encode it).
+/// The partition that owns a key, derived from the engine's key layout.
 fn partition_of(key: u64) -> usize {
-    usize::try_from(key >> 51).unwrap()
+    usize::try_from(nanobpmn_engine_core::partition_of(key)).unwrap()
 }
 
 /// Waits until every running member serves `demo` and commits a create: the
