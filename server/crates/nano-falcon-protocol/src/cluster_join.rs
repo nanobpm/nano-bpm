@@ -325,6 +325,18 @@ pub const FEATURE_ADHOC_SCRIPT_TOOLS: &str = "adhoc-script-tools-v1";
 /// ships to a peer that does not advertise it, and it carries
 /// `CLUSTER_VERSION` 13, which a previous release refuses on log reload.
 pub const FEATURE_DEPLOYMENT_REUSED_DEFINITION: &str = "deployment-reused-definition-v1";
+/// Ad-hoc container output mappings (#4222): an ad-hoc sub-process applies its
+/// own `zeebe:output` mappings when it completes (after propagating its
+/// `outputCollection`, as Camunda does), where a previous release drops them,
+/// so replicas would reach different variable state for the same
+/// `CompleteJob`. The Raft leader marks an entry `adhoc_container_outputs`
+/// only while every member advertises this, every replica applies the entry
+/// under its mark (an unmarked entry completes the container as before), a
+/// marked entry never ships to a peer that does not advertise it, and it
+/// carries `CLUSTER_VERSION` 22
+/// (`nano_server_raft::raft::CLUSTER_VERSION_ADHOC_CONTAINER_OUTPUTS`), which a
+/// previous release refuses on log reload.
+pub const FEATURE_ADHOC_CONTAINER_OUTPUTS: &str = "adhoc-container-outputs-v1";
 /// Disk-pressure start admission (#2277): this binary honours an entry's
 /// `start_admission_shed` stamp, withholding the engine-internal starts
 /// (message starts, timer starts, routed start dispatches) of a command the
@@ -750,6 +762,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_RECEIVE_TASK,
     FEATURE_FANOUT_BYTE_BOUNDS,
     FEATURE_DEPLOYMENT_REUSED_DEFINITION,
+    FEATURE_ADHOC_CONTAINER_OUTPUTS,
     FEATURE_PAGED_COLLECTION,
     FEATURE_PAGED_INSTANCE_FACTS,
     FEATURE_INSTANCE_LESS_CREATE_FORWARD,

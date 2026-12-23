@@ -49,7 +49,7 @@ pub use open_waits::{
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 50;
+const SCHEMA_VERSION: i64 = 51;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -252,7 +252,7 @@ const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = -8864279756468249255;
+const SCHEMA_FINGERPRINT: i64 = -7612861182679757244;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -537,7 +537,10 @@ CREATE TABLE variables (
 -- full table scan. `scope_key` is served by the UNIQUE(scope_key, name) index
 -- and `key` by the primary key.
 CREATE INDEX idx_variables_instance ON variables(instance_key);
-CREATE INDEX idx_variables_name ON variables(name);
+-- `name` then unsigned key order (#4137): the query layer's `name` pages
+-- (`searchVariables`) read in index order instead of sorting every variable
+-- of that name. Reconcile rebuilds the older `(name)`-only shape on open.
+CREATE INDEX idx_variables_name ON variables(name, (key < 0), key);
 CREATE TABLE decision_requirements (
     drg_id        TEXT PRIMARY KEY,
     drg_key       INTEGER NOT NULL,
@@ -16606,6 +16609,7 @@ fn project_event(
         | Event::EnforcementPolicyFenced { .. }
         | Event::MessageCorrelationAckV2Activated { .. }
         | Event::StartDispatchAckActivated { .. }
+        | Event::AdhocContainerOutputsActivated { .. }
         | Event::MessageSubscriptionClosing { .. }
         | Event::MessageSubscriptionOpening { .. }
         | Event::MultiInstanceActivated { .. }

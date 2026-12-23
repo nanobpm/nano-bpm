@@ -521,6 +521,7 @@ pub fn apply_reporting(state: &mut State, event: &Event) -> IdentityApply {
         | Event::BoundaryCancelingListenersActivated { .. }
         | Event::MessageCorrelationAckV2Activated { .. }
         | Event::StartDispatchAckActivated { .. }
+        | Event::AdhocContainerOutputsActivated { .. }
         | Event::MessageStartSubscriptionCreated { .. }
         | Event::RoutedDeliveryRecorded { .. } => subscription::apply_subscription(state, event),
         // A history-only record (#1300): the instance it names was already

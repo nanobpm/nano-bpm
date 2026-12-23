@@ -513,6 +513,9 @@ pub(super) fn apply_subscription(state: &mut State, event: &Event) {
         Event::StartDispatchAckActivated { .. } => {
             state.start_dispatch_ack_latched = true;
         }
+        Event::AdhocContainerOutputsActivated { .. } => {
+            state.adhoc_container_outputs_latched = true;
+        }
 
         Event::MessageStartSubscriptionCreated {
             process_definition_key,

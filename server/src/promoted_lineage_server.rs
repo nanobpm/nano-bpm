@@ -1,0 +1,524 @@
+//! `ServerImpl` glue of the durable observer-promotion lineage (#3703,
+//! ADR 0072), kept out of `main.rs`; the decisions live in
+//! [`crate::promoted_lineage`].
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use crate::deepthi::DeepthiHandle;
+use crate::{
+    CompletedObserverPromotion, ObserverPromotion, ObserverPromotionError, ServerImpl,
+    promoted_lineage, promotion_formed_epoch_marker, raft_log_dir_for, refuse_to_start,
+    restart_safe_formed_epoch,
+};
+
+impl ServerImpl {
+    /// Refuses a new observer promotion when this node already holds a
+    /// committed durable promoted lineage (#3703, ruling R9016). Restaging over
+    /// it could lose acknowledged writes (its directories would be cleared
+    /// before replacements exist), so nothing is changed. The operator
+    /// restarts the node to recover the lineage, or the node adopts a newer
+    /// lineage, which retires the marker.
+    pub(crate) fn refuse_promotion_over_committed_marker(
+        &self,
+    ) -> Result<(), ObserverPromotionError> {
+        if let Some(root) = self.observer_promotion_root() {
+            match promoted_lineage::read_marker(&root) {
+                Ok(None) => {}
+                Ok(Some(marker)) => {
+                    return Err(ObserverPromotionError::DurableLineageHeld {
+                        generation: marker.generation,
+                    });
+                }
+                Err(e) => return Err(ObserverPromotionError::Persist(e)),
+            }
+        }
+        Ok(())
+    }
+
+    /// Stages the durable lineage of partitions `0..n` before any lineage
+    /// changes (#3703) and returns its data root (`None` in an in-memory
+    /// deployment). An observer replicates onto volatile logs; the promoted
+    /// lineage is formed on durable ones under the data root, and only the
+    /// marker written after every baseline is durable makes it survive a
+    /// restart. `begin_staging` refuses when a marker exists and discards its
+    /// own partial staging on failure, so there is nothing to undo.
+    pub(crate) fn stage_promoted_lineage(
+        &self,
+        n: u64,
+    ) -> Result<Option<PathBuf>, ObserverPromotionError> {
+        let durable_root = self.observer_promotion_root();
+        if let Some(root) = &durable_root {
+            let partitions: Vec<u64> = (0..n).collect();
+            if let Err(e) = promoted_lineage::begin_staging(root, &partitions) {
+                return Err(ObserverPromotionError::Persist(e.to_string()));
+            }
+        }
+        Ok(durable_root)
+    }
+
+    /// Builds the fresh member of a self-promoted partition `p` (#3703). A
+    /// manual observer promotion (`require_seeded`) forms its lineage on a
+    /// durable log under the data root, staged by the caller; a
+    /// leader-durable self-promotion keeps the volatile one.
+    pub(crate) async fn bootstrap_promotion_member(
+        &self,
+        me: u64,
+        p: u64,
+        engine: DeepthiHandle,
+        transport: Arc<dyn crate::raft_net::RaftTransport>,
+        require_seeded: bool,
+        evict_terminal: bool,
+    ) -> anyhow::Result<crate::raft::RaftPartition> {
+        let log_dir = if require_seeded {
+            self.raft_member_dir(p)
+        } else {
+            None
+        };
+        match log_dir {
+            Some(dir) => {
+                crate::raft::RaftPartition::bootstrap_fresh_durable_member(
+                    me,
+                    p,
+                    engine,
+                    transport,
+                    dir,
+                    evict_terminal,
+                )
+                .await
+            }
+            None => {
+                crate::raft::RaftPartition::bootstrap_member(
+                    me,
+                    p,
+                    engine,
+                    transport,
+                    None,
+                    evict_terminal,
+                )
+                .await
+            }
+        }
+    }
+
+    /// The data root a manual observer promotion persists its lineage under
+    /// (#3703): the directory holding `raft/p<N>`, `None` in an in-memory
+    /// deployment (the promoted lineage then stays volatile).
+    pub(crate) fn observer_promotion_root(&self) -> Option<PathBuf> {
+        #[cfg(test)]
+        if let Some(root) = self
+            .rebuild_depth_probe
+            .promotion_data_root
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            return Some(root);
+        }
+        let dir = raft_log_dir_for(0)?;
+        Some(dir.parent()?.parent()?.to_path_buf())
+    }
+
+    /// The durable Raft member directory of `p` (`<data_dir>/raft/p<N>`),
+    /// honouring the promotion data root (#3703).
+    pub(crate) fn raft_member_dir(&self, p: u64) -> Option<PathBuf> {
+        self.observer_promotion_root()
+            .map(|root| promoted_lineage::member_dir(&root, p))
+    }
+
+    /// The formed-epoch watermark marker of `p` under its member dir (#3703).
+    pub(crate) fn formed_epoch_marker(&self, p: u64) -> Option<PathBuf> {
+        self.raft_member_dir(p)
+            .map(|d| promotion_formed_epoch_marker(&d))
+    }
+
+    /// Resumes the durable lineage of `p` a committed manual observer
+    /// promotion formed at `epoch` (#3703), at boot. Skips a partition already
+    /// hosted or superseded by a newer lineage; refuses to start when the
+    /// lineage cannot be resumed.
+    pub(crate) async fn resume_promoted_partition(
+        &self,
+        p: u64,
+        epoch: u64,
+        engine: DeepthiHandle,
+        transport: Arc<dyn crate::raft_net::RaftTransport>,
+    ) {
+        let me = u64::from(self.engine.topology().node_id);
+        let _rebuild_guard = self.partition_rebuild_lock(p).lock_owned().await;
+        if self.raft_registry().get(p).is_some() {
+            return;
+        }
+        // Revalidate under the rebuild lock (#3703 review): an
+        // announcement that adopted a newer lineage after the
+        // marker was read moved the register off ours; never
+        // reopen the superseded lineage then.
+        let still_ours = self
+            .promotion_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&p)
+            .copied()
+            == Some((epoch, me));
+        if !still_ours {
+            tracing::warn!(
+                "observer promotion: node {} does not resume its promoted lineage \
+                 of partition {p} (epoch {epoch}): a newer lineage superseded it",
+                me
+            );
+            return;
+        }
+        match self
+            .host_promoted_lineage(p, epoch, engine, transport.clone())
+            .await
+        {
+            Ok(part) => {
+                self.raft_registry().insert(part);
+                tracing::warn!(
+                    "observer promotion: node {} resumed its promoted lineage of \
+                     partition {p} (epoch {epoch}) as sole voter (#3703)",
+                    me
+                );
+            }
+            Err(e) => refuse_to_start(&e),
+        }
+    }
+
+    /// Makes every promoted lineage durable before it accepts a write (#3703):
+    /// each baseline is snapshotted into its durable log directory, then the
+    /// marker commits the promotion. On a failure every partition is rolled back,
+    /// so the node stays an observer.
+    pub(crate) async fn persist_promoted_lineage(
+        &self,
+        root: Option<&Path>,
+        (me, generation, n): (u64, u64, u64),
+        promoted_parts: &[(u64, u64, Arc<crate::raft::RaftPartition>)],
+        epochs: &[u64],
+        reserved: &[(u64, u64, (u64, u64))],
+    ) -> Result<(), ObserverPromotionError> {
+        let Some(root) = root else {
+            return Ok(());
+        };
+        let mut failed = None;
+        for (p, _, part) in promoted_parts {
+            if !self.ensure_promotion_seed_snapshot(part, *p).await {
+                failed = Some(*p);
+                break;
+            }
+        }
+        let marker = promoted_lineage::PromotionMarker {
+            node: me,
+            generation,
+            partitions: promoted_parts
+                .iter()
+                .map(|(p, epoch, _)| promoted_lineage::PromotedPartition {
+                    partition: *p,
+                    epoch: *epoch,
+                })
+                .collect(),
+        };
+        if failed.is_none() {
+            // Revalidated under the marker lock (#3703 review): a
+            // partition that adopted a newer lineage while the baselines
+            // were snapshotted must not be published at its old epoch.
+            match promoted_lineage::commit_marker_if(root, &marker, |e| {
+                self.holds_recovery_reservation(e.partition, e.epoch)
+            }) {
+                Ok(true) => {}
+                Ok(false) => {
+                    tracing::error!(
+                        "observer promotion: a partition adopted a newer lineage before \
+                         the promotion marker committed"
+                    );
+                    failed = Some(n.saturating_sub(1));
+                }
+                Err(e) => {
+                    tracing::error!("observer promotion: cannot commit the promotion marker: {e}");
+                    failed = Some(n.saturating_sub(1));
+                }
+            }
+        }
+        let Some(p) = failed else {
+            return Ok(());
+        };
+        tracing::error!(
+            "observer promotion: partition {p} could not persist its promoted lineage; \
+             rolling back every partition (#3703)"
+        );
+        let rolled_back = self
+            .roll_back_observer_promotion(n.saturating_sub(1), epochs, reserved, Some(root))
+            .await;
+        Err(ObserverPromotionError::Failed {
+            partition: p,
+            rolled_back,
+        })
+    }
+
+    /// Before adopting `leader_node`'s announced `epoch` of `p` (#3703): folds
+    /// this node's committed marker into the promotion register, then durably
+    /// retires `p` from the marker when the announcement wins the fence.
+    /// `false` when the retirement failed: the member is fenced and the
+    /// announcement must not be acknowledged. Callers hold the marker lock.
+    pub(crate) fn retire_marker_before_adoption(
+        &self,
+        marker_guard: &promoted_lineage::MarkerGuard,
+        p: u64,
+        epoch: u64,
+        leader_node: u64,
+        me: u64,
+    ) -> bool {
+        // An announcement can land before boot restored the register
+        // from the marker (#3703 review): fold the committed marker in
+        // first, so the fence below judges the announcement against the
+        // persisted lineage and an older one can never retire it.
+        if let Some(root) = self.observer_promotion_root()
+            && let Ok(Some(marker)) = promoted_lineage::read_marker(&root)
+            && marker.node == me
+        {
+            self.seed_promotion_register(&marker, me);
+        }
+        if leader_node != me {
+            let would_win = {
+                let map = self
+                    .promotion_epoch
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let (cur_epoch, cur_leader) =
+                    map.get(&p).copied().unwrap_or((0, crate::fence::NO_LEADER));
+                crate::fence::wins(cur_epoch, cur_leader, epoch, leader_node)
+            };
+            if would_win
+                && let Some(root) = self.observer_promotion_root()
+                && let Err(e) =
+                    promoted_lineage::retire_partition_locked(marker_guard, &root, p, me)
+            {
+                tracing::error!(
+                    "observer promotion: node {me} cannot retire partition {p} from its \
+                 promotion marker before adopting node {leader_node}'s epoch {epoch}: {e}"
+                );
+                // The rewrite/unlink may have landed without its directory
+                // sync (#3703 review): the persisted lineage is uncertain,
+                // so fence the member now. The adoption mark makes every
+                // owned-partition fence refuse writes for `p` (no write can
+                // be acknowledged that a restart as an observer would
+                // ignore) and stays set until a retried announcement
+                // retires the marker and installs the new receiver.
+                self.fence_partition_on_uncertain_retirement(p);
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The committed manual observer promotion this node resumes at boot
+    /// (#3703), `None` on a voter, without a data root, or when there is no
+    /// committed promotion (a staged one is discarded). Seeds the promotion
+    /// register of every marked partition, so the resumed lineage is served
+    /// and not demoted. Refuses to start on an unreadable or foreign marker.
+    pub(crate) fn recover_promoted_lineage_at_boot(
+        &self,
+        topology: &crate::cluster::Topology,
+    ) -> Option<promoted_lineage::PromotionMarker> {
+        if !topology.is_local_observer() {
+            return None;
+        }
+        let root = self.observer_promotion_root()?;
+        let me = u64::from(topology.node_id);
+        // Under the marker lock (#3703 review): an announcement retires a
+        // partition from the marker under the same lock, so the marker read
+        // and the register seeding are atomic against it.
+        let marker_guard = promoted_lineage::marker_lock();
+        let marker = match promoted_lineage::recover_at_boot_locked(
+            &marker_guard,
+            &root,
+            me,
+            topology.num_partitions,
+        ) {
+            Ok(marker) => marker?,
+            Err(e) => refuse_to_start(&e),
+        };
+        self.seed_promotion_register(&marker, me);
+        Some(marker)
+    }
+
+    /// Seeds the promotion register from this node's committed `marker`
+    /// (#3703): each marked partition is registered at its marked epoch
+    /// unless the register already holds an entry that wins over it, so a
+    /// newer announcement that landed first is never overwritten. Callers
+    /// hold the marker lock.
+    pub(crate) fn seed_promotion_register(
+        &self,
+        marker: &promoted_lineage::PromotionMarker,
+        me: u64,
+    ) {
+        let mut map = self
+            .promotion_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for entry in &marker.partitions {
+            let (cur_epoch, cur_leader) = map
+                .get(&entry.partition)
+                .copied()
+                .unwrap_or((0, crate::fence::NO_LEADER));
+            if (cur_epoch, cur_leader) == (entry.epoch, me)
+                || crate::fence::wins(cur_epoch, cur_leader, entry.epoch, me)
+            {
+                map.insert(entry.partition, (entry.epoch, me));
+            }
+        }
+    }
+
+    /// Hosts the durable lineage a committed manual observer promotion
+    /// formed for `p` at `epoch` (#3703), and checks the recovered log
+    /// against the marker ([`promoted_lineage::verify_recovered_lineage`]).
+    /// `Err` when the node must refuse to start.
+    pub(crate) async fn host_promoted_lineage(
+        &self,
+        p: u64,
+        epoch: u64,
+        engine: DeepthiHandle,
+        transport: Arc<dyn crate::raft_net::RaftTransport>,
+    ) -> Result<Arc<crate::raft::RaftPartition>, String> {
+        let me = u64::from(self.engine.topology().node_id);
+        let dir = self
+            .raft_member_dir(p)
+            .ok_or_else(|| format!("partition {p}: no data directory for the promoted lineage"))?;
+        let formed = restart_safe_formed_epoch(None, Some(&promotion_formed_epoch_marker(&dir)))
+            .map_err(|e| format!("partition {p}: cannot read the formed promotion epoch: {e}"))?;
+        let part =
+            crate::raft::RaftPartition::bootstrap_member(me, p, engine, transport, Some(dir), true)
+                .await
+                .map_err(|e| format!("partition {p}: cannot resume the promoted lineage: {e}"))?;
+        let voters = match part.effective_voter_ids().await {
+            Ok(v) => v,
+            Err(e) => {
+                part.raft.shutdown().await.ok();
+                return Err(format!(
+                    "partition {p}: cannot read the promoted lineage's membership: {e}"
+                ));
+            }
+        };
+        if let Err(e) = promoted_lineage::verify_recovered_lineage(me, p, epoch, &voters, formed) {
+            part.raft.shutdown().await.ok();
+            return Err(e);
+        }
+        Ok(Arc::new(part))
+    }
+
+    /// Restores the completed-promotion record of a resumed manual observer
+    /// promotion (#3703), so a repeated request at the same generation is
+    /// idempotent, and restarts the fence loop of its lineages.
+    pub(crate) async fn resume_observer_promotion(
+        &self,
+        marker: &promoted_lineage::PromotionMarker,
+    ) {
+        let report = marker
+            .partitions
+            .iter()
+            .map(|e| ObserverPromotion {
+                partition: e.partition,
+                epoch: e.epoch,
+                promoted: true,
+                applied_index: None,
+                durable: true,
+            })
+            .collect();
+        // Only a marker covering EVERY partition is a completed promotion
+        // (#3703 review): after a partial retirement, caching the remainder
+        // would answer a higher-generation request `AlreadyPromoted` while the
+        // retired partition is led elsewhere. The remaining lineages are
+        // still resumed and fenced.
+        if marker.covers_all(self.engine.topology().num_partitions) {
+            *self.observer_promotion.lock().await = Some(CompletedObserverPromotion {
+                generation: marker.generation,
+                report,
+            });
+        }
+        self.spawn_promoted_observer_fence(
+            marker
+                .partitions
+                .iter()
+                .map(|e| (e.partition, e.epoch))
+                .collect(),
+        );
+    }
+
+    /// Rolls back an observer promotion's partitions `0..=last` (#3590):
+    /// each partition still holding this promotion's reservation is rebuilt
+    /// as a leaderless receiver, every reservation is released, and a
+    /// staged durable lineage under `root` is discarded (#3703). Returns the
+    /// partitions rebuilt.
+    pub(crate) async fn roll_back_observer_promotion(
+        &self,
+        last: u64,
+        epochs: &[u64],
+        reserved: &[(u64, u64, (u64, u64))],
+        root: Option<&Path>,
+    ) -> Vec<u64> {
+        let mut rolled_back = Vec::new();
+        for (q, &epoch_q) in (0..=last).zip(epochs.iter()) {
+            // A newer lineage adopted meanwhile is preserved: only a
+            // partition still holding this promotion's reservation is rolled
+            // back.
+            if !self.holds_recovery_reservation(q, epoch_q) {
+                continue;
+            }
+            if self.rebuild_as_receiver(q, crate::fence::NO_LEADER).await {
+                rolled_back.push(q);
+            }
+        }
+        for &(q, epoch, prev) in reserved {
+            self.release_recovery_epoch(q, epoch, prev);
+        }
+        // The receivers replicate onto volatile logs again, so the staged
+        // directories are unused; a failure leaves them to the boot-time
+        // cleanup (no marker was committed).
+        if let Some(root) = root
+            && let Err(e) = promoted_lineage::abort_staging(root)
+        {
+            tracing::warn!("observer promotion: cannot discard the staged lineage: {e}");
+        }
+        rolled_back
+    }
+
+    /// Fences partition `p` after a marker retirement whose persistence is
+    /// uncertain (#3703 review): sets a fresh adoption mark without moving the
+    /// promotion register, so the standing group stops acknowledging writes
+    /// while a retried announcement still wins the fence and retires again.
+    pub(crate) fn fence_partition_on_uncertain_retirement(&self, p: u64) {
+        // Same lock order as an adoption: the mark is set under the epoch
+        // lock, so no fence reads the register without seeing it.
+        let _epochs = self
+            .promotion_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let generation = self
+            .promotion_adoption_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .saturating_add(1);
+        self.promotion_adoption_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(p, generation);
+    }
+}
+
+/// Display text of the #3703 `ObserverPromotionError` variants.
+pub(crate) fn fmt_promotion_error(
+    f: &mut std::fmt::Formatter<'_>,
+    e: &ObserverPromotionError,
+) -> std::fmt::Result {
+    match e {
+        ObserverPromotionError::DurableLineageHeld { generation } => write!(
+            f,
+            "this node already holds a durable promoted lineage (recovery generation \
+             {generation}); nothing was changed. Restart the node to recover that \
+             lineage, or let it adopt a newer lineage, which retires it"
+        ),
+        ObserverPromotionError::Persist(detail) => write!(
+            f,
+            "the promoted lineage could not be persisted ({detail}); the node is still \
+             an observer; retry the promotion"
+        ),
+        _ => Ok(()),
+    }
+}
