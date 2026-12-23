@@ -30111,6 +30111,27 @@ impl ServerImpl {
     /// at `epoch` (adopted and rebuilt as its receiver, or it is our own
     /// announcement). `false` when the fence refused it or the rebuild failed:
     /// the synchronous step-down barrier must then not report success.
+    /// Fences partition `p` after a marker retirement whose persistence is
+    /// uncertain (#3703 review): sets a fresh adoption mark without moving the
+    /// promotion register, so the standing group stops acknowledging writes
+    /// while a retried announcement still wins the fence and retires again.
+    pub(crate) fn fence_partition_on_uncertain_retirement(&self, p: u64) {
+        // Same lock order as an adoption: the mark is set under the epoch
+        // lock, so no fence reads the register without seeing it.
+        let _epochs = self
+            .promotion_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let generation = self
+            .promotion_adoption_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .saturating_add(1);
+        self.promotion_adoption_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(p, generation);
+    }
+
     pub(crate) async fn handle_promotion(&self, p: u64, epoch: u64, leader_node: u64) -> bool {
         let me = self.engine.topology().node_id as u64;
         // Serialize the fence selection with the receiver installation and the
@@ -30159,6 +30180,14 @@ impl ServerImpl {
                         "observer promotion: node {me} cannot retire partition {p} from its \
                      promotion marker before adopting node {leader_node}'s epoch {epoch}: {e}"
                     );
+                    // The rewrite/unlink may have landed without its directory
+                    // sync (#3703 review): the persisted lineage is uncertain,
+                    // so fence the member now. The adoption mark makes every
+                    // owned-partition fence refuse writes for `p` (no write can
+                    // be acknowledged that a restart as an observer would
+                    // ignore) and stays set until a retried announcement
+                    // retires the marker and installs the new receiver.
+                    self.fence_partition_on_uncertain_retirement(p);
                     return false;
                 }
             }

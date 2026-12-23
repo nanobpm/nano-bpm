@@ -89,7 +89,7 @@ pub(crate) fn member_dir(root: &Path, p: u64) -> PathBuf {
     raft_dir(root).join(format!("p{p}"))
 }
 
-fn marker_path(root: &Path) -> PathBuf {
+pub(crate) fn marker_path(root: &Path) -> PathBuf {
     raft_dir(root).join(MARKER_FILE)
 }
 
@@ -101,7 +101,18 @@ fn staging_path(root: &Path) -> PathBuf {
 /// the crate's Windows-safe helper: opening a directory as a file fails on
 /// Windows, where the rename is already durable once it returns.
 fn sync_dir(dir: &Path) -> std::io::Result<()> {
-    crate::sync_marker_parent_dir(Some(dir))
+    crate::sync_marker_parent_dir(Some(normalize_dir(dir)))
+}
+
+/// An empty path names the current directory (the root of a relative
+/// journal such as `journal.jsonl`), but `File::open("")` fails: map it
+/// to `.` so every directory sync opens a real path (#3703 review).
+fn normalize_dir(dir: &Path) -> &Path {
+    if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    }
 }
 
 /// Writes `bytes` to `path` atomically: temp file, fsync, rename, fsync of
@@ -412,6 +423,15 @@ pub(crate) fn verify_recovered_lineage(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A relative journal (`journal.jsonl`) yields an empty root: syncing it
+    /// must open the current directory, not fail with ENOENT (#3703 review).
+    #[test]
+    fn sync_dir_of_empty_relative_root_syncs_current_dir() {
+        assert_eq!(normalize_dir(Path::new("")), Path::new("."));
+        assert_eq!(normalize_dir(Path::new("a")), Path::new("a"));
+        sync_dir(Path::new("")).expect("empty root syncs as `.`");
+    }
 
     /// #3703 review: once the marker is durably written, a failure to drop
     /// the staging record must not report the commit as failed (the caller

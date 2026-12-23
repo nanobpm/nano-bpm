@@ -2652,3 +2652,31 @@ async fn promoted_observer_lineage_survives_a_restart() {
         }
     }
 }
+
+/// #3703 review: a marker retirement whose persistence is uncertain (here the
+/// marker cannot even be read) must refuse the adoption AND fence the
+/// standing member, so it acknowledges no write a restart would ignore; the
+/// register is untouched so a retried announcement still wins the fence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_marker_retirement_fences_the_member() {
+    let nodes = start_observer_cluster().await;
+    let observer = &nodes[OBSERVER as usize];
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(observer, root.path());
+    // A directory where the marker file belongs: reading it fails.
+    std::fs::create_dir_all(crate::promoted_lineage::marker_path(root.path()))
+        .expect("unreadable marker");
+    assert!(!observer.promotion_adoption_pending(0));
+    assert!(
+        !observer.handle_promotion(0, 99, 0).await,
+        "a failed retirement refuses the adoption"
+    );
+    assert!(
+        observer.promotion_adoption_pending(0),
+        "the member is fenced while the retirement is uncertain"
+    );
+    assert!(
+        !observer.promotion_epoch_is(0, 99, 0),
+        "the register does not move, so a retry still wins the fence"
+    );
+}
