@@ -249,10 +249,25 @@ impl ServerImpl {
         body: &Option<models::UserTaskSearchQuery>,
     ) -> Result<apis::user_task::SearchUserTasksResponse, ()> {
         use apis::user_task::SearchUserTasksResponse as Resp;
-        Ok(Resp::Status200_TheUserTaskSearchResult(page_or_400!(
-            nanobpmn_search::user_task::search_user_tasks(&self.read_source(), body.as_ref()),
-            Resp
-        )))
+
+        let started = std::time::Instant::now();
+        match user_tasks_layer::search(&self.read_source(), body.as_ref()) {
+            Ok(Some((result, stats))) => {
+                super::observe_query("searchUserTasks", &stats, started.elapsed());
+                Ok(Resp::Status200_TheUserTaskSearchResult(result))
+            }
+            Ok(None) => Ok(Resp::Status200_TheUserTaskSearchResult(page_or_400!(
+                nanobpmn_search::user_task::search_user_tasks(&self.read_source(), body.as_ref()),
+                Resp
+            ))),
+            Err(layer::LayerError::Cursor(e)) => Ok(Resp::Status400_TheProvidedDataIsNotValid(
+                crate::invalid_cursor_problem(&e),
+            )),
+            Err(layer::LayerError::Read(e)) => {
+                tracing::error!(route = "searchUserTasks", "user task search failed: {e}");
+                Err(())
+            }
+        }
     }
 
     /// Searches variables in the read model. Each variable is reported under the
@@ -846,6 +861,205 @@ pub(crate) mod incidents_layer {
     }
 }
 
+/// `searchUserTasks` on the read-model query layer (#3878): the same shape as
+/// [`incidents_layer`] over the declared
+/// [`USER_TASKS`](nanobpmn_read_model::query::resources::remaining::USER_TASKS)
+/// fields. Pushed: `userTaskKey`, `processInstanceKey`, `elementInstanceKey`,
+/// `state` and a non-empty `assignee` equality, sorted by key or
+/// `creationDate`. Everything else (variable, suspension, date, candidate
+/// and `$or` filters, other sorts, offset or backward paging) yields `None`
+/// and the in-memory pipeline answers it.
+pub(crate) mod user_tasks_layer {
+    use nanobpmn_read_model::query::resources::remaining::{
+        USER_TASK_STATE_CANCELED, USER_TASK_STATE_COMPLETED, USER_TASK_STATE_CREATED, USER_TASKS,
+    };
+    use nanobpmn_read_model::query::{Op, Predicate, QueryStats, Sort, Value};
+    use nanobpmn_read_model::{RootResolver, RowPushdown, UserTaskRow};
+    use nanobpmn_search::source::ReadSource;
+    use nanobpmn_search::user_task::{
+        UserTaskVariableIndex, match_user_task_filter, user_task_result,
+    };
+    use nanobpmn_search::{models, query};
+
+    use super::layer::{self, LayerError, canonical_key, eq};
+
+    /// The filter as layer predicates, or `None` when some part of it is not
+    /// exactly expressible. Destructured without `..`: a new filter field
+    /// must be classified here.
+    pub(crate) fn predicates(f: &models::UserTaskFilter) -> Option<Vec<Predicate>> {
+        let models::UserTaskFilter {
+            state,
+            is_suspended,
+            assignee,
+            business_id,
+            priority,
+            element_id,
+            name,
+            candidate_group,
+            candidate_user,
+            tenant_id,
+            process_definition_id,
+            creation_date,
+            completion_date,
+            follow_up_date,
+            due_date,
+            process_instance_variables,
+            local_variables,
+            user_task_key,
+            process_definition_key,
+            process_instance_key,
+            element_instance_key,
+            tags,
+            dollar_or,
+        } = f;
+        if is_suspended.is_some()
+            || business_id.is_some()
+            || priority.is_some()
+            || element_id.is_some()
+            || name.is_some()
+            || candidate_group.is_some()
+            || candidate_user.is_some()
+            || process_definition_id.is_some()
+            || creation_date.is_some()
+            || completion_date.is_some()
+            || follow_up_date.is_some()
+            || due_date.is_some()
+            || process_instance_variables.is_some()
+            || local_variables.is_some()
+            || process_definition_key.is_some()
+            || tags.is_some()
+            || dollar_or.as_ref().is_some_and(|o| !o.is_empty())
+        {
+            return None;
+        }
+        let mut preds = Vec::new();
+        match tenant_id {
+            None => {}
+            Some(models::StringFilterProperty::String(t)) if t == "<default>" => {}
+            Some(_) => return None,
+        }
+        if let Some(k) = user_task_key {
+            preds.push(eq("userTaskKey", canonical_key(&k.0)?));
+        }
+        match process_instance_key {
+            None => {}
+            Some(models::ProcessInstanceKeyFilterProperty::ProcessInstanceKey(k)) => {
+                preds.push(eq("processInstanceKey", canonical_key(&k.0)?))
+            }
+            Some(_) => return None,
+        }
+        if let Some(k) = element_instance_key {
+            preds.push(eq("elementInstanceKey", canonical_key(&k.0)?));
+        }
+        match state {
+            None => {}
+            Some(models::UserTaskStateFilterProperty::UserTaskStateEnum(e)) => {
+                let code = match e {
+                    models::UserTaskStateEnum::Created => USER_TASK_STATE_CREATED,
+                    models::UserTaskStateEnum::Completed => USER_TASK_STATE_COMPLETED,
+                    models::UserTaskStateEnum::Canceled => USER_TASK_STATE_CANCELED,
+                    _ => return None,
+                };
+                preds.push(eq("state", code));
+            }
+            Some(_) => return None,
+        }
+        match assignee {
+            None => {}
+            // An empty assignee matches the unassigned (NULL) rows in the
+            // matcher, which a SQL equality never does.
+            Some(models::StringFilterProperty::String(a)) if !a.is_empty() => preds.push(
+                Predicate::new("assignee", Op::Eq, vec![Value::Text(a.clone())]),
+            ),
+            Some(_) => return None,
+        }
+        Some(preds)
+    }
+
+    /// The single sort, if the layer serves it exactly: none (key order) or
+    /// `creationDate`.
+    fn sort(body: Option<&models::UserTaskSearchQuery>) -> Option<Option<Sort>> {
+        let keys = query::sort_keys(
+            body.and_then(|q| q.sort.as_ref()),
+            |r: &models::UserTaskSearchQuerySortRequest| (r.field.clone(), r.order),
+        );
+        match keys.as_slice() {
+            [] => Some(None),
+            [k] if k.field == "creationDate" => Some(Some(Sort {
+                field: k.field.clone(),
+                descending: k.descending,
+            })),
+            // Honoured by the in-memory pipeline (`user_task_sort_val`).
+            _ => None,
+        }
+    }
+
+    fn sort_value(row: &UserTaskRow, sort: &Option<Sort>) -> Value {
+        match sort.as_ref().map(|s| s.field.as_str()) {
+            // Stored saturated, so the clamped mapper value is the SQL value.
+            Some("creationDate") => Value::Int(row.created_at_ms as i64),
+            _ => Value::Int(row.key as i64),
+        }
+    }
+
+    fn fetch<S: ReadSource + ?Sized>(store: &S, keys: &[u64]) -> Vec<UserTaskRow> {
+        layer::fetch_in_order(keys, |r: &UserTaskRow| r.key, |keys| {
+            store.user_tasks_matching(&RowPushdown {
+                keys: Some(keys),
+                ..RowPushdown::default()
+            })
+        })
+    }
+
+    /// Runs the search on the layer, or `None` for the in-memory pipeline.
+    pub(crate) fn search<S: ReadSource + ?Sized>(
+        store: &S,
+        body: Option<&models::UserTaskSearchQuery>,
+    ) -> Result<Option<(models::UserTaskSearchQueryResult, QueryStats)>, LayerError> {
+        let filter = body.and_then(|q| q.filter.as_ref());
+        let Some(predicates) = filter.map_or(Some(Vec::new()), predicates) else {
+            return Ok(None);
+        };
+        let Some(sort) = sort(body) else {
+            return Ok(None);
+        };
+        let Some((after, limit)) = query::keyset_window::<u64>(body.and_then(|q| q.page.as_ref()))
+            .map_err(LayerError::Cursor)?
+        else {
+            return Ok(None);
+        };
+        // No pushed filter references variables or suspension, so the
+        // matcher needs no variable index.
+        let vars = UserTaskVariableIndex::default();
+        let served = layer::serve(
+            store,
+            layer::Request {
+                resource: &USER_TASKS,
+                predicates,
+                sort,
+                after,
+                limit,
+                fetch: &|keys| fetch(store, keys),
+                keep: &|r| filter.is_none_or(|f| match_user_task_filter(r, f, &vars)),
+                position: &|r, sort| (r.key, sort_value(r, sort)),
+            },
+        )?;
+        let rows = served.rows;
+        let mut response = query::page_response(
+            served.total,
+            rows.first().map(|r| r.key),
+            rows.last().map(|r| r.key),
+        );
+        response.has_more_total_items = served.has_more_total;
+        let roots = RootResolver::new(|k| store.process_instance(k));
+        let items = rows.iter().map(|t| user_task_result(t, &roots)).collect();
+        Ok(Some((
+            models::UserTaskSearchQueryResult::new(response, items),
+            served.stats,
+        )))
+    }
+}
+
 #[cfg(test)]
 mod incidents_layer_tests {
     use nanobpmn_engine_core::{Event, IncidentKind};
@@ -1292,5 +1506,339 @@ mod incidents_layer_tests {
             "{}",
             racy.calls.get()
         );
+    }
+}
+
+#[cfg(test)]
+mod user_tasks_layer_tests {
+    use nanobpmn_engine_core::Event;
+    use nanobpmn_read_model::ReadStore;
+    use nanobpmn_read_model::query::ReadModelError;
+    use nanobpmn_search::models;
+    use serde_json::{Value, json};
+
+    use super::{layer, user_tasks_layer};
+
+    fn created(k: u64) -> Event {
+        Event::UserTaskCreated {
+            user_task_key: k,
+            instance_key: 100 + k % 4,
+            element_instance_key: 1000 + k % 7,
+            element_id: "t".into(),
+            // Ties on creation time exercise the key tie-break.
+            created_at: 1_000 * (k / 3),
+            assignee: match k % 3 {
+                0 => None,
+                1 => Some("ann".into()),
+                _ => Some("bob".into()),
+            },
+            candidate_groups: vec![],
+            candidate_users: vec![],
+            due_date: None,
+            follow_up_date: None,
+            priority: 50,
+            form_key: None,
+            external_form_reference: None,
+        }
+    }
+
+    fn complete(k: u64) -> Event {
+        Event::UserTaskCompleted {
+            user_task_key: k,
+            instance_key: 100 + k % 4,
+            completed_at: 99_999,
+        }
+    }
+
+    fn store() -> ReadStore {
+        let s = ReadStore::open(None).unwrap();
+        for k in 1..=30u64 {
+            s.export(&[&created(k)]).unwrap();
+        }
+        for k in [3u64, 8, 9, 21] {
+            s.export(&[&complete(k)]).unwrap();
+        }
+        s.export(&[&Event::UserTaskCanceled {
+            user_task_key: 11,
+            instance_key: 103,
+            canceled_at: 99_999,
+        }])
+        .unwrap();
+        s
+    }
+
+    fn body(filter: &Value, sort: &Value, page: Value) -> models::UserTaskSearchQuery {
+        let mut q = json!({ "page": page });
+        if !filter.is_null() {
+            q["filter"] = filter.clone();
+        }
+        if !sort.is_null() {
+            q["sort"] = sort.clone();
+        }
+        serde_json::from_value(q).unwrap()
+    }
+
+    fn both(s: &ReadStore, q: &models::UserTaskSearchQuery) -> Option<(Value, Value)> {
+        let legacy = nanobpmn_search::user_task::search_user_tasks(s, Some(q));
+        let layer = user_tasks_layer::search(s, Some(q));
+        match (layer, legacy) {
+            (Ok(None), _) => None,
+            (Ok(Some((l, _))), Ok(r)) => Some((
+                serde_json::to_value(l).unwrap(),
+                serde_json::to_value(r).unwrap(),
+            )),
+            (Err(layer::LayerError::Cursor(a)), Err(b)) => {
+                assert_eq!(a.field, b.field);
+                Some((Value::Null, Value::Null))
+            }
+            (l, r) => panic!("layer {l:?} vs in-memory {:?}", r.map(|_| ())),
+        }
+    }
+
+    fn filters() -> Vec<Value> {
+        vec![
+            Value::Null,
+            json!({}),
+            json!({ "$or": [] }),
+            json!({ "userTaskKey": "5" }),
+            json!({ "userTaskKey": "999" }),
+            json!({ "processInstanceKey": "101" }),
+            json!({ "elementInstanceKey": "1003" }),
+            json!({ "state": "CREATED" }),
+            json!({ "state": "COMPLETED" }),
+            json!({ "state": "CANCELED" }),
+            json!({ "assignee": "ann" }),
+            json!({ "assignee": "nobody" }),
+            json!({ "tenantId": "<default>" }),
+            json!({ "state": "CREATED", "processInstanceKey": "102" }),
+            json!({ "state": "CREATED", "assignee": "bob" }),
+            json!({ "state": "COMPLETED", "elementInstanceKey": "1001", "tenantId": "<default>" }),
+        ]
+    }
+
+    fn sorts() -> Vec<Value> {
+        let mut out = vec![Value::Null];
+        for o in ["ASC", "DESC"] {
+            out.push(json!([{ "field": "creationDate", "order": o }]));
+        }
+        out
+    }
+
+    /// Every pushed filter, sort and page size: identical results, order and
+    /// pagination (cursors, totals) to the in-memory pipeline.
+    #[test]
+    fn layer_matches_the_in_memory_pipeline() {
+        let s = store();
+        for filter in filters() {
+            for sort in sorts() {
+                for limit in [1u64, 4, 7, 100] {
+                    let first = body(&filter, &sort, json!({ "limit": limit }));
+                    let (l, r) = both(&s, &first)
+                        .unwrap_or_else(|| panic!("layer deferred {filter} {sort}"));
+                    assert_eq!(l, r, "{filter} {sort} limit {limit}");
+                    let mut end = l["page"]["endCursor"].clone();
+                    let mut pages = 0;
+                    while let Some(after) = end.as_str().map(str::to_owned) {
+                        let q = body(&filter, &sort, json!({ "limit": limit, "after": after }));
+                        let (l, r) = both(&s, &q).expect("cursor page deferred");
+                        assert_eq!(l, r, "{filter} {sort} limit {limit} after {after}");
+                        end = l["page"]["endCursor"].clone();
+                        pages += 1;
+                        assert!(pages <= 31, "paging does not terminate");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_cursor_outside_the_result_is_rejected_like_the_in_memory_pipeline() {
+        let s = store();
+        // Key 999 does not exist; key 3 is completed, outside a CREATED filter.
+        for (filter, key) in [(json!({}), 999u64), (json!({ "state": "CREATED" }), 3)] {
+            let after = nanobpmn_search::query::encode_cursor(key);
+            let q = body(&filter, &Value::Null, json!({ "limit": 2, "after": after }));
+            assert_eq!(both(&s, &q), Some((Value::Null, Value::Null)));
+        }
+    }
+
+    /// What the layer cannot express exactly defers to the in-memory pipeline.
+    #[test]
+    fn inexpressible_requests_defer() {
+        let s = store();
+        let page = || json!({ "limit": 2 });
+        for (filter, sort) in [
+            (json!({ "userTaskKey": "05" }), Value::Null),
+            (json!({ "state": "CREATING" }), Value::Null),
+            (json!({ "assignee": "" }), Value::Null),
+            (json!({ "assignee": { "$like": "a*" } }), Value::Null),
+            (json!({ "tenantId": "other" }), Value::Null),
+            (json!({ "isSuspended": false }), Value::Null),
+            (json!({ "elementId": "t" }), Value::Null),
+            (json!({ "candidateGroup": "g" }), Value::Null),
+            (
+                json!({ "processInstanceVariables": [{ "name": "x", "value": "1" }] }),
+                Value::Null,
+            ),
+            (json!({ "$or": [{ "assignee": "ann" }] }), Value::Null),
+            (Value::Null, json!([{ "field": "priority" }])),
+            (
+                Value::Null,
+                json!([{ "field": "creationDate" }, { "field": "priority" }]),
+            ),
+        ] {
+            let q = body(&filter, &sort, page());
+            assert!(
+                matches!(user_tasks_layer::search(&s, Some(&q)), Ok(None)),
+                "{filter} {sort}"
+            );
+        }
+        let q = body(&Value::Null, &Value::Null, json!({ "from": 2, "limit": 2 }));
+        assert!(matches!(user_tasks_layer::search(&s, Some(&q)), Ok(None)));
+    }
+
+    #[test]
+    fn total_is_capped_with_has_more_total_items() {
+        let s = ReadStore::open(None).unwrap();
+        let n = layer::TOTAL_CAP as u64 + 3;
+        for k in 1..=n {
+            s.export(&[&created(k)]).unwrap();
+        }
+        let q = body(&Value::Null, &Value::Null, json!({ "limit": 1 }));
+        let (r, stats) = user_tasks_layer::search(&s, Some(&q)).unwrap().unwrap();
+        assert_eq!(r.page.total_items, layer::TOTAL_CAP as i64);
+        assert!(r.page.has_more_total_items);
+        assert_eq!(stats.rows_returned, 1);
+    }
+
+    /// A store that completes tasks right after page key selections (the
+    /// count is the first `select_keys`), i.e. between selection and fetch.
+    struct CompleteAfterSelect {
+        store: ReadStore,
+        /// Completed after the first page selection.
+        task: u64,
+        calls: std::cell::Cell<usize>,
+        /// Page selections whose every selected task is completed.
+        complete_selected: usize,
+    }
+
+    struct Hooked<'a>(&'a CompleteAfterSelect);
+
+    impl std::ops::Deref for Hooked<'_> {
+        type Target = ReadStore;
+        fn deref(&self) -> &ReadStore {
+            &self.0.store
+        }
+    }
+
+    impl Hooked<'_> {
+        fn select_keys(
+            &self,
+            resource: &nanobpmn_read_model::query::ResourceDecl,
+            spec: &nanobpmn_read_model::query::QuerySpec,
+            opts: nanobpmn_read_model::query::ReadOptions,
+            residual: &mut nanobpmn_read_model::query::conn::ResidualFn<'_>,
+        ) -> Result<
+            (
+                nanobpmn_read_model::query::Page<i64>,
+                nanobpmn_read_model::query::QueryStats,
+            ),
+            ReadModelError,
+        > {
+            let this = self.0;
+            let out = this.store.select_keys(resource, spec, opts, residual);
+            this.calls.set(this.calls.get() + 1);
+            if this.calls.get() >= 2
+                && this.calls.get() < 2 + this.complete_selected
+                && let Ok((page, _)) = &out
+            {
+                for &k in &page.items {
+                    this.store.export(&[&complete(k as u64)]).unwrap();
+                }
+            }
+            if this.calls.get() == 2 && this.task != 0 {
+                this.store.export(&[&complete(this.task)]).unwrap();
+            }
+            out
+        }
+    }
+
+    nanobpmn_search::impl_read_source!(CompleteAfterSelect, |s| Hooked(s));
+
+    fn racy(task: u64, complete_selected: usize) -> CompleteAfterSelect {
+        CompleteAfterSelect {
+            store: store(),
+            task,
+            calls: std::cell::Cell::new(0),
+            complete_selected,
+        }
+    }
+
+    fn created_filter() -> Value {
+        json!({ "state": "CREATED" })
+    }
+
+    /// A task completed between key selection and the row fetch is never
+    /// served by a `CREATED` search as `COMPLETED`.
+    #[test]
+    fn created_search_never_serves_a_task_completed_after_selection() {
+        let r = racy(1, 0);
+        let q = body(&created_filter(), &Value::Null, json!({ "limit": 5 }));
+        let (res, _) = user_tasks_layer::search(&r, Some(&q)).unwrap().unwrap();
+        assert!(r.calls.get() >= 2, "count + page selection (+ refill)");
+        let v = serde_json::to_value(res).unwrap();
+        let items = v["items"].as_array().unwrap();
+        assert_eq!(items.len(), 5, "{v}");
+        for it in items {
+            assert_eq!(it["state"], "CREATED", "{it}");
+            assert_ne!(it["userTaskKey"], "1", "{it}");
+        }
+    }
+
+    /// With `limit: 1`, completing the only selected task refills the page
+    /// from the next open task and keeps a cursor.
+    #[test]
+    fn one_row_page_refills_when_its_only_task_is_completed() {
+        let r = racy(1, 0);
+        let q = body(&created_filter(), &Value::Null, json!({ "limit": 1 }));
+        let (res, _) = user_tasks_layer::search(&r, Some(&q)).unwrap().unwrap();
+        let v = serde_json::to_value(res).unwrap();
+        let items = v["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1, "{v}");
+        assert_eq!(items[0]["userTaskKey"], "2", "{v}");
+        assert!(!v["page"]["endCursor"].is_null(), "{v}");
+    }
+
+    /// Every refill past the cap dropped: the page still never ends empty
+    /// with a null cursor while open tasks remain.
+    #[test]
+    fn page_never_ends_empty_when_every_refill_is_dropped() {
+        let r = racy(0, layer::MAX_REFILLS + 1);
+        let q = body(&created_filter(), &Value::Null, json!({ "limit": 1 }));
+        let (res, _) = user_tasks_layer::search(&r, Some(&q)).unwrap().unwrap();
+        let v = serde_json::to_value(res).unwrap();
+        let items = v["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1, "{v}");
+        assert_eq!(items[0]["state"], "CREATED", "{v}");
+        assert!(!v["page"]["endCursor"].is_null(), "{v}");
+    }
+
+    /// Every selection dropped: the request stops at the selection budget
+    /// with a read-budget error, never looping or ending with a null cursor.
+    #[test]
+    fn page_fails_closed_when_the_selection_budget_expires() {
+        let r = racy(0, usize::MAX / 2);
+        let q = body(&created_filter(), &Value::Null, json!({ "limit": 1 }));
+        let err = user_tasks_layer::search(&r, Some(&q)).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                layer::LayerError::Read(ReadModelError::RowBudgetExceeded {
+                    budget: layer::MAX_SELECTIONS
+                })
+            ),
+            "{err:?}"
+        );
+        assert!(r.calls.get() <= layer::MAX_SELECTIONS + 2, "{}", r.calls.get());
     }
 }
