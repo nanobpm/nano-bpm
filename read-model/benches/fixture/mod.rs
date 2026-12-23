@@ -140,6 +140,9 @@ pub const MESSAGE_NAMES: u64 = 24;
 /// small, scale-independent set in production too).
 pub const DECISIONS: u64 = 400;
 pub const DRGS: u64 = 100;
+/// Decision-instance rows (the decision-instance search probe, #3871): ten
+/// evaluations per decision.
+pub const DECISION_INSTANCES: u64 = DECISIONS * 10;
 
 /// Fixed epoch for every timestamp (2026-01-01T00:00:00Z).
 pub const T0_MS: i64 = 1_767_225_600_000;
@@ -500,6 +503,32 @@ pub fn build(path: &Path, scale: &Scale) -> rusqlite::Result<ReadStore> {
                 DRG_BASE + g as i64,
                 format!("drg-{g}"),
                 format!("drg name {g}"),
+            ])?;
+        }
+        let mut di = tx.prepare(
+            "INSERT INTO decision_instances (eval_instance_key, decision_evaluation_key, idx, \
+             decision_id, decision_key, decision_name, decision_type, version, \
+             decision_requirements_id, decision_requirements_key, root_decision_key, \
+             instance_key, element_instance_key, state, evaluation_date_ms, result_json, \
+             inputs_json, rules_json, tenant_id, decision_instance_key) \
+             VALUES (?1, ?2, 1, ?3, ?4, ?5, 'DECISION_TABLE', 1, ?6, ?7, ?4, ?8, ?9, \
+             'EVALUATED', 0, '1', '[]', '[]', '<default>', ?10)",
+        )?;
+        for i in 0..DECISION_INSTANCES {
+            let d = i % DECISIONS;
+            let g = d % DRGS;
+            let evaluation = DECISION_BASE + (DECISIONS + i) as i64;
+            di.execute(params![
+                format!("{evaluation}-1"),
+                evaluation,
+                format!("decision-{d}"),
+                DECISION_BASE + d as i64,
+                format!("decision {d}"),
+                format!("drg-{g}"),
+                DRG_BASE + g as i64,
+                PI_BASE,
+                EI_BASE,
+                i as i64 + 1,
             ])?;
         }
     }
