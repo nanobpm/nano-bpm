@@ -1195,3 +1195,212 @@ fn tie_arms_do_not_sort_the_whole_tie_range() {
         "tie page took {large} VM steps at 20k ties vs {small} at 2k"
     );
 }
+
+/// `rows()` with every fourth key negated, so the unsigned key order (and a
+/// `Key`-typed sort criterion) crosses the sign boundary.
+fn rows_with_negative_keys() -> Vec<Row> {
+    rows()
+        .into_iter()
+        .enumerate()
+        .map(|(i, mut r)| {
+            if i % 4 == 0 {
+                r.key = -r.key;
+            }
+            r
+        })
+        .collect()
+}
+
+fn sorts(criteria: &[(&str, bool)]) -> Vec<Sort> {
+    criteria
+        .iter()
+        .map(|(f, d)| Sort {
+            field: (*f).into(),
+            descending: *d,
+        })
+        .collect()
+}
+
+/// A multi-field sort (#3759) orders lexicographically by its criteria, each
+/// in its own direction, then by the ascending unsigned key, and pages
+/// through that order forwards and backwards exactly like the reference,
+/// for every pairing of text, integer, key, expression and constant fields,
+/// pushed and residual filters and every direction mix.
+#[test]
+fn multi_field_sorts_match_the_reference_across_directions_and_pages() {
+    let store = ReadStore::open(None).unwrap();
+    let rows = rows_with_negative_keys();
+    setup(&store, &rows);
+    let fields = ["name", "n", "keyf", "nexpr", "one", "kone"];
+    let filters: Vec<Vec<Predicate>> = vec![
+        vec![],
+        vec![Predicate::new("n", Op::Gte, vec![Value::Int(-1)])],
+        vec![Predicate::new("n_res", Op::Neq, vec![Value::Int(0)])],
+    ];
+    let mut cases = 0;
+    for a in fields {
+        for b in fields {
+            if a == b {
+                continue;
+            }
+            for (da, db) in [(false, false), (false, true), (true, false), (true, true)] {
+                for preds in &filters {
+                    for limit in [1, 3, 7] {
+                        let spec = QuerySpec {
+                            predicates: preds.clone(),
+                            sort: sorts(&[(a, da), (b, db)]),
+                            limit,
+                            ..QuerySpec::default()
+                        };
+                        check(&store, &rows, &spec);
+                        cases += 1;
+                    }
+                }
+            }
+        }
+    }
+    // Three criteria, mixed directions.
+    for (c, limit) in [
+        ([("nexpr", true), ("name", false), ("n", true)], 2),
+        ([("one", false), ("n", false), ("keyf", true)], 5),
+        ([("name", true), ("kone", true), ("n_res", false)], 4),
+    ] {
+        check(
+            &store,
+            &rows,
+            &QuerySpec {
+                sort: sorts(&c),
+                limit,
+                ..QuerySpec::default()
+            },
+        );
+        cases += 1;
+    }
+    assert!(cases > 1000, "only {cases} cases");
+}
+
+/// A multi-field sort merges across shards exactly as one store pages it.
+#[test]
+fn merged_shard_pages_equal_the_single_store_page_under_a_multi_field_sort() {
+    let rows = rows_with_negative_keys();
+    let whole = ReadStore::open(None).unwrap();
+    setup(&whole, &rows);
+    let (even, odd): (Vec<Row>, Vec<Row>) = rows.iter().cloned().partition(|r| r.key % 2 == 0);
+    let shards = [
+        ReadStore::open(None).unwrap(),
+        ReadStore::open(None).unwrap(),
+    ];
+    setup(&shards[0], &even);
+    setup(&shards[1], &odd);
+    let opts = ReadOptions {
+        budget: RowBudget(10_000),
+        explain: false,
+    };
+    let none = |_: &Connection, _: i64, _: &[Predicate]| Ok(true);
+    let mut spec = QuerySpec {
+        sort: sorts(&[("n", true), ("name", false)]),
+        limit: 4,
+        ..QuerySpec::default()
+    };
+    let mut pages_seen = 0;
+    loop {
+        let (want, _) = whole.select_keys(&QT, &spec, opts, &mut { none }).unwrap();
+        let pages = shards
+            .iter()
+            .map(|s| s.select_keys(&QT, &spec, opts, &mut { none }).unwrap())
+            .collect();
+        let (got, _) = merge_key_pages(&QT, &spec, pages);
+        assert_eq!(got, want, "{spec:?}");
+        pages_seen += 1;
+        if !want.has_more {
+            break;
+        }
+        spec.cursor = want.last;
+    }
+    assert!(pages_seen > 3);
+}
+
+/// A field named twice in the sort, or a cursor whose sort values do not
+/// line up with the sort criteria, is rejected rather than mis-paged.
+#[test]
+fn compiler_rejects_repeated_sort_fields_and_misaligned_cursors() {
+    let twice = QuerySpec {
+        sort: sorts(&[("n", false), ("n", true)]),
+        limit: 1,
+        ..QuerySpec::default()
+    };
+    assert!(matches!(
+        validate(&QT, &twice),
+        Err(ReadModelError::InvalidValue { .. })
+    ));
+    let spec = QuerySpec {
+        sort: sorts(&[("n", false), ("name", true)]),
+        limit: 1,
+        ..QuerySpec::default()
+    };
+    for values in [
+        vec![Value::Int(1)],
+        vec![Value::Int(1), Value::Text("a".into()), Value::Int(2)],
+        vec![Value::Int(1), Value::Int(2)],
+        vec![Value::Int(1), Value::Null],
+    ] {
+        let s = QuerySpec {
+            cursor: Some(Cursor {
+                sort_values: values.clone(),
+                key: 1,
+            }),
+            ..spec.clone()
+        };
+        assert!(
+            matches!(
+                validate(&QT, &s),
+                Err(ReadModelError::InvalidValue { .. })
+            ),
+            "{values:?}"
+        );
+    }
+    let ok = QuerySpec {
+        cursor: Some(Cursor {
+            sort_values: vec![Value::Int(1), Value::Text("a".into())],
+            key: 1,
+        }),
+        ..spec
+    };
+    validate(&QT, &ok).unwrap();
+}
+
+/// A deep page of a multi-field sort seeks through its cursor arms: its VM
+/// work does not grow with the history before the cursor (#3881's bound,
+/// kept for every criterion's arm).
+#[test]
+fn multi_field_sort_cursor_arms_are_seekable_ranges() {
+    let store = ReadStore::open(None).unwrap();
+    setup(&store, &rows());
+    store
+        .with_read_conn(|c| {
+            c.execute_batch(
+                &IndexDecl {
+                    name: "qx_qt_n_name",
+                    table: "qt",
+                    columns: &["n", "name", "key"],
+                    where_clause: None,
+                }
+                .ddl()
+                .replace("main.", "temp."),
+            )?;
+            let spec = QuerySpec {
+                sort: sorts(&[("n", false), ("name", false)]),
+                cursor: Some(Cursor {
+                    sort_values: vec![Value::Int(0), Value::Text("a".into())],
+                    key: 7,
+                }),
+                limit: 5,
+                ..QuerySpec::default()
+            };
+            let plan = explain_spec(c, &QT, &spec)?;
+            assert!(!plan_scans(&plan, "qt"), "{plan:?}");
+            assert!(plan_uses_index(&plan, "qx_qt_n_name"), "{plan:?}");
+            Ok(())
+        })
+        .unwrap();
+}
