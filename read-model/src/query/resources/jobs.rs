@@ -384,7 +384,9 @@ pub const INDEXES: &[IndexDecl] = &[
     IndexDecl {
         name: "qx_jobs_retries_left",
         table: "jobs",
-        columns: &["(key < 0)", "key"],
+        // Flag-leading (#3994), so `= 1` is a seek on the flag; a store
+        // with the older `(key < 0), key` shape rebuilds it at open.
+        columns: &["has_failed_with_retries_left", "(key < 0)", "key"],
         where_clause: Some(RETRIES_LEFT_WHERE),
     },
     IndexDecl {
@@ -454,6 +456,72 @@ pub const INDEXES: &[IndexDecl] = &[
             "key",
         ],
         where_clause: None,
+    },
+    // `ADMITTED_SHAPES` (#3994): a low-cardinality `$eq` filter under its
+    // admitted sorts. Ties stay by ascending key (the `DESC` twins put the
+    // direction on the sort term only).
+    IndexDecl {
+        name: "qx_jobs_type_created",
+        table: "jobs",
+        columns: &["job_type", CREATED_AT_SORT, "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_jobs_type_created_desc",
+        table: "jobs",
+        columns: &["job_type", CREATED_AT_SORT_DESC, "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_jobs_element_id_created",
+        table: "jobs",
+        columns: &["element_id", CREATED_AT_SORT, "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_jobs_element_id_created_desc",
+        table: "jobs",
+        columns: &["element_id", CREATED_AT_SORT_DESC, "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_jobs_definition_id_created",
+        table: "jobs",
+        columns: &["process_definition_id", CREATED_AT_SORT, "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_jobs_definition_id_created_desc",
+        table: "jobs",
+        columns: &[
+            "process_definition_id",
+            CREATED_AT_SORT_DESC,
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_jobs_retries_left_created",
+        table: "jobs",
+        columns: &[
+            "has_failed_with_retries_left",
+            CREATED_AT_SORT,
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: Some(RETRIES_LEFT_WHERE),
+    },
+    IndexDecl {
+        name: "qx_jobs_retries_left_created_desc",
+        table: "jobs",
+        columns: &[
+            "has_failed_with_retries_left",
+            CREATED_AT_SORT_DESC,
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: Some(RETRIES_LEFT_WHERE),
     },
 ];
 
@@ -550,7 +618,48 @@ pub fn jobs_on(conn: &Connection, keys: &[i64]) -> Result<Vec<JobRow>, ReadModel
 
 /// This family's resources with an explicitly declared admitted filter ×
 /// sort shape list (#3887); see [`Family::admitted`](super::Family::admitted).
-pub const ADMITTED: &[(&str, &[crate::query::testing::QueryShape])] = &[];
+pub const ADMITTED: &[(&str, &[crate::query::testing::QueryShape])] = &[("jobs", ADMITTED_SHAPES)];
+
+/// A shape admitted for jobs (#3994): `filter` `$eq`, sorted by `sort`
+/// (`None`: the default key order) in `descending`.
+const fn admit(
+    filter: &'static str,
+    sort: Option<&'static str>,
+    descending: bool,
+) -> crate::query::testing::QueryShape {
+    crate::query::testing::QueryShape {
+        filter: Some(filter),
+        sort,
+        descending,
+    }
+}
+
+/// The filter × sort shapes jobs admit beyond the ones every `INDEXES`
+/// entry already serves (#3994). Every unfiltered sort is already bounded,
+/// in both directions. Admitted: the retries-left flag in key order and by
+/// creation time, and a `$eq` on a low-cardinality text (`type`,
+/// `elementId`, `processDefinitionId`: one worker type or task can own most
+/// jobs) by creation time, each in both directions. Each is served by an
+/// index with no temp sort; the plan guard in `resources/mod.rs` pins it.
+/// High-cardinality filters (instance keys, times, error texts) match few
+/// rows, and text / key sorts under a filter are rare, so those shapes stay
+/// in the guard's ratchet. `state` is not admitted: open states read the
+/// open partial indexes (O(open jobs)), and a state-leading open index would
+/// take the open-wait readers' `state IN (0, 1)` plans (pinned by their
+/// plan tests) and make them sort.
+pub const ADMITTED_SHAPES: &[crate::query::testing::QueryShape] = &[
+    admit("hasFailedWithRetriesLeft", None, false),
+    admit("hasFailedWithRetriesLeft", Some("jobKey"), false),
+    admit("hasFailedWithRetriesLeft", Some("jobKey"), true),
+    admit("hasFailedWithRetriesLeft", Some("creationTime"), false),
+    admit("hasFailedWithRetriesLeft", Some("creationTime"), true),
+    admit("type", Some("creationTime"), false),
+    admit("type", Some("creationTime"), true),
+    admit("elementId", Some("creationTime"), false),
+    admit("elementId", Some("creationTime"), true),
+    admit("processDefinitionId", Some("creationTime"), false),
+    admit("processDefinitionId", Some("creationTime"), true),
+];
 
 /// This family's entries of the plan-guard ratchet (#3887); see
 /// [`Family::unbounded_ratchet`](super::Family::unbounded_ratchet).
@@ -558,9 +667,10 @@ pub const ADMITTED: &[(&str, &[crate::query::testing::QueryShape])] = &[];
 /// #3983 raised it from 81 to 168: the error, time and retries-left fields
 /// it pushed into SQL add `$eq` shapes that walk a sort index and filter
 /// (each was a full residual scan before, so none is a regression).
+/// #3994 lowered it to 157 with [`ADMITTED_SHAPES`].
 pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[(
     "jobs",
-    168,
+    157,
     "https://github.com/nanobpm/nano-bpm/issues/3994",
 )];
 
