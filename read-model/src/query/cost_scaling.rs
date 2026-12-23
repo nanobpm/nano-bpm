@@ -423,20 +423,40 @@ fn pair_fixture(
     let mut rows: Vec<Vec<Cell>> = (0..matching)
         .map(|_| vec![ma.clone(), mb.clone()])
         .collect();
-    for i in 0..n {
-        // A unique column can never repeat the matching value.
-        // Both unique: neither matching value can be reused, so every
-        // history row is distinct on both sides.
-        if ta.unique && tb.unique {
-            rows.push(vec![xa(i), xb(i)]);
-            continue;
+    // False side of a latest-in-group seed grouped by the other field's
+    // column (e.g. `processDefinitionId = p AND isLatestVersion = 0`): a
+    // group holds exactly one latest row, so the matching group gets one
+    // latest (non-matching) row, and every history row is the latest of
+    // its own distinct group.
+    let grouped_by = |t: &Column, o: &Column| matches!(t.seed, Some(ExprSeed::LatestInGroup { group, .. }) if group == o.name);
+    if false_side && (grouped_by(&tb, &ta) || grouped_by(&ta, &tb)) {
+        let b_is_seed = grouped_by(&tb, &ta);
+        let ga = |g: Cell, l: Cell| if b_is_seed { vec![g, l] } else { vec![l, g] };
+        let mg = if b_is_seed { &ma } else { &mb };
+        let distinct = |i: usize| -> Cell {
+            let ty = if b_is_seed { a.ty } else { b.ty };
+            band(ty, true, i)
+        };
+        rows.push(ga(mg.clone(), Cell::Int(1)));
+        for i in 0..n {
+            rows.push(ga(distinct(i), Cell::Int(1)));
         }
-        let keep_a = i % 2 == 0 && !ta.unique || tb.unique;
-        rows.push(if keep_a {
-            vec![ma.clone(), xb(i)]
-        } else {
-            vec![xa(i), mb.clone()]
-        });
+    } else {
+        for i in 0..n {
+            // A unique column can never repeat the matching value.
+            // Both unique: neither matching value can be reused, so every
+            // history row is distinct on both sides.
+            if ta.unique && tb.unique {
+                rows.push(vec![xa(i), xb(i)]);
+                continue;
+            }
+            let keep_a = i % 2 == 0 && !ta.unique || tb.unique;
+            rows.push(if keep_a {
+                vec![ma.clone(), xb(i)]
+            } else {
+                vec![xa(i), mb.clone()]
+            });
+        }
     }
     let predicates = vec![
         Predicate::new(a.name, Op::Eq, vec![ma.value()]),
@@ -1306,9 +1326,7 @@ mod tests {
                             assert!(
                                 matches!(
                                     got,
-                                    Ok(CostVerdict::Flat { .. }
-                                        | CostVerdict::Grows { .. }
-                                        | CostVerdict::Unseedable(_))
+                                    Ok(CostVerdict::Flat { .. } | CostVerdict::Grows { .. })
                                 ),
                                 "{} variant {v}: {got:?}",
                                 shape.id()
