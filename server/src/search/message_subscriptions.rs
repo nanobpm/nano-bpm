@@ -1365,7 +1365,7 @@ impl ServerImpl {
                         walk.descending,
                         walk.backwards,
                         pos.as_ref(),
-                        n,
+                        (n, walk.budget),
                     )
                 })
                 .map_err(narrow)?;

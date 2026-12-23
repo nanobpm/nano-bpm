@@ -683,7 +683,7 @@ fn ordered_correlation_walks_match_the_reference_sort() {
                             descending,
                             false,
                             got.last(),
-                            7,
+                            (7, 10_000),
                         )?;
                         let done = chunk.len() < 7;
                         got.extend(chunk);
@@ -701,11 +701,18 @@ fn ordered_correlation_walks_match_the_reference_sort() {
                             descending,
                             false,
                             Some(row),
-                            1,
+                            (1, 10_000),
                         )?;
                         assert_eq!(next.first(), want.get(i + 1), "{order:?} after {i}");
-                        let prev =
-                            correlations_in_order(c, preds, order, descending, true, Some(row), 1)?;
+                        let prev = correlations_in_order(
+                            c,
+                            preds,
+                            order,
+                            descending,
+                            true,
+                            Some(row),
+                            (1, 10_000),
+                        )?;
                         let expected = i.checked_sub(1).and_then(|j| want.get(j));
                         assert_eq!(prev.first(), expected, "{order:?} before {i}");
                     }
@@ -742,7 +749,7 @@ fn ordered_correlation_reads_reject_residual_predicates() {
                 false,
                 false,
                 None,
-                5
+                (5, 10_000)
             ),
             Err(ReadModelError::InvalidValue { .. })
         ));
@@ -778,7 +785,7 @@ fn seek_params_is_exactly_what_a_cursor_walk_binds() {
             let order = CorrelationOrder::from_field(field).expect("walkable");
             let room = MAX_CANDIDATE_PARAMS - 1 - order.seek_params();
             let read = |n: usize| {
-                correlations_in_order(c, &[keys(n)], order, false, false, Some(&from), 5)
+                correlations_in_order(c, &[keys(n)], order, false, false, Some(&from), (5, 10_000))
             };
             assert!(read(room).is_ok(), "{field}: {room} values fit");
             assert!(
@@ -818,7 +825,7 @@ fn index_served_walks_neither_scan_nor_sort_the_history() {
             let sql = index_group_sql(&[], column);
             plans.push((
                 sql.clone(),
-                crate::query::explain(c, &sql, &[Value::Int(5)])?,
+                crate::query::explain(c, &sql, &[Value::Int(5), Value::Int(10)])?,
             ));
             for (sql, plan) in plans {
                 assert!(
@@ -841,6 +848,45 @@ fn index_served_walks_neither_scan_nor_sort_the_history() {
             CorrelationOrder::PartitionId,
         ] {
             assert!(!order.index_served(), "{order:?}");
+        }
+        Ok(())
+    });
+}
+
+/// #4126 review: an index-served walk reads a tie group (rows sharing the
+/// order key) whole, so the group read is bounded by the caller's budget: a
+/// group larger than it fails with `RowBudgetExceeded` after reading
+/// `budget + 1` rows instead of loading the whole group, for both orders.
+#[test]
+fn index_served_group_reads_are_bounded_by_the_group_budget() {
+    with_seeded(|c| {
+        let all = correlations(c, vec![], 10_000, false)?;
+        for order in [CorrelationOrder::MessageKey, CorrelationOrder::InstanceKey] {
+            let key = |r: &CorrelatedMessageSubscriptionRow| match order {
+                CorrelationOrder::InstanceKey => r.instance_key,
+                _ => r.message_key,
+            };
+            let mut sizes = std::collections::HashMap::<u64, usize>::new();
+            for r in &all {
+                *sizes.entry(key(r)).or_default() += 1;
+            }
+            let (&big, &size) = sizes.iter().max_by_key(|(_, n)| **n).expect("seeded");
+            assert!(size >= 2, "{order:?}: the seed needs a tie group");
+            let from = all.iter().find(|r| key(r) == big).expect("in group");
+            for backwards in [false, true] {
+                let read = |budget| {
+                    correlations_in_order(c, &[], order, false, backwards, Some(from), (1, budget))
+                };
+                assert!(
+                    matches!(
+                        read(size - 1),
+                        Err(ReadModelError::RowBudgetExceeded { budget }) if budget == size - 1
+                    ),
+                    "{order:?}: a group of {size} exceeds a budget of {}",
+                    size - 1
+                );
+                assert!(read(size).is_ok(), "{order:?}: a group of {size} fits");
+            }
         }
         Ok(())
     });

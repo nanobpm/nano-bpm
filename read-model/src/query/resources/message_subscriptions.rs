@@ -648,7 +648,11 @@ fn order_terms(
 /// The correlations matching `predicates`, in `order` (`descending` or not),
 /// starting strictly after the row `from` in walk order, at most `limit`
 /// rows (#4126). `backwards` walks the order in reverse (a `searchBefore`
-/// page; the caller restores ascending order). Every predicate must be
+/// page; the caller restores ascending order). An index-served walk reads
+/// each group of rows sharing an order key whole, at most `group_budget`
+/// rows: a larger group fails with [`ReadModelError::RowBudgetExceeded`]
+/// after reading `group_budget + 1` rows, so one tie group can never load
+/// past the caller's candidate budget. Every predicate must be
 /// pushed into SQL (a residual is an error): the caller's matcher checks the
 /// rest over each bounded chunk, so a search never reads every candidate to
 /// serve one page.
@@ -659,7 +663,7 @@ pub fn correlations_in_order(
     descending: bool,
     backwards: bool,
     from: Option<&CorrelatedMessageSubscriptionRow>,
-    limit: usize,
+    (limit, group_budget): (usize, usize),
 ) -> Result<Vec<CorrelatedMessageSubscriptionRow>, ReadModelError> {
     let where_ = crate::query::predicate_clauses(&CORRELATED_MESSAGE_SUBSCRIPTIONS, predicates)?;
     if let Some(p) = where_.residual.first() {
@@ -676,7 +680,7 @@ pub fn correlations_in_order(
             order,
             (descending, backwards),
             from,
-            limit,
+            (limit, group_budget),
         );
     }
     let terms = order_terms(order, descending, backwards, from);
@@ -767,13 +771,14 @@ pub(crate) fn index_range_sql(
     )
 }
 
-/// The SQL of one index-served group read: every row matching `clauses`
-/// whose `column` equals the bound value (an index equality seek).
+/// The SQL of one index-served group read: the rows matching `clauses`
+/// whose `column` equals the bound value (an index equality seek), at most
+/// `LIMIT ?` rows (the group budget plus one probe row).
 pub(crate) fn index_group_sql(clauses: &[String], column: &str) -> String {
     let mut all: Vec<String> = clauses.to_vec();
     all.push(format!("{column} = ?"));
     format!(
-        "SELECT {CORRELATED_MESSAGE_SUBSCRIPTION_COLS} FROM {HIST} WHERE {}",
+        "SELECT {CORRELATED_MESSAGE_SUBSCRIPTION_COLS} FROM {HIST} WHERE {} LIMIT ?",
         all.join(" AND ")
     )
 }
@@ -813,7 +818,7 @@ fn walk_index_served(
     order: CorrelationOrder,
     dirs: (bool, bool),
     from: Option<&CorrelatedMessageSubscriptionRow>,
-    limit: usize,
+    (limit, group_budget): (usize, usize),
 ) -> Result<Vec<CorrelatedMessageSubscriptionRow>, ReadModelError> {
     let (descending, backwards) = dirs;
     let ascending = descending == backwards;
@@ -837,12 +842,23 @@ fn walk_index_served(
     let group = |value: i64| -> Result<Vec<CorrelatedMessageSubscriptionRow>, ReadModelError> {
         let mut params = where_.params.clone();
         params.push(Value::Int(value));
+        params.push(Value::Int(
+            i64::try_from(group_budget.saturating_add(1)).unwrap_or(i64::MAX),
+        ));
         let mut stmt = conn.prepare_cached(&index_group_sql(&where_.clauses, column))?;
-        let rows = stmt.query_map(
-            rusqlite::params_from_iter(params.iter()),
-            map_correlated_message_subscription,
-        )?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        let rows = stmt
+            .query_map(
+                rusqlite::params_from_iter(params.iter()),
+                map_correlated_message_subscription,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if rows.len() > group_budget {
+            // One tie group alone exceeds the candidate budget.
+            return Err(ReadModelError::RowBudgetExceeded {
+                budget: group_budget,
+            });
+        }
+        Ok(rows)
     };
     let cmp = |a: &CorrelatedMessageSubscriptionRow, b: &CorrelatedMessageSubscriptionRow| {
         walk_cmp(order, dirs, a, b)
