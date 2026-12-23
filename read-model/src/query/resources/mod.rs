@@ -39,6 +39,22 @@ pub struct Family {
     /// drop it at zero). Each family owns its entries so parallel changes to
     /// different families never touch this file.
     pub unbounded_ratchet: &'static [(&'static str, usize, &'static str)],
+    /// The cost-scaling allow-list (#3982): every single-field
+    /// [`CostShape`](super::cost_scaling::CostShape) of the family's
+    /// resources whose cost grows with non-matching history (or that the
+    /// generic fixture cannot seed), each with its reason and tracking
+    /// issue. A ratchet: the guard fails on a shape that grows but is not
+    /// listed, and on a listed shape that is now flat (drop the entry).
+    pub cost_gaps: &'static [super::cost_scaling::CostGap],
+    /// The two-field `$eq` cost ratchet (#3982): per resource, the exact
+    /// number of [`pair_shapes`](super::cost_scaling::pair_shapes) that are
+    /// not flat, and the issue tracking them. Absent means none.
+    pub pair_cost_ratchet: &'static [(&'static str, usize, &'static str)],
+    /// Same-shape twins of the family's resources that searches also read
+    /// (#3982), as `(base resource name, twin)`: the cost guard measures
+    /// every twin against its base's `cost_gaps` and `pair_cost_ratchet`, so
+    /// a twin's cost regressions are guarded without a second declaration.
+    pub cost_twins: &'static [(&'static str, ResourceDecl)],
 }
 
 /// Every family, in a fixed order.
@@ -49,6 +65,9 @@ pub const FAMILIES: &[Family] = &[
         indexes: jobs::INDEXES,
         admitted: jobs::ADMITTED,
         unbounded_ratchet: jobs::UNBOUNDED_SHAPE_RATCHET,
+        cost_gaps: jobs::COST_GAPS,
+        pair_cost_ratchet: jobs::PAIR_COST_RATCHET,
+        cost_twins: jobs::COST_TWINS,
     },
     Family {
         name: "message_subscriptions",
@@ -56,6 +75,9 @@ pub const FAMILIES: &[Family] = &[
         indexes: message_subscriptions::INDEXES,
         admitted: message_subscriptions::ADMITTED,
         unbounded_ratchet: message_subscriptions::UNBOUNDED_SHAPE_RATCHET,
+        cost_gaps: message_subscriptions::COST_GAPS,
+        pair_cost_ratchet: message_subscriptions::PAIR_COST_RATCHET,
+        cost_twins: &[],
     },
     Family {
         name: "decisions",
@@ -63,6 +85,9 @@ pub const FAMILIES: &[Family] = &[
         indexes: decisions::INDEXES,
         admitted: decisions::ADMITTED,
         unbounded_ratchet: decisions::UNBOUNDED_SHAPE_RATCHET,
+        cost_gaps: decisions::COST_GAPS,
+        pair_cost_ratchet: decisions::PAIR_COST_RATCHET,
+        cost_twins: &[],
     },
     Family {
         name: "process",
@@ -70,6 +95,9 @@ pub const FAMILIES: &[Family] = &[
         indexes: process::INDEXES,
         admitted: process::ADMITTED,
         unbounded_ratchet: process::UNBOUNDED_SHAPE_RATCHET,
+        cost_gaps: process::COST_GAPS,
+        pair_cost_ratchet: process::PAIR_COST_RATCHET,
+        cost_twins: &[],
     },
     Family {
         name: "element_instances",
@@ -77,6 +105,9 @@ pub const FAMILIES: &[Family] = &[
         indexes: element_instances::INDEXES,
         admitted: element_instances::ADMITTED,
         unbounded_ratchet: element_instances::UNBOUNDED_SHAPE_RATCHET,
+        cost_gaps: element_instances::COST_GAPS,
+        pair_cost_ratchet: element_instances::PAIR_COST_RATCHET,
+        cost_twins: &[],
     },
     Family {
         name: "remaining",
@@ -84,6 +115,9 @@ pub const FAMILIES: &[Family] = &[
         indexes: remaining::INDEXES,
         admitted: remaining::ADMITTED,
         unbounded_ratchet: remaining::UNBOUNDED_SHAPE_RATCHET,
+        cost_gaps: remaining::COST_GAPS,
+        pair_cost_ratchet: remaining::PAIR_COST_RATCHET,
+        cost_twins: &[],
     },
     Family {
         name: "agent_wait",
@@ -91,6 +125,9 @@ pub const FAMILIES: &[Family] = &[
         indexes: agent_wait::INDEXES,
         admitted: agent_wait::ADMITTED,
         unbounded_ratchet: agent_wait::UNBOUNDED_SHAPE_RATCHET,
+        cost_gaps: agent_wait::COST_GAPS,
+        pair_cost_ratchet: agent_wait::PAIR_COST_RATCHET,
+        cost_twins: &[],
     },
 ];
 
