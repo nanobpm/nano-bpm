@@ -1432,7 +1432,22 @@ impl ReadModel {
         let mut pages = Vec::with_capacity(self.shards.len());
         let mut read = 0usize;
         for shard in &self.shards {
-            let (page, n) = shard.open_waits_page_counted(q)?;
+            // The row budget is shared across the shards (#3835): each shard
+            // reads only what the earlier shards left of it.
+            let shard_q = OpenWaitQuery {
+                max_read: q.max_read.saturating_sub(read),
+                ..*q
+            };
+            let (page, n) = shard
+                .open_waits_page_counted(&shard_q)
+                .map_err(|e| match e {
+                    nanobpmn_read_model::query::ReadModelError::RowBudgetExceeded { .. } => {
+                        nanobpmn_read_model::query::ReadModelError::RowBudgetExceeded {
+                            budget: q.max_read,
+                        }
+                    }
+                    e => e,
+                })?;
             read = read.saturating_add(n);
             pages.push(page);
         }

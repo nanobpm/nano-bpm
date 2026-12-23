@@ -63,7 +63,8 @@ pub const ROUTES: &[SearchRoute] = &[
         // by `OPEN_WAITS_COUNT_CAP` (#3835).
         probe: |s| {
             use nanobpmn_read_model::{
-                OPEN_WAITS_COUNT_CAP, OpenWaitKinds, OpenWaitQuery, RootResolver,
+                OPEN_WAITS_COUNT_CAP, OPEN_WAITS_ROW_BUDGET, OpenWaitKinds, OpenWaitQuery,
+                RootResolver,
             };
             let limit = usize::try_from(PAGE).unwrap_or(usize::MAX);
             // A failing read must fail the benchmark, never pass as "no rows".
@@ -75,6 +76,7 @@ pub const ROUTES: &[SearchRoute] = &[
                     kinds: OpenWaitKinds::ALL,
                     after: None,
                     limit: limit.saturating_add(1),
+                    max_read: OPEN_WAITS_ROW_BUDGET,
                 })
                 .expect("open wait-states page");
             let _total = s

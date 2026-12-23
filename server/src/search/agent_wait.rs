@@ -90,7 +90,11 @@ fn residual_page_total(seen: usize, more: bool, after_cursor: bool) -> (i64, boo
 /// all chunks are bounded by `budget` (#3835, cf. the query layer's
 /// `select_page`): a page that needs more fails with
 /// [`RowBudgetExceeded`](readstore::query::ReadModelError::RowBudgetExceeded)
-/// instead of walking every open wait state.
+/// instead of walking every open wait state. `fetch` receives the budget
+/// left as its third argument and spends it across every source, instance
+/// scope and shard it fans out to, so one chunk never reads past it. The
+/// budget always covers one full page plus its look-ahead row, so the
+/// largest accepted page of an unfiltered read is never rejected.
 fn keyset_wait_page<T>(
     after: Option<(u64, u64)>,
     limit: usize,
@@ -98,10 +102,12 @@ fn keyset_wait_page<T>(
     mut fetch: impl FnMut(
         Option<(u64, u64)>,
         usize,
+        usize,
     )
         -> Result<(Vec<readstore::OpenWait>, usize), readstore::query::ReadModelError>,
     mut accept: impl FnMut(readstore::OpenWait) -> Option<T>,
 ) -> Result<(Vec<T>, bool), readstore::query::ReadModelError> {
+    let budget = budget.max(limit.saturating_add(1));
     let mut items: Vec<T> = Vec::new();
     let mut cursor = after;
     let mut read = 0usize;
@@ -112,7 +118,12 @@ fn keyset_wait_page<T>(
             return Err(readstore::query::ReadModelError::RowBudgetExceeded { budget });
         }
         let ask = chunk.min(left);
-        let (rows, n) = fetch(cursor, ask)?;
+        let (rows, n) = fetch(cursor, ask, left).map_err(|e| match e {
+            readstore::query::ReadModelError::RowBudgetExceeded { .. } => {
+                readstore::query::ReadModelError::RowBudgetExceeded { budget }
+            }
+            e => e,
+        })?;
         read = read.saturating_add(n);
         let exhausted = rows.len() < ask;
         for row in rows {
@@ -544,7 +555,7 @@ impl ServerImpl {
                 after,
                 limit,
                 readstore::OPEN_WAITS_ROW_BUDGET,
-                |cursor, chunk| {
+                |cursor, chunk, max_read| {
                     let (rows, read) =
                         self.store
                             .open_waits_page_counted(&readstore::OpenWaitQuery {
@@ -552,6 +563,7 @@ impl ServerImpl {
                                 kinds,
                                 after: cursor,
                                 limit: chunk,
+                                max_read,
                             })?;
                     // Rows read before the per-source and per-shard merges
                     // truncated them to the chunk (#3830).
@@ -1179,13 +1191,14 @@ mod tests {
             None,
             limit,
             budget,
-            |after, chunk| {
+            |after, chunk, max_read| {
                 let (rows, n) =
                     store.open_waits_page_counted(&nanobpmn_read_model::OpenWaitQuery {
                         instances: None,
                         kinds,
                         after,
                         limit: chunk,
+                        max_read,
                     })?;
                 read += n;
                 Ok((rows, n))
@@ -1220,6 +1233,19 @@ mod tests {
         let (page, read) = page_of(&store, 3, 4, |_| true);
         assert_eq!(page.unwrap(), (vec![1, 2, 3], true));
         assert_eq!(read, 4);
+    }
+
+    /// A page as large as the budget still gets its look-ahead row (#3835
+    /// review): the budget always covers the page plus one, so the largest
+    /// accepted unfiltered page is never rejected.
+    #[test]
+    fn a_budget_sized_page_keeps_its_look_ahead() {
+        let store = timers(300);
+        let (page, read) = page_of(&store, 50, 50, |_| true);
+        assert_eq!(page.unwrap(), ((1..=50).collect::<Vec<_>>(), true));
+        assert_eq!(read, 51);
+        let (page, _) = page_of(&store, 300, 300, |_| true);
+        assert_eq!(page.unwrap(), ((1..=300).collect::<Vec<_>>(), false));
     }
 }
 

@@ -107,6 +107,11 @@ pub struct OpenWaitQuery<'a> {
     pub after: Option<(Key, Key)>,
     /// At most this many rows.
     pub limit: usize,
+    /// The most source rows the read may materialize across every source,
+    /// instance scope and shard before the merge (#3835): a read that needs
+    /// more fails with [`ReadModelError::RowBudgetExceeded`] after reading at
+    /// most one row past it. `usize::MAX` leaves the read unbudgeted.
+    pub max_read: usize,
 }
 
 /// One source table of the wait states.
@@ -280,11 +285,15 @@ fn read_source(
     kind: Kind,
     q: &OpenWaitQuery<'_>,
     instance: Option<i64>,
+    allowance: usize,
     out: &mut Vec<OpenWait>,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<usize> {
+    // At most one row past the allowance is read: it proves the budget is
+    // exceeded without materializing the rest (#3835).
+    let cap = q.limit.min(allowance.saturating_add(1));
     let mut taken = 0usize;
     for negative in [false, true] {
-        if taken >= q.limit {
+        if taken >= cap {
             break;
         }
         let Some(clauses) = segment_clauses(src, q, instance, negative) else {
@@ -298,7 +307,7 @@ fn read_source(
             key = src.key,
         );
         let mut stmt = conn.prepare_cached(&sql)?;
-        let remaining = i64::try_from(q.limit - taken).unwrap_or(i64::MAX);
+        let remaining = i64::try_from(cap - taken).unwrap_or(i64::MAX);
         let mut rows = stmt.query([remaining])?;
         while let Some(r) = rows.next()? {
             taken += 1;
@@ -315,7 +324,7 @@ fn read_source(
             }
         }
     }
-    Ok(())
+    Ok(taken)
 }
 
 /// Merges pages (each in ascending unsigned [`OpenWait::order_key`] order —
@@ -357,9 +366,13 @@ impl ReadStore {
             for (src, kind) in sources(q.kinds) {
                 for instance in &scopes {
                     let mut page = Vec::new();
-                    read_source(conn, &src, kind, q, *instance, &mut page)
+                    let allowance = q.max_read.saturating_sub(read);
+                    let n = read_source(conn, &src, kind, q, *instance, allowance, &mut page)
                         .map_err(ReadModelError::Sqlite)?;
-                    read = read.saturating_add(page.len());
+                    read = read.saturating_add(n);
+                    if read > q.max_read {
+                        return Err(ReadModelError::RowBudgetExceeded { budget: q.max_read });
+                    }
                     pages.push(page);
                 }
             }
@@ -387,6 +400,7 @@ impl ReadStore {
             kinds,
             after: None,
             limit: 0,
+            max_read: usize::MAX,
         };
         self.with_read_conn(|conn| {
             let mut total = 0u64;
@@ -649,6 +663,7 @@ mod tests {
                         kinds,
                         after: None,
                         limit: usize::MAX,
+                        max_read: usize::MAX,
                     },
                 );
                 let n = full.len() as u64;
@@ -675,6 +690,7 @@ mod tests {
                             kinds,
                             after,
                             limit,
+                            max_read: usize::MAX,
                         };
                         let page: Vec<(Key, Key)> = store
                             .open_waits_page(&q)
@@ -707,6 +723,7 @@ mod tests {
             kinds: OpenWaitKinds::ALL,
             after: None,
             limit,
+            max_read: usize::MAX,
         };
         let (rows, read) = store.open_waits_page_counted(&q).unwrap();
         assert_eq!(rows.len(), limit);
@@ -716,7 +733,7 @@ mod tests {
         for (src, kind) in sources(q.kinds) {
             let mut page = Vec::new();
             let conn = store.conn.lock().unwrap();
-            read_source(&conn, &src, kind, &q, None, &mut page).unwrap();
+            read_source(&conn, &src, kind, &q, None, usize::MAX, &mut page).unwrap();
             per_source += page.len();
         }
         assert_eq!(read, per_source);
@@ -734,6 +751,7 @@ mod tests {
             kinds: OpenWaitKinds::ALL,
             after: None,
             limit: 50,
+            max_read: usize::MAX,
         };
         let user_tasks = OpenWaitQuery {
             kinds: OpenWaitKinds {
@@ -781,6 +799,7 @@ mod tests {
                 kinds: OpenWaitKinds::ALL,
                 after: Some(after),
                 limit: 9,
+                max_read: usize::MAX,
             };
             let page: Vec<(Key, Key)> = store
                 .open_waits_page(&q)
@@ -826,6 +845,7 @@ mod tests {
                         kinds,
                         after,
                         limit: 10,
+                        max_read: usize::MAX,
                     };
                     let plans = explain_open_waits(&conn, &q);
                     let expected = sources(kinds).len();
@@ -855,6 +875,55 @@ mod tests {
         }
     }
 
+    /// The row budget is shared across every instance scope a read fans out
+    /// to (#3835 review): each scope may hold a full page, so 10 scopes of 6
+    /// rows under a 4-row page would read 60 rows; with `max_read` 20 the
+    /// read fails after at most one row past the budget, and a budget that
+    /// covers the fan-out reads the merged page as before.
+    #[test]
+    fn the_row_budget_spans_the_instance_fan_out() {
+        let store = ReadStore::open(None).unwrap();
+        store
+            .with_read_conn(|c| {
+                for i in 1..=10i64 {
+                    for j in 0..6i64 {
+                        let k = i * 100 + j;
+                        c.execute(
+                            "INSERT INTO event_waits (wait_key, wait_type, instance_key, \
+                             element_instance_key, element_id, detail) \
+                             VALUES (?1, 'TIMER', ?2, ?1, 'e', 'd')",
+                            rusqlite::params![k, i],
+                        )?;
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+        let instances: Vec<Key> = (1..=10).collect();
+        let q = OpenWaitQuery {
+            instances: Some(&instances),
+            kinds: OpenWaitKinds {
+                timer: true,
+                ..OpenWaitKinds::default()
+            },
+            after: None,
+            limit: 4,
+            max_read: 20,
+        };
+        match store.open_waits_page_counted(&q) {
+            Err(ReadModelError::RowBudgetExceeded { budget: 20 }) => {}
+            other => panic!("expected RowBudgetExceeded, got {:?}", other.map(|r| r.1)),
+        }
+        let (rows, read) = store
+            .open_waits_page_counted(&OpenWaitQuery { max_read: 40, ..q })
+            .unwrap();
+        assert_eq!(
+            rows.iter().map(OpenWait::order_key).collect::<Vec<_>>(),
+            vec![(100, 100), (101, 101), (102, 102), (103, 103)]
+        );
+        assert_eq!(read, 40);
+    }
+
     /// A one-type event page reads only that type's rows (#3835): with the
     /// other types' open waits ahead of it in the page order, the per-source
     /// read is still the page, not the skipped rows.
@@ -882,6 +951,7 @@ mod tests {
             },
             after: None,
             limit: 3,
+            max_read: usize::MAX,
         };
         let (rows, read) = store.open_waits_page_counted(&q).unwrap();
         assert_eq!(
