@@ -311,6 +311,200 @@ pub const INDEXES: &[IndexDecl] = &[
         ],
         where_clause: None,
     },
+    // A scope key sorted by a key column (#3884). The compiler orders key
+    // sorts as `(col < 0), col, (key < 0), key`; SQLite cannot see that the
+    // `(col < 0)` term is constant under `col = ?`, so a sort by the scope's
+    // own key needs it as an index column after the equality, and a sort by
+    // the other scope key needs that key's unsigned order after it.
+    IndexDecl {
+        name: "qx_incidents_instance_self_order",
+        table: "incidents",
+        columns: &["instance_key", "(instance_key < 0)", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_incidents_instance_self_order_desc",
+        table: "incidents",
+        columns: &[
+            "instance_key",
+            "(instance_key < 0) DESC",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_incidents_instance_element_instance_order",
+        table: "incidents",
+        columns: &[
+            "instance_key",
+            "(element_instance_key < 0)",
+            "element_instance_key",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_incidents_instance_element_instance_order_desc",
+        table: "incidents",
+        columns: &[
+            "instance_key",
+            "(element_instance_key < 0) DESC",
+            "element_instance_key DESC",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_incidents_element_instance_self_order",
+        table: "incidents",
+        columns: &[
+            "element_instance_key",
+            "(element_instance_key < 0)",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_incidents_element_instance_self_order_desc",
+        table: "incidents",
+        columns: &[
+            "element_instance_key",
+            "(element_instance_key < 0) DESC",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_incidents_element_instance_instance_order",
+        table: "incidents",
+        columns: &[
+            "element_instance_key",
+            "(instance_key < 0)",
+            "instance_key",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_incidents_element_instance_instance_order_desc",
+        table: "incidents",
+        columns: &[
+            "element_instance_key",
+            "(instance_key < 0) DESC",
+            "instance_key DESC",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
+    // The same scope sorts under a `state` filter: equality on scope and
+    // state, so an ACTIVE page never walks the scope's resolved history.
+    IndexDecl {
+        name: "qx_incidents_instance_state_self_order",
+        table: "incidents",
+        columns: &[
+            "instance_key",
+            "state",
+            "(instance_key < 0)",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_incidents_instance_state_self_order_desc",
+        table: "incidents",
+        columns: &[
+            "instance_key",
+            "state",
+            "(instance_key < 0) DESC",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_incidents_instance_state_element_instance_order",
+        table: "incidents",
+        columns: &[
+            "instance_key",
+            "state",
+            "(element_instance_key < 0)",
+            "element_instance_key",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_incidents_instance_state_element_instance_order_desc",
+        table: "incidents",
+        columns: &[
+            "instance_key",
+            "state",
+            "(element_instance_key < 0) DESC",
+            "element_instance_key DESC",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_incidents_element_instance_state_self_order",
+        table: "incidents",
+        columns: &[
+            "element_instance_key",
+            "state",
+            "(element_instance_key < 0)",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_incidents_element_instance_state_self_order_desc",
+        table: "incidents",
+        columns: &[
+            "element_instance_key",
+            "state",
+            "(element_instance_key < 0) DESC",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_incidents_element_instance_state_instance_order",
+        table: "incidents",
+        columns: &[
+            "element_instance_key",
+            "state",
+            "(instance_key < 0)",
+            "instance_key",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_incidents_element_instance_state_instance_order_desc",
+        table: "incidents",
+        columns: &[
+            "element_instance_key",
+            "state",
+            "(instance_key < 0) DESC",
+            "instance_key DESC",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
 ];
 
 /// This family's resources with an explicitly declared admitted filter ×
@@ -321,7 +515,7 @@ pub const ADMITTED: &[(&str, &[crate::query::testing::QueryShape])] = &[];
 /// [`Family::unbounded_ratchet`](super::Family::unbounded_ratchet).
 pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[(
     "incidents",
-    12,
+    4,
     "https://github.com/nanobpm/nano-bpm/issues/4002",
 )];
 
@@ -331,8 +525,8 @@ mod tests {
 
     use super::*;
     use crate::ReadStore;
-    use crate::query::testing::{explain_spec, plan_scans, plan_uses_index};
-    use crate::query::{Predicate, QuerySpec, Sort, Value};
+    use crate::query::testing::{explain_spec, plan_scans, plan_seeks_eq, plan_uses_index};
+    use crate::query::{Cursor, PageDirection, Predicate, QuerySpec, Sort, Value};
 
     fn raised(key: u64, instance: u64, eik: u64, at: u64) -> Event {
         Event::IncidentRaised {
@@ -448,6 +642,417 @@ mod tests {
             );
             assert!(!plan_scans(&plan, "incidents"), "{name} {sort:?}: {plan:?}");
         }
+    }
+
+    /// Every scope filter (none, `processInstanceKey`, `elementInstanceKey`,
+    /// both) crossed with every `state` filter (none, active) and every sort
+    /// the layer accepts (none, or each sortable field in both directions)
+    /// reads in index order, on the first page and on a `searchAfter` /
+    /// `searchBefore` page whose cursor ties on the sort value: no full scan,
+    /// no temporary sort, and an equality seek on every supplied filter
+    /// column, so a sparse match never walks an ordering index (#3884).
+    #[test]
+    fn every_filter_and_sort_combination_reads_in_index_order() {
+        let s = store();
+        let instance = || Predicate::new("processInstanceKey", Op::Eq, vec![Value::Int(101)]);
+        let element = || Predicate::new("elementInstanceKey", Op::Eq, vec![Value::Int(1003)]);
+        let scopes: Vec<Vec<Predicate>> = vec![
+            vec![],
+            vec![instance()],
+            vec![element()],
+            vec![instance(), element()],
+        ];
+        let states: Vec<Option<Predicate>> = vec![
+            None,
+            Some(Predicate::new(
+                "state",
+                Op::Eq,
+                vec![Value::Int(INCIDENT_STATE_ACTIVE)],
+            )),
+        ];
+        let mut sorts: Vec<Option<Sort>> = vec![None];
+        for field in INCIDENTS.fields.iter().filter(|f| f.sortable) {
+            for descending in [false, true] {
+                sorts.push(Some(Sort {
+                    field: field.name.into(),
+                    descending,
+                }));
+            }
+        }
+        let mut failures = Vec::new();
+        for scope in &scopes {
+            for state in &states {
+                for sort in &sorts {
+                    let predicates: Vec<Predicate> =
+                        scope.iter().chain(state.iter()).cloned().collect();
+                    // Each predicate must be an equality seek. With both scope
+                    // keys, a seek on either one bounds the lookup by that
+                    // scope (the same bound a single-scope request has).
+                    let mut required: Vec<Vec<&str>> = Vec::new();
+                    if !scope.is_empty() {
+                        required.push(
+                            scope
+                                .iter()
+                                .map(|p| INCIDENTS.field(&p.field).unwrap().column)
+                                .collect(),
+                        );
+                    }
+                    if state.is_some() {
+                        required.push(vec!["state"]);
+                    }
+                    // A cursor tying on the sort value (or on the key when
+                    // unsorted), with a positive and a negative sort value.
+                    let mut cursors: Vec<Option<(Cursor, PageDirection)>> = vec![None];
+                    for v in [7i64, -7] {
+                        for dir in [PageDirection::After, PageDirection::Before] {
+                            cursors.push(Some((
+                                Cursor {
+                                    sort_value: Value::Int(v),
+                                    key: 5,
+                                },
+                                dir,
+                            )));
+                        }
+                    }
+                    for cursor in &cursors {
+                        let spec = QuerySpec {
+                            predicates: predicates.clone(),
+                            sort: sort.clone(),
+                            cursor: cursor.as_ref().map(|(c, _)| c.clone()),
+                            direction: cursor.as_ref().map(|(_, d)| *d).unwrap_or_default(),
+                            limit: 10,
+                        };
+                        let plan = s
+                            .with_read_conn(|c| explain_spec(c, &INCIDENTS, &spec))
+                            .unwrap();
+                        let unseeked: Vec<&Vec<&str>> = required
+                            .iter()
+                            .filter(|any_of| !plan_seeks_each_arm(&plan, any_of))
+                            .collect();
+                        // A first page must also read in index order; a
+                        // cursor page merges its arms (each bounded by the
+                        // page) in an outer sort.
+                        let temp_sort =
+                            cursor.is_none() && plan.iter().any(|l| l.contains("TEMP B-TREE"));
+                        if temp_sort || plan_scans(&plan, "incidents") || !unseeked.is_empty() {
+                            failures.push(format!(
+                                "scope={:?} state={} sort={sort:?} cursor={cursor:?} unseeked={unseeked:?}: {plan:?}",
+                                scope.iter().map(|p| &p.field).collect::<Vec<_>>(),
+                                state.is_some()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// Whether every `SEARCH incidents` / `SCAN incidents` line of `plan`
+    /// (one per cursor arm; an indexed scan never seeks, so it fails) seeks `column = ?` for one of `any_of`: a cursor arm that drops the
+    /// seek walks the scope's history even when another arm seeks. A
+    /// primary-key point lookup (`rowid=?`, a key-sort tie arm) reads at
+    /// most one row and needs no filter seek.
+    fn plan_seeks_each_arm(plan: &[String], any_of: &[&str]) -> bool {
+        let arms: Vec<&String> = plan
+            .iter()
+            .filter(|l| {
+                let l = l.trim_start();
+                l.starts_with("SEARCH incidents") || l.starts_with("SCAN incidents")
+            })
+            .collect();
+        !arms.is_empty()
+            && arms.iter().all(|l| {
+                let line = std::slice::from_ref(*l);
+                plan_seeks_eq(line, "rowid", false)
+                    || any_of.iter().any(|col| plan_seeks_eq(line, col, false))
+            })
+    }
+
+    /// A cursor page's arms each seek on scope and state and read in index
+    /// order up to the page limit: page work must not grow with the size of
+    /// a tie group (an arm that sorted its whole matching range before its
+    /// `LIMIT` would), for `searchAfter` and `searchBefore` (#3884 review).
+    #[test]
+    fn scoped_cursor_pages_do_not_sort_a_whole_arm() {
+        let steps_for = |n: u64| {
+            let s = ReadStore::open(None).unwrap();
+            let events: Vec<Event> = (1..=n).map(|k| raised(k, 101, 5000, k)).collect();
+            for chunk in events.chunks(1000) {
+                let refs: Vec<&Event> = chunk.iter().collect();
+                s.export(&refs).unwrap();
+            }
+            let mut total = 0;
+            for (field, value) in [("processInstanceKey", 101i64), ("elementInstanceKey", 5000)] {
+                for (key, direction) in [
+                    (10i64, PageDirection::After),
+                    (n as i64 - 10, PageDirection::Before),
+                ] {
+                    let spec = QuerySpec {
+                        predicates: vec![
+                            Predicate::new(field, Op::Eq, vec![Value::Int(value)]),
+                            Predicate::new(
+                                "state",
+                                Op::Eq,
+                                vec![Value::Int(INCIDENT_STATE_ACTIVE)],
+                            ),
+                        ],
+                        sort: Some(Sort {
+                            field: field.into(),
+                            descending: false,
+                        }),
+                        cursor: Some(Cursor {
+                            sort_value: Value::Int(value),
+                            key,
+                        }),
+                        direction,
+                        limit: 10,
+                    };
+                    let q = crate::query::compiler::compile(&INCIDENTS, &spec, None, 11).unwrap();
+                    total += s
+                        .with_read_conn(|c| {
+                            let mut stmt = c.prepare(&q.sql)?;
+                            let rows = stmt
+                                .query_map(rusqlite::params_from_iter(q.params.iter()), |_| Ok(()))?
+                                .count();
+                            assert_eq!(rows, 11, "{}", q.sql);
+                            Ok(stmt.get_status(rusqlite::StatementStatus::VmStep))
+                        })
+                        .unwrap();
+                }
+            }
+            total
+        };
+        let (small, large) = (steps_for(2_000), steps_for(20_000));
+        assert!(
+            large <= small.saturating_mul(2).max(2_000),
+            "cursor page took {large} VM steps at 20k ties vs {small} at 2k"
+        );
+    }
+
+    /// Runs one compiled page of `spec`, returning `(sort value, key)` rows
+    /// in scan order and the VM steps it took.
+    fn run_page(s: &ReadStore, spec: &QuerySpec) -> (Vec<(Value, i64)>, i64) {
+        let q = crate::query::compiler::compile(&INCIDENTS, spec, None, spec.limit).unwrap();
+        s.with_read_conn(|c| {
+            let mut stmt = c.prepare(&q.sql)?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(q.params.iter()), |r| {
+                    let key: i64 = r.get(0)?;
+                    let v: i64 = r.get(1)?;
+                    Ok((Value::Int(v), key))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let steps = stmt.get_status(rusqlite::StatementStatus::VmStep);
+            Ok((rows, i64::from(steps)))
+        })
+        .unwrap()
+    }
+
+    /// Incidents tied on high-bit (`> i64::MAX`, stored negative)
+    /// `elementInstanceKey`s, mixed with low ones, page out each row exactly
+    /// once and in the canonical order, walking `searchAfter` from the start
+    /// and `searchBefore` from the end, in both sort directions: a sign error
+    /// in a cursor's tie or beyond arm drops or repeats rows (#3884 review).
+    #[test]
+    fn high_bit_tied_cursor_pages_return_each_row_once() {
+        let s = ReadStore::open(None).unwrap();
+        let high = 1u64 << 63;
+        let eiks = [3u64, 9, high + 2, high + 5, u64::MAX];
+        let mut expected: Vec<(Value, i64)> = Vec::new();
+        let mut k = 0u64;
+        for eik in eiks {
+            for _ in 0..7 {
+                k += 1;
+                // Keys from both unsigned halves, too.
+                let key = if k.is_multiple_of(2) { high + k } else { k };
+                s.export(&[&raised(key, 101, eik, k)]).unwrap();
+                expected.push((Value::Int(eik as i64), key as i64));
+            }
+        }
+        // Noise in another instance, which the scope filter must exclude.
+        s.export(&[&raised(999, 102, high + 2, 1)]).unwrap();
+        for descending in [false, true] {
+            let base = QuerySpec {
+                predicates: vec![Predicate::new(
+                    "processInstanceKey",
+                    Op::Eq,
+                    vec![Value::Int(101)],
+                )],
+                sort: Some(Sort {
+                    field: "elementInstanceKey".into(),
+                    descending,
+                }),
+                limit: 3,
+                ..QuerySpec::default()
+            };
+            let mut want = expected.clone();
+            want.sort_by(|a, b| {
+                crate::query::compiler::row_order(&INCIDENTS, &base, (&a.0, a.1), (&b.0, b.1))
+            });
+            for direction in [PageDirection::After, PageDirection::Before] {
+                let mut seen: Vec<(Value, i64)> = Vec::new();
+                let mut cursor: Option<Cursor> = None;
+                for _ in 0..100 {
+                    let spec = QuerySpec {
+                        cursor: cursor.clone(),
+                        direction,
+                        ..base.clone()
+                    };
+                    let (rows, _) = run_page(&s, &spec);
+                    let Some(last) = rows.last() else { break };
+                    cursor = Some(Cursor {
+                        sort_value: last.0.clone(),
+                        key: last.1,
+                    });
+                    seen.extend(rows);
+                }
+                if direction == PageDirection::Before {
+                    seen.reverse();
+                }
+                assert_eq!(seen, want, "descending={descending} {direction:?}");
+            }
+        }
+    }
+
+    /// A cross-key sort (scope on one key, sort on the other) with a cursor
+    /// midway through the range, on a value with ties on both sides of the
+    /// cursor and distinct values around it, reads only a page's worth: the
+    /// beyond arm must not read its whole range before the limit, nor the tie
+    /// arm walk the skipped keys (#3884 review).
+    #[test]
+    fn cross_key_sorts_with_mid_range_cursors_read_a_page() {
+        let steps_for = |n: u64| {
+            let s = ReadStore::open(None).unwrap();
+            // Instance 101: elementInstanceKey in tie groups of 4.
+            // elementInstanceKey 1_000_000: processInstanceKey in tie groups of 4.
+            let events: Vec<Event> = (1..=n)
+                .flat_map(|k| {
+                    [
+                        raised(k, 101, 5000 + k / 4, k),
+                        raised(n + k, 200 + k / 4, 1_000_000, k),
+                    ]
+                })
+                .collect();
+            for chunk in events.chunks(1000) {
+                let refs: Vec<&Event> = chunk.iter().collect();
+                s.export(&refs).unwrap();
+            }
+            let mid = n / 2 + 1; // `mid / 4` group holds mid - 1 and mid + 1 too
+            let cases = [
+                (
+                    "processInstanceKey",
+                    101i64,
+                    "elementInstanceKey",
+                    5000 + mid / 4,
+                    mid,
+                ),
+                (
+                    "elementInstanceKey",
+                    1_000_000,
+                    "processInstanceKey",
+                    200 + mid / 4,
+                    n + mid,
+                ),
+            ];
+            let mut total = 0;
+            for (filter, value, sort, sort_value, key) in cases {
+                for descending in [false, true] {
+                    for direction in [PageDirection::After, PageDirection::Before] {
+                        let spec = QuerySpec {
+                            predicates: vec![Predicate::new(
+                                filter,
+                                Op::Eq,
+                                vec![Value::Int(value)],
+                            )],
+                            sort: Some(Sort {
+                                field: sort.into(),
+                                descending,
+                            }),
+                            cursor: Some(Cursor {
+                                sort_value: Value::Int(sort_value as i64),
+                                key: key as i64,
+                            }),
+                            direction,
+                            limit: 11,
+                        };
+                        let (rows, steps) = run_page(&s, &spec);
+                        assert_eq!(rows.len(), 11, "{filter} {sort} {descending} {direction:?}");
+                        total += steps;
+                    }
+                }
+            }
+            total
+        };
+        let (small, large) = (steps_for(2_000), steps_for(20_000));
+        assert!(
+            large <= small.saturating_mul(2).max(2_000),
+            "mid-range cross-key page took {large} VM steps at 20k rows vs {small} at 2k"
+        );
+    }
+
+    /// A store written by a build without the #3884 scope-sort indexes gains
+    /// them on reopen (indexes apply at every open; no schema version bump),
+    /// and the reopened store serves a scoped key sort from them.
+    #[test]
+    fn reopening_an_older_store_adds_the_scope_sort_indexes() {
+        let dir = std::env::temp_dir().join(format!("qx-upgrade-3884-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rm.sqlite");
+        let new: Vec<&str> = INDEXES
+            .iter()
+            .map(|i| i.name)
+            .filter(|n| {
+                n.contains("_self_order")
+                    || n.contains("instance_element_instance_order")
+                    || n.contains("instance_state_element_instance_order")
+                    || n.contains("element_instance_instance_order")
+                    || n.contains("element_instance_state_instance_order")
+            })
+            .collect();
+        assert_eq!(new.len(), 16, "{new:?}");
+        drop(ReadStore::open(Some(&path)).unwrap());
+        {
+            let c = rusqlite::Connection::open(&path).unwrap();
+            for n in &new {
+                c.execute_batch(&format!("DROP INDEX main.\"{n}\""))
+                    .unwrap();
+            }
+        }
+        let store = ReadStore::open(Some(&path)).unwrap();
+        store
+            .with_read_conn(|c| {
+                for n in &new {
+                    let k: i64 = c.query_row(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?1",
+                        [n],
+                        |r| r.get(0),
+                    )?;
+                    assert_eq!(k, 1, "{n} missing after reopen");
+                }
+                let spec = QuerySpec {
+                    predicates: vec![Predicate::new(
+                        "processInstanceKey",
+                        Op::Eq,
+                        vec![Value::Int(101)],
+                    )],
+                    sort: Some(Sort {
+                        field: "elementInstanceKey".into(),
+                        descending: false,
+                    }),
+                    limit: 10,
+                    ..QuerySpec::default()
+                };
+                let plan = explain_spec(c, &INCIDENTS, &spec)?;
+                assert!(
+                    plan_uses_index(&plan, "qx_incidents_instance_element_instance_order"),
+                    "{plan:?}"
+                );
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Every declared filter (and sort) is served by an index, never a scan.
