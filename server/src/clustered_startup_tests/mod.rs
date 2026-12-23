@@ -24313,8 +24313,20 @@ async fn recovery_tick_hands_off_a_boot_deferred_partition_from_the_epoch_map() 
 
     // ONE lineage: the incumbent stepped down, and the fence advanced to
     // (incumbent_epoch + 1, owner) — never a fresh self-promote at epoch 1.
+    // The new leader wins its vote from node 2 + itself, so it can observe its
+    // own leadership before node 1 has received a higher-term message; node 1
+    // steps down on the first heartbeat. Wait for it (bounded) instead of
+    // sampling node 1's view at the instant node 0 became leader.
+    let mut incumbent_stepped_down = false;
+    for _ in 0..300 {
+        if !node1.i_lead_raft(0) {
+            incumbent_stepped_down = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
     assert!(
-        !node1.i_lead_raft(0),
+        incumbent_stepped_down,
         "the incumbent stepped down to a learner after handing off"
     );
     assert_eq!(
