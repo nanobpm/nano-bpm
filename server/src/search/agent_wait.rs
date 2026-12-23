@@ -556,15 +556,28 @@ impl ServerImpl {
                 limit,
                 readstore::OPEN_WAITS_ROW_BUDGET,
                 |cursor, chunk, max_read| {
-                    let (rows, read) =
-                        self.store
-                            .open_waits_page_counted(&readstore::OpenWaitQuery {
-                                instances,
-                                kinds,
-                                after: cursor,
-                                limit: chunk,
-                                max_read,
-                            })?;
+                    let counted = self
+                        .store
+                        .open_waits_page_counted(&readstore::OpenWaitQuery {
+                            instances,
+                            kinds,
+                            after: cursor,
+                            limit: chunk,
+                            max_read,
+                        });
+                    let (rows, read) = counted.inspect_err(|e| {
+                        // An overrun read the whole allowance plus the row
+                        // that tripped it: record it before failing (#3835).
+                        if matches!(
+                            e,
+                            readstore::query::ReadModelError::RowBudgetExceeded { .. }
+                        ) {
+                            scanned.fetch_add(
+                                max_read.saturating_add(1),
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                        }
+                    })?;
                     // Rows read before the per-source and per-shard merges
                     // truncated them to the chunk (#3830).
                     scanned.fetch_add(read, std::sync::atomic::Ordering::Relaxed);
