@@ -598,7 +598,7 @@ pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[
     ),
     (
         "process_definitions",
-        7,
+        2,
         "https://github.com/nanobpm/nano-bpm/issues/4000",
     ),
 ];
