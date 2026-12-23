@@ -106,6 +106,23 @@ struct Source {
     /// The open-row predicate, spelled exactly as the `qx_` partial index's
     /// `WHERE` so SQLite can use it (`None`: every row is open).
     open: Option<String>,
+    /// The wait-order partial index the unscoped page must read, pinned with
+    /// `INDEXED BY` where the table also carries query-layer indexes that
+    /// seek the open-row predicate alone (`user_tasks`' `state` indexes,
+    /// #3878): SQLite would otherwise pick one and sort every open row.
+    wait_order_index: Option<&'static str>,
+}
+
+impl Source {
+    /// The page query's `FROM` target: the table, pinned to its wait-order
+    /// index on an unscoped page (a scoped one keeps the planner's choice,
+    /// since an instance index bounds it tighter).
+    fn from(&self, q: &OpenWaitQuery<'_>) -> String {
+        match (self.wait_order_index, q.instances) {
+            (Some(index), None) => format!("{} INDEXED BY {index}", self.table),
+            _ => self.table.to_string(),
+        }
+    }
 }
 
 fn sources(kinds: OpenWaitKinds) -> Vec<(Source, Kind)> {
@@ -117,6 +134,7 @@ fn sources(kinds: OpenWaitKinds) -> Vec<(Source, Kind)> {
                 cols: JOB_COLS,
                 key: "key",
                 open: Some(open_jobs_predicate()),
+                wait_order_index: None,
             },
             Kind::Job,
         ));
@@ -128,6 +146,7 @@ fn sources(kinds: OpenWaitKinds) -> Vec<(Source, Kind)> {
                 cols: MESSAGE_SUBSCRIPTION_COLS,
                 key: "subscription_key",
                 open: None,
+                wait_order_index: None,
             },
             Kind::Message,
         ));
@@ -139,6 +158,7 @@ fn sources(kinds: OpenWaitKinds) -> Vec<(Source, Kind)> {
                 cols: USER_TASK_COLS,
                 key: "key",
                 open: Some(open_user_tasks_predicate()),
+                wait_order_index: Some("qx_user_tasks_open_wait_order"),
             },
             Kind::UserTask,
         ));
@@ -152,6 +172,7 @@ fn sources(kinds: OpenWaitKinds) -> Vec<(Source, Kind)> {
                 cols: EVENT_WAIT_COLS,
                 key: "wait_key",
                 open: Some(format!("wait_type IN ({})", types.join(", "))),
+                wait_order_index: None,
             },
             Kind::Event,
         ));
@@ -245,7 +266,7 @@ fn read_source(
         let sql = format!(
             "SELECT {} FROM {} WHERE {} ORDER BY element_instance_key, ({key} < 0), {key} LIMIT ?1",
             src.cols,
-            src.table,
+            src.from(q),
             clauses.join(" AND "),
             key = src.key,
         );
@@ -376,7 +397,7 @@ pub(crate) fn explain_open_waits(
         let sql = format!(
             "EXPLAIN QUERY PLAN SELECT {} FROM {} WHERE {} ORDER BY element_instance_key, ({key} < 0), {key} LIMIT 10",
             src.cols,
-            src.table,
+            src.from(q),
             clauses.join(" AND "),
             key = src.key,
         );

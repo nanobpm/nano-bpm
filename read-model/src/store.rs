@@ -3049,19 +3049,24 @@ fn normalize_legacy_created_timestamps(conn: &Connection) -> rusqlite::Result<()
         if !table_exists(conn, table)? {
             continue;
         }
-        let has_col = conn
-            .query_row(
-                &format!("SELECT 1 FROM pragma_table_info('{table}') WHERE name = 'created_at_ms'"),
-                [],
-                |_| Ok(()),
-            )
-            .optional()?
-            .is_some();
-        if has_col {
-            conn.execute(
-                &format!("UPDATE {table} SET created_at_ms = ?1 WHERE created_at_ms < 0"),
-                params![i64::MAX],
-            )?;
+        // The retained completion instant of a terminal user task wrapped
+        // the same way (it is bounded below by creation), so repair it too;
+        // NULL (an open task) is never `< 0` and stays NULL.
+        for col in ["created_at_ms", "completion_date_ms"] {
+            let has_col = conn
+                .query_row(
+                    &format!("SELECT 1 FROM pragma_table_info('{table}') WHERE name = '{col}'"),
+                    [],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if has_col {
+                conn.execute(
+                    &format!("UPDATE {table} SET {col} = ?1 WHERE {col} < 0"),
+                    params![i64::MAX],
+                )?;
+            }
         }
     }
     Ok(())
@@ -12691,7 +12696,12 @@ fn project_engine_state_rows(
                 // is never null nor before `creationDate` (#2924). An
                 // already-projected instant is kept (ON CONFLICT).
                 (ut.state != UserTaskState::Created).then(|| {
-                    terminal_instant(ut.terminal_at.unwrap_or(0), now_ms).max(ut.created_at) as i64
+                    // Saturate like creation, so a `u64::MAX` instant agrees
+                    // with the event-driven projection instead of wrapping.
+                    i64::try_from(
+                        terminal_instant(ut.terminal_at.unwrap_or(0), now_ms).max(ut.created_at),
+                    )
+                    .unwrap_or(i64::MAX)
                 }),
             ],
         )?;
@@ -13768,7 +13778,7 @@ fn set_user_task_terminal(
         params![
             user_task_key as i64,
             user_task_state_code(state),
-            at_ms as i64
+            i64::try_from(at_ms).unwrap_or(i64::MAX)
         ],
     )?;
     Ok(())
@@ -17466,21 +17476,34 @@ pub(crate) mod writability_tests {
             conn.execute_batch(
                 "INSERT INTO user_tasks (key, instance_key, element_instance_key, element_id, \
                  state, created_at_ms, process_definition_id, process_definition_key, \
-                 process_definition_version) VALUES (1, 10, 11, 'a', 0, 0, 'p', '1', 1), \
-                 (2, 10, 12, 'b', 0, -1, 'p', '1', 1);",
+                 process_definition_version, completion_date_ms) VALUES \
+                 (1, 10, 11, 'a', 0, 0, 'p', '1', 1, NULL), \
+                 (2, 10, 12, 'b', 0, -1, 'p', '1', 1, NULL), \
+                 (3, 10, 13, 'c', 1, -1, 'p', '1', 1, -1), \
+                 (4, 10, 14, 'd', 1, 5, 'p', '1', 1, 7);",
             )
             .unwrap();
         }
         let store = ReadStore::open(Some(&path)).expect("legacy reopen");
         let conn = store.conn.lock().unwrap();
-        let rows: Vec<(i64, i64)> = conn
-            .prepare("SELECT key, created_at_ms FROM user_tasks ORDER BY key")
+        let rows: Vec<(i64, i64, Option<i64>)> = conn
+            .prepare("SELECT key, created_at_ms, completion_date_ms FROM user_tasks ORDER BY key")
             .unwrap()
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        assert_eq!(rows, vec![(1, 0), (2, i64::MAX)]);
+        // A wrapped completion instant saturates like creation (matching a
+        // journal replay); NULL and in-range instants are untouched.
+        assert_eq!(
+            rows,
+            vec![
+                (1, 0, None),
+                (2, i64::MAX, None),
+                (3, i64::MAX, Some(i64::MAX)),
+                (4, 5, Some(7)),
+            ]
+        );
     }
 
     #[test]
@@ -33441,6 +33464,48 @@ mod read_surface_tests {
         );
     }
 
+    /// A terminal task created at `u64::MAX` reseeds with a saturated
+    /// completion instant (as a journal replay stores), never a wrapped
+    /// negative value the row mapper reads as 0 (#3878).
+    #[test]
+    fn reseed_saturates_an_oversized_user_task_completion_instant() {
+        let mut state = nanobpmn_engine_core::State::default();
+        state.user_tasks.insert(
+            100,
+            nanobpmn_engine_core::UserTask {
+                key: 100,
+                instance_key: 1,
+                element_instance_key: 1_100,
+                element_id: "t".into(),
+                state: UserTaskState::Completed,
+                assignee: None,
+                candidate_groups: Vec::new(),
+                candidate_users: Vec::new(),
+                due_date: None,
+                follow_up_date: None,
+                priority: 50,
+                form_key: None,
+                external_form_reference: None,
+                created_at: u64::MAX,
+                pending: None,
+                terminal_at: Some(5_000),
+            },
+        );
+        let store = ReadStore::open(None).expect("in-memory read store opens");
+        store.seed_from_engine_state(&state).expect("reseed");
+        let row: (i64, i64) = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT created_at_ms, completion_date_ms FROM user_tasks WHERE key = 100",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (i64::MAX, i64::MAX));
+    }
+
     /// #2924: a snapshot reseed that holds a task as CREATED over an existing
     /// terminal row (an older snapshot, rollback/replay) reopens the row, so it
     /// must clear the completion date (state CREATED <=> no date); a terminal
@@ -39527,9 +39592,13 @@ mod open_wait_rows_tests {
                 "jobs plan: {jobs}"
             );
             let tasks = plan(&store, &open_user_tasks_sql(scoped), scoped);
+            // An open-rows partial index, or a query-layer index seeking the
+            // open state (#3878: `state=?`, alone or behind `instance_key`)
+            // — either reads only open rows.
             assert!(
                 tasks.contains("idx_user_tasks_open")
-                    || tasks.contains("qx_user_tasks_open_wait_order"),
+                    || tasks.contains("qx_user_tasks_open_wait_order")
+                    || tasks.contains("state=?)"),
                 "tasks plan: {tasks}"
             );
             assert!(

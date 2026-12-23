@@ -484,6 +484,24 @@ pub const INDEXES: &[IndexDecl] = &[
         where_clause: None,
     },
     IndexDecl {
+        name: "qx_user_tasks_instance_state_created_key",
+        table: "user_tasks",
+        columns: &["instance_key", "state", "created_at_ms", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_user_tasks_instance_state_created_key_desc",
+        table: "user_tasks",
+        columns: &[
+            "instance_key",
+            "state",
+            "created_at_ms DESC",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
+    IndexDecl {
         name: "qx_user_tasks_assignee_state_key",
         table: "user_tasks",
         columns: &["assignee", "state", "(key < 0)", "key"],
@@ -944,6 +962,40 @@ mod tests {
         }
     }
 
+    /// Instance + state ordered by `creationDate` (either direction) walks
+    /// one composite index on all three, so a page never scans the instance's
+    /// other-state history nor sorts its matches.
+    #[test]
+    fn user_task_instance_state_creation_order_uses_the_composite_index() {
+        let s = task_store();
+        for (descending, index) in [
+            (false, "qx_user_tasks_instance_state_created_key"),
+            (true, "qx_user_tasks_instance_state_created_key_desc"),
+        ] {
+            let spec = QuerySpec {
+                predicates: vec![
+                    Predicate::new("processInstanceKey", Op::Eq, vec![Value::Int(101)]),
+                    Predicate::new("state", Op::Eq, vec![Value::Int(USER_TASK_STATE_CREATED)]),
+                ],
+                sort: Some(Sort {
+                    field: "creationDate".into(),
+                    descending,
+                }),
+                limit: 1,
+                ..QuerySpec::default()
+            };
+            let plan = s
+                .with_read_conn(|c| explain_spec(c, &USER_TASKS, &spec))
+                .unwrap();
+            assert!(
+                plan.iter()
+                    .any(|l| l.contains(index) && l.contains("instance_key=? AND state=?")),
+                "{descending}: {plan:?}"
+            );
+            assert!(!plan.iter().any(|l| l.contains("TEMP B-TREE")), "{plan:?}");
+        }
+    }
+
     /// A `created_at` past `i64::MAX` saturates on write, so SQL order and the
     /// clamping mapper agree on `creationDate` cursors.
     #[test]
@@ -978,7 +1030,7 @@ mod tests {
             .filter(|i| i.table == "user_tasks")
             .map(|i| i.name)
             .collect();
-        assert_eq!(new.len(), 19, "{new:?}");
+        assert_eq!(new.len(), 21, "{new:?}");
         drop(ReadStore::open(Some(&path)).unwrap());
         {
             let c = Connection::open(&path).unwrap();
