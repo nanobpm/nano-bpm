@@ -4513,6 +4513,7 @@ pub struct EventWaitRow {
 /// correlation key from the open subscription row before it is dropped). Feeds
 /// the `searchCorrelatedMessageSubscriptions` API. Unlike open subscriptions,
 /// these rows are retained after the subscription settles.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CorrelatedMessageSubscriptionRow {
     pub message_key: Key,
     pub subscription_key: Key,
@@ -18318,7 +18319,8 @@ pub(crate) mod writability_tests {
         {
             let conn = rusqlite::Connection::open(&path).unwrap();
             conn.execute_batch(
-                "ALTER TABLE jobs DROP COLUMN last_event_identity_ms;
+                "DROP INDEX IF EXISTS qx_jobs_last_update;
+                 ALTER TABLE jobs DROP COLUMN last_event_identity_ms;
                  ALTER TABLE jobs DROP COLUMN last_update_ms;
                  UPDATE meta SET v = 11 WHERE k = 'schema_version';",
             )
