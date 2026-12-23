@@ -417,10 +417,13 @@ fn explain_harness_tells_index_use_from_table_scans() {
 fn compiler_rejects_undeclared_unsortable_and_ill_typed_input() {
     let spec = |p: Predicate, sort: Option<&str>| QuerySpec {
         predicates: vec![p],
-        sort: sort.map(|f| Sort {
-            field: f.into(),
-            descending: false,
-        }).into_iter().collect(),
+        sort: sort
+            .map(|f| Sort {
+                field: f.into(),
+                descending: false,
+            })
+            .into_iter()
+            .collect(),
         limit: 1,
         ..QuerySpec::default()
     };
@@ -1056,10 +1059,13 @@ fn deep_cursor_pages_seek_the_ordering_index() {
     };
     let shallow_deep = |sort: Option<&str>, direction, shallow: i64, deep: i64| {
         let spec = |key| QuerySpec {
-            sort: sort.map(|f| Sort {
-                field: f.into(),
-                descending: false,
-            }).into_iter().collect(),
+            sort: sort
+                .map(|f| Sort {
+                    field: f.into(),
+                    descending: false,
+                })
+                .into_iter()
+                .collect(),
             cursor: Some(Cursor {
                 sort_values: vec![Value::Text("x".into())],
                 key,
@@ -1353,10 +1359,7 @@ fn compiler_rejects_repeated_sort_fields_and_misaligned_cursors() {
             ..spec.clone()
         };
         assert!(
-            matches!(
-                validate(&QT, &s),
-                Err(ReadModelError::InvalidValue { .. })
-            ),
+            matches!(validate(&QT, &s), Err(ReadModelError::InvalidValue { .. })),
             "{values:?}"
         );
     }
@@ -1535,7 +1538,11 @@ fn text_and_composite_identities_page_like_the_reference() {
             for preds in [
                 vec![],
                 vec![Predicate::new("n", Op::Gte, vec![Value::Int(1)])],
-                vec![Predicate::new("b", Op::Like, vec![Value::Text("x*".into())])],
+                vec![Predicate::new(
+                    "b",
+                    Op::Like,
+                    vec![Value::Text("x*".into())],
+                )],
             ] {
                 for limit in [1, 4, 9] {
                     let spec = QuerySpec {

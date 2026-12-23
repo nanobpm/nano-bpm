@@ -1326,7 +1326,12 @@ mod tests {
             };
             let mut want = expected.clone();
             want.sort_by(|a, b| {
-                crate::query::compiler::row_order(&INCIDENTS, &base, (std::slice::from_ref(&a.0), a.1), (std::slice::from_ref(&b.0), b.1))
+                crate::query::compiler::row_order(
+                    &INCIDENTS,
+                    &base,
+                    (std::slice::from_ref(&a.0), a.1),
+                    (std::slice::from_ref(&b.0), b.1),
+                )
             });
             for direction in [PageDirection::After, PageDirection::Before] {
                 let mut seen: Vec<(Value, i64)> = Vec::new();
@@ -1527,10 +1532,13 @@ mod tests {
         for (p, sort, index) in cases {
             let spec = QuerySpec {
                 predicates: vec![p.clone()],
-                sort: sort.map(|f| Sort {
-                    field: f.into(),
-                    descending: false,
-                }).into_iter().collect(),
+                sort: sort
+                    .map(|f| Sort {
+                        field: f.into(),
+                        descending: false,
+                    })
+                    .into_iter()
+                    .collect(),
                 limit: 10,
                 ..QuerySpec::default()
             };

@@ -1058,14 +1058,9 @@ pub(crate) fn agent_layer_page(
             let sort: Vec<_> = plan.sort.iter().cloned().collect();
             let mut sort_values = None;
             for conn in &conns {
-                sort_values = cursor_sort_values(
-                    conn,
-                    &AGENT_INSTANCES,
-                    &plan.predicates,
-                    key as i64,
-                    &sort,
-                )
-                .map_err(store_err)?;
+                sort_values =
+                    cursor_sort_values(conn, &AGENT_INSTANCES, &plan.predicates, key as i64, &sort)
+                        .map_err(store_err)?;
                 if sort_values.is_some() {
                     break;
                 }

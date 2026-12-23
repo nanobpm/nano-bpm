@@ -353,7 +353,11 @@ impl ServerImpl {
         let inexact = page.has_more || after_cursor;
         Some(KeyPage {
             keys: page.items.into_iter().map(key_of).collect(),
-            sort_values: page.rows.into_iter().map(|c| c.sort_values.into_iter().next().unwrap_or(Value::Null)).collect(),
+            sort_values: page
+                .rows
+                .into_iter()
+                .map(|c| c.sort_values.into_iter().next().unwrap_or(Value::Null))
+                .collect(),
             total: seen.saturating_add(i64::from(page.has_more)),
             has_more_total: inexact,
         })

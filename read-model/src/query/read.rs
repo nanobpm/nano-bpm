@@ -11,8 +11,7 @@ use rusqlite::{Connection, Statement, StatementStatus};
 use super::ReadModelError;
 use super::compiler::{
     Cursor, PageDirection, Predicate, QuerySpec, Sort, WhereClauses, compile, order_criteria,
-    predicate_clauses,
-    row_order,
+    predicate_clauses, row_order,
 };
 use super::field::{ResourceDecl, Value};
 use super::step_budget::{is_interrupt, steps_for_rows, with_step_budget};
@@ -206,7 +205,9 @@ fn select_page_in_batches<T>(
             }
             Ok::<_, ReadModelError>(out)
         });
-        stats.vm_steps = stats.vm_steps.saturating_add(status(&stmt, StatementStatus::VmStep));
+        stats.vm_steps = stats
+            .vm_steps
+            .saturating_add(status(&stmt, StatementStatus::VmStep));
         stats.fullscan_steps = stats
             .fullscan_steps
             .saturating_add(status(&stmt, StatementStatus::FullscanStep));

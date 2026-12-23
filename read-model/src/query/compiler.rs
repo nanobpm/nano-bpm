@@ -428,7 +428,10 @@ pub fn compile(
             } else {
                 if cur.sort_values.len() != fields.len() {
                     return Err(ReadModelError::InvalidValue {
-                        field: fields.first().map(|f| f.name.to_owned()).unwrap_or_default(),
+                        field: fields
+                            .first()
+                            .map(|f| f.name.to_owned())
+                            .unwrap_or_default(),
                         reason: "the cursor must carry one sort value per sort field",
                     });
                 }
@@ -495,9 +498,13 @@ pub fn compile(
                             terms.extend(sort_terms(i.saturating_add(1)));
                             terms.push(key_order(KEY_ALIAS));
                             let beyond_order = format!(" ORDER BY {}", terms.join(", "));
-                            arms.extend(unsigned_beyond_arms(&s, *x, !*asc).into_iter().map(
-                                |a| (with(pre.clone(), a), pre_vals.clone(), Some(beyond_order.clone())),
-                            ));
+                            arms.extend(unsigned_beyond_arms(&s, *x, !*asc).into_iter().map(|a| {
+                                (
+                                    with(pre.clone(), a),
+                                    pre_vals.clone(),
+                                    Some(beyond_order.clone()),
+                                )
+                            }));
                         }
                         _ => {
                             let cmp = if *asc { ">" } else { "<" };

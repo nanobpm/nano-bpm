@@ -125,10 +125,13 @@ fn layer_matches_the_in_memory_reference_for_every_operator_field_and_sort() {
                     for desc in [false, true] {
                         let spec = QuerySpec {
                             predicates: vec![p.clone()],
-                            sort: sort.map(|f| crate::query::Sort {
-                                field: f.name.to_string(),
-                                descending: desc,
-                            }).into_iter().collect(),
+                            sort: sort
+                                .map(|f| crate::query::Sort {
+                                    field: f.name.to_string(),
+                                    descending: desc,
+                                })
+                                .into_iter()
+                                .collect(),
                             limit: 4,
                             ..QuerySpec::default()
                         };
