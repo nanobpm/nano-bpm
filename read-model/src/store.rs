@@ -12718,15 +12718,20 @@ fn project_process_definitions(
 const PROCESS_LATEST_EXPR: &str = "(version = (SELECT MAX(l.version) FROM process_definitions l \
      WHERE l.process_id = process_definitions.process_id))";
 
-/// Recomputes the projected `is_latest` flag for every version of
-/// `process_id`. Idempotent; called after any insert/update/delete of a
+/// Recomputes the projected `is_latest` flag for `process_id`. Only the
+/// candidates can change -- rows currently flagged and the max-version row
+/// -- so the update touches those (an index seek), not every retained
+/// version, keeping a bulk rebuild of N versions linear. Idempotent; called after any insert/update/delete of a
 /// definition row, so deploy, deletion of the latest version, replay and
 /// re-delivery all leave the column equal to [`PROCESS_LATEST_EXPR`].
 fn refresh_process_latest(conn: &Connection, process_id: &str) -> rusqlite::Result<()> {
     conn.execute(
         &format!(
             "UPDATE process_definitions SET is_latest = {PROCESS_LATEST_EXPR} \
-             WHERE process_id = ?1 AND is_latest IS NOT {PROCESS_LATEST_EXPR}"
+             WHERE process_id = ?1 \
+               AND (is_latest = 1 OR version = (SELECT MAX(m.version) \
+                    FROM process_definitions m WHERE m.process_id = ?1)) \
+               AND is_latest IS NOT {PROCESS_LATEST_EXPR}"
         ),
         params![process_id],
     )?;
