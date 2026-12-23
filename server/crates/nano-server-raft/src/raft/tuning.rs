@@ -6,6 +6,29 @@ use super::*;
 /// Single source for the peer fast-forward timeout invariant (#2094).
 pub const DEFAULT_APPEND_ENTRIES_TIMEOUT_MS: u64 = 1_000;
 
+/// The per-RPC AppendEntries deadline (P2, #3402), decoupled from the
+/// heartbeat cadence. openraft 0.10 hands every AppendEntries (heartbeats
+/// included) an `RPCOption` whose ttl is `heartbeat_interval`, which couples
+/// the heartbeat CADENCE to the per-RPC DEADLINE: a follower that is alive but
+/// momentarily busy (leading its own partitions, applying a large catch-up)
+/// cannot ack within one heartbeat, so every AppendEntries is aborted and
+/// re-sent, a retry storm. Our `stream_append` (raft_net.rs) replaces that ttl
+/// with this deadline, so fast heartbeats (quick failover) coexist with a
+/// longer RPC deadline. Read once (`NANOBPMN_RAFT_APPEND_ENTRIES_TIMEOUT_MS`,
+/// default [`DEFAULT_APPEND_ENTRIES_TIMEOUT_MS`], floored at 1 ms).
+pub fn append_entries_timeout() -> std::time::Duration {
+    static T: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *T.get_or_init(|| {
+        std::time::Duration::from_millis(
+            raft_env_u64(
+                "NANOBPMN_RAFT_APPEND_ENTRIES_TIMEOUT_MS",
+                DEFAULT_APPEND_ENTRIES_TIMEOUT_MS,
+            )
+            .max(1),
+        )
+    })
+}
+
 pub(super) fn raft_env_u64(key: &str, default: u64) -> u64 {
     std::env::var(key)
         .ok()
@@ -358,9 +381,8 @@ pub(super) fn raft_config(partition_id: u64) -> Config {
         // final install is slower per byte than raw transfer). Env-tunable.
         // (`NANOBPMN_RAFT_INSTALL_SNAPSHOT_TIMEOUT_MS`, 2s per chunk.)
         install_snapshot_timeout: raft_env_u64("NANOBPMN_RAFT_INSTALL_SNAPSHOT_TIMEOUT_MS", 2_000),
-        // P2 (per-RPC AppendEntries deadline, `append_entries_timeout`) was a
-        // vendored-openraft patch absent from crates.io openraft 0.10; it moves
-        // into app code in #3402.
+        // P2 (per-RPC AppendEntries deadline) is not an openraft 0.10 config
+        // knob: it lives in app code, see [`append_entries_timeout`] (#3402).
         // Derived from the decoded-RPC cap so every JSON-encoded chunk fits
         // under it (#2302): a reduced `NANOBPMN_RAFT_MAX_RPC_BYTES` must never
         // reject the snapshot install a lagging follower depends on.

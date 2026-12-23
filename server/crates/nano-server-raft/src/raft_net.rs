@@ -890,7 +890,23 @@ impl PartitionConnection {
                 Err((_, _)) => return Err(self.mismatch()),
             }
         };
-        let resp = self.send(rpc, option).await.map_err(|e| self.failed(e))?;
+        // The whole RPC (outbound park + transport) is bounded by the option's
+        // ttl, which our `stream_append` set to the decoupled P2 deadline; the
+        // same deadline reaches the transport so the link default cannot cap it.
+        let deadline = option.hard_ttl();
+        let resp =
+            match tokio::time::timeout(deadline, self.send_within(rpc, option, Some(deadline)))
+                .await
+            {
+                Ok(sent) => sent.map_err(|e| self.failed(e))?,
+                Err(_) => {
+                    let e = TransportError(format!(
+                        "append-entries timed out after {deadline:?} (partition {}, target {})",
+                        self.partition, self.target
+                    ));
+                    return Err(RPCError::Network(NetworkError::<RaftConfig>::new(&e)));
+                }
+            };
         match resp {
             RaftRpcResponse::AppendEntries(r) => Ok(prefix_response(r, truncated)),
             _ => Err(self.mismatch()),
@@ -936,6 +952,16 @@ pub(crate) fn append_result(
         }),
         AppendEntriesResponse::HigherVote(vote) => Err(AppendError::HigherVote(vote)),
     })
+}
+
+/// The deadline of one AppendEntries RPC (P2, #3402): openraft's ttl
+/// (`heartbeat_interval`) raised to the configured, heartbeat-decoupled
+/// `configured` deadline. Never shorter than openraft's ttl.
+pub(crate) fn append_entries_deadline(
+    openraft_ttl: std::time::Duration,
+    configured: std::time::Duration,
+) -> std::time::Duration {
+    openraft_ttl.max(configured)
 }
 
 /// The deadline of one `InstallSnapshot` chunk RPC sent by
@@ -1007,6 +1033,33 @@ impl PartitionConnection {
 
 impl RaftNetworkV2<RaftConfig> for PartitionConnection {
     type SnapshotData = crate::raft::SnapshotFile;
+
+    /// P2 (#3402): openraft opens every replication and heartbeat stream with
+    /// an `RPCOption` whose ttl is `heartbeat_interval`. Replace it with the
+    /// heartbeat-decoupled AppendEntries deadline
+    /// ([`crate::raft::append_entries_timeout`]) so a busy-but-alive follower
+    /// is not cut off at one heartbeat, then send the requests sequentially.
+    fn stream_append<'s, S>(
+        &'s mut self,
+        input: S,
+        option: RPCOption,
+    ) -> BoxFuture<
+        's,
+        Result<
+            futures_util::stream::BoxStream<
+                's,
+                Result<AppendResult<RaftConfig>, RPCError<RaftConfig>>,
+            >,
+            RPCError<RaftConfig>,
+        >,
+    >
+    where
+        S: futures_util::Stream<Item = AppendEntriesRequest<RaftConfig>> + Send + Unpin + 'static,
+    {
+        let deadline =
+            append_entries_deadline(option.hard_ttl(), crate::raft::append_entries_timeout());
+        openraft::network::stream_append_sequential(self, input, RPCOption::new(deadline))
+    }
 
     async fn append_entries(
         &mut self,
@@ -3966,6 +4019,118 @@ mod codec_tests {
             snapshot_chunk_deadline(unit, u64::MAX, 1, true),
             unit.saturating_mul(u32::MAX)
         );
+    }
+
+    /// P2 (#3402): the AppendEntries deadline is decoupled from (and never
+    /// shorter than) openraft's heartbeat ttl.
+    #[test]
+    fn append_entries_deadline_is_decoupled_from_heartbeat() {
+        let ms = std::time::Duration::from_millis;
+        assert_eq!(append_entries_deadline(ms(250), ms(1_000)), ms(1_000));
+        assert_eq!(append_entries_deadline(ms(5_000), ms(1_000)), ms(5_000));
+    }
+
+    /// Answers AppendEntries with `Success` after `delay`, recording the
+    /// transport deadline each request carried.
+    struct AppendSink {
+        delay: std::time::Duration,
+        timeouts: Mutex<Vec<std::time::Duration>>,
+    }
+
+    impl RaftTransport for AppendSink {
+        fn send<'a>(
+            &'a self,
+            _target: NodeId,
+            _partition: u64,
+            req: RaftRpcRequest,
+        ) -> BoxFuture<'a, Result<RaftRpcResponse, TransportError>> {
+            Box::pin(async move {
+                tokio::time::sleep(self.delay).await;
+                match req {
+                    RaftRpcRequest::AppendEntries(_) => Ok(RaftRpcResponse::AppendEntries(
+                        AppendEntriesResponse::Success,
+                    )),
+                    _ => Err(TransportError("unexpected rpc".into())),
+                }
+            })
+        }
+
+        fn send_within<'a>(
+            &'a self,
+            target: NodeId,
+            partition: u64,
+            req: RaftRpcRequest,
+            timeout: std::time::Duration,
+        ) -> BoxFuture<'a, Result<RaftRpcResponse, TransportError>> {
+            self.timeouts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(timeout);
+            self.send(target, partition, req)
+        }
+    }
+
+    async fn stream_one_append(
+        delay: std::time::Duration,
+        ttl: std::time::Duration,
+    ) -> (
+        Result<AppendResult<RaftConfig>, RPCError<RaftConfig>>,
+        Vec<std::time::Duration>,
+    ) {
+        use futures_util::StreamExt;
+        let sink = Arc::new(AppendSink {
+            delay,
+            timeouts: Mutex::new(Vec::new()),
+        });
+        let mut conn = PartitionConnection {
+            transport: sink.clone(),
+            partition: 0,
+            target: 2,
+            snapshot_progress: Arc::new(SnapshotSendProgress::default()),
+            outbound_open: Arc::new(AtomicBool::new(true)),
+        };
+        let req = AppendEntriesRequest {
+            vote: crate::oraft::Vote::new_committed(1, 0),
+            prev_log_id: None,
+            leader_commit: None,
+            entries: vec![],
+        };
+        let res = {
+            let mut strm = conn
+                .stream_append(futures_util::stream::iter([req]), RPCOption::new(ttl))
+                .await
+                .expect("stream opened");
+            strm.next().await.expect("one response")
+        };
+        let timeouts =
+            std::mem::take(&mut *sink.timeouts.lock().unwrap_or_else(|e| e.into_inner()));
+        (res, timeouts)
+    }
+
+    /// P2 (#3402): an AppendEntries opened with openraft's heartbeat ttl is
+    /// sent with the decoupled deadline, so a follower that answers after one
+    /// heartbeat (but within the deadline) is not cut off.
+    #[tokio::test]
+    async fn stream_append_outlives_the_heartbeat_ttl() {
+        let heartbeat = std::time::Duration::from_millis(1);
+        let configured = crate::raft::append_entries_timeout();
+        assert!(configured > heartbeat * 20);
+        let (res, timeouts) = stream_one_append(heartbeat * 20, heartbeat).await;
+        assert!(
+            res.is_ok(),
+            "answered within the decoupled deadline: {res:?}"
+        );
+        assert_eq!(timeouts, vec![configured]);
+    }
+
+    /// ...and a follower that never answers within the deadline fails the RPC
+    /// with a (backoff-free) `Network` error rather than hanging.
+    #[tokio::test]
+    async fn stream_append_times_out_at_the_deadline() {
+        let configured = crate::raft::append_entries_timeout();
+        let (res, _) =
+            stream_one_append(configured * 3 / 2, std::time::Duration::from_millis(1)).await;
+        assert!(matches!(res, Err(RPCError::Network(_))), "{res:?}");
     }
 
     /// Answers every InstallSnapshot chunk with `vote`, recording the chunks.
