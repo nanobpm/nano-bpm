@@ -114,7 +114,7 @@ impl RaftRegistry {
 /// entries are being applied. Under large variable payloads (~1 MB batched
 /// entries) that leaves two gaps this governor closes:
 ///
-/// - **Byte cadence:** when a partition's live log exceeds
+/// - **Byte cadence:** when a partition's log above its last snapshot exceeds
 ///   [`snapshot_bytes_threshold`], trigger a snapshot now rather than waiting for
 ///   `LogsSinceLast` entries — bounding the committed log (hence RSS) by *bytes*.
 /// - **Quiescence compaction:** when a partition stops applying (its
@@ -130,11 +130,19 @@ impl RaftRegistry {
 /// indices, its live log bytes, the byte threshold, and the `last_applied` observed
 /// on the previous tick, decide whether to trigger a snapshot now.
 ///
+/// `log_bytes` is the bytes ABOVE the last snapshot (the governor passes
+/// [`RaftPartition::unsnapshotted_log_bytes`]), never the whole retained log:
+/// the retained window below the snapshot is already compacted (#3404).
+///
 /// Triggers when there is an un-snapshotted log tail AND either the log has grown
 /// past `byte_threshold` (byte cadence) or the partition applied nothing since the
 /// previous tick (quiescence). Returns `false` when the log is already fully
 /// snapshotted, so an idle-and-already-compacted partition is never re-triggered.
-pub(super) fn should_compact(
+///
+/// The governor does not call this blindly: [`compaction_precheck`] decides
+/// first from cheap counters, so the log-scanning byte read only happens when
+/// its answer can change the decision.
+pub(crate) fn should_compact(
     last_applied: u64,
     snapshot: u64,
     log_bytes: i64,
@@ -147,6 +155,45 @@ pub(super) fn should_compact(
     let over_bytes = byte_threshold > 0 && log_bytes >= byte_threshold;
     let quiescent = prev_applied == Some(last_applied);
     over_bytes || quiescent
+}
+
+/// What the compaction governor must do for a partition this tick, decided
+/// from cheap inputs only (no log scan).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CompactionPrecheck {
+    /// No snapshot: fully snapshotted, or the byte trigger cannot fire.
+    Skip,
+    /// Snapshot now (quiescent with an un-snapshotted tail).
+    Trigger,
+    /// Only the bytes above the snapshot can decide: read them, then ask
+    /// [`should_compact`].
+    ReadTailBytes,
+}
+
+/// Pure precheck for the compaction governor (#3404 review). Reading the bytes
+/// above the snapshot walks the log under the lock appends hold while syncing,
+/// so it is only asked for when it can change the answer: there is an
+/// un-snapshotted tail, the partition is not quiescent (quiescence triggers
+/// regardless of bytes), the byte trigger is enabled, and the whole live log
+/// (`total_log_bytes`, an O(1) counter and an upper bound on the tail) reaches
+/// the threshold.
+pub(crate) fn compaction_precheck(
+    last_applied: u64,
+    snapshot: u64,
+    total_log_bytes: i64,
+    byte_threshold: i64,
+    prev_applied: Option<u64>,
+) -> CompactionPrecheck {
+    if last_applied.saturating_sub(snapshot) == 0 {
+        return CompactionPrecheck::Skip;
+    }
+    if prev_applied == Some(last_applied) {
+        return CompactionPrecheck::Trigger;
+    }
+    if byte_threshold <= 0 || total_log_bytes < byte_threshold {
+        return CompactionPrecheck::Skip;
+    }
+    CompactionPrecheck::ReadTailBytes
 }
 
 pub fn spawn_compaction_governor(registry: Arc<RaftRegistry>) {
@@ -167,13 +214,24 @@ pub fn spawn_compaction_governor(registry: Arc<RaftRegistry>) {
                 let pid = part.partition_id;
                 let (last_applied, snapshot) = part.compaction_indices();
                 let was = prev_applied.insert(pid, last_applied);
-                if should_compact(
+                let trigger = match compaction_precheck(
                     last_applied,
                     snapshot,
                     part.log_bytes(),
                     byte_threshold,
                     was,
                 ) {
+                    CompactionPrecheck::Skip => false,
+                    CompactionPrecheck::Trigger => true,
+                    CompactionPrecheck::ReadTailBytes => should_compact(
+                        last_applied,
+                        snapshot,
+                        part.unsnapshotted_log_bytes(),
+                        byte_threshold,
+                        was,
+                    ),
+                };
+                if trigger {
                     // Best-effort: a redundant or in-flight trigger is a no-op, and
                     // a transient error (e.g. mid-election) is retried next tick.
                     let _ = part.raft.trigger().snapshot().await;

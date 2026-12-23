@@ -6,6 +6,9 @@ mod identity_replication;
 /// #3675: the app-side snapshot sender across real Raft groups.
 mod snapshot_transfer;
 
+/// #3404: the P3 interim log-retention window on a real openraft group.
+mod log_retention;
+
 use nanobpmn_engine_core::ProcessBuilder;
 
 use super::*;
@@ -1994,6 +1997,52 @@ fn propose_error_classifies_forward_to_leader_as_retryable_leader() {
         ),
         "a non-ForwardToLeader error must classify as Other, not Leader"
     );
+}
+
+/// #3404 review: the governor reads the (log-scanning) tail bytes only when
+/// they can change the decision, and the precheck agrees with `should_compact`
+/// whenever it answers on its own.
+#[test]
+fn compaction_precheck_scans_only_when_the_tail_bytes_can_decide() {
+    use super::registry::{CompactionPrecheck as P, compaction_precheck};
+    let t = 1_000;
+    // Fully snapshotted: skip, whatever the bytes or quiescence.
+    assert_eq!(
+        compaction_precheck(100, 100, i64::MAX, t, Some(100)),
+        P::Skip
+    );
+    // Quiescent with a tail: trigger without scanning.
+    assert_eq!(compaction_precheck(200, 100, 0, t, Some(200)), P::Trigger);
+    // Byte trigger disabled: no scan.
+    assert_eq!(
+        compaction_precheck(200, 100, i64::MAX, 0, Some(150)),
+        P::Skip
+    );
+    // Whole live log under the threshold: the tail cannot reach it, no scan.
+    assert_eq!(compaction_precheck(200, 100, t - 1, t, Some(150)), P::Skip);
+    // Whole log at/over the threshold, not quiescent: scan the tail.
+    assert_eq!(compaction_precheck(200, 100, t, t, None), P::ReadTailBytes);
+    // Exhaustive agreement over a small grid: whenever the precheck answers,
+    // `should_compact` with any tail <= total gives the same answer.
+    for applied in 0..4u64 {
+        for snap in 0..4u64 {
+            for total in 0..4i64 {
+                for thresh in 0..4i64 {
+                    for prev in [None, Some(0), Some(1), Some(2), Some(3)] {
+                        let pre = compaction_precheck(applied, snap, total, thresh, prev);
+                        for tail in 0..=total {
+                            let full = should_compact(applied, snap, tail, thresh, prev);
+                            match pre {
+                                P::Skip => assert!(!full),
+                                P::Trigger => assert!(full),
+                                P::ReadTailBytes => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[test]

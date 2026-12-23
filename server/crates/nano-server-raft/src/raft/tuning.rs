@@ -309,6 +309,102 @@ pub(super) fn jitter_snapshot_logs(base: u64, pct: u64, partition_id: u64) -> u6
     (base as i128 + offset).clamp(1, u64::MAX as i128) as u64
 }
 
+/// openraft's default `max_in_snapshot_log_to_keep` (`NANOBPMN_RAFT_KEEP_LOGS`).
+pub const DEFAULT_KEEP_LOGS: u64 = 1000;
+
+/// Default lagging-retention window (`NANOBPMN_RAFT_LAGGING_RETAIN`), the value
+/// the vendored P3 patch shipped with (ADR 0019, soak 4).
+pub const DEFAULT_LAGGING_RETAIN: u64 = 400_000;
+
+/// openraft's default `purge_batch_size`, the floor of the derived batch.
+pub const DEFAULT_PURGE_BATCH: u64 = 256;
+
+/// The lagging-retention window in entries (`NANOBPMN_RAFT_LAGGING_RETAIN`,
+/// default [`DEFAULT_LAGGING_RETAIN`], `0` disables it). The one reader of the
+/// variable: the openraft log-retention config and the recovery throttle's
+/// catch-up lag threshold both derive from it.
+pub fn lagging_retain_entries() -> u64 {
+    raft_env_u64("NANOBPMN_RAFT_LAGGING_RETAIN", DEFAULT_LAGGING_RETAIN)
+}
+
+/// The openraft log-retention knobs derived from the operator settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LogRetention {
+    /// openraft `max_in_snapshot_log_to_keep`.
+    pub max_in_snapshot_log_to_keep: u64,
+    /// openraft `purge_batch_size`.
+    pub purge_batch_size: u64,
+}
+
+/// P3 lagging retention, config-only interim (#3404).
+///
+/// The vendored openraft 0.9.24 patch (P3, `max_extra_log_to_keep_for_lagging`)
+/// kept up to `lagging_retain` already-snapshotted entries below the purge point
+/// *while* a replication target lagged, so a rejoining follower streamed the
+/// retained tail instead of installing a full snapshot. Stock openraft 0.10 has
+/// no such hook, so the interim keeps that window unconditionally: the
+/// in-snapshot window is `keep_logs + lagging_retain` (saturating). A follower
+/// whose gap fits the window catches up by log replication, exactly as under
+/// P3; a larger gap installs a snapshot, which P3 also did once its cap was hit.
+/// The cost is that the window is retained on disk even with no lagging target.
+/// The unit of that cost is one **disk-backed partition replica**: every
+/// replica keeps its own window, so a node hosting `n` disk-backed replicas
+/// retains up to `n` windows (at 0.5–2 KiB per entry, the 400_000-entry
+/// default is roughly 200–800 MiB per replica, not per node). In-memory
+/// partitions keep only `keep_logs`.
+///
+/// The purge batch is sized to the window (`window / 16`, floored at openraft's
+/// default 256) so a large window is purged in a few large deletes rather than
+/// many small ones. `purge_batch` (`NANOBPMN_RAFT_PURGE_BATCH`) overrides it,
+/// floored at 1. Pure and total.
+pub fn log_retention(
+    keep_logs: u64,
+    lagging_retain: u64,
+    purge_batch: Option<u64>,
+) -> LogRetention {
+    let window = keep_logs.saturating_add(lagging_retain);
+    let derived = (window / 16).max(DEFAULT_PURGE_BATCH);
+    LogRetention {
+        max_in_snapshot_log_to_keep: window,
+        purge_batch_size: purge_batch.unwrap_or(derived).max(1),
+    }
+}
+
+/// What backs a partition's Raft log. The P3 interim window (#3404) only applies
+/// to a disk-backed log: an in-memory log ([`MemLogStore`]) would hold the whole
+/// extra window as full entries in RAM even after every follower caught up, so it
+/// keeps the plain `NANOBPMN_RAFT_KEEP_LOGS` window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogBacking {
+    /// A durable [`RaftLogStore`](crate::raft_logstore::RaftLogStore): retained
+    /// entries live on disk, only a bounded hot window stays resident.
+    Disk,
+    /// A volatile [`MemLogStore`]: every retained entry is resident.
+    Memory,
+}
+
+/// The lagging-retention window that applies to a log with this backing: the
+/// configured window for a disk-backed log, `0` for an in-memory one. Pure.
+pub fn lagging_retain_for(backing: LogBacking, lagging_retain: u64) -> u64 {
+    match backing {
+        LogBacking::Disk => lagging_retain,
+        LogBacking::Memory => 0,
+    }
+}
+
+/// The log-retention knobs for a log with this backing, from the operator
+/// settings (`NANOBPMN_RAFT_KEEP_LOGS`, `NANOBPMN_RAFT_LAGGING_RETAIN`,
+/// `NANOBPMN_RAFT_PURGE_BATCH`).
+pub fn log_retention_for(backing: LogBacking) -> LogRetention {
+    log_retention(
+        raft_env_u64("NANOBPMN_RAFT_KEEP_LOGS", DEFAULT_KEEP_LOGS),
+        lagging_retain_for(backing, lagging_retain_entries()),
+        std::env::var("NANOBPMN_RAFT_PURGE_BATCH")
+            .ok()
+            .and_then(|v| v.parse().ok()),
+    )
+}
+
 /// The shared openraft tuning for a nanobpmn partition group: a brisk cadence so
 /// elections settle quickly. All three timings are env-overridable for tuning
 /// (read once at bootstrap, never in the hot path) — on a heavily contended box a
@@ -317,7 +413,10 @@ pub(super) fn jitter_snapshot_logs(base: u64, pct: u64, partition_id: u64) -> u6
 /// openraft's own snapshot policy is `Never`: the app-side cadence driver
 /// (`snapshot_cadence`) snapshots on the per-partition jittered threshold (see
 /// [`snapshot_logs_for_partition`]) scaled by the recovery multiplier.
-pub(super) fn raft_config() -> Config {
+///
+/// The log-retention window depends on the log's `backing` (see
+/// [`log_retention_for`]); every other setting is shared.
+pub(super) fn raft_config(retention: LogRetention) -> Config {
     Config {
         heartbeat_interval: raft_env_u64("NANOBPMN_RAFT_HEARTBEAT_MS", 250),
         election_timeout_min: raft_env_u64("NANOBPMN_RAFT_ELECTION_MIN_MS", 500),
@@ -335,7 +434,13 @@ pub(super) fn raft_config() -> Config {
         // large-payload deployment can shrink this floor — a lagging follower then
         // catches up from the (lean) snapshot, which for big payloads is cheaper
         // than shipping the retained log tail.
-        max_in_snapshot_log_to_keep: raft_env_u64("NANOBPMN_RAFT_KEEP_LOGS", 1000),
+        //
+        // P3 config-only interim (#3404): the window also covers the lagging
+        // retention (`NANOBPMN_RAFT_LAGGING_RETAIN`) on a disk-backed log, see
+        // [`log_retention_for`].
+        max_in_snapshot_log_to_keep: retention.max_in_snapshot_log_to_keep,
+        // Purge in batches sized to the retained window (see [`log_retention`]).
+        purge_batch_size: retention.purge_batch_size,
         // A wiped or rebuilt follower (fresh receiver, divergence resync,
         // fenced/dead-actor rebuild) rejoins with a log behind what the
         // leader last matched. openraft 0.9 re-replicated it silently; 0.10
@@ -343,11 +448,6 @@ pub(super) fn raft_config() -> Config {
         // allowed (#3399). Rebuilding a replica from the leader is the
         // designed recovery path here, so allow it.
         allow_log_reversion: Some(true),
-        // P3 lagging retention (`max_extra_log_to_keep_for_lagging`,
-        // `NANOBPMN_RAFT_LAGGING_RETAIN`) was a vendored-openraft patch that
-        // crates.io openraft 0.10 does not carry. It is knowingly absent on the
-        // openraft-0.10 integration branch only (#3399); #3404 decides how it
-        // returns before that branch merges to main.
         // Cap on entries coalesced into one AppendEntries RPC. openraft's default
         // is 300; combined with large (50 KB-variable) batched entries a single
         // catch-up RPC would carry hundreds of MB and blow the ~250 ms
@@ -519,4 +619,84 @@ pub(super) fn submission_bytes(item: &ReplicatedCommand) -> u64 {
 /// same `command_limit_bytes` [`admit_submission`] enforces.
 pub fn replicated_command_limit_bytes() -> u64 {
     replication_bounds().command_limit_bytes
+}
+
+#[cfg(test)]
+mod log_retention_tests {
+    use super::{DEFAULT_KEEP_LOGS, DEFAULT_PURGE_BATCH, LogRetention, log_retention};
+
+    /// openraft 0.10's purge point for a snapshot at `snapshot_last_index`: the
+    /// first index it may NOT purge (`calc_purge_upto`:
+    /// `snapshot.next_index() - max_in_snapshot_log_to_keep`).
+    fn purge_end(snapshot_last_index: u64, r: LogRetention) -> u64 {
+        (snapshot_last_index + 1).saturating_sub(r.max_in_snapshot_log_to_keep)
+    }
+
+    /// Port of the vendored P3 `test_calc_purge_upto_retains_lagging_tail`
+    /// (#3404): a lagging target whose next index lies within `keep + retain`
+    /// below the snapshot head keeps its entries (it streams the tail), one
+    /// further behind falls back to a snapshot install, and `retain = 0` is the
+    /// stock purge point.
+    #[test]
+    fn the_retained_window_keeps_a_lagging_tail_within_the_cap() {
+        let head = 1_000_000;
+        let keep = 1_000;
+        let retain = 400_000;
+        let r = log_retention(keep, retain, None);
+        // Within the window: the target's next entry is not purged.
+        for gap in [0, 1, keep, keep + 1, keep + retain - 1] {
+            let target_next = head + 1 - gap;
+            assert!(
+                purge_end(head, r) <= target_next,
+                "gap {gap}: lagging tail must be retained"
+            );
+        }
+        // Beyond the cap: purged, so the target installs a snapshot.
+        let target_next = head - (keep + retain);
+        assert!(purge_end(head, r) > target_next, "beyond the cap is purged");
+        // Disabled: the stock window (only `keep`).
+        let stock = log_retention(keep, 0, None);
+        assert_eq!(stock.max_in_snapshot_log_to_keep, keep);
+        assert!(purge_end(head, stock) > head + 1 - (keep + 1));
+    }
+
+    #[test]
+    fn the_purge_batch_is_derived_from_the_window_and_overridable() {
+        assert_eq!(
+            log_retention(DEFAULT_KEEP_LOGS, 0, None),
+            LogRetention {
+                max_in_snapshot_log_to_keep: DEFAULT_KEEP_LOGS,
+                purge_batch_size: DEFAULT_PURGE_BATCH,
+            }
+        );
+        assert_eq!(
+            log_retention(1_000, 400_000, None).purge_batch_size,
+            401_000 / 16
+        );
+        assert_eq!(log_retention(1_000, 400_000, Some(64)).purge_batch_size, 64);
+        assert_eq!(log_retention(1_000, 400_000, Some(0)).purge_batch_size, 1);
+    }
+
+    /// An in-memory log keeps the plain `keep_logs` window: the lagging window
+    /// would pin that many full entries in RAM (#3404).
+    #[test]
+    fn only_a_disk_backed_log_gets_the_lagging_window() {
+        use super::{LogBacking, lagging_retain_for};
+        assert_eq!(lagging_retain_for(LogBacking::Disk, 400_000), 400_000);
+        assert_eq!(lagging_retain_for(LogBacking::Memory, 400_000), 0);
+        let mem = log_retention(
+            DEFAULT_KEEP_LOGS,
+            lagging_retain_for(LogBacking::Memory, 400_000),
+            None,
+        );
+        assert_eq!(mem.max_in_snapshot_log_to_keep, DEFAULT_KEEP_LOGS);
+    }
+
+    #[test]
+    fn the_window_saturates() {
+        assert_eq!(
+            log_retention(u64::MAX, u64::MAX, None).max_in_snapshot_log_to_keep,
+            u64::MAX
+        );
+    }
 }

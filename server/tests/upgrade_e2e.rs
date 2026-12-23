@@ -3552,6 +3552,7 @@ fn signal_output_staging_survives_a_real_rolling_upgrade() {
     // members are checked by applied index and engine state.)
     c.env.push(("NANOBPMN_RAFT_KEEP_LOGS", "0"));
     c.env.push(("NANOBPMN_RAFT_LAGGING_RETAIN", "0"));
+    c.env.push(("NANOBPMN_RAFT_PURGE_BATCH", "1"));
     c.env.push(("NANOBPMN_RAFT_COMPACT_TICK_MS", "1000"));
     c.env.push(("NANOBPMN_RAFT_SNAPSHOT_LOGS", "50"));
     c.env.push(("NANOBPMN_RAFT_SNAPSHOT_JITTER_PCT", "0"));
@@ -4281,6 +4282,9 @@ fn snapshot_install_crosses_a_real_mixed_binary_cluster() {
         ("NANOBPMN_RAFT_SNAPSHOT_LOGS", "8".into()),
         ("NANOBPMN_RAFT_SNAPSHOT_JITTER_PCT", "0".into()),
         ("NANOBPMN_RAFT_KEEP_LOGS", "0".into()),
+        // Disable the P3 interim window and purge every entry (#3404).
+        ("NANOBPMN_RAFT_LAGGING_RETAIN", "0".into()),
+        ("NANOBPMN_RAFT_PURGE_BATCH", "1".into()),
     ];
     c.start(0, Bin::New);
     c.start(1, Bin::Old);
@@ -4313,6 +4317,9 @@ fn snapshot_install_between_old_binaries_control() {
         ("NANOBPMN_RAFT_SNAPSHOT_LOGS", "8".into()),
         ("NANOBPMN_RAFT_SNAPSHOT_JITTER_PCT", "0".into()),
         ("NANOBPMN_RAFT_KEEP_LOGS", "0".into()),
+        // Disable the P3 interim window and purge every entry (#3404).
+        ("NANOBPMN_RAFT_LAGGING_RETAIN", "0".into()),
+        ("NANOBPMN_RAFT_PURGE_BATCH", "1".into()),
     ];
     for id in 0..NODES {
         c.start(id, Bin::Old);

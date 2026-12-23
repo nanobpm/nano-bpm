@@ -44395,10 +44395,7 @@ async fn main() {
             // snapshot install (matched 0 ⇒ lag ≈ head). `NANOBPMN_RECOVERY_CATCHUP_LAG`
             // overrides the derived value.
             let catchup_lag_threshold: u64 = {
-                let retain = std::env::var("NANOBPMN_RAFT_LAGGING_RETAIN")
-                    .ok()
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(400_000);
+                let retain = nano_server_raft::raft::lagging_retain_entries();
                 let derived = (retain / 20).max(20_000);
                 std::env::var("NANOBPMN_RECOVERY_CATCHUP_LAG")
                     .ok()

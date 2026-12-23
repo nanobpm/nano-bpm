@@ -256,8 +256,8 @@ strip = false
 # openraft 0.10.2 comes from crates.io (#3399). The vendored 0.9.24 tree
 # (third_party/openraft-0.9.24, its patch verified by
 # scripts/check-vendored-openraft.sh) is no longer wired in on the
-# openraft-0.10 integration branch: its P3 lagging-retention fix is restored
-# or replaced before that branch merges to main (#3404).
+# openraft-0.10 integration branch. Its P3 lagging-retention fix is replaced
+# by a config-only interim (`log_retention` in nano-server-raft, #3404).
 
 [lints.rust]
 # Project policy: warnings are banned. `cargo build`/`check` fail on any rustc
