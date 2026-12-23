@@ -677,6 +677,32 @@ impl ReadModel {
         })
     }
 
+    /// Moves every shard's completed / canceled jobs that ended at or before
+    /// `cutoff_ms` to its cold jobs table (#3979), in batches of at most
+    /// `batch` (one short write transaction each) and at most `max_batches`
+    /// per shard per call. Returns the jobs moved; a shard error is logged
+    /// and that shard is retried on the next call.
+    pub fn archive_cold_jobs(&self, cutoff_ms: u64, batch: usize, max_batches: usize) -> usize {
+        let mut moved = 0usize;
+        for shard in &self.shards {
+            for _ in 0..max_batches {
+                match shard.archive_cold_jobs(cutoff_ms, batch) {
+                    Ok(n) => {
+                        moved = moved.saturating_add(n);
+                        if n < batch {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "cold-job archival failed (#3979); retried next pass");
+                        break;
+                    }
+                }
+            }
+        }
+        moved
+    }
+
     /// Fixes every shard's archived-correlation GC floor (#2291) — the durable
     /// upgrade boundary. Call only after boot catch-up, so pre-upgrade rows a
     /// lagging catch-up archived are protected. A failure is logged and leaves
@@ -912,6 +938,35 @@ impl ReadModel {
         );
         recompute_process_latest(&mut rows);
         rows
+    }
+
+    /// The deployed definitions among `keys`, read in bounded keyed batches on
+    /// the definition shards' read connections (no writer lock, no full
+    /// definition load). Every shard holds every definition, so a later shard
+    /// is asked only for the keys the earlier ones did not know. `is_latest`
+    /// is per-shard (the read-connection snapshot of that shard). Absent keys
+    /// are missing from the result.
+    pub fn process_definitions_by_keys(
+        &self,
+        keys: &[Key],
+    ) -> Result<Vec<ProcessDefinitionRow>, nanobpmn_read_model::query::ReadModelError> {
+        let mut missing: std::collections::BTreeSet<Key> = keys.iter().copied().collect();
+        let mut out = Vec::with_capacity(missing.len());
+        for shard in self.definition_shards() {
+            if missing.is_empty() {
+                break;
+            }
+            let ask: Vec<Key> = missing.iter().copied().collect();
+            let rows = shard.with_read_conn(|c| {
+                nanobpmn_read_model::query::resources::message_subscriptions::process_definitions_by_keys(c, &ask)
+            })?;
+            for row in rows {
+                if missing.remove(&row.key) {
+                    out.push(row);
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Fetches a single process definition by key across shards (every shard

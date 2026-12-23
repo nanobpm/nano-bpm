@@ -521,6 +521,58 @@ describe("collectCodeScanning", () => {
     assert.deepEqual(r.alerts.map((a) => [a.rule, a.severity]), [["js/xss", "high"], ["js/new", "high"]]);
   });
 
+  describe("dismissed alerts in the out-of-order fallback (#4146)", () => {
+    const list = [analysis(PREV, "js", 35), { ...analysis(SHA, "js", 30), id: 42 }, analysis(OLDER, "js", -100)];
+    const sarif = { runs: [{ tool: { driver: { rules: [{ id: "js/new", properties: { "security-severity": "8" } }] } }, results: [
+      { ruleId: "js/new", properties: { "github/alertNumber": 7 }, locations: [{ physicalLocation: { artifactLocation: { uri: "a.rs" } } }] },
+      { ruleId: "js/new", properties: { "github/alertNumber": 8 }, locations: [{ physicalLocation: { artifactLocation: { uri: "a.rs" } } }] },
+    ] }] };
+    const withAlerts = (alertRes) => {
+      const { api: base } = fakeApi([list]);
+      return (args) => {
+        const path = args.at(-1);
+        if (path.endsWith("/analyses/42")) return { ok: true, data: sarif };
+        const m = path.match(/code-scanning\/alerts\/(\d+)$/);
+        return m ? alertRes(Number(m[1])) : base(args);
+      };
+    };
+
+    it("drops a result whose alert is dismissed and keeps a new finding in the same file and rule", async () => {
+      const api = withAlerts((n) => ({ ok: true, data: { number: n, state: n === 7 ? "dismissed" : "open" } }));
+      const r = await collectCodeScanning({ ...opts, waitMinutes: 5, api });
+      assert.equal(r.status, "ok", r.message);
+      // Alert 7 (dismissed) is dropped; alert 8, same rule and file, blocks.
+      assert.deepEqual(r.alerts.filter((a) => a.rule === "js/new").map((a) => a.path), ["a.rs"]);
+      assert.ok(r.alerts.every((a) => !("alertNumber" in a)));
+    });
+
+    it("fails closed when a dismissal cannot be read", async () => {
+      const api = withAlerts(() => ({ ok: false, status: 403, message: "HTTP 403" }));
+      const r = await collectCodeScanning({ ...opts, waitMinutes: 5, api });
+      assert.equal(r.status, "error");
+      assert.match(r.message, /alert 7/);
+    });
+
+    for (const res of [{ ok: false, status: 503, message: "HTTP 503" }, { ok: false, status: 429, message: "HTTP 429" }, { ok: false, status: null, message: "timed out" }]) {
+      it(`fails closed, not as an outage, when a dismissal read hits ${res.message}`, async () => {
+        const api = withAlerts(() => res);
+        const r = await collectCodeScanning({ ...opts, waitMinutes: 5, api });
+        assert.equal(r.status, "error");
+        assert.equal(r.infra, undefined);
+        assert.match(r.message, /alert 7/);
+      });
+    }
+
+    it("keeps a result that carries no alert number", async () => {
+      const bare = { runs: [{ ...sarif.runs[0], results: [{ ruleId: "js/new" }] }] };
+      const { api: base } = fakeApi([list]);
+      const api = (args) => (args.at(-1).endsWith("/analyses/42") ? { ok: true, data: bare } : base(args));
+      const r = await collectCodeScanning({ ...opts, waitMinutes: 5, api });
+      assert.equal(r.status, "ok", r.message);
+      assert.equal(r.alerts.filter((a) => a.rule === "js/new").length, 1);
+    });
+  });
+
   it("fails closed when the commit's own out-of-order analysis cannot be read", async () => {
     const list = [analysis(PREV, "js", 35), { ...analysis(SHA, "js", 30), id: 42 }, analysis(OLDER, "js", -100)];
     const { api: base } = fakeApi([list]);

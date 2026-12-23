@@ -4119,11 +4119,15 @@ async fn raft_mode_create_with_empty_registry_is_not_applied_locally() {
 fn raft_mode_checks_go_through_raft_replicated() {
     // Scan every file that dispatches on Raft mode, for both spellings of
     // the registry-occupancy check.
-    let files: [(&str, &str); 3] = [
+    let files: Vec<(&str, &str)> = [
         ("main.rs", include_str!("../main.rs")),
         ("falcon.rs", include_str!("../falcon.rs")),
         ("console_api.rs", include_str!("../console_api.rs")),
-    ];
+    ]
+    .into_iter()
+    // REST handlers moved out of `main.rs` (#3380) stay under the scan.
+    .chain(crate::rest::AREA_SOURCES.iter().copied())
+    .collect();
     let needles = [
         concat!("raft", ".is_empty()"),
         concat!("raft_registry()", ".is_empty()"),
@@ -10178,6 +10182,21 @@ async fn search_message_subscriptions_surfaces_open_subscriptions_and_filters() 
             )
             .is_err(),
         "a process-event search reads the over-budget source"
+    );
+    // A CORRELATED-only search checks open membership by key (#3883): the
+    // open rows it can never return do not charge its budget.
+    let correlated_only: models::MessageSubscriptionFilter =
+        serde_json::from_value(serde_json::json!({ "messageSubscriptionState": "CORRELATED" }))
+            .unwrap();
+    assert!(
+        server
+            .matched_message_subscriptions_within(
+                Some(&correlated_only),
+                SubscriptionHistory::Include,
+                0,
+            )
+            .is_ok_and(|rows| rows.is_empty()),
+        "a correlated-only search skips the over-budget open read"
     );
     let sub = &items[0];
     assert_eq!(sub.element_id, "await");

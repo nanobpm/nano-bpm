@@ -1256,6 +1256,13 @@ impl ReplicatedCommand {
         self.caller = None;
     }
 
+    /// Clears the sequence-flow ids of the definitions this item deploys or
+    /// installs (#4128): called by the propose batcher while any member
+    /// predates them, so the entry decodes the same on every replica.
+    pub(super) fn strip_sequence_flow_ids(&mut self) {
+        self.command.strip_sequence_flow_ids();
+    }
+
     /// Whether this item needs
     /// [`FEATURE_CANCEL_SUSPENDED_INSTANCE`](nano_falcon_protocol::cluster_join::FEATURE_CANCEL_SUSPENDED_INSTANCE)
     /// on every member (#1863).

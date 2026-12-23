@@ -29,6 +29,7 @@ pub mod metrics;
 pub mod migration_progress;
 pub mod offheap_validation;
 pub mod readstore;
+pub mod reclaim_pace;
 pub mod remote_sink;
 pub mod seglog;
 pub mod snapshot_health;
