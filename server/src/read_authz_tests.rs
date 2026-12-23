@@ -927,6 +927,42 @@ async fn sequence_flow_ids(server: &ServerImpl, instance: u64) -> Result<Vec<Str
     }
 }
 
+/// The full `(flow id, definition key, definition id)` rows
+/// `getProcessInstanceSequenceFlows` returns for `instance`, sorted.
+async fn sequence_flow_rows(
+    server: &ServerImpl,
+    instance: u64,
+) -> Vec<(String, Option<String>, Option<String>)> {
+    use apis::process_instance::GetProcessInstanceSequenceFlowsResponse as Sf;
+    let Ok(Sf::Status200_TheProcessInstanceSequenceFlowsResult(r)) = server
+        .get_process_instance_sequence_flows_impl(
+            &models::GetProcessInstanceSequenceFlowsPathParams {
+                process_instance_key: instance.to_string(),
+            },
+        )
+        .await
+    else {
+        panic!("sequence flows must be readable");
+    };
+    let mut rows: Vec<_> = r
+        .items
+        .into_iter()
+        .map(|i| {
+            let key = match i.process_definition_key {
+                types::Nullable::Present(k) => Some(k.0),
+                types::Nullable::Null => None,
+            };
+            let id = match i.process_definition_id {
+                types::Nullable::Present(d) => Some(d),
+                types::Nullable::Null => None,
+            };
+            (i.sequence_flow_id, key, id)
+        })
+        .collect();
+    rows.sort();
+    rows
+}
+
 /// #2704 review: Camunda authorizes each taken sequence flow by the process
 /// it was taken under (the flow row's own `processDefinitionId`), not by the
 /// instance's current process. An instance migrated from `pa` to `pb` keeps
@@ -990,6 +1026,12 @@ async fn migrated_instance_sequence_flows_follow_their_own_process() {
     assert_eq!(
         as_alice(sequence_flow_ids(&f.server, instance)).await,
         Ok(before)
+    );
+    // #2704 review: the `pa` flow keeps its own process identity, never
+    // relabelled with the target `pb`'s definition.
+    assert_eq!(
+        sequence_flow_rows(&f.server, instance).await,
+        [("f_work".to_string(), None, Some("pa".to_string()))]
     );
 }
 

@@ -61,6 +61,32 @@ impl ServerImpl {
                 ReadFamily::ProcessInstance.forbidden(),
             ));
         }
+        // #2704 review: each row carries the identity of the process it was
+        // taken under. Flows of the instance's current process (or of an
+        // unknown origin, which only an all-process reader sees) resolve
+        // against the current definition XML; a flow taken under another
+        // process (the source of a migration) is labelled with that process
+        // id, never resolved against the current XML (a legacy pair could
+        // match a flow the instance never took there), and its definition
+        // key, not recorded per flow, is `null`.
+        let current = instance.process_definition_id.as_str();
+        let is_current = |origin: &str| origin.is_empty() || origin == current;
+        let mut cur_ids = Vec::new();
+        let mut foreign: Vec<(String, String)> = Vec::new();
+        for t in taken_ids {
+            if is_current(&t.process_definition_id) {
+                cur_ids.push(t.flow);
+            } else {
+                foreign.push((t.flow, t.process_definition_id));
+            }
+        }
+        // A legacy pair taken under another process cannot be resolved to a
+        // flow id without that process's XML version, so it is not listed.
+        let cur_pairs: Vec<(String, String)> = taken_pairs
+            .into_iter()
+            .filter(|t| is_current(&t.process_definition_id))
+            .map(|t| t.flow)
+            .collect();
         let xml = instance
             .process_definition_key
             .parse::<u64>()
@@ -70,24 +96,36 @@ impl ServerImpl {
             .unwrap_or_default();
         let root =
             readstore::RootResolver::new(|k| self.store.process_instance(k)).root_of_row(&instance);
-        let items = sequence_flow_ids(&xml, &taken_ids, &taken_pairs)
-            .into_iter()
-            .map(|flow_id| models::ProcessInstanceSequenceFlowResult {
+        let row = |flow_id: String,
+                   definition_key: types::Nullable<models::ProcessDefinitionKey>,
+                   definition_id: String| {
+            models::ProcessInstanceSequenceFlowResult {
                 sequence_flow_id: flow_id.clone(),
                 process_instance_key: models::ProcessInstanceKey(key.to_string()),
                 root_process_instance_key: types::Nullable::Present(models::ProcessInstanceKey(
                     root.to_string(),
                 )),
-                process_definition_key: types::Nullable::Present(models::ProcessDefinitionKey(
-                    instance.process_definition_key.clone(),
-                )),
-                process_definition_id: types::Nullable::Present(
-                    instance.process_definition_id.clone(),
-                ),
+                process_definition_key: definition_key,
+                process_definition_id: types::Nullable::Present(definition_id),
                 element_id: flow_id,
                 tenant_id: "<default>".to_string(),
+            }
+        };
+        let mut items: Vec<_> = sequence_flow_ids(&xml, &cur_ids, &cur_pairs)
+            .into_iter()
+            .map(|flow_id| {
+                row(
+                    flow_id,
+                    types::Nullable::Present(models::ProcessDefinitionKey(
+                        instance.process_definition_key.clone(),
+                    )),
+                    instance.process_definition_id.clone(),
+                )
             })
             .collect();
+        for (flow_id, origin) in foreign {
+            items.push(row(flow_id, types::Nullable::Null, origin));
+        }
         Ok(Resp::Status200_TheProcessInstanceSequenceFlowsResult(
             models::ProcessInstanceSequenceFlowsQueryResult { items },
         ))

@@ -82,14 +82,21 @@ pub(crate) fn wait_state_statistics<'a>(
         .collect()
 }
 
+/// Taken flow ids and legacy pairs, each with its origin process id.
+pub(crate) type VisibleTakenFlows = (
+    Vec<readstore::TakenFlow<String>>,
+    Vec<readstore::TakenFlow<(String, String)>>,
+);
+
 /// The taken flows `scope` admits (#2704): each by the process it was taken
 /// under; one of unknown origin (`''`) only when `scope` admits every
-/// process. Returns the flow ids and the legacy `(source, target)` pairs.
+/// process. Returns the flow ids and the legacy `(source, target)` pairs, each
+/// with its origin.
 pub(crate) fn visible_taken_flows(
     scope: &nanobpmn_engine_core::identity::read_scope::ReadScope,
     ids: Vec<readstore::TakenFlow<String>>,
     pairs: Vec<readstore::TakenFlow<(String, String)>>,
-) -> (Vec<String>, Vec<(String, String)>) {
+) -> VisibleTakenFlows {
     let visible = |origin: &str| {
         if origin.is_empty() {
             scope.is_all()
@@ -100,12 +107,10 @@ pub(crate) fn visible_taken_flows(
     (
         ids.into_iter()
             .filter(|t| visible(&t.process_definition_id))
-            .map(|t| t.flow)
             .collect(),
         pairs
             .into_iter()
             .filter(|t| visible(&t.process_definition_id))
-            .map(|t| t.flow)
             .collect(),
     )
 }
