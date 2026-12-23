@@ -17111,11 +17111,8 @@ impl ServerImpl {
                 .map(|v| serde_json::to_value(variable_result(&v))),
             ReadKind::ProcessInstanceElementStatistics => {
                 let rows = self.store.element_instances_of_instance(key);
-                (!rows.is_empty() || self.store.process_instance(key).is_some()).then(|| {
-                    serde_json::to_value(models::ProcessInstanceElementStatisticsQueryResult::new(
-                        element_statistics(&rows),
-                    ))
-                })
+                (!rows.is_empty() || self.store.process_instance(key).is_some())
+                    .then(|| instance_statistics_body(&rows))
             }
             ReadKind::ElementInstance => self.store.element_instance(key).map(|x| {
                 serde_json::to_value(element_instance_result(
@@ -19038,6 +19035,23 @@ impl ServerImpl {
         // Scoped to this instance through the `instance_key` indexes; the
         // filter below is a belt-and-braces guard on the scoped read.
         let states = self.collect_wait_states(&|_| true, Some(key));
+        // #2704: re-authorize after the read: the waits were collected
+        // before this check, so they belong to the process judged here even
+        // if the instance migrated since the preflight.
+        let visible = self
+            .read_scope(crate::read_authz::ReadFamily::ProcessInstance)
+            .await;
+        if !visible.is_all()
+            && !self
+                .store
+                .process_instance(key)
+                .is_some_and(|i| visible.admits(&i.process_definition_id))
+            && !states.is_empty()
+        {
+            return Ok(Resp::Status403_Forbidden(
+                crate::read_authz::ReadFamily::ProcessInstance.forbidden(),
+            ));
+        }
         let items = wait_state_statistics(
             states
                 .iter()
@@ -19083,6 +19097,18 @@ impl ServerImpl {
                 models::ProcessInstanceSequenceFlowsQueryResult { items: Vec::new() },
             ));
         };
+        // #2704: authorize against the row this answer is built from, not
+        // only the preflight's snapshot (the instance may have migrated in
+        // between).
+        if !self
+            .read_scope(crate::read_authz::ReadFamily::ProcessInstance)
+            .await
+            .admits(&instance.process_definition_id)
+        {
+            return Ok(Resp::Status403_Forbidden(
+                crate::read_authz::ReadFamily::ProcessInstance.forbidden(),
+            ));
+        }
         let taken_ids = self.store.sequence_flow_ids_taken(key);
         let taken_pairs = self.store.sequence_flows_taken(key);
         let xml = instance
@@ -49246,10 +49272,43 @@ fn instance_statistics_from_owner(
     owner: u32,
     status: u16,
     body: Option<serde_json::Value>,
+    visible: &nanobpmn_engine_core::identity::read_scope::ReadScope,
 ) -> Result<models::ProcessInstanceElementStatisticsQueryResult, String> {
     match (status, body) {
-        (200, Some(b)) => serde_json::from_value(b)
+        (200, Some(b)) if visible.is_all() => serde_json::from_value(b)
             .map_err(|e| format!("owner node {owner} returned malformed statistics: {e}")),
+        // #2704: a restricted caller sees only the element rows of processes
+        // it may read, judged by each row's own process on the owner's
+        // snapshot. An owner without the split cannot be scoped: fail
+        // closed with a server error, never the unscoped counts.
+        (200, Some(b)) => {
+            let groups = b
+                .get("byProcess")
+                .and_then(|g| g.as_array())
+                .ok_or_else(|| {
+                    format!(
+                        "owner node {owner} cannot scope process instance statistics yet \
+                         (rolling upgrade in progress)"
+                    )
+                })?;
+            let mut admitted = Vec::new();
+            for g in groups {
+                let pid = g
+                    .get("processDefinitionId")
+                    .and_then(|p| p.as_str())
+                    .ok_or_else(|| format!("owner node {owner} returned malformed statistics"))?;
+                let items: Vec<models::ProcessElementStatisticsResult> = serde_json::from_value(
+                    g.get("items").cloned().unwrap_or(serde_json::Value::Null),
+                )
+                .map_err(|e| format!("owner node {owner} returned malformed statistics: {e}"))?;
+                if visible.admits(pid) {
+                    admitted.extend(items);
+                }
+            }
+            Ok(models::ProcessInstanceElementStatisticsQueryResult::new(
+                merge_element_statistics(&admitted),
+            ))
+        }
         (404, _) => Ok(models::ProcessInstanceElementStatisticsQueryResult::new(
             Vec::new(),
         )),
@@ -49435,6 +49494,83 @@ struct WaitState {
 /// element id: `active` counts active element instances without an incident,
 /// `incidents` active ones with an incident, `completed` / `canceled` the
 /// completed / terminated ones.
+/// The owner's answer to a process-instance element-statistics read: the
+/// unscoped `items` plus `byProcess`, the same counts split by each element
+/// row's own process id (#2704). A migrated instance keeps its ended
+/// source-definition rows under the source process, so the gateway filters
+/// the groups by the caller's scope instead of trusting one instance-level
+/// check made against a different snapshot.
+fn instance_statistics_body(
+    rows: &[readstore::ElementInstanceRow],
+) -> Result<serde_json::Value, serde_json::Error> {
+    let mut body = serde_json::to_value(models::ProcessInstanceElementStatisticsQueryResult::new(
+        element_statistics(rows),
+    ))?;
+    let mut by_process: std::collections::BTreeMap<&str, Vec<instance_collection::ElementFact>> =
+        std::collections::BTreeMap::new();
+    for row in rows {
+        by_process
+            .entry(row.process_definition_id.as_str())
+            .or_default()
+            .push(instance_collection::ElementFact::of(row));
+    }
+    let groups: Vec<serde_json::Value> = by_process
+        .into_iter()
+        .map(|(pid, facts)| {
+            serde_json::json!({
+                "processDefinitionId": pid,
+                "items": instance_collection::element_statistics_from_facts(&facts),
+            })
+        })
+        .collect();
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("byProcess".to_string(), serde_json::Value::Array(groups));
+    }
+    Ok(body)
+}
+
+/// Element statistics of `rows` restricted to the element rows whose own
+/// process `visible` admits (#2704): a row is counted by its own process
+/// identity, never by the instance's current one.
+fn scoped_element_statistics(
+    rows: &[readstore::ElementInstanceRow],
+    visible: &nanobpmn_engine_core::identity::read_scope::ReadScope,
+) -> Vec<models::ProcessElementStatisticsResult> {
+    let admitted: Vec<instance_collection::ElementFact> = rows
+        .iter()
+        .filter(|r| visible.admits(&r.process_definition_id))
+        .map(instance_collection::ElementFact::of)
+        .collect();
+    instance_collection::element_statistics_from_facts(&admitted)
+}
+
+/// Sums per-element statistics groups into one list ordered by element id.
+fn merge_element_statistics<'a>(
+    groups: impl IntoIterator<Item = &'a models::ProcessElementStatisticsResult>,
+) -> Vec<models::ProcessElementStatisticsResult> {
+    let mut by_element: std::collections::BTreeMap<String, [i64; 4]> =
+        std::collections::BTreeMap::new();
+    for g in groups {
+        let e = by_element.entry(g.element_id.clone()).or_default();
+        e[0] = e[0].saturating_add(g.active);
+        e[1] = e[1].saturating_add(g.canceled);
+        e[2] = e[2].saturating_add(g.incidents);
+        e[3] = e[3].saturating_add(g.completed);
+    }
+    by_element
+        .into_iter()
+        .map(|(element_id, [active, canceled, incidents, completed])| {
+            models::ProcessElementStatisticsResult {
+                element_id,
+                active,
+                canceled,
+                incidents,
+                completed,
+            }
+        })
+        .collect()
+}
+
 fn element_statistics(
     rows: &[readstore::ElementInstanceRow],
 ) -> Vec<models::ProcessElementStatisticsResult> {

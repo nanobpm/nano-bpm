@@ -501,7 +501,21 @@ impl ServerImpl {
             }
             None => {}
         }
+        let visible = self
+            .read_scope(crate::read_authz::ReadFamily::ProcessInstance)
+            .await;
         let Some(owner) = self.read_route(key) else {
+            // #2704: a restricted caller is answered from the element rows
+            // themselves, each counted only when its own process is
+            // readable (a migrated instance keeps its source rows).
+            if !visible.is_all() {
+                let rows = self.store.element_instances_of_instance(key);
+                return Ok(Resp::Status200_TheProcessInstanceStatisticsResult(
+                    models::ProcessInstanceElementStatisticsQueryResult::new(
+                        crate::scoped_element_statistics(&rows, &visible),
+                    ),
+                ));
+            }
             return Ok(match self.local_instance_statistics(key) {
                 Ok(stats) => Resp::Status200_TheProcessInstanceStatisticsResult(
                     models::ProcessInstanceElementStatisticsQueryResult::new(stats),
@@ -545,10 +559,12 @@ impl ServerImpl {
             Ok(r) => (r.status, r.body),
             Err(e) => return Ok(fail(format!("owner node {owner} read failed: {e}"))),
         };
-        Ok(match instance_statistics_from_owner(owner, status, body) {
-            Ok(result) => Resp::Status200_TheProcessInstanceStatisticsResult(result),
-            Err(detail) => fail(detail),
-        })
+        Ok(
+            match instance_statistics_from_owner(owner, status, body, &visible) {
+                Ok(result) => Resp::Status200_TheProcessInstanceStatisticsResult(result),
+                Err(detail) => fail(detail),
+            },
+        )
     }
 }
 
