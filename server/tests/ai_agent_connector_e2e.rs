@@ -39,7 +39,7 @@ mod ports;
 #[path = "support/stub_openai.rs"]
 mod stub_openai;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
@@ -154,6 +154,99 @@ fn stub_script_rejects_wrong_results_missing_tools_and_foreign_prompts() {
             .unwrap_err()
             .contains("fit no step")
     );
+}
+
+/// The history is validated in order: results must follow their calls, `Sum`
+/// is answered before the parallel turn, and the parallel results may come in
+/// either order.
+#[test]
+fn stub_script_validates_history_chronologically() {
+    let c = case();
+    let user = json!({"role": "user", "content": c.prompt()});
+    let msgs = |rest: Vec<Value>| {
+        let mut m = vec![user.clone()];
+        m.extend(rest);
+        json!({"messages": m, "tools": tools()})
+    };
+    let sum_call = json!({"role": "assistant", "tool_calls": [call("c0-sum", "Sum")]});
+    let par_call = json!({"role": "assistant", "tool_calls": [call("c0-product", "Product"), call("c0-remember", "Remember")]});
+    let sum_res = json!({"role": "tool", "tool_call_id": "c0-sum", "content": "8"});
+    let prod_res = json!({"role": "tool", "tool_call_id": "c0-product", "content": "15"});
+    let rem_res = json!({"role": "tool", "tool_call_id": "c0-remember", "content": "kept"});
+
+    // Parallel results in either order are fine.
+    let swapped = msgs(vec![
+        sum_call.clone(),
+        sum_res.clone(),
+        par_call.clone(),
+        rem_res.clone(),
+        prod_res.clone(),
+    ]);
+    assert_eq!(
+        stub_openai::decide(&swapped).unwrap().step,
+        Step::Answer(c.answer())
+    );
+
+    // Every result before its call.
+    let results_first = msgs(vec![
+        sum_res.clone(),
+        prod_res.clone(),
+        rem_res.clone(),
+        sum_call.clone(),
+        par_call.clone(),
+    ]);
+    let err = stub_openai::decide(&results_first).unwrap_err();
+    assert!(err.contains("not issued earlier"), "{err}");
+
+    // The parallel turn issued before Sum was answered.
+    let early_turn = msgs(vec![
+        sum_call.clone(),
+        par_call.clone(),
+        sum_res.clone(),
+        prod_res.clone(),
+        rem_res.clone(),
+    ]);
+    let err = stub_openai::decide(&early_turn).unwrap_err();
+    assert!(err.contains("assistant turn before results"), "{err}");
+
+    // A request with a call left unanswered.
+    let dangling = msgs(vec![sum_call, sum_res, par_call, prod_res]);
+    let err = stub_openai::decide(&dangling).unwrap_err();
+    assert!(err.contains("unanswered"), "{err}");
+}
+
+/// A late, older turn (fewer results) never overwrites results verified by a
+/// newer turn: the stub accumulates them per case.
+#[test]
+fn stub_server_accumulates_verified_results_across_out_of_order_turns() {
+    let stub = StubModel::start();
+    let user = json!({"role": "user", "content": case().prompt()});
+    let full = json!({"messages": [
+        user.clone(),
+        {"role": "assistant", "tool_calls": [call("c0-sum", "Sum")]},
+        {"role": "tool", "tool_call_id": "c0-sum", "content": "8"},
+        {"role": "assistant", "tool_calls": [call("c0-product", "Product"), call("c0-remember", "Remember")]},
+        {"role": "tool", "tool_call_id": "c0-product", "content": "15"},
+        {"role": "tool", "tool_call_id": "c0-remember", "content": "kept"},
+    ], "tools": tools()});
+    let first = json!({"messages": [user], "tools": tools()});
+    for body in [full, first] {
+        let (status, resp) = request(
+            stub.port,
+            "POST",
+            "/v1/chat/completions",
+            Some(&body.to_string()),
+        )
+        .unwrap();
+        assert_eq!(status, 200, "{resp}");
+    }
+    stub.observed(|o| {
+        assert!(o.errors.is_empty(), "{:?}", o.errors);
+        assert_eq!(
+            o.results["c0"].keys().collect::<Vec<_>>(),
+            vec!["Product", "Remember", "Sum"]
+        );
+    });
 }
 
 /// The stub over HTTP: a scripted turn answers 200 with tool calls, an
@@ -641,15 +734,28 @@ fn start_cases(c: &Cluster, via: usize, prefix: &str, min: usize) -> Vec<(String
     out
 }
 
-fn search(c: &Cluster, via: usize, path: &str, key: &str) -> Vec<Value> {
+/// Searches `path` for `key` on EVERY member and merges the items, deduplicated
+/// by `id_field`: each member's search reads only the read-model shards it owns,
+/// so one member alone misses instances whose partition another member owns.
+fn search(c: &Cluster, path: &str, key: &str, id_field: &str) -> Vec<Value> {
     let body = json!({"filter": {"processInstanceKey": key}, "page": {"limit": 100}}).to_string();
-    match request(c.ports[via], "POST", path, Some(&body)) {
-        Some((200, resp)) => serde_json::from_str::<Value>(&resp)
-            .ok()
-            .and_then(|v| v["items"].as_array().cloned())
-            .unwrap_or_default(),
-        _ => Vec::new(),
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for &port in &c.ports {
+        let items = match request(port, "POST", path, Some(&body)) {
+            Some((200, resp)) => serde_json::from_str::<Value>(&resp)
+                .ok()
+                .and_then(|v| v["items"].as_array().cloned())
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        for item in items {
+            if seen.insert(item[id_field].to_string()) {
+                out.push(item);
+            }
+        }
     }
+    out
 }
 
 /// A variable's value (the REST API returns it JSON-encoded as a string).
@@ -713,7 +819,18 @@ fn assert_all_completed_per_script(c: &Cluster, stub: &StubModel, cases: &[(Stri
         // Tool activations nano recorded match the stub's script: each script
         // tool ran exactly once, all completed.
         let mut tools: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for e in search(c, 0, "/v2/element-instances/search", key) {
+        let elements = search(c, "/v2/element-instances/search", key, "elementInstanceKey");
+        let agent_scope: Vec<String> = elements
+            .iter()
+            .filter(|e| e["elementId"] == "AI_Agent")
+            .filter_map(|e| e["elementInstanceKey"].as_str().map(str::to_string))
+            .collect();
+        assert_eq!(
+            agent_scope.len(),
+            1,
+            "case {tag}: one AI_Agent instance ({elements:?})"
+        );
+        for e in &elements {
             if let Some(id) = e["elementId"].as_str()
                 && stub_openai::TOOLS.contains(&id)
             {
@@ -730,19 +847,43 @@ fn assert_all_completed_per_script(c: &Cluster, stub: &StubModel, cases: &[(Stri
                 "case {tag}: element instances of tool {tool} ({tools:?})"
             );
         }
-        // Final variables: the scoped variable the Remember tool wrote, and the
-        // agent's final answer.
-        let vars: BTreeMap<String, Value> = search(c, 0, "/v2/variables/search", key)
-            .into_iter()
-            .filter_map(|v| Some((v["name"].as_str()?.to_string(), decoded(&v["value"]))))
-            .collect();
+        // Final variables, keyed by (scopeKey, name): the agent's final answer
+        // is mapped out to the process root; `remembered`, written by the
+        // Remember tool's output mapping, lands in the root or AI_Agent scope
+        // and never stays tool-local.
+        let vars: BTreeMap<(String, String), Value> =
+            search(c, "/v2/variables/search", key, "variableKey")
+                .into_iter()
+                .filter_map(|v| {
+                    Some((
+                        (
+                            v["scopeKey"].as_str()?.to_string(),
+                            v["name"].as_str()?.to_string(),
+                        ),
+                        decoded(&v["value"]),
+                    ))
+                })
+                .collect();
+        let remembered: Vec<&(String, String)> =
+            vars.keys().filter(|(_, n)| n == "remembered").collect();
         assert_eq!(
-            vars.get("remembered"),
+            remembered.len(),
+            1,
+            "case {tag}: one `remembered` ({vars:?})"
+        );
+        let (scope, _) = remembered[0];
+        assert!(
+            scope == key || *scope == agent_scope[0],
+            "case {tag}: `remembered` in scope {scope}, expected the root {key} or AI_Agent {} ({vars:?})",
+            agent_scope[0]
+        );
+        assert_eq!(
+            vars.get(remembered[0]),
             Some(&json!(case.note)),
             "case {tag}: the variable written by the Remember tool ({vars:?})"
         );
         let answer = vars
-            .get("agent")
+            .get(&(key.clone(), "agent".to_string()))
             .map(|a| a["responseText"].clone())
             .unwrap_or_default();
         assert_eq!(

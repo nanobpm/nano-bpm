@@ -171,42 +171,69 @@ pub fn decide(body: &Value) -> Result<Decision, String> {
             ));
         }
     }
-    // Tool calls the stub issued, by call id → tool name.
-    let mut issued = BTreeMap::new();
-    for m in messages.iter().filter(|m| m["role"] == "assistant") {
-        for call in m["tool_calls"].as_array().into_iter().flatten() {
-            if let (Some(id), Some(name)) = (call["id"].as_str(), call["function"]["name"].as_str())
-            {
-                issued.insert(id.to_string(), name.to_string());
-            }
-        }
-    }
+    // Walk the history in order: a result must answer a call issued EARLIER
+    // in the history, and a new assistant turn may only start once every
+    // call of the previous turn is answered. So `Sum` is called and answered
+    // before the parallel turn, and the parallel results (either order)
+    // follow their calls.
+    let mut issued: BTreeMap<String, String> = BTreeMap::new();
+    let mut pending: BTreeSet<String> = BTreeSet::new();
     let mut results = BTreeMap::new();
-    for m in messages.iter().filter(|m| m["role"] == "tool") {
+    for m in messages {
+        if m["role"] == "assistant" {
+            let calls = m["tool_calls"].as_array().cloned().unwrap_or_default();
+            if calls.is_empty() {
+                continue;
+            }
+            if !pending.is_empty() {
+                return Err(format!(
+                    "case {}: assistant turn before results for calls {pending:?}",
+                    case.tag
+                ));
+            }
+            for call in &calls {
+                if let (Some(id), Some(name)) =
+                    (call["id"].as_str(), call["function"]["name"].as_str())
+                {
+                    issued.insert(id.to_string(), name.to_string());
+                    pending.insert(id.to_string());
+                }
+            }
+            continue;
+        }
+        if m["role"] != "tool" {
+            continue;
+        }
         let id = m["tool_call_id"].as_str().unwrap_or_default();
-        let Some(tool) = issued.get(id) else {
+        let Some(tool) = issued.get(id).cloned() else {
             return Err(format!(
-                "case {}: result for unknown tool call {id:?}",
+                "case {}: result for a tool call {id:?} not issued earlier in the history",
                 case.tag
             ));
         };
-        if *id != case.call_id(tool) {
+        if *id != case.call_id(&tool) {
             return Err(format!(
                 "case {}: tool {tool} answered under call id {id:?}",
                 case.tag
             ));
         }
         let got = result_value(&m["content"]);
-        let want = case.expected(tool);
+        let want = case.expected(&tool);
         if !same(&got, &want) {
             return Err(format!(
                 "case {}: tool {tool} returned {got} (raw {}), expected {want}",
                 case.tag, m["content"]
             ));
         }
-        if results.insert(tool.clone(), got).is_some() {
+        if !pending.remove(id) || results.insert(tool.clone(), got).is_some() {
             return Err(format!("case {}: tool {tool} answered twice", case.tag));
         }
+    }
+    if !pending.is_empty() {
+        return Err(format!(
+            "case {}: request sent with calls {pending:?} unanswered",
+            case.tag
+        ));
     }
     let have: Vec<&str> = results.keys().map(String::as_str).collect();
     let call = |tool: &str, args: Value| (case.call_id(tool), tool.to_string(), args);
@@ -411,7 +438,12 @@ fn serve(stream: TcpStream, observed: &Mutex<Observed>, held: &AtomicBool) {
     {
         let mut o = lock();
         o.requests += 1;
-        o.results.insert(tag.clone(), decision.results.clone());
+        // Accumulate: handlers race, and an older (or retried) turn carries
+        // fewer results; it must never replace results verified later.
+        let verified = o.results.entry(tag.clone()).or_default();
+        for (tool, value) in &decision.results {
+            verified.insert(tool.clone(), value.clone());
+        }
         match &decision.step {
             Step::Call(calls) => {
                 let seen = o.calls.entry(tag).or_default();
