@@ -176,6 +176,7 @@ pub const VARIABLES: ResourceDecl = ResourceDecl {
             sortable: false,
         },
     ],
+    seeds: &[],
     guards: &[],
 };
 
