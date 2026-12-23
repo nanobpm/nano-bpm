@@ -661,3 +661,83 @@ async fn exact_totals_are_capped_and_flag_more() {
         "{batches}"
     );
 }
+
+/// `server`'s jobs split over two fresh shards: the first `split` keys on
+/// one, the rest on the other.
+fn two_shard_jobs(server: &ServerImpl, split: usize) -> ServerImpl {
+    use nanobpmn_read_model::query::rusqlite::types::Value as SqlValue;
+    let (_, src) = server.store.shards().into_iter().next().expect("a shard");
+    let rows: Vec<Vec<SqlValue>> = src
+        .with_read_conn(|c| {
+            let mut stmt = c.prepare("SELECT * FROM jobs ORDER BY rowid")?;
+            let cols = stmt.column_count();
+            let rows = stmt
+                .query_map([], |r| {
+                    (0..cols)
+                        .map(|i| r.get::<_, SqlValue>(i))
+                        .collect::<Result<Vec<_>, _>>()
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .expect("read jobs");
+    let shard = |part: &[Vec<SqlValue>]| {
+        let store = readstore::ReadStore::open(None).expect("open");
+        store
+            .with_read_conn(|c| {
+                for row in part {
+                    let marks = vec!["?"; row.len()].join(", ");
+                    c.execute(
+                        &format!("INSERT INTO jobs VALUES ({marks})"),
+                        nanobpmn_read_model::query::rusqlite::params_from_iter(row.iter()),
+                    )?;
+                }
+                Ok(())
+            })
+            .expect("insert jobs");
+        std::sync::Arc::new(store)
+    };
+    ServerImpl {
+        store: std::sync::Arc::new(readstore::ReadModel::from_shards(vec![
+            (0, shard(&rows[..split])),
+            (1, shard(&rows[split..])),
+        ])),
+        ..ServerImpl::default()
+    }
+}
+
+/// #3904: the fallback's match cap holds over every shard, not per shard.
+/// Two shards that each fit the cap alone but exceed it together overflow
+/// (the 400 path), and no more than `cap + 1` rows are loaded; matches that
+/// fit the cap together still read in full.
+#[tokio::test]
+async fn fallback_cap_is_combined_across_shards() {
+    let server = two_shard_jobs(&seeded(6, 0, 0).await, 3);
+    assert_eq!(server.store.shards().len(), 2);
+    let opts = ReadOptions {
+        budget: RowBudget(JOB_SEARCH_ROW_BUDGET),
+        explain: false,
+    };
+    let mut residual = |_: &nanobpmn_read_model::query::rusqlite::Connection,
+                        keys: &[i64],
+                        _: &[Predicate]|
+     -> Result<Vec<bool>, ReadModelError> { Ok(vec![true; keys.len()]) };
+    for preds in [vec![], vec![force_residual()]] {
+        for (cap, overflow) in [(3, true), (4, true), (5, true), (6, false), (7, false)] {
+            let spec = QuerySpec {
+                predicates: preds.clone(),
+                limit: cap,
+                ..Default::default()
+            };
+            let read = server
+                .read_jobs(&spec, opts, &mut residual, None, None, true)
+                .unwrap_or_else(|_| panic!("cap {cap} reads"));
+            assert_eq!(read.page.has_more, overflow, "cap {cap}");
+            assert!(read.rows.len() <= cap + 1, "cap {cap}: {}", read.rows.len());
+            if !overflow {
+                assert_eq!(read.page.items.len(), 6, "cap {cap}");
+                assert_eq!(read.rows.len(), 6, "cap {cap}");
+            }
+        }
+    }
+}
