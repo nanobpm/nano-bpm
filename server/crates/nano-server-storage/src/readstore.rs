@@ -1432,25 +1432,53 @@ impl ReadModel {
         let mut pages = Vec::with_capacity(self.shards.len());
         let mut read = 0usize;
         for shard in &self.shards {
-            let (page, n) = shard.open_waits_page_counted(q)?;
+            // The row budget is shared across the shards (#3835): each shard
+            // reads only what the earlier shards left of it.
+            let shard_q = OpenWaitQuery {
+                max_read: q.max_read.saturating_sub(read),
+                ..*q
+            };
+            let (page, n) = shard
+                .open_waits_page_counted(&shard_q)
+                .map_err(|e| match e {
+                    nanobpmn_read_model::query::ReadModelError::RowBudgetExceeded { .. } => {
+                        nanobpmn_read_model::query::ReadModelError::RowBudgetExceeded {
+                            budget: q.max_read,
+                        }
+                    }
+                    e => e,
+                })?;
             read = read.saturating_add(n);
             pages.push(page);
         }
         Ok((merge_open_wait_pages(pages, q.limit), read))
     }
 
+    /// How many per-source reads one page of `q` fans out to across every
+    /// shard (#3835 review): [`OpenWaitQuery::fan_out`] per shard.
+    pub fn open_waits_fan_out(&self, q: &OpenWaitQuery<'_>) -> usize {
+        q.fan_out().saturating_mul(self.shards.len())
+    }
+
     /// How many open wait-state rows `instances` / `kinds` select across
-    /// every shard (#3756).
+    /// every shard (#3756), bounded by `cap` (#3835): the exact total when it
+    /// is at most `cap`, otherwise `(cap, true)`. Each shard counts at most
+    /// the entries the cap still leaves.
     pub fn count_open_waits(
         &self,
         instances: Option<&[Key]>,
         kinds: OpenWaitKinds,
-    ) -> Result<u64, nanobpmn_read_model::query::ReadModelError> {
+        cap: u64,
+    ) -> Result<(u64, bool), nanobpmn_read_model::query::ReadModelError> {
         let mut total = 0u64;
         for shard in &self.shards {
-            total = total.saturating_add(shard.count_open_waits(instances, kinds)?);
+            let (n, more) = shard.count_open_waits(instances, kinds, cap.saturating_sub(total))?;
+            total = total.saturating_add(n);
+            if more {
+                return Ok((cap, true));
+            }
         }
-        Ok(total)
+        Ok((total, false))
     }
 
     /// Every correlated (historical) message subscription across all shards.
