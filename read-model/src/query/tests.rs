@@ -541,7 +541,7 @@ fn compiled_keyset_sql_has_the_documented_shape() {
     let arm_with = |cond: &str, order: &str| {
         format!(
             "SELECT * FROM (SELECT key AS nano_key_v, name AS nano_sort_v FROM qt \
-             WHERE n > ?1 AND {cond} {order} LIMIT ?2)"
+             WHERE likelihood(n > ?1, 0.001) AND {cond} {order} LIMIT ?2)"
         )
     };
     let arm = |cond: &str| arm_with(cond, order);

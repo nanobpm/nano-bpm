@@ -259,10 +259,113 @@ fn filters(server: &ServerImpl) -> Vec<(Option<models::JobFilter>, bool)> {
     f.state = Some(models::JobStateFilterProperty::AdvancedJobStateFilter(adv));
     push(f, true);
 
-    // Residual-only filters: the matcher runs over every candidate.
+    // Error, retries-left and time filters (#3983): exact in SQL.
     let mut f = models::JobFilter::new();
     f.error_message = Some(models::StringFilterProperty::String("boom".into()));
-    push(f, false);
+    push(f, true);
+    for adv in [
+        {
+            let mut a = models::AdvancedStringFilter::new();
+            a.dollar_exists = Some(false);
+            a
+        },
+        {
+            let mut a = models::AdvancedStringFilter::new();
+            a.dollar_exists = Some(true);
+            a.dollar_neq = Some("nope".into());
+            a
+        },
+        {
+            let mut a = models::AdvancedStringFilter::new();
+            a.dollar_in = Some(vec!["boom".into(), "x".into()]);
+            a.dollar_not_in = Some(vec!["x".into()]);
+            a
+        },
+    ] {
+        let mut f = models::JobFilter::new();
+        f.error_message = Some(models::StringFilterProperty::AdvancedStringFilter(adv.clone()));
+        push(f, true);
+        let mut f = models::JobFilter::new();
+        f.error_code = Some(models::StringFilterProperty::AdvancedStringFilter(adv));
+        push(f, true);
+    }
+    for want in [true, false] {
+        let mut f = models::JobFilter::new();
+        f.has_failed_with_retries_left = Some(want);
+        push(f, true);
+    }
+    // `$like` pushes its prefix; the matcher decides the pattern.
+    for pat in ["bo*", "b?om", "*m", "boom", "zz*"] {
+        let mut a = models::AdvancedStringFilter::new();
+        a.dollar_like = Some(pat.into());
+        let mut f = models::JobFilter::new();
+        f.error_message = Some(models::StringFilterProperty::AdvancedStringFilter(a));
+        push(f, false);
+        let mut a = models::AdvancedStringFilter::new();
+        a.dollar_like = Some(pat.replace("boom", "demo-work").replace("bo", "de"));
+        let mut f = models::JobFilter::new();
+        f.r_type = Some(models::StringFilterProperty::AdvancedStringFilter(a));
+        push(f, false);
+    }
+    // Time filters around a real timestamp, `0` (absent for creationTime)
+    // and `$exists`, for every time field.
+    let dt = |ms: i64| chrono::DateTime::from_timestamp_millis(ms).expect("valid");
+    let created = a.created_at_ms as i64;
+    let updated = jobs.iter().filter_map(|j| j.last_update_ms).max().unwrap_or(0) as i64;
+    let deadline = jobs.iter().filter_map(|j| j.deadline_ms).max().unwrap_or(0) as i64;
+    for (field, t) in [
+        ("creationTime", created),
+        ("lastUpdateTime", updated),
+        ("endTime", updated),
+        ("deadline", deadline),
+    ] {
+        let mut advs: Vec<models::AdvancedDateTimeFilter> = Vec::new();
+        for exists in [Some(true), Some(false)] {
+            let mut a = models::AdvancedDateTimeFilter::new();
+            a.dollar_exists = exists;
+            advs.push(a);
+        }
+        for v in [0, t - 1, t, t + 1] {
+            let mut a = models::AdvancedDateTimeFilter::new();
+            a.dollar_gte = Some(dt(v));
+            advs.push(a);
+            let mut a = models::AdvancedDateTimeFilter::new();
+            a.dollar_lt = Some(dt(v));
+            advs.push(a);
+            let mut a = models::AdvancedDateTimeFilter::new();
+            a.dollar_gt = Some(dt(v));
+            a.dollar_lte = Some(dt(v + 10_000_000));
+            a.dollar_neq = Some(dt(t));
+            advs.push(a);
+            let mut a = models::AdvancedDateTimeFilter::new();
+            a.dollar_eq = Some(dt(v));
+            advs.push(a);
+            let mut a = models::AdvancedDateTimeFilter::new();
+            a.dollar_in = Some(vec![dt(v), dt(0)]);
+            a.dollar_exists = Some(false);
+            advs.push(a);
+        }
+        let mut props: Vec<models::DateTimeFilterProperty> = advs
+            .into_iter()
+            .map(models::DateTimeFilterProperty::AdvancedDateTimeFilter)
+            .collect();
+        props.push(models::DateTimeFilterProperty::DateTimeUtc(dt(t)));
+        for p in props {
+            let mut f = models::JobFilter::new();
+            match field {
+                "creationTime" => f.creation_time = Some(p),
+                "lastUpdateTime" => f.last_update_time = Some(p),
+                "endTime" => f.end_time = Some(p),
+                _ => f.deadline = Some(types::Nullable::Present(p)),
+            }
+            push(f, true);
+        }
+    }
+    let mut f = models::JobFilter::new();
+    f.deadline = Some(types::Nullable::Null);
+    push(f, true);
+
+    // Residual-only filters: the matcher runs over every candidate.
     let mut f = models::JobFilter::new();
     f.worker = Some(models::StringFilterProperty::String("worker-a".into()));
     push(f, false);
@@ -387,9 +490,31 @@ fn job_pushdown_classifies_each_filter_field() {
     assert!(p.exact);
     assert_eq!(p.predicates.len(), 1);
 
+    // Error, retries-left and time filters push exactly (#3983); a `$like`
+    // pushes its prefix range and stays residual.
     let mut f = models::JobFilter::new();
     f.error_code = Some(models::StringFilterProperty::String("E".into()));
-    assert!(!job_pushdown(&f).expect("satisfiable").exact);
+    f.has_failed_with_retries_left = Some(true);
+    f.creation_time = Some(models::DateTimeFilterProperty::DateTimeUtc(
+        chrono::DateTime::from_timestamp_millis(5).expect("valid"),
+    ));
+    let p = job_pushdown(&f).expect("satisfiable");
+    assert!(p.exact);
+    assert_eq!(p.predicates.len(), 4, "{:?}", p.predicates);
+
+    let mut adv = models::AdvancedStringFilter::new();
+    adv.dollar_like = Some("ab\\*c*".into());
+    let mut f = models::JobFilter::new();
+    f.error_message = Some(models::StringFilterProperty::AdvancedStringFilter(adv));
+    let p = job_pushdown(&f).expect("satisfiable");
+    assert!(!p.exact);
+    assert_eq!(
+        p.predicates,
+        vec![
+            Predicate::new("errorMessage", Op::Lt, vec![Value::Text("ab*d".into())]),
+            Predicate::new("errorMessage", Op::Gte, vec![Value::Text("ab*c".into())]),
+        ]
+    );
 
     let mut f = models::JobFilter::new();
     f.job_key = Some(models::JobKeyFilterProperty::JobKey(models::JobKey(
@@ -402,6 +527,27 @@ fn job_pushdown_classifies_each_filter_field() {
     let mut f = models::JobFilter::new();
     f.element_id = Some(models::StringFilterProperty::AdvancedStringFilter(adv));
     assert!(job_pushdown(&f).is_none());
+}
+
+/// A `$like` literal prefix stops at the first wildcard, unescapes `\`,
+/// and its upper bound is the least string above every extension.
+#[test]
+fn like_prefix_and_its_upper_bound() {
+    assert_eq!(like_prefix("abc"), "abc");
+    assert_eq!(like_prefix("ab*c"), "ab");
+    assert_eq!(like_prefix("a?c"), "a");
+    assert_eq!(like_prefix("*x"), "");
+    assert_eq!(like_prefix("a\\?b*"), "a?b");
+    assert_eq!(like_prefix("a\\"), "a");
+    assert_eq!(prefix_upper_bound("ab").as_deref(), Some("ac"));
+    assert_eq!(prefix_upper_bound("a\u{D7FF}").as_deref(), Some("a\u{E000}"));
+    assert_eq!(
+        prefix_upper_bound("a\u{10FFFF}").as_deref(),
+        Some("b"),
+        "carries past char::MAX"
+    );
+    assert_eq!(prefix_upper_bound("\u{10FFFF}"), None);
+    assert_eq!(prefix_upper_bound(""), None);
 }
 
 /// Every REST job state maps to at least one stored state code.
