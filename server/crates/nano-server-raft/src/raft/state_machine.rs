@@ -776,6 +776,26 @@ impl PartitionStateMachine {
         .await
         .map_err(|e| StorageIOError::read_snapshot(Some(meta.signature()), &e))?
         .map_err(|e| StorageIOError::read_snapshot(Some(meta.signature()), &e))?;
+        // #4237 review: a snapshot whose partition activated a capability
+        // this build cannot run is refused before adoption (fail closed), the
+        // snapshot-side twin of the entry decoder's `first_unknown` check: once
+        // the activating entry is compacted the snapshot is its only record.
+        if let Some(unknown) = super::capability_activation::first_unknown(
+            captured
+                .state
+                .activated_capabilities
+                .iter()
+                .map(String::as_str),
+        ) {
+            return Err(StorageIOError::read_snapshot(
+                Some(meta.signature()),
+                &std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("snapshot activated unknown capability {unknown:?}"),
+                ),
+            )
+            .into());
+        }
 
         // Promote the received file to the current snapshot (a rename within the
         // same dir — cheap, no re-serialize, no extra copy) and drop the old one.

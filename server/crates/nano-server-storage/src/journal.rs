@@ -6822,6 +6822,12 @@ impl Journal {
         self.engine.capability_activated(feature)
     }
 
+    /// Every capability the partition durably activated (#4237), including
+    /// names this build may not know (recovered from a newer snapshot).
+    pub fn activated_capabilities(&self) -> &nanobpmn_engine_core::shared_map::SharedSet<String> {
+        self.engine.activated_capabilities()
+    }
+
     /// Whether the partition recorded the one-way
     /// `adhoc-container-outputs-v1` activation latch (#4222).
     pub fn adhoc_container_outputs_latched(&self) -> bool {
@@ -6975,6 +6981,10 @@ impl Journal {
             self.engine.set_adhoc_container_outputs(true);
             self.engine.set_config_distribution(true);
             self.engine.set_usage_assigned_at(true);
+            // #4237 review: the activation list too, so an entry whose
+            // command was rejected or deferred never lends it to a later
+            // local command.
+            self.engine.set_capability_activation_envelope(Vec::new());
         }
         // #3558: a fresh engine (snapshot restore, replacement) starts with
         // the teardown continuations off; a local command always runs them,
@@ -19384,6 +19394,7 @@ mod tests {
                 e,
                 Event::RemoteBufferedDeliveryActivated { .. }
                     | Event::MessageCorrelationAckV2Activated { .. }
+                    | Event::CapabilitiesActivated { .. }
             )
         })
     }
@@ -19436,6 +19447,7 @@ mod tests {
         journal.begin_raft_entry();
         journal.set_remote_buffered_delivery(true);
         journal.set_message_correlation_ack_v2(true);
+        journal.set_capability_activation_envelope(vec!["terminal-deadlines-v1".to_string()]);
         assert!(
             journal
                 .apply_command(Command::create_instance("no-such-process"))

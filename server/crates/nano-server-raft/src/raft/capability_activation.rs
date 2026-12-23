@@ -87,9 +87,35 @@ pub fn due_activations(latch_gate: bool, latched: &[bool], live: &[bool]) -> Vec
     due
 }
 
+/// The applied-state barrier decision (#4237 review): whether this
+/// replica may read its APPLIED latch state to gate a batch. A leader must
+/// first apply an entry of its own term (its election blank entry), which
+/// orders every entry committed by an earlier leader, including a
+/// `CapabilitiesActivated` record, before the read. A non-leader's proposal
+/// is refused by Raft anyway, so it never waits.
+pub fn latch_state_current(
+    is_leader: bool,
+    current_term: u64,
+    last_applied_term: Option<u64>,
+) -> bool {
+    !is_leader || last_applied_term == Some(current_term)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A leader whose log caught up but whose apply lags behind its own
+    /// term (an earlier leader's activation committed, not yet applied)
+    /// must not read the latch; once its term's entry applied, it may.
+    #[test]
+    fn a_leader_reads_the_latch_only_after_applying_its_own_term() {
+        assert!(!latch_state_current(true, 5, None));
+        assert!(!latch_state_current(true, 5, Some(4)));
+        assert!(latch_state_current(true, 5, Some(5)));
+        assert!(latch_state_current(false, 5, Some(4)));
+        assert!(latch_state_current(false, 5, None));
+    }
 
     #[test]
     fn every_latchable_feature_is_advertised_by_this_build() {

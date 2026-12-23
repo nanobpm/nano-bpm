@@ -203,6 +203,29 @@ pub(super) async fn live_latchable_gate(
     }
 }
 
+/// Waits until this leader applied an entry of its own term (#4237
+/// review), so the latch state read next reflects every activation an
+/// earlier leader committed: a newly elected leader whose apply lags its
+/// log would otherwise see the latch unset while a member is down, and
+/// strip or downgrade its first batch irreversibly. Returns at once on a
+/// non-leader (its proposal is refused) or once Raft shuts down.
+async fn wait_for_current_term_applied(raft: &openraft::Raft<RaftConfig>) {
+    let mut rx = raft.metrics();
+    loop {
+        let ready = {
+            let m = rx.borrow_and_update();
+            super::capability_activation::latch_state_current(
+                m.state == openraft::ServerState::Leader,
+                m.current_term,
+                m.last_applied.map(|l| l.leader_id.term),
+            )
+        };
+        if ready || rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
 /// One batch's verdict for every [`LATCHABLE_FEATURES`] gate (#4237): open
 /// when the partition durably activated the capability (from this replica's
 /// APPLIED engine state, which every replica holds), else the live gate.
@@ -220,6 +243,7 @@ impl LatchableGates {
         transport: &dyn RaftTransport,
         engine: &DeepthiHandle,
     ) -> Self {
+        wait_for_current_term_applied(raft).await;
         let latched: [bool; LATCHABLE_FEATURES.len()] = engine
             .with(|journal| LATCHABLE_FEATURES.map(|f| journal.capability_activated(f)))
             .await;

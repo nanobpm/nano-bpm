@@ -29780,12 +29780,26 @@ impl ServerImpl {
                         .into_iter()
                         .filter(|f| engine.capability_activated(f))
                         .collect();
-                    (flags, engine.model_capabilities_required(), activated)
+                    // A recovered snapshot naming a capability this build
+                    // cannot run fails closed (`None`), never filtered away.
+                    let unknown_activated = crate::raft::first_unknown(
+                        engine.activated_capabilities().iter().map(String::as_str),
+                    )
+                    .is_some();
+                    (
+                        flags,
+                        engine.model_capabilities_required(),
+                        activated,
+                        unknown_activated,
+                    )
                 }),
             )
             .await
             {
-                Ok(Some((flags, caps, latched))) => {
+                Ok(Some((flags, caps, latched, unknown_activated))) => {
+                    if unknown_activated {
+                        unknown = true;
+                    }
                     if !latched.is_empty() {
                         for feature in
                             std::iter::once(crate::raft::FEATURE_CAPABILITY_ACTIVATION_LATCH)
