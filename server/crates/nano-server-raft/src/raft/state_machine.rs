@@ -1576,6 +1576,7 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 usage_assigned_at,
                                 scope_teardown_stages,
                                 signal_output_staging,
+                                adhoc_container_outputs,
                                 // #3597: only the entry's stamp; apply is
                                 // identical either way (the fence itself is
                                 // the replicated `FenceEnforcementPolicy`).
@@ -1666,6 +1667,11 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 // (unmarked: delivered whole, unless the
                                 // partition already latched it).
                                 journal.set_signal_output_staging(signal_output_staging);
+                                // #4222: the ad-hoc container output mappings
+                                // the leader marked, applied as written
+                                // (unmarked: the previous release's
+                                // completion, which drops them).
+                                journal.set_adhoc_container_outputs(adhoc_container_outputs);
                                 // The leader's replicated rolling-upgrade
                                 // decisions (#1949, #2037), re-armed before
                                 // EVERY apply so no command inherits another's.

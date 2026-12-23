@@ -569,6 +569,14 @@ pub struct Engine {
     /// every replica. `true` unless a Raft entry says otherwise; host-set per
     /// command, never persisted.
     deployment_reused_definition: bool,
+    /// Whether an ad-hoc sub-process applies its own `zeebe:output` mappings
+    /// when it completes (#4222, `CLUSTER_VERSION` 22). `false` runs the
+    /// previous release's completion bit-for-bit (only the output collection
+    /// leaves the container), so a replicated entry written before every
+    /// member supports it journals identically on every replica. `true`
+    /// unless a Raft entry says otherwise; host-set per command, never
+    /// persisted.
+    adhoc_container_outputs: bool,
     /// Whether configuration commands run the PREVIOUS release's semantics
     /// instead of the #3606 ordered distribution (#3733): `true` emits the
     /// previous release's records bit-for-bit (revision `0`, last-writer-wins

@@ -225,6 +225,7 @@ impl Engine {
             adhoc_tool_boundaries: true,
             adhoc_script_tools: true,
             deployment_reused_definition: true,
+            adhoc_container_outputs: true,
             legacy_config_distribution: false,
             usage_assigned_at: true,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,

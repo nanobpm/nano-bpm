@@ -11073,7 +11073,11 @@ fn fanout_cluster_version_is_single_sourced() {
     );
     assert_eq!(
         SUPPORTED_CLUSTER_VERSION,
-        CLUSTER_VERSION_SIGNAL_OUTPUT_STAGING
+        CLUSTER_VERSION_ADHOC_CONTAINER_OUTPUTS
+    );
+    assert_eq!(
+        CLUSTER_VERSION_ADHOC_CONTAINER_OUTPUTS,
+        CLUSTER_VERSION_SIGNAL_OUTPUT_STAGING + 1
     );
     assert_eq!(
         CLUSTER_VERSION_SIGNAL_OUTPUT_STAGING,
@@ -11723,6 +11727,99 @@ fn deployment_reused_definition_entry_is_rejected_by_previous_release_decoder() 
             "{forged}"
         );
     }
+}
+
+/// #4222 previous-release decoder regression: a release supporting at most
+/// `CLUSTER_VERSION_SIGNAL_OUTPUT_STAGING` ignores the unknown
+/// `adhoc_container_outputs` flag (and would complete an ad-hoc sub-process
+/// without applying its own output mappings), so a marked entry carries
+/// `CLUSTER_VERSION_ADHOC_CONTAINER_OUTPUTS` whatever other latch is set. An
+/// unmarked entry keeps its previous stamp and shape, the mark's charge
+/// covers its bytes, a stripped or older stamp is refused, and a
+/// policy-bearing entry is never marked (it keeps the policy stamp).
+#[test]
+fn adhoc_container_outputs_entry_is_rejected_by_previous_release_decoder() {
+    use nanobpmn_engine_core::identity::{IdentityCommand, authz::AuthorizationPolicy};
+    const PREVIOUS_SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_SIGNAL_OUTPUT_STAGING;
+    let cluster_version = |json: &str| -> u32 {
+        serde_json::from_str::<serde_json::Value>(json).unwrap()["cluster_version"]
+            .as_u64()
+            .unwrap_or(0) as u32
+    };
+    for mask in 0u8..64 {
+        let mut entry = ReplicatedCommand::new(Command::TriggerTimers { now: 1 }, 1);
+        entry.start_dispatch_ack = mask & 1 != 0;
+        if mask & 2 != 0 {
+            entry.enable_fanout_byte_bounds();
+            entry.enable_signal_output_staging();
+        }
+        if mask & 4 != 0 {
+            entry.enable_adhoc_script_tools();
+        }
+        if mask & 8 != 0 {
+            entry.enable_deployment_reused_definition();
+        }
+        if mask & 16 != 0 {
+            entry.enable_usage_assigned_at();
+        }
+        if mask & 32 != 0 {
+            entry.enable_fanout_teardown_continuations();
+        }
+        let unmarked = serde_json::to_string(&entry).unwrap();
+        assert!(!unmarked.contains("adhoc_container_outputs"), "{unmarked}");
+        assert!(cluster_version(&unmarked) <= PREVIOUS_SUPPORTED_CLUSTER_VERSION);
+        let back: ReplicatedCommand = serde_json::from_str(&unmarked).unwrap();
+        assert!(!back.adhoc_container_outputs);
+        let unmarked_bytes = entry.approx_bytes();
+        entry.enable_adhoc_container_outputs();
+        let marked = serde_json::to_string(&entry).unwrap();
+        assert!(
+            marked.contains(r#""adhoc_container_outputs":true"#),
+            "{marked}"
+        );
+        assert_eq!(
+            cluster_version(&marked),
+            CLUSTER_VERSION_ADHOC_CONTAINER_OUTPUTS,
+            "{marked}"
+        );
+        assert!(cluster_version(&marked) > PREVIOUS_SUPPORTED_CLUSTER_VERSION);
+        assert!(
+            cluster_version_error(cluster_version(&marked)).contains("downgrading is not supported")
+        );
+        assert!(
+            entry.approx_bytes() - unmarked_bytes >= (marked.len() - unmarked.len()) as u64,
+            "{marked}"
+        );
+        let back: ReplicatedCommand = serde_json::from_str(&marked).unwrap();
+        assert!(back.adhoc_container_outputs);
+        assert_eq!(back.cluster_version_latches(), entry.cluster_version_latches());
+        let current = format!(r#","cluster_version":{CLUSTER_VERSION_ADHOC_CONTAINER_OUTPUTS}"#);
+        for forged in [
+            marked.replace(&current, ""),
+            marked.replace(
+                &current,
+                &format!(r#","cluster_version":{PREVIOUS_SUPPORTED_CLUSTER_VERSION}"#),
+            ),
+        ] {
+            assert!(
+                serde_json::from_str::<ReplicatedCommand>(&forged).is_err(),
+                "{forged}"
+            );
+        }
+    }
+    let mut policy = ReplicatedCommand::new(
+        Command::Identity {
+            command: IdentityCommand::SetEnforcementPolicy(AuthorizationPolicy {
+                authorizations_enabled: true,
+                multi_tenancy_checks_enabled: true,
+            }),
+            local_users_enabled: false,
+            stamp_revisions: false,
+        },
+        1,
+    );
+    policy.enable_adhoc_container_outputs();
+    assert!(!policy.adhoc_container_outputs);
 }
 
 /// #3733 previous-release decoder regression: a release supporting at most

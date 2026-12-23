@@ -131,6 +131,7 @@ impl Engine {
             adhoc_tool_boundaries: true,
             adhoc_script_tools: true,
             deployment_reused_definition: true,
+            adhoc_container_outputs: true,
             legacy_config_distribution: false,
             usage_assigned_at: true,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
@@ -525,6 +526,22 @@ impl Engine {
     /// [`Self::set_deployment_reused_definition`]).
     pub fn deployment_reused_definition(&self) -> bool {
         self.deployment_reused_definition
+    }
+
+    /// Sets whether the NEXT commands apply an ad-hoc sub-process's own
+    /// `zeebe:output` mappings when it completes (#4222, `CLUSTER_VERSION`
+    /// 22). The Raft apply loop sets it from each replicated entry's mark, so
+    /// an entry written before every member supports it journals exactly as
+    /// the previous release did on every replica. Defaults to `true` (the
+    /// current semantics).
+    pub fn set_adhoc_container_outputs(&mut self, enabled: bool) {
+        self.adhoc_container_outputs = enabled;
+    }
+
+    /// Whether commands currently apply ad-hoc container output mappings (see
+    /// [`Self::set_adhoc_container_outputs`]).
+    pub fn adhoc_container_outputs(&self) -> bool {
+        self.adhoc_container_outputs
     }
 
     /// Sets whether the NEXT cluster-variable / global-task-listener
@@ -1287,6 +1304,7 @@ impl Engine {
             adhoc_tool_boundaries: true,
             adhoc_script_tools: true,
             deployment_reused_definition: true,
+            adhoc_container_outputs: true,
             legacy_config_distribution: false,
             usage_assigned_at: true,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,

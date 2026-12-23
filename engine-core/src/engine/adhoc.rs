@@ -3252,6 +3252,71 @@ impl Engine {
                 .and_then(|i| i.multi_instances.get(&scope))
                 .map(|mi| mi.element_id == element_id)
                 .unwrap_or(false);
+        // Detect up front whether this container is itself an active tool of a
+        // PARENT ad-hoc container (nested agent-of-agents, #631). Detected exactly
+        // like the tool-completion routing in `complete`: walk the
+        // element-instance tree (inner instance → parent container) and confirm
+        // the parent still lists this container active. `scope` is this
+        // container's inner-instance wrapper, so it doubles as `inner_key`.
+        let inner_key = scope;
+        let parent_container = if inner_key != 0 {
+            self.scope_of(instance_key, inner_key)
+        } else {
+            0
+        };
+        let is_nested_tool = parent_container != 0
+            && self
+                .state
+                .instances
+                .get(&instance_key)
+                .and_then(|i| i.adhoc_instances.get(&parent_container))
+                .map(|a| a.active.contains(&container_key))
+                .unwrap_or(false);
+
+        // The container's own output mappings (`zeebe:output`, #4222): Zeebe's
+        // `AdHocSubProcessProcessor#onComplete` propagates the output
+        // collection, then applies the element's output mappings from the
+        // container scope to its flow scope (the Camunda AI Agent connector
+        // returns its answer exactly this way: `agent -> agent`). Evaluated
+        // here, BEFORE any teardown or propagation, so a failing mapping
+        // parks the container on an `IO_MAPPING_ERROR` incident with nothing
+        // emitted; its resolution re-drives this whole completion (same
+        // `cancel` flag), which then tears down and propagates exactly once.
+        // The container scope already holds the accumulated output
+        // collection, so a mapping may read it. No mapping → nothing leaves
+        // but the collection (Zeebe applies none). A multi-instance child
+        // applies its element's mappings in `complete_mi_child`, and a
+        // nested container's crossing projects them through the parent's
+        // tool catalog in `complete_adhoc_tool`, so both are skipped here.
+        // Unmarked replicated entries (`adhoc_container_outputs` off) keep
+        // the previous release's completion bit-for-bit.
+        let container_outputs = if self.adhoc_container_outputs && !is_mi_child && !is_nested_tool
+        {
+            let outputs = self.io_outputs(instance_key, &element_id);
+            if outputs.is_empty() {
+                BTreeMap::new()
+            } else {
+                let visible = self.variables_for_element(instance_key, container_key);
+                match self.eval_io_mappings_in(&visible, &outputs) {
+                    Ok(updates) => updates,
+                    Err(failure) => {
+                        return (
+                            vec![self.io_mapping_incident(
+                                instance_key,
+                                container_key,
+                                element_id,
+                                failure,
+                                state::IoMappingRedrive::AdHocContainerCompletion { cancel },
+                            )],
+                            Vec::new(),
+                        );
+                    }
+                }
+            }
+        } else {
+            BTreeMap::new()
+        };
+
         if is_mi_child {
             let mut events = Vec::new();
             // A `cancel`-remaining-instances completion still tears the container's
@@ -3289,27 +3354,6 @@ impl Engine {
             events.extend(mi_events);
             return (events, mi_followups);
         }
-
-        // Detect up front whether this container is itself an active tool of a
-        // PARENT ad-hoc container (nested agent-of-agents, #631). Detected exactly
-        // like the tool-completion routing in `complete`: walk the
-        // element-instance tree (inner instance → parent container) and confirm
-        // the parent still lists this container active. `scope` is this
-        // container's inner-instance wrapper, so it doubles as `inner_key`.
-        let inner_key = scope;
-        let parent_container = if inner_key != 0 {
-            self.scope_of(instance_key, inner_key)
-        } else {
-            0
-        };
-        let is_nested_tool = parent_container != 0
-            && self
-                .state
-                .instances
-                .get(&instance_key)
-                .and_then(|i| i.adhoc_instances.get(&parent_container))
-                .map(|a| a.active.contains(&container_key))
-                .unwrap_or(false);
 
         let mut events = Vec::new();
         // Cancel any tools still running (a cancel-remaining-instances request).
@@ -3378,6 +3422,17 @@ impl Engine {
                     &events,
                 ));
             }
+        }
+        // Then the container's output mappings (evaluated above), into the
+        // same enclosing scope (#4222).
+        if !container_outputs.is_empty() {
+            events.extend(self.propagated_updates(
+                instance_key,
+                scope,
+                container_outputs.clone(),
+                false,
+                &events,
+            ));
         }
 
         // Nested ad-hoc container completing (agent-of-agents, #631): this
@@ -3449,6 +3504,7 @@ impl Engine {
             if let Some(map) = &collection_map {
                 listener_vars.extend(map.clone());
             }
+                listener_vars.extend(container_outputs);
             if let Some(job) = self.begin_end_listener_chain(
                 instance_key,
                 container_key,

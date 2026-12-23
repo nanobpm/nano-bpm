@@ -6781,6 +6781,20 @@ impl Journal {
         self.engine.set_deployment_reused_definition(enabled);
     }
 
+    /// Sets whether the next commands apply an ad-hoc sub-process's own
+    /// output mappings on completion (#4222, see
+    /// [`Engine::set_adhoc_container_outputs`](nanobpmn_engine_core::Engine::set_adhoc_container_outputs)):
+    /// applied as written on every replica from the entry's mark. Reset to the
+    /// current semantics at the entry boundary.
+    pub fn set_adhoc_container_outputs(&mut self, enabled: bool) {
+        self.engine.set_adhoc_container_outputs(enabled);
+    }
+
+    /// Whether the next applied command applies ad-hoc container outputs.
+    pub fn adhoc_container_outputs(&self) -> bool {
+        self.engine.adhoc_container_outputs()
+    }
+
     /// Sets whether the next configuration commands run the ordered
     /// distribution semantics (#3606, #3733; see
     /// [`Engine::set_config_distribution`](nanobpmn_engine_core::Engine::set_config_distribution)):
@@ -6920,6 +6934,7 @@ impl Journal {
             self.engine.set_adhoc_tool_boundaries(true);
             self.engine.set_adhoc_script_tools(true);
             self.engine.set_deployment_reused_definition(true);
+            self.engine.set_adhoc_container_outputs(true);
             self.engine.set_config_distribution(true);
             self.engine.set_usage_assigned_at(true);
         }
