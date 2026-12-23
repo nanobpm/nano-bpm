@@ -24,6 +24,11 @@ pub const SNAPSHOT_LOGS_MULTIPLIER_FLOOR: u64 = 1000;
 static SNAPSHOT_LOGS_MULTIPLIER_PERMILLE: AtomicU64 =
     AtomicU64::new(SNAPSHOT_LOGS_MULTIPLIER_FLOOR);
 
+/// Serialises tests that mutate the process-global multiplier, so parallel
+/// `cargo test` threads never observe each other's setting.
+#[cfg(test)]
+pub(super) static MULTIPLIER_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Sets the process-global snapshot-logs multiplier. Values below 1000 are
 /// clamped up to 1000.
 pub fn set_snapshot_logs_multiplier_permille(permille: u64) {
@@ -148,6 +153,7 @@ mod tests {
     /// (`test_snapshot_logs_multiplier_clamps_to_floor`).
     #[test]
     fn snapshot_logs_multiplier_clamps_to_floor() {
+        let _lock = MULTIPLIER_TEST_LOCK.blocking_lock();
         set_snapshot_logs_multiplier_permille(500);
         assert_eq!(1000, snapshot_logs_multiplier_permille());
         set_snapshot_logs_multiplier_permille(4000);
