@@ -111,11 +111,11 @@ pub enum ExprSeed {
 }
 
 impl ExprSeed {
-    /// The table columns the seed writes.
-    pub fn columns(&self) -> Vec<&'static str> {
+    /// Whether the seed writes the table column `name`.
+    pub fn writes(&self, name: &str) -> bool {
         match *self {
-            Self::NotNull { column } => vec![column],
-            Self::LatestInGroup { group, version } => vec![group, version],
+            Self::NotNull { column } => column == name,
+            Self::LatestInGroup { group, version } => group == name || version == name,
         }
     }
 }

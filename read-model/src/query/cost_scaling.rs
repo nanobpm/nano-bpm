@@ -344,11 +344,20 @@ pub fn variant_count(resource: &ResourceDecl, shape: &CostShape) -> usize {
         // that plan gets its own fixture of zero-valued history.
         CostShape::Filter { field, op: Op::Gt } if zero_floor_field(resource, field) => 2,
         CostShape::Filter { .. } => 1,
+        // A seeded side is measured with each of `1` and `0` as its
+        // matching value, crossed with every guard variant.
         CostShape::Pair { a, b } => {
             let n = |f| guard_codes(resource, f).map_or(1, |(_, h)| h.len().max(1));
-            n(a).max(n(b))
+            let sides = if pair_seeded(resource, a, b) { 2 } else { 1 };
+            n(a).max(n(b)).saturating_mul(sides)
         }
     }
+}
+
+/// Whether either field of a pair is an expression seeded through an
+/// [`ExprSeed`] (its fixture variants double: matching `1`, then `0`).
+fn pair_seeded(resource: &ResourceDecl, a: &str, b: &str) -> bool {
+    resource.seed(a).is_some() || resource.seed(b).is_some()
 }
 
 /// Whether a `>` filter on `field` is also measured as a zero floor:
@@ -377,10 +386,19 @@ fn pair_fixture(
             "both fields read the same column".into(),
         ));
     }
+    // A seeded side alternates its matching value: odd variants match `0`
+    // (the false side, e.g. `suspended = 0`), even ones `1`.
+    let seeded = ta.seed.is_some() || tb.seed.is_some();
+    let (variant, false_side) = if seeded {
+        (variant / 2, variant % 2 == 1)
+    } else {
+        (variant, false)
+    };
     // (matching cell, non-matching cell of row i) for one field.
     let side = |f: &FieldDecl, t: &Column| -> (Cell, Box<dyn Fn(usize) -> Cell>) {
         if t.seed.is_some() {
-            return (Cell::Int(1), Box::new(|_| Cell::Int(0)));
+            let (m, x) = if false_side { (0, 1) } else { (1, 0) };
+            return (Cell::Int(m), Box::new(move |_| Cell::Int(x)));
         }
         if let Some((m, h)) = guard_codes(resource, f.name)
             && let Some(x) = h.get(variant.min(h.len().saturating_sub(1)))
@@ -604,14 +622,18 @@ fn sort_ty(resource: &ResourceDecl, shape: &CostShape) -> ColumnType {
     resource.field(name).map_or(ColumnType::Integer, |f| f.ty)
 }
 
+/// A seeded expression and the value each fixture row must read from it.
+type SeedCheck = (String, Vec<i64>);
+
 /// Replaces every expression pseudo-target of `fixture` by the table
 /// columns its [`ExprSeed`] writes, so each row's expression reads the
 /// `1`/`0` its pseudo-cell asked for. Returns the rewritten fixture and, per
-/// seeded expression, how many rows must read `1` (checked after seeding).
+/// seeded expression, the exact value every row (sentinels included) must
+/// read, in row order (checked row by row after seeding, NULL-aware).
 fn expand_seeds(
     columns: &[Column],
     mut fixture: Fixture,
-) -> Result<(Fixture, Vec<(String, usize)>), CostError> {
+) -> Result<(Fixture, Vec<SeedCheck>), CostError> {
     let mut checks = Vec::new();
     while let Some(k) = fixture.targets.iter().position(|t| t.seed.is_some()) {
         let pseudo = fixture.targets.remove(k);
@@ -631,7 +653,7 @@ fn expand_seeds(
         };
         let width = fixture.targets.len();
         let at = |targets: &[Column], name: &str| targets.iter().position(|t| t.name == name);
-        let latest = match pseudo.seed {
+        match pseudo.seed {
             None => return Err(failed("not a seeded target")),
             Some(ExprSeed::NotNull { column: name }) => {
                 let c = column(name)?;
@@ -644,14 +666,16 @@ fn expand_seeds(
                 for (row, flag) in fixture.rows.iter_mut().zip(&flags) {
                     row.push(if *flag { Cell::Int(1) } else { Cell::Null });
                 }
-                flags.iter().filter(|f| **f).count()
             }
             Some(ExprSeed::LatestInGroup { group, version }) => {
                 let (g, v) = (column(group)?, column(version)?);
-                seed_latest(&mut fixture, width, &flags, g, v)?
+                seed_latest(&mut fixture, width, &flags, g, v)?;
             }
-        };
-        checks.push((pseudo.name, latest));
+        }
+        // Rows a seed appended (sentinels) hold their group's latest version.
+        let mut want: Vec<i64> = flags.iter().map(|f| i64::from(*f)).collect();
+        want.resize(fixture.rows.len(), 1);
+        checks.push((pseudo.name, want));
     }
     Ok((fixture, checks))
 }
@@ -659,14 +683,13 @@ fn expand_seeds(
 /// Writes the `group`/`version` columns so exactly the `flags` rows hold
 /// their group's greatest version, adding a sentinel row (all other cells
 /// filler) above any non-latest row that has no latest row in its group.
-/// Returns how many rows read `1`.
 fn seed_latest(
     fixture: &mut Fixture,
     width: usize,
     flags: &[bool],
     g: Column,
     v: Column,
-) -> Result<usize, CostError> {
+) -> Result<(), CostError> {
     let at = |name: &str| fixture.targets.iter().position(|t| t.name == name);
     let int =
         |i: usize, base: i64| Cell::Int(base.saturating_add(i64::try_from(i).unwrap_or(i64::MAX)));
@@ -707,7 +730,7 @@ fn seed_latest(
                     "the fixture's groups cannot hold exactly one latest row each".into(),
                 ));
             }
-            Ok(flags.iter().filter(|f| **f).count())
+            Ok(())
         }
         // Free groups: every latest row its own group; non-latest rows share
         // one group below a single sentinel, or (the version written by the
@@ -760,9 +783,8 @@ fn seed_latest(
                 s.push(int(rows, 2_000_000_000));
                 sentinels.push(s);
             }
-            let extra = sentinels.len();
             fixture.rows.extend(sentinels);
-            Ok(flags.iter().filter(|f| **f).count().saturating_add(extra))
+            Ok(())
         }
     }
 }
@@ -775,7 +797,7 @@ fn seed(
     resource: &ResourceDecl,
     columns: &[Column],
     fixture: &Fixture,
-) -> Result<(), CostError> {
+) -> Result<Vec<i64>, CostError> {
     let explicit: Vec<&Column> = columns
         .iter()
         .filter(|c| {
@@ -792,6 +814,7 @@ fn seed(
         names.join(", ")
     );
     let mut stmt = conn.prepare(&sql).map_err(failed)?;
+    let mut rowids = Vec::with_capacity(fixture.rows.len());
     for (i, cells) in fixture.rows.iter().enumerate() {
         let row: Vec<Value> = explicit
             .iter()
@@ -817,6 +840,40 @@ fn seed(
             .collect();
         stmt.execute(rusqlite::params_from_iter(row.iter()))
             .map_err(|e| failed(format!("seeding {}: {e}", resource.table)))?;
+        rowids.push(conn.last_insert_rowid());
+    }
+    Ok(rowids)
+}
+
+/// Checks that every seeded row reads exactly the value its seed wrote for
+/// `expr` (a NULL where `0` is due is drift too), so a count-preserving
+/// drift such as `MAX` swapped for `MIN` cannot mismeasure silently.
+fn check_seeded(
+    conn: &Connection,
+    resource: &ResourceDecl,
+    expr: &str,
+    rowids: &[i64],
+    want: &[i64],
+) -> Result<(), CostError> {
+    if rowids.len() != want.len() {
+        return Err(failed(format!(
+            "the seed of `{expr}` covers {} rows, the fixture wrote {}",
+            want.len(),
+            rowids.len()
+        )));
+    }
+    let sql = format!(
+        "SELECT ({expr}) IS ?1 FROM \"{}\" WHERE rowid = ?2",
+        resource.table
+    );
+    let mut stmt = conn.prepare(&sql).map_err(failed)?;
+    for (row, (id, w)) in rowids.iter().zip(want).enumerate() {
+        let ok: i64 = stmt.query_row([*w, *id], |r| r.get(0)).map_err(failed)?;
+        if ok != 1 {
+            return Err(failed(format!(
+                "the seed of `{expr}` wrote {w} in fixture row {row}, the expression reads otherwise"
+            )));
+        }
     }
     Ok(())
 }
@@ -876,10 +933,7 @@ pub fn shape_cost(
                 let (fb, tb) = target_of(b)?;
                 // A seed writing the other field's column ties the two: the
                 // seed's group column identifies at most one latest row.
-                let shares = |s: &Column, o: &Column| {
-                    s.seed
-                        .is_some_and(|x| x.columns().contains(&o.name.as_str()))
-                };
+                let shares = |s: &Column, o: &Column| s.seed.is_some_and(|x| x.writes(&o.name));
                 let joint = shares(&ta, &tb)
                     || shares(&tb, &ta)
                     || unique_together(conn, resource.table, &ta.name, &tb.name).map_err(failed)?;
@@ -901,18 +955,9 @@ pub fn shape_cost(
             }
         };
         let (fixture, checks) = expand_seeds(&columns, fixture)?;
-        seed(conn, resource, &columns, &fixture)?;
+        let rowids = seed(conn, resource, &columns, &fixture)?;
         for (expr, want) in checks {
-            let sql = format!(
-                "SELECT COUNT(*) FROM \"{}\" WHERE ({expr}) = 1",
-                resource.table
-            );
-            let got: i64 = conn.query_row(&sql, [], |r| r.get(0)).map_err(failed)?;
-            if usize::try_from(got).ok() != Some(want) {
-                return Err(failed(format!(
-                    "the seed of `{expr}` wrote {want} rows reading 1, the expression reads {got}"
-                )));
-            }
+            check_seeded(conn, resource, &expr, &rowids, &want)?;
         }
         let sort = match shape {
             CostShape::Sort { field, descending } => Some(Sort {
@@ -1160,6 +1205,118 @@ mod tests {
                     got.as_ref().is_err_and(|e| e.contains("expression reads")),
                     "{got:?}"
                 );
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// A resource whose `field` reads `column` instead of its declared
+    /// expression (the seed unchanged): a drifted expression.
+    fn with_column(base: ResourceDecl, field: &str, column: &'static str) -> ResourceDecl {
+        let fields: Vec<FieldDecl> = base
+            .fields
+            .iter()
+            .map(|f| {
+                let mut f = *f;
+                if f.name == field {
+                    f.column = column;
+                }
+                f
+            })
+            .collect();
+        ResourceDecl {
+            fields: Box::leak(fields.into_boxed_slice()),
+            ..base
+        }
+    }
+
+    fn assert_drift_fails(resource: &ResourceDecl, shape: &CostShape, variants: usize) {
+        let store = crate::ReadStore::open(None).unwrap();
+        store
+            .with_read_conn(|c| {
+                for v in 0..variants {
+                    let got = measure_variant(c, resource, shape, HISTORY, v);
+                    assert!(
+                        got.as_ref().is_err_and(|e| e.contains("expression reads")),
+                        "{v}: {got:?}"
+                    );
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// #4181: a drift that keeps the count of rows reading `1` (`MAX`
+    /// swapped for `MIN`: one row per group still reads `1`) is caught row
+    /// by row.
+    #[test]
+    fn a_count_preserving_drift_fails() {
+        use crate::query::resources::process::PROCESS_DEFINITIONS;
+        let drifted = with_column(
+            PROCESS_DEFINITIONS,
+            "isLatestVersion",
+            "version = (SELECT MIN(l.version) FROM process_definitions l \
+             WHERE l.process_id = process_definitions.process_id)",
+        );
+        let pair = CostShape::Pair {
+            a: "version",
+            b: "isLatestVersion",
+        };
+        assert_drift_fails(&drifted, &pair, variant_count(&drifted, &pair));
+    }
+
+    /// #4181: an expression reading NULL where the seed wrote `0` is drift.
+    #[test]
+    fn a_null_where_zero_is_due_fails() {
+        use crate::query::resources::process::PROCESS_INSTANCES;
+        let drifted = with_column(
+            PROCESS_INSTANCES,
+            "suspended",
+            "(CASE WHEN suspended_date_ms IS NOT NULL THEN 1 END)",
+        );
+        let shape = CostShape::Filter {
+            field: "suspended",
+            op: Op::Eq,
+        };
+        assert_drift_fails(&drifted, &shape, 2);
+    }
+
+    /// #4181: a pair with a seeded side is measured with both `1` and `0`
+    /// as that side's matching value (e.g. `state = … AND suspended = 0`).
+    #[test]
+    fn seeded_pairs_measure_both_matching_values() {
+        use crate::query::resources::process::{PROCESS_DEFINITIONS, PROCESS_INSTANCES};
+        let store = crate::ReadStore::open(None).unwrap();
+        store
+            .with_read_conn(|c| {
+                let mut seen = 0;
+                for r in [&PROCESS_INSTANCES, &PROCESS_DEFINITIONS] {
+                    for shape in pair_shapes(r) {
+                        let CostShape::Pair { a, b } = shape else {
+                            continue;
+                        };
+                        if !pair_seeded(r, a, b) {
+                            continue;
+                        }
+                        seen += 1;
+                        let n = variant_count(r, &shape);
+                        assert!(n >= 2 && n.is_multiple_of(2), "{}: {n}", shape.id());
+                        for v in 0..n {
+                            let got = measure_variant(c, r, &shape, HISTORY, v);
+                            assert!(
+                                matches!(
+                                    got,
+                                    Ok(CostVerdict::Flat { .. }
+                                        | CostVerdict::Grows { .. }
+                                        | CostVerdict::Unseedable(_))
+                                ),
+                                "{} variant {v}: {got:?}",
+                                shape.id()
+                            );
+                        }
+                    }
+                }
+                assert!(seen > 0, "no seeded pair measured");
                 Ok(())
             })
             .unwrap();
