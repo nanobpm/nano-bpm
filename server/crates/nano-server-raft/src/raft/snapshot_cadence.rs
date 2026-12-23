@@ -80,12 +80,32 @@ pub(super) fn retrigger_allowed(
     }
 }
 
-/// Spawns the per-partition cadence driver. It ends when the Raft instance
-/// shuts down (its metrics channel closes).
-pub(super) fn spawn_snapshot_cadence(raft: &crate::oraft::Raft, threshold: u64) {
+/// Owner of a spawned cadence driver: dropping it aborts the task.
+///
+/// The driver holds a strong `Raft` clone, and openraft stops the core only
+/// once every clone (its control-channel sender) is gone. Waiting for the
+/// metrics channel to close would therefore deadlock on a plain
+/// `drop(RaftPartition)`: the driver keeps the core alive and the core keeps
+/// the driver alive. The partition owns this guard instead, so dropping the
+/// partition — or an error during its construction — releases the clone.
+#[must_use = "dropping the guard stops the snapshot cadence driver"]
+pub(super) struct SnapshotCadenceGuard(tokio::task::AbortHandle);
+
+impl Drop for SnapshotCadenceGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Spawns the per-partition cadence driver. It runs until the returned guard
+/// is dropped (or the Raft instance shuts down).
+pub(super) fn spawn_snapshot_cadence(
+    raft: &crate::oraft::Raft,
+    threshold: u64,
+) -> SnapshotCadenceGuard {
     let raft = raft.clone();
     let threshold = threshold.max(1);
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         let mut metrics = raft.metrics();
         let mut last_trigger: Option<(u64, u64)> = None;
         loop {
@@ -117,6 +137,7 @@ pub(super) fn spawn_snapshot_cadence(raft: &crate::oraft::Raft, threshold: u64) 
             }
         }
     });
+    SnapshotCadenceGuard(task.abort_handle())
 }
 
 #[cfg(test)]
@@ -147,6 +168,24 @@ mod tests {
         assert!(!snapshot_due(599, 100, 1000, 500));
         // Saturates instead of overflowing.
         assert!(!snapshot_due(u64::MAX - 1, 0, u64::MAX, u64::MAX));
+    }
+
+    /// Dropping the guard must release everything the driver task owns (the
+    /// strong `Raft` clone in production), so a dropped partition's core stops.
+    #[tokio::test]
+    async fn dropping_the_guard_releases_the_task_state() {
+        let held = std::sync::Arc::new(());
+        let in_task = held.clone();
+        let task = tokio::spawn(async move {
+            let _keep = in_task;
+            std::future::pending::<()>().await;
+        });
+        let guard = SnapshotCadenceGuard(task.abort_handle());
+        tokio::task::yield_now().await;
+        assert_eq!(2, std::sync::Arc::strong_count(&held));
+        drop(guard);
+        assert!(task.await.is_err_and(|e| e.is_cancelled()));
+        assert_eq!(1, std::sync::Arc::strong_count(&held));
     }
 
     #[test]
