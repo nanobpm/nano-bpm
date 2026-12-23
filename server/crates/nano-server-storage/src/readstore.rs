@@ -1704,6 +1704,21 @@ impl ReadModel {
             .collect()
     }
 
+    /// Runs `f` inside ONE read transaction of the node's only shard, so every
+    /// read it makes (resolving a cursor, validating it, selecting a page,
+    /// fetching its rows) sees the same snapshot (#3871 review). `None` when
+    /// the node does not own exactly one shard: a single snapshot cannot
+    /// span several shard databases, so callers fall back.
+    pub fn with_single_shard_read<R>(
+        &self,
+        f: impl FnOnce(&rusqlite::Connection) -> Result<R, nanobpmn_read_model::query::ReadModelError>,
+    ) -> Option<Result<R, nanobpmn_read_model::query::ReadModelError>> {
+        match self.shards.as_slice() {
+            [shard] => Some(shard.with_read_conn(f)),
+            _ => None,
+        }
+    }
+
     /// Phase 1 of a declarative search (ADR 0073) over every shard: each
     /// shard yields at most one page of keys under the same row budget, and
     /// the pages merge as if the shards were one table.
@@ -2249,6 +2264,59 @@ mod tests {
             model.element_instance(11).unwrap().state,
             nanobpmn_read_model::ElementInstanceState::Completed
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every read inside one `with_single_shard_read` call sees one snapshot:
+    /// a write committed between two of its reads is invisible to the second
+    /// (#3871 review: a decision-instance cursor resolved, validated and paged
+    /// across transactions could match a re-minted key's replacement row).
+    #[test]
+    fn single_shard_read_spans_one_snapshot() {
+        let dir = std::env::temp_dir().join(format!(
+            "nano-3871-one-snap-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shard = Arc::new(ReadStore::open(Some(&dir.join("p0.sqlite"))).unwrap());
+        let created = |k: u64| Event::ProcessInstanceCreated {
+            instance_key: k,
+            process_id: "p".to_string(),
+            variables: BTreeMap::new(),
+            created_at: 0,
+            tags: Vec::new(),
+            business_id: None,
+            process_definition_key: 0,
+            version: 0,
+            parent_process_instance_key: None,
+            parent_element_instance_key: None,
+        };
+        shard.export(&[&created(1)]).unwrap();
+        let model = ReadModel::from_shards(vec![(0, shard.clone())]);
+        let count = |c: &rusqlite::Connection| -> i64 {
+            c.query_row("SELECT COUNT(*) FROM process_instances", [], |r| r.get(0))
+                .unwrap()
+        };
+        let (before, after) = model
+            .with_single_shard_read(|c| {
+                let before = count(c);
+                shard.export(&[&created(2)]).unwrap();
+                Ok((before, count(c)))
+            })
+            .expect("one shard")
+            .unwrap();
+        assert_eq!(before, after, "both reads come from one snapshot");
+        let fresh = model
+            .with_single_shard_read(|c| Ok(count(c)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(fresh, before + 1, "the write did land");
+        let none = ReadModel::from_shards(Vec::new());
+        assert!(none.with_single_shard_read(|_| Ok(())).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

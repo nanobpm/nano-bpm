@@ -404,59 +404,76 @@ impl ServerImpl {
             budget: RowBudget(DECISION_ROW_BUDGET),
             explain: false,
         };
-        // Resolve the wire cursor to its row's layer key; a cursor whose row
-        // is gone or no longer matches is rejected (`query::paginate`'s
-        // policy), never resumed from.
-        let cursor = match after {
-            None => None,
-            Some((evaluation, idx)) => {
-                let Some(row) = self.store.decision_instance(&format!("{evaluation}-{idx}")) else {
-                    return bad_after();
-                };
-                let key = row.decision_instance_key;
-                let mut probe = predicates.clone();
-                probe.push(eq_int("decisionInstanceKey", key));
-                let spec = QuerySpec {
-                    predicates: probe,
-                    sort: None,
-                    cursor: None,
-                    direction: layer::PageDirection::After,
-                    limit: 1,
-                };
-                match self
-                    .store
-                    .select_keys(&DECISION_INSTANCES, &spec, opts, &mut |_, _, _| Ok(true))
-                {
-                    Ok((page, _)) if page.items.is_empty() => return bad_after(),
-                    Ok(_) => {}
-                    Err(_) => return InstanceLayerRead::Failed,
-                }
-                Some(layer::Cursor {
-                    sort_value: Value::Int(key),
-                    key,
-                })
-            }
-        };
-        let spec = QuerySpec {
-            predicates,
-            sort: None,
-            cursor,
-            direction: layer::PageDirection::After,
-            limit,
-        };
         let started = std::time::Instant::now();
-        // Keys and rows come from one snapshot: a row loaded after the key
-        // walk's transaction closed could have been deleted and its key
-        // re-minted to a row that fails the filter (#3871 review).
-        let Ok((page, stats)) = self.store.select_rows(
-            &DECISION_INSTANCES,
-            &spec,
-            opts,
-            &mut |_, _, _| Ok(true),
-            &|c, keys| readstore::fetch_decision_instances(c, keys).map_err(Into::into),
-            |r: &readstore::DecisionInstanceRow| r.decision_instance_key,
-        ) else {
-            return InstanceLayerRead::Failed;
+        // The cursor's resolution, its validation and the page's keys and
+        // rows all come from ONE snapshot (#3871 review): across transactions
+        // a vanished cursor row's key could be re-minted (`MAX + 1`) to a
+        // replacement, which the probe would accept and the page then skip,
+        // and a page row could be deleted and re-minted to a row that fails
+        // the filter. A cursor whose row is gone or no longer matches is
+        // rejected (`query::paginate`'s policy), never resumed from.
+        let read = self.store.with_single_shard_read(|conn| {
+            let cursor = match after {
+                None => None,
+                Some((evaluation, idx)) => {
+                    let Some(key) = readstore::decision_instance_key_by_eval(
+                        conn,
+                        &format!("{evaluation}-{idx}"),
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    let mut probe = predicates.clone();
+                    probe.push(eq_int("decisionInstanceKey", key));
+                    let spec = QuerySpec {
+                        predicates: probe,
+                        sort: None,
+                        cursor: None,
+                        direction: layer::PageDirection::After,
+                        limit: 1,
+                    };
+                    let (hit, _) = layer::select_page(
+                        conn,
+                        &DECISION_INSTANCES,
+                        &spec,
+                        opts,
+                        |_, _, _| Ok(true),
+                        |_, keys| Ok(keys.to_vec()),
+                    )?;
+                    if hit.items.is_empty() {
+                        return Ok(None);
+                    }
+                    Some(layer::Cursor {
+                        sort_value: Value::Int(key),
+                        key,
+                    })
+                }
+            };
+            let spec = QuerySpec {
+                predicates,
+                sort: None,
+                cursor,
+                direction: layer::PageDirection::After,
+                limit,
+            };
+            layer::validate(&DECISION_INSTANCES, &spec)?;
+            layer::select_page(
+                conn,
+                &DECISION_INSTANCES,
+                &spec,
+                opts,
+                |_, _, _| Ok(true),
+                |c, keys| readstore::fetch_decision_instances(c, keys).map_err(Into::into),
+            )
+            .map(Some)
+        });
+        let (page, stats) = match read {
+            // Checked above; a shard set that changed since is re-answered
+            // in memory.
+            None => return InstanceLayerRead::Fallback,
+            Some(Ok(Some(read))) => read,
+            Some(Ok(None)) => return bad_after(),
+            Some(Err(_)) => return InstanceLayerRead::Failed,
         };
         crate::search::observe_query(ROUTE, &stats, started.elapsed());
         // A row absent from the snapshot that selected its key cannot be, but

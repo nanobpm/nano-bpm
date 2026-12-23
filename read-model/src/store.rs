@@ -1989,6 +1989,20 @@ fn without_column(cols: &str, name: &str) -> String {
 const NEXT_DECISION_INSTANCE_KEY: &str =
     "(SELECT COALESCE(MAX(decision_instance_key), 0) + 1 FROM decision_instances)";
 
+/// The store-minted `decision_instance_key` of the decision instance whose
+/// wire id is `eval_instance_key`, read through `conn` so a caller can resolve
+/// a page cursor in the same snapshot that selects the page (#3871).
+pub fn decision_instance_key_by_eval(
+    conn: &Connection,
+    eval_instance_key: &str,
+) -> rusqlite::Result<Option<i64>> {
+    conn.prepare_cached(
+        "SELECT decision_instance_key FROM decision_instances WHERE eval_instance_key = ?1",
+    )?
+    .query_row(params![eval_instance_key], |r| r.get(0))
+    .optional()
+}
+
 /// The decision-instance rows holding `keys` (store-minted
 /// `decision_instance_key`s, #3871) on `conn`, in `keys` order; a key no row
 /// holds is skipped. Takes the connection so the query layer can load a page
