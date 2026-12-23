@@ -507,6 +507,19 @@ cannot be updated or deleted nor their authorizations deleted
   refuses unauthenticated requests first); deletion of a non-process
   resource checks `RESOURCE` `DELETE_RESOURCE` on `*`; and, with no tenancy
   model for process execution, no command carries a tenant check yet.
+- **Read filtering: sequence flows after a migration (#2704).** Searches and
+  gets return only what the caller may read, as Camunda's search client does
+  (see *Read filtering of searches and gets* in
+  `docs/security/authorizations.md`). Each taken sequence flow is authorized
+  by the process it was taken under, as Camunda filters on the flow row's own
+  process id. Nano never re-stamps a flow on migration; Camunda re-stamps the
+  flows still waiting at a parallel or inclusive gateway with the target
+  process, so after a migration from `A` to `B` a reader of `B` only does not
+  see those waiting flows in Nano but does in Camunda
+  (https://github.com/nanobpm/nano-bpm/issues/4207). A flow whose origin is
+  unknown (taken before read-model schema 52, or replayed from a journal tail
+  that cannot name its process) is shown only to a caller who may read every
+  process.
 
 ### The command caller — a lead record, not a record-envelope field
 

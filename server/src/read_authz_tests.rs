@@ -854,6 +854,75 @@ async fn incidents_and_instance_reads_follow_the_instance_scope() {
     );
 }
 
+/// A paged incident search as alice: (`totalItems`, rows on the page).
+async fn incident_page(server: &ServerImpl) -> (i64, usize) {
+    use apis::incident::SearchIncidentsResponse as Resp;
+    let q: models::IncidentSearchQuery =
+        serde_json::from_value(serde_json::json!({ "page": { "limit": 1 } })).expect("valid query");
+    match as_alice(server.search_incidents_impl(&Some(q))).await {
+        Ok(Resp::Status200_TheIncidentSearchResult(r)) => (r.page.total_items, r.items.len()),
+        other => panic!("incident search: {other:?}"),
+    }
+}
+
+/// Each grant on a fresh fixture, so no case leans on an earlier grant:
+/// totals count only visible incidents even when the page is smaller.
+#[tokio::test]
+async fn incident_totals_count_only_visible_rows_per_grant() {
+    let cases = [
+        (None, (0, 0), [403, 403]),
+        (Some(ResourceMatcher::Id("pb".into())), (1, 1), [403, 200]),
+        (Some(ResourceMatcher::Any), (2, 1), [200, 200]),
+    ];
+    for (matcher, page, gets) in cases {
+        let f = fixture().await;
+        seed_fixture_incidents(&f);
+        if let Some(m) = matcher.clone() {
+            grant(
+                &f.server,
+                AuthorizationResourceType::ProcessDefinition,
+                m,
+                PermissionType::ReadProcessInstance,
+            )
+            .await;
+        }
+        let s = &f.server;
+        assert_eq!(incident_page(s).await, page, "{matcher:?}");
+        let got = as_alice(async {
+            [
+                get_incident_status(s, 9_000_000).await,
+                get_incident_status(s, 9_000_001).await,
+            ]
+        })
+        .await;
+        assert_eq!(got, gets, "{matcher:?}");
+        // The system caller (no claims) is unaffected.
+        assert_eq!(incident_ids(s).await, ["pa", "pb"]);
+    }
+}
+
+/// A decision-instance wildcard alone reveals every instance and no
+/// definition (the two permissions are independent, as in Camunda).
+#[tokio::test]
+async fn decision_instance_wildcard_alone_reveals_only_instances() {
+    let d = decisions_fixture().await;
+    grant(
+        &d.server,
+        AuthorizationResourceType::DecisionDefinition,
+        ResourceMatcher::Any,
+        PermissionType::ReadDecisionInstance,
+    )
+    .await;
+    assert_eq!(
+        decision_view(&d).await,
+        (
+            Vec::new(),
+            vec!["da".to_string(), "db".to_string()],
+            [403, 403, 200, 200]
+        )
+    );
+}
+
 async fn user_task_form_status(server: &ServerImpl, key: &str) -> u16 {
     use apis::user_task::GetUserTaskFormResponse as Resp;
     match server
