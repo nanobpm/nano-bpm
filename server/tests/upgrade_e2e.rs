@@ -838,8 +838,19 @@ enum RollbackRefusal {
 /// and keeps running) but hosts none of its partitions. Every rollback phase
 /// shares this one definition, so no scenario can again assume "refusal means
 /// exit" and time out on the still-running-but-refusing path.
-fn classify_rollback(exited_ok: Option<bool>, log: &str) -> RollbackRefusal {
-    let fail_closed = log.contains("cannot replay") && log.contains("fail-closed");
+///
+/// `newer_snapshot`: the data directory holds a snapshot at a format the old
+/// binary predates (#4222). It cannot read that snapshot, so when the snapshot
+/// is also an adopted Raft base (the member caught up by snapshot install) it
+/// exits because "no readable journal snapshot holds that base". The same
+/// message with no newer snapshot on disk means the snapshot is missing or
+/// corrupt, which is not downgrade protection.
+fn classify_rollback(exited_ok: Option<bool>, log: &str, newer_snapshot: bool) -> RollbackRefusal {
+    let unreadable_base = newer_snapshot
+        && log.contains("no readable journal snapshot holds that base")
+        && log.contains("refusing to recover");
+    let fail_closed =
+        (log.contains("cannot replay") && log.contains("fail-closed")) || unreadable_base;
     // Every partition is refused (it hosts nothing, so applies nothing), and
     // at least one refusal is the committed-cluster-version check. A partition
     // whose installed snapshot the old binary cannot even decode (#4103: a
@@ -896,14 +907,35 @@ fn is_snapshot_decode_refusal(reason: &str) -> bool {
         && reason.contains(" column ")
 }
 
+/// Whether `data` holds a journal snapshot at a format every pre-#4222 release
+/// refuses.
+fn holds_newer_format_snapshot(data: &Path) -> bool {
+    std::fs::read_dir(data)
+        .expect("read the data directory")
+        .map(|e| e.expect("read a directory entry").path())
+        .filter(|p| {
+            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                n == "msnapshot.bin" || (n.starts_with("snapshot.") && n.ends_with(".bin"))
+            })
+        })
+        .any(|p| {
+            nano_server_storage::seglog::peek_snapshot_format_version(&p)
+                .expect("read a snapshot header")
+                .is_some_and(|v| {
+                    v > nanobpmn_engine_core::PRE_ADHOC_CONTAINER_OUTPUTS_SNAPSHOT_FORMAT_VERSION
+                })
+        })
+}
+
 /// Wait (bounded) for the old binary on member `id` to refuse `what`, then
 /// make sure it is stopped.
 fn await_rollback_refusal(c: &mut Cluster, id: usize, what: &str) {
+    let newer_snapshot = holds_newer_format_snapshot(&c.members[id].data);
     let deadline = Instant::now() + Duration::from_secs(90);
     loop {
         let exited_ok = c.exited(id).map(|s| s.success());
         let log = c.log_of_boot(id, c.last_boot(id));
-        match classify_rollback(exited_ok, &log) {
+        match classify_rollback(exited_ok, &log, newer_snapshot) {
             RollbackRefusal::Refused => break,
             RollbackRefusal::Wrong(why) => {
                 panic!("the old binary {why} on {what}\n{}", tail(&log))
@@ -937,14 +969,20 @@ fn rollback_classifier_accepts_a_running_binary_that_refused_every_partition() {
     };
     let all: String = (0..PARTITIONS).map(refuse).collect::<String>()
         + "INFO raft settle: forming best-effort\nINFO post-recovery GC skipped\n";
-    assert_eq!(classify_rollback(None, &all), RollbackRefusal::Refused);
     assert_eq!(
-        classify_rollback(Some(false), &all),
+        classify_rollback(None, &all, false),
+        RollbackRefusal::Refused
+    );
+    assert_eq!(
+        classify_rollback(Some(false), &all, false),
         RollbackRefusal::Refused
     );
     // Only some partitions refused yet: keep waiting.
     let some: String = (0..PARTITIONS - 1).map(refuse).collect();
-    assert_eq!(classify_rollback(None, &some), RollbackRefusal::Pending);
+    assert_eq!(
+        classify_rollback(None, &some, false),
+        RollbackRefusal::Pending
+    );
     // #4103: a partition whose installed snapshot the old binary cannot
     // decode is refused with the decode error; the others by version.
     let undecodable = "ERROR raft: failed to host partition 0: missing field `control` at line 1 \
@@ -952,7 +990,7 @@ fn rollback_classifier_accepts_a_running_binary_that_refused_every_partition() {
         .to_string()
         + &(1..PARTITIONS).map(refuse).collect::<String>();
     assert_eq!(
-        classify_rollback(None, &undecodable),
+        classify_rollback(None, &undecodable, false),
         RollbackRefusal::Refused
     );
     // A decode failure alone, with no version refusal anywhere, is not enough.
@@ -964,7 +1002,7 @@ fn rollback_classifier_accepts_a_running_binary_that_refused_every_partition() {
         })
         .collect();
     assert_eq!(
-        classify_rollback(None, &decode_only),
+        classify_rollback(None, &decode_only, false),
         RollbackRefusal::Pending
     );
     // A version refusal plus unrelated hosting errors (missing file,
@@ -977,7 +1015,10 @@ fn rollback_classifier_accepts_a_running_binary_that_refused_every_partition() {
             + &(1..PARTITIONS).map(refuse).collect::<String>();
         for exited in [None, Some(false)] {
             assert!(
-                matches!(classify_rollback(exited, &mixed), RollbackRefusal::Wrong(_)),
+                matches!(
+                    classify_rollback(exited, &mixed, false),
+                    RollbackRefusal::Wrong(_)
+                ),
                 "{unrelated} ({exited:?}) must not count as a refusal"
             );
         }
@@ -985,16 +1026,36 @@ fn rollback_classifier_accepts_a_running_binary_that_refused_every_partition() {
     // Fail-closed replay exit.
     let replay = "cannot replay journal record; fail-closed\n";
     assert_eq!(
-        classify_rollback(Some(false), replay),
+        classify_rollback(Some(false), replay, false),
         RollbackRefusal::Refused
     );
-    assert_eq!(classify_rollback(None, replay), RollbackRefusal::Pending);
+    assert_eq!(
+        classify_rollback(None, replay, false),
+        RollbackRefusal::Pending
+    );
     assert!(matches!(
-        classify_rollback(Some(true), replay),
+        classify_rollback(Some(true), replay, false),
         RollbackRefusal::Wrong(_)
     ));
     assert!(matches!(
-        classify_rollback(Some(false), "boot\n"),
+        classify_rollback(Some(false), "boot\n", false),
+        RollbackRefusal::Wrong(_)
+    ));
+    // #4222: an adopted base the old binary cannot read is a refusal only when
+    // a newer-format snapshot is really on disk.
+    let base = "journal partition 2 was rebased onto an adopted Raft snapshot at 1261 but no \
+                readable journal snapshot holds that base (found None); the journal's own \
+                history lacks the adopted state, so refusing to recover\n";
+    assert_eq!(
+        classify_rollback(Some(false), base, true),
+        RollbackRefusal::Refused
+    );
+    assert_eq!(
+        classify_rollback(None, base, true),
+        RollbackRefusal::Pending
+    );
+    assert!(matches!(
+        classify_rollback(Some(false), base, false),
         RollbackRefusal::Wrong(_)
     ));
 }
@@ -4408,7 +4469,7 @@ fn signal_output_staging_survives_a_real_rolling_upgrade() {
             let after = barrier[p as usize];
             raft_items(d, p)
                 .iter()
-                .any(|i| i.stamped && i.index <= applied && i.payload.contains(VERSION_21_STAMP))
+                .any(|i| i.stamped && i.index <= applied && i.payload.contains(STAGING_MARK))
                 && raft_batches(d, p)
                     .iter()
                     .any(|(i, b)| *i > after && *i <= applied && !b["digest"].is_null())

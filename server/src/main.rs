@@ -25,6 +25,7 @@ macro_rules! page_or_400 {
     };
 }
 
+mod capability_latches;
 mod config_file;
 #[cfg(feature = "console")]
 mod console_api;
@@ -185,6 +186,7 @@ use crate::backpressure::{
     ProcGovConfig, ProcessGovernors, SharedSlaMode, SlaMode, Tier1Config,
     parse_backpressure_setting, parse_sla_mode, parse_tier2_enabled,
 };
+use crate::capability_latches::{CapabilityLatches, capability_activation_due};
 use crate::deepthi::DeepthiHandle;
 use crate::journal::{Commit, ExportBatch, Journal, SharedWriter};
 use crate::partition::Partitions;
@@ -38213,45 +38215,6 @@ async fn remote_buffered_delivery_gate(
         nano_falcon_protocol::cluster_join::FEATURE_MESSAGE_CORRELATION_ACK,
     )
     .await
-}
-
-/// The one-way replicated capability latches (#1949, #2037) a partition
-/// records on the first entry applied under an enabling envelope — or, used
-/// as the second argument of [`capability_activation_due`], whether the
-/// cluster-wide gate for each is open.
-///
-/// The `event-gateway-runtime-v1` latch (#2004) is deliberately NOT here: it
-/// is recorded only when an event-based gateway activates under an enabling
-/// envelope (`event_gateway_runtime_decision`), never by an idle entry, and
-/// until then nothing depends on it — an idle activation entry could not
-/// record it and would be re-proposed every tick (pinned by
-/// `capability_gate_open_matches_what_an_idle_activation_entry_latches`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct CapabilityLatches {
-    remote_buffered_delivery: bool,
-    message_correlation_ack_v2: bool,
-    /// #4222: recorded as soon as the gate is first open, never deferred to
-    /// the first ad-hoc completion, so a member restart around that
-    /// completion cannot leave it unmarked and drop the container's outputs.
-    adhoc_container_outputs: bool,
-}
-
-impl CapabilityLatches {
-    fn all_recorded(self) -> bool {
-        self.remote_buffered_delivery
-            && self.message_correlation_ack_v2
-            && self.adhoc_container_outputs
-    }
-}
-
-/// Whether a led partition must propose an entry so a capability that just
-/// became available is activated without waiting for a client command
-/// (#1986): some gate is open whose latch is not yet recorded. Pure, so the
-/// decision is tested apart from the async gate probes.
-fn capability_activation_due(latches: CapabilityLatches, gates: CapabilityLatches) -> bool {
-    (gates.remote_buffered_delivery && !latches.remote_buffered_delivery)
-        || (gates.message_correlation_ack_v2 && !latches.message_correlation_ack_v2)
-        || (gates.adhoc_container_outputs && !latches.adhoc_container_outputs)
 }
 
 /// The non-Raft cluster-wide rolling-upgrade gate for the event-gateway
