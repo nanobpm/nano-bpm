@@ -46,7 +46,7 @@ pub use open_waits::{OpenWait, OpenWaitKinds, OpenWaitQuery, merge_open_wait_pag
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 50;
+const SCHEMA_VERSION: i64 = 51;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -131,6 +131,10 @@ const SUBSCRIPTION_BUSINESS_ID_SCHEMA_VERSION: i64 = 38;
 /// the cursor was already applied, so a surviving row followed each of them.
 /// Archived rows keep `0` (unknown) and fall back to the in-batch look-ahead.
 const DECISION_EVENT_POSITION_SCHEMA_VERSION: i64 = 40;
+/// v51: `decision_instances.decision_instance_key`, the unique integer key the
+/// query layer pages decision instances by (#3871). The migration across it
+/// mints keys for the rows that predate it ([`assign_decision_instance_keys`]).
+const DECISION_INSTANCE_KEY_SCHEMA_VERSION: i64 = 51;
 /// v39 added `sequence_flows_taken` (#3206). A store migrated across it
 /// starts with no taken-flow history while its warm cursor keeps the
 /// already-projected `SequenceFlowTaken` events below it, so the migration
@@ -249,7 +253,7 @@ const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = -8864279756468249255;
+const SCHEMA_FINGERPRINT: i64 = -6684617178283925435;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -670,7 +674,12 @@ CREATE TABLE decision_instances (
     -- unknown: an archived row migrated from before v40). A deletion retracts
     -- only rows whose position is below its own, so an overlapping re-export
     -- split at the deletion cannot retract an evaluation that followed it.
-    event_position            INTEGER NOT NULL DEFAULT 0
+    event_position            INTEGER NOT NULL DEFAULT 0,
+    -- The query layer's unique integer keyset tie-breaker (#3871), minted
+    -- per store in projection order (0 = not yet assigned: a row migrated
+    -- from before v51 or restored from the archive, see
+    -- `assign_decision_instance_keys`).
+    decision_instance_key     INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE definition_elements (
     process_definition_key INTEGER NOT NULL,
@@ -1959,6 +1968,43 @@ fn enqueue_archive_retractions(conn: &Connection, keys: &[Key]) -> rusqlite::Res
 /// replay the archive. Without it, archive recovery resurrected deleted
 /// evaluations.
 const ARCHIVE_DECISION_RETRACTION_PREFIX: &str = "pending_archive_decision_retraction:";
+
+/// `cols` (a [`shared_column_list`]) without the quoted column `name`.
+fn without_column(cols: &str, name: &str) -> String {
+    let quoted = format!("\"{name}\"");
+    cols.split(',')
+        .map(str::trim)
+        .filter(|c| *c != quoted)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The next `decision_instance_key` of the live `decision_instances` table
+/// (#3871): one past the largest key held. An SQL expression, so projection
+/// mints the key inside its `INSERT` (served by
+/// `qx_decision_instances_key`, never a scan).
+const NEXT_DECISION_INSTANCE_KEY: &str =
+    "(SELECT COALESCE(MAX(decision_instance_key), 0) + 1 FROM decision_instances)";
+
+/// Mints a `decision_instance_key` for every live `decision_instances` row
+/// that has none (`0`, #3871): rows migrated from before
+/// [`DECISION_INSTANCE_KEY_SCHEMA_VERSION`] and rows restored from the
+/// terminal archive (whose archived key may collide with a live one, so the
+/// restore never copies it). Keys continue after the largest one held, in
+/// `(decision_evaluation_key, idx)` order, so every live key stays unique.
+/// Idempotent: a second call finds no unassigned row.
+fn assign_decision_instance_keys(conn: &Connection) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE decision_instances SET decision_instance_key = m.base + r.rn \
+         FROM (SELECT eval_instance_key AS k, \
+                      ROW_NUMBER() OVER (ORDER BY decision_evaluation_key, idx) AS rn \
+               FROM decision_instances WHERE decision_instance_key = 0) AS r, \
+              (SELECT COALESCE(MAX(decision_instance_key), 0) AS base \
+               FROM decision_instances) AS m \
+         WHERE decision_instances.eval_instance_key = r.k",
+        [],
+    )
+}
 
 /// Deletes one decision evaluation's rows from `{schema}.decision_instances`
 /// (#2478): the single canonical retraction shared by the live projection of
@@ -4631,6 +4677,9 @@ pub struct DecisionInstanceRow {
     /// The owning process instance's `businessId` as it stood when this
     /// artifact was created (snapshot — a later assignment does not enrich it).
     pub business_id: Option<String>,
+    /// The store-minted unique integer key the query layer pages by (#3871):
+    /// projection order within this store, never exposed on the wire.
+    pub decision_instance_key: i64,
 }
 
 /// A projected decision-requirements-graph (one per DRG id, latest version).
@@ -6170,6 +6219,9 @@ impl ReadStore {
                 [],
             )?;
         }
+        if stored_version.is_none_or(|v| v < DECISION_INSTANCE_KEY_SCHEMA_VERSION) {
+            assign_decision_instance_keys(conn)?;
+        }
         // #3241: a store from before `sequence_flows_taken` already projected
         // its `SequenceFlowTaken` events below the warm cursor without the
         // table, so flag a backfill from the surviving journal at boot.
@@ -7137,7 +7189,13 @@ impl ReadStore {
                 )?;
             }
             for table in TERMINAL_ARCHIVE_DEP_TABLES {
-                let cols = shared_column_list(&conn, "terminal_archive", "main", table)?;
+                let mut cols = shared_column_list(&conn, "terminal_archive", "main", table)?;
+                if table == "decision_instances" {
+                    // An archived key was minted by this store's live table
+                    // at projection time and may now be held by another live
+                    // row: restore without it and mint fresh ones (#3871).
+                    cols = without_column(&cols, "decision_instance_key");
+                }
                 conn.execute(
                     &format!(
                         "INSERT OR IGNORE INTO main.{table} ({cols}) \
@@ -7146,6 +7204,7 @@ impl ReadStore {
                     [],
                 )?;
             }
+            assign_decision_instance_keys(&conn)?;
             Ok(n)
         })();
         let _ = conn.execute_batch("DETACH DATABASE terminal_archive");
@@ -10440,7 +10499,7 @@ const DECISION_INSTANCE_COLS: &str = "eval_instance_key, decision_evaluation_key
      decision_key, decision_name, decision_type, version, decision_requirements_id, \
      decision_requirements_key, root_decision_key, instance_key, element_instance_key, \
      process_definition_key, state, evaluation_failure, evaluation_date_ms, result_json, \
-     inputs_json, rules_json, tenant_id, business_id";
+     inputs_json, rules_json, tenant_id, business_id, decision_instance_key";
 
 fn map_decision_instance(r: &rusqlite::Row) -> rusqlite::Result<DecisionInstanceRow> {
     Ok(DecisionInstanceRow {
@@ -10466,6 +10525,7 @@ fn map_decision_instance(r: &rusqlite::Row) -> rusqlite::Result<DecisionInstance
         rules_json: r.get(19)?,
         tenant_id: r.get(20)?,
         business_id: r.get(21)?,
+        decision_instance_key: r.get(22)?,
     })
 }
 
@@ -16190,17 +16250,18 @@ fn project_event(
                 .unwrap_or_else(|_| "[]".to_string());
                 let decision_type = crate::dmn_decision_type_name(&ed.decision_type);
                 tx.cexecute(
+                    &format!(
                     "INSERT INTO decision_instances \
                      (eval_instance_key, decision_evaluation_key, idx, decision_id, decision_key, \
                       decision_name, decision_type, version, decision_requirements_id, \
                       decision_requirements_key, root_decision_key, instance_key, \
                       element_instance_key, process_definition_key, state, evaluation_failure, \
                       evaluation_date_ms, result_json, inputs_json, rules_json, tenant_id, business_id, \
-                      event_position) \
+                      event_position, decision_instance_key) \
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, \
                       ?16, ?17, ?18, ?19, ?20, ?21, (SELECT business_id FROM process_instances WHERE key = ?12), \
-                      ?22) \
-                     ON CONFLICT(eval_instance_key) DO NOTHING",
+                      ?22, {NEXT_DECISION_INSTANCE_KEY}) \
+                     ON CONFLICT(eval_instance_key) DO NOTHING"),
                     params![
                         eval_instance_key,
                         evaluation_key as i64,
@@ -26824,7 +26885,8 @@ mod decision_deletion_tests {
                  decision_requirements_id, decision_requirements_key, root_decision_key, \
                  instance_key, element_instance_key, process_definition_key, state, \
                  evaluation_failure, evaluation_date_ms, result_json, inputs_json, \
-                 rules_json, tenant_id, 0 FROM terminal_archive.decision_instances \
+                 rules_json, tenant_id, 0, decision_instance_key \
+                 FROM terminal_archive.decision_instances \
                  WHERE instance_key = 5",
             );
             assert_eq!(n, 1, "the evaluation must have been archived");
@@ -26914,7 +26976,8 @@ mod decision_deletion_tests {
                  decision_requirements_id, decision_requirements_key, root_decision_key, \
                  instance_key, element_instance_key, process_definition_key, state, \
                  evaluation_failure, evaluation_date_ms, result_json, inputs_json, \
-                 rules_json, tenant_id, 0 FROM terminal_archive.decision_instances \
+                 rules_json, tenant_id, 0, decision_instance_key \
+                 FROM terminal_archive.decision_instances \
                  WHERE instance_key = 5",
             );
             assert_eq!(n, 1, "the evaluation must have been archived");
@@ -26960,7 +27023,8 @@ mod decision_deletion_tests {
                  decision_requirements_id, decision_requirements_key, root_decision_key, \
                  instance_key, element_instance_key, process_definition_key, state, \
                  evaluation_failure, evaluation_date_ms, result_json, inputs_json, \
-                 rules_json, tenant_id, event_position FROM terminal_archive.decision_instances \
+                 rules_json, tenant_id, event_position, decision_instance_key \
+                 FROM terminal_archive.decision_instances \
                  WHERE instance_key = 7",
             );
             assert_eq!(n, 1, "the evaluation must have been archived");
@@ -28296,6 +28360,175 @@ mod decision_deletion_tests {
                 .try_decision_evaluation_keys_by_requirements_live(77)
                 .is_err()
         );
+    }
+
+    /// `(eval_instance_key, decision_instance_key)` of every live row, in
+    /// key order.
+    fn minted_keys(store: &ReadStore) -> Vec<(String, i64)> {
+        let mut rows: Vec<_> = store
+            .decision_instances()
+            .into_iter()
+            .map(|r| (r.eval_instance_key, r.decision_instance_key))
+            .collect();
+        rows.sort_by_key(|(_, k)| *k);
+        rows
+    }
+
+    /// #3871: projection mints a unique `decision_instance_key` per row, in
+    /// projection order, and a replayed evaluation keeps its key.
+    #[test]
+    fn projection_mints_unique_decision_instance_keys_in_order() {
+        let store = ReadStore::open(None).unwrap();
+        let first = evaluated_event(5, 200, 2);
+        let second = evaluated_event(5, 100, 2);
+        store.export(&[&first, &second]).unwrap();
+        store.export(&[&first]).unwrap();
+        assert_eq!(
+            minted_keys(&store),
+            [
+                ("200-1".to_string(), 1),
+                ("200-2".to_string(), 2),
+                ("100-1".to_string(), 3),
+                ("100-2".to_string(), 4),
+            ]
+        );
+    }
+
+    /// #3871: minting reads the key's `MAX` through an index, never a scan
+    /// of every decision instance per projected row.
+    #[test]
+    fn minting_the_next_key_seeks_an_index() {
+        let store = ReadStore::open(None).unwrap();
+        let conn = store.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN SELECT {}",
+                super::NEXT_DECISION_INSTANCE_KEY
+            ))
+            .unwrap();
+        let plan: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(
+            plan.iter()
+                .any(|l| l.contains("SEARCH") && l.contains("qx_decision_instances_key")),
+            "{plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|l| l.starts_with("SCAN decision_instances")),
+            "{plan:?}"
+        );
+    }
+
+    /// #3871 upgrade: a store written before v51 has no
+    /// `decision_instance_key`. Reopening it adds the column and its indexes
+    /// and mints keys for the existing rows in `(evaluation, idx)` order;
+    /// the next projected row continues after them.
+    #[cfg(feature = "native")]
+    #[test]
+    fn upgrade_mints_decision_instance_keys_for_existing_rows() {
+        let dir = temp_dir("dik-upgrade");
+        let path = dir.join("read-model.sqlite");
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            store
+                .export(&[&evaluated_event(5, 200, 2), &evaluated_event(5, 100, 2)])
+                .unwrap();
+        }
+        {
+            // Roll the store back to v50: no column, no indexes on it.
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            let indexes: Vec<String> = conn
+                .prepare(
+                    "SELECT name FROM sqlite_master WHERE type = 'index' \
+                     AND tbl_name = 'decision_instances' AND sql LIKE '%decision_instance_key%'",
+                )
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            assert!(!indexes.is_empty());
+            for name in &indexes {
+                conn.execute_batch(&format!("DROP INDEX \"{name}\""))
+                    .unwrap();
+            }
+            conn.execute_batch(
+                "ALTER TABLE decision_instances DROP COLUMN decision_instance_key; \
+                 UPDATE meta SET v = 50 WHERE k = 'schema_version';",
+            )
+            .unwrap();
+        }
+        let store = ReadStore::open(Some(&path)).unwrap();
+        assert_eq!(
+            minted_keys(&store),
+            [
+                ("100-1".to_string(), 1),
+                ("100-2".to_string(), 2),
+                ("200-1".to_string(), 3),
+                ("200-2".to_string(), 4),
+            ]
+        );
+        {
+            let conn = store.conn.lock().unwrap();
+            let version: i64 = conn
+                .query_row("SELECT v FROM meta WHERE k = 'schema_version'", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(version, super::SCHEMA_VERSION);
+            for idx in crate::query::resources::decisions::INDEXES
+                .iter()
+                .filter(|i| i.table == "decision_instances")
+            {
+                let n: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                        [idx.name],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(n, 1, "index {} missing after upgrade", idx.name);
+            }
+        }
+        store.export(&[&evaluated_event(5, 300, 1)]).unwrap();
+        assert_eq!(
+            minted_keys(&store).last(),
+            Some(&("300-1".to_string(), 5))
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #3871: rows restored from the terminal archive carry keys minted
+    /// before the reset, which the rows projected since may hold again. The
+    /// restore mints fresh ones, so every live key stays unique.
+    #[cfg(feature = "native")]
+    #[test]
+    fn archive_restore_never_duplicates_a_decision_instance_key() {
+        let dir = temp_dir("dik-restore");
+        let path = dir.join("read-model.sqlite");
+        let store = ReadStore::open(Some(&path)).unwrap();
+        let [created, completed] = instance(5);
+        store
+            .export(&[&created, &evaluated_event(5, 100, 2), &completed])
+            .unwrap();
+        store.reset().unwrap();
+        store.export(&[&evaluated_event(0, 300, 2)]).unwrap();
+        assert_eq!(
+            minted_keys(&store),
+            [("300-1".to_string(), 1), ("300-2".to_string(), 2)]
+        );
+        store.replay_terminal_archive().unwrap();
+        let keys = minted_keys(&store);
+        assert_eq!(keys.len(), 4, "{keys:?}");
+        let mut unique: Vec<i64> = keys.iter().map(|(_, k)| *k).collect();
+        unique.dedup();
+        assert_eq!(unique, [1, 2, 3, 4], "{keys:?}");
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
