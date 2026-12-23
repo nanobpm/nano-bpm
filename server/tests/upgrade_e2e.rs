@@ -162,6 +162,9 @@ struct Member {
 
 struct Cluster {
     root: PathBuf,
+    /// Overrides the binary [`Bin::New`] members run (this build's), for a
+    /// scenario that needs an optimized one.
+    new_bin: Option<PathBuf>,
     nodes: String,
     members: Vec<Member>,
     /// Extra environment for every member boot (a binary that does not know a
@@ -203,6 +206,7 @@ impl Cluster {
         eprintln!("[upgrade] scratch {}", root.display());
         Self {
             root,
+            new_bin: None,
             nodes,
             members,
             env: Vec::new(),
@@ -220,7 +224,10 @@ impl Cluster {
         // The new binary goes through the shared spawn defaults; the old one
         // mirrors them (stdio is redirected to the per-boot log below).
         let mut cmd = match bin {
-            Bin::New => common::server_command(),
+            Bin::New => match &self.new_bin {
+                Some(path) => common::server_command_for(path),
+                None => common::server_command(),
+            },
             Bin::Old => Command::new(bin.path()),
         };
         cmd.env("NANOBPMN_DATA_DIR", &m.data)
@@ -383,8 +390,19 @@ fn tail(s: &str) -> &str {
 }
 
 fn request(port: u16, method: &str, path: &str, body: Option<&str>) -> Option<(u16, String)> {
+    request_within(Duration::from_secs(15), port, method, path, body)
+}
+
+/// [`request`], waiting up to `limit` for each read of the answer.
+fn request_within(
+    limit: Duration,
+    port: u16,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> Option<(u16, String)> {
     let mut s = TcpStream::connect(("127.0.0.1", port)).ok()?;
-    s.set_read_timeout(Some(Duration::from_secs(15))).ok()?;
+    s.set_read_timeout(Some(limit)).ok()?;
     let body = body.unwrap_or("");
     let req = format!(
         "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
@@ -477,10 +495,14 @@ fn wait_all_partitions_led(c: &Cluster) {
 }
 
 fn wait_ready(c: &Cluster, id: usize) {
+    wait_ready_within(Duration::from_secs(90), c, id);
+}
+
+fn wait_ready_within(limit: Duration, c: &Cluster, id: usize) {
     let port = c.port(id);
     wait_for(
         &format!("node {id} ready"),
-        Duration::from_secs(90),
+        limit,
         || matches!(request(port, "GET", "/v2/topology", None), Some((200, _))),
         c,
     );
@@ -1719,10 +1741,25 @@ fn straight_through_bpmn(id: &str) -> String {
 /// Deploys one named resource through `via` as multipart, retrying transient
 /// errors (a leader election after a member swap) until it is accepted.
 fn deploy_resource(c: &Cluster, via: usize, filename: &str, content: &str) {
+    let mut last = String::new();
     wait_for(
         &format!("deployment of {filename} through node {via}"),
         Duration::from_secs(90),
-        || deploy_attempt(c, via, filename, content).is_some_and(|(status, _)| status == 200),
+        || {
+            let answer = deploy_attempt(c, via, filename, content);
+            let now = match &answer {
+                Some((status, raw)) => {
+                    let body = raw.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+                    format!("{status} {}", body.chars().take(600).collect::<String>())
+                }
+                None => "no answer".to_string(),
+            };
+            if now != last {
+                eprintln!("[upgrade] deployment of {filename} answered {now}");
+                last = now;
+            }
+            answer.is_some_and(|(status, _)| status == 200)
+        },
         c,
     );
 }
@@ -4914,4 +4951,254 @@ fn latch_precondition_detects_an_old_binary_that_already_ships_the_feature() {
         ));
     }
     assert!(!binary_carries_feature(b"anything", ""));
+}
+
+/// Process and signal of the oversized teardown probe.
+const OVERSIZED_PROCESS: &str = "upg_scope_teardown_oversized";
+const OVERSIZED_SIGNAL: &str = "upg-scope-teardown-oversized";
+/// Bytes of the oversized probe's multi-instance sub-process id. Every
+/// TERMINATING and TERMINATED record carries its element's id.
+/// Bounded by the replicated command limit (7,337,984 bytes): the deployment's
+/// install record is about 16 times the id.
+const OVERSIZED_ID_BYTES: usize = 430 << 10;
+/// Parallel instances of that sub-process, each a container to announce.
+const OVERSIZED_CONTAINERS: usize = 640;
+/// How long the probe's create, broadcast and teardown may each take.
+const OVERSIZED_LIMIT: Duration = Duration::from_secs(600);
+/// Journal record of one announcement stage (`Event::FanoutContinuationRecorded`).
+const STAGE_RECORD: &str = "{\"FanoutContinuationRecorded\":";
+
+/// An id of [`OVERSIZED_ID_BYTES`], nearly all backslashes: a journal record
+/// escapes each as two bytes, so half the containers fill the byte budget.
+fn oversized_id() -> String {
+    format!("m{}", "\\".repeat(OVERSIZED_ID_BYTES - 1))
+}
+
+/// `start -> outer (parallel multi-instance sub-process, each parked on a
+/// task) -> end` with an interrupting signal boundary on `outer`. The inner
+/// sub-process's id is [`oversized_id`].
+fn oversized_teardown_bpmn() -> String {
+    let id = oversized_id();
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" id="defs-{OVERSIZED_PROCESS}" targetNamespace="http://bpmn.io/schema/bpmn">
+  <bpmn:signal id="oversized_signal" name="{OVERSIZED_SIGNAL}" />
+  <bpmn:process id="{OVERSIZED_PROCESS}" isExecutable="true">
+    <bpmn:startEvent id="start"><bpmn:outgoing>f_in</bpmn:outgoing></bpmn:startEvent>
+    <bpmn:subProcess id="outer"><bpmn:incoming>f_in</bpmn:incoming><bpmn:outgoing>f_out</bpmn:outgoing>
+      <bpmn:startEvent id="outer_start"><bpmn:outgoing>f_os</bpmn:outgoing></bpmn:startEvent>
+      <bpmn:subProcess id="{id}"><bpmn:incoming>f_os</bpmn:incoming>
+        <bpmn:multiInstanceLoopCharacteristics><bpmn:extensionElements><zeebe:loopCharacteristics inputCollection="=for i in 1..{OVERSIZED_CONTAINERS} return i" /></bpmn:extensionElements></bpmn:multiInstanceLoopCharacteristics>
+        <bpmn:startEvent id="in_start"><bpmn:outgoing>f_a</bpmn:outgoing></bpmn:startEvent>
+        <bpmn:serviceTask id="in_task"><bpmn:extensionElements><zeebe:taskDefinition type="{OVERSIZED_PROCESS}-work" /></bpmn:extensionElements><bpmn:incoming>f_a</bpmn:incoming></bpmn:serviceTask>
+        <bpmn:sequenceFlow id="f_a" sourceRef="in_start" targetRef="in_task" />
+      </bpmn:subProcess>
+      <bpmn:sequenceFlow id="f_os" sourceRef="outer_start" targetRef="{id}" />
+    </bpmn:subProcess>
+    <bpmn:boundaryEvent id="sig" attachedToRef="outer"><bpmn:outgoing>f_sig</bpmn:outgoing><bpmn:signalEventDefinition id="sig_def" signalRef="oversized_signal" /></bpmn:boundaryEvent>
+    <bpmn:endEvent id="end"><bpmn:incoming>f_out</bpmn:incoming></bpmn:endEvent>
+    <bpmn:endEvent id="after"><bpmn:incoming>f_sig</bpmn:incoming></bpmn:endEvent>
+    <bpmn:sequenceFlow id="f_in" sourceRef="start" targetRef="outer" />
+    <bpmn:sequenceFlow id="f_out" sourceRef="outer" targetRef="end" />
+    <bpmn:sequenceFlow id="f_sig" sourceRef="sig" targetRef="after" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="d-{OVERSIZED_PROCESS}">
+    <bpmndi:BPMNPlane id="pl-{OVERSIZED_PROCESS}" bpmnElement="{OVERSIZED_PROCESS}">
+      <bpmndi:BPMNShape id="start_di" bpmnElement="start"><dc:Bounds x="120" y="182" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="outer_di" bpmnElement="outer" isExpanded="true"><dc:Bounds x="200" y="80" width="480" height="240" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="outer_start_di" bpmnElement="outer_start"><dc:Bounds x="230" y="182" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="inner_di" bpmnElement="{id}" isExpanded="true"><dc:Bounds x="320" y="120" width="320" height="160" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="in_start_di" bpmnElement="in_start"><dc:Bounds x="350" y="182" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="in_task_di" bpmnElement="in_task"><dc:Bounds x="450" y="160" width="100" height="80" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="sig_di" bpmnElement="sig"><dc:Bounds x="422" y="302" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="end_di" bpmnElement="end"><dc:Bounds x="740" y="182" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="after_di" bpmnElement="after"><dc:Bounds x="422" y="400" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="f_in_di" bpmnElement="f_in"><di:waypoint x="156" y="200" /><di:waypoint x="200" y="200" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_out_di" bpmnElement="f_out"><di:waypoint x="680" y="200" /><di:waypoint x="740" y="200" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_os_di" bpmnElement="f_os"><di:waypoint x="266" y="200" /><di:waypoint x="320" y="200" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_a_di" bpmnElement="f_a"><di:waypoint x="386" y="200" /><di:waypoint x="450" y="200" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_sig_di" bpmnElement="f_sig"><di:waypoint x="440" y="338" /><di:waypoint x="440" y="400" /></bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>"#
+    )
+}
+
+#[test]
+fn oversized_teardown_announcements_exceed_the_byte_budget() {
+    // Announcing the containers alone does not fit one command, so the
+    // announcements themselves are split, not only the terminations.
+    let journaled = serde_json::to_string(&oversized_id()).unwrap().len();
+    assert!(
+        (journaled * OVERSIZED_CONTAINERS) as u64
+            > nanobpmn_engine_core::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND
+    );
+}
+
+/// How often each of `needles` occurs in the files under the member's data
+/// dir outside its Raft log. Streams in bounded chunks, since the oversized
+/// probe journals gigabytes.
+fn journal_occurrences(data: &Path, needles: &[&str]) -> Vec<usize> {
+    use std::io::Read;
+    let longest = needles.iter().map(|n| n.len()).max().unwrap_or(1);
+    let mut counts = vec![0; needles.len()];
+    let mut stack = vec![data.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if path.file_name().and_then(|n| n.to_str()) != Some("raft") {
+                    stack.push(path);
+                }
+                continue;
+            }
+            let Ok(mut f) = std::fs::File::open(&path) else {
+                continue;
+            };
+            let mut carry = String::new();
+            let mut buf = vec![0u8; 8 << 20];
+            while let Ok(n @ 1..) = f.read(&mut buf) {
+                // One char per byte, so chunk boundaries never split a char.
+                let old = carry.len();
+                carry.extend(
+                    buf[..n]
+                        .iter()
+                        .map(|b| if b.is_ascii() { *b as char } else { '?' }),
+                );
+                for (count, needle) in counts.iter_mut().zip(needles) {
+                    // Only matches ending in the new bytes: earlier ones are counted.
+                    let from = old.saturating_sub(needle.len() - 1);
+                    *count += carry[from..].matches(needle).count();
+                }
+                let keep = carry.len().min(longest - 1);
+                carry.drain(..carry.len() - keep);
+            }
+        }
+    }
+    counts
+}
+
+/// RELEASE.md §1e2 step 2 for cluster version 20 with a teardown that is
+/// really staged: marked entries alone do not prove the staged path ran,
+/// because a teardown within the byte budget still runs inline. After a real
+/// rolling upgrade, one interrupting signal tears down a scope whose container
+/// announcements alone exceed one command's byte budget. The server has no
+/// setting to lower that budget; long element ids reach it. The probe
+/// completes on every member, its owner journals the [`SCOPE_STAGE_FENCE`]
+/// and more than one announcement stage, and the owner replays the staged
+/// teardown from its journal to the same state.
+#[test]
+#[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
+fn oversized_scope_teardown_is_staged_after_a_real_rolling_upgrade() {
+    if feature() != SCOPE_TEARDOWN_FEATURE {
+        eprintln!(
+            "[upgrade] skipped: NANO_UPGRADE_FEATURE={} (this scenario needs \
+             NANO_UPGRADE_FEATURE={SCOPE_TEARDOWN_FEATURE})",
+            feature()
+        );
+        return;
+    }
+    assert_old_binary_predates_feature();
+    let mut c = Cluster::new("scope-teardown-oversized");
+    let optimized = std::env::var("NANO_UPGRADE_NEW_OPT_BIN").expect(
+        "NANO_UPGRADE_NEW_OPT_BIN must name an optimized build of this server: \
+         a debug one takes minutes per command on half a gigabyte of records",
+    );
+    c.new_bin = Some(optimized.into());
+    for id in 0..NODES {
+        c.start(id, Bin::Old);
+    }
+    for id in 0..NODES {
+        wait_ready(&c, id);
+    }
+    wait_all_partitions_led(&c);
+    deploy_demo(&c, 0);
+    let mut keys = create_instances(&c, 0, 3);
+    assert_visible_everywhere(&mut c, &keys);
+    for id in 0..NODES {
+        kill_and_await_reelection(&mut c, id);
+        c.start(id, Bin::New);
+        wait_ready(&c, id);
+    }
+    drive_until_covered(&mut c, &mut keys, "the marked workload", |d, p, applied| {
+        raft_items(d, p)
+            .iter()
+            .any(|i| i.stamped && i.index <= applied)
+    });
+
+    deploy_resource(
+        &c,
+        0,
+        "scope-teardown-oversized.bpmn",
+        &oversized_teardown_bpmn(),
+    );
+    // Sent once: a retry of a slow create would start a second probe.
+    let created = request_within(
+        OVERSIZED_LIMIT,
+        c.port(0),
+        "POST",
+        "/v2/process-instances",
+        Some(&format!(
+            r#"{{"processDefinitionId":"{OVERSIZED_PROCESS}"}}"#
+        )),
+    );
+    let Some((200, created)) = created else {
+        panic!(
+            "creating the oversized probe answered {created:?}\n{}",
+            tail(&c.all_logs())
+        );
+    };
+    let created: serde_json::Value = serde_json::from_str(&created).unwrap();
+    let probe = created["processInstanceKey"].as_str().unwrap().to_string();
+    let all: Vec<usize> = (0..NODES).collect();
+    let probes = [probe.clone()];
+    assert_state_on(&mut c, &all, &probes, "ACTIVE");
+    let started = Instant::now();
+    let answer = request_within(
+        OVERSIZED_LIMIT,
+        c.port(0),
+        "POST",
+        "/v2/signals/broadcast",
+        Some(&format!(r#"{{"signalName":"{OVERSIZED_SIGNAL}"}}"#)),
+    );
+    eprintln!("[upgrade] oversized broadcast: {answer:?}");
+    wait_for(
+        "the oversized teardown to complete",
+        OVERSIZED_LIMIT,
+        || {
+            matches!(request(c.port(0), "GET", &format!("/v2/process-instances/{probe}"), None),
+                Some((200, body)) if serde_json::from_str::<serde_json::Value>(&body)
+                    .is_ok_and(|v| v["state"] == "COMPLETED"))
+        },
+        &c,
+    );
+    eprintln!("[upgrade] oversized teardown took {:?}", started.elapsed());
+    assert_state_on(&mut c, &all, &probes, "COMPLETED");
+    c.assert_no_divergence("after the oversized teardown");
+
+    let partition = nanobpmn_engine_core::partition_of(probe.parse::<u64>().unwrap());
+    let owner = partition as usize % NODES;
+    let needles = [SCOPE_STAGE_FENCE, STAGE_RECORD];
+    let staged = journal_occurrences(&c.members[owner].data, &needles);
+    eprintln!("[upgrade] owner {owner} journaled {needles:?}: {staged:?}");
+    assert!(
+        staged[0] >= 1,
+        "the oversized teardown journaled no {SCOPE_STAGE_FENCE}: it ran inline"
+    );
+    assert!(
+        staged[1] >= 2,
+        "the oversized teardown was announced in {} stage(s), want at least 2",
+        staged[1]
+    );
+
+    // The owner replays the staged teardown from its journal.
+    kill_and_await_reelection(&mut c, owner);
+    c.start(owner, Bin::New);
+    // No snapshot was taken, so it replays all of it: over 2 GB.
+    wait_ready_within(OVERSIZED_LIMIT, &c, owner);
+    keys.extend(create_on_every_partition(&c, owner, "demo"));
+    assert_restarted_matches_prefix(&c, owner);
+    assert_state_on(&mut c, &all, &probes, "COMPLETED");
+    assert_visible_everywhere(&mut c, &keys);
+    c.assert_no_divergence("after replaying the oversized teardown");
 }
