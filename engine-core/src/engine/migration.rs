@@ -804,7 +804,7 @@ impl Engine {
         // per-element loop below is a lookup, not a partition-wide scan.
         let hosts: BTreeMap<Key, ElementId> = active.iter().cloned().collect();
         let mut armed_by_host = self.armed_triggers_on(&hosts, source);
-        let not_armable = self.hosts_not_armable_now(&hosts);
+        let not_armable = self.hosts_not_armable_now(instance_key, &hosts);
         let call_eiks: std::collections::BTreeSet<Key> = active
             .iter()
             .filter(|(_, e)| {
@@ -1557,7 +1557,11 @@ impl Engine {
     /// job (start chain not drained, end chain running — including a `Failed`
     /// listener job parked on an incident) is outstanding, or while an active
     /// ioMapping-style incident will re-drive its activation or completion.
-    fn hosts_not_armable_now(&self, hosts: &BTreeMap<Key, ElementId>) -> BTreeSet<Key> {
+    fn hosts_not_armable_now(
+        &self,
+        instance_key: Key,
+        hosts: &BTreeMap<Key, ElementId>,
+    ) -> BTreeSet<Key> {
         let mut blocked: BTreeSet<Key> = self
             .state
             .jobs
@@ -1599,21 +1603,21 @@ impl Engine {
         // a trigger the migration newly adds there must stay unarmed too, or
         // it could fire mid-chain and interrupt synchronously, discarding the
         // deferred boundary's resumption.
-        for task in self.state.user_tasks.values() {
-            let Some(deferral) = task
-                .pending
-                .as_ref()
-                .and_then(|p| p.interrupting_boundary.as_ref())
-            else {
-                continue;
-            };
+        // Scoped to this instance through the `deferred_boundary_chains`
+        // index, and each deferred scope is checked once however many
+        // `canceling` chains it waits on.
+        let deferred_scopes: BTreeSet<Key> = self
+            .state
+            .element_resources
+            .live
+            .deferred_boundary_chains
+            .range((instance_key, Key::MIN, Key::MIN)..=(instance_key, Key::MAX, Key::MAX))
+            .map(|&(_, eik, _)| eik)
+            .collect();
+        for &deferred in &deferred_scopes {
             for &host in hosts.keys() {
-                if host == deferral.element_instance_key
-                    || self.is_ancestor_element_instance(
-                        task.instance_key,
-                        deferral.element_instance_key,
-                        host,
-                    )
+                if host == deferred
+                    || self.is_ancestor_element_instance(instance_key, deferred, host)
                 {
                     blocked.insert(host);
                 }
