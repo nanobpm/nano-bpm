@@ -196,6 +196,28 @@ pub(super) async fn start_admission_shed_gate(
         .await
 }
 
+/// How long the caller gate waits for this leader to apply everything
+/// committed before it refuses an attributed command (#3519 review).
+const CALLER_GATE_APPLY_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Whether the enforcement policy is in force on this partition, read after
+/// this leader confirmed leadership and applied everything committed
+/// (`ensure_linearizable`), so a committed but unapplied policy entry is
+/// seen. `None` when that cannot be established (#3519 review).
+pub(super) async fn applied_policy_in_force(
+    raft: &openraft::Raft<RaftConfig>,
+    engine: &DeepthiHandle,
+) -> Option<bool> {
+    match tokio::time::timeout(CALLER_GATE_APPLY_WAIT, raft.ensure_linearizable()).await {
+        Ok(Ok(_)) => Some(
+            engine
+                .with(|journal| !journal.engine().state().identity.enforcement.is_off())
+                .await,
+        ),
+        _ => None,
+    }
+}
+
 /// Whether every member of `raft`'s current membership — itself included
 /// (#2585) — is known (via `transport`) to support `feature` (#1664).
 /// Unknown counts as unsupported.
@@ -760,6 +782,13 @@ impl Batcher {
                 // older replica would ignore it and journal none, so its
                 // entry digest chain would diverge and fail-stop it; until
                 // then every replica journals the command unattributed.
+                //
+                // #3519 review: never strip under an in-force enforcement
+                // policy (the engine would then skip the check the gateway
+                // left to it). The policy is read after this leader applied
+                // everything committed, so a committed but not yet applied
+                // policy entry counts; when that cannot be established the
+                // attributed commands are refused (retryable), not stripped.
                 if items.iter().any(|item| item.caller.is_some())
                     && !all_members_support(
                         &raft,
@@ -768,7 +797,27 @@ impl Batcher {
                     )
                     .await
                 {
-                    items.iter_mut().for_each(ReplicatedCommand::strip_caller);
+                    let policy = applied_policy_in_force(&raft, &fence_engine).await;
+                    match super::caller_gate::caller_decision(true, false, policy) {
+                        super::caller_gate::CallerDecision::Strip => {
+                            items.iter_mut().for_each(ReplicatedCommand::strip_caller);
+                        }
+                        super::caller_gate::CallerDecision::Keep => {}
+                        super::caller_gate::CallerDecision::Refuse => {
+                            let mut kept_items = Vec::with_capacity(items.len());
+                            let mut kept_subs = Vec::with_capacity(subs.len());
+                            for (item, s) in items.into_iter().zip(subs) {
+                                if item.caller.is_some() {
+                                    let _ = s.resp.send(Err(ProposeError::Leader));
+                                } else {
+                                    kept_items.push(item);
+                                    kept_subs.push(s);
+                                }
+                            }
+                            items = kept_items;
+                            subs = kept_subs;
+                        }
+                    }
                 }
                 // #4128: a deployment replicates its sequence-flow ids
                 // (#3241) only while every member of this group and of the
