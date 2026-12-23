@@ -10,7 +10,7 @@ use rusqlite::Connection;
 
 use super::ReadModelError;
 use super::compiler::{
-    Cursor, PageDirection, Predicate, QuerySpec, WhereClauses, compile, predicate_clauses,
+    Cursor, PageDirection, Predicate, QuerySpec, Sort, WhereClauses, compile, predicate_clauses,
     row_order,
 };
 use super::field::{ResourceDecl, Value};
@@ -146,7 +146,8 @@ fn select_page_in_batches<T>(
     let batch = batch.max(1);
     let want = spec.limit.saturating_add(1);
     let mut stats = QueryStats::default();
-    let mut hits: Vec<(i64, Value)> = Vec::new();
+    let mut hits: Vec<(i64, Vec<Value>)> = Vec::new();
+    let width = spec.sort.len().max(1);
     let mut cursor = spec.cursor.clone();
     let budget = opts.budget.0;
     let mut scanned = 0usize;
@@ -175,11 +176,14 @@ fn select_page_in_batches<T>(
         stats.statements += 1;
         let mut stmt = conn.prepare_cached(&q.sql)?;
         let (rows, spent) = with_step_budget(steps_left, || {
-            let mut out: Vec<(i64, Value)> = Vec::new();
+            let mut out: Vec<(i64, Vec<Value>)> = Vec::new();
             let mut rs = stmt.query(rusqlite::params_from_iter(q.params.iter()))?;
             while let Some(r) = rs.next()? {
                 let k: i64 = r.get(0)?;
-                let s = Value::from_sql(r.get_ref(1)?, resource.key_column)?;
+                let mut s = Vec::with_capacity(width);
+                for i in 1..=width {
+                    s.push(Value::from_sql(r.get_ref(i)?, resource.key_column)?);
+                }
                 out.push((k, s));
             }
             Ok::<_, ReadModelError>(out)
@@ -201,7 +205,7 @@ fn select_page_in_batches<T>(
         let mut verdicts: Vec<bool> = Vec::new();
         for (i, (k, s)) in rows.iter().enumerate() {
             cursor = Some(Cursor {
-                sort_value: s.clone(),
+                sort_values: s.clone(),
                 key: *k,
             });
             let keep = if q.residual.is_empty() {
@@ -240,7 +244,7 @@ fn select_page_in_batches<T>(
     }
     let rows: Vec<Cursor> = hits
         .into_iter()
-        .map(|(key, sort_value)| Cursor { sort_value, key })
+        .map(|(key, sort_values)| Cursor { sort_values, key })
         .collect();
     let first = rows.first().cloned();
     let last = rows.last().cloned();
@@ -369,29 +373,33 @@ pub fn count_matching_capped_steps(
     })
 }
 
-/// The sort value of the row `key`, if that row exists AND matches every one
-/// of `predicates`: the check a cursor must pass before a page seeks from it
-/// (a cursor naming a vanished or filtered-out row cannot be placed). The
-/// value is `sort_field`'s column, or the key itself when there is no sort.
-pub fn cursor_sort_value(
+/// The sort values of the row `key`, if that row exists AND matches every
+/// one of `predicates`: the check a cursor must pass before a page seeks from
+/// it (a cursor naming a vanished or filtered-out row cannot be placed). The
+/// values are `sort`'s columns in order, or the key itself when `sort` is
+/// empty, exactly the [`Cursor::sort_values`] a page row would carry.
+pub fn cursor_sort_values(
     conn: &Connection,
     resource: &ResourceDecl,
     predicates: &[Predicate],
     key: i64,
-    sort_field: Option<&str>,
-) -> Result<Option<Value>, ReadModelError> {
-    let column = match sort_field {
-        None => resource.key_column,
-        Some(name) => {
+    sort: &[Sort],
+) -> Result<Option<Vec<Value>>, ReadModelError> {
+    let mut columns: Vec<&'static str> = Vec::with_capacity(sort.len().max(1));
+    for s in sort {
+        columns.push(
             resource
-                .field(name)
+                .field(&s.field)
                 .ok_or_else(|| ReadModelError::UnknownField {
                     resource: resource.name,
-                    field: name.to_owned(),
+                    field: s.field.clone(),
                 })?
-                .column
-        }
-    };
+                .column,
+        );
+    }
+    if columns.is_empty() {
+        columns.push(resource.key_column);
+    }
     let (filter, mut params) = exact_where(resource, predicates)?;
     let key_clause = format!("{} = ?", resource.key_column);
     let filter = if filter.is_empty() {
@@ -399,16 +407,23 @@ pub fn cursor_sort_value(
     } else {
         format!("{filter} AND {key_clause}")
     };
-    let sql = format!(
-        "SELECT {} FROM {}{filter}",
-        super::compiler::operand(column),
-        resource.table,
-    );
+    let select = columns
+        .iter()
+        .map(|c| super::compiler::operand(c))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!("SELECT {select} FROM {}{filter}", resource.table);
     params.push(Value::Int(key));
     let mut stmt = conn.prepare_cached(&sql)?;
     let mut rows = stmt.query(rusqlite::params_from_iter(params.iter()))?;
     match rows.next()? {
-        Some(r) => Ok(Some(Value::from_sql(r.get_ref(0)?, column)?)),
+        Some(r) => {
+            let mut out = Vec::with_capacity(columns.len());
+            for (i, c) in columns.iter().enumerate() {
+                out.push(Value::from_sql(r.get_ref(i)?, c)?);
+            }
+            Ok(Some(out))
+        }
         None => Ok(None),
     }
 }
@@ -438,8 +453,8 @@ pub fn merge_key_pages(
         row_order(
             resource,
             spec,
-            (&a.sort_value, a.key),
-            (&b.sort_value, b.key),
+            (&a.sort_values, a.key),
+            (&b.sort_values, b.key),
         )
     });
     // Replicated resources (definitions, resources) live on several shards:

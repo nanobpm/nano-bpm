@@ -34,7 +34,7 @@ pub use field::{
 };
 pub use read::{
     Page, QueryStats, RESIDUAL_BATCH, RESIDUAL_CHUNK, ReadOptions, RowBudget, count_matching,
-    count_matching_capped, count_matching_capped_steps, cursor_sort_value, explain,
+    count_matching_capped, count_matching_capped_steps, cursor_sort_values, explain,
     merge_key_pages, select_page, select_page_batched,
 };
 /// The SQL driver the layer speaks, re-exported so family code and tests in

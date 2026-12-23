@@ -619,7 +619,7 @@ pub(crate) mod layer {
                 };
                 let (key, sort_value) = position(&row, &sort);
                 Some(Cursor {
-                    sort_value,
+                    sort_values: vec![sort_value],
                     key: key as i64,
                 })
             }
@@ -666,7 +666,7 @@ pub(crate) mod layer {
             let want = limit - rows.len();
             let spec = QuerySpec {
                 predicates: predicates.clone(),
-                sort: sort.clone(),
+                sort: sort.clone().into_iter().collect(),
                 cursor: cursor.clone(),
                 direction: PageDirection::After,
                 limit: want,

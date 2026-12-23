@@ -998,7 +998,7 @@ mod tests {
         for (name, predicates, sort) in cases {
             let spec = QuerySpec {
                 predicates,
-                sort: sort.clone(),
+                sort: sort.clone().into_iter().collect(),
                 limit: 10,
                 ..QuerySpec::default()
             };
@@ -1134,7 +1134,7 @@ mod tests {
                         for dir in [PageDirection::After, PageDirection::Before] {
                             cursors.push(Some((
                                 Cursor {
-                                    sort_value: Value::Int(v),
+                                    sort_values: vec![Value::Int(v)],
                                     key: 5,
                                 },
                                 dir,
@@ -1144,7 +1144,7 @@ mod tests {
                     for cursor in &cursors {
                         let spec = QuerySpec {
                             predicates: predicates.clone(),
-                            sort: sort.clone(),
+                            sort: sort.clone().into_iter().collect(),
                             cursor: cursor.as_ref().map(|(c, _)| c.clone()),
                             direction: cursor.as_ref().map(|(_, d)| *d).unwrap_or_default(),
                             limit: 10,
@@ -1232,12 +1232,12 @@ mod tests {
                                 vec![Value::Int(INCIDENT_STATE_ACTIVE)],
                             ),
                         ],
-                        sort: Some(Sort {
+                        sort: vec![Sort {
                             field: field.into(),
                             descending: false,
-                        }),
+                        }],
                         cursor: Some(Cursor {
-                            sort_value: Value::Int(value),
+                            sort_values: vec![Value::Int(value)],
                             key,
                         }),
                         direction,
@@ -1314,16 +1314,16 @@ mod tests {
                     Op::Eq,
                     vec![Value::Int(101)],
                 )],
-                sort: Some(Sort {
+                sort: vec![Sort {
                     field: "elementInstanceKey".into(),
                     descending,
-                }),
+                }],
                 limit: 3,
                 ..QuerySpec::default()
             };
             let mut want = expected.clone();
             want.sort_by(|a, b| {
-                crate::query::compiler::row_order(&INCIDENTS, &base, (&a.0, a.1), (&b.0, b.1))
+                crate::query::compiler::row_order(&INCIDENTS, &base, (std::slice::from_ref(&a.0), a.1), (std::slice::from_ref(&b.0), b.1))
             });
             for direction in [PageDirection::After, PageDirection::Before] {
                 let mut seen: Vec<(Value, i64)> = Vec::new();
@@ -1337,7 +1337,7 @@ mod tests {
                     let (rows, _) = run_page(&s, &spec);
                     let Some(last) = rows.last() else { break };
                     cursor = Some(Cursor {
-                        sort_value: last.0.clone(),
+                        sort_values: vec![last.0.clone()],
                         key: last.1,
                     });
                     seen.extend(rows);
@@ -1400,12 +1400,12 @@ mod tests {
                                 Op::Eq,
                                 vec![Value::Int(value)],
                             )],
-                            sort: Some(Sort {
+                            sort: vec![Sort {
                                 field: sort.into(),
                                 descending,
-                            }),
+                            }],
                             cursor: Some(Cursor {
-                                sort_value: Value::Int(sort_value as i64),
+                                sort_values: vec![Value::Int(sort_value as i64)],
                                 key: key as i64,
                             }),
                             direction,
@@ -1471,10 +1471,10 @@ mod tests {
                         Op::Eq,
                         vec![Value::Int(101)],
                     )],
-                    sort: Some(Sort {
+                    sort: vec![Sort {
                         field: "elementInstanceKey".into(),
                         descending: false,
-                    }),
+                    }],
                     limit: 10,
                     ..QuerySpec::default()
                 };
@@ -1527,7 +1527,7 @@ mod tests {
                 sort: sort.map(|f| Sort {
                     field: f.into(),
                     descending: false,
-                }),
+                }).into_iter().collect(),
                 limit: 10,
                 ..QuerySpec::default()
             };
@@ -1582,10 +1582,10 @@ mod tests {
             for descending in [false, true] {
                 let spec = QuerySpec {
                     predicates: vec![scope.clone(), active.clone()],
-                    sort: Some(Sort {
+                    sort: vec![Sort {
                         field: "creationTime".into(),
                         descending,
-                    }),
+                    }],
                     limit: 1,
                     ..QuerySpec::default()
                 };
@@ -1732,7 +1732,7 @@ mod tests {
             for sort in &sorts {
                 let spec = QuerySpec {
                     predicates: predicates.clone(),
-                    sort: sort.clone(),
+                    sort: sort.clone().into_iter().collect(),
                     limit: 10,
                     ..QuerySpec::default()
                 };
@@ -1809,10 +1809,10 @@ mod tests {
                     Predicate::new("processInstanceKey", Op::Eq, vec![Value::Int(101)]),
                     Predicate::new("state", Op::Eq, vec![Value::Int(USER_TASK_STATE_CREATED)]),
                 ],
-                sort: Some(Sort {
+                sort: vec![Sort {
                     field: "creationDate".into(),
                     descending,
-                }),
+                }],
                 limit: 1,
                 ..QuerySpec::default()
             };
@@ -1953,7 +1953,7 @@ mod tests {
             for cursor in [
                 None,
                 Some(Cursor {
-                    sort_value: Value::Int(1),
+                    sort_values: vec![Value::Int(1)],
                     key: 1,
                 }),
             ] {

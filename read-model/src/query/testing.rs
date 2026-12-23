@@ -76,24 +76,25 @@ pub fn spec_matches<R>(
 }
 
 /// In-memory reference order: rows the `matcher` admits, sorted by
-/// `(sort_of, key_of)` in `spec`'s direction. Ignores the cursor.
+/// `(sort values, key_of)` in `spec`'s direction, where `sort_of(row, field)`
+/// reads one sort criterion's value. Ignores the cursor.
 pub fn reference_order<R>(
     resource: &ResourceDecl,
     rows: &[R],
     spec: &QuerySpec,
     key_of: impl Fn(&R) -> i64,
-    sort_of: impl Fn(&R) -> Value,
+    sort_of: impl Fn(&R, &str) -> Value,
     matcher: impl Fn(&R) -> bool,
-) -> Vec<(Value, i64)> {
-    let mut out: Vec<(Value, i64)> = rows
+) -> Vec<(Vec<Value>, i64)> {
+    let mut out: Vec<(Vec<Value>, i64)> = rows
         .iter()
         .filter(|r| matcher(r))
         .map(|r| {
             let k = key_of(r);
-            let s = if spec.sort.is_some() {
-                sort_of(r)
+            let s = if spec.sort.is_empty() {
+                vec![Value::Int(k)]
             } else {
-                Value::Int(k)
+                spec.sort.iter().map(|s| sort_of(r, &s.field)).collect()
             };
             (s, k)
         })
@@ -111,7 +112,7 @@ pub fn differential_walk<R>(
     spec: &QuerySpec,
     rows: &[R],
     key_of: impl Fn(&R) -> i64,
-    sort_of: impl Fn(&R) -> Value,
+    sort_of: impl Fn(&R, &str) -> Value,
     matcher: impl Fn(&R) -> bool,
     mut residual: impl FnMut(&Connection, i64, &[Predicate]) -> Result<bool, ReadModelError>,
 ) -> Result<(), String> {
@@ -129,7 +130,7 @@ pub fn differential_walk<R>(
         })
         .map_err(|e| format!("layer failed: {e}"))
     };
-    let keys = |xs: &[(Value, i64)]| xs.iter().map(|(_, k)| *k).collect::<Vec<_>>();
+    let keys = |xs: &[(Vec<Value>, i64)]| xs.iter().map(|(_, k)| *k).collect::<Vec<_>>();
 
     // Forwards.
     let mut cursor: Option<Cursor> = None;
@@ -272,10 +273,14 @@ pub fn shape_spec(
         .unwrap_or_default();
     QuerySpec {
         predicates,
-        sort: shape.sort.map(|field| Sort {
-            field: field.into(),
-            descending: shape.descending,
-        }),
+        sort: shape
+            .sort
+            .map(|field| Sort {
+                field: field.into(),
+                descending: shape.descending,
+            })
+            .into_iter()
+            .collect(),
         cursor: None,
         direction,
         limit: 10,

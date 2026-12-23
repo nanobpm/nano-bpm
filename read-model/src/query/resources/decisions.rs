@@ -1001,11 +1001,10 @@ mod tests {
                     for limit in [1, 4, 50] {
                         let spec = QuerySpec {
                             predicates: preds.clone(),
-                            sort: sort.clone(),
+                            sort: sort.clone().into_iter().collect(),
                             limit,
                             ..QuerySpec::default()
                         };
-                        let sort_field = sort.as_ref().map(|s| s.field.clone());
                         let outcome = store
                             .with_read_conn(|c| {
                                 Ok(differential_walk(
@@ -1014,11 +1013,7 @@ mod tests {
                                     &spec,
                                     rows,
                                     |r| r.key,
-                                    |r| {
-                                        sort_field
-                                            .as_deref()
-                                            .map_or(Value::Int(r.key), |f| value_of(r, f))
-                                    },
+                                    value_of,
                                     |r| spec_matches(res, r, preds, value_of),
                                     // `$like` is residual (ADR 0073): the
                                     // matcher decides it for the candidate.

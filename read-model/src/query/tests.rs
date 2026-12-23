@@ -211,7 +211,6 @@ fn values_for(op: Op, sample: &[Value], all: &[Vec<Value>]) -> Vec<Value> {
 
 fn check(store: &ReadStore, rows: &[Row], spec: &QuerySpec) {
     let by_key: BTreeMap<i64, Row> = rows.iter().map(|r| (r.key, r.clone())).collect();
-    let sort_field = spec.sort.as_ref().map(|s| s.field.clone());
     store
         .with_read_conn(|c| {
             differential_walk(
@@ -220,7 +219,7 @@ fn check(store: &ReadStore, rows: &[Row], spec: &QuerySpec) {
                 spec,
                 rows,
                 |r| r.key,
-                |r| value_of(r, sort_field.as_deref().unwrap_or("n")),
+                value_of,
                 |r| spec_matches(&QT, r, &spec.predicates, value_of),
                 |_: &Connection, k, preds| {
                     Ok(by_key
@@ -268,7 +267,7 @@ fn every_operator_matches_the_reference_across_sorts_and_pages() {
                     for limit in [1, 4, 25] {
                         let spec = QuerySpec {
                             predicates: vec![Predicate::new(field, op, values.clone())],
-                            sort: sort.clone(),
+                            sort: sort.clone().into_iter().collect(),
                             limit,
                             ..QuerySpec::default()
                         };
@@ -293,10 +292,10 @@ fn conjunctions_mixing_pushed_and_residual_predicates_match_the_reference() {
             Predicate::new("n_res", Op::Gte, vec![Value::Int(0)]),
             Predicate::new("tag", Op::IsNotNull, vec![]),
         ],
-        sort: Some(Sort {
+        sort: vec![Sort {
             field: "name".into(),
             descending: true,
-        }),
+        }],
         limit: 2,
         ..QuerySpec::default()
     };
@@ -361,10 +360,10 @@ fn stats_count_scanned_and_returned_rows_and_carry_the_plan() {
     setup(&store, &rows());
     let spec = QuerySpec {
         predicates: vec![Predicate::new("n", Op::Eq, vec![Value::Int(0)])],
-        sort: Some(Sort {
+        sort: vec![Sort {
             field: "n".into(),
             descending: false,
-        }),
+        }],
         limit: 2,
         ..QuerySpec::default()
     };
@@ -398,10 +397,10 @@ fn explain_harness_tells_index_use_from_table_scans() {
                     Op::Eq,
                     vec![Value::Text("t1".into())],
                 )],
-                sort: Some(Sort {
+                sort: vec![Sort {
                     field: "name".into(),
                     descending: false,
-                }),
+                }],
                 limit: 10,
                 ..QuerySpec::default()
             };
@@ -420,7 +419,7 @@ fn compiler_rejects_undeclared_unsortable_and_ill_typed_input() {
         sort: sort.map(|f| Sort {
             field: f.into(),
             descending: false,
-        }),
+        }).into_iter().collect(),
         limit: 1,
         ..QuerySpec::default()
     };
@@ -469,15 +468,15 @@ fn compiler_rejects_null_or_ill_typed_cursor_sort_values() {
         ("name", Value::Int(1)),
     ] {
         let spec = QuerySpec {
-            sort: Some(Sort {
+            sort: vec![Sort {
                 field: field.into(),
                 descending: false,
-            }),
+            }],
             limit: 1,
             ..QuerySpec::default()
         };
         let cur = Cursor {
-            sort_value: bad.clone(),
+            sort_values: vec![bad.clone()],
             key: 1,
         };
         for (c, s) in [
@@ -500,14 +499,14 @@ fn compiler_rejects_null_or_ill_typed_cursor_sort_values() {
         }
     }
     let good = Cursor {
-        sort_value: Value::Int(1),
+        sort_values: vec![Value::Int(1)],
         key: 1,
     };
     let spec = QuerySpec {
-        sort: Some(Sort {
+        sort: vec![Sort {
             field: "n".into(),
             descending: false,
-        }),
+        }],
         limit: 1,
         ..QuerySpec::default()
     };
@@ -518,12 +517,12 @@ fn compiler_rejects_null_or_ill_typed_cursor_sort_values() {
 fn compiled_keyset_sql_has_the_documented_shape() {
     let spec = QuerySpec {
         predicates: vec![Predicate::new("n", Op::Gt, vec![Value::Int(1)])],
-        sort: Some(Sort {
+        sort: vec![Sort {
             field: "name".into(),
             descending: true,
-        }),
+        }],
         cursor: Some(Cursor {
-            sort_value: Value::Text("m".into()),
+            sort_values: vec![Value::Text("m".into())],
             key: 7,
         }),
         limit: 10,
@@ -599,18 +598,18 @@ fn merged_shard_pages_equal_the_single_store_page() {
         for direction in [PageDirection::After, PageDirection::Before] {
             let mut spec = QuerySpec {
                 predicates: vec![Predicate::new("n", Op::Gte, vec![Value::Int(-1)])],
-                sort: sort.clone(),
+                sort: sort.clone().into_iter().collect(),
                 direction,
                 limit: 4,
                 ..QuerySpec::default()
             };
             if direction == PageDirection::Before {
                 spec.cursor = Some(Cursor {
-                    sort_value: if sort.is_some() {
+                    sort_values: vec![if sort.is_some() {
                         Value::Text(String::new())
                     } else {
                         Value::Int(i64::MAX)
-                    },
+                    }],
                     key: if sort.is_some() { i64::MIN } else { i64::MAX },
                 });
             }
@@ -714,10 +713,10 @@ fn descending_sorts_break_ties_by_ascending_key_across_pages() {
         ],
     );
     let spec = QuerySpec {
-        sort: Some(Sort {
+        sort: vec![Sort {
             field: "name".into(),
             descending: true,
-        }),
+        }],
         limit: 1,
         ..QuerySpec::default()
     };
@@ -745,7 +744,7 @@ fn keys_follow_unsigned_order_for_high_partition_keys() {
         }),
     ] {
         let spec = QuerySpec {
-            sort,
+            sort: sort.into_iter().collect(),
             limit: 1,
             ..QuerySpec::default()
         };
@@ -834,10 +833,10 @@ fn key_fields_sort_and_compare_unsigned() {
     setup(&store, &rows);
     for descending in [false, true] {
         let spec = QuerySpec {
-            sort: Some(Sort {
+            sort: vec![Sort {
                 field: "keyf".into(),
                 descending,
-            }),
+            }],
             limit: 1,
             ..QuerySpec::default()
         };
@@ -955,10 +954,10 @@ fn expression_fields_keep_their_meaning_under_filters_cursors_and_sorts() {
                 &store,
                 &rows,
                 &QuerySpec {
-                    sort: Some(Sort {
+                    sort: vec![Sort {
                         field: "nexpr".into(),
                         descending,
-                    }),
+                    }],
                     limit,
                     ..QuerySpec::default()
                 },
@@ -979,10 +978,10 @@ fn constant_expression_sorts_page_both_ways() {
                     &store,
                     &rows,
                     &QuerySpec {
-                        sort: Some(Sort {
+                        sort: vec![Sort {
                             field: field.into(),
                             descending,
-                        }),
+                        }],
                         limit,
                         ..QuerySpec::default()
                     },
@@ -1010,7 +1009,7 @@ fn differential_walk_handles_a_single_row_both_ways() {
                 &spec,
                 &rows,
                 |r| r.key,
-                |r| value_of(r, "n"),
+                value_of,
                 |_| true,
                 |_: &Connection, _, _| Ok(true),
             ))
@@ -1059,9 +1058,9 @@ fn deep_cursor_pages_seek_the_ordering_index() {
             sort: sort.map(|f| Sort {
                 field: f.into(),
                 descending: false,
-            }),
+            }).into_iter().collect(),
             cursor: Some(Cursor {
-                sort_value: Value::Text("x".into()),
+                sort_values: vec![Value::Text("x".into())],
                 key,
             }),
             direction,
@@ -1107,12 +1106,12 @@ fn large_filters_paginate_within_the_variable_limit() {
         for key in [5, -5] {
             let spec = QuerySpec {
                 predicates: vec![Predicate::new("name", Op::In, values.clone())],
-                sort: Some(Sort {
+                sort: vec![Sort {
                     field: "name".into(),
                     descending,
-                }),
+                }],
                 cursor: Some(Cursor {
-                    sort_value: Value::Text("ab".into()),
+                    sort_values: vec![Value::Text("ab".into())],
                     key,
                 }),
                 limit: 10,
@@ -1165,12 +1164,12 @@ fn tie_arms_do_not_sort_the_whole_tie_range() {
             (i64::MIN + n - 10, PageDirection::Before),
         ] {
             let spec = QuerySpec {
-                sort: Some(Sort {
+                sort: vec![Sort {
                     field: sort.into(),
                     descending: false,
-                }),
+                }],
                 cursor: Some(Cursor {
-                    sort_value: Value::Int(7),
+                    sort_values: vec![Value::Int(7)],
                     key,
                 }),
                 direction,

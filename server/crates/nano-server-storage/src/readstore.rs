@@ -2224,7 +2224,7 @@ mod tests {
         let model = ReadModel::from_shards(vec![(0, shard.clone())]);
         let spec = q::QuerySpec {
             predicates: Vec::new(),
-            sort: None,
+            sort: Vec::new(),
             cursor: None,
             direction: q::PageDirection::After,
             limit: 10,
@@ -2316,7 +2316,7 @@ mod tests {
         };
         let cursor = |v: Value| {
             Some(Cursor {
-                sort_value: v,
+                sort_values: vec![v],
                 key: 1,
             })
         };
@@ -2326,20 +2326,20 @@ mod tests {
                 ..base.clone()
             },
             QuerySpec {
-                sort: sort("nope"),
+                sort: sort("nope").into_iter().collect(),
                 ..base.clone()
             },
             QuerySpec {
-                sort: sort("type"),
+                sort: sort("type").into_iter().collect(),
                 ..base.clone()
             },
             QuerySpec {
-                sort: sort("jobKey"),
+                sort: sort("jobKey").into_iter().collect(),
                 cursor: cursor(Value::Text("x".into())),
                 ..base.clone()
             },
             QuerySpec {
-                sort: sort("jobKey"),
+                sort: sort("jobKey").into_iter().collect(),
                 cursor: cursor(Value::Null),
                 ..base.clone()
             },

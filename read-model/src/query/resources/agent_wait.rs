@@ -491,7 +491,6 @@ mod tests {
     }
 
     fn walk(store: &ReadStore, rows: &[Row], spec: &QuerySpec) {
-        let sort_field = spec.sort.as_ref().map(|s| s.field.clone());
         let preds = spec.predicates.clone();
         let res = store
             .with_read_conn(|c| {
@@ -501,11 +500,7 @@ mod tests {
                     spec,
                     rows,
                     |r| r.key,
-                    |r| {
-                        sort_field
-                            .as_deref()
-                            .map_or(Value::Int(r.key), |f| value_of(r, f))
-                    },
+                    value_of,
                     |r| spec_matches(&AGENT_INSTANCES, r, &preds, value_of),
                     |_: &Connection, _, _| Ok(true),
                 ))
@@ -524,7 +519,7 @@ mod tests {
                     &store,
                     &rows,
                     &QuerySpec {
-                        sort: sort.clone(),
+                        sort: sort.clone().into_iter().collect(),
                         limit,
                         ..QuerySpec::default()
                     },
@@ -535,7 +530,7 @@ mod tests {
                         &rows,
                         &QuerySpec {
                             predicates: vec![p],
-                            sort: sort.clone(),
+                            sort: sort.clone().into_iter().collect(),
                             limit,
                             ..QuerySpec::default()
                         },
@@ -573,7 +568,7 @@ mod tests {
             })
             .collect();
         specs.extend(sorts().into_iter().map(|sort| QuerySpec {
-            sort,
+            sort: sort.into_iter().collect(),
             limit: 10,
             ..QuerySpec::default()
         }));
