@@ -747,3 +747,35 @@ fn page_scan_behind_a_sparse_filter_fails_closed_on_the_step_budget() {
         })
         .unwrap();
 }
+
+/// An existing store opened by a build without the #3880 job indexes (the
+/// closed-state seek and the descending-sort twins) gains them on reopen, and
+/// the reopened store serves a closed-state search from them.
+#[test]
+fn reopening_an_older_store_adds_the_job_seek_indexes() {
+    let new: Vec<&str> = INDEXES
+        .iter()
+        .map(|i| i.name)
+        .filter(|n| n.ends_with("_desc") || *n == "qx_jobs_closed_state")
+        .collect();
+    assert_eq!(new.len(), 7, "{new:?}");
+    let (store, dir) = super::super::tests::reopen_without_indexes("3880", &new);
+    store
+        .with_read_conn(|c| {
+            let spec = QuerySpec {
+                predicates: vec![Predicate {
+                    field: "state".to_owned(),
+                    op: crate::query::Op::Eq,
+                    values: vec![Value::Int(CLOSED_STATES[0])],
+                }],
+                limit: 10,
+                ..Default::default()
+            };
+            let plan = explain_spec(c, &JOBS, &spec)?;
+            assert!(plan_uses_index(&plan, "qx_jobs_closed_state"), "{plan:?}");
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
