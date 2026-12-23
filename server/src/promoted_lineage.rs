@@ -290,21 +290,32 @@ fn abort_staging_locked(_guard: &MarkerGuard, root: &Path) -> std::io::Result<()
 /// retry after a retirement whose rename/unlink landed but whose sync failed
 /// re-runs the durability barrier before acknowledging (#3703 review).
 #[cfg(test)]
-pub(crate) fn retire_partition(root: &Path, p: u64) -> std::io::Result<()> {
-    retire_partition_locked(&marker_lock(), root, p)
+pub(crate) fn retire_partition(root: &Path, p: u64, me: u64) -> std::io::Result<()> {
+    retire_partition_locked(&marker_lock(), root, p, me)
 }
 
 /// [`retire_partition`] under a marker lock the caller already holds, so
-/// it can keep the lock across the register move that follows.
+/// it can keep the lock across the register move that follows. A marker
+/// naming another node than `me` is refused untouched (#3703 review): boot
+/// must still find it and refuse to start, never silently run as an observer.
 pub(crate) fn retire_partition_locked(
     _guard: &MarkerGuard,
     root: &Path,
     p: u64,
+    me: u64,
 ) -> std::io::Result<()> {
     let dir = raft_dir(root);
     let Some(mut marker) = read_marker(root).map_err(std::io::Error::other)? else {
         return sync_dir_if_present(&dir);
     };
+    if marker.node != me {
+        return Err(std::io::Error::other(format!(
+            "the observer promotion marker {} names node {} but this is node {me}; \
+             refusing to modify another node's lineage",
+            marker_path(root).display(),
+            marker.node
+        )));
+    }
     if marker.epoch_of(p).is_none() {
         return sync_dir_if_present(&dir);
     }
@@ -371,6 +382,15 @@ pub(crate) fn recover_at_boot_locked(
             raft_dir(root).display()
         );
     }
+    // A process-only restart after the marker rename but before its
+    // directory sync would otherwise trust a rename a later power loss can
+    // undo (#3703 review): make it durable before resuming writes.
+    sync_dir(&raft_dir(root)).map_err(|e| {
+        format!(
+            "cannot make the observer promotion marker {} durable: {e}",
+            marker_path(root).display()
+        )
+    })?;
     if let Some(m) = &marker {
         if m.node != me {
             return Err(format!(
@@ -565,17 +585,28 @@ mod tests {
     fn retiring_a_partition_drops_it_from_the_marker_and_the_last_one_removes_it() {
         let root = tempfile::tempdir().expect("tempdir");
         std::fs::create_dir_all(raft_dir(root.path())).expect("mkdir");
-        retire_partition(root.path(), 0).expect("no marker is a no-op");
+        retire_partition(root.path(), 0, 3).expect("no marker is a no-op");
         commit_marker(root.path(), &marker(3)).expect("commit");
-        retire_partition(root.path(), 5).expect("unmarked is a no-op");
+        retire_partition(root.path(), 5, 3).expect("unmarked is a no-op");
         assert_eq!(read_marker(root.path()), Ok(Some(marker(3))));
-        retire_partition(root.path(), 0).expect("retire 0");
+        retire_partition(root.path(), 0, 3).expect("retire 0");
         let left = read_marker(root.path()).expect("read").expect("marker");
         assert_eq!(left.epoch_of(0), None);
         assert_eq!(left.epoch_of(1), Some(7));
-        retire_partition(root.path(), 1).expect("retire 1");
+        retire_partition(root.path(), 1, 3).expect("retire 1");
         assert_eq!(read_marker(root.path()), Ok(None));
         assert_eq!(recover_at_boot(root.path(), 3, 2), Ok(None));
+    }
+
+    #[test]
+    fn retiring_from_another_nodes_marker_is_refused_and_leaves_it_untouched() {
+        let root = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(raft_dir(root.path())).expect("mkdir");
+        commit_marker(root.path(), &marker(3)).expect("commit");
+        assert!(retire_partition(root.path(), 0, 4).is_err());
+        assert!(retire_partition(root.path(), 1, 4).is_err());
+        assert_eq!(read_marker(root.path()), Ok(Some(marker(3))));
+        assert!(recover_at_boot(root.path(), 4, 2).is_err());
     }
 
     #[test]
@@ -595,7 +626,7 @@ mod tests {
             let handles: Vec<_> = (0..7)
                 .map(|p| {
                     let path = path.clone();
-                    std::thread::spawn(move || retire_partition(&path, p).expect("retire"))
+                    std::thread::spawn(move || retire_partition(&path, p, 3).expect("retire"))
                 })
                 .collect();
             for h in handles {
@@ -611,12 +642,12 @@ mod tests {
     fn a_retirement_retry_after_the_entry_is_gone_still_succeeds_and_tolerates_no_raft_dir() {
         let root = tempfile::tempdir().expect("tempdir");
         // Never-created raft directory: nothing to sync, no error.
-        retire_partition(root.path(), 0).expect("no raft dir");
+        retire_partition(root.path(), 0, 3).expect("no raft dir");
         std::fs::create_dir_all(raft_dir(root.path())).expect("mkdir");
         commit_marker(root.path(), &marker(3)).expect("commit");
-        retire_partition(root.path(), 0).expect("retire");
+        retire_partition(root.path(), 0, 3).expect("retire");
         // A retry (the earlier sync may have failed) re-runs the barrier.
-        retire_partition(root.path(), 0).expect("retry");
+        retire_partition(root.path(), 0, 3).expect("retry");
         assert_eq!(
             read_marker(root.path())
                 .expect("read")
@@ -656,13 +687,13 @@ mod tests {
         assert!(member_dir(root.path(), 0).join("log").exists());
         assert!(member_dir(root.path(), 1).join("log").exists());
         assert!(!staging_path(root.path()).exists());
-        retire_partition(root.path(), 0).expect("retire 0");
+        retire_partition(root.path(), 0, 3).expect("retire 0");
         assert!(
             begin_staging(root.path(), &[0, 1]).is_err(),
             "partly retired"
         );
         assert!(member_dir(root.path(), 1).join("log").exists());
-        retire_partition(root.path(), 1).expect("retire 1");
+        retire_partition(root.path(), 1, 3).expect("retire 1");
         begin_staging(root.path(), &[0, 1]).expect("staging after full retirement");
         assert!(!member_dir(root.path(), 0).exists());
     }

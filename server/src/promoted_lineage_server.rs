@@ -282,7 +282,8 @@ impl ServerImpl {
             };
             if would_win
                 && let Some(root) = self.observer_promotion_root()
-                && let Err(e) = promoted_lineage::retire_partition_locked(marker_guard, &root, p)
+                && let Err(e) =
+                    promoted_lineage::retire_partition_locked(marker_guard, &root, p, me)
             {
                 tracing::error!(
                     "observer promotion: node {me} cannot retire partition {p} from its \
