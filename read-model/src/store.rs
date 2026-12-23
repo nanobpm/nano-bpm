@@ -249,7 +249,7 @@ const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = 355980731761584621;
+const SCHEMA_FINGERPRINT: i64 = -8864279756468249255;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -944,6 +944,11 @@ CREATE INDEX idx_user_tasks_instance ON user_tasks(instance_key);
 -- these indexes (a renumbered code would turn them back into table scans).
 CREATE INDEX idx_jobs_open ON jobs(instance_key) WHERE state IN (0, 1);
 CREATE INDEX idx_jobs_cold_instance ON jobs_cold(instance_key);
+-- The archival candidates (#3979): COMPLETED / CANCELED (codes 4, 5) by end
+-- time, so `COLD_JOB_CANDIDATES_SQL` seeks the cutoff instead of scanning
+-- every retained terminal job. The expression must match that query's.
+CREATE INDEX idx_jobs_archivable ON jobs(COALESCE(end_ms, last_update_ms, created_at_ms, 0))
+    WHERE state IN (4, 5);
 CREATE INDEX idx_user_tasks_open ON user_tasks(instance_key) WHERE state = 0;
 CREATE INDEX idx_decision_instances_instance ON decision_instances(instance_key);
 -- Decision-instance deletion (#2478): the by-evaluation lookup, the
@@ -8765,6 +8770,9 @@ impl ReadStore {
         if batch == 0 {
             return Ok(0);
         }
+        // Main-connection writers serialize through `write_lock` before
+        // `conn` (#2921 review), so they never contend with the pruner.
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let cutoff = i64::try_from(cutoff_ms).unwrap_or(i64::MAX);
@@ -11548,14 +11556,19 @@ fn reconcile_mapped_element_ids(
         if logged(job.instance_key, job.key) {
             continue;
         }
-        tx.cexecute(
-            "UPDATE jobs SET element_id = ?2, process_definition_id = COALESCE((SELECT p.process_definition_id FROM process_instances p \
-                 WHERE p.key = jobs.instance_key), process_definition_id), \
-             process_definition_key = COALESCE((SELECT p.process_definition_key FROM process_instances p \
-                 WHERE p.key = jobs.instance_key), process_definition_key) \
-             WHERE key = ?1 AND element_id != ?2",
-            params![job.key as i64, job.element_id.as_str()],
-        )?;
+        // Hot or cold (#3979): an archived job is re-pointed like a hot one.
+        for table in JOB_ROW_TABLES {
+            tx.cexecute(
+                &format!(
+                    "UPDATE {table} SET element_id = ?2, process_definition_id = COALESCE((SELECT p.process_definition_id FROM process_instances p \
+                     WHERE p.key = {table}.instance_key), process_definition_id), \
+                 process_definition_key = COALESCE((SELECT p.process_definition_key FROM process_instances p \
+                     WHERE p.key = {table}.instance_key), process_definition_key) \
+                 WHERE key = ?1 AND element_id != ?2"
+                ),
+                params![job.key as i64, job.element_id.as_str()],
+            )?;
+        }
     }
     for task in state.user_tasks.values() {
         if logged(task.instance_key, task.key) {
@@ -11861,9 +11874,10 @@ fn known_migrated_rows(
 }
 
 /// The dependent tables a migration re-homes, with their key column.
-const MIGRATED_ROW_TABLES: [(&str, &str); 4] = [
+const MIGRATED_ROW_TABLES: [(&str, &str); 5] = [
     ("element_instances", "element_instance_key"),
     ("jobs", "key"),
+    ("jobs_cold", "key"),
     ("user_tasks", "key"),
     ("incidents", "key"),
 ];
@@ -11940,7 +11954,7 @@ fn rehome_rows_by_provenance(
     let job_canceled = job_state_code(JobState::Canceled);
     let task_created = user_task_state_code(UserTaskState::Created);
     let incident_active = incident_state_code(IncidentState::Active);
-    let tables: [(&str, &str, String, bool, LiveInState<'_>); 4] = [
+    let tables: [(&str, &str, String, bool, LiveInState<'_>); 5] = [
         (
             "element_instances",
             "element_instance_key",
@@ -11955,6 +11969,9 @@ fn rehome_rows_by_provenance(
             false,
             &job_live,
         ),
+        // An archived job (#3979) is terminal: never live, re-homed only
+        // by the log, exactly like its hot twin that went terminal.
+        ("jobs_cold", "key", "0".to_string(), false, &job_live),
         (
             "user_tasks",
             "key",
@@ -13166,6 +13183,9 @@ fn job_event_is_stale(
     Ok(last.is_some_and(|l| position as i64 <= l))
 }
 
+/// The tables a job row can live in (#3979): hot, then cold.
+use crate::query::resources::jobs::JOB_TABLES as JOB_ROW_TABLES;
+
 /// Whether `job_key` was moved to `jobs_cold` (#3979).
 fn job_is_cold(conn: &Connection, job_key: Key) -> rusqlite::Result<bool> {
     conn.prepare_cached("SELECT 1 FROM jobs_cold WHERE key = ?1")?
@@ -13183,10 +13203,11 @@ pub const COLD_JOB_BATCH: usize = 1_000;
 
 /// The jobs [`ReadStore::archive_cold_jobs`] may move (`?1` = cutoff,
 /// `?2` = batch): COMPLETED / CANCELED only (a FAILED or ERRORED job can
-/// still return to `Created`), ended at or before the cutoff. The redundant
-/// `CLOSED_WHERE` term lets SQLite read the closed-jobs partial index.
-const COLD_JOB_CANDIDATES_SQL: &str = "SELECT key FROM jobs \
-     WHERE state IN (2, 3, 4, 5) AND state IN (4, 5) \
+/// still return to `Created`), ended at or before the cutoff. Reads the
+/// `idx_jobs_archivable` partial expression index, so the batch bounds the
+/// rows examined, not only the rows moved.
+pub(crate) const COLD_JOB_CANDIDATES_SQL: &str = "SELECT key FROM jobs \
+     WHERE state IN (4, 5) \
      AND COALESCE(end_ms, last_update_ms, created_at_ms, 0) <= ?1 LIMIT ?2";
 
 /// Moves at most `batch` cold jobs (see [`COLD_JOB_CANDIDATES_SQL`]) from
@@ -16180,7 +16201,7 @@ fn project_event(
                 // applier likewise remaps only *active* element instances — the
                 // ids in `instance.active`.)
                 // Cold jobs (#3979) are remapped like hot ones.
-                for table in ["jobs", "jobs_cold"] {
+                for table in JOB_ROW_TABLES {
                     tx.cexecute(
                         &format!(
                             "UPDATE {table} SET element_id = ?3 \
@@ -16263,7 +16284,7 @@ fn project_event(
                     ],
                 )?;
                 // Cold jobs (#3979) are remapped like hot ones.
-                for table in ["jobs", "jobs_cold"] {
+                for table in JOB_ROW_TABLES {
                     tx.cexecute(
                         &format!(
                             "UPDATE {table} SET element_id = ?2, process_definition_id = ?3, \
@@ -18387,6 +18408,7 @@ pub(crate) mod writability_tests {
             let conn = rusqlite::Connection::open(&path).unwrap();
             conn.execute_batch(
                 "DROP INDEX IF EXISTS qx_jobs_last_update;
+                 DROP INDEX IF EXISTS idx_jobs_archivable;
                  ALTER TABLE jobs DROP COLUMN last_event_identity_ms;
                  ALTER TABLE jobs DROP COLUMN last_update_ms;
                  UPDATE meta SET v = 11 WHERE k = 'schema_version';",
@@ -20696,6 +20718,61 @@ mod definition_xml_tests {
             .unwrap();
         assert_eq!(job.process_definition_id, "pb");
         assert_eq!(job.element_id, "t2");
+    }
+
+    /// #3979 review: a follower that archived a completed job to `jobs_cold`
+    /// and then learns a migration only through the snapshot re-homes the
+    /// archived row exactly like one still in `jobs`.
+    #[test]
+    fn snapshot_only_migration_rehomes_an_archived_job_like_a_hot_one() {
+        use nanobpmn_engine_core::{Command, Engine, Event};
+        let mut engine = Engine::new();
+        let mut events: Vec<Event> = Vec::new();
+        for (id, t) in [("pa", "t"), ("pb", "t2")] {
+            run_cmd(
+                &mut engine,
+                &mut events,
+                Command::DeployProcess(ids_definition(id, t, "u")),
+            );
+        }
+        run_cmd(&mut engine, &mut events, Command::create_instance("pa"));
+        let inst = *engine.state().instances.keys().next().unwrap();
+        complete_live_job(&mut engine, &mut events);
+        let seen = events.len();
+        let b = def_key_of(&engine, "pb");
+        run_cmd(
+            &mut engine,
+            &mut events,
+            Command::migrate_instance(inst, b, mapping(&[("t", "t2"), ("u", "u")])),
+        );
+        let follow = |archive: bool| {
+            let follower = ReadStore::open(None).unwrap();
+            let refs: Vec<&Event> = events[..seen].iter().collect();
+            follower.export(&refs).unwrap();
+            if archive {
+                assert!(follower.archive_cold_jobs(u64::MAX, 100).unwrap() > 0);
+            }
+            follower
+                .reconcile_from_engine_state(engine.state())
+                .unwrap();
+            let mut jobs: Vec<_> = follower
+                .jobs()
+                .into_iter()
+                .map(|j| {
+                    (
+                        j.key,
+                        j.element_id,
+                        j.process_definition_id,
+                        j.process_definition_key,
+                    )
+                })
+                .collect();
+            jobs.sort();
+            jobs
+        };
+        let hot = follow(false);
+        assert!(hot.iter().any(|j| j.2 == "pb"), "control re-homes: {hot:?}");
+        assert_eq!(follow(true), hot);
     }
 
     /// #3391 review: an EXPLICITLY mapped completed job (`t → t`) is moved to

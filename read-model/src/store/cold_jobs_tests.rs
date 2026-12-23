@@ -216,7 +216,8 @@ fn a_pre_cold_store_upgrades_and_archives() {
         );
         assert!(cold_indexes.iter().any(|n| n == "idx_jobs_cold_instance"));
         conn.execute_batch(
-            "DROP TABLE jobs_cold; UPDATE meta SET v = 49 WHERE k = 'schema_version';",
+            "DROP TABLE jobs_cold; DROP INDEX idx_jobs_archivable; \
+             UPDATE meta SET v = 49 WHERE k = 'schema_version';",
         )
         .unwrap();
     }
@@ -241,6 +242,15 @@ fn a_pre_cold_store_upgrades_and_archives() {
             indexes as usize,
             crate::query::resources::jobs::INDEXES.len()
         );
+        let archivable: bool = conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'index' \
+                 AND name = 'idx_jobs_archivable')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(archivable, "the upgrade installs the archival index");
     }
     assert_eq!(count(&store, "jobs"), 2);
     assert_eq!(store.archive_cold_jobs(10, 10).unwrap(), 1);
@@ -285,4 +295,55 @@ fn the_archive_record_lists_cold_jobs_as_jobs() {
         .collect();
     keys.sort_unstable();
     assert_eq!(keys, [1, 2]);
+}
+
+/// #3979 review: archival seeks the `idx_jobs_archivable` partial expression
+/// index, so the batch bounds the rows examined, not only the rows moved.
+#[test]
+fn archival_candidates_seek_the_archivable_index() {
+    let store = ReadStore::open(None).unwrap();
+    let conn = store.conn.lock().unwrap();
+    let mut stmt = conn
+        .prepare(&format!(
+            "EXPLAIN QUERY PLAN {}",
+            super::COLD_JOB_CANDIDATES_SQL
+        ))
+        .unwrap();
+    let plan: Vec<String> = stmt
+        .query_map(params![0_i64, 10_i64], |r| r.get::<_, String>(3))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(
+        plan.iter()
+            .any(|d| d.contains("SEARCH") && d.contains("idx_jobs_archivable")),
+        "{plan:?}"
+    );
+}
+
+/// #3979 review: a rejected job command recorded after its job moved to
+/// `jobs_cold` still inherits the job's element instance, as it did while
+/// the job was hot.
+#[test]
+fn audit_owner_enrichment_reads_archived_jobs() {
+    let store = ReadStore::open(None).unwrap();
+    insert(&store, 1, 100, JobState::Completed, Some(10));
+    assert_eq!(store.archive_cold_jobs(1_000, 100).unwrap(), 1);
+    let conn = store.conn.lock().unwrap();
+    conn.execute(
+        "INSERT INTO audit_logs (key, operation_type, entity_type, category, result, \
+         actor_type, tenant_id, timestamp_ms, job_key) \
+         VALUES (9, 'UPDATE', 'JOB', 'OPERATOR', 'FAIL', 'USER', '<default>', 0, 1)",
+        [],
+    )
+    .unwrap();
+    super::audit::backfill_all_fail_entries(&conn).unwrap();
+    let (pi, ei): (Option<i64>, Option<i64>) = conn
+        .query_row(
+            "SELECT process_instance_key, element_instance_key FROM audit_logs WHERE key = 9",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((pi, ei), (Some(100), Some(101)));
 }
