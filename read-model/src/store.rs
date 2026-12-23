@@ -38,7 +38,10 @@ mod cold_jobs_tests;
 mod export_window;
 mod open_waits;
 pub use audit::AuditLogRow;
-pub use open_waits::{OpenWait, OpenWaitKinds, OpenWaitQuery, merge_open_wait_pages};
+pub use open_waits::{
+    OPEN_WAITS_COUNT_CAP, OPEN_WAITS_ROW_BUDGET, OpenWait, OpenWaitKinds, OpenWaitQuery,
+    merge_open_wait_pages,
+};
 
 /// Monotonic read-model schema version, recorded in `meta(schema_version)`.
 ///
@@ -46,7 +49,7 @@ pub use open_waits::{OpenWait, OpenWaitKinds, OpenWaitQuery, merge_open_wait_pag
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 51;
+const SCHEMA_VERSION: i64 = 52;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -249,7 +252,7 @@ const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = -7612861182679757244;
+const SCHEMA_FINGERPRINT: i64 = 3788001408373707960;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -803,6 +806,12 @@ CREATE TABLE sequence_flows_taken (
     instance_key      INTEGER NOT NULL,
     source_element_id TEXT NOT NULL,
     target_element_id TEXT NOT NULL,
+    -- The BPMN process id the instance ran under when it took the flow
+    -- (#2704), so a read is authorized by the flow's own process, as
+    -- Camunda's `PROCESS_DEFINITION_ID` column is. '' = unknown (a row
+    -- projected before the column, or replayed across a later migration):
+    -- only a caller who may read every process sees it.
+    process_definition_id TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (instance_key, source_element_id, target_element_id)
 );
 -- Sequence flows an instance took, by BPMN flow id (#3241): projected from a
@@ -812,6 +821,8 @@ CREATE TABLE sequence_flows_taken (
 CREATE TABLE sequence_flow_ids_taken (
     instance_key INTEGER NOT NULL,
     flow_id      TEXT NOT NULL,
+    -- Originating process id (#2704), as on `sequence_flows_taken`.
+    process_definition_id TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (instance_key, flow_id)
 );
 CREATE TABLE forms (
@@ -1423,6 +1434,16 @@ const TERMINAL_ARCHIVE_DEP_TABLES: [&str; 7] = [
     "sequence_flows_taken",
     "sequence_flow_ids_taken",
 ];
+
+/// One taken sequence flow (#2704): `flow` (a BPMN flow id, or a legacy
+/// `(source, target)` pair) and the process id the instance ran under when it
+/// took it — `''` when unknown, which only a caller who may read every
+/// process may see.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TakenFlow<F> {
+    pub flow: F,
+    pub process_definition_id: String,
+}
 
 /// Opaque resume point of the archived-correlation orphan GC scan (#2291),
 /// returned in [`CorrelationGcPage::next`].
@@ -2923,18 +2944,19 @@ fn rebuild_schema_preserving_retractions(
                 params![key, xml],
             )?;
         }
-        for (instance_key, source, target) in &flows {
+        for (instance_key, source, target, origin) in &flows {
             conn.execute(
                 "INSERT OR IGNORE INTO sequence_flows_taken \
-                 (instance_key, source_element_id, target_element_id) VALUES (?1, ?2, ?3)",
-                params![instance_key, source, target],
+                 (instance_key, source_element_id, target_element_id, process_definition_id) \
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![instance_key, source, target, origin],
             )?;
         }
-        for (instance_key, flow_id) in &flow_ids {
+        for (instance_key, flow_id, origin) in &flow_ids {
             conn.execute(
-                "INSERT OR IGNORE INTO sequence_flow_ids_taken (instance_key, flow_id) \
-                 VALUES (?1, ?2)",
-                params![instance_key, flow_id],
+                "INSERT OR IGNORE INTO sequence_flow_ids_taken \
+                 (instance_key, flow_id, process_definition_id) VALUES (?1, ?2, ?3)",
+                params![instance_key, flow_id, origin],
             )?;
         }
         for key in &tombstones {
@@ -3008,21 +3030,53 @@ fn instance_filter(instance: Option<Key>) -> &'static str {
 }
 
 /// Every taken-flow row on `conn` (#3206), read so a reseed can carry them.
-fn taken_sequence_flows(conn: &Connection) -> rusqlite::Result<Vec<(i64, String, String)>> {
-    let mut stmt = conn.prepare(
-        "SELECT instance_key, source_element_id, target_element_id FROM sequence_flows_taken",
-    )?;
-    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+/// A carried row is `(instance, source, target, origin)`; a table from
+/// before the origin column (#2704) carries it as unknown (`''`).
+fn taken_sequence_flows(conn: &Connection) -> rusqlite::Result<Vec<(i64, String, String, String)>> {
+    let origin = if column_exists(conn, "sequence_flows_taken", "process_definition_id")? {
+        "process_definition_id"
+    } else {
+        "''"
+    };
+    let mut stmt = conn.prepare(&format!(
+        "SELECT instance_key, source_element_id, target_element_id, {origin} \
+         FROM sequence_flows_taken"
+    ))?;
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
     rows.collect()
 }
 
 /// Every taken flow-id row on `conn` (#3241), read so a reseed can carry them.
-fn taken_sequence_flow_ids(conn: &Connection) -> rusqlite::Result<Vec<(i64, String)>> {
-    let mut stmt = conn.prepare("SELECT instance_key, flow_id FROM sequence_flow_ids_taken")?;
-    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+/// A carried row is `(instance, flow id, origin)`; a table from before the
+/// origin column (#2704) carries it as unknown (`''`).
+fn taken_sequence_flow_ids(conn: &Connection) -> rusqlite::Result<Vec<(i64, String, String)>> {
+    let origin = if column_exists(conn, "sequence_flow_ids_taken", "process_definition_id")? {
+        "process_definition_id"
+    } else {
+        "''"
+    };
+    let mut stmt = conn.prepare(&format!(
+        "SELECT instance_key, flow_id, {origin} FROM sequence_flow_ids_taken"
+    ))?;
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
     rows.collect()
 }
 
+/// Where a projected `SequenceFlowTaken` takes its originating process id
+/// from (#2704).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FlowOrigin {
+    /// The instance's process id as it stands now: correct for the live
+    /// projection, which runs in journal order, and for a replayed flow its
+    /// instance is not migrated after.
+    Current,
+    /// The process id a preceding event in the replayed journal names
+    /// (its `ProcessInstanceCreated` or latest `ProcessInstanceMigrated`).
+    Known(String),
+    /// Unknown (`''`): a replayed flow a later migration of its instance
+    /// follows, with no preceding event naming its process.
+    Unknown,
+}
 /// Projects one `SequenceFlowTaken` (#3206, #3241): the single canonical
 /// write shared by the live projection, the below-floor restore and the
 /// upgrade backfill. A flow with an id is recorded by id; a legacy event
@@ -3033,13 +3087,19 @@ fn project_taken_flow(
     from: &str,
     to: &str,
     flow_id: Option<&str>,
+    origin: FlowOrigin,
 ) -> rusqlite::Result<()> {
-    project_taken_flow_into(conn, "main", instance_key, from, to, flow_id)
+    project_taken_flow_into(conn, "main", instance_key, from, to, flow_id, origin)
 }
 
 /// [`project_taken_flow`] into the database attached as `schema` (`main`,
 /// or `terminal_archive` for the upgrade backfill of an archive-only
 /// instance). `schema` is always one of those two literals.
+///
+/// The row is stamped with the process the instance ran under when it first
+/// took the flow (#2704), and a stamp is never changed once known: a
+/// re-projection (a replay, or the same flow taken again after a migration)
+/// only fills an unknown (`''`) stamp.
 fn project_taken_flow_into(
     conn: &Connection,
     schema: &str,
@@ -3047,24 +3107,95 @@ fn project_taken_flow_into(
     from: &str,
     to: &str,
     flow_id: Option<&str>,
+    origin: FlowOrigin,
 ) -> rusqlite::Result<()> {
+    let origin: String = match origin {
+        FlowOrigin::Unknown => String::new(),
+        FlowOrigin::Known(id) => id,
+        FlowOrigin::Current => conn
+            .cquery_row(
+                &format!(
+                    "SELECT process_definition_id FROM {schema}.process_instances WHERE key = ?1"
+                ),
+                params![instance_key as i64],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .unwrap_or_default(),
+    };
+    const MERGE: &str = "process_definition_id = CASE \
+         WHEN process_definition_id = '' THEN excluded.process_definition_id \
+         ELSE process_definition_id END";
     match flow_id {
         Some(id) => conn.cexecute(
             &format!(
-                "INSERT OR IGNORE INTO {schema}.sequence_flow_ids_taken (instance_key, flow_id) \
-                 VALUES (?1, ?2)"
+                "INSERT INTO {schema}.sequence_flow_ids_taken \
+                 (instance_key, flow_id, process_definition_id) VALUES (?1, ?2, ?3) \
+                 ON CONFLICT(instance_key, flow_id) DO UPDATE SET {MERGE}"
             ),
-            params![instance_key as i64, id],
+            params![instance_key as i64, id, origin],
         )?,
         None => conn.cexecute(
             &format!(
-                "INSERT OR IGNORE INTO {schema}.sequence_flows_taken \
-                 (instance_key, source_element_id, target_element_id) VALUES (?1, ?2, ?3)"
+                "INSERT INTO {schema}.sequence_flows_taken \
+                 (instance_key, source_element_id, target_element_id, process_definition_id) \
+                 VALUES (?1, ?2, ?3, ?4) \
+                 ON CONFLICT(instance_key, source_element_id, target_element_id) \
+                 DO UPDATE SET {MERGE}"
             ),
-            params![instance_key as i64, from, to],
+            params![instance_key as i64, from, to, origin],
         )?,
     };
     Ok(())
+}
+
+/// The origin of each replayed `SequenceFlowTaken` in `events` (#2704),
+/// tracked chronologically: the process a preceding `ProcessInstanceCreated`
+/// or `ProcessInstanceMigrated` of the same instance in `events` names; with
+/// none, the instance's current process unless a later migration of it
+/// follows, which makes it unknown. `events` is a journal suffix, and the
+/// journal is compacted from the front, so every migration that follows a
+/// replayed flow is itself in `events`.
+fn replayed_flow_origins(events: &[&Event]) -> Vec<FlowOrigin> {
+    let mut last_migration: std::collections::HashMap<Key, usize> =
+        std::collections::HashMap::new();
+    for (i, event) in events.iter().enumerate() {
+        if let Event::ProcessInstanceMigrated { instance_key, .. } = event {
+            last_migration.insert(*instance_key, i);
+        }
+    }
+    let mut process: std::collections::HashMap<Key, &str> = std::collections::HashMap::new();
+    let mut origins = Vec::with_capacity(events.len());
+    for (i, event) in events.iter().enumerate() {
+        let origin = match event {
+            Event::ProcessInstanceCreated {
+                instance_key,
+                process_id,
+                ..
+            } => {
+                process.insert(*instance_key, process_id.as_str());
+                FlowOrigin::Current
+            }
+            Event::ProcessInstanceMigrated {
+                instance_key,
+                target_process_id,
+                ..
+            } => {
+                process.insert(*instance_key, target_process_id.as_str());
+                FlowOrigin::Current
+            }
+            Event::SequenceFlowTaken { instance_key, .. } => match process.get(instance_key) {
+                Some(id) => FlowOrigin::Known((*id).to_string()),
+                None if last_migration.get(instance_key).is_some_and(|&m| m > i) => {
+                    FlowOrigin::Unknown
+                }
+                None => FlowOrigin::Current,
+            },
+            _ => FlowOrigin::Current,
+        };
+        origins.push(origin);
+    }
+    origins
 }
 
 /// Every persisted deletion tombstone on `conn` (#2278), read so a schema
@@ -3137,6 +3268,17 @@ fn table_exists(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
         params![table],
+        |_| Ok(()),
+    )
+    .optional()
+    .map(|r| r.is_some())
+}
+
+/// Whether `table` on `conn` has a column named `column`.
+fn column_exists(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2",
+        params![table, column],
         |_| Ok(()),
     )
     .optional()
@@ -6934,8 +7076,10 @@ impl ReadStore {
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute_batch("BEGIN IMMEDIATE")?;
+        let events: Vec<&Event> = events.into_iter().collect();
+        let origins = replayed_flow_origins(&events);
         let body = (|| -> rusqlite::Result<()> {
-            for event in events {
+            for (event, origin) in events.iter().zip(origins) {
                 if let Event::SequenceFlowTaken {
                     instance_key,
                     from,
@@ -6943,7 +7087,7 @@ impl ReadStore {
                     flow_id,
                 } = event
                 {
-                    project_taken_flow(&conn, *instance_key, from, to, flow_id.as_deref())?;
+                    project_taken_flow(&conn, *instance_key, from, to, flow_id.as_deref(), origin)?;
                 }
             }
             Ok(())
@@ -7007,9 +7151,11 @@ impl ReadStore {
         archived: bool,
         events: impl IntoIterator<Item = &'a Event>,
     ) -> rusqlite::Result<()> {
+        let events: Vec<&Event> = events.into_iter().collect();
+        let origins = replayed_flow_origins(&events);
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let body = (|| -> rusqlite::Result<()> {
-            for event in events {
+            for (event, origin) in events.iter().zip(origins) {
                 let Event::SequenceFlowTaken {
                     instance_key,
                     from,
@@ -7026,7 +7172,7 @@ impl ReadStore {
                     |r| r.get(0),
                 )?;
                 if live {
-                    project_taken_flow(conn, *instance_key, from, to, flow_id.as_deref())?;
+                    project_taken_flow(conn, *instance_key, from, to, flow_id.as_deref(), origin)?;
                     continue;
                 }
                 if !archived {
@@ -7047,6 +7193,7 @@ impl ReadStore {
                         from,
                         to,
                         flow_id.as_deref(),
+                        origin,
                     )?;
                 }
             }
@@ -9123,35 +9270,63 @@ impl ReadStore {
     }
 
     /// The BPMN ids of the sequence flows instance `instance_key` took (#3241),
-    /// in id order.
-    pub fn sequence_flow_ids_taken(&self, instance_key: Key) -> Vec<String> {
+    /// in id order, each with the process id it was taken under (#2704;
+    /// `''` when unknown).
+    pub fn sequence_flow_ids_taken(&self, instance_key: Key) -> Vec<TakenFlow<String>> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn
             .prepare(
-                "SELECT flow_id FROM sequence_flow_ids_taken \
+                "SELECT flow_id, process_definition_id FROM sequence_flow_ids_taken \
                  WHERE instance_key = ?1 ORDER BY flow_id",
             )
             .or_corrupt("prepare sequence_flow_ids_taken");
         let rows = stmt
-            .query_map(params![instance_key as i64], |r| r.get::<_, String>(0))
+            .query_map(params![instance_key as i64], |r| {
+                Ok(TakenFlow {
+                    flow: r.get::<_, String>(0)?,
+                    process_definition_id: r.get::<_, String>(1)?,
+                })
+            })
             .or_corrupt("query sequence_flow_ids_taken");
         rows.map(|r| r.or_corrupt("decode row")).collect()
+    }
+
+    /// Test view of [`Self::sequence_flow_ids_taken`] without the origins.
+    #[cfg(test)]
+    pub(crate) fn flow_ids_plain(&self, instance_key: Key) -> Vec<String> {
+        self.sequence_flow_ids_taken(instance_key)
+            .into_iter()
+            .map(|t| t.flow)
+            .collect()
+    }
+
+    /// Test view of [`Self::sequence_flows_taken`] without the origins.
+    #[cfg(test)]
+    pub(crate) fn flow_pairs_plain(&self, instance_key: Key) -> Vec<(String, String)> {
+        self.sequence_flows_taken(instance_key)
+            .into_iter()
+            .map(|t| t.flow)
+            .collect()
     }
 
     /// The distinct `(source, target)` element-id pairs of the sequence flows
     /// instance `instance_key` took by a legacy event without a flow id
     /// (#3206), in `(source, target)` order.
-    pub fn sequence_flows_taken(&self, instance_key: Key) -> Vec<(String, String)> {
+    pub fn sequence_flows_taken(&self, instance_key: Key) -> Vec<TakenFlow<(String, String)>> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn
             .prepare(
-                "SELECT source_element_id, target_element_id FROM sequence_flows_taken \
+                "SELECT source_element_id, target_element_id, process_definition_id \
+                 FROM sequence_flows_taken \
                  WHERE instance_key = ?1 ORDER BY source_element_id, target_element_id",
             )
             .or_corrupt("prepare sequence_flows_taken");
         let rows = stmt
             .query_map(params![instance_key as i64], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                Ok(TakenFlow {
+                    flow: (r.get::<_, String>(0)?, r.get::<_, String>(1)?),
+                    process_definition_id: r.get::<_, String>(2)?,
+                })
             })
             .or_corrupt("query sequence_flows_taken");
         rows.map(|r| r.or_corrupt("decode row")).collect()
@@ -15867,7 +16042,14 @@ fn project_event(
             flow_id,
         } => {
             // `getProcessInstanceSequenceFlows` (#3206): the distinct flows taken.
-            project_taken_flow(tx, *instance_key, from, to, flow_id.as_deref())?;
+            project_taken_flow(
+                tx,
+                *instance_key,
+                from,
+                to,
+                flow_id.as_deref(),
+                FlowOrigin::Current,
+            )?;
         }
         Event::IncidentResolved {
             incident_key,
@@ -18938,10 +19120,10 @@ mod definition_xml_tests {
         store.restore_surviving_sequence_flows([&a, &b]).unwrap();
         store.restore_surviving_sequence_flows([&a]).unwrap();
         assert_eq!(
-            store.sequence_flows_taken(1),
+            store.flow_pairs_plain(1),
             vec![("start".to_string(), "end".to_string())]
         );
-        assert_eq!(store.sequence_flows_taken(2).len(), 1);
+        assert_eq!(store.flow_pairs_plain(2).len(), 1);
     }
 
     /// #2278: every deploy-record kind (`Event::is_deployment`) that arrives
@@ -29815,6 +29997,165 @@ mod element_instance_tests {
         assert_eq!(inst.version, 3);
     }
 
+    /// #2704 (R9048): a taken flow is stamped with the process the instance
+    /// ran under when it took it, and a migration changes no stamp, not even
+    /// on the flows still waiting at a join (the accepted Camunda difference,
+    /// #4207). A flow taken after the migration is stamped with the target; a
+    /// flow taken again after the migration keeps its first, known stamp.
+    #[test]
+    fn migration_keeps_every_flow_origin() {
+        let store = ReadStore::open(None).unwrap();
+        let target = ProcessBuilder::new("p2")
+            .start_event("s2")
+            .parallel_gateway("join2")
+            .end_event("e2")
+            .connect("s2", "join2")
+            .connect("join2", "e2")
+            .build()
+            .unwrap();
+        let flow = |from: &str, to: &str, id: Option<&str>| Event::SequenceFlowTaken {
+            instance_key: INST,
+            from: from.to_string(),
+            to: to.to_string(),
+            flow_id: id.map(str::to_string),
+        };
+        store
+            .export(&[
+                &deploy(),
+                &created(),
+                &Event::ProcessDeployed {
+                    deployment_key: 2,
+                    process_definition_key: 600,
+                    version: 1,
+                    process: target,
+                },
+                &flow("s", "fork", Some("f_start")),
+                // A token parked at `join`, by id and by a legacy pair.
+                &flow("a", "join", Some("f_a")),
+                &Event::ParallelJoinTokenArrived {
+                    instance_key: INST,
+                    element_id: "join".to_string(),
+                    scope: Some(0),
+                    flow: Some(nanobpmn_engine_core::IncomingFlow {
+                        from: "a".to_string(),
+                        ordinal: 0,
+                    }),
+                },
+                &flow("b", "join", None),
+            ])
+            .unwrap();
+        let origins = |store: &ReadStore| -> Vec<(String, String)> {
+            let mut v: Vec<(String, String)> = store
+                .sequence_flow_ids_taken(INST)
+                .into_iter()
+                .map(|t| (t.flow, t.process_definition_id))
+                .chain(store.sequence_flows_taken(INST).into_iter().map(|t| {
+                    (
+                        format!("{}->{}", t.flow.0, t.flow.1),
+                        t.process_definition_id,
+                    )
+                }))
+                .collect();
+            v.sort();
+            v
+        };
+        let pair = |f: &str, p: &str| (f.to_string(), p.to_string());
+        let before = vec![pair("b->join", "p"), pair("f_a", "p"), pair("f_start", "p")];
+        assert_eq!(origins(&store), before);
+        store
+            .export(&[&Event::ProcessInstanceMigrated {
+                instance_key: INST,
+                target_process_id: "p2".to_string(),
+                target_process_definition_key: 600,
+                element_mappings: vec![("join".to_string(), "join2".to_string())],
+                migrated_flow_scopes: vec![],
+                subscriptions: vec![],
+                child_instances: vec![],
+                join_scoped: true,
+                compensation_subscriptions: vec![],
+                compensation_migrated: true,
+            }])
+            .unwrap();
+        assert_eq!(origins(&store), before, "a migration changes no stamp");
+        // Retaking a flow (by id and by legacy pair) keeps its known stamp;
+        // a new flow is stamped with the target.
+        store
+            .export(&[
+                &flow("a", "join", Some("f_a")),
+                &flow("b", "join", None),
+                &flow("join2", "e2", Some("f_after")),
+            ])
+            .unwrap();
+        let mut after = before.clone();
+        after.push(pair("f_after", "p2"));
+        after.sort();
+        assert_eq!(origins(&store), after);
+    }
+
+    /// #2704: a replayed flow takes the process a preceding creation or
+    /// migration of its instance in the replayed tail names; with none, it is
+    /// unknown (`''`) when a later migration follows it, else the current
+    /// process. A re-projection never changes a known stamp.
+    #[test]
+    fn replayed_flow_origins_are_tracked_chronologically() {
+        let store = ReadStore::open(None).unwrap();
+        store.export(&[&deploy(), &created()]).unwrap();
+        let flow = |id: &str| Event::SequenceFlowTaken {
+            instance_key: INST,
+            from: "x".to_string(),
+            to: "y".to_string(),
+            flow_id: Some(id.to_string()),
+        };
+        let migrated = |to: &str| Event::ProcessInstanceMigrated {
+            instance_key: INST,
+            target_process_id: to.to_string(),
+            target_process_definition_key: DEF_KEY,
+            element_mappings: vec![],
+            migrated_flow_scopes: vec![],
+            subscriptions: vec![],
+            child_instances: vec![],
+            join_scoped: true,
+            compensation_subscriptions: vec![],
+            compensation_migrated: true,
+        };
+        let stamps = |store: &ReadStore| -> Vec<(String, String)> {
+            store
+                .sequence_flow_ids_taken(INST)
+                .into_iter()
+                .map(|t| (t.flow, t.process_definition_id))
+                .collect()
+        };
+        let pair = |f: &str, p: &str| (f.to_string(), p.to_string());
+        // No preceding identity: before a migration -> unknown. After the
+        // tail's migration to `q` -> `q`, even though the projected instance
+        // row still names `p` (an unexported tail, #2704 review).
+        let (unknown, after) = (flow("unknown"), flow("after"));
+        let to_q = migrated("q");
+        store
+            .restore_surviving_sequence_flows([&unknown, &to_q, &after])
+            .unwrap();
+        assert_eq!(
+            stamps(&store),
+            vec![pair("after", "q"), pair("unknown", "")]
+        );
+        // A flow after the instance's creation in the tail is known even
+        // when a later migration follows it.
+        let known = flow("known");
+        let to_r = migrated("r");
+        store
+            .restore_surviving_sequence_flows([&created(), &known, &to_r])
+            .unwrap();
+        assert!(stamps(&store).contains(&pair("known", "p")));
+        // A re-projection keeps the known stamps.
+        store
+            .restore_surviving_sequence_flows([&after, &to_r, &known])
+            .unwrap();
+        assert_eq!(
+            stamps(&store),
+            vec![pair("after", "q"), pair("known", "p"), pair("unknown", "")]
+        );
+    }
+
     /// The migration a correlation-definition test applies after consuming.
     fn migrate_to(target_key: u64) -> Vec<Event> {
         let target = ProcessBuilder::new("p2")
@@ -36502,6 +36843,42 @@ mod history_deletion_tests {
             .sum()
     }
 
+    /// #2704: a v51 store (taken-flow tables without the originating process
+    /// id) gains the column on open. Its rows are kept with an unknown origin.
+    #[test]
+    fn a_v51_store_gains_the_taken_flow_origin_columns() {
+        let path = crate::writability_tests::scratch_db();
+        drop(ReadStore::open(Some(&path)).expect("fresh store"));
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "ALTER TABLE sequence_flows_taken DROP COLUMN process_definition_id;
+                 ALTER TABLE sequence_flow_ids_taken DROP COLUMN process_definition_id;
+                 INSERT INTO sequence_flows_taken VALUES (1, 'a', 'b');
+                 INSERT INTO sequence_flow_ids_taken VALUES (1, 'f1');
+                 UPDATE meta SET v = 7 WHERE k = 'exported_position';
+                 UPDATE meta SET v = 51 WHERE k = 'schema_version';",
+            )
+            .unwrap();
+        }
+        let store = ReadStore::open(Some(&path)).expect("migration on open");
+        assert_eq!(store.exported_position(), 7, "cursor preserved");
+        assert_eq!(
+            store.sequence_flows_taken(1),
+            vec![crate::TakenFlow {
+                flow: ("a".to_string(), "b".to_string()),
+                process_definition_id: String::new(),
+            }]
+        );
+        assert_eq!(
+            store.sequence_flow_ids_taken(1),
+            vec![crate::TakenFlow {
+                flow: "f1".to_string(),
+                process_definition_id: String::new(),
+            }]
+        );
+    }
+
     /// #3206: `SequenceFlowTaken` projects the distinct `(source, target)`
     /// flows an instance took; a loop or a replay of the same flow keeps one
     /// row, and other instances' flows stay separate.
@@ -36523,17 +36900,17 @@ mod history_deletion_tests {
             ])
             .unwrap();
         assert_eq!(
-            store.sequence_flows_taken(1),
+            store.flow_pairs_plain(1),
             vec![
                 ("start".to_string(), "task".to_string()),
                 ("task".to_string(), "end".to_string()),
             ]
         );
         assert_eq!(
-            store.sequence_flows_taken(2),
+            store.flow_pairs_plain(2),
             vec![("start".to_string(), "other".to_string())]
         );
-        assert!(store.sequence_flows_taken(3).is_empty());
+        assert!(store.flow_pairs_plain(3).is_empty());
     }
 
     /// #3241: a flow carrying its BPMN id is projected by id, so two flows
@@ -36557,11 +36934,11 @@ mod history_deletion_tests {
             ])
             .unwrap();
         assert_eq!(
-            store.sequence_flow_ids_taken(1),
+            store.flow_ids_plain(1),
             vec!["lower".to_string(), "upper".to_string()]
         );
         assert_eq!(
-            store.sequence_flows_taken(1),
+            store.flow_pairs_plain(1),
             vec![("s".to_string(), "fork".to_string())]
         );
     }
@@ -36609,13 +36986,13 @@ mod history_deletion_tests {
             flow(9, Some("f1")),
         ];
         assert!(store.backfill_sequence_flows(journal.iter()).unwrap());
-        assert_eq!(store.sequence_flow_ids_taken(5), vec!["f1".to_string()]);
+        assert_eq!(store.flow_ids_plain(5), vec!["f1".to_string()]);
         assert_eq!(
-            store.sequence_flows_taken(5),
+            store.flow_pairs_plain(5),
             vec![("s".to_string(), "e".to_string())]
         );
-        assert!(store.sequence_flow_ids_taken(6).is_empty());
-        assert!(store.sequence_flow_ids_taken(9).is_empty());
+        assert!(store.flow_ids_plain(6).is_empty());
+        assert!(store.flow_ids_plain(9).is_empty());
         assert!(!store.backfill_sequence_flows(journal.iter()).unwrap());
         drop(store);
         cleanup(&path);
@@ -36665,9 +37042,9 @@ mod history_deletion_tests {
         assert!(store.backfill_sequence_flows(journal.iter()).unwrap());
         // Reprojection stand-in: wipe, then recover from the archive only.
         store.reset().unwrap();
-        assert!(store.sequence_flow_ids_taken(5).is_empty());
+        assert!(store.flow_ids_plain(5).is_empty());
         store.replay_terminal_archive().unwrap();
-        assert_eq!(store.sequence_flow_ids_taken(5), vec!["f1".to_string()]);
+        assert_eq!(store.flow_ids_plain(5), vec!["f1".to_string()]);
         drop(store);
         cleanup(&path);
         cleanup(&archive);
@@ -36706,7 +37083,7 @@ mod history_deletion_tests {
             flow_id: Some("f1".to_string()),
         }];
         assert!(store.backfill_sequence_flows(journal.iter()).unwrap());
-        assert_eq!(store.sequence_flow_ids_taken(5), vec!["f1".to_string()]);
+        assert_eq!(store.flow_ids_plain(5), vec!["f1".to_string()]);
         drop(store);
         cleanup(&path);
     }
@@ -36767,8 +37144,8 @@ mod history_deletion_tests {
         assert!(store.backfill_sequence_flows(journal.iter()).unwrap());
         store.reset().unwrap();
         store.replay_terminal_archive().unwrap();
-        assert_eq!(store.sequence_flow_ids_taken(5), vec!["f1".to_string()]);
-        assert!(store.sequence_flow_ids_taken(6).is_empty());
+        assert_eq!(store.flow_ids_plain(5), vec!["f1".to_string()]);
+        assert!(store.flow_ids_plain(6).is_empty());
         drop(store);
         cleanup(&path);
         cleanup(&archive);
@@ -36785,7 +37162,7 @@ mod history_deletion_tests {
             flow_id: Some("f".to_string()),
         };
         assert!(!store.backfill_sequence_flows([&e]).unwrap());
-        assert!(store.sequence_flow_ids_taken(1).is_empty());
+        assert!(store.flow_ids_plain(1).is_empty());
     }
 
     /// #3206 review: the per-instance wait readers select only that
@@ -36859,13 +37236,13 @@ mod history_deletion_tests {
             .unwrap();
         store.reset_for_reseed().unwrap();
         assert_eq!(
-            store.sequence_flows_taken(7),
+            store.flow_pairs_plain(7),
             vec![("start".to_string(), "task".to_string())]
         );
-        assert_eq!(store.sequence_flow_ids_taken(7), vec!["f_end".to_string()]);
+        assert_eq!(store.flow_ids_plain(7), vec!["f_end".to_string()]);
         store.reset().unwrap();
-        assert!(store.sequence_flows_taken(7).is_empty());
-        assert!(store.sequence_flow_ids_taken(7).is_empty());
+        assert!(store.flow_pairs_plain(7).is_empty());
+        assert!(store.flow_ids_plain(7).is_empty());
     }
 
     /// #3206 review: taken-flow history of a completed instance survives a
@@ -36893,12 +37270,13 @@ mod history_deletion_tests {
             )
             .unwrap();
             conn.execute(
-                "INSERT INTO sequence_flows_taken VALUES (78, 'start', 'end')",
+                "INSERT INTO sequence_flows_taken \
+                 (instance_key, source_element_id, target_element_id) VALUES (78, 'start', 'end')",
                 [],
             )
             .unwrap();
             conn.execute(
-                "INSERT INTO sequence_flow_ids_taken VALUES (78, 'f_end')",
+                "INSERT INTO sequence_flow_ids_taken (instance_key, flow_id) VALUES (78, 'f_end')",
                 [],
             )
             .unwrap();
@@ -36911,13 +37289,13 @@ mod history_deletion_tests {
         let store = ReadStore::open(Some(&path)).unwrap();
         let archive = store.archive_path.clone();
         store.reset().unwrap();
-        assert!(store.sequence_flows_taken(78).is_empty());
+        assert!(store.flow_pairs_plain(78).is_empty());
         store.replay_terminal_archive().unwrap();
         assert_eq!(
-            store.sequence_flows_taken(78),
+            store.flow_pairs_plain(78),
             vec![("start".to_string(), "end".to_string())]
         );
-        assert_eq!(store.sequence_flow_ids_taken(78), vec!["f_end".to_string()]);
+        assert_eq!(store.flow_ids_plain(78), vec!["f_end".to_string()]);
         drop(store);
         cleanup(&path);
         if let Some(a) = archive {
@@ -40027,10 +40405,10 @@ mod open_wait_rows_tests {
         let store = fixture();
         for scoped in [false, true] {
             let jobs = plan(&store, &open_jobs_sql(scoped), scoped);
-            // Either open-rows partial index serves it (#3756 added the
-            // wait-order one, `qx_jobs_open_wait_order`).
+            // Any open-rows partial index serves it (`idx_jobs_open`, or a
+            // query-layer `qx_jobs_open_*` one, all `WHERE state IN (0, 1)`).
             assert!(
-                jobs.contains("idx_jobs_open") || jobs.contains("qx_jobs_open_wait_order"),
+                jobs.contains("idx_jobs_open") || jobs.contains("qx_jobs_open_"),
                 "jobs plan: {jobs}"
             );
             // A scan of the (open-rows-only) partial index is fine; a bare

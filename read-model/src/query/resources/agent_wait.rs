@@ -148,10 +148,11 @@ const fn admit(filter: Option<&'static str>, sort: &'static str, descending: boo
 /// ones every `INDEXES` entry already serves: both date sorts descending,
 /// and each date sort in both directions under a `$eq` on a low-cardinality
 /// filter (`status`, `agentDefinitionKey`, `tenantId`), where one filter
-/// value can match most rows. Each is served by an index below with no temp
-/// sort; the plan guard in `resources/mod.rs` pins it. Shapes on
-/// high-cardinality filters (process instance, root, definition) match few
-/// rows and stay in the guard's ratchet.
+/// value can match most rows, and on the process instance, root instance and
+/// process definition filters (#3993), where one long-running agent loop or
+/// one definition can still own an unbounded share of the rows. Each is
+/// served by an index below with no temp sort; the plan guard in
+/// `resources/mod.rs` pins it, and no agent-instance shape is ratcheted.
 pub const ADMITTED_SHAPES: &[QueryShape] = &[
     admit(None, "creationDate", true),
     admit(None, "lastUpdatedDate", true),
@@ -167,7 +168,36 @@ pub const ADMITTED_SHAPES: &[QueryShape] = &[
     admit(Some("tenantId"), "creationDate", true),
     admit(Some("tenantId"), "lastUpdatedDate", false),
     admit(Some("tenantId"), "lastUpdatedDate", true),
+    admit(Some("processInstanceKey"), "creationDate", false),
+    admit(Some("processInstanceKey"), "creationDate", true),
+    admit(Some("processInstanceKey"), "lastUpdatedDate", false),
+    admit(Some("processInstanceKey"), "lastUpdatedDate", true),
+    admit(Some("rootProcessInstanceKey"), "creationDate", false),
+    admit(Some("rootProcessInstanceKey"), "creationDate", true),
+    admit(Some("rootProcessInstanceKey"), "lastUpdatedDate", false),
+    admit(Some("rootProcessInstanceKey"), "lastUpdatedDate", true),
+    admit(Some("processDefinitionKey"), "creationDate", false),
+    admit(Some("processDefinitionKey"), "creationDate", true),
+    admit(Some("processDefinitionKey"), "lastUpdatedDate", false),
+    admit(Some("processDefinitionKey"), "lastUpdatedDate", true),
+    admit(Some("processDefinitionId"), "creationDate", false),
+    admit(Some("processDefinitionId"), "creationDate", true),
+    admit(Some("processDefinitionId"), "lastUpdatedDate", false),
+    admit(Some("processDefinitionId"), "lastUpdatedDate", true),
 ];
+
+/// A wait-states source index (#3835): the `lead` columns, then the page
+/// order `(element_instance_key, (key < 0), key)` of `ReadStore::open_waits_page`.
+macro_rules! wait_index {
+    ($name:literal, $table:literal, $key:literal, $where:expr; $($lead:literal),*) => {
+        IndexDecl {
+            name: $name,
+            table: $table,
+            columns: &[$($lead,)* "element_instance_key", concat!("(", $key, " < 0)"), $key],
+            where_clause: $where,
+        }
+    };
+}
 
 /// Indexes the family's fields need; applied idempotently at store open.
 pub const INDEXES: &[IndexDecl] = &[
@@ -229,30 +259,69 @@ pub const INDEXES: &[IndexDecl] = &[
         "last_updated_date_ms"
     ),
     agent_desc_index!("qx_agent_instances_tenant_updated_desc", "tenant_id"; "last_updated_date_ms"),
-    IndexDecl {
-        name: "qx_jobs_open_wait_order",
-        table: "jobs",
-        columns: &["element_instance_key", "key"],
-        where_clause: Some("state IN (0, 1)"),
-    },
-    IndexDecl {
-        name: "qx_user_tasks_open_wait_order",
-        table: "user_tasks",
-        columns: &["element_instance_key", "key"],
-        where_clause: Some("state = 0"),
-    },
-    IndexDecl {
-        name: "qx_message_subscriptions_wait_order",
-        table: "message_subscriptions",
-        columns: &["element_instance_key", "subscription_key"],
-        where_clause: None,
-    },
-    IndexDecl {
-        name: "qx_event_waits_wait_order",
-        table: "event_waits",
-        columns: &["element_instance_key", "wait_key"],
-        where_clause: None,
-    },
+    // The instance and definition filters × date sorts (#3993).
+    agent_index!(
+        "qx_agent_instances_process_instance_created",
+        "process_instance_key",
+        "creation_date_ms"
+    ),
+    agent_desc_index!("qx_agent_instances_process_instance_created_desc", "process_instance_key"; "creation_date_ms"),
+    agent_index!(
+        "qx_agent_instances_process_instance_updated",
+        "process_instance_key",
+        "last_updated_date_ms"
+    ),
+    agent_desc_index!("qx_agent_instances_process_instance_updated_desc", "process_instance_key"; "last_updated_date_ms"),
+    agent_index!(
+        "qx_agent_instances_root_created",
+        "root_process_instance_key",
+        "creation_date_ms"
+    ),
+    agent_desc_index!("qx_agent_instances_root_created_desc", "root_process_instance_key"; "creation_date_ms"),
+    agent_index!(
+        "qx_agent_instances_root_updated",
+        "root_process_instance_key",
+        "last_updated_date_ms"
+    ),
+    agent_desc_index!("qx_agent_instances_root_updated_desc", "root_process_instance_key"; "last_updated_date_ms"),
+    agent_index!(
+        "qx_agent_instances_process_definition_created",
+        "process_definition_key",
+        "creation_date_ms"
+    ),
+    agent_desc_index!("qx_agent_instances_process_definition_created_desc", "process_definition_key"; "creation_date_ms"),
+    agent_index!(
+        "qx_agent_instances_process_definition_updated",
+        "process_definition_key",
+        "last_updated_date_ms"
+    ),
+    agent_desc_index!("qx_agent_instances_process_definition_updated_desc", "process_definition_key"; "last_updated_date_ms"),
+    agent_index!(
+        "qx_agent_instances_process_definition_id_created",
+        "process_definition_id",
+        "creation_date_ms"
+    ),
+    agent_desc_index!("qx_agent_instances_process_definition_id_created_desc", "process_definition_id"; "creation_date_ms"),
+    agent_index!(
+        "qx_agent_instances_process_definition_id_updated",
+        "process_definition_id",
+        "last_updated_date_ms"
+    ),
+    agent_desc_index!("qx_agent_instances_process_definition_id_updated_desc", "process_definition_id"; "last_updated_date_ms"),
+    // The wait-states keyset reader (#3756, #3835): each source's OPEN
+    // rows in the full page order `(element_instance_key, (key < 0), key)`
+    // (the unsigned key order, so no part of the order is a temp sort),
+    // unscoped and `instance_key`-prefixed for instance-scoped pages, and
+    // `wait_type`-prefixed for the timer / signal / conditional waits so a
+    // one-type search seeks its own rows instead of skipping the others.
+    wait_index!("qx_jobs_open_wait_order", "jobs", "key", Some("state IN (0, 1)"); ),
+    wait_index!("qx_jobs_open_instance_wait_order", "jobs", "key", Some("state IN (0, 1)"); "instance_key"),
+    wait_index!("qx_user_tasks_open_wait_order", "user_tasks", "key", Some("state = 0"); ),
+    wait_index!("qx_user_tasks_open_instance_wait_order", "user_tasks", "key", Some("state = 0"); "instance_key"),
+    wait_index!("qx_message_subscriptions_wait_order", "message_subscriptions", "subscription_key", None; ),
+    wait_index!("qx_message_subscriptions_instance_wait_order", "message_subscriptions", "subscription_key", None; "instance_key"),
+    wait_index!("qx_event_waits_wait_order", "event_waits", "wait_key", None; "wait_type"),
+    wait_index!("qx_event_waits_instance_wait_order", "event_waits", "wait_key", None; "instance_key", "wait_type"),
 ];
 
 /// This family's resources with an explicitly declared admitted filter ×
@@ -262,11 +331,7 @@ pub const ADMITTED: &[(&str, &[crate::query::testing::QueryShape])] =
 
 /// This family's entries of the plan-guard ratchet (#3887); see
 /// [`Family::unbounded_ratchet`](super::Family::unbounded_ratchet).
-pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[(
-    "agent_instances",
-    16,
-    "https://github.com/nanobpm/nano-bpm/issues/3993",
-)];
+pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[];
 
 /// This family's entries of the cost-scaling allow-list (#3982); see
 /// [`Family::cost_gaps`](super::Family::cost_gaps).
@@ -550,8 +615,52 @@ mod tests {
                     )
             })
             .collect();
-        assert_eq!(new.len(), 14, "{new:?}");
+        assert_eq!(new.len(), 30, "{new:?}");
         let (store, dir) = super::super::tests::reopen_without_indexes("3887", &new);
+        drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A store built before #3835 (wait-order indexes without the
+    /// `(key < 0)` component, no instance- or type-prefixed ones) gains the
+    /// declared shapes on reopen: missing indexes are created, and a
+    /// same-named index of the old shape is rebuilt (indexes apply at every
+    /// open; no schema version bump).
+    #[test]
+    fn reopening_a_pre_3835_store_rebuilds_the_wait_order_indexes() {
+        let new = [
+            "qx_jobs_open_instance_wait_order",
+            "qx_user_tasks_open_instance_wait_order",
+            "qx_message_subscriptions_instance_wait_order",
+            "qx_event_waits_instance_wait_order",
+        ];
+        let (store, dir) = super::super::tests::reopen_without_indexes("3835", &new);
+        drop(store);
+        let path = dir.join("rm.sqlite");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "DROP INDEX qx_event_waits_wait_order; \
+                 CREATE INDEX qx_event_waits_wait_order ON event_waits(element_instance_key, wait_key); \
+                 DROP INDEX qx_jobs_open_wait_order; \
+                 CREATE INDEX qx_jobs_open_wait_order ON jobs(element_instance_key, key) WHERE state IN (0, 1);",
+            )
+            .unwrap();
+        }
+        let store = ReadStore::open(Some(&path)).unwrap();
+        store
+            .with_read_conn(|c| {
+                for decl in INDEXES.iter().filter(|i| i.name.contains("wait_order")) {
+                    let sql: String = c.query_row(
+                        "SELECT sql FROM sqlite_master WHERE type='index' AND name=?1",
+                        [decl.name],
+                        |r| r.get(0),
+                    )?;
+                    assert_eq!(sql, decl.stored_sql(), "{}", decl.name);
+                }
+                Ok(())
+            })
+            .unwrap();
         drop(store);
         std::fs::remove_dir_all(&dir).unwrap();
     }

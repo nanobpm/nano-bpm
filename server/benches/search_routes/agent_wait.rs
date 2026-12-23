@@ -59,9 +59,13 @@ pub const ROUTES: &[SearchRoute] = &[
         // The handler's unfiltered first page (#3756): one keyset chunk of
         // the open sources (page plus its look-ahead row) through their
         // wait-order indexes, each row resolved to its element instance by
-        // primary key, and the exact total from the narrow index counts.
+        // primary key, and the total from the narrow index counts, bounded
+        // by `OPEN_WAITS_COUNT_CAP` (#3835).
         probe: |s| {
-            use nanobpmn_read_model::{OpenWaitKinds, OpenWaitQuery, RootResolver};
+            use nanobpmn_read_model::{
+                OPEN_WAITS_COUNT_CAP, OPEN_WAITS_ROW_BUDGET, OpenWaitKinds, OpenWaitQuery,
+                RootResolver,
+            };
             let limit = usize::try_from(PAGE).unwrap_or(usize::MAX);
             // A failing read must fail the benchmark, never pass as "no rows".
             // The counted read reports the source rows read before the
@@ -72,10 +76,11 @@ pub const ROUTES: &[SearchRoute] = &[
                     kinds: OpenWaitKinds::ALL,
                     after: None,
                     limit: limit.saturating_add(1),
+                    max_read: OPEN_WAITS_ROW_BUDGET,
                 })
                 .expect("open wait-states page");
             let _total = s
-                .count_open_waits(None, OpenWaitKinds::ALL)
+                .count_open_waits(None, OpenWaitKinds::ALL, OPEN_WAITS_COUNT_CAP)
                 .expect("open wait-states count");
             // The handler's projection of the returned page: the element
             // instance per row, then the owning process instance for

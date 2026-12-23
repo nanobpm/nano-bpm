@@ -664,6 +664,28 @@ fn combined_filter_lists_over_the_bind_cap_go_residual() {
     assert_eq!(p.predicates.len(), 2);
 }
 
+/// The read scope's process ids join the filter's under the same bind cap
+/// (#2704): a filter just under the cap plus a large scope must not exceed
+/// SQLite's bind limit; what is dropped goes residual.
+#[test]
+fn read_scope_ids_stay_under_the_bind_cap() {
+    let mut f = models::JobFilter::new();
+    let mut ty = models::AdvancedStringFilter::new();
+    ty.dollar_in = Some((0..MAX_FILTER_PARAMS).map(|i| i.to_string()).collect());
+    f.r_type = Some(models::StringFilterProperty::AdvancedStringFilter(ty));
+    let p = job_pushdown(&f).expect("satisfiable");
+    let ids = (0..MAX_FILTER_PARAMS + 1000)
+        .map(|i| format!("p{i}"))
+        .collect();
+    let p = visible_pushdown(p, &ReadScope::Only(ids)).expect("non-empty scope");
+    let bound: usize = p.predicates.iter().map(|p| p.values.len()).sum();
+    assert!(bound <= MAX_FILTER_PARAMS, "{bound} bound values");
+    assert!(
+        !p.exact,
+        "dropped lists are decided by the residual matcher"
+    );
+}
+
 /// A read that exhausts the row budget is the caller's to fix (narrow the
 /// filter, or use a cursor): 400, never 500/501. A storage fault stays 500,
 /// and a vanished cursor row is the cursor's own 400 in its direction.
