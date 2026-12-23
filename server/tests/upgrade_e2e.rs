@@ -29,6 +29,12 @@
 //! deployment is fenced while an old member remains, a script tool evaluates
 //! after the upgrade, and its scope state survives snapshot recovery.
 //!
+//! `scope_teardown_stages_survive_a_real_rolling_upgrade` (#4063) runs the
+//! five steps of RELEASE.md §1e2 for cluster version 20
+//! (`scope-teardown-stages-v1`) with interrupting signal teardowns of a scope
+//! holding many sibling containers, including a snapshot install on a member
+//! behind the leader's purge point.
+//!
 //! Ignored by default: it needs the old binary. Run it through
 //! `scripts/upgrade-harness.sh run <outdir>` (nightly workflow
 //! `upgrade-harness-nightly.yml`).
@@ -75,6 +81,7 @@ fn envelope_field() -> &'static str {
         "message-correlation-ack-v2" => "message_correlation_ack_v2",
         "start-dispatch-ack-v1" => "start_dispatch_ack",
         "adhoc-script-tools-v1" => "adhoc_script_tools",
+        SCOPE_TEARDOWN_FEATURE => "scope_teardown_stages",
         other => panic!("unsupported NANO_UPGRADE_FEATURE {other:?}"),
     }
 }
@@ -432,44 +439,8 @@ fn create_instances(c: &Cluster, via: usize, n: usize) -> Vec<String> {
 /// non-owner is therefore not asserted; every new member and the owner still
 /// serve it.
 fn assert_visible_everywhere(c: &mut Cluster, keys: &[String]) {
-    for id in 0..NODES {
-        assert!(
-            c.running(id),
-            "node {id} exited unexpectedly\n{}",
-            tail(&c.all_logs())
-        );
-        let old = c.members[id].child.as_ref().map(|x| x.1) == Some(Bin::Old);
-        for key in keys {
-            let port = c.port(id);
-            let path = format!("/v2/process-instances/{key}");
-            let partition = key.parse::<u64>().map(nanobpmn_engine_core::partition_of);
-            let mut last = None;
-            wait_for(
-                &format!("instance {key} on node {id}"),
-                Duration::from_secs(60),
-                || {
-                    if old
-                        && let Ok(p) = partition
-                        && p as usize % NODES != id
-                        && raft_status(c, id).is_some_and(|s| {
-                            s.get(p as usize).is_some_and(|&(leader, _)| {
-                                leader >= 0 && leader != (p as usize % NODES) as i128
-                            })
-                        })
-                    {
-                        return true;
-                    }
-                    last = request(port, "GET", &path, None);
-                    match &last {
-                        Some((200, body)) => serde_json::from_str::<serde_json::Value>(body)
-                            .is_ok_and(|v| v["state"] == "ACTIVE"),
-                        _ => false,
-                    }
-                },
-                c,
-            );
-        }
-    }
+    let all: Vec<usize> = (0..NODES).collect();
+    assert_state_on(c, &all, keys, "ACTIVE");
 }
 
 /// Waits until every member reports a known leader on every partition.
@@ -2573,6 +2544,644 @@ fn adhoc_script_tools_survive_a_real_rolling_upgrade() {
     c.assert_no_divergence("after the rollback attempts");
 }
 
+/// The capability of cluster version 20 (#3698, #4063): staged scope-teardown
+/// announcements. The propose batcher marks every entry of a batch
+/// (`scope_teardown_stages`) once every member advertises it, so the generic
+/// latch scenario covers its latch; `scope_teardown_stages_survive_a_real_rolling_upgrade`
+/// adds the RELEASE.md §1e2 teardown workload.
+const SCOPE_TEARDOWN_FEATURE: &str = "scope-teardown-stages-v1";
+/// The teardown probe: an outer sub-process holding
+/// [`TEARDOWN_SIBLINGS`] sibling sub-processes, each parked on a job, under
+/// an interrupting signal boundary.
+const TEARDOWN_PROCESS: &str = "upg_scope_teardown";
+/// The signal that tears the probe's outer scope down.
+const TEARDOWN_SIGNAL: &str = "upg-scope-teardown";
+/// Sibling sub-processes (containers) in the probe's outer scope.
+const TEARDOWN_SIBLINGS: usize = 6;
+/// The replay fence a partition journals before its first staged scope
+/// teardown (`Event::ScopeTeardownStaged`): unknown to the previous release.
+const SCOPE_STAGE_FENCE: &str = "ScopeTeardownStaged";
+/// Raft tuning of the snapshot-install step: snapshot every few entries, keep
+/// a short tail below the snapshot (so every log stays non-empty for the
+/// prefix comparison) and nothing extra for a lagging member, so the leader
+/// purges past a stopped member and must ship it a snapshot
+/// (`raft_config`, `nano-server-raft` `raft/tuning.rs`).
+const PURGE_TUNING: [(&str, &str); 4] = [
+    ("NANOBPMN_RAFT_SNAPSHOT_LOGS", "20"),
+    ("NANOBPMN_RAFT_SNAPSHOT_JITTER_PCT", "0"),
+    ("NANOBPMN_RAFT_KEEP_LOGS", "5"),
+    ("NANOBPMN_RAFT_LAGGING_RETAIN", "0"),
+];
+/// The log line openraft writes once a follower installed a snapshot it was
+/// sent (`core/sm/worker.rs`, info level: the server's default filter keeps
+/// openraft at `warn`, so the restarted member runs with [`INSTALL_LOG_FILTER`]).
+const SNAPSHOT_INSTALLED: &str = "Done install complete snapshot";
+const INSTALL_LOG_FILTER: &str = "info,openraft=info";
+
+/// The teardown probe with DI: `start -> outer -> end`, where `outer` forks
+/// into [`TEARDOWN_SIBLINGS`] sub-processes `s{i}` (`start -> service task ->
+/// end`) joined again, and an interrupting [`TEARDOWN_SIGNAL`] boundary on
+/// `outer` leads to `after`. Its instances park until the signal tears the
+/// outer scope down: `outer`, every `s{i}` and every `s{i}_task` terminate,
+/// and the instance completes through `after`.
+fn scope_teardown_bpmn() -> String {
+    let rows = TEARDOWN_SIBLINGS as i64;
+    let (ox, oy, ow) = (200i64, 80i64, 760i64);
+    let oh = rows * 130 + 60;
+    let mid = oy + oh / 2;
+    let row_y = |i: i64| oy + 30 + i * 130;
+    let mut flows = String::new();
+    let mut nested = String::new();
+    let mut shapes = String::new();
+    let mut edges = String::new();
+    let mut fork_out = String::new();
+    let mut join_in = String::new();
+    for i in 0..rows {
+        let y = row_y(i);
+        let cy = y + 55;
+        fork_out.push_str(&format!("<bpmn:outgoing>fs{i}</bpmn:outgoing>"));
+        join_in.push_str(&format!("<bpmn:incoming>fj{i}</bpmn:incoming>"));
+        nested.push_str(&format!(
+            r#"      <bpmn:subProcess id="s{i}"><bpmn:incoming>fs{i}</bpmn:incoming><bpmn:outgoing>fj{i}</bpmn:outgoing>
+        <bpmn:startEvent id="s{i}_start"><bpmn:outgoing>fa{i}</bpmn:outgoing></bpmn:startEvent>
+        <bpmn:serviceTask id="s{i}_task"><bpmn:extensionElements><zeebe:taskDefinition type="{TEARDOWN_PROCESS}-work" /></bpmn:extensionElements><bpmn:incoming>fa{i}</bpmn:incoming><bpmn:outgoing>fb{i}</bpmn:outgoing></bpmn:serviceTask>
+        <bpmn:endEvent id="s{i}_end"><bpmn:incoming>fb{i}</bpmn:incoming></bpmn:endEvent>
+        <bpmn:sequenceFlow id="fa{i}" sourceRef="s{i}_start" targetRef="s{i}_task" />
+        <bpmn:sequenceFlow id="fb{i}" sourceRef="s{i}_task" targetRef="s{i}_end" />
+      </bpmn:subProcess>
+"#
+        ));
+        flows.push_str(&format!(
+            r#"      <bpmn:sequenceFlow id="fs{i}" sourceRef="fork" targetRef="s{i}" />
+      <bpmn:sequenceFlow id="fj{i}" sourceRef="s{i}" targetRef="join" />
+"#
+        ));
+        shapes.push_str(&format!(
+            r#"      <bpmndi:BPMNShape id="s{i}_di" bpmnElement="s{i}" isExpanded="true"><dc:Bounds x="380" y="{y}" width="400" height="110" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="s{i}_start_di" bpmnElement="s{i}_start"><dc:Bounds x="400" y="{}" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="s{i}_task_di" bpmnElement="s{i}_task"><dc:Bounds x="470" y="{}" width="100" height="80" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="s{i}_end_di" bpmnElement="s{i}_end"><dc:Bounds x="620" y="{}" width="36" height="36" /></bpmndi:BPMNShape>
+"#,
+            cy - 18,
+            cy - 40,
+            cy - 18
+        ));
+        edges.push_str(&format!(
+            r#"      <bpmndi:BPMNEdge id="fs{i}_di" bpmnElement="fs{i}"><di:waypoint x="315" y="{}" /><di:waypoint x="315" y="{cy}" /><di:waypoint x="380" y="{cy}" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="fj{i}_di" bpmnElement="fj{i}"><di:waypoint x="780" y="{cy}" /><di:waypoint x="845" y="{cy}" /><di:waypoint x="845" y="{}" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="fa{i}_di" bpmnElement="fa{i}"><di:waypoint x="436" y="{cy}" /><di:waypoint x="470" y="{cy}" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="fb{i}_di" bpmnElement="fb{i}"><di:waypoint x="570" y="{cy}" /><di:waypoint x="620" y="{cy}" /></bpmndi:BPMNEdge>
+"#,
+            if cy < mid { mid - 25 } else { mid + 25 },
+            if cy < mid { mid - 25 } else { mid + 25 },
+        ));
+    }
+    let bottom = oy + oh;
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" id="defs-{TEARDOWN_PROCESS}" targetNamespace="http://bpmn.io/schema/bpmn">
+  <bpmn:signal id="teardown_signal" name="{TEARDOWN_SIGNAL}" />
+  <bpmn:process id="{TEARDOWN_PROCESS}" isExecutable="true">
+    <bpmn:startEvent id="start"><bpmn:outgoing>f_in</bpmn:outgoing></bpmn:startEvent>
+    <bpmn:subProcess id="outer"><bpmn:incoming>f_in</bpmn:incoming><bpmn:outgoing>f_out</bpmn:outgoing>
+      <bpmn:startEvent id="outer_start"><bpmn:outgoing>f_os</bpmn:outgoing></bpmn:startEvent>
+      <bpmn:parallelGateway id="fork"><bpmn:incoming>f_os</bpmn:incoming>{fork_out}</bpmn:parallelGateway>
+{nested}      <bpmn:parallelGateway id="join">{join_in}<bpmn:outgoing>f_oe</bpmn:outgoing></bpmn:parallelGateway>
+      <bpmn:endEvent id="outer_end"><bpmn:incoming>f_oe</bpmn:incoming></bpmn:endEvent>
+      <bpmn:sequenceFlow id="f_os" sourceRef="outer_start" targetRef="fork" />
+{flows}      <bpmn:sequenceFlow id="f_oe" sourceRef="join" targetRef="outer_end" />
+    </bpmn:subProcess>
+    <bpmn:boundaryEvent id="sig" attachedToRef="outer"><bpmn:outgoing>f_sig</bpmn:outgoing><bpmn:signalEventDefinition id="sig_def" signalRef="teardown_signal" /></bpmn:boundaryEvent>
+    <bpmn:endEvent id="end"><bpmn:incoming>f_out</bpmn:incoming></bpmn:endEvent>
+    <bpmn:endEvent id="after"><bpmn:incoming>f_sig</bpmn:incoming></bpmn:endEvent>
+    <bpmn:sequenceFlow id="f_in" sourceRef="start" targetRef="outer" />
+    <bpmn:sequenceFlow id="f_out" sourceRef="outer" targetRef="end" />
+    <bpmn:sequenceFlow id="f_sig" sourceRef="sig" targetRef="after" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="d-{TEARDOWN_PROCESS}">
+    <bpmndi:BPMNPlane id="pl-{TEARDOWN_PROCESS}" bpmnElement="{TEARDOWN_PROCESS}">
+      <bpmndi:BPMNShape id="start_di" bpmnElement="start"><dc:Bounds x="120" y="{s18}" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="outer_di" bpmnElement="outer" isExpanded="true"><dc:Bounds x="{ox}" y="{oy}" width="{ow}" height="{oh}" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="outer_start_di" bpmnElement="outer_start"><dc:Bounds x="220" y="{s18}" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="fork_di" bpmnElement="fork"><dc:Bounds x="290" y="{s25}" width="50" height="50" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="join_di" bpmnElement="join"><dc:Bounds x="820" y="{s25}" width="50" height="50" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="outer_end_di" bpmnElement="outer_end"><dc:Bounds x="900" y="{s18}" width="36" height="36" /></bpmndi:BPMNShape>
+{shapes}      <bpmndi:BPMNShape id="sig_di" bpmnElement="sig"><dc:Bounds x="560" y="{b18}" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="end_di" bpmnElement="end"><dc:Bounds x="1020" y="{s18}" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="after_di" bpmnElement="after"><dc:Bounds x="560" y="{a}" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="f_in_di" bpmnElement="f_in"><di:waypoint x="156" y="{mid}" /><di:waypoint x="{ox}" y="{mid}" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_out_di" bpmnElement="f_out"><di:waypoint x="{oe}" y="{mid}" /><di:waypoint x="1020" y="{mid}" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_os_di" bpmnElement="f_os"><di:waypoint x="256" y="{mid}" /><di:waypoint x="290" y="{mid}" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_oe_di" bpmnElement="f_oe"><di:waypoint x="870" y="{mid}" /><di:waypoint x="900" y="{mid}" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_sig_di" bpmnElement="f_sig"><di:waypoint x="578" y="{b18b}" /><di:waypoint x="578" y="{a}" /></bpmndi:BPMNEdge>
+{edges}    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>"#,
+        s18 = mid - 18,
+        s25 = mid - 25,
+        b18 = bottom - 18,
+        b18b = bottom + 18,
+        a = bottom + 60,
+        oe = ox + ow,
+    )
+}
+
+/// The element ids a probe instance's teardown terminates: the outer scope,
+/// every sibling sub-process and every parked task.
+fn teardown_elements() -> std::collections::BTreeSet<String> {
+    let mut out = std::collections::BTreeSet::from(["outer".to_string()]);
+    for i in 0..TEARDOWN_SIBLINGS {
+        out.insert(format!("s{i}"));
+        out.insert(format!("s{i}_task"));
+    }
+    out
+}
+
+/// Every member answers every instance in `keys` in `state` through the
+/// running members in `via` (with the same old-non-owner exception as
+/// [`assert_visible_everywhere`]). Stopped members are not asked.
+fn assert_state_on(c: &mut Cluster, via: &[usize], keys: &[String], state: &str) {
+    for &id in via {
+        assert!(
+            c.running(id),
+            "node {id} exited unexpectedly\n{}",
+            tail(&c.all_logs())
+        );
+        let old = c.members[id].child.as_ref().map(|x| x.1) == Some(Bin::Old);
+        for key in keys {
+            let path = format!("/v2/process-instances/{key}");
+            let partition = key.parse::<u64>().map(nanobpmn_engine_core::partition_of);
+            wait_for(
+                &format!("instance {key} {state} on node {id}"),
+                Duration::from_secs(60),
+                || {
+                    if old
+                        && let Ok(p) = partition
+                        && p as usize % NODES != id
+                        && raft_status(c, id).is_some_and(|s| {
+                            s.get(p as usize).is_some_and(|&(leader, _)| {
+                                leader >= 0 && leader != (p as usize % NODES) as i128
+                            })
+                        })
+                    {
+                        return true;
+                    }
+                    matches!(request(c.port(id), "GET", &path, None), Some((200, body))
+                        if serde_json::from_str::<serde_json::Value>(&body)
+                            .is_ok_and(|v| v["state"] == state))
+                },
+                c,
+            );
+        }
+    }
+}
+
+/// Per probe instance (by key), the element ids a member's journal records
+/// as `(TERMINATING, TERMINATED)`: every file under its data dir outside the
+/// Raft log (live and archived journal segments), each event read by its
+/// externally tagged name. Sets, so a record held twice (a segment and its
+/// archive) counts once.
+type Terminations = std::collections::BTreeMap<
+    u64,
+    (
+        std::collections::BTreeSet<String>,
+        std::collections::BTreeSet<String>,
+    ),
+>;
+
+fn journaled_terminations(data: &Path, probes: &std::collections::BTreeSet<u64>) -> Terminations {
+    let mut out = Terminations::new();
+    let mut stack = vec![data.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if path.file_name().and_then(|n| n.to_str()) != Some("raft") {
+                    stack.push(path);
+                }
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let text = String::from_utf8_lossy(&bytes);
+            for (tag, terminated) in [
+                ("{\"ElementTerminating\":", false),
+                ("{\"ElementTerminated\":", true),
+            ] {
+                for (at, _) in text.match_indices(tag) {
+                    let Some(Ok(v)) = serde_json::Deserializer::from_str(&text[at..])
+                        .into_iter::<serde_json::Value>()
+                        .next()
+                    else {
+                        continue;
+                    };
+                    let e = v.as_object().and_then(|o| o.values().next());
+                    let (Some(instance), Some(element)) = (
+                        e.and_then(|e| e["instance_key"].as_u64()),
+                        e.and_then(|e| e["element_id"].as_str()),
+                    ) else {
+                        continue;
+                    };
+                    if !probes.contains(&instance) {
+                        continue;
+                    }
+                    let slot = out.entry(instance).or_default();
+                    if terminated {
+                        slot.1.insert(element.to_string());
+                    } else {
+                        slot.0.insert(element.to_string());
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Every probe's teardown is journaled completely and identically: each
+/// member that journals a probe records exactly [`teardown_elements`] as
+/// TERMINATING and as TERMINATED, every probe is journaled by at least one
+/// member, and all members that journal it agree. Returns the per-member
+/// view, for a later replay comparison.
+fn assert_teardowns_journaled(c: &Cluster, probes: &[String], phase: &str) -> Vec<Terminations> {
+    let keys: std::collections::BTreeSet<u64> = probes.iter().map(|k| k.parse().unwrap()).collect();
+    let want = teardown_elements();
+    let views: Vec<Terminations> = c
+        .members
+        .iter()
+        .map(|m| journaled_terminations(&m.data, &keys))
+        .collect();
+    for key in &keys {
+        let holders: Vec<(usize, &(_, _))> = views
+            .iter()
+            .enumerate()
+            .filter_map(|(id, v)| v.get(key).map(|t| (id, t)))
+            .collect();
+        assert!(
+            !holders.is_empty(),
+            "{phase}: no member journaled the teardown of probe {key}"
+        );
+        for (id, (terminating, terminated)) in &holders {
+            assert_eq!(
+                terminating, &want,
+                "{phase}: node {id} journaled the wrong TERMINATING set for probe {key}"
+            );
+            assert_eq!(
+                terminated, &want,
+                "{phase}: node {id} journaled the wrong TERMINATED set for probe {key}"
+            );
+        }
+    }
+    views
+}
+
+/// One teardown round through the running members `via`: probes on every
+/// partition, parked ACTIVE, then torn down by one broadcast of
+/// [`TEARDOWN_SIGNAL`] and COMPLETED through every running member, with
+/// their teardowns journaled. Returns the probes.
+fn teardown_round(c: &mut Cluster, via: &[usize], phase: &str) -> Vec<String> {
+    let probes = create_on_every_partition(c, via[0], TEARDOWN_PROCESS);
+    assert_state_on(c, via, &probes, "ACTIVE");
+    let body = format!(r#"{{"signalName":"{TEARDOWN_SIGNAL}"}}"#);
+    let mut last = None;
+    wait_for(
+        &format!("{phase}: a broadcast of {TEARDOWN_SIGNAL}"),
+        Duration::from_secs(90),
+        || {
+            last = post(c, via[0], "/v2/signals/broadcast", &body);
+            matches!(last, Some((200, _)))
+        },
+        c,
+    );
+    assert_state_on(c, via, &probes, "COMPLETED");
+    assert_teardowns_journaled(c, &probes, phase);
+    probes
+}
+
+/// One field of every partition's line in member `id`'s `/debug/raft`
+/// (`applied`, `snapshot`, `purged`, ...; -1 when none). `None` while the
+/// member does not answer.
+fn raft_field(c: &Cluster, id: usize, key: &str) -> Option<Vec<i128>> {
+    let (code, body) = request(c.port(id), "GET", "/debug/raft", None)?;
+    if code != 200 {
+        return None;
+    }
+    let mut out = vec![-1i128; PARTITIONS as usize];
+    for line in body.lines() {
+        let field = |k: &str| {
+            line.split_whitespace()
+                .find_map(|kv| kv.strip_prefix(k)?.strip_prefix('='))
+                .and_then(|v| v.parse::<i128>().ok())
+        };
+        if let (Some(p), Some(v)) = (field("partition"), field(key))
+            && let Some(slot) = usize::try_from(p).ok().and_then(|p| out.get_mut(p))
+        {
+            *slot = v;
+        }
+    }
+    Some(out)
+}
+
+/// The last-log indices of the snapshots a boot log reports installed
+/// ([`SNAPSHOT_INSTALLED`], `meta: {snapshot_id: …, last_log:T1-N0-42, …}`).
+fn installed_snapshot_indices(log: &str) -> Vec<u64> {
+    strip_ansi(log)
+        .lines()
+        .filter(|l| l.contains(SNAPSHOT_INSTALLED))
+        .filter_map(|l| {
+            let after = l.split_once("last_log:")?.1;
+            let id = after
+                .split(|c: char| c == ',' || c.is_whitespace())
+                .next()?;
+            id.rsplit('-').next()?.parse().ok()
+        })
+        .collect()
+}
+
+#[test]
+fn installed_snapshot_indices_parse_openraft_install_lines() {
+    let log = "2026-12-23T01:00:00Z  INFO openraft::core::sm::worker: Done install complete \
+               snapshot, meta: {snapshot_id: 3-17-1, last_log:T3-N1-42, last_membership: x}\n\
+               INFO other line last_log:T1-N1-7\n\
+               INFO Done install complete snapshot, meta: {snapshot_id: a, last_log:T4-N2-108, \
+               last_membership: y}\n";
+    assert_eq!(installed_snapshot_indices(log), vec![42, 108]);
+    assert!(installed_snapshot_indices("Done install complete snapshot, meta: {}").is_empty());
+}
+
+#[test]
+fn scope_teardown_probe_parses_with_di_for_every_element() {
+    let xml = scope_teardown_bpmn();
+    let defs = nanobpmn_engine_core::bpmn::parse_bpmn(&xml).expect("the teardown probe parses");
+    assert_eq!(defs.len(), 1);
+    for id in teardown_elements()
+        .into_iter()
+        .chain(["start", "end", "after", "sig", "fork", "join"].map(String::from))
+    {
+        assert!(
+            xml.contains(&format!("bpmnElement=\"{id}\"")),
+            "{id} has no DI shape"
+        );
+    }
+}
+
+/// #4063: the RELEASE.md §1e2 mixed-version check for cluster version 20
+/// (`scope-teardown-stages-v1`, #3698) against the REAL previous release.
+/// The workload is [`scope_teardown_bpmn`]: an interrupting signal recipient
+/// whose same-instance scope holds many sibling containers.
+///
+/// 1. **mixed cluster** — during the rolling upgrade (one member on the old
+///    release, then two), teardown rounds commit and journal the same
+///    TERMINATING/TERMINATED records on every member that journals them, no
+///    Raft entry carries `scope_teardown_stages` (nor its cluster version),
+///    no journal carries the [`SCOPE_STAGE_FENCE`], and no replica diverges;
+/// 2. **fully upgraded** — every member holds marked entries (stamped with
+///    cluster version 20 or later) on every partition, a teardown round runs
+///    under them, and the marks obey the ordering contract
+///    ([`assert_latch_ordering`]);
+/// 3. **restart and replay** — every member in turn is restarted from a
+///    forced journal snapshot plus a journal tail and replays to the same
+///    state: its log matches its peers', every probe answers COMPLETED and
+///    its journaled teardowns are unchanged;
+/// 4. **snapshot install** — a member is stopped, the others run teardowns
+///    and purge their Raft logs past its last-applied index, and on restart
+///    it catches up by installing snapshots (its boot log reports them, past
+///    its last-applied index), then serves the same state;
+/// 5. **rollback refusal** — the old binary started on that member's
+///    upgraded data directory refuses it with an explicit upgraded-data
+///    error ([`classify_rollback`]); the member then rejoins on HEAD.
+#[test]
+#[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
+fn scope_teardown_stages_survive_a_real_rolling_upgrade() {
+    if feature() != SCOPE_TEARDOWN_FEATURE {
+        eprintln!(
+            "[upgrade] skipped: NANO_UPGRADE_FEATURE={} (this scenario needs \
+             NANO_UPGRADE_FEATURE={SCOPE_TEARDOWN_FEATURE})",
+            feature()
+        );
+        return;
+    }
+    assert_old_binary_predates_feature();
+    let mut c = Cluster::new("scope-teardown");
+    for id in 0..NODES {
+        c.start(id, Bin::Old);
+    }
+    for id in 0..NODES {
+        wait_ready(&c, id);
+    }
+    wait_all_partitions_led(&c);
+    deploy_demo(&c, 0);
+    deploy_resource(&c, 0, "scope-teardown.bpmn", &scope_teardown_bpmn());
+    let all: Vec<usize> = (0..NODES).collect();
+    let mut probes = teardown_round(&mut c, &all, "all-old cluster");
+    let mut keys = create_instances(&c, 0, 3);
+    assert_visible_everywhere(&mut c, &keys);
+
+    // ---- Step 1: rolling upgrade. While an old member remains, nothing is
+    // marked or fenced, and every round journals the same teardown.
+    let unmarked = |c: &Cluster, phase: &str| {
+        for m in &c.members {
+            assert!(
+                !journal_mentions(&m.data, SCOPE_STAGE_FENCE),
+                "{phase}: node {} journaled {SCOPE_STAGE_FENCE} while an old member is present",
+                m.id
+            );
+            for p in 0..PARTITIONS {
+                if let Some(bad) = raft_items(&m.data, p).iter().find(|i| i.stamped) {
+                    panic!(
+                        "{phase}: node {}: partition {p} carries a scope_teardown_stages entry \
+                         while an old member is present: {bad:?}",
+                        m.id
+                    );
+                }
+            }
+        }
+    };
+    let mut barrier = vec![0u64; PARTITIONS as usize];
+    for id in 0..NODES {
+        if id + 1 == NODES {
+            drive_until_covered(
+                &mut c,
+                &mut keys,
+                "the pre-upgrade workload",
+                |d, p, applied| raft_items(d, p).iter().any(|i| i.index <= applied),
+            );
+        }
+        kill_and_await_reelection(&mut c, id);
+        if id + 1 == NODES {
+            for (p, b) in barrier.iter_mut().enumerate() {
+                *b = c
+                    .members
+                    .iter()
+                    .flat_map(|m| raft_items(&m.data, p as u64))
+                    .map(|i| i.index)
+                    .max()
+                    .unwrap_or_default();
+            }
+        }
+        c.start(id, Bin::New);
+        wait_ready(&c, id);
+        let old_left =
+            (0..NODES).any(|j| c.members[j].child.as_ref().map(|x| x.1) == Some(Bin::Old));
+        if old_left {
+            let phase = format!("mixed cluster after upgrading node {id}");
+            probes.extend(teardown_round(&mut c, &all, &phase));
+            unmarked(&c, &phase);
+        }
+        c.assert_no_divergence(&format!("after upgrading node {id}"));
+    }
+
+    // ---- Step 2: fully upgraded. Every member holds marked entries on
+    // every partition, and teardowns run under them.
+    drive_until_covered(&mut c, &mut keys, "the marked workload", |d, p, applied| {
+        raft_items(d, p)
+            .iter()
+            .any(|i| i.stamped && i.index <= applied)
+    });
+    probes.extend(teardown_round(&mut c, &all, "fully upgraded"));
+    for m in &c.members {
+        for p in 0..PARTITIONS {
+            for item in raft_items(&m.data, p).iter().filter(|i| i.stamped) {
+                let v: serde_json::Value = serde_json::from_str(&item.payload).unwrap();
+                assert!(
+                    v["cluster_version"].as_u64().is_some_and(|cv| cv >= 20),
+                    "node {}: partition {p}: a scope_teardown_stages entry without cluster \
+                     version 20: {item:?}",
+                    m.id
+                );
+            }
+        }
+    }
+    c.assert_no_divergence("after the upgrade");
+    assert_latch_ordering(&c, &barrier);
+
+    // ---- Step 3: compaction + restart of every member; each replays to
+    // the same state.
+    for id in 0..NODES {
+        let checkpoint = force_journal_snapshot(&c, id);
+        let applied_at_checkpoint = raft_status(&c, id).expect("node answers /debug/raft");
+        grow_tail_past_checkpoint(&c, id, &checkpoint, &applied_at_checkpoint, &mut keys);
+        let journaled = assert_teardowns_journaled(&c, &probes, "before the restart");
+        kill_and_await_reelection(&mut c, id);
+        c.start(id, Bin::New);
+        wait_ready(&c, id);
+        assert_recovered_from_checkpoint(&c, id, &checkpoint);
+        keys.extend(create_instances(&c, (id + 1) % NODES, PARTITIONS as usize));
+        assert_restarted_matches_prefix(&c, id);
+        assert_state_on(&mut c, &[id], &probes, "COMPLETED");
+        assert_visible_everywhere(&mut c, &keys);
+        assert_eq!(
+            assert_teardowns_journaled(&c, &probes, &format!("after restarting node {id}")),
+            journaled,
+            "node {id}'s restart changed a journaled teardown"
+        );
+        c.assert_no_divergence(&format!("after restarting node {id}"));
+    }
+
+    // ---- Step 4: snapshot install on a member behind the purge point. Every
+    // member first restarts with a log that purges eagerly.
+    c.env.extend(PURGE_TUNING);
+    for id in 0..NODES {
+        kill_and_await_reelection(&mut c, id);
+        c.start(id, Bin::New);
+        wait_ready(&c, id);
+        keys.extend(create_on_every_partition(&c, (id + 1) % NODES, "demo"));
+        assert_restarted_matches_prefix(&c, id);
+    }
+    let lagging = 2;
+    let up = [0, 1];
+    let behind = raft_field(&c, lagging, "applied").expect("node answers /debug/raft");
+    kill_and_await_reelection(&mut c, lagging);
+    let mut missed = teardown_round(&mut c, &up, "while a member is down");
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let mut via = 0;
+    loop {
+        let purged: Option<Vec<Vec<i128>>> =
+            up.iter().map(|&j| raft_field(&c, j, "purged")).collect();
+        if purged.as_ref().is_some_and(|all| {
+            all.iter()
+                .all(|v| (0..PARTITIONS as usize).all(|p| v[p] > behind[p]))
+        }) {
+            eprintln!("[upgrade] purge points {purged:?} past node {lagging}'s applied {behind:?}");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the running members never purged past node {lagging}'s applied {behind:?} \
+             (purged {purged:?})\n{}",
+            tail(&c.all_logs())
+        );
+        keys.extend(create_on_every_partition(&c, up[via], "demo"));
+        via = (via + 1) % up.len();
+    }
+    missed.extend(teardown_round(&mut c, &up, "after the purge"));
+    c.env.push(("RUST_LOG", INSTALL_LOG_FILTER));
+    c.start(lagging, Bin::New);
+    c.env.retain(|(k, _)| *k != "RUST_LOG");
+    wait_ready(&c, lagging);
+    // Caught up before its log is read: new traffic on every partition, then
+    // its log matches its peers' up to the committed floor.
+    keys.extend(create_on_every_partition(&c, lagging, "demo"));
+    assert_restarted_matches_prefix(&c, lagging);
+    let installed = installed_snapshot_indices(&c.log_of_boot(lagging, c.last_boot(lagging)));
+    let floor = behind.iter().copied().min().unwrap_or(-1);
+    assert!(
+        installed.len() >= PARTITIONS as usize && installed.iter().all(|&i| i128::from(i) > floor),
+        "node {lagging} did not catch up by snapshot install past its applied {behind:?}: \
+         installed {installed:?}\n{}",
+        tail(&c.log_of_boot(lagging, c.last_boot(lagging)))
+    );
+    let snapshot = raft_field(&c, lagging, "snapshot").expect("node answers /debug/raft");
+    for p in 0..PARTITIONS as usize {
+        assert!(
+            snapshot[p] > behind[p],
+            "partition {p}: node {lagging}'s snapshot {} is not past its applied {} \
+             (a log catch-up, not an install)",
+            snapshot[p],
+            behind[p]
+        );
+    }
+    probes.extend(missed);
+    assert_state_on(&mut c, &all, &probes, "COMPLETED");
+    assert_visible_everywhere(&mut c, &keys);
+    c.assert_no_divergence("after the snapshot install");
+
+    // ---- Step 5: the old binary refuses the upgraded data directory. The
+    // member first runs on HEAD with the default log retention, so its Raft
+    // log holds marked entries on every partition.
+    kill_and_await_reelection(&mut c, lagging);
+    c.env
+        .retain(|(k, _)| !PURGE_TUNING.iter().any(|(t, _)| t == k));
+    c.start(lagging, Bin::New);
+    wait_ready(&c, lagging);
+    keys.extend(create_on_every_partition(&c, lagging, "demo"));
+    assert_restarted_matches_prefix(&c, lagging);
+    let data = c.members[lagging].data.clone();
+    drive_until_covered(
+        &mut c,
+        &mut keys,
+        "marked entries on the member to roll back",
+        |d, p, applied| {
+            d != data.as_path()
+                || raft_items(d, p)
+                    .iter()
+                    .any(|i| i.stamped && i.index <= applied)
+        },
+    );
+    c.kill(lagging);
+    c.start(lagging, Bin::Old);
+    await_rollback_refusal(&mut c, lagging, "the upgraded data directory");
+    c.start(lagging, Bin::New);
+    wait_ready(&c, lagging);
+    wait_all_partitions_led(&c);
+    keys.extend(create_on_every_partition(&c, lagging, "demo"));
+    assert_restarted_matches_prefix(&c, lagging);
+    assert_state_on(&mut c, &all, &probes, "COMPLETED");
+    assert_visible_everywhere(&mut c, &keys);
+    c.assert_no_divergence("after the rollback attempt");
+}
+
 /// Old binary of the #3954 enforcement scenario: the newest release that has
 /// the replicated enforcement policy (`authz-enforcement-policy-v3`) but no
 /// operator setting to turn it on (#4083). Selected by
@@ -2839,6 +3448,7 @@ fn latch_precondition_detects_an_old_binary_that_already_ships_the_feature() {
         "message-correlation-ack-v1",
         "message-correlation-ack-v2",
         "start-dispatch-ack-v1",
+        SCOPE_TEARDOWN_FEATURE,
     ] {
         assert!(
             binary_carries_feature(&head, feature),
