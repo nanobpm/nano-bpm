@@ -1989,6 +1989,26 @@ fn without_column(cols: &str, name: &str) -> String {
 const NEXT_DECISION_INSTANCE_KEY: &str =
     "(SELECT COALESCE(MAX(decision_instance_key), 0) + 1 FROM decision_instances)";
 
+/// The decision-instance rows holding `keys` (store-minted
+/// `decision_instance_key`s, #3871) on `conn`, in `keys` order; a key no row
+/// holds is skipped. Takes the connection so the query layer can load a page
+/// in the same read snapshot that selected its keys.
+pub fn fetch_decision_instances(
+    conn: &Connection,
+    keys: &[i64],
+) -> rusqlite::Result<Vec<DecisionInstanceRow>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {DECISION_INSTANCE_COLS} FROM decision_instances WHERE decision_instance_key = ?1"
+    ))?;
+    let mut out = Vec::with_capacity(keys.len());
+    for &k in keys {
+        if let Some(row) = stmt.query_row([k], map_decision_instance).optional()? {
+            out.push(row);
+        }
+    }
+    Ok(out)
+}
+
 /// Mints a `decision_instance_key` for every live `decision_instances` row
 /// that has none (`0`, #3871): rows migrated from before
 /// [`DECISION_INSTANCE_KEY_SCHEMA_VERSION`] and rows restored from the
@@ -6045,6 +6065,10 @@ impl ReadStore {
         }
         normalize_legacy_created_timestamps(conn)?;
         if stored_version == Some(SCHEMA_VERSION) {
+            // #3871: a current store may still hold unkeyed decision rows if
+            // a run crashed mid-restore; mint their keys on every open (an
+            // index probe for `decision_instance_key = 0`, a no-op normally).
+            assign_decision_instance_keys(conn)?;
             return Ok(());
         }
         // Older (or legacy fingerprint-only) database: migrate forward without
@@ -7162,6 +7186,12 @@ impl ReadStore {
         // archive — drain first, and fail closed if that is impossible.
         drain_archive_retractions(&conn, Some(archive))?;
         attach_archive(&conn, archive)?;
+        // #3871: the copy and the key minting commit together, so a failure
+        // never leaves restored decision rows without their key.
+        if let Err(e) = conn.execute_batch("SAVEPOINT archive_restore") {
+            let _ = conn.execute_batch("DETACH DATABASE terminal_archive");
+            return Err(e);
+        }
         let restored = (|| -> rusqlite::Result<usize> {
             let pi_cols =
                 shared_column_list(&conn, "terminal_archive", "main", "process_instances")?;
@@ -7210,6 +7240,13 @@ impl ReadStore {
             assign_decision_instance_keys(&conn)?;
             Ok(n)
         })();
+        let restored = match restored {
+            Ok(n) => conn.execute_batch("RELEASE archive_restore").map(|()| n),
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK TO archive_restore; RELEASE archive_restore");
+                Err(e)
+            }
+        };
         let _ = conn.execute_batch("DETACH DATABASE terminal_archive");
         restored
     }
@@ -9276,12 +9313,8 @@ impl ReadStore {
     /// (#3871): the query layer's page key (`qx_decision_instances_key`).
     pub fn decision_instance_by_instance_key(&self, key: i64) -> Option<DecisionInstanceRow> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let sql = format!(
-            "SELECT {DECISION_INSTANCE_COLS} FROM decision_instances \
-             WHERE decision_instance_key = ?1"
-        );
-        conn.query_row(&sql, params![key], map_decision_instance)
-            .optional()
+        fetch_decision_instances(&conn, &[key])
+            .map(|rows| rows.into_iter().next())
             .or_corrupt("query decision_instance_by_instance_key")
     }
 
@@ -28550,6 +28583,34 @@ mod decision_deletion_tests {
         let mut unique: Vec<i64> = keys.iter().map(|(_, k)| *k).collect();
         unique.dedup();
         assert_eq!(unique, [1, 2, 3, 4], "{keys:?}");
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #3871 review: rows left unkeyed by an interrupted restore (key `0`)
+    /// are minted a unique key when the current-version store is reopened.
+    #[cfg(feature = "native")]
+    #[test]
+    fn reopen_mints_keys_for_rows_left_unkeyed() {
+        let dir = temp_dir("dik-heal");
+        let path = dir.join("read-model.sqlite");
+        let store = ReadStore::open(Some(&path)).unwrap();
+        store.export(&[&evaluated_event(0, 300, 2)]).unwrap();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE decision_instances SET decision_instance_key = 0",
+                [],
+            )
+            .unwrap();
+        drop(store);
+        let store = ReadStore::open(Some(&path)).unwrap();
+        assert_eq!(
+            minted_keys(&store),
+            [("300-1".to_string(), 1), ("300-2".to_string(), 2)]
+        );
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }

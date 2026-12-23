@@ -445,24 +445,27 @@ impl ServerImpl {
             limit,
         };
         let started = std::time::Instant::now();
-        let Ok((page, stats)) =
-            self.store
-                .select_keys(&DECISION_INSTANCES, &spec, opts, &mut |_, _, _| Ok(true))
-        else {
+        // Keys and rows come from one snapshot: a row loaded after the key
+        // walk's transaction closed could have been deleted and its key
+        // re-minted to a row that fails the filter (#3871 review).
+        let Ok((page, stats)) = self.store.select_rows(
+            &DECISION_INSTANCES,
+            &spec,
+            opts,
+            &mut |_, _, _| Ok(true),
+            &|c, keys| readstore::fetch_decision_instances(c, keys).map_err(Into::into),
+            |r: &readstore::DecisionInstanceRow| r.decision_instance_key,
+        ) else {
             return InstanceLayerRead::Failed;
         };
         crate::search::observe_query(ROUTE, &stats, started.elapsed());
-        // Phase 2: wide rows for the returned page only. A row deleted
-        // between the phases would silently shrink the page while the
-        // cursor and total stay: re-answer the whole page in memory.
-        let rows: Option<Vec<_>> = page
-            .items
-            .iter()
-            .map(|k| self.store.decision_instance_by_instance_key(*k))
-            .collect();
-        let Some(rows) = rows else {
+        // A row absent from the snapshot that selected its key cannot be, but
+        // a short page would silently shrink while the cursor and total stay:
+        // re-answer the whole page in memory if it ever happens.
+        if page.items.len() != page.rows.len() {
             return InstanceLayerRead::Fallback;
-        };
+        }
+        let rows = page.items;
         let seen = i64::try_from(rows.len()).unwrap_or(i64::MAX);
         let mut response = query::page_response(
             seen.saturating_add(i64::from(page.has_more)),
