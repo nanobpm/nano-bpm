@@ -554,7 +554,19 @@ fn raft_batches(data: &Path, partition: u64) -> Vec<(u64, serde_json::Value)> {
             by_index.insert(index, entry["payload"]["Normal"].clone());
         }
     }
-    by_index.into_iter().collect()
+    // Entries at or below `last_purged` (`state.json`) are gone from the log
+    // even while the segment file still holds their lines (it is pruned
+    // lazily). After a snapshot install the follower never held the
+    // snapshot's own last index, so reading those stale lines would compare a
+    // purged prefix with a gap in it against a peer's live log.
+    let purged = std::fs::read_to_string(dir.join("state.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v["last_purged"]["index"].as_u64());
+    by_index
+        .into_iter()
+        .filter(|(i, _)| purged.is_none_or(|purged| *i > purged))
+        .collect()
 }
 
 /// Every replicated command in a member's Raft log, each carrying its batch's
