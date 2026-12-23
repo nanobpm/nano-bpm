@@ -459,31 +459,39 @@ fn assert_visible_on(c: &mut Cluster, keys: &[String], members: &[usize]) {
             let port = c.port(id);
             let path = format!("/v2/process-instances/{key}");
             let partition = key.parse::<u64>().map(nanobpmn_engine_core::partition_of);
-            let mut last = None;
-            wait_for(
-                &format!("instance {key} on node {id}"),
-                Duration::from_secs(60),
-                || {
-                    if old
-                        && let Ok(p) = partition
-                        && p as usize % NODES != id
-                        && raft_status(c, id).is_some_and(|s| {
-                            s.get(p as usize).is_some_and(|&(leader, _)| {
-                                leader >= 0 && leader != (p as usize % NODES) as i128
-                            })
+            let mut last: Option<(u16, String)>;
+            let deadline = Instant::now() + Duration::from_secs(60);
+            loop {
+                if old
+                    && let Ok(p) = partition
+                    && p as usize % NODES != id
+                    && raft_status(c, id).is_some_and(|s| {
+                        s.get(p as usize).is_some_and(|&(leader, _)| {
+                            leader >= 0 && leader != (p as usize % NODES) as i128
                         })
-                    {
-                        return true;
-                    }
-                    last = request(port, "GET", &path, None);
-                    match &last {
-                        Some((200, body)) => serde_json::from_str::<serde_json::Value>(body)
-                            .is_ok_and(|v| v["state"] == "ACTIVE"),
-                        _ => false,
-                    }
-                },
-                c,
-            );
+                    })
+                {
+                    break;
+                }
+                last = request(port, "GET", &path, None);
+                if let Some((200, body)) = &last
+                    && serde_json::from_str::<serde_json::Value>(body)
+                        .is_ok_and(|v| v["state"] == "ACTIVE")
+                {
+                    break;
+                }
+                // Name the member's last answer and its Raft view, so a
+                // timeout tells a missing read-model row (404) from a
+                // forwarding failure or a leaderless partition.
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for instance {key} on node {id}: last answer \
+                         {last:?}; node {id} (leader, applied) per partition: {:?}\n{}",
+                    raft_status(c, id),
+                    tail(&c.all_logs())
+                );
+                std::thread::sleep(Duration::from_millis(200));
+            }
         }
     }
 }
@@ -4061,12 +4069,39 @@ fn mixed_snapshot_catch_up(
 
     // Grow the log past the snapshot threshold until the sender purged it.
     let deadline = Instant::now() + Duration::from_secs(180);
+    //
+    // A create lands on a partition the receiving node chooses (balanced
+    // placement prefers the partitions it leads), so creating only through
+    // `sender` can leave a partition led by the third member with too few
+    // entries to ever reach the snapshot threshold. Drive each partition that
+    // has not purged yet through its current leader instead.
     let purged = loop {
-        keys.extend(create_instances(c, sender, 6));
-        if let Some(s) = raft_snapshot_status(c, sender)
+        let status = raft_snapshot_status(c, sender);
+        if let Some(s) = &status
             && s.iter().all(|&(_, purged)| purged > 0)
         {
             break s.iter().map(|&(_, purged)| purged).collect::<Vec<_>>();
+        }
+        let leaders = raft_status(c, sender).unwrap_or_default();
+        let mut via: Vec<usize> = Vec::new();
+        for (p, &(_, purged)) in status.iter().flatten().enumerate() {
+            if purged > 0 {
+                continue;
+            }
+            let leader = leaders
+                .get(p)
+                .and_then(|&(l, _)| usize::try_from(l).ok())
+                .filter(|&l| l < NODES && l != lagger)
+                .unwrap_or(sender);
+            if !via.contains(&leader) {
+                via.push(leader);
+            }
+        }
+        if via.is_empty() {
+            via.push(sender);
+        }
+        for id in via {
+            keys.extend(create_instances(c, id, 6));
         }
         assert!(
             Instant::now() < deadline,
