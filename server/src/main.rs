@@ -26847,6 +26847,25 @@ impl ServerImpl {
                     if server.raft_registry().get(p).is_some() {
                         continue;
                     }
+                    // Revalidate under the rebuild lock (#3703 review): an
+                    // announcement that adopted a newer lineage after the
+                    // marker was read moved the register off ours; never
+                    // reopen the superseded lineage then.
+                    let still_ours = server
+                        .promotion_epoch
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&p)
+                        .copied()
+                        == Some((epoch, u64::from(topology.node_id)));
+                    if !still_ours {
+                        tracing::warn!(
+                            "observer promotion: node {} does not resume its promoted lineage \
+                             of partition {p} (epoch {epoch}): a newer lineage superseded it",
+                            topology.node_id
+                        );
+                        continue;
+                    }
                     match server
                         .host_promoted_lineage(p, epoch, engine, transport.clone())
                         .await
@@ -28833,18 +28852,44 @@ impl ServerImpl {
         }
         let root = self.observer_promotion_root()?;
         let me = u64::from(topology.node_id);
-        let marker = match promoted_lineage::recover_at_boot(&root, me, topology.num_partitions) {
+        // Under the marker lock (#3703 review): an announcement retires a
+        // partition from the marker under the same lock, so the marker read
+        // and the register seeding are atomic against it.
+        let marker_guard = promoted_lineage::marker_lock();
+        let marker = match promoted_lineage::recover_at_boot_locked(
+            &marker_guard,
+            &root,
+            me,
+            topology.num_partitions,
+        ) {
             Ok(marker) => marker?,
             Err(e) => refuse_to_start(&e),
         };
+        self.seed_promotion_register(&marker, me);
+        Some(marker)
+    }
+
+    /// Seeds the promotion register from this node's committed `marker`
+    /// (#3703): each marked partition is registered at its marked epoch
+    /// unless the register already holds an entry that wins over it, so a
+    /// newer announcement that landed first is never overwritten. Callers
+    /// hold the marker lock.
+    fn seed_promotion_register(&self, marker: &promoted_lineage::PromotionMarker, me: u64) {
         let mut map = self
             .promotion_epoch
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         for entry in &marker.partitions {
-            map.insert(entry.partition, (entry.epoch, me));
+            let (cur_epoch, cur_leader) = map
+                .get(&entry.partition)
+                .copied()
+                .unwrap_or((0, crate::fence::NO_LEADER));
+            if (cur_epoch, cur_leader) == (entry.epoch, me)
+                || crate::fence::wins(cur_epoch, cur_leader, entry.epoch, me)
+            {
+                map.insert(entry.partition, (entry.epoch, me));
+            }
         }
-        Some(marker)
     }
 
     /// Hosts the durable lineage a committed manual observer promotion
@@ -30067,6 +30112,16 @@ impl ServerImpl {
         // the marker not yet retired, or the new register.
         let (adopt, i_lead_here, adopted_generation) = {
             let marker_guard = promoted_lineage::marker_lock();
+            // An announcement can land before boot restored the register
+            // from the marker (#3703 review): fold the committed marker in
+            // first, so the fence below judges the announcement against the
+            // persisted lineage and an older one can never retire it.
+            if let Some(root) = self.observer_promotion_root()
+                && let Ok(Some(marker)) = promoted_lineage::read_marker(&root)
+                && marker.node == me
+            {
+                self.seed_promotion_register(&marker, me);
+            }
             if leader_node != me {
                 let would_win = {
                     let map = self

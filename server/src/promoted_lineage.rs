@@ -188,8 +188,20 @@ pub(crate) fn commit_marker_if(
     }
     let bytes = serde_json::to_vec_pretty(marker).map_err(std::io::Error::other)?;
     write_atomic(&marker_path(root), &bytes)?;
-    remove_file_if_present(&staging_path(root))?;
-    sync_dir(&raft_dir(root))?;
+    // The marker is durably committed: the promotion has happened. Dropping
+    // the staging record is cleanup only (#3703 review). A failure here must
+    // not roll the promotion back: `abort_staging` keys on the staging record
+    // and so could not invalidate the committed marker, and boot already
+    // drops a staging record a committed marker supersedes.
+    if let Err(e) =
+        remove_file_if_present(&staging_path(root)).and_then(|()| sync_dir(&raft_dir(root)))
+    {
+        tracing::warn!(
+            "observer promotion: committed the marker under {} but could not drop the staging \
+             record ({e}); it is discarded at the next boot",
+            raft_dir(root).display()
+        );
+    }
     Ok(true)
 }
 
@@ -199,7 +211,11 @@ pub(crate) fn commit_marker_if(
 /// staging record. A marker never outlives its directories: when the marker
 /// cannot be invalidated, no directory is deleted.
 pub(crate) fn abort_staging(root: &Path) -> std::io::Result<()> {
-    let _guard = marker_lock();
+    abort_staging_locked(&marker_lock(), root)
+}
+
+/// [`abort_staging`] under a marker lock the caller already holds.
+fn abort_staging_locked(_guard: &MarkerGuard, root: &Path) -> std::io::Result<()> {
     let staging = staging_path(root);
     let text = match std::fs::read_to_string(&staging) {
         Ok(t) => t,
@@ -279,14 +295,26 @@ pub(crate) fn read_marker(root: &Path) -> Result<Option<PromotionMarker>, String
 /// discarded, so the node boots as an observer; a committed marker is
 /// returned after checking it names this node and only partitions the
 /// cluster has. `Err` when the node must refuse to start.
+#[cfg(test)]
 pub(crate) fn recover_at_boot(
+    root: &Path,
+    me: u64,
+    num_partitions: u64,
+) -> Result<Option<PromotionMarker>, String> {
+    recover_at_boot_locked(&marker_lock(), root, me, num_partitions)
+}
+
+/// [`recover_at_boot`] under a marker lock the caller already holds, so it
+/// can keep the lock while it seeds the promotion register (#3703 review).
+pub(crate) fn recover_at_boot_locked(
+    guard: &MarkerGuard,
     root: &Path,
     me: u64,
     num_partitions: u64,
 ) -> Result<Option<PromotionMarker>, String> {
     let marker = read_marker(root)?;
     if marker.is_none() {
-        abort_staging(root).map_err(|e| {
+        abort_staging_locked(guard, root).map_err(|e| {
             format!(
                 "cannot discard an uncommitted observer promotion under {}: {e}",
                 raft_dir(root).display()
@@ -349,6 +377,21 @@ pub(crate) fn verify_recovered_lineage(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #3703 review: once the marker is durably written, a failure to drop
+    /// the staging record must not report the commit as failed (the caller
+    /// would roll back while `abort_staging` keeps the committed marker).
+    #[test]
+    fn staging_cleanup_failure_after_commit_still_commits() {
+        let root = tempfile::tempdir().expect("tempdir");
+        begin_staging(root.path(), &[0, 1]).expect("stage");
+        // Make the staging record un-removable as a file: a non-empty dir.
+        let staging = staging_path(root.path());
+        std::fs::remove_file(&staging).expect("rm staging");
+        std::fs::create_dir_all(staging.join("x")).expect("staging dir");
+        assert!(commit_marker_if(root.path(), &marker(3), |_| true).expect("commit"));
+        assert_eq!(read_marker(root.path()), Ok(Some(marker(3))));
+    }
 
     fn marker(node: u64) -> PromotionMarker {
         PromotionMarker {
