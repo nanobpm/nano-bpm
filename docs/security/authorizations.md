@@ -186,7 +186,57 @@ endpoint, whatever response variants the generated handler declares.
 
 The gateway's simplified authorizer stays in force: reducing it to the checks
 that are not commands (console, cluster peer, Falcon session upgrade) is gated
-on search filtering, https://github.com/nanobpm/nano-bpm/issues/2704.
+on search filtering, https://github.com/nanobpm/nano-bpm/issues/2704 (below).
+
+### Read filtering of searches and gets (#2704)
+
+With the enforcement policy on, the top-level searches and gets of each
+family below return only what the caller may read, as Camunda's search client applies its authorized-ids filter.
+The decision is the engine's (`engine-core/src/identity/read_scope.rs`), over
+the same replicated identity state and policy as the command check; the server
+maps each read family to its permission once (`server/src/read_authz.rs`).
+The instance-keyed reads take the same scope and `403` as the instance get:
+sequence flows, element and wait-state statistics, the call hierarchy (which
+stops at the first ancestor the caller cannot read), element-instance incident
+searches, and a definition's element statistics (`READ_PROCESS_INSTANCE` on
+its process). A user task's form takes the user-task scope of the task get.
+Each taken sequence flow is authorized by the process it was taken under,
+as Camunda filters on the flow row's own process id, rather than by the
+instance's current process: after a migration from `A` to `B`, a reader of
+`B` only does not see the flows taken under `A`, a reader of `A` only still
+does, and flows taken after the migration are visible to a reader of `B`.
+A migration changes no flow's stamp. This differs from Camunda, which
+re-stamps the flows still waiting at a parallel or inclusive gateway with the
+target process (https://github.com/nanobpm/nano-bpm/issues/4207). A flow
+whose origin is unknown (taken before read-model schema 52, or replayed from
+a journal tail that cannot name its process) is shown only to a caller who
+may read every process.
+Not yet filtered: the aggregate job and process statistics, wait-state,
+agent-instance, message-subscription, audit-log and batch-operation searches,
+and form reads by key or start form
+(https://github.com/nanobpm/nano-bpm/issues/4136). A restricted
+process-instance search still loads every instance before filtering
+(https://github.com/nanobpm/nano-bpm/issues/4121).
+
+| Read family | Permission needed |
+|---|---|
+| Process instances, variables, incidents, jobs, element instances | `PROCESS_DEFINITION` `READ_PROCESS_INSTANCE` on the BPMN process id |
+| Process definitions (and their XML) | `PROCESS_DEFINITION` `READ_PROCESS_DEFINITION` |
+| User tasks | `PROCESS_DEFINITION` `READ_USER_TASK`, or `USER_TASK` `READ` on the task key or by property (`assignee`, `candidateUsers`, `candidateGroups`) |
+| Decision definitions (and their XML) | `DECISION_DEFINITION` `READ_DECISION_DEFINITION` on the decision id |
+| Decision instances | `DECISION_DEFINITION` `READ_DECISION_INSTANCE` on the decision id |
+
+- **Searches** restrict rows inside the query, before sorting and paging, so
+  `totalItems` and pages count only visible rows. Jobs push the restriction
+  into SQL as an `IN` predicate on `processDefinitionId`; the other families
+  apply it in the match over the candidate rows (a restricted caller skips
+  the query-layer fast path, which has no restriction predicate). With
+  enforcement off, or a wildcard grant, every read is unchanged and keeps the
+  fast path.
+- **Gets** of a row the caller cannot read answer `403` with Camunda's
+  `Unauthorized to perform operation '<PERMISSION>' on resource '<TYPE>'`
+  detail, as Camunda does (`ResourceAccessDeniedException`). A row forwarded
+  from a peer is checked on the gateway the same way.
 
 ### Replicated enforcement policy (ADR 0071 rule 4, #2827)
 

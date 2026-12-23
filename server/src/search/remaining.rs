@@ -131,6 +131,19 @@ impl ServerImpl {
     ) -> Result<apis::incident::SearchIncidentsResponse, ()> {
         use apis::incident::SearchIncidentsResponse as Resp;
 
+        let visible = self
+            .read_scope(crate::read_authz::ReadFamily::ProcessInstance)
+            .await;
+        if !visible.is_all() {
+            return Ok(Resp::Status200_TheIncidentSearchResult(page_or_400!(
+                nanobpmn_search::incident::search_incidents_visible(
+                    &self.read_source(),
+                    body.as_ref(),
+                    &visible,
+                ),
+                Resp
+            )));
+        }
         let started = std::time::Instant::now();
         match incidents_layer::search(&self.read_source(), body.as_ref()) {
             Ok(Some((result, stats))) => {
@@ -249,7 +262,17 @@ impl ServerImpl {
         body: &Option<models::UserTaskSearchQuery>,
     ) -> Result<apis::user_task::SearchUserTasksResponse, ()> {
         use apis::user_task::SearchUserTasksResponse as Resp;
-
+        let visible = self.user_task_read_scope().await;
+        if !visible.is_all() {
+            return Ok(Resp::Status200_TheUserTaskSearchResult(page_or_400!(
+                nanobpmn_search::user_task::search_user_tasks_visible(
+                    &self.read_source(),
+                    body.as_ref(),
+                    &visible,
+                ),
+                Resp
+            )));
+        }
         let started = std::time::Instant::now();
         match user_tasks_layer::search(&self.read_source(), body.as_ref()) {
             Ok(Some((result, stats))) => {
@@ -283,6 +306,22 @@ impl ServerImpl {
         // `truncateValues` defaults to true: long values are truncated and the
         // result flags `isTruncated`.
         let truncate = query_params.truncate_values.unwrap_or(true);
+        let visible = self
+            .read_scope(crate::read_authz::ReadFamily::ProcessInstance)
+            .await;
+        if !visible.is_all() {
+            // The query layer has no visibility predicate: a scoped caller
+            // takes the in-memory path, which filters inside the match (#2704).
+            return Ok(Resp::Status200_TheVariableSearchResult(page_or_400!(
+                nanobpmn_search::variable::search_variables_visible(
+                    &self.read_source(),
+                    truncate,
+                    body.as_ref(),
+                    &visible,
+                ),
+                Resp
+            )));
+        }
         let started = std::time::Instant::now();
         match variables_layer::search(&self.read_source(), truncate, body.as_ref()) {
             Ok(Some((result, stats))) => {
