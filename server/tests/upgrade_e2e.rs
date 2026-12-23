@@ -2588,9 +2588,9 @@ const SIGNAL_STAGING_PROCESS: &str = "upg_signal_staging";
 /// Signal the probe's catch event waits for.
 const SIGNAL_STAGING_SIGNAL: &str = "upg-signal-staging";
 /// Output mappings on the probe's catch event. Each copies the instance's
-/// `chunk` 8192 times, so the recipient's mapped output is
-/// `OUTPUTS * 8192 * chunk` characters.
-const SIGNAL_STAGING_OUTPUTS: usize = 12;
+/// `chunk` 2048 times (a FEEL evaluation is capped at 10M allocated elements), so the recipient's mapped output is
+/// `OUTPUTS * 2048 * chunk` characters.
+const SIGNAL_STAGING_OUTPUTS: usize = 48;
 /// Journal bytes of one fan-out command (`MAX_FANOUT_EMITTED_BYTES_PER_COMMAND`
 /// in engine-core, `u32::MAX / 8`). A recipient whose output journals more
 /// than this is staged across commands once the cluster runs version 21.
@@ -2609,7 +2609,7 @@ const SNAPSHOT_INSTALLED: &str = "Done install complete snapshot";
 
 /// `start -> signal catch (SIGNAL_STAGING_OUTPUTS output mappings) -> end`,
 /// with DI. Instances wait for [`SIGNAL_STAGING_SIGNAL`]; on delivery each
-/// mapping writes `copy<i>` = 8192 copies of the instance's `chunk`, then the
+/// mapping writes `copy<i>` = 2048 copies of the instance's `chunk`, then the
 /// instance completes (which drops its variables from hot state, so the large
 /// output does not stay in every later snapshot).
 fn signal_staging_bpmn() -> String {
@@ -2618,7 +2618,7 @@ fn signal_staging_bpmn() -> String {
     let outputs: String = (0..SIGNAL_STAGING_OUTPUTS)
         .map(|i| {
             format!(
-                r#"<zeebe:output source="=string join(for i in 1..8192 return chunk)" target="copy{i}" />"#
+                r#"<zeebe:output source="=string join(for i in 1..2048 return chunk)" target="copy{i}" />"#
             )
         })
         .collect();
@@ -2653,7 +2653,7 @@ fn signal_staging_bpmn() -> String {
 
 /// The create body of a probe instance whose `chunk` is `n` copies of U+0001.
 /// The control character serializes as the six-byte escape `\u0001`, so an
-/// `n = 1024` recipient journals about `12 * 8192 * 1024 * 6` bytes (576 MiB),
+/// `n = 1024` recipient journals about `48 * 2048 * 1024 * 6` bytes (576 MiB),
 /// above [`FANOUT_BYTE_BUDGET`] (512 MiB): really oversized, with no
 /// test-only budget override in the binary.
 fn signal_waiter_body(n: usize) -> String {
@@ -2669,14 +2669,14 @@ const OVERSIZED_CHUNK: usize = 1024;
 #[test]
 fn oversized_signal_recipient_exceeds_the_fanout_byte_budget() {
     // The JSON body of the mapped output alone, without record overhead.
-    let journal_bytes = (SIGNAL_STAGING_OUTPUTS * 8192 * OVERSIZED_CHUNK * "\\u0001".len()) as u64;
+    let journal_bytes = (SIGNAL_STAGING_OUTPUTS * 2048 * OVERSIZED_CHUNK * "\\u0001".len()) as u64;
     assert!(
         journal_bytes > FANOUT_BYTE_BUDGET + FANOUT_BYTE_BUDGET / 20,
         "the oversized probe ({journal_bytes} B) must exceed the fan-out budget \
          ({FANOUT_BYTE_BUDGET} B) by a clear margin, or it would not be staged"
     );
     // A small recipient stays far below it.
-    assert!((SIGNAL_STAGING_OUTPUTS * 8192 * 6) as u64 * 100 < FANOUT_BYTE_BUDGET);
+    assert!((SIGNAL_STAGING_OUTPUTS * 2048 * 6) as u64 * 100 < FANOUT_BYTE_BUDGET);
 }
 
 /// Creates one probe instance (`chunk` of `n` characters) through `via`,
@@ -2750,8 +2750,22 @@ fn broadcast_and_await(c: &Cluster, via: usize, keys: &[String], phase: &str) {
             if last_broadcast.is_none_or(|t| t.elapsed() > Duration::from_secs(120)) {
                 let answer = request(c.port(via), "POST", "/v2/signals/broadcast", Some(&body));
                 eprintln!("[upgrade] signal broadcast {phase}: {answer:?}");
-                if matches!(answer, Some((200, _)) | None) {
-                    last_broadcast = Some(Instant::now());
+                // A 500 "outcome is unknown" may still have been applied:
+                // wait out the same quiet period before re-sending.
+                last_broadcast = Some(Instant::now());
+                let _ = answer;
+            }
+            for k in keys {
+                if let Some((200, body)) = request(
+                    c.port(via),
+                    "GET",
+                    &format!("/v2/process-instances/{k}"),
+                    None,
+                ) {
+                    assert!(
+                        !body.contains(r#""hasIncident":true"#),
+                        "signal waiter {k} raised an incident {phase}: {body}"
+                    );
                 }
             }
             keys.iter()
@@ -2884,6 +2898,36 @@ fn raft_purged(c: &Cluster, id: usize) -> Option<Vec<i128>> {
         }
     }
     Some(out)
+}
+
+/// The member whose data dir projects partition `p`'s read model: the
+/// partition's owner, the one member journaling its engine events.
+fn journal_owner(c: &Cluster, p: u64) -> usize {
+    c.members
+        .iter()
+        .position(|m| m.data.join(format!("read-model.p{p}.sqlite")).exists())
+        .unwrap_or_else(|| panic!("no member projects partition {p}"))
+}
+
+/// On partition `p`, every member's Raft log carries the same, non-empty set
+/// of entries marked `signal_output_staging` (version 21).
+fn assert_marked_entries_agree(c: &Cluster, p: u64) {
+    let marked: Vec<Vec<u64>> = c
+        .members
+        .iter()
+        .map(|m| {
+            raft_items(&m.data, p)
+                .into_iter()
+                .filter(|i| i.payload.contains(STAGING_MARK))
+                .map(|i| i.index)
+                .collect()
+        })
+        .collect();
+    eprintln!("[upgrade] partition {p}: marked entries per member {marked:?}");
+    assert!(
+        !marked[0].is_empty() && marked.windows(2).all(|w| w[0] == w[1]),
+        "partition {p}: members disagree on (or lack) the marked staged-output entries: {marked:?}"
+    );
 }
 
 /// No member's Raft log carries a staged-output mark or the version-21 stamp.
@@ -3023,33 +3067,35 @@ fn signal_output_staging_survives_a_real_rolling_upgrade() {
                     .any(|(i, b)| *i > after && *i <= applied && !b["digest"].is_null())
         },
     );
-    let staged_before: Vec<usize> = c
-        .members
-        .iter()
-        .map(|m| journal_count(&m.data, STAGED_RECORD))
-        .collect();
+    let staged_partition =
+        |key: &str| nanobpmn_engine_core::partition_of(key.parse::<u64>().unwrap());
     let mut waiters = small_waiters_on_every_partition(&c, 0);
     let oversized = create_signal_waiter(&c, 0, OVERSIZED_CHUNK);
+    let p = staged_partition(&oversized);
+    // Only the partition's owner journals its events (and projects its read
+    // model); the other members hold its replicated Raft log.
+    let owner = journal_owner(&c, p);
+    let staged_before = journal_count(&c.members[owner].data, STAGED_RECORD);
+    let committed_before = journal_count(&c.members[owner].data, COMMITTED_RECORD);
     waiters.push(oversized.clone());
     broadcast_and_await(&c, 0, &waiters, "after the upgrade");
     assert_same_engine_states(&c, "after the staged delivery");
-    let staged_partition = nanobpmn_engine_core::partition_of(oversized.parse::<u64>().unwrap());
-    for (id, m) in c.members.iter().enumerate() {
-        let staged = journal_count(&m.data, STAGED_RECORD) - staged_before[id];
-        let committed = journal_count(&m.data, COMMITTED_RECORD);
-        eprintln!(
-            "[upgrade] node {id}: {staged} SignalOutputStaged and {committed} \
-             SignalOutputCommitted record(s) (oversized recipient on partition {staged_partition})"
-        );
-        // Over the budget, the output cannot fit one command: at least two
-        // staged pieces, then the commit.
-        assert!(
-            staged >= 2 && committed >= 1,
-            "node {id}: the oversized recipient {oversized} was not staged \
-             ({staged} staged, {committed} committed record(s))\n{}",
-            tail(&c.all_logs())
-        );
-    }
+    let staged = journal_count(&c.members[owner].data, STAGED_RECORD) - staged_before;
+    let committed = journal_count(&c.members[owner].data, COMMITTED_RECORD) - committed_before;
+    eprintln!(
+        "[upgrade] partition {p} (owner node {owner}): {staged} SignalOutputStaged and \
+         {committed} SignalOutputCommitted record(s) for the oversized recipient"
+    );
+    // Over the budget, the output cannot fit one command: at least two
+    // staged pieces, then the commit.
+    assert!(
+        staged >= 2 && committed >= 1,
+        "the oversized recipient {oversized} was not staged on partition {p} \
+         ({staged} staged, {committed} committed record(s))\n{}",
+        tail(&c.all_logs())
+    );
+    // Every member replicated the same marked entries of the staged delivery.
+    assert_marked_entries_agree(&c, p);
     c.assert_no_divergence("after the staged delivery");
     assert_digest_cutover_agreed(&c, &barrier);
     // Read before compaction (step 4) purges the logs: nothing marked at or
@@ -3063,6 +3109,8 @@ fn signal_output_staging_survives_a_real_rolling_upgrade() {
     c.env.push(("NANOBPMN_RAFT_KEEP_LOGS", "0"));
     c.env.push(("NANOBPMN_RAFT_LAGGING_RETAIN", "0"));
     c.env.push(("NANOBPMN_RAFT_COMPACT_TICK_MS", "1000"));
+    c.env.push(("NANOBPMN_RAFT_SNAPSHOT_LOGS", "10"));
+    c.env.push(("NANOBPMN_RAFT_SNAPSHOT_JITTER_PCT", "0"));
     for id in 0..NODES {
         let before = log_heads(&c);
         kill_and_await_reelection(&mut c, id);
@@ -3093,10 +3141,12 @@ fn signal_output_staging_survives_a_real_rolling_upgrade() {
     let behind = NODES - 1;
     let applied_before = raft_status(&c, behind).expect("node answers the raft debug view");
     kill_and_await_reelection(&mut c, behind);
-    let mut waiters = small_waiters_on_every_partition(&c, 0);
-    waiters.push(create_signal_waiter(&c, 0, OVERSIZED_CHUNK));
-    broadcast_and_await(&c, 0, &waiters, "while a member is down");
-    keys.extend(create_instances(&c, 0, 2 * PARTITIONS as usize));
+    // Plain traffic grows every partition's log past the stopped member. (A
+    // signal broadcast is best-effort while a partition's owner is down, so it
+    // is not part of this step.)
+    for _ in 0..3 {
+        keys.extend(create_on_every_partition(&c, 0, "demo"));
+    }
     wait_for(
         &format!("every partition leader to purge its log past node {behind}'s applied index"),
         Duration::from_secs(180),
