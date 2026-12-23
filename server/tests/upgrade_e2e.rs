@@ -3145,7 +3145,7 @@ fn scope_teardown_probe_parses_with_di_for_every_element() {
 /// 3. **restart and replay** — every member in turn is restarted from a
 ///    forced journal snapshot plus a journal tail and replays to the same
 ///    state: its log matches its peers', every probe answers COMPLETED and
-///    its journaled teardowns are unchanged;
+///    the teardowns journaled after the checkpoint are unchanged;
 /// 4. **snapshot install** — a member is stopped, the others run teardowns
 ///    and purge their Raft logs past its last-applied index, and on restart
 ///    it catches up by installing snapshots (its boot log reports them, past
@@ -3264,7 +3264,12 @@ fn scope_teardown_stages_survive_a_real_rolling_upgrade() {
         let checkpoint = force_journal_snapshot(&c, id);
         let applied_at_checkpoint = raft_status(&c, id).expect("node answers /debug/raft");
         grow_tail_past_checkpoint(&c, id, &checkpoint, &applied_at_checkpoint, &mut keys);
-        let journaled = assert_teardowns_journaled(&c, &probes, "before the restart");
+        // The forced snapshot compacted earlier rounds out of the journal, and
+        // only a partition's owner journals its events, so the replayed
+        // teardowns are the ones run after the checkpoint.
+        let tail_probes = teardown_round(&mut c, &all, &format!("node {id}'s journal tail"));
+        let journaled = assert_teardowns_journaled(&c, &tail_probes, "before the restart");
+        probes.extend(tail_probes.iter().cloned());
         kill_and_await_reelection(&mut c, id);
         c.start(id, Bin::New);
         wait_ready(&c, id);
@@ -3274,7 +3279,7 @@ fn scope_teardown_stages_survive_a_real_rolling_upgrade() {
         assert_state_on(&mut c, &[id], &probes, "COMPLETED");
         assert_visible_everywhere(&mut c, &keys);
         assert_eq!(
-            assert_teardowns_journaled(&c, &probes, &format!("after restarting node {id}")),
+            assert_teardowns_journaled(&c, &tail_probes, &format!("after restarting node {id}")),
             journaled,
             "node {id}'s restart changed a journaled teardown"
         );
