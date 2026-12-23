@@ -704,9 +704,14 @@ fn kill_and_await_reelection(c: &mut Cluster, id: usize) {
 
 /// The member every live node reports as partition 0's leader, if they agree.
 fn partition0_leader(c: &Cluster) -> Option<usize> {
+    partition_leader(c, 0)
+}
+
+/// The member every live node reports as partition `p`'s leader, if they agree.
+fn partition_leader(c: &Cluster, p: u64) -> Option<usize> {
     let mut seen = None;
     for j in (0..NODES).filter(|&j| c.members[j].child.is_some()) {
-        let leader = usize::try_from(raft_status(c, j)?.first()?.0).ok()?;
+        let leader = usize::try_from(raft_status(c, j)?.get(p as usize)?.0).ok()?;
         if seen.is_some_and(|s| s != leader) {
             return None;
         }
@@ -3149,10 +3154,56 @@ fn signal_output_staging_survives_a_real_rolling_upgrade() {
         keys.extend(create_instances(&c, id, 2));
         assert_visible_everywhere(&mut c, &keys);
     }
+    // The old member may lead every partition, and then the broadcast never
+    // reaches an upgraded leader's capability gate. Restart it on the OLD
+    // binary: while it is down only upgraded members can win the elections.
+    let old_member = NODES - 1;
+    let restart_old = |c: &mut Cluster| {
+        kill_and_await_reelection(c, old_member);
+        c.start(old_member, Bin::Old);
+        wait_ready(c, old_member);
+        wait_all_partitions_led(c);
+    };
+    restart_old(&mut c);
     let mut waiters = small_waiters_on_every_partition(&c, 0);
     let oversized_mixed = create_signal_waiter(&c, 0, OVERSIZED_CHUNK);
     waiters.push(oversized_mixed.clone());
+    let mixed_partition =
+        nanobpmn_engine_core::partition_of(oversized_mixed.parse::<u64>().unwrap());
+    let led_by_upgraded = |c: &Cluster| {
+        let mut leader = None;
+        wait_for(
+            &format!("every live member to agree on partition {mixed_partition}'s leader"),
+            Duration::from_secs(60),
+            || {
+                leader = partition_leader(c, mixed_partition);
+                leader.is_some()
+            },
+            c,
+        );
+        leader
+    };
+    const MAX_RESTARTS: usize = 5;
+    let mut leader = led_by_upgraded(&c);
+    let mut restarts = 0;
+    while leader.is_some_and(|l| l >= old_member) && restarts < MAX_RESTARTS {
+        restart_old(&mut c);
+        restarts += 1;
+        leader = led_by_upgraded(&c);
+    }
+    assert!(
+        leader.is_some_and(|l| l < old_member),
+        "partition {mixed_partition} (the oversized waiter's) is led by node {leader:?}, not an \
+         upgraded member, after {restarts} restart(s) of old node {old_member}: the mixed \
+         broadcast would not exercise the upgraded leader's capability gate"
+    );
     broadcast_and_await(&c, 0, &waiters, "with an old member present");
+    let leader_after = led_by_upgraded(&c);
+    assert!(
+        leader_after.is_some_and(|l| l < old_member),
+        "partition {mixed_partition} (the oversized waiter's) moved to node {leader_after:?} \
+         during the mixed broadcast: it was not handled by an upgraded leader"
+    );
     assert_eq!(
         c.latch_refusals(),
         0,
