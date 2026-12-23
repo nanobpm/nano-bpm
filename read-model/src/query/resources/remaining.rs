@@ -5,7 +5,9 @@
 //! the indexes that serve them.
 //!
 //! Migrated so far: `searchIncidents` ([`INCIDENTS`]) and `searchUserTasks`
-//! ([`USER_TASKS`]) and `searchVariables` ([`VARIABLES`]).
+//! ([`USER_TASKS`]) and `searchVariables` ([`VARIABLES`]), and the
+//! audit-log searches `searchAuditLogs` / `searchUserTaskAuditLogs`
+//! ([`AUDIT_LOGS`]).
 
 use crate::query::{ColumnType, FieldDecl, IndexDecl, Op, ResourceDecl};
 
@@ -189,8 +191,69 @@ pub const VARIABLES: ResourceDecl = ResourceDecl {
     guards: &[],
 };
 
+/// `POST /v2/audit-logs/search` and
+/// `POST /v2/user-tasks/{userTaskKey}/audit-logs/search` (#4138).
+///
+/// The `audit_logs` key is **shard-local** (a journal position, or a key from
+/// `AUDIT_FAIL_KEY_BASE` up): the gateway composes it with the shard's
+/// partition on read. A single store's keys are its global keys; a sharded
+/// read model must translate keys, `auditLogKey` predicates and cursors per
+/// shard ([`has_shard_local_keys`]).
+///
+/// Sorts the layer serves: key order (the default) and `timestamp`, each
+/// ordering exactly as the in-memory projection
+/// (`nanobpmn_search::audit_log::audit_log_sort_val`): keys unsigned,
+/// `timestamp` by its epoch milliseconds, ties by the ascending key.
+/// `processInstanceKey` and `userTaskKey` are nullable; only an equality is
+/// pushed, which a `NULL` never satisfies in SQL or in the matcher.
+pub const AUDIT_LOGS: ResourceDecl = ResourceDecl {
+    name: "audit_logs",
+    table: "audit_logs",
+    key_column: "key",
+    fields: &[
+        FieldDecl {
+            name: "auditLogKey",
+            column: "key",
+            ty: ColumnType::Key,
+            ops: &[Op::Eq],
+            sortable: false,
+        },
+        FieldDecl {
+            name: "processInstanceKey",
+            column: "process_instance_key",
+            ty: ColumnType::Key,
+            ops: &[Op::Eq],
+            sortable: false,
+        },
+        FieldDecl {
+            name: "userTaskKey",
+            column: "user_task_key",
+            ty: ColumnType::Key,
+            ops: &[Op::Eq],
+            sortable: false,
+        },
+        FieldDecl {
+            name: "timestamp",
+            column: "timestamp_ms",
+            ty: ColumnType::Integer,
+            ops: &[],
+            sortable: true,
+        },
+    ],
+    seeds: &[],
+    guards: &[],
+};
+
+/// Whether `resource`'s keys are shard-local, so a store holding several
+/// shards must compose each shard's keys with its partition (and translate
+/// key predicates and cursors back) instead of merging raw keys, which would
+/// collide across shards and order by local key.
+pub fn has_shard_local_keys(resource: &ResourceDecl) -> bool {
+    resource.name == AUDIT_LOGS.name
+}
+
 /// The family's searchable resources.
-pub const RESOURCES: &[ResourceDecl] = &[INCIDENTS, USER_TASKS, VARIABLES];
+pub const RESOURCES: &[ResourceDecl] = &[INCIDENTS, USER_TASKS, VARIABLES, AUDIT_LOGS];
 
 /// Indexes the family's fields need; applied idempotently at store open.
 /// `processInstanceKey` equality is served by the schema's
@@ -618,6 +681,105 @@ pub const INDEXES: &[IndexDecl] = &[
         name: "qx_variables_instance_name_key",
         table: "variables",
         columns: &["instance_key", "name", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    // The audit-log searches (#4138): unsigned key order and `timestamp`
+    // (both directions, ties by the ascending unsigned key), unscoped and
+    // under each pushed equality, so the capped count and every page read in
+    // index order instead of sorting the whole log (or a whole instance's /
+    // user task's entries). The schema's `idx_audit_logs_time` is
+    // `(timestamp_ms, key)`, which cannot feed the unsigned tie order.
+    IndexDecl {
+        name: "qx_audit_logs_key_order",
+        table: "audit_logs",
+        columns: &["(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_audit_logs_time_key",
+        table: "audit_logs",
+        columns: &["timestamp_ms", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_audit_logs_time_key_desc",
+        table: "audit_logs",
+        columns: &["timestamp_ms DESC", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_audit_logs_instance_key",
+        table: "audit_logs",
+        columns: &["process_instance_key", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_audit_logs_instance_time_key",
+        table: "audit_logs",
+        columns: &["process_instance_key", "timestamp_ms", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_audit_logs_instance_time_key_desc",
+        table: "audit_logs",
+        columns: &[
+            "process_instance_key",
+            "timestamp_ms DESC",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_audit_logs_user_task_key",
+        table: "audit_logs",
+        columns: &["user_task_key", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_audit_logs_user_task_time_key",
+        table: "audit_logs",
+        columns: &["user_task_key", "timestamp_ms", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_audit_logs_user_task_time_key_desc",
+        table: "audit_logs",
+        columns: &["user_task_key", "timestamp_ms DESC", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    // An instance's entries of one user task: equality on both columns, so
+    // the pair never walks either side's other entries.
+    IndexDecl {
+        name: "qx_audit_logs_instance_user_task_key",
+        table: "audit_logs",
+        columns: &["process_instance_key", "user_task_key", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    // The pair sorted by timestamp, in both directions: neither single-scope
+    // timestamp index constrains the other scope, so a page would walk it.
+    IndexDecl {
+        name: "qx_audit_logs_instance_user_task_time_key",
+        table: "audit_logs",
+        columns: &[
+            "process_instance_key",
+            "user_task_key",
+            "timestamp_ms",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_audit_logs_instance_user_task_time_key_desc",
+        table: "audit_logs",
+        columns: &[
+            "process_instance_key",
+            "user_task_key",
+            "timestamp_ms DESC",
+            "(key < 0)",
+            "key",
+        ],
         where_clause: None,
     },
     // A scope key sorted by a key column (#3884). The compiler orders key
@@ -2099,5 +2261,181 @@ mod tests {
             .unwrap();
         drop(store);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A store with `n` audit entries over 3 instances and 4 user tasks.
+    fn audit_store(n: i64) -> ReadStore {
+        let s = ReadStore::open(None).unwrap();
+        s.with_read_conn(|c| {
+            for k in 1..=n {
+                c.execute(
+                    "INSERT INTO audit_logs (key, operation_type, entity_type, category, \
+                     result, actor_type, tenant_id, timestamp_ms, process_instance_key, \
+                     user_task_key) VALUES (?1, 'COMPLETE', 'USER_TASK', 'USER_TASKS', \
+                     'SUCCESS', 'USER', '<default>', ?2, ?3, ?4)",
+                    crate::query::rusqlite::params![k, 1_000 + k % 7, 100 + k % 3, 200 + k % 4],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        s
+    }
+
+    fn audit_filters() -> Vec<Vec<Predicate>> {
+        let key = |f: &str, v: i64| Predicate::new(f, Op::Eq, vec![Value::Int(v)]);
+        vec![
+            vec![],
+            vec![key("auditLogKey", 3)],
+            vec![key("processInstanceKey", 101)],
+            vec![key("userTaskKey", 201)],
+            vec![key("processInstanceKey", 101), key("userTaskKey", 201)],
+        ]
+    }
+
+    /// Every pushed audit-log filter under every served sort reads its count
+    /// and its pages in index order: no temporary sort, and no table scan
+    /// (only the unfiltered page walks a whole ordering index, which `LIMIT`
+    /// stops).
+    #[test]
+    fn audit_log_pages_need_no_temp_sort_or_scan() {
+        let s = audit_store(60);
+        let sorts = [
+            None,
+            Some(Sort {
+                field: "timestamp".into(),
+                descending: false,
+            }),
+            Some(Sort {
+                field: "timestamp".into(),
+                descending: true,
+            }),
+        ];
+        for predicates in audit_filters() {
+            for sort in &sorts {
+                for cursor in [
+                    None,
+                    Some(Cursor {
+                        sort_value: Value::Int(1_003),
+                        key: 10,
+                    }),
+                ] {
+                    let spec = QuerySpec {
+                        predicates: predicates.clone(),
+                        sort: sort.clone(),
+                        cursor: cursor.clone(),
+                        direction: PageDirection::After,
+                        limit: 10,
+                    };
+                    let plan = s
+                        .with_read_conn(|c| explain_spec(c, &AUDIT_LOGS, &spec))
+                        .unwrap();
+                    let name: Vec<&str> = predicates.iter().map(|p| p.field.as_str()).collect();
+                    if cursor.is_none() {
+                        assert!(plan_is_page_bounded(&plan), "{name:?} {sort:?}: {plan:?}");
+                    }
+                    // A cursor page is a union of keyset arms, each capped by
+                    // `LIMIT`; every filtered read must seek.
+                    assert!(
+                        predicates.is_empty() || !plan_scans(&plan, "audit_logs"),
+                        "{name:?} {sort:?}: {plan:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The combined instance + user-task filter sorted by timestamp seeks a
+    /// pair-prefixed timestamp index in both directions, so a page never
+    /// walks one scope's entries that miss the other scope (#4282 review).
+    #[test]
+    fn audit_log_pair_filter_timestamp_sort_uses_pair_index() {
+        let s = audit_store(60);
+        let key = |f: &str, v: i64| Predicate::new(f, Op::Eq, vec![Value::Int(v)]);
+        for (descending, index) in [
+            (false, "qx_audit_logs_instance_user_task_time_key"),
+            (true, "qx_audit_logs_instance_user_task_time_key_desc"),
+        ] {
+            let spec = QuerySpec {
+                predicates: vec![key("processInstanceKey", 101), key("userTaskKey", 201)],
+                sort: Some(Sort {
+                    field: "timestamp".into(),
+                    descending,
+                }),
+                limit: 10,
+                ..QuerySpec::default()
+            };
+            let plan = s
+                .with_read_conn(|c| explain_spec(c, &AUDIT_LOGS, &spec))
+                .unwrap();
+            assert!(plan_uses_index(&plan, index), "{descending}: {plan:?}");
+            assert!(plan_is_page_bounded(&plan), "{descending}: {plan:?}");
+        }
+    }
+
+    /// An existing store (opened before #4138) gains the audit-log indexes
+    /// on its next open: they are applied at every open, so no schema bump.
+    #[test]
+    fn reopening_an_older_store_adds_the_audit_log_indexes() {
+        use crate::query::rusqlite::Connection;
+        let dir = std::env::temp_dir().join(format!("qx-upgrade-4138-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rm.sqlite");
+        let new: Vec<&str> = INDEXES
+            .iter()
+            .filter(|i| i.table == "audit_logs")
+            .map(|i| i.name)
+            .collect();
+        assert_eq!(new.len(), 12, "{new:?}");
+        drop(ReadStore::open(Some(&path)).unwrap());
+        {
+            let c = Connection::open(&path).unwrap();
+            for n in &new {
+                c.execute_batch(&format!("DROP INDEX main.\"{n}\""))
+                    .unwrap();
+            }
+        }
+        let store = ReadStore::open(Some(&path)).unwrap();
+        store
+            .with_read_conn(|c| {
+                for n in &new {
+                    let k: i64 = c.query_row(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?1",
+                        [n],
+                        |r| r.get(0),
+                    )?;
+                    assert_eq!(k, 1, "{n} missing after reopen");
+                }
+                let spec = QuerySpec {
+                    predicates: vec![Predicate::new("userTaskKey", Op::Eq, vec![Value::Int(201)])],
+                    sort: Some(Sort {
+                        field: "timestamp".into(),
+                        descending: true,
+                    }),
+                    limit: 10,
+                    ..QuerySpec::default()
+                };
+                let plan = explain_spec(c, &AUDIT_LOGS, &spec)?;
+                assert!(
+                    plan_uses_index(&plan, "qx_audit_logs_user_task_time_key_desc"),
+                    "{plan:?}"
+                );
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn only_audit_logs_have_shard_local_keys() {
+        for r in RESOURCES {
+            assert_eq!(
+                has_shard_local_keys(r),
+                r.name == "audit_logs",
+                "{}",
+                r.name
+            );
+        }
     }
 }
