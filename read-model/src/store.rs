@@ -1351,6 +1351,11 @@ fn drop_all_user_tables(conn: &Connection) -> rusqlite::Result<()> {
 /// version/fingerprint with `exported_position = 0`.
 fn create_fresh_schema(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(SCHEMA)?;
+    // ADR 0073 / #3933: the search families' declared indexes live outside
+    // SCHEMA, so every fresh schema (first open, reset, reseed, incompatible
+    // rebuild) applies them here; otherwise a rebuild drops them until the
+    // next process start and every search scans and sorts the whole table.
+    crate::query::resources::apply_indexes(conn)?;
     conn.execute(
         "INSERT INTO meta (k, v) VALUES ('schema_version', ?1) \
          ON CONFLICT(k) DO UPDATE SET v = excluded.v",
