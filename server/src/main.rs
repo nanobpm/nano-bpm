@@ -68,6 +68,7 @@ mod publication_gate;
 #[cfg(test)]
 mod publication_gate_retry_after_tests;
 mod read_model_maintenance;
+mod replica_read;
 #[cfg(test)]
 mod request_field_guard;
 mod resource_deletion_disposition;
@@ -5355,7 +5356,7 @@ impl ReadExporterCfg {
         &self,
         pid: u64,
         shard: Arc<ReadStore>,
-        active_seed: std::collections::BTreeSet<Key>,
+        active_seed: remote_sink::BootSeed,
     ) -> (
         Arc<dyn ProjectionSink>,
         Option<Arc<remote_sink::InflightIndex>>,
@@ -5662,14 +5663,14 @@ fn build_server(
     // so the boot redelivery delta is not applied again (see
     // `boot_inflight_delta`): a remote transport that stalls mid-tail can no
     // longer leave the gauge stale.
-    let mut active_seeds: std::collections::HashMap<u64, std::collections::BTreeSet<Key>> =
+    let mut active_seeds: std::collections::HashMap<u64, remote_sink::BootSeed> =
         std::collections::HashMap::new();
     let mut live_total = 0usize;
     if remote_mode {
         for (pid, tail) in boot_tails.iter() {
             let live = live_by_pid.remove(pid).unwrap_or_default();
             live_total = live_total.saturating_add(live.len());
-            active_seeds.insert(*pid, remote_sink::active_at_watermark(&live, tail));
+            active_seeds.insert(*pid, remote_sink::BootSeed::new(live, tail));
         }
     }
     let gauge_plan = boot_gauge_plan(remote_mode, live_total);
@@ -11828,13 +11829,34 @@ impl ServerImpl {
                         format!("No process instance with key {key}."),
                     ))
                 }
-                (s, _) => {
-                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                        "Peer error",
-                        500,
-                        format!("peer node {node} returned status {s}"),
-                    ))
-                }
+                (s, _) => match self.process_instance_from_replica(key).await {
+                    // The projecting owner is unreachable (a failover, #4165):
+                    // serve the instance from this node's Raft replica engine.
+                    // Ancestors come from the same replica engine (the read
+                    // model has none of the partition's rows), falling back to
+                    // the local store for a cross-partition parent.
+                    Some(chain) => Resp::Status200_TheProcessInstanceIsSuccessfullyReturned(
+                        process_instance_result(
+                            &chain[0],
+                            &readstore::RootResolver::new(|k| {
+                                chain
+                                    .iter()
+                                    .find(|r| r.key == k)
+                                    .cloned()
+                                    .or_else(|| self.store.process_instance(k))
+                            }),
+                        ),
+                    ),
+                    // No replica copy to answer from: the instance may exist on
+                    // the unreachable owner, so the answer is a retryable 503
+                    // (lifted from the 500 variant by `engine_forbidden::guard`).
+                    None => {
+                        Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(rejection(
+                            ProblemKind::Unavailable,
+                            format!("peer node {node} returned status {s}"),
+                        ))
+                    }
+                },
             });
         }
         match result {
@@ -47638,6 +47660,7 @@ enum SubscriptionHistory {
 }
 
 /// One message subscription row as seen by the message-subscription reads.
+#[derive(Clone)]
 struct MsgSubEntry {
     subscription_key: u64,
     process_definition_id: String,
