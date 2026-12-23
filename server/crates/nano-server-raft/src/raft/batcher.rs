@@ -172,6 +172,14 @@ pub(super) async fn cluster_capability_gate(
     all_members_support(raft, transport, feature).await && transport.cluster_supports(feature).await
 }
 
+/// The capability whose cluster-wide presence admits replicated sequence-flow
+/// ids (#4128): `resource-deletion-drain-v1`, first advertised by v0.24.0, the
+/// release that started writing the ids (#3369). Every release from v0.24.0
+/// on writes them, so the gate is a capability those releases already
+/// advertise, never a new one.
+pub(crate) const SEQUENCE_FLOW_IDS_FEATURE: &str =
+    nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_DRAIN;
+
 /// The disk-pressure start-admission shed decision (#2277): this leader's own
 /// disk is degraded and every member honours the stamp. The single predicate
 /// for both the batcher stamp and the tick's held-start-timer gate.
@@ -745,6 +753,24 @@ impl Batcher {
                     .await
                 {
                     items.iter_mut().for_each(ReplicatedCommand::strip_caller);
+                }
+                // #4128: a deployment replicates its sequence-flow ids
+                // (#3241) only while every member of this group and of the
+                // cluster is v0.24.0 or later. An older replica drops the
+                // unknown `flow_id` on decode, so its journal (and entry
+                // digest) would diverge; until then the leader strips them
+                // and every replica deploys the definition without them.
+                // Gated on a capability v0.24.0 already advertises, NOT a new
+                // one: v0.24.0 to v0.27.0 write the ids unconditionally and
+                // must keep matching. The entry carries the decision, so it is
+                // the same on every replica and on replay, and an older
+                // leader's entry needs no flag.
+                if !cluster_capability_gate(&raft, transport.as_ref(), SEQUENCE_FLOW_IDS_FEATURE)
+                    .await
+                {
+                    items
+                        .iter_mut()
+                        .for_each(ReplicatedCommand::strip_sequence_flow_ids);
                 }
                 // #2277: the disk-pressure start admission, decided HERE —
                 // once, before the log — from this leader's own disk, and

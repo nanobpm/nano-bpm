@@ -703,15 +703,23 @@ fn partition0_leader(c: &Cluster) -> Option<usize> {
 /// have exactly one old member left, or the re-election could pick another
 /// old member.
 fn ensure_partition0_led_by_new(c: &mut Cluster) {
-    let old_members = (0..NODES)
-        .filter(|&j| c.members[j].child.as_ref().map(|x| x.1) == Some(Bin::Old))
+    ensure_partition0_led_by(c, Bin::New);
+}
+
+/// Makes partition 0's leader a member running `bin` while exactly one member
+/// runs the other binary: when that member leads, it is crashed so the
+/// survivors (all on `bin`) elect one of their own, then restarted on its
+/// binary as a follower of the stable leader.
+fn ensure_partition0_led_by(c: &mut Cluster, bin: Bin) {
+    let others = (0..NODES)
+        .filter(|&j| c.members[j].child.as_ref().is_some_and(|x| x.1 != bin))
         .count();
     assert_eq!(
-        old_members, 1,
-        "ensure_partition0_led_by_new needs exactly one old member to guarantee an upgraded leader"
+        others, 1,
+        "ensure_partition0_led_by({bin:?}) needs exactly one member on the other binary \
+         to guarantee a {bin:?} leader"
     );
-    let runs_new =
-        |c: &Cluster, j: usize| c.members[j].child.as_ref().map(|x| x.1) == Some(Bin::New);
+    let runs = |c: &Cluster, j: usize| c.members[j].child.as_ref().map(|x| x.1) == Some(bin);
     let mut leader = None;
     wait_for(
         "every live member to agree on partition 0's leader",
@@ -722,16 +730,21 @@ fn ensure_partition0_led_by_new(c: &mut Cluster) {
         },
         c,
     );
-    let Some(old) = leader.filter(|&l| !runs_new(c, l)) else {
+    let Some(other) = leader.filter(|&l| !runs(c, l)) else {
         return;
     };
-    kill_and_await_reelection(c, old);
-    c.start(old, Bin::Old);
-    wait_ready(c, old);
+    let other_bin = c.members[other]
+        .child
+        .as_ref()
+        .map(|x| x.1)
+        .expect("the leader runs");
+    kill_and_await_reelection(c, other);
+    c.start(other, other_bin);
+    wait_ready(c, other);
     wait_for(
-        "an upgraded member to lead partition 0 with the old member back",
+        &format!("a {bin:?} member to lead partition 0 with the {other_bin:?} member back"),
         Duration::from_secs(60),
-        || partition0_leader(c).is_some_and(|l| runs_new(c, l)),
+        || partition0_leader(c).is_some_and(|l| runs(c, l)),
         c,
     );
 }
@@ -1373,8 +1386,8 @@ fn drive_until_covered(
 #[test]
 #[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
 fn capability_latch_survives_a_real_mixed_binary_rolling_upgrade() {
-    if feature() == ENFORCEMENT_FEATURE {
-        eprintln!("[upgrade] skipped: {ENFORCEMENT_FEATURE} is a setting, not a capability latch");
+    if feature() == ENFORCEMENT_FEATURE || feature() == SEQUENCE_FLOW_IDS_FEATURE {
+        eprintln!("[upgrade] skipped: {} is not a capability latch", feature());
         return;
     }
     envelope_field(); // fail fast on an unsupported NANO_UPGRADE_FEATURE
@@ -1782,6 +1795,195 @@ fn partition_log_deployments_survive_a_real_quiesced_upgrade() {
         }
         keys.extend(create_instances(&c, id, 2));
         assert_visible_everywhere(&mut c, &keys);
+        c.assert_no_divergence(&format!("after restarting node {id} on HEAD"));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// #4128: sequence-flow ids across a REAL rolling upgrade.
+// ---------------------------------------------------------------------------
+
+/// `NANO_UPGRADE_FEATURE` of the #4128 scenario. Not a capability: the CI
+/// matrix pins the old release, once from before v0.24.0 (which drops the
+/// `flow_id` of a replicated definition) and once from v0.24.0 to v0.27.0
+/// (which writes it unconditionally). HEAD must match both.
+const SEQUENCE_FLOW_IDS_FEATURE: &str = "sequence-flow-ids";
+/// The v0.24.0 capability HEAD gates replicated flow ids on.
+const SEQUENCE_FLOW_IDS_GATE: &str = "resource-deletion-drain-v1";
+
+/// Deploys `id` through `via` and runs it on every partition through every
+/// live member: each straight-through instance journals a
+/// `SequenceFlowTaken` from the replicated definition.
+fn deploy_and_run(c: &Cluster, via: usize, id: &str) {
+    deploy_resource(c, via, &format!("{id}.bpmn"), &straight_through_bpmn(id));
+    for j in (0..NODES).filter(|&j| c.members[j].child.is_some()) {
+        create_on_every_partition(c, j, id);
+    }
+}
+
+/// Asserts whether the replicated definition of `process` carries its
+/// sequence-flow id (`flow_id`) in `member`'s Raft log, on every partition
+/// that holds it: the deployment on partition 0 and every install copy
+/// distributed to the others. At least one carrier must exist, so the check
+/// never passes vacuously.
+///
+/// A commit needs only a quorum, and a create through `member` is served by
+/// the partition's leader, so a member that has just restarted may still be
+/// catching up: the check first waits for the deployment to reach its log.
+fn assert_replicated_flow_ids(c: &Cluster, member: usize, process: &str, expected: bool) {
+    for (p, index, carries) in replicated_flow_ids(c, member, process) {
+        assert_eq!(
+            carries,
+            expected,
+            "node {member} partition {p} entry {index} for {process}: expected the \
+             replicated definition {} sequence-flow ids",
+            if expected { "to carry" } else { "to omit" }
+        );
+    }
+}
+
+/// Deploys and runs `{prefix}_1`, `{prefix}_2`, ... through `via` until a
+/// definition replicates with its sequence-flow id, and returns every process
+/// it deployed. A HEAD leader also omits the ids while a member is
+/// unreachable, and a member that answers `wait_ready` may still be behind a
+/// peer's open circuit breaker, so the first deployments may omit them. It
+/// must not stay that way: the ids have to appear within a minute.
+fn deploy_until_flow_ids(c: &Cluster, via: usize, member: usize, prefix: &str) -> Vec<String> {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut deployed = Vec::new();
+    loop {
+        let process = format!("{prefix}_{}", deployed.len() + 1);
+        deploy_and_run(c, via, &process);
+        let carried = replicated_flow_ids(c, member, &process)
+            .iter()
+            .all(|(_, _, carries)| *carries);
+        deployed.push(process);
+        if carried {
+            return deployed;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no deployment replicated its sequence-flow ids within 60 s: {deployed:?}"
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// Every replicated definition of `process` in `member`'s Raft log, as
+/// (partition, index, whether it carries a `flow_id`). Never empty.
+fn replicated_flow_ids(c: &Cluster, member: usize, process: &str) -> Vec<(u64, u64, bool)> {
+    let name = format!("\"{process}\"");
+    // Every logged item that carries the definition, as (partition, index,
+    // payload). Reads the batches directly: `raft_items` stamps each item with
+    // the latch envelope field, which this non-latch feature has none of.
+    let carriers = || -> Vec<(u64, u64, String)> {
+        let mut found = Vec::new();
+        for p in 0..PARTITIONS {
+            for (index, normal) in raft_batches(&c.members[member].data, p) {
+                for raw in normal["items"].as_array().into_iter().flatten() {
+                    let payload = raw.to_string();
+                    // A definition-carrying item (a deploy or an install copy)
+                    // names the process and lists its `elements`; a create
+                    // names only the id.
+                    if payload.contains(&name) && payload.contains("\"elements\"") {
+                        found.push((p, index, payload));
+                    }
+                }
+            }
+        }
+        found
+    };
+    wait_for(
+        &format!("node {member} to hold a replicated definition of {process} in its Raft log"),
+        Duration::from_secs(60),
+        || !carriers().is_empty(),
+        c,
+    );
+    carriers()
+        .into_iter()
+        .map(|(p, index, payload)| (p, index, payload.contains("\"flow_id\"")))
+        .collect()
+}
+
+#[test]
+#[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
+fn sequence_flow_ids_agree_across_a_real_rolling_upgrade() {
+    if feature() != SEQUENCE_FLOW_IDS_FEATURE {
+        eprintln!(
+            "[upgrade] skipped: NANO_UPGRADE_FEATURE={} (this scenario needs \
+             NANO_UPGRADE_FEATURE={SEQUENCE_FLOW_IDS_FEATURE})",
+            feature()
+        );
+        return;
+    }
+    let old = std::fs::read(Bin::Old.path()).expect("read the old binary");
+    let old_writes_ids = binary_carries_feature(&old, SEQUENCE_FLOW_IDS_GATE);
+    eprintln!(
+        "[upgrade] old binary {} sequence-flow ids",
+        if old_writes_ids {
+            "writes (v0.24.0 or later)"
+        } else {
+            "drops (before v0.24.0)"
+        }
+    );
+    let mut c = Cluster::new("flow-ids");
+    for id in 0..NODES {
+        c.start(id, Bin::Old);
+    }
+    for id in 0..NODES {
+        wait_ready(&c, id);
+    }
+    wait_all_partitions_led(&c);
+    let mut deployed = Vec::new();
+    deploy_and_run(&c, 0, "all_old");
+    deployed.push("all_old".to_string());
+    assert_replicated_flow_ids(&c, 0, "all_old", old_writes_ids);
+    c.assert_no_divergence("on the all-old cluster");
+
+    // One member upgraded: an old leader deploys and runs, the new
+    // follower applies its entries.
+    kill_and_await_reelection(&mut c, 0);
+    c.start(0, Bin::New);
+    wait_ready(&c, 0);
+    wait_all_partitions_led(&c);
+    ensure_partition0_led_by(&mut c, Bin::Old);
+    deploy_and_run(&c, 0, "old_leader");
+    deployed.push("old_leader".to_string());
+    assert_replicated_flow_ids(&c, 0, "old_leader", old_writes_ids);
+    c.assert_no_divergence("with an old leader and a new follower");
+
+    // Two members upgraded: a new leader deploys and runs, the old follower
+    // applies its entries.
+    kill_and_await_reelection(&mut c, 1);
+    c.start(1, Bin::New);
+    wait_ready(&c, 1);
+    wait_all_partitions_led(&c);
+    ensure_partition0_led_by(&mut c, Bin::New);
+    if old_writes_ids {
+        deployed.extend(deploy_until_flow_ids(&c, 2, 0, "new_leader"));
+    } else {
+        deploy_and_run(&c, 2, "new_leader");
+        deployed.push("new_leader".to_string());
+        assert_replicated_flow_ids(&c, 0, "new_leader", false);
+    }
+    c.assert_no_divergence("with a new leader and an old follower");
+
+    // Every member upgraded: a restart replays every retained entry, old
+    // and new, and the cluster keeps deploying and running.
+    kill_and_await_reelection(&mut c, 2);
+    c.start(2, Bin::New);
+    wait_ready(&c, 2);
+    wait_all_partitions_led(&c);
+    deployed.extend(deploy_until_flow_ids(&c, 1, 0, "all_new"));
+    c.assert_no_divergence("on the all-new cluster");
+    for id in 0..NODES {
+        kill_and_await_reelection(&mut c, id);
+        c.start(id, Bin::New);
+        wait_ready(&c, id);
+        wait_all_partitions_led(&c);
+        for process in &deployed {
+            create_on_every_partition(&c, id, process);
+        }
         c.assert_no_divergence(&format!("after restarting node {id} on HEAD"));
     }
 }

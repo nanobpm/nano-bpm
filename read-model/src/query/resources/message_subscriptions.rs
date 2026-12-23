@@ -642,5 +642,25 @@ pub fn process_definitions_by_keys(
     Ok(out)
 }
 
+/// This family's resources with an explicitly declared admitted filter ×
+/// sort shape list (#3887); see [`Family::admitted`](super::Family::admitted).
+pub const ADMITTED: &[(&str, &[crate::query::testing::QueryShape])] =
+    &[("correlatedMessageSubscriptions", CORRELATED_ADMITTED_SHAPES)];
+
+/// This family's entries of the plan-guard ratchet (#3887); see
+/// [`Family::unbounded_ratchet`](super::Family::unbounded_ratchet).
+pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[
+    (
+        "messageSubscriptions",
+        78,
+        "https://github.com/nanobpm/nano-bpm/issues/3995",
+    ),
+    (
+        "correlatedMessageSubscriptions",
+        89,
+        "https://github.com/nanobpm/nano-bpm/issues/3996",
+    ),
+];
+
 #[cfg(test)]
 mod tests;

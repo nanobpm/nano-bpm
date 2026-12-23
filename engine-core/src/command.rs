@@ -1710,6 +1710,37 @@ impl UserTaskChangeset {
 }
 
 impl Command {
+    /// Clears the sequence-flow ids (#3241) of every process definition this
+    /// command newly deploys. The replication leader calls it while any
+    /// member predates the field (#4128), so the entry decodes to the same
+    /// definition on every replica and on replay.
+    ///
+    /// An install ([`Command::InstallDeployment`]) is deliberately left alone:
+    /// it copies a definition partition 0 already committed, whose ids record
+    /// that deployment's own decision. Stripping the copy when the gate
+    /// happens to be closed (an unreachable member) would give other
+    /// partitions an id-less version of a definition partition 0 holds with
+    /// ids. A copy of a deployment made while an old member was present
+    /// carries no ids already. Returns whether any id was present.
+    pub fn strip_sequence_flow_ids(&mut self) -> bool {
+        let mut had = false;
+        match self {
+            Command::DeployProcess(process) => had = process.strip_sequence_flow_ids(),
+            Command::DeployResources(processes) => {
+                for process in processes {
+                    had |= process.strip_sequence_flow_ids();
+                }
+            }
+            Command::DeployBundle(bundle) => {
+                for process in &mut bundle.processes {
+                    had |= process.strip_sequence_flow_ids();
+                }
+            }
+            _ => {}
+        }
+        had
+    }
+
     /// Whether this command carries the replicated authorization enforcement
     /// policy (#2827): a [`crate::identity::IdentityCommand::SetEnforcementPolicy`],
     /// or an install whose records (nested staged ones included) hold an

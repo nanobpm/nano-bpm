@@ -507,6 +507,18 @@ pub const INDEXES: &[IndexDecl] = &[
     },
 ];
 
+/// This family's resources with an explicitly declared admitted filter ×
+/// sort shape list (#3887); see [`Family::admitted`](super::Family::admitted).
+pub const ADMITTED: &[(&str, &[crate::query::testing::QueryShape])] = &[];
+
+/// This family's entries of the plan-guard ratchet (#3887); see
+/// [`Family::unbounded_ratchet`](super::Family::unbounded_ratchet).
+pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[(
+    "incidents",
+    4,
+    "https://github.com/nanobpm/nano-bpm/issues/4002",
+)];
+
 #[cfg(test)]
 mod tests {
     use nanobpmn_engine_core::{Event, IncidentKind};
