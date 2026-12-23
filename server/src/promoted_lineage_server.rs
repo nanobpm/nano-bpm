@@ -586,6 +586,51 @@ impl ServerImpl {
         )
     }
 
+    /// Pins `p` to the adoption an install with token `observed` completes,
+    /// BEFORE the receiver is published (#3704 review), so the inbound
+    /// sender guard holds from the receiver's first RPC on. Call it after
+    /// [`Self::adoption_token_if_persisted`]: a 0 token pins nothing unless
+    /// `adopted_receiver` (a fresh rebuild of a node that already adopted the
+    /// lineage, which must stay pinned to it).
+    pub(crate) fn pin_adoption_before_publish(
+        &self,
+        p: u64,
+        observed: u64,
+        adopted_receiver: bool,
+    ) {
+        let me = u64::from(self.engine.topology().node_id);
+        let register = self
+            .promotion_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&p)
+            .copied();
+        if let Some(pin) = crate::adopted_lineage_guard::pin_before_publish(
+            observed != 0 || adopted_receiver,
+            register,
+            me,
+            crate::fence::NO_LEADER,
+        ) {
+            self.receiver_adopted
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(p, pin);
+        }
+    }
+
+    /// Whether this node follows another node's adopted lineage of `p`
+    /// (#3704 review): a completed adoption, or a durable adoption record
+    /// covering `p`. Such a node is a receiver, never a voter of the old group.
+    pub(crate) fn is_adopted_receiver(&self, p: u64) -> bool {
+        if self.receiver_adopted_for(p).is_some() {
+            return true;
+        }
+        let Some(root) = self.observer_promotion_root() else {
+            return false;
+        };
+        matches!(adopted_lineage::read_record(&root), Ok(Some(r)) if r.of(p).is_some())
+    }
+
     /// Refuses an inbound Raft RPC to `part` (partition `p`) whose leader or
     /// candidate is outside the adopted lineage `p` follows (#3704 review; see
     /// [`crate::adopted_lineage_guard`]). The pin is seeded with the promotion

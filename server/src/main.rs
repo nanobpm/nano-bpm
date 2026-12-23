@@ -29122,16 +29122,22 @@ impl ServerImpl {
                 } else {
                     self.adoption_token_if_persisted(p, adoption_token)
                 };
-                self.install_raft_group(p, part.clone(), observed);
-                self.bind_unseeded_generation(p, &part);
+                // #3704 review: pin the adopted lineage BEFORE publishing the
+                // empty receiver, so the old lineage can never populate it.
                 if let Some((epoch, _)) = expected {
-                    // #3704: the old member is retired, so its voting log
-                    // can go; boot finishes a discard that fails here.
-                    self.discard_adopted_voting_log(p);
                     self.receiver_adopted
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .insert(p, (epoch, leader_node));
+                } else {
+                    self.pin_adoption_before_publish(p, observed, false);
+                }
+                self.install_raft_group(p, part.clone(), observed);
+                self.bind_unseeded_generation(p, &part);
+                if expected.is_some() {
+                    // #3704: the old member is retired, so its voting log
+                    // can go; boot finishes a discard that fails here.
+                    self.discard_adopted_voting_log(p);
                 }
                 #[cfg(test)]
                 self.rebuild_depth_probe
@@ -29272,7 +29278,9 @@ impl ServerImpl {
             .and_then(|old| old.raft.metrics().borrow().current_leader)
             .map(|l| l != me)
             .unwrap_or(false);
-        let fresh_receiver = !i_own || peer_leads;
+        // #3704 review: a node that adopted another lineage is a receiver of
+        // it in every mode, never a voter resuming the old membership.
+        let adopted_receiver = self.is_adopted_receiver(p);
         // In `quorum` mode (the default) a followed partition is a VOTER: its
         // durable log + persisted vote back the write quorum, so recovering it
         // onto an empty volatile log would discard committed state and could let
@@ -29286,9 +29294,14 @@ impl ServerImpl {
         // observer (ADR 0072) is a non-voting learner of every group in BOTH
         // modes, so — like a leader-durable follower — it is disposable and
         // always resyncs fresh after a shutdown or divergence.
-        let voter_must_resume = !follower_is_disposable_learner(
-            self.replication_mode == ReplicationMode::LeaderDurable,
-            topology.is_local_observer(),
+        let (fresh_receiver, voter_must_resume) = crate::adopted_lineage_guard::recovery_rebuild(
+            adopted_receiver,
+            follower_is_disposable_learner(
+                self.replication_mode == ReplicationMode::LeaderDurable,
+                topology.is_local_observer(),
+            ),
+            i_own,
+            peer_leads,
         );
         // A DIVERGED quorum voter cannot be resynced in place: the fresh-receiver
         // path rebuilds its voting identity on an empty volatile log, discarding
@@ -29373,8 +29386,13 @@ impl ServerImpl {
                     recovery_install_adoption_token(rebuilt_fresh, adoption_token),
                 );
                 let part = Arc::new(part);
+                // #3704 review: pin before publishing the receiver.
+                self.pin_adoption_before_publish(p, observed, rebuilt_fresh && adopted_receiver);
                 self.install_raft_group(p, part.clone(), observed);
                 self.bind_unseeded_generation(p, &part);
+                if rebuilt_fresh && adopted_receiver {
+                    self.discard_adopted_voting_log(p);
+                }
                 tracing::info!(
                     "raft: node {me} auto-recovered shutdown partition {p} ({})",
                     if divergence.is_some() {

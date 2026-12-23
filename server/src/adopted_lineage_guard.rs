@@ -48,9 +48,83 @@ pub(crate) fn refuses(
     true
 }
 
+/// The pin an installer sets BEFORE it publishes a receiver that completes
+/// a pending adoption (#3704 review): the promotion `register` `(epoch,
+/// leader)` when the install completes an adoption (`completes`: a non-zero
+/// adoption token) of another node's lineage. `None` leaves the pin as it
+/// is. Setting it before publication closes the window in which the empty
+/// receiver would accept the old lineage.
+pub(crate) fn pin_before_publish(
+    completes: bool,
+    register: Option<(u64, u64)>,
+    me: u64,
+    no_leader: u64,
+) -> Option<(u64, u64)> {
+    if !completes {
+        return None;
+    }
+    match register {
+        Some((epoch, leader)) if leader != me && leader != no_leader => Some((epoch, leader)),
+        _ => None,
+    }
+}
+
+/// How a shutdown recovery rebuilds a partition (#3704 review):
+/// `(fresh_receiver, voter_must_resume)`. A node that adopted another
+/// lineage (`adopted_receiver`) is a receiver of it in every mode: it is
+/// always rebuilt fresh and never resumes its old voting log, which would
+/// restore the original voting membership. Otherwise a quorum voter resumes
+/// its durable log and a disposable learner (`disposable`) rebuilds fresh
+/// when another node leads.
+pub(crate) fn recovery_rebuild(
+    adopted_receiver: bool,
+    disposable: bool,
+    i_own: bool,
+    peer_leads: bool,
+) -> (bool, bool) {
+    if adopted_receiver {
+        return (true, false);
+    }
+    (!i_own || peer_leads, !disposable)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::refuses;
+    use super::{pin_before_publish, recovery_rebuild, refuses};
+
+    const NL: u64 = u64::MAX;
+
+    /// Only an install that completes an adoption of another node's lineage
+    /// pins the receiver, and it pins the register's adoption.
+    #[test]
+    fn a_completing_install_pins_before_publication() {
+        assert_eq!(pin_before_publish(true, Some((5, 3)), 1, NL), Some((5, 3)));
+        assert_eq!(pin_before_publish(false, Some((5, 3)), 1, NL), None);
+        assert_eq!(pin_before_publish(true, Some((5, 1)), 1, NL), None);
+        assert_eq!(pin_before_publish(true, Some((5, NL)), 1, NL), None);
+        assert_eq!(pin_before_publish(true, None, 1, NL), None);
+    }
+
+    /// An adopted receiver is rebuilt fresh even as a quorum voter that owns
+    /// the partition: resuming its durable log would restore the old voting
+    /// membership. Everyone else keeps the voter/learner policy.
+    #[test]
+    fn an_adopted_receiver_never_resumes_its_voting_log() {
+        for disposable in [false, true] {
+            for i_own in [false, true] {
+                for peer in [false, true] {
+                    assert_eq!(
+                        recovery_rebuild(true, disposable, i_own, peer),
+                        (true, false)
+                    );
+                    assert_eq!(
+                        recovery_rebuild(false, disposable, i_own, peer),
+                        (!i_own || peer, !disposable)
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn unpinned_partitions_accept_every_sender() {

@@ -3024,3 +3024,66 @@ async fn restored_receiver_refuses_the_unadopted_original_leader() {
     }
     shutdown_cluster(&nodes, handles).await;
 }
+
+/// #3704 review: a quorum-mode voter that adopted a promoted observer's
+/// lineage is a receiver of it. A shutdown before it caught up must rebuild
+/// it as a FRESH receiver, pinned to the adopted lineage before it is
+/// published, never resume its old voting membership. Red before the fix:
+/// the recovery classified it as a quorum voter (resume the voting log, or
+/// refuse without one) and the rebuilt member was not pinned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn quorum_shutdown_recovery_keeps_an_adopted_receiver_on_its_lineage() {
+    let (nodes, _peers, handles) = boot_observer_cluster(ReplicationMode::Quorum).await;
+    let node = &nodes[1];
+    let p = followed_partition(node);
+    let original = leader_view(&nodes[0], p).expect("original leader");
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(node, root.path());
+    let promoted = u64::from(OBSERVER);
+    assert!(node.handle_promotion(p, 99, promoted).await, "adopted");
+    // Simulate a restart-free loss of the in-memory pin: the durable record
+    // alone must classify the node as an adopted receiver.
+    node.receiver_adopted
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&p);
+    for n in 0..4u32 {
+        node.peers.fail_node(n).await;
+    }
+    node.raft_registry()
+        .get(p)
+        .expect("hosted")
+        .raft
+        .shutdown()
+        .await
+        .ok();
+    assert!(
+        node.recover_shutdown_partition(p).await,
+        "the adopted receiver is rebuilt fresh"
+    );
+    assert_eq!(
+        voters_of(node, p),
+        Vec::<u64>::new(),
+        "the old voting membership is not restored"
+    );
+    let part = node.raft_registry().get(p).expect("receiver");
+    let term = 1_000;
+    assert!(
+        node.refuse_unadopted_raft_sender(p, &part, &vote_from(original, term))
+            .await
+            .is_err(),
+        "the original leader is refused"
+    );
+    assert!(
+        node.refuse_unadopted_raft_sender(p, &part, &vote_from(promoted, term))
+            .await
+            .is_ok(),
+        "the adopted leader is accepted"
+    );
+    for q in 0..3u64 {
+        if let Some(part) = node.raft_registry().get(q) {
+            part.raft.shutdown().await.ok();
+        }
+    }
+    shutdown_cluster(&nodes, handles).await;
+}
