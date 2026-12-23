@@ -647,6 +647,43 @@ mod tests {
         assert!(read > limit, "several sources each read a page: {read}");
     }
 
+    /// After `reset()` and `reset_for_reseed()`, an unscoped open-wait
+    /// search including user tasks still finds the wait-order indexes it
+    /// names with `INDEXED BY` (the reset paths re-apply the query-layer
+    /// indexes, #4203), on an empty and on a populated store.
+    #[test]
+    fn unscoped_search_works_after_both_reset_paths() {
+        let q = OpenWaitQuery {
+            instances: None,
+            kinds: OpenWaitKinds::ALL,
+            after: None,
+            limit: 50,
+        };
+        let user_tasks = OpenWaitQuery {
+            kinds: OpenWaitKinds {
+                user_task: true,
+                ..OpenWaitKinds::default()
+            },
+            ..q
+        };
+        let resets: [fn(&ReadStore) -> rusqlite::Result<()>; 2] =
+            [ReadStore::reset, ReadStore::reset_for_reseed];
+        for reset in resets {
+            for populated in [false, true] {
+                let store = if populated {
+                    fixture()
+                } else {
+                    ReadStore::open(None).unwrap()
+                };
+                reset(&store).unwrap();
+                for query in [&q, &user_tasks] {
+                    assert!(store.open_waits_page(query).unwrap().is_empty());
+                    assert_eq!(store.count_open_waits(None, query.kinds).unwrap(), 0);
+                }
+            }
+        }
+    }
+
     /// A cursor whose row is gone (or never existed) resumes at the next row,
     /// on either side of the sign boundary.
     #[test]
