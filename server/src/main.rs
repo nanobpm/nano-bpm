@@ -69,6 +69,8 @@ mod free_text_input_tests;
 mod mcp;
 #[cfg(test)]
 mod optional_body_guard;
+mod promoted_lineage;
+mod promoted_lineage_server;
 #[cfg(feature = "console")]
 mod provisioning;
 mod publication_gate;
@@ -7923,6 +7925,9 @@ pub(crate) struct RebuildDepthProbe {
     /// Receiver rebuilds that installed a new member (#3590): a duplicate
     /// promotion announcement must never rebuild an adopted receiver twice.
     pub(crate) receiver_rebuilds: Arc<std::sync::atomic::AtomicUsize>,
+    /// Test override of the data root a manual observer promotion persists
+    /// its lineage under (#3703); in-process test nodes have no data dir.
+    pub(crate) promotion_data_root: Arc<std::sync::Mutex<Option<PathBuf>>>,
 }
 
 /// Recovery-tick passes a returning owner waits for an in-flight hand-off before
@@ -12106,7 +12111,7 @@ impl ServerImpl {
             .promotion_formed_epoch
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let marker = raft_log_dir_for(p).map(|d| promotion_formed_epoch_marker(&d));
+        let marker = self.formed_epoch_marker(p);
         let res = record_assigned_promotion_epoch(&mut formed, p, epoch, marker.as_deref());
         if let Err(e) = &res {
             tracing::error!(
@@ -12134,7 +12139,7 @@ impl ServerImpl {
         // The formed-epoch watermark survives a restart (#3479 review): an
         // empty in-memory map after a reboot must not let a fresh log reuse
         // a lineage a surviving owner still holds.
-        let marker = raft_log_dir_for(p).map(|d| promotion_formed_epoch_marker(&d));
+        let marker = self.formed_epoch_marker(p);
         let prior = match restart_safe_formed_epoch(formed.get(&p).copied(), marker.as_deref()) {
             Ok(prior) => prior,
             Err(e) => {
@@ -25465,6 +25470,9 @@ impl ServerImpl {
             // a followed partition may be hosted fresh on (re)boot (below).
             let leader_durable = server.replication_mode == ReplicationMode::LeaderDurable;
 
+            // #3703: resume a committed manual observer promotion's lineage.
+            let promoted = server.recover_promoted_lineage_at_boot(&topology);
+
             // Host a member for every partition this node replicates. For a
             // partition this node OWNS, the Raft state machine drives the SAME
             // engine actor the rest of the server reads/dispatches/times from
@@ -25505,6 +25513,12 @@ impl ServerImpl {
                         None => continue,
                     },
                 };
+                if let Some(epoch) = promoted.as_ref().and_then(|m| m.epoch_of(p)) {
+                    server
+                        .resume_promoted_partition(p, epoch, engine, transport.clone())
+                        .await;
+                    continue;
+                }
                 // Purge-hole → snapshot fallback (issue #111) applies only to a
                 // partition this node REPLICATES but does not own: such a partition
                 // always has a leader elsewhere (its owner or a failover incumbent)
@@ -25631,6 +25645,10 @@ impl ServerImpl {
                         server.gc_recovery_incomplete.store(true, Ordering::Relaxed);
                     }
                 }
+            }
+
+            if let Some(marker) = &promoted {
+                server.resume_observer_promotion(marker).await;
             }
 
             // Settle barrier (ADR 0003): before forming any group, wait until the
@@ -27006,7 +27024,6 @@ impl ServerImpl {
         epoch: u64,
         require_seeded: bool,
     ) -> Option<Arc<crate::raft::RaftPartition>> {
-        use crate::raft::RaftPartition;
         let topology = self.engine.topology().clone();
         let me = topology.node_id as u64;
 
@@ -27037,18 +27054,16 @@ impl ServerImpl {
         // No local exporter unless this node statically owns `p`; a promoted
         // replica must evict terminal shells itself (see bootstrap_member).
         let evict_terminal = self.engine.local_for_partition(p).is_none();
-        let part =
-            match RaftPartition::bootstrap_member(me, p, engine, transport, None, evict_terminal)
-                .await
-            {
-                Ok(part) => Arc::new(part),
-                Err(e) => {
-                    tracing::error!(
-                        "leader-durable: promote partition {p} failed to build group: {e}"
-                    );
-                    return None;
-                }
-            };
+        let built = self
+            .bootstrap_promotion_member(me, p, engine, transport, require_seeded, evict_terminal)
+            .await;
+        let part = match built {
+            Ok(part) => Arc::new(part),
+            Err(e) => {
+                tracing::error!("leader-durable: promote partition {p} failed to build group: {e}");
+                return None;
+            }
+        };
         // An observer promotion's lineage accepts no proposal (client write
         // or background serving) until every partition is promoted and
         // published: a later partition's failure rolls this one back, which
@@ -27183,6 +27198,8 @@ impl ServerImpl {
                 });
             }
         }
+        // #3703: never restage over a committed durable lineage.
+        self.refuse_promotion_over_committed_marker()?;
         let report = self.promote_observer_serialized(generation).await?;
         *done = Some(CompletedObserverPromotion {
             generation,
@@ -27248,6 +27265,8 @@ impl ServerImpl {
         }
 
         let me = u64::from(topology.node_id);
+        // #3703: stage the durable lineage before any lineage changes.
+        let root = self.stage_promoted_lineage(n)?;
         // Phase 1, LOCAL only: promote every partition without telling any
         // peer. If one fails, roll back every partition touched so far, so no
         // partition is left promoted and writable next to an unpromoted one.
@@ -27316,6 +27335,7 @@ impl ServerImpl {
                         epoch,
                         promoted: true,
                         applied_index,
+                        durable: root.is_some(),
                     });
                 }
                 _ => {
@@ -27328,21 +27348,9 @@ impl ServerImpl {
                     // could then promote and lose its data: the rebuild marks
                     // it unseeded (`rebuild_engine_for_receiver`), so the
                     // preflight refuses it until a leader reseeds it.
-                    let mut rolled_back = Vec::new();
-                    for (q, &epoch_q) in (0..=p).zip(epochs.iter()) {
-                        // A newer lineage adopted meanwhile is preserved:
-                        // only a partition still holding this promotion's
-                        // reservation is rolled back.
-                        if !self.holds_recovery_reservation(q, epoch_q) {
-                            continue;
-                        }
-                        if self.rebuild_as_receiver(q, crate::fence::NO_LEADER).await {
-                            rolled_back.push(q);
-                        }
-                    }
-                    for &(q, epoch, prev) in &reserved {
-                        self.release_recovery_epoch(q, epoch, prev);
-                    }
+                    let rolled_back = self
+                        .roll_back_observer_promotion(p, &epochs, &reserved, root.as_deref())
+                        .await;
                     return Err(ObserverPromotionError::Failed {
                         partition: p,
                         rolled_back,
@@ -27350,6 +27358,15 @@ impl ServerImpl {
                 }
             }
         }
+        // #3703: make every promoted lineage durable before it accepts a write.
+        self.persist_promoted_lineage(
+            root.as_deref(),
+            (me, generation, n),
+            &promoted_parts,
+            &epochs,
+            &reserved,
+        )
+        .await?;
         // Phase 2: every partition is promoted. Publish them (unstage), then
         // announce each and re-add the members as learners, then fence
         // returning voters.
@@ -27978,7 +27995,7 @@ impl ServerImpl {
             .promotion_formed_epoch
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let marker = raft_log_dir_for(partition).map(|d| promotion_formed_epoch_marker(&d));
+        let marker = self.formed_epoch_marker(partition);
         let retained =
             restart_safe_formed_epoch(formed.get(&partition).copied(), marker.as_deref())?;
         let key = HandoffReservation {
@@ -28463,10 +28480,15 @@ impl ServerImpl {
         // register between this handler's decision and its rebuild, and an
         // older handler can never replace a newer receiver and still ack.
         let rebuild_guard = self.partition_rebuild_lock(p).lock_owned().await;
-        // Fence decision under the lock: wins(epoch, leader) iff strictly newer, or
-        // same epoch with a lower node id. `cur_leader` defaults to u64::MAX so any
-        // real promotion at epoch >= 1 beats the implicit (0, _) incumbent state.
+        // #3703: retire a superseded lineage's marker first, under its lock.
         let (adopt, i_lead_here, adopted_generation) = {
+            let marker_guard = promoted_lineage::marker_lock();
+            if !self.retire_marker_before_adoption(&marker_guard, p, epoch, leader_node, me) {
+                return false;
+            }
+            // Fence decision under the lock: wins(epoch, leader) iff strictly newer, or
+            // same epoch with a lower node id. `cur_leader` defaults to u64::MAX so any
+            // real promotion at epoch >= 1 beats the implicit (0, _) incumbent state.
             let mut map = self
                 .promotion_epoch
                 .lock()
@@ -29277,8 +29299,9 @@ impl ServerImpl {
             tracing::error!(
                 partition = p,
                 "the raft core of a PROMOTED observer's lineage is SHUTDOWN — NOT rebuilding it \
-                 as a receiver (no voter is left to resync it); re-run `cluster promote-observer` \
-                 with a higher --generation to recover it (#3590)"
+                 as a receiver (no voter is left to resync it); with a durable promoted lineage \
+                 (a committed promotion marker) restart the node to recover it (#3703), \
+                 otherwise re-run `cluster promote-observer` with a higher --generation (#3590)"
             );
             return false;
         }
@@ -40951,6 +40974,8 @@ pub(crate) enum ObserverPromotionError {
     /// This observer already leads a live promotion at another `generation`
     /// (HTTP 409).
     AlreadyPromoted { generation: u64 },
+    /// A committed durable promoted lineage at `generation` (#3703, 409); nothing changed.
+    DurableLineageHeld { generation: u64 },
     /// Partition `partition` failed to promote; the partitions in
     /// `rolled_back` were rebuilt as leaderless receivers, so none is left
     /// promoted (HTTP 500). The request can be retried.
@@ -40958,6 +40983,8 @@ pub(crate) enum ObserverPromotionError {
         partition: u64,
         rolled_back: Vec<u64>,
     },
+    /// Staging the durable lineage failed (#3703, HTTP 500); still an observer, retry.
+    Persist(String),
 }
 
 /// A completed manual observer promotion (#3590): its operator-supplied
@@ -41016,6 +41043,9 @@ impl std::fmt::Display for ObserverPromotionError {
                 "this observer already leads a live promotion at recovery generation \
                  {generation}; repeat that generation to read its report"
             ),
+            Self::DurableLineageHeld { .. } | Self::Persist(_) => {
+                promoted_lineage_server::fmt_promotion_error(f, self)
+            }
             Self::Failed {
                 partition,
                 rolled_back,
@@ -41041,6 +41071,8 @@ pub(crate) struct ObserverPromotion {
     /// a retry after a rolled-back attempt rebuilt the replica as a fresh
     /// receiver (the engine state is kept, the lost lineage's index is not).
     pub(crate) applied_index: Option<u64>,
+    /// Lineage on a restart-surviving Raft log (#3703); `false` without a data dir.
+    pub(crate) durable: bool,
 }
 
 /// The manual observer-promotion liveness verdict for one voter (#3590),
@@ -41119,12 +41151,13 @@ async fn promote_observer_handler(server: ServerImpl, generation: Option<&str>) 
             e @ (ObserverPromotionError::Refused(_)
             | ObserverPromotionError::InProgress
             | ObserverPromotionError::Generation(_)
-            | ObserverPromotionError::AlreadyPromoted { .. }),
+            | ObserverPromotionError::AlreadyPromoted { .. }
+            | ObserverPromotionError::DurableLineageHeld { .. }),
         ) => (
             StatusCode::CONFLICT,
             serde_json::json!({ "detail": e.to_string() }),
         ),
-        Err(e @ ObserverPromotionError::Failed { .. }) => (
+        Err(e @ (ObserverPromotionError::Failed { .. } | ObserverPromotionError::Persist(_))) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             serde_json::json!({ "detail": e.to_string() }),
         ),
@@ -42472,6 +42505,8 @@ is reachable. Entries the voters committed that the observer had not applied are
 --generation is required: a positive integer higher than every generation used in an earlier\n\
 observer promotion of this cluster (1 for the first recovery). Give every observer promoted in\n\
 one disaster a different generation; the highest wins.\n\
+A node that already holds a durable promoted lineage refuses a new promotion: restart it to\n\
+recover that lineage.\n\
 Sends NANOBPM_API_TOKEN as a bearer token when set.";
 
 /// Parses `cluster promote-observer --generation <N> [--url <u>]` into the
