@@ -510,7 +510,17 @@ pub fn compile(
                             let cmp = if *asc { ">" } else { "<" };
                             let mut vals = pre_vals;
                             vals.push(v.clone());
-                            arms.push((with(pre, format!("{s} {cmp} ?")), vals, None));
+                            // Order from criterion `i` on: the fixed prefix
+                            // is constant in this arm, and keeping it in the
+                            // `ORDER BY` can force a temporary sort (#3759 review).
+                            let mut terms = sort_terms(i);
+                            terms.push(key_order(KEY_ALIAS));
+                            let beyond_order = format!(" ORDER BY {}", terms.join(", "));
+                            arms.push((
+                                with(pre, format!("{s} {cmp} ?")),
+                                vals,
+                                Some(beyond_order),
+                            ));
                         }
                     }
                 }

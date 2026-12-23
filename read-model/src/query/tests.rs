@@ -1765,3 +1765,42 @@ fn merged_identity_pages_deduplicate_by_identity_not_rowid() {
         assert_eq!(got, vec![(0, 1), (0, 2), (1, 1)], "{}", res.name);
     }
 }
+
+/// A non-key beyond arm (`a = ? AND b > ?`) orders from its own criterion
+/// on: the equality-fixed `a` prefix stays out of its `ORDER BY`, so an
+/// index on the sort columns serves it without a temporary sort (#3759
+/// review).
+#[test]
+fn non_key_beyond_arm_omits_fixed_prefix_from_order() {
+    let spec = QuerySpec {
+        predicates: Vec::new(),
+        sort: Vec::new(),
+        cursor: Some(Cursor {
+            sort_values: vec![Value::Int(3), Value::Text("x".into())],
+            key: 1,
+        }),
+        direction: PageDirection::After,
+        limit: 10,
+    };
+    let q = compiler::compile(&QI_COMPOSITE, &spec, None, 11).unwrap();
+    let arm = q
+        .sql
+        .split("UNION ALL")
+        .find(|a| a.contains("\"b\" > ?") || a.contains("b > ?"))
+        .unwrap_or_else(|| panic!("no b-beyond arm: {}", q.sql));
+    let order = arm
+        .split("ORDER BY")
+        .nth(1)
+        .unwrap()
+        .split("LIMIT")
+        .next()
+        .unwrap();
+    assert!(
+        order.trim_start().starts_with("nano_sort_v1 "),
+        "fixed prefix in arm order: {arm}"
+    );
+    assert!(
+        !order.contains("nano_sort_v "),
+        "fixed prefix in arm order: {arm}"
+    );
+}

@@ -505,7 +505,7 @@ pub fn merge_key_pages_sourced(
         .filter_map(|id| criteria.iter().position(|s| s.field == *id))
         .collect();
     let mut seen_keys = std::collections::HashSet::new();
-    let mut seen_ids: Vec<Vec<Value>> = Vec::new();
+    let mut seen_ids: std::collections::BTreeSet<Vec<Value>> = std::collections::BTreeSet::new();
     rows.retain(|(c, _)| {
         if identity_at.is_empty() {
             return seen_keys.insert(c.key);
@@ -514,12 +514,7 @@ pub fn merge_key_pages_sourced(
             .iter()
             .map(|&i| c.sort_values.get(i).cloned().unwrap_or(Value::Null))
             .collect();
-        if seen_ids.contains(&id) {
-            false
-        } else {
-            seen_ids.push(id);
-            true
-        }
+        seen_ids.insert(id)
     });
     if rows.len() > spec.limit {
         has_more = true;
