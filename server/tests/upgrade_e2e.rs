@@ -3082,7 +3082,6 @@ fn adhoc_container_outputs_survive_a_real_rolling_upgrade() {
             .count();
         if old_left == 1 {
             let probes = create_on_every_partition(&c, id, CONTAINER_OUTPUTS_PROCESS);
-            keys.extend(probes.iter().cloned());
             let answers = container_output_turns(&c, probes.len(), "in the mixed cluster");
             assert!(
                 answers.iter().all(serde_json::Value::is_null),
@@ -3108,7 +3107,6 @@ fn adhoc_container_outputs_survive_a_real_rolling_upgrade() {
     let mut applied = false;
     for round in 0..10 {
         let probes = create_on_every_partition(&c, round % NODES, CONTAINER_OUTPUTS_PROCESS);
-        keys.extend(probes.iter().cloned());
         let answers = container_output_turns(&c, probes.len(), "after the upgrade");
         if answers.iter().all(|a| a == "the answer") {
             applied = true;
@@ -3149,8 +3147,9 @@ fn adhoc_container_outputs_survive_a_real_rolling_upgrade() {
         assert_visible_everywhere(&mut c, &keys);
         c.assert_no_divergence(&format!("after snapshot recovery of node {id}"));
     }
+    // Completion probes stay out of `keys`: `assert_visible_everywhere`
+    // requires every listed instance to be ACTIVE.
     let probes = create_on_every_partition(&c, 0, CONTAINER_OUTPUTS_PROCESS);
-    keys.extend(probes.iter().cloned());
     let answers = container_output_turns(&c, probes.len(), "after snapshot recovery");
     assert!(
         answers.iter().all(|a| a == "the answer"),

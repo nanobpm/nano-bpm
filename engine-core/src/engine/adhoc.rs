@@ -3503,6 +3503,31 @@ impl Engine {
             if let Some(map) = &collection_map {
                 listener_vars.extend(map.clone());
             }
+            // A mapped output whose name is also a container local would be
+            // SHADOWED by that local for every end listener (the propagation
+            // above never touches the container's own scope). Mirror it onto
+            // the shadowing local once, before the chain opens — as the
+            // terminate/end path does in `lifecycle.rs`.
+            let shadowed: BTreeMap<String, Value> = self
+                .state
+                .instances
+                .get(&instance_key)
+                .and_then(|i| i.scope_variables.get(&container_key))
+                .map(|local| {
+                    container_outputs
+                        .iter()
+                        .filter(|(k, _)| local.contains_key(*k))
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !shadowed.is_empty() {
+                events.push(Event::ScopedVariablesUpdated {
+                    instance_key,
+                    scope_key: container_key,
+                    variables: shadowed,
+                });
+            }
             listener_vars.extend(container_outputs);
             if let Some(job) = self.begin_end_listener_chain(
                 instance_key,

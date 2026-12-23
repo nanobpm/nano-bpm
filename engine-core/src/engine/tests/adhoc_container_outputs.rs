@@ -19,6 +19,9 @@ struct Shape {
     multi_instance: bool,
     /// An output mapping that fails until `base` is defined.
     failing: bool,
+    /// Two `end` listeners, and a container-local `toolCount` (input-mapped
+    /// to `-1`) that the `toolCount` output mapping changes.
+    shadowed: bool,
 }
 
 /// The container's own output mappings: the connector's `agent -> agent`,
@@ -49,7 +52,12 @@ fn container_process(shape: Shape) -> ProcessDefinition {
         r#"<zeebe:taskDefinition type="agent-worker" />
               <zeebe:adHoc outputCollection="results" outputElement="=result" />"#
     };
-    let listener = if shape.end_listener {
+    let listener = if shape.shadowed {
+        r#"<zeebe:executionListeners>
+                <zeebe:executionListener eventType="end" type="end-listener" />
+                <zeebe:executionListener eventType="end" type="end-listener-2" />
+              </zeebe:executionListeners>"#
+    } else if shape.end_listener {
         r#"<zeebe:executionListeners>
                 <zeebe:executionListener eventType="end" type="end-listener" />
               </zeebe:executionListeners>"#
@@ -75,6 +83,7 @@ fn container_process(shape: Shape) -> ProcessDefinition {
               {listener}
               <zeebe:ioMapping>
                 <zeebe:input source="={{responseText: null}}" target="agent" />
+                {shadow_input}
                 {outputs}
               </zeebe:ioMapping>
             </bpmn:extensionElements>
@@ -103,6 +112,11 @@ fn container_process(shape: Shape) -> ProcessDefinition {
         </bpmn:process>
       </bpmn:definitions>"#,
         outputs = outputs_xml(shape.failing),
+        shadow_input = if shape.shadowed {
+            r#"<zeebe:input source="=-1" target="toolCount" />"#
+        } else {
+            ""
+        },
     );
     crate::bpmn::parse_bpmn(&xml).unwrap().remove(0)
 }
@@ -299,6 +313,34 @@ fn an_end_listener_sees_the_mapped_outputs_and_the_container_completes() {
     engine
         .apply_command(Command::complete_job(listener.key))
         .unwrap();
+    assert_outputs_applied(&engine, inst, 0);
+}
+
+#[test]
+fn every_end_listener_sees_a_mapped_output_that_changes_a_container_local() {
+    let shape = Shape {
+        shadowed: true,
+        ..Shape::default()
+    };
+    let (mut engine, inst) = start(shape, false);
+    agent_turn(&mut engine, &[], false);
+    for job_type in ["end-listener", "end-listener-2"] {
+        let listener = engine
+            .activate_jobs(job_type, "W", 10, 60_000, 0)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| panic!("{job_type} job"));
+        // The mapped value (0 tools), not the stale container local (-1).
+        assert_eq!(
+            listener.variables.get("toolCount"),
+            Some(&Value::Int(0)),
+            "{job_type}"
+        );
+        assert!(!reached_after(&engine), "parked on {job_type}");
+        engine
+            .apply_command(Command::complete_job(listener.key))
+            .unwrap();
+    }
     assert_outputs_applied(&engine, inst, 0);
 }
 
