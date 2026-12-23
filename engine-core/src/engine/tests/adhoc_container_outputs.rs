@@ -194,7 +194,10 @@ fn reached_after(engine: &Engine) -> bool {
 }
 
 fn assert_outputs_applied(engine: &Engine, inst: Key, tools: i64) {
-    assert!(reached_after(engine), "the container completed and flowed on");
+    assert!(
+        reached_after(engine),
+        "the container completed and flowed on"
+    );
     assert_eq!(
         root(engine, inst, "toolCount"),
         Some(Value::Int(tools)),
@@ -324,7 +327,10 @@ fn a_multi_instance_container_applies_its_output_mappings_per_child() {
             _ => false,
         })
         .count();
-    assert_eq!(answered, 1, "the child's answer leaves it once: {events:#?}");
+    assert_eq!(
+        answered, 1,
+        "the child's answer leaves it once: {events:#?}"
+    );
 }
 
 #[test]

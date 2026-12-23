@@ -1159,7 +1159,8 @@ pub fn required_features_for_with(
             // #4222: an entry marked for the ad-hoc container output mappings
             // would complete the container without them on a peer without
             // the capability.
-            if item.adhoc_container_outputs && !required.contains(&FEATURE_ADHOC_CONTAINER_OUTPUTS) {
+            if item.adhoc_container_outputs && !required.contains(&FEATURE_ADHOC_CONTAINER_OUTPUTS)
+            {
                 required.push(FEATURE_ADHOC_CONTAINER_OUTPUTS);
             }
             // #3278 (#3357 review): an entry marked `usage_assigned_at` is

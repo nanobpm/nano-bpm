@@ -11784,7 +11784,8 @@ fn adhoc_container_outputs_entry_is_rejected_by_previous_release_decoder() {
         );
         assert!(cluster_version(&marked) > PREVIOUS_SUPPORTED_CLUSTER_VERSION);
         assert!(
-            cluster_version_error(cluster_version(&marked)).contains("downgrading is not supported")
+            cluster_version_error(cluster_version(&marked))
+                .contains("downgrading is not supported")
         );
         assert!(
             entry.approx_bytes() - unmarked_bytes >= (marked.len() - unmarked.len()) as u64,
@@ -11792,7 +11793,10 @@ fn adhoc_container_outputs_entry_is_rejected_by_previous_release_decoder() {
         );
         let back: ReplicatedCommand = serde_json::from_str(&marked).unwrap();
         assert!(back.adhoc_container_outputs);
-        assert_eq!(back.cluster_version_latches(), entry.cluster_version_latches());
+        assert_eq!(
+            back.cluster_version_latches(),
+            entry.cluster_version_latches()
+        );
         let current = format!(r#","cluster_version":{CLUSTER_VERSION_ADHOC_CONTAINER_OUTPUTS}"#);
         for forged in [
             marked.replace(&current, ""),

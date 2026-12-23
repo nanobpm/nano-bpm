@@ -3290,8 +3290,7 @@ impl Engine {
         // tool catalog in `complete_adhoc_tool`, so both are skipped here.
         // Unmarked replicated entries (`adhoc_container_outputs` off) keep
         // the previous release's completion bit-for-bit.
-        let container_outputs = if self.adhoc_container_outputs && !is_mi_child && !is_nested_tool
-        {
+        let container_outputs = if self.adhoc_container_outputs && !is_mi_child && !is_nested_tool {
             let outputs = self.io_outputs(instance_key, &element_id);
             if outputs.is_empty() {
                 BTreeMap::new()
@@ -3504,7 +3503,7 @@ impl Engine {
             if let Some(map) = &collection_map {
                 listener_vars.extend(map.clone());
             }
-                listener_vars.extend(container_outputs);
+            listener_vars.extend(container_outputs);
             if let Some(job) = self.begin_end_listener_chain(
                 instance_key,
                 container_key,
