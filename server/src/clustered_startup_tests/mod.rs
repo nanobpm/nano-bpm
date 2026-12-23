@@ -4119,11 +4119,15 @@ async fn raft_mode_create_with_empty_registry_is_not_applied_locally() {
 fn raft_mode_checks_go_through_raft_replicated() {
     // Scan every file that dispatches on Raft mode, for both spellings of
     // the registry-occupancy check.
-    let files: [(&str, &str); 3] = [
+    let files: Vec<(&str, &str)> = [
         ("main.rs", include_str!("../main.rs")),
         ("falcon.rs", include_str!("../falcon.rs")),
         ("console_api.rs", include_str!("../console_api.rs")),
-    ];
+    ]
+    .into_iter()
+    // REST handlers moved out of `main.rs` (#3380) stay under the scan.
+    .chain(crate::rest::AREA_SOURCES.iter().copied())
+    .collect();
     let needles = [
         concat!("raft", ".is_empty()"),
         concat!("raft_registry()", ".is_empty()"),

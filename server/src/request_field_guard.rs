@@ -566,13 +566,23 @@ fn delegation_forwards_body_rejects_dropped_bodies() {
 /// The source of `fn <name>(` (through its closing `}` at the definition's
 /// indentation) in any `server/src/*.rs` file.
 fn fn_source(name: &str) -> Option<String> {
-    let dir = repo_root().join("server/src");
-    let mut files: Vec<_> = std::fs::read_dir(&dir)
-        .expect("read server/src")
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x == "rs"))
-        .collect();
+    // Recursive: handlers moved out of `main.rs` into area modules
+    // (`rest/`, `search/`, #3380) must stay visible to the guards.
+    let mut files = Vec::new();
+    let mut dirs = vec![repo_root().join("server/src")];
+    while let Some(dir) = dirs.pop() {
+        for path in std::fs::read_dir(&dir)
+            .expect("read server/src")
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+        {
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|x| x == "rs") {
+                files.push(path);
+            }
+        }
+    }
     files.sort();
     let needle = format!("fn {name}(");
     for file in files {
