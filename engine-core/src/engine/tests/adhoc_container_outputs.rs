@@ -664,6 +664,7 @@ fn after_activation_resolving_a_mapping_incident_reruns_the_mapping() {
 
 /// (iii) The latch survives a snapshot install and journal replay, and a
 /// latched snapshot is written at the format a pre-#4222 build refuses.
+#[cfg(feature = "serde")]
 #[test]
 fn the_latch_survives_snapshot_install_and_replay() {
     let mut engine = Engine::new();
