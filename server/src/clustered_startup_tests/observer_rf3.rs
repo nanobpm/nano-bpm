@@ -2524,6 +2524,49 @@ async fn promoted_observer_lineage_survives_a_restart() {
         assert_eq!(obs_jobs(observer, p).await, 2, "p{p} takes writes");
     }
 
+    // A higher-generation request while one promoted core is shut down
+    // (the others still lead) is refused before anything changes: the
+    // committed marker and every member directory are untouched.
+    observer
+        .raft_registry()
+        .get(0)
+        .expect("promoted group")
+        .raft
+        .shutdown()
+        .await
+        .ok();
+    for p in 1..3u64 {
+        assert!(
+            eventually(|| leader_view(observer, p) == Some(u64::from(OBSERVER))).await,
+            "p{p} still leads"
+        );
+    }
+    let refused = observer.promote_observer(2).await.err();
+    assert!(
+        matches!(
+            refused,
+            Some(crate::ObserverPromotionError::DurableLineageHeld { generation: 1 })
+        ),
+        "{refused:?}"
+    );
+    assert!(
+        refused
+            .as_ref()
+            .is_some_and(|e| e.to_string().contains("Restart the node")),
+        "{refused:?}"
+    );
+    assert_eq!(
+        crate::promoted_lineage::read_marker(root.path()),
+        Ok(Some(marker.clone())),
+        "the committed marker is untouched"
+    );
+    for p in 0..3u64 {
+        assert!(
+            crate::promoted_lineage::member_dir(root.path(), p).is_dir(),
+            "p{p}'s durable lineage is untouched"
+        );
+    }
+
     // Restart the promoted observer: a fresh process with empty in-memory
     // engines, over the same data root.
     for p in 0..3u64 {

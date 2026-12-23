@@ -14,6 +14,11 @@
 //! 3. [`commit_marker`] writes the marker atomically (temp file, fsync,
 //!    rename, fsync of the directory), then drops the staging record.
 //!
+//! A new promotion is staged only when no marker exists: over a committed
+//! marker it is refused before anything changes, since clearing the marked
+//! directories could lose acknowledged writes. Restarting the node recovers
+//! the lineage; adopting a newer lineage retires the marker.
+//!
 //! No write is accepted before step 3 completes. At boot,
 //! [`recover_at_boot`] resumes a committed promotion, and discards a staged
 //! one that never committed (a crash part-way), so the node boots as an
@@ -141,8 +146,35 @@ fn remove_file_if_present(path: &Path) -> std::io::Result<()> {
 /// member directories so each durable group starts from an empty log. An
 /// observer never uses these directories (it replicates onto volatile logs),
 /// so anything there is a leftover.
+///
+/// Refuses, changing nothing, when a committed marker exists (#3703): the
+/// marked directories hold a durable promoted lineage with acknowledged
+/// writes, and clearing them before replacements exist could lose those.
+/// On any later failure the partial staging is discarded here, so the
+/// caller has nothing to undo.
 pub(crate) fn begin_staging(root: &Path, partitions: &[u64]) -> std::io::Result<()> {
-    let _guard = marker_lock();
+    let guard = marker_lock();
+    if let Some(m) = read_marker(root).map_err(std::io::Error::other)? {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!(
+                "this node already holds a durable promoted lineage (marker {}, recovery \
+                 generation {}); restart the node to recover it, or let it adopt a newer \
+                 lineage, which retires the marker",
+                marker_path(root).display(),
+                m.generation
+            ),
+        ));
+    }
+    let staged = stage_locked(root, partitions);
+    if staged.is_err() {
+        // No marker exists, so this only removes what was just staged.
+        let _ = abort_staging_locked(&guard, root);
+    }
+    staged
+}
+
+fn stage_locked(root: &Path, partitions: &[u64]) -> std::io::Result<()> {
     let dir = raft_dir(root);
     std::fs::create_dir_all(&dir)?;
     // The `raft` entry itself must survive power loss, or an acknowledged
@@ -150,10 +182,6 @@ pub(crate) fn begin_staging(root: &Path, partitions: &[u64]) -> std::io::Result<
     // attempt, not only when this call created it: a retry after a failed
     // sync must re-run the barrier (#3703 review).
     sync_dir(root)?;
-    // A marker from an earlier promotion no longer describes the lineage
-    // about to be formed: drop it first, so a crash from here on boots the
-    // node as an observer rather than resuming wiped directories.
-    remove_file_if_present(&marker_path(root))?;
     let list: Vec<String> = partitions.iter().map(u64::to_string).collect();
     write_atomic(&staging_path(root), list.join("\n").as_bytes())?;
     for &p in partitions {
@@ -589,6 +617,34 @@ mod tests {
         assert!(staging_path(root.path()).exists(), "left for the rollback");
         assert!(commit_marker_if(root.path(), &marker(3), |_| true).expect("commit"));
         assert_eq!(read_marker(root.path()), Ok(Some(marker(3))));
+    }
+
+    /// #3703: staging over a committed marker is refused before anything
+    /// changes (no marker removal, no directory cleared); once the marker
+    /// is fully retired, staging works again.
+    #[test]
+    fn staging_is_refused_over_a_committed_marker_until_it_is_retired() {
+        let root = tempfile::tempdir().expect("tempdir");
+        begin_staging(root.path(), &[0, 1]).expect("stage");
+        fill(root.path(), 0);
+        fill(root.path(), 1);
+        commit_marker(root.path(), &marker(3)).expect("commit");
+        let err = begin_staging(root.path(), &[0, 1]).expect_err("refused");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(err.to_string().contains("restart the node"), "{err}");
+        assert_eq!(read_marker(root.path()), Ok(Some(marker(3))));
+        assert!(member_dir(root.path(), 0).join("log").exists());
+        assert!(member_dir(root.path(), 1).join("log").exists());
+        assert!(!staging_path(root.path()).exists());
+        retire_partition(root.path(), 0).expect("retire 0");
+        assert!(
+            begin_staging(root.path(), &[0, 1]).is_err(),
+            "partly retired"
+        );
+        assert!(member_dir(root.path(), 1).join("log").exists());
+        retire_partition(root.path(), 1).expect("retire 1");
+        begin_staging(root.path(), &[0, 1]).expect("staging after full retirement");
+        assert!(!member_dir(root.path(), 0).exists());
     }
 
     #[test]

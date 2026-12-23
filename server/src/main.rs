@@ -28584,6 +28584,23 @@ impl ServerImpl {
                 });
             }
         }
+        // #3703: a committed marker means this node already holds a durable
+        // promoted lineage. Restaging over it could lose acknowledged writes
+        // (its directories would be cleared before replacements exist), so a
+        // new promotion is refused before anything changes. The operator
+        // restarts the node to recover the lineage, or the node adopts a
+        // newer lineage, which retires the marker.
+        if let Some(root) = self.observer_promotion_root() {
+            match promoted_lineage::read_marker(&root) {
+                Ok(None) => {}
+                Ok(Some(marker)) => {
+                    return Err(ObserverPromotionError::DurableLineageHeld {
+                        generation: marker.generation,
+                    });
+                }
+                Err(e) => return Err(ObserverPromotionError::Persist(e)),
+            }
+        }
         let report = self.promote_observer_serialized(generation).await?;
         *done = Some(CompletedObserverPromotion {
             generation,
@@ -28656,8 +28673,9 @@ impl ServerImpl {
         let durable_root = self.observer_promotion_root();
         if let Some(root) = &durable_root {
             let partitions: Vec<u64> = (0..n).collect();
+            // `begin_staging` refuses when a marker exists and discards its
+            // own partial staging on failure, so there is nothing to undo.
             if let Err(e) = promoted_lineage::begin_staging(root, &partitions) {
-                let _ = promoted_lineage::abort_staging(root);
                 return Err(ObserverPromotionError::Persist(e.to_string()));
             }
         }
@@ -30961,8 +30979,9 @@ impl ServerImpl {
             tracing::error!(
                 partition = p,
                 "the raft core of a PROMOTED observer's lineage is SHUTDOWN — NOT rebuilding it \
-                 as a receiver (no voter is left to resync it); re-run `cluster promote-observer` \
-                 with a higher --generation to recover it (#3590)"
+                 as a receiver (no voter is left to resync it); with a durable promoted lineage \
+                 (a committed promotion marker) restart the node to recover it (#3703), \
+                 otherwise re-run `cluster promote-observer` with a higher --generation (#3590)"
             );
             return false;
         }
@@ -43172,6 +43191,10 @@ pub(crate) enum ObserverPromotionError {
     /// This observer already leads a live promotion at another `generation`
     /// (HTTP 409).
     AlreadyPromoted { generation: u64 },
+    /// This node already holds a durable promoted lineage (a committed
+    /// marker at recovery `generation`, #3703, HTTP 409). Restaging over it
+    /// could lose acknowledged writes, so nothing was changed.
+    DurableLineageHeld { generation: u64 },
     /// Partition `partition` failed to promote; the partitions in
     /// `rolled_back` were rebuilt as leaderless receivers, so none is left
     /// promoted (HTTP 500). The request can be retried.
@@ -43240,6 +43263,12 @@ impl std::fmt::Display for ObserverPromotionError {
                 f,
                 "this observer already leads a live promotion at recovery generation \
                  {generation}; repeat that generation to read its report"
+            ),
+            Self::DurableLineageHeld { generation } => write!(
+                f,
+                "this node already holds a durable promoted lineage (recovery generation \
+                 {generation}); nothing was changed. Restart the node to recover that \
+                 lineage, or let it adopt a newer lineage, which retires it"
             ),
             Self::Failed {
                 partition,
@@ -43353,7 +43382,8 @@ async fn promote_observer_handler(server: ServerImpl, generation: Option<&str>) 
             e @ (ObserverPromotionError::Refused(_)
             | ObserverPromotionError::InProgress
             | ObserverPromotionError::Generation(_)
-            | ObserverPromotionError::AlreadyPromoted { .. }),
+            | ObserverPromotionError::AlreadyPromoted { .. }
+            | ObserverPromotionError::DurableLineageHeld { .. }),
         ) => (
             StatusCode::CONFLICT,
             serde_json::json!({ "detail": e.to_string() }),
@@ -44706,6 +44736,8 @@ is reachable. Entries the voters committed that the observer had not applied are
 --generation is required: a positive integer higher than every generation used in an earlier\n\
 observer promotion of this cluster (1 for the first recovery). Give every observer promoted in\n\
 one disaster a different generation; the highest wins.\n\
+A node that already holds a durable promoted lineage refuses a new promotion: restart it to\n\
+recover that lineage.\n\
 Sends NANOBPM_API_TOKEN as a bearer token when set.";
 
 /// Parses `cluster promote-observer --generation <N> [--url <u>]` into the
