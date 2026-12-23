@@ -86,15 +86,16 @@ pub fn reference_order<R>(
     sort_of: impl Fn(&R, &str) -> Value,
     matcher: impl Fn(&R) -> bool,
 ) -> Vec<(Vec<Value>, i64)> {
+    let criteria = super::compiler::order_criteria(resource, &spec.sort);
     let mut out: Vec<(Vec<Value>, i64)> = rows
         .iter()
         .filter(|r| matcher(r))
         .map(|r| {
             let k = key_of(r);
-            let s = if spec.sort.is_empty() {
+            let s = if criteria.is_empty() {
                 vec![Value::Int(k)]
             } else {
-                spec.sort.iter().map(|s| sort_of(r, &s.field)).collect()
+                criteria.iter().map(|s| sort_of(r, &s.field)).collect()
             };
             (s, k)
         })

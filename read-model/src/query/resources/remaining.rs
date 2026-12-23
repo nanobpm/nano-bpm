@@ -27,6 +27,7 @@ pub const INCIDENTS: ResourceDecl = ResourceDecl {
     name: "incidents",
     table: "incidents",
     key_column: "key",
+    identity: &[],
     fields: &[
         FieldDecl {
             name: "incidentKey",
@@ -87,6 +88,7 @@ pub const USER_TASKS: ResourceDecl = ResourceDecl {
     name: "user_tasks",
     table: "user_tasks",
     key_column: "key",
+    identity: &[],
     fields: &[
         FieldDecl {
             name: "userTaskKey",
@@ -152,6 +154,7 @@ pub const VARIABLES: ResourceDecl = ResourceDecl {
     name: "variables",
     table: "variables",
     key_column: "key",
+    identity: &[],
     fields: &[
         FieldDecl {
             name: "variableKey",

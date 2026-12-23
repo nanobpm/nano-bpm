@@ -6,11 +6,12 @@
 //! the page's keys to the caller's `fetch`, so wide columns are read for the
 //! returned page and nothing else.
 
-use rusqlite::Connection;
+use rusqlite::{Connection, Statement, StatementStatus};
 
 use super::ReadModelError;
 use super::compiler::{
-    Cursor, PageDirection, Predicate, QuerySpec, Sort, WhereClauses, compile, predicate_clauses,
+    Cursor, PageDirection, Predicate, QuerySpec, Sort, WhereClauses, compile, order_criteria,
+    predicate_clauses,
     row_order,
 };
 use super::field::{ResourceDecl, Value};
@@ -42,6 +43,14 @@ pub struct ReadOptions {
 pub struct QueryStats {
     /// Candidate rows phase 1 read from SQLite.
     pub rows_scanned: u64,
+    /// SQLite VM instructions phase 1 executed (`SQLITE_STMTSTATUS_VM_STEP`):
+    /// the execution work behind `rows_scanned`, including every row a
+    /// non-seekable filter examined and rejected (#3759).
+    pub vm_steps: u64,
+    /// Rows phase 1 visited in full-scan loops
+    /// (`SQLITE_STMTSTATUS_FULLSCAN_STEP`): non-zero means a filter walked
+    /// a table or index instead of seeking it, however few rows it returned.
+    pub fullscan_steps: u64,
     /// Rows on the returned page.
     pub rows_returned: u64,
     /// Phase-1 statements executed (keyset chunks).
@@ -66,6 +75,11 @@ pub struct Page<T> {
     /// Cursor of the first / last row (for `searchBefore` / `searchAfter`).
     pub first: Option<Cursor>,
     pub last: Option<Cursor>,
+}
+
+/// A statement counter, read and cleared (`sqlite3_stmt_status` with reset).
+fn status(stmt: &Statement<'_>, which: StatementStatus) -> u64 {
+    u64::try_from(stmt.reset_status(which)).unwrap_or(0)
 }
 
 /// `EXPLAIN QUERY PLAN` detail lines for `sql`.
@@ -147,7 +161,7 @@ fn select_page_in_batches<T>(
     let want = spec.limit.saturating_add(1);
     let mut stats = QueryStats::default();
     let mut hits: Vec<(i64, Vec<Value>)> = Vec::new();
-    let width = spec.sort.len().max(1);
+    let width = order_criteria(resource, &spec.sort).len().max(1);
     let mut cursor = spec.cursor.clone();
     let budget = opts.budget.0;
     let mut scanned = 0usize;
@@ -175,6 +189,10 @@ fn select_page_in_batches<T>(
         }
         stats.statements += 1;
         let mut stmt = conn.prepare_cached(&q.sql)?;
+        // A cached statement keeps its counters across uses: clear them so
+        // the stats charge this execution only.
+        stmt.reset_status(StatementStatus::VmStep);
+        stmt.reset_status(StatementStatus::FullscanStep);
         let (rows, spent) = with_step_budget(steps_left, || {
             let mut out: Vec<(i64, Vec<Value>)> = Vec::new();
             let mut rs = stmt.query(rusqlite::params_from_iter(q.params.iter()))?;
@@ -188,6 +206,10 @@ fn select_page_in_batches<T>(
             }
             Ok::<_, ReadModelError>(out)
         });
+        stats.vm_steps = stats.vm_steps.saturating_add(status(&stmt, StatementStatus::VmStep));
+        stats.fullscan_steps = stats
+            .fullscan_steps
+            .saturating_add(status(&stmt, StatementStatus::FullscanStep));
         drop(stmt);
         steps_left = steps_left.saturating_sub(spent.steps);
         // The SQL filter examined more rows than the budget pays for (#4111):
@@ -376,8 +398,8 @@ pub fn count_matching_capped_steps(
 /// The sort values of the row `key`, if that row exists AND matches every
 /// one of `predicates`: the check a cursor must pass before a page seeks from
 /// it (a cursor naming a vanished or filtered-out row cannot be placed). The
-/// values are `sort`'s columns in order, or the key itself when `sort` is
-/// empty, exactly the [`Cursor::sort_values`] a page row would carry.
+/// values are the [`order_criteria`] columns in order (`sort`, then any
+/// identity), or the key itself when there are none, exactly the [`Cursor::sort_values`] a page row would carry.
 pub fn cursor_sort_values(
     conn: &Connection,
     resource: &ResourceDecl,
@@ -385,8 +407,9 @@ pub fn cursor_sort_values(
     key: i64,
     sort: &[Sort],
 ) -> Result<Option<Vec<Value>>, ReadModelError> {
-    let mut columns: Vec<&'static str> = Vec::with_capacity(sort.len().max(1));
-    for s in sort {
+    let criteria = order_criteria(resource, sort);
+    let mut columns: Vec<&'static str> = Vec::with_capacity(criteria.len().max(1));
+    for s in &criteria {
         columns.push(
             resource
                 .field(&s.field)
@@ -444,6 +467,8 @@ pub fn merge_key_pages(
             stats.plan = s.plan;
         }
         stats.rows_scanned = stats.rows_scanned.saturating_add(s.rows_scanned);
+        stats.vm_steps = stats.vm_steps.saturating_add(s.vm_steps);
+        stats.fullscan_steps = stats.fullscan_steps.saturating_add(s.fullscan_steps);
         stats.statements = stats.statements.saturating_add(s.statements);
         stats.residual_predicates = stats.residual_predicates.max(s.residual_predicates);
         has_more |= page.has_more;

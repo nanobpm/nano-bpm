@@ -682,6 +682,8 @@ pub(crate) mod layer {
             )?;
             stats.rows_scanned += page_stats.rows_scanned;
             stats.statements += page_stats.statements;
+            stats.vm_steps += page_stats.vm_steps;
+            stats.fullscan_steps += page_stats.fullscan_steps;
             let keys: Vec<u64> = page.items.into_iter().map(|k| k as u64).collect();
             let fetched = fetch(&keys);
             // Resume from the selection's own retained cursor (its last

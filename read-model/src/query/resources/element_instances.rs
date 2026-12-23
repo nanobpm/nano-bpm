@@ -35,6 +35,7 @@ pub const ELEMENT_INSTANCES: ResourceDecl = ResourceDecl {
     name: "element_instances",
     table: "element_instances",
     key_column: "element_instance_key",
+    identity: &[],
     fields: &[
         FieldDecl {
             name: "elementInstanceKey",

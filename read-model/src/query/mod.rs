@@ -25,7 +25,7 @@ pub mod testing;
 
 pub use compiler::{
     CompiledQuery, Cursor, PageDirection, Predicate, QuerySpec, Sort, WhereClauses, compile,
-    eval_predicate, like_matches, predicate_clauses, validate, value_cmp,
+    eval_predicate, like_matches, order_criteria, predicate_clauses, validate, value_cmp,
 };
 pub use error::ReadModelError;
 pub use field::{

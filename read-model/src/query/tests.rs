@@ -112,6 +112,7 @@ const QT: ResourceDecl = ResourceDecl {
     name: "qt",
     table: "qt",
     key_column: "key",
+    identity: &[],
     fields: FIELDS,
     seeds: &[],
     guards: &[],
@@ -1403,4 +1404,312 @@ fn multi_field_sort_cursor_arms_are_seekable_ranges() {
             Ok(())
         })
         .unwrap();
+}
+
+/// A row of the identity fixture: unique by the composite `(a, b)` and by
+/// the text `t`, keyed by its `rowid`.
+#[derive(Clone, Debug)]
+struct IdRow {
+    rowid: i64,
+    a: i64,
+    b: String,
+    t: String,
+    n: i64,
+}
+
+const ID_FIELDS: &[FieldDecl] = &[
+    FieldDecl {
+        name: "a",
+        column: "a",
+        ty: ColumnType::Key,
+        ops: &[Op::Eq, Op::Gt, Op::Lt],
+        sortable: false,
+    },
+    FieldDecl {
+        name: "b",
+        column: "b",
+        ty: ColumnType::Text,
+        ops: &[Op::Eq, Op::Like],
+        sortable: true,
+    },
+    FieldDecl {
+        name: "t",
+        column: "t",
+        ty: ColumnType::Text,
+        ops: &[Op::Eq],
+        sortable: false,
+    },
+    FieldDecl {
+        name: "n",
+        column: "n",
+        ty: ColumnType::Integer,
+        ops: &[Op::Eq, Op::Gte],
+        sortable: true,
+    },
+];
+
+/// Composite identity `(a, b)` (#3759).
+const QI_COMPOSITE: ResourceDecl = ResourceDecl {
+    name: "qi",
+    table: "qi",
+    key_column: compiler::ROWID,
+    identity: &["a", "b"],
+    fields: ID_FIELDS,
+    seeds: &[],
+    guards: &[],
+};
+
+/// Text identity `t` (#3759).
+const QI_TEXT: ResourceDecl = ResourceDecl {
+    identity: &["t"],
+    ..QI_COMPOSITE
+};
+
+fn id_rows() -> Vec<IdRow> {
+    let bs = ["x", "y", "", "Z", "x y"];
+    (0..48)
+        .map(|i: i64| {
+            let a = if i % 5 == 0 { -(i / 3) - 1 } else { i / 3 };
+            let b = bs[(i as usize * 7) % bs.len()].to_owned();
+            IdRow {
+                rowid: 1 + (i * 37) % 97,
+                t: format!("{a}/{b}"),
+                a,
+                b,
+                n: (i * 11) % 4,
+            }
+        })
+        .collect()
+}
+
+fn id_value_of(r: &IdRow, field: &str) -> Value {
+    match field {
+        "a" => Value::Int(r.a),
+        "b" => Value::Text(r.b.clone()),
+        "t" => Value::Text(r.t.clone()),
+        "n" => Value::Int(r.n),
+        other => panic!("unknown field {other}"),
+    }
+}
+
+fn id_setup(store: &ReadStore, rows: &[IdRow]) {
+    store
+        .with_read_conn(|c| {
+            c.execute_batch(
+                "CREATE TEMP TABLE qi (a INTEGER NOT NULL, b TEXT NOT NULL, \
+                 t TEXT NOT NULL UNIQUE, n INTEGER NOT NULL, PRIMARY KEY (a, b))",
+            )?;
+            for r in rows {
+                c.execute(
+                    "INSERT INTO qi (rowid, a, b, t, n) VALUES (?, ?, ?, ?, ?)",
+                    rusqlite::params![r.rowid, r.a, r.b, r.t, r.n],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// Text and composite identities (#3759) break sort ties in place of the
+/// key: every sort, filter (pushed and residual) and page size walks
+/// forwards and backwards exactly like the reference ordered by
+/// `(sort, identity)`.
+#[test]
+fn text_and_composite_identities_page_like_the_reference() {
+    let rows = id_rows();
+    // The fixture really has unique identities and colliding keys orders.
+    let ids: std::collections::BTreeSet<_> = rows.iter().map(|r| (r.a, r.b.clone())).collect();
+    assert_eq!(ids.len(), rows.len());
+    let store = ReadStore::open(None).unwrap();
+    id_setup(&store, &rows);
+    let by_rowid: BTreeMap<i64, IdRow> = rows.iter().map(|r| (r.rowid, r.clone())).collect();
+    let mut cases = 0;
+    for res in [&QI_COMPOSITE, &QI_TEXT] {
+        for sort in [
+            vec![],
+            sorts(&[("n", false)]),
+            sorts(&[("n", true)]),
+            sorts(&[("b", true)]),
+            sorts(&[("n", true), ("b", false)]),
+        ] {
+            for preds in [
+                vec![],
+                vec![Predicate::new("n", Op::Gte, vec![Value::Int(1)])],
+                vec![Predicate::new("b", Op::Like, vec![Value::Text("x*".into())])],
+            ] {
+                for limit in [1, 4, 9] {
+                    let spec = QuerySpec {
+                        predicates: preds.clone(),
+                        sort: sort.clone(),
+                        limit,
+                        ..QuerySpec::default()
+                    };
+                    store
+                        .with_read_conn(|c| {
+                            differential_walk(
+                                c,
+                                res,
+                                &spec,
+                                &rows,
+                                |r| r.rowid,
+                                id_value_of,
+                                |r| spec_matches(res, r, &spec.predicates, id_value_of),
+                                |_: &Connection, k, p| {
+                                    Ok(by_rowid
+                                        .get(&k)
+                                        .is_some_and(|r| spec_matches(res, r, p, id_value_of)))
+                                },
+                            )
+                            .unwrap_or_else(|e| panic!("{} {spec:?}: {e}", res.name));
+                            Ok(())
+                        })
+                        .unwrap();
+                    cases += 1;
+                }
+            }
+        }
+    }
+    assert!(cases >= 90, "only {cases} cases");
+}
+
+/// The cursor of an identity resource is its identity's values: a page
+/// resumes right after its last row even when that row was rewritten under a
+/// new key (a new `rowid`), with no row repeated or skipped.
+#[test]
+fn identity_cursor_survives_its_row_changing_key() {
+    let rows = id_rows();
+    let store = ReadStore::open(None).unwrap();
+    id_setup(&store, &rows);
+    let spec = QuerySpec {
+        sort: sorts(&[("n", false)]),
+        limit: 5,
+        ..QuerySpec::default()
+    };
+    let opts = ReadOptions {
+        budget: RowBudget(10_000),
+        explain: false,
+    };
+    let all = |_: &Connection, _: i64, _: &[Predicate]| Ok(true);
+    let identity_of = |c: &Cursor| c.sort_values[1..].to_vec();
+    let (first, _) = store
+        .select_keys(&QI_COMPOSITE, &spec, opts, &mut { all })
+        .unwrap();
+    let last = first.last.clone().unwrap();
+    assert_eq!(last.sort_values.len(), 3, "n, a, b");
+    // Rewrite the cursor row under a fresh rowid.
+    store
+        .with_read_conn(|c| {
+            c.execute("UPDATE qi SET rowid = 1000 WHERE rowid = ?", [last.key])?;
+            Ok(())
+        })
+        .unwrap();
+    let mut seen: Vec<Vec<Value>> = first.rows.iter().map(identity_of).collect();
+    let mut spec = QuerySpec {
+        cursor: Some(last),
+        ..spec
+    };
+    loop {
+        let (page, _) = store
+            .select_keys(&QI_COMPOSITE, &spec, opts, &mut { all })
+            .unwrap();
+        seen.extend(page.rows.iter().map(identity_of));
+        if !page.has_more {
+            break;
+        }
+        spec.cursor = page.last;
+    }
+    let mut want: Vec<(i64, i64, String)> = rows.iter().map(|r| (r.n, r.a, r.b.clone())).collect();
+    want.sort_by(|x, y| {
+        x.0.cmp(&y.0)
+            .then(compiler::key_cmp(x.1, y.1))
+            .then(x.2.as_bytes().cmp(y.2.as_bytes()))
+    });
+    let want: Vec<Vec<Value>> = want
+        .into_iter()
+        .map(|(_, a, b)| vec![Value::Int(a), Value::Text(b)])
+        .collect();
+    assert_eq!(seen, want);
+}
+
+/// An identity field must be declared; an identity field need not be
+/// API-sortable, but a requested sort on it still must be.
+#[test]
+fn identity_fields_are_declared_tie_breakers_not_api_sorts() {
+    const BAD: ResourceDecl = ResourceDecl {
+        identity: &["nope"],
+        ..QI_COMPOSITE
+    };
+    assert!(matches!(
+        validate(&BAD, &QuerySpec::default()),
+        Err(ReadModelError::UnknownField { .. })
+    ));
+    validate(&QI_COMPOSITE, &QuerySpec::default()).unwrap();
+    assert!(matches!(
+        validate(
+            &QI_COMPOSITE,
+            &QuerySpec {
+                sort: sorts(&[("a", false)]),
+                ..QuerySpec::default()
+            }
+        ),
+        Err(ReadModelError::UnsortableField { .. })
+    ));
+    // Sorting on an identity field does not repeat it as a tie-breaker.
+    assert_eq!(
+        order_criteria(&QI_COMPOSITE, &sorts(&[("b", true)])),
+        sorts(&[("b", true), ("a", false)])
+    );
+}
+
+/// A pushed-down filter no index can seek returns nothing yet walks the
+/// whole table: the stats report that work (#3759) instead of
+/// `rows_scanned = 0`, and a seek reports no full-scan rows.
+#[test]
+fn stats_report_rows_visited_by_a_non_seekable_filter() {
+    let store = ReadStore::open(None).unwrap();
+    let rows = rows();
+    setup(&store, &rows);
+    let opts = ReadOptions {
+        budget: RowBudget(10_000),
+        explain: false,
+    };
+    let run = |p: Predicate| {
+        let spec = QuerySpec {
+            predicates: vec![p],
+            limit: 5,
+            ..QuerySpec::default()
+        };
+        store
+            .select_keys(
+                &QT,
+                &spec,
+                opts,
+                &mut |_: &Connection, _: i64, _: &[Predicate]| Ok(true),
+            )
+            .unwrap()
+            .1
+    };
+    // `name` has no index: the miss scans every row and returns none.
+    let scan = run(Predicate::new(
+        "name",
+        Op::Eq,
+        vec![Value::Text("no such name".into())],
+    ));
+    assert_eq!(scan.rows_scanned, 0);
+    // SQLite counts the scan's `Next` steps: one per row after the first.
+    assert!(scan.fullscan_steps + 1 >= rows.len() as u64, "{scan:?}");
+    assert!(scan.vm_steps > scan.fullscan_steps, "{scan:?}");
+    // A key seek visits no full-scan rows and does far less work.
+    let seek = run(Predicate::new("keyf", Op::Eq, vec![Value::Int(4)]));
+    assert_eq!(seek.rows_scanned, 1);
+    assert_eq!(seek.fullscan_steps, 0, "{seek:?}");
+    assert!(seek.vm_steps < scan.vm_steps, "{seek:?} vs {scan:?}");
+    // The counters are per search, not cumulative over the cached statement.
+    let again = run(Predicate::new(
+        "name",
+        Op::Eq,
+        vec![Value::Text("no such name".into())],
+    ));
+    assert_eq!(again.fullscan_steps, scan.fullscan_steps);
+    assert_eq!(again.vm_steps, scan.vm_steps);
 }

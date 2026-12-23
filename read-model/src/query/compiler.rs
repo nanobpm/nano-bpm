@@ -276,33 +276,54 @@ fn sort_alias(i: usize) -> String {
     }
 }
 
-/// Resolves `spec`'s sort criteria to their declared fields: every field
-/// must exist, be sortable and appear at most once.
+/// The full ordering criteria of a search: the requested `sort`, then each
+/// of `resource`'s [identity](ResourceDecl::identity) fields not already
+/// sorted on, ascending. With no identity the key alone breaks ties. The one
+/// definition the compiler, the read API, the shard merge and the reference
+/// harness order and position cursors by.
+pub fn order_criteria(resource: &ResourceDecl, sort: &[Sort]) -> Vec<Sort> {
+    let mut out = sort.to_vec();
+    for id in resource.identity {
+        if !out.iter().any(|s| s.field == *id) {
+            out.push(Sort {
+                field: (*id).to_owned(),
+                descending: false,
+            });
+        }
+    }
+    out
+}
+
+/// Resolves `spec`'s ordering criteria ([`order_criteria`]) to their
+/// declared fields and directions: every field must exist and appear at most
+/// once, and a requested sort field must be sortable (identity fields are
+/// tie-breakers, not API sorts).
 fn sort_fields(
     resource: &ResourceDecl,
     spec: &QuerySpec,
-) -> Result<Vec<&'static FieldDecl>, ReadModelError> {
-    let mut out: Vec<&'static FieldDecl> = Vec::with_capacity(spec.sort.len());
-    for s in &spec.sort {
+) -> Result<Vec<(&'static FieldDecl, bool)>, ReadModelError> {
+    let criteria = order_criteria(resource, &spec.sort);
+    let mut out: Vec<(&'static FieldDecl, bool)> = Vec::with_capacity(criteria.len());
+    for (i, s) in criteria.iter().enumerate() {
         let f = resource
             .field(&s.field)
             .ok_or_else(|| ReadModelError::UnknownField {
                 resource: resource.name,
                 field: s.field.clone(),
             })?;
-        if !f.sortable {
+        if i < spec.sort.len() && !f.sortable {
             return Err(ReadModelError::UnsortableField {
                 resource: resource.name,
                 field: s.field.clone(),
             });
         }
-        if out.iter().any(|g| g.name == f.name) {
+        if out.iter().any(|(g, _)| g.name == f.name) {
             return Err(ReadModelError::InvalidValue {
                 field: s.field.clone(),
                 reason: "a field may appear in the sort only once",
             });
         }
-        out.push(f);
+        out.push((f, s.descending));
     }
     Ok(out)
 }
@@ -329,7 +350,8 @@ pub fn compile(
         residual,
     } = predicate_clauses(resource, &spec.predicates)?;
 
-    let fields = sort_fields(resource, spec)?;
+    let criteria = sort_fields(resource, spec)?;
+    let fields: Vec<&'static FieldDecl> = criteria.iter().map(|(f, _)| *f).collect();
     // A `rowid` key is never negative (SQLite assigns rowids from 1 and no
     // writer sets one explicitly), so its unsigned order is its signed
     // order: ordering by the bare `rowid` lets any index, which ends in the
@@ -339,11 +361,7 @@ pub fn compile(
     // A `searchBefore` walks backwards: flip the scan, the caller reverses.
     let backwards = spec.direction == PageDirection::Before;
     // Each criterion's scan direction.
-    let ascending: Vec<bool> = spec
-        .sort
-        .iter()
-        .map(|s| s.descending == backwards)
-        .collect();
+    let ascending: Vec<bool> = criteria.iter().map(|(_, d)| *d == backwards).collect();
     let dir_of = |asc: bool| if asc { "ASC" } else { "DESC" };
     // Ties on the sort values always break by ascending key (the reference
     // `sort_items` contract), whatever the sort direction.
@@ -410,7 +428,7 @@ pub fn compile(
             } else {
                 if cur.sort_values.len() != fields.len() {
                     return Err(ReadModelError::InvalidValue {
-                        field: spec.sort.first().map(|s| s.field.clone()).unwrap_or_default(),
+                        field: fields.first().map(|f| f.name.to_owned()).unwrap_or_default(),
                         reason: "the cursor must carry one sort value per sort field",
                     });
                 }
@@ -442,7 +460,16 @@ pub fn compile(
                     terms.join(" AND ")
                 };
                 let (all_ties, all_vals) = ties(fields.len());
-                let mut arms: Vec<(String, Vec<Value>, Option<String>)> = key_arms
+                // With a unique identity among the criteria, "every
+                // criterion ties" is the cursor row itself: there is no key
+                // tie arm, so a cursor whose row changed key (or vanished)
+                // still resumes right after its identity.
+                let tie_arms = if resource.identity.is_empty() {
+                    key_arms
+                } else {
+                    Vec::new()
+                };
+                let mut arms: Vec<(String, Vec<Value>, Option<String>)> = tie_arms
                     .into_iter()
                     .map(|a| {
                         (
@@ -657,8 +684,8 @@ pub fn key_cmp(a: i64, b: i64) -> std::cmp::Ordering {
 }
 
 /// The canonical display order of two `(sort values, key)` rows under
-/// `spec` (ignoring the page direction): the sort values lexicographically,
-/// each in its criterion's direction, ties by ascending unsigned key. The SQL
+/// `spec` (ignoring the page direction): the values of its
+/// [`order_criteria`] lexicographically, each in its criterion's direction, ties by ascending unsigned key. The SQL
 /// `ORDER BY`, the shard merge and the reference harness all follow this one
 /// definition.
 pub fn row_order(
@@ -668,7 +695,7 @@ pub fn row_order(
     b: (&[Value], i64),
 ) -> std::cmp::Ordering {
     const ABSENT: Value = Value::Null;
-    for (i, s) in spec.sort.iter().enumerate() {
+    for (i, s) in order_criteria(resource, &spec.sort).iter().enumerate() {
         let ty = resource
             .field(&s.field)
             .map_or(ColumnType::Integer, |f| f.ty);

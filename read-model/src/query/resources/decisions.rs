@@ -51,6 +51,7 @@ pub const DECISION_DEFINITIONS: ResourceDecl = ResourceDecl {
     name: "decision_definitions",
     table: "decision_definitions",
     key_column: "decision_key",
+    identity: &[],
     fields: &[
         field(
             "decisionDefinitionKey",
@@ -101,6 +102,7 @@ pub const DECISION_REQUIREMENTS: ResourceDecl = ResourceDecl {
     name: "decision_requirements",
     table: "decision_requirements",
     key_column: "drg_key",
+    identity: &[],
     fields: &[
         field(
             "decisionRequirementsKey",

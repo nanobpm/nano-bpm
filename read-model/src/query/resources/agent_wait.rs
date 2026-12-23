@@ -26,6 +26,7 @@ pub const AGENT_INSTANCES: ResourceDecl = ResourceDecl {
     name: "agent_instances",
     table: "agent_instances",
     key_column: "agent_instance_key",
+    identity: &[],
     fields: &[
         FieldDecl {
             name: "agentInstanceKey",
