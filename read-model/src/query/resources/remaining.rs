@@ -311,6 +311,98 @@ pub const INDEXES: &[IndexDecl] = &[
         ],
         where_clause: None,
     },
+    // A scope key sorted by a key column (#3884). The compiler orders key
+    // sorts as `(col < 0), col, (key < 0), key`; SQLite cannot see that the
+    // `(col < 0)` term is constant under `col = ?`, so a sort by the scope's
+    // own key needs it as an index column after the equality, and a sort by
+    // the other scope key needs that key's unsigned order after it.
+    IndexDecl {
+        name: "qx_incidents_instance_self_order",
+        table: "incidents",
+        columns: &["instance_key", "(instance_key < 0)", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_incidents_instance_self_order_desc",
+        table: "incidents",
+        columns: &[
+            "instance_key",
+            "(instance_key < 0) DESC",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_incidents_instance_element_instance_order",
+        table: "incidents",
+        columns: &[
+            "instance_key",
+            "(element_instance_key < 0)",
+            "element_instance_key",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_incidents_instance_element_instance_order_desc",
+        table: "incidents",
+        columns: &[
+            "instance_key",
+            "(element_instance_key < 0) DESC",
+            "element_instance_key DESC",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_incidents_element_instance_self_order",
+        table: "incidents",
+        columns: &[
+            "element_instance_key",
+            "(element_instance_key < 0)",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_incidents_element_instance_self_order_desc",
+        table: "incidents",
+        columns: &[
+            "element_instance_key",
+            "(element_instance_key < 0) DESC",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_incidents_element_instance_instance_order",
+        table: "incidents",
+        columns: &[
+            "element_instance_key",
+            "(instance_key < 0)",
+            "instance_key",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_incidents_element_instance_instance_order_desc",
+        table: "incidents",
+        columns: &[
+            "element_instance_key",
+            "(instance_key < 0) DESC",
+            "instance_key DESC",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
 ];
 
 #[cfg(test)]
@@ -436,6 +528,135 @@ mod tests {
             );
             assert!(!plan_scans(&plan, "incidents"), "{name} {sort:?}: {plan:?}");
         }
+    }
+
+    /// Every scope filter (none, `processInstanceKey`, `elementInstanceKey`)
+    /// crossed with every `state` filter (none, active) and every sort the
+    /// layer accepts (none, or each sortable field in both directions) reads
+    /// in index order: no full scan and no temporary sort (#3884).
+    #[test]
+    fn every_filter_and_sort_combination_reads_in_index_order() {
+        let s = store();
+        let scopes: Vec<Option<Predicate>> = vec![
+            None,
+            Some(Predicate::new(
+                "processInstanceKey",
+                Op::Eq,
+                vec![Value::Int(101)],
+            )),
+            Some(Predicate::new(
+                "elementInstanceKey",
+                Op::Eq,
+                vec![Value::Int(1003)],
+            )),
+        ];
+        let states: Vec<Option<Predicate>> = vec![
+            None,
+            Some(Predicate::new(
+                "state",
+                Op::Eq,
+                vec![Value::Int(INCIDENT_STATE_ACTIVE)],
+            )),
+        ];
+        let mut sorts: Vec<Option<Sort>> = vec![None];
+        for field in INCIDENTS.fields.iter().filter(|f| f.sortable) {
+            for descending in [false, true] {
+                sorts.push(Some(Sort {
+                    field: field.name.into(),
+                    descending,
+                }));
+            }
+        }
+        let mut failures = Vec::new();
+        for scope in &scopes {
+            for state in &states {
+                for sort in &sorts {
+                    let predicates: Vec<Predicate> =
+                        scope.iter().chain(state.iter()).cloned().collect();
+                    let spec = QuerySpec {
+                        predicates,
+                        sort: sort.clone(),
+                        limit: 10,
+                        ..QuerySpec::default()
+                    };
+                    let plan = s
+                        .with_read_conn(|c| explain_spec(c, &INCIDENTS, &spec))
+                        .unwrap();
+                    if plan.iter().any(|l| l.contains("TEMP B-TREE"))
+                        || plan_scans(&plan, "incidents")
+                    {
+                        failures.push(format!(
+                            "scope={:?} state={} sort={sort:?}: {plan:?}",
+                            scope.as_ref().map(|p| &p.field),
+                            state.is_some()
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// A store written by a build without the #3884 scope-sort indexes gains
+    /// them on reopen (indexes apply at every open; no schema version bump),
+    /// and the reopened store serves a scoped key sort from them.
+    #[test]
+    fn reopening_an_older_store_adds_the_scope_sort_indexes() {
+        let dir = std::env::temp_dir().join(format!("qx-upgrade-3884-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rm.sqlite");
+        let new: Vec<&str> = INDEXES
+            .iter()
+            .map(|i| i.name)
+            .filter(|n| {
+                n.contains("_self_order")
+                    || n.starts_with("qx_incidents_instance_element_instance_order")
+                    || n.starts_with("qx_incidents_element_instance_instance_order")
+            })
+            .collect();
+        assert_eq!(new.len(), 8, "{new:?}");
+        drop(ReadStore::open(Some(&path)).unwrap());
+        {
+            let c = rusqlite::Connection::open(&path).unwrap();
+            for n in &new {
+                c.execute_batch(&format!("DROP INDEX main.\"{n}\""))
+                    .unwrap();
+            }
+        }
+        let store = ReadStore::open(Some(&path)).unwrap();
+        store
+            .with_read_conn(|c| {
+                for n in &new {
+                    let k: i64 = c.query_row(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?1",
+                        [n],
+                        |r| r.get(0),
+                    )?;
+                    assert_eq!(k, 1, "{n} missing after reopen");
+                }
+                let spec = QuerySpec {
+                    predicates: vec![Predicate::new(
+                        "processInstanceKey",
+                        Op::Eq,
+                        vec![Value::Int(101)],
+                    )],
+                    sort: Some(Sort {
+                        field: "elementInstanceKey".into(),
+                        descending: false,
+                    }),
+                    limit: 10,
+                    ..QuerySpec::default()
+                };
+                let plan = explain_spec(c, &INCIDENTS, &spec)?;
+                assert!(
+                    plan_uses_index(&plan, "qx_incidents_instance_element_instance_order"),
+                    "{plan:?}"
+                );
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Every declared filter (and sort) is served by an index, never a scan.

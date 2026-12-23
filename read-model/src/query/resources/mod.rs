@@ -144,7 +144,7 @@ pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[
     ),
     (
         "incidents",
-        12,
+        4,
         "https://github.com/nanobpm/nano-bpm/issues/4002",
     ),
 ];
