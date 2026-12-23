@@ -80,6 +80,12 @@ jobs:
           # version 20), the RELEASE.md 1e2 check against the previous release.
           - feature: scope-teardown-stages-v1
             allow-unreleased: ''
+          # #4103 (RELEASE.md section 1e2): staged signal recipient output
+          # (#3611 / #4052, cluster version 21) across the upgrade, with a
+          # really oversized recipient, restart replay, a snapshot install
+          # and rollback refusal.
+          - feature: signal-output-staging-v1
+            allow-unreleased: ''
           # #3954: the engine enforcement setting (#4083) turned on across a
           # rolling upgrade. The setting is not a cluster capability, so
           # `old-ref` cannot derive the release: pin the newest one that has
