@@ -628,7 +628,10 @@ fn assert_every_cursored_order_seeks(
             let mut ranged = false;
             for l in reads {
                 let l = l.trim_start();
-                ranged |= l.contains('>') || l.contains('<');
+                // `<expr>=?` is an expression-index equality, not a range:
+                // strip the placeholder before looking for a comparison.
+                let ops = l.replace("<expr>", "");
+                ranged |= ops.contains('>') || ops.contains('<');
                 assert!(l.starts_with("SEARCH "), "{ctx}");
                 assert!(
                     l.contains("USING INDEX qx_")

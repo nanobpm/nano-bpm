@@ -13,8 +13,9 @@ use nanobpmn_read_model::query::{
 use super::{PAGE, ProbeOutcome, SEARCH_BUDGET_MS, SearchRoute, fixture, outcome};
 
 /// One page through the layer, then a deep cursored page (#3922): the
-/// `searchBefore` page ending at the tail page's first row, so the cursor
-/// sits behind almost the whole history. A keyset read that scanned the
+/// `searchBefore` page ending at the very last row (a one-row tail), so the
+/// cursor sits behind the whole history and the page is populated even when
+/// the fixture is smaller than a page. A keyset read that scanned the
 /// history before its cursor would show here, not on the first page.
 fn layer_page(
     s: &ReadStore,
@@ -25,6 +26,7 @@ fn layer_page(
     let first = one_page(s, resource, spec.clone(), fetch);
     let tail = QuerySpec {
         direction: PageDirection::Before,
+        limit: 1,
         ..spec.clone()
     };
     let Some(cursor) = tail_cursor(s, resource, &tail) else {
@@ -46,7 +48,7 @@ fn layer_page(
     }
 }
 
-/// The tail page's first-row cursor (for the deep probe).
+/// The one-row tail page's cursor (for the deep probe).
 fn tail_cursor(
     s: &ReadStore,
     resource: &nanobpmn_read_model::query::ResourceDecl,
