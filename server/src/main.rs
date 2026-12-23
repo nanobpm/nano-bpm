@@ -19102,17 +19102,24 @@ impl ServerImpl {
         // #2704: authorize against the row this answer is built from, not
         // only the preflight's snapshot (the instance may have migrated in
         // between).
-        if !self
+        let scope = self
             .read_scope(crate::read_authz::ReadFamily::ProcessInstance)
-            .await
-            .admits(&instance.process_definition_id)
-        {
+            .await;
+        if !scope.admits(&instance.process_definition_id) {
             return Ok(Resp::Status403_Forbidden(
                 crate::read_authz::ReadFamily::ProcessInstance.forbidden(),
             ));
         }
-        let taken_ids = self.store.sequence_flow_ids_taken(key);
-        let taken_pairs = self.store.sequence_flows_taken(key);
+        // #2704: each taken flow is authorized by the process it was taken
+        // under, as Camunda filters on the flow row's own process id: after
+        // a migration, a reader of the target only does not see the flows
+        // taken under the source. A flow of unknown origin is shown only to
+        // a caller who may read every process.
+        let (taken_ids, taken_pairs) = visible_taken_flows(
+            &scope,
+            self.store.sequence_flow_ids_taken(key),
+            self.store.sequence_flows_taken(key),
+        );
         let xml = instance
             .process_definition_key
             .parse::<u64>()
@@ -49416,6 +49423,34 @@ fn wait_state_statistics<'a>(
             },
         )
         .collect()
+}
+
+/// The taken flows `scope` admits (#2704): each by the process it was taken
+/// under; one of unknown origin (`''`) only when `scope` admits every
+/// process. Returns the flow ids and the legacy `(source, target)` pairs.
+fn visible_taken_flows(
+    scope: &nanobpmn_engine_core::identity::read_scope::ReadScope,
+    ids: Vec<readstore::TakenFlow<String>>,
+    pairs: Vec<readstore::TakenFlow<(String, String)>>,
+) -> (Vec<String>, Vec<(String, String)>) {
+    let visible = |origin: &str| {
+        if origin.is_empty() {
+            scope.is_all()
+        } else {
+            scope.admits(origin)
+        }
+    };
+    (
+        ids.into_iter()
+            .filter(|t| visible(&t.process_definition_id))
+            .map(|t| t.flow)
+            .collect(),
+        pairs
+            .into_iter()
+            .filter(|t| visible(&t.process_definition_id))
+            .map(|t| t.flow)
+            .collect(),
+    )
 }
 
 /// The ids of the taken `sequenceFlow`s, each once: those in `xml` recorded by

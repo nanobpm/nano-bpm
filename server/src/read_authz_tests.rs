@@ -18,15 +18,17 @@ fn alice() -> Option<CallerClaims> {
     Some(CallerClaims::user("alice"))
 }
 
-/// Service-task processes `pa`/`pb` (a job each) and user-task processes
-/// `ta`/`tb`.
+/// Service-task processes `pa`/`pb` (a job each, with named flows) and
+/// user-task processes `ta`/`tb`.
 fn service(id: &str) -> ProcessDefinition {
     ProcessBuilder::new(id)
         .start_event("s")
         .service_task("work", "w")
         .end_event("e")
         .connect("s", "work")
+        .flow_id("f_work")
         .connect("work", "e")
+        .flow_id("f_end")
         .build()
         .expect("valid model")
 }
@@ -901,4 +903,92 @@ async fn user_task_form_follows_the_user_task_scope() {
     .await;
     assert_eq!(as_alice(user_task_form_status(s, &ta)).await, 200);
     assert_eq!(as_alice(user_task_form_status(s, &tb)).await, 403);
+}
+
+/// The sequence-flow ids `getProcessInstanceSequenceFlows` returns for
+/// `instance`, or the refusal status.
+async fn sequence_flow_ids(server: &ServerImpl, instance: u64) -> Result<Vec<String>, u16> {
+    use apis::process_instance::GetProcessInstanceSequenceFlowsResponse as Sf;
+    match server
+        .get_process_instance_sequence_flows_impl(
+            &models::GetProcessInstanceSequenceFlowsPathParams {
+                process_instance_key: instance.to_string(),
+            },
+        )
+        .await
+    {
+        Ok(Sf::Status200_TheProcessInstanceSequenceFlowsResult(r)) => {
+            let mut ids: Vec<String> = r.items.into_iter().map(|i| i.sequence_flow_id).collect();
+            ids.sort();
+            Ok(ids)
+        }
+        Ok(Sf::Status403_Forbidden(_)) => Err(403),
+        other => panic!("sequence flows: {other:?}"),
+    }
+}
+
+/// #2704 review: Camunda authorizes each taken sequence flow by the process
+/// it was taken under (the flow row's own `processDefinitionId`), not by the
+/// instance's current process. An instance migrated from `pa` to `pb` keeps
+/// the flow it took under `pa`: a `pb`-only reader may read the instance but
+/// does not see that flow; a reader of both processes does.
+#[tokio::test]
+async fn migrated_instance_sequence_flows_follow_their_own_process() {
+    let f = fixture().await;
+    let instance = f.instances["pa"];
+    let before = sequence_flow_ids(&f.server, instance)
+        .await
+        .expect("an internal caller reads every flow");
+    assert_eq!(before, ["f_work"], "the instance took a flow under `pa`");
+    let target = f
+        .server
+        .store
+        .process_definitions()
+        .into_iter()
+        .find(|d| d.process_id == "pb")
+        .expect("pb is deployed")
+        .key;
+    assert!(matches!(
+        f.server
+            .migrate_instance_core(instance, target, vec![("work".into(), "work".into())])
+            .await,
+        MigrateInstanceOutcome::Migrated
+    ));
+    let mut projected = false;
+    for _ in 0..300 {
+        if f.server
+            .store
+            .process_instance(instance)
+            .is_some_and(|i| i.process_definition_id == "pb")
+        {
+            projected = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(projected, "the read model projects the migration");
+    // A `pb`-only reader: the instance is readable, the `pa` flow is not.
+    grant(
+        &f.server,
+        AuthorizationResourceType::ProcessDefinition,
+        ResourceMatcher::Id("pb".into()),
+        PermissionType::ReadProcessInstance,
+    )
+    .await;
+    assert_eq!(
+        as_alice(sequence_flow_ids(&f.server, instance)).await,
+        Ok(Vec::new())
+    );
+    // A reader of both sees it.
+    grant(
+        &f.server,
+        AuthorizationResourceType::ProcessDefinition,
+        ResourceMatcher::Id("pa".into()),
+        PermissionType::ReadProcessInstance,
+    )
+    .await;
+    assert_eq!(
+        as_alice(sequence_flow_ids(&f.server, instance)).await,
+        Ok(before)
+    );
 }

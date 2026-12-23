@@ -787,3 +787,33 @@ fn instance_statistics_scope_each_row_by_its_own_process() {
     ]});
     assert!(instance_statistics_from_owner(2, 200, Some(legacy), &only("b")).is_err());
 }
+
+fn taken<F>(flow: F, pid: &str) -> readstore::TakenFlow<F> {
+    readstore::TakenFlow {
+        flow,
+        process_definition_id: pid.to_string(),
+    }
+}
+
+/// #2704 review: each taken flow is visible by the process it was taken
+/// under; one of unknown origin (a row from before the stamp) only to a
+/// caller who may read every process.
+#[test]
+fn taken_flows_are_scoped_by_their_own_process() {
+    let ids = || {
+        vec![
+            taken("fa".to_string(), "a"),
+            taken("fb".to_string(), "b"),
+            taken("f_unknown".to_string(), ""),
+        ]
+    };
+    let pairs = || vec![taken(("s".to_string(), "t".to_string()), "a")];
+    let (i, p) = visible_taken_flows(&only("b"), ids(), pairs());
+    assert_eq!((i, p.len()), (vec!["fb".to_string()], 0));
+    let (i, p) = visible_taken_flows(&only("a"), ids(), pairs());
+    assert_eq!((i, p.len()), (vec!["fa".to_string()], 1));
+    let (i, p) = visible_taken_flows(&ReadScope::All, ids(), pairs());
+    assert_eq!((i.len(), p.len()), (3, 1));
+    let (i, p) = visible_taken_flows(&ReadScope::none(), ids(), pairs());
+    assert!(i.is_empty() && p.is_empty());
+}
