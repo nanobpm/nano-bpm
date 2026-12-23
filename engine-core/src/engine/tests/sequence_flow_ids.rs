@@ -102,6 +102,12 @@ fn redeploying_same_xml_over_legacy_definition_is_duplicate() {
     strip_flow_ids(&mut legacy);
     assert!(eq(&legacy, &parsed));
     assert!(eq(&parsed, &parsed));
+    // A submission the leader stripped (an older or unreachable member,
+    // #4128) over a definition deployed with ids is NOT a duplicate: v0.24.0
+    // to v0.27.0 members apply this same asymmetric rule to the same entry,
+    // so a symmetric rule here would fork the replicas (a new version on the
+    // older member, a duplicate here). Pinned to the released rule.
+    assert!(!eq(&parsed, &legacy));
     // A recorded id that differs is a genuine change.
     let mut renamed = parsed.clone();
     for el in renamed.elements.values_mut() {
