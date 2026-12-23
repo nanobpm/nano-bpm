@@ -846,8 +846,8 @@ impl ServerImpl {
         // candidates; any other sort (a joined attribute, `elementId`,
         // `lastUpdatedDate`, several keys) keeps the bounded in-memory
         // reference path. The walk is taken only where it never sorts a whole
-        // source: the index-served `messageSubscriptionKey` order, or a native
-        // order under a keyed filter bounding the candidates.
+        // source: the index-served `messageSubscriptionKey` order, filtered or not;
+        // a keyed filter does not bound the candidates.
         let read = match subscription_walk_order(&sort)
             .filter(|(order, _)| subscription_walk_admitted(*order, &pushed))
         {
@@ -1637,14 +1637,14 @@ fn subscription_walk_order(sort: &[query::SortKey]) -> Option<(layer::Subscripti
 
 /// Whether a `searchMessageSubscriptions` filtered by `pushed` walks its
 /// sources in `order` (#4142) rather than taking the bounded reference
-/// path: only when no walk sorts a whole source (the index-served
-/// subscription-key order, or a keyed filter bounding the candidates) and
+/// path: only in the index-served subscription-key order, which sorts no
+/// source (a keyed filter does not bound the candidates), and only while
 /// the cursor seek still fits the parameter bound.
 fn subscription_walk_admitted(order: layer::SubscriptionOrder, pushed: &Pushed) -> bool {
-    let keyed = pushed.subscription_key.is_some()
-        || pushed.process_instance_key.is_some()
-        || pushed.element_instance_key.is_some();
-    (order.index_served() || keyed)
+    // A keyed filter does not bound the candidates (one instance or one
+    // non-interrupting subscription can have unboundedly many correlations),
+    // so only the index-served order walks (#4142 review).
+    order.index_served()
         && pushed
             .value_count()
             .saturating_add(order.seek_params())
@@ -3078,11 +3078,13 @@ mod tests {
         }
     }
 
-    /// #4142: an unfiltered search walks only the subscription-key order (an
-    /// index serves it on every source); the other native orders walk under
-    /// a keyed filter, and joined or per-correlation attributes never walk.
+    /// #4142: a search walks only the subscription-key order (an index
+    /// serves it on every source), filtered or not; the other native orders
+    /// keep the budget-first path even under a keyed filter, which does not
+    /// bound the candidates, and joined or per-correlation attributes never
+    /// walk.
     #[test]
-    fn only_index_served_or_keyed_subscription_walks_are_admitted() {
+    fn only_index_served_subscription_walks_are_admitted() {
         let pushed = |json: serde_json::Value| Pushed::open(Some(&open_filter(json)));
         let unfiltered = Pushed::default();
         let by_name = pushed(serde_json::json!({ "messageName": "m" }));
@@ -3098,7 +3100,11 @@ mod tests {
             let served = field == "messageSubscriptionKey";
             assert_eq!(subscription_walk_admitted(order, &unfiltered), served);
             assert_eq!(subscription_walk_admitted(order, &by_name), served);
-            assert!(subscription_walk_admitted(order, &by_instance), "{field}");
+            assert_eq!(
+                subscription_walk_admitted(order, &by_instance),
+                served,
+                "{field}: a keyed filter does not bound the candidates"
+            );
         }
         for field in [
             "elementId",

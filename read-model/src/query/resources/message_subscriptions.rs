@@ -146,6 +146,15 @@ pub const INDEXES: &[IndexDecl] = &[
         &["message_name", "element_instance_key"],
         INSTANCE_SCOPED,
     ),
+    // The settled walk in subscription-key order and its per-key
+    // latest-correlation seeks (#4142 review) read only instance-scoped rows
+    // in key order, so a start-heavy history is never walked or sorted.
+    partial(
+        "qx_correlated_message_subscriptions_scoped_subscription",
+        HIST,
+        &["subscription_key"],
+        INSTANCE_SCOPED,
+    ),
     index(
         "qx_correlated_message_subscriptions_correlation_key",
         HIST,
@@ -1106,11 +1115,7 @@ fn subscriptions_in_order<T>(
                 params.push(Value::Int(b));
             }
             params.push(limit_value(n));
-            let sql = format!(
-                "SELECT {cols} FROM {table} WHERE {} ORDER BY subscription_key {} LIMIT ?",
-                all.join(" AND "),
-                if primary_ascending { "ASC" } else { "DESC" }
-            );
+            let sql = subscription_range_sql(table, cols, &all, primary_ascending);
             out.extend(run(&sql, params)?);
         }
         return Ok(out);
@@ -1170,6 +1175,46 @@ fn subscriptions_in_order<T>(
         order_by.join(", ")
     );
     run(&sql, params)
+}
+
+/// One signed half of an index-served (subscription-key) walk over `table`
+/// under `clauses`. The history reads `INDEXED BY` the instance-scoped
+/// subscription-key index (#4142 review), so no filter can steer the
+/// planner into sorting the matching rows before `LIMIT`; the open table is
+/// keyed by `subscription_key` itself (its rowid).
+fn subscription_range_sql(table: &str, cols: &str, clauses: &[String], ascending: bool) -> String {
+    let indexed = if table == HIST {
+        " INDEXED BY qx_correlated_message_subscriptions_scoped_subscription"
+    } else {
+        ""
+    };
+    format!(
+        "SELECT {cols} FROM {table}{indexed} WHERE {} ORDER BY subscription_key {} LIMIT ?",
+        clauses.join(" AND "),
+        if ascending { "ASC" } else { "DESC" }
+    )
+}
+
+/// The batched latest-correlation read of `keys` subscription keys under
+/// `clauses` (which compare `subscription_key` to `wanted.subscription_key`),
+/// keeping the keys `key_clauses` admit: one indexed
+/// `ORDER BY rowid DESC LIMIT 1` seek per key (#4142 review), so a
+/// long-lived subscription's whole history is never aggregated.
+fn latest_settled_sql(keys: usize, clauses: &[String], key_clauses: &[String]) -> String {
+    let key_where = if key_clauses.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", key_clauses.join(" AND "))
+    };
+    format!(
+        "WITH wanted(subscription_key) AS (VALUES {}) \
+         SELECT {CORRELATED_MESSAGE_SUBSCRIPTION_COLS} FROM {HIST} WHERE rowid IN \
+         (SELECT (SELECT rowid FROM {HIST} \
+         INDEXED BY qx_correlated_message_subscriptions_scoped_subscription \
+         WHERE {} ORDER BY rowid DESC LIMIT 1) FROM wanted{key_where})",
+        vec!["(?)"; keys].join(", "),
+        clauses.join(" AND ")
+    )
 }
 
 /// The open subscriptions matching `predicates` (every one pushed into
@@ -1244,31 +1289,43 @@ pub fn latest_settled_correlations(
     if subscription_keys.is_empty() {
         return Ok(Vec::new());
     }
-    let where_ = crate::query::predicate_clauses(&CORRELATED_MESSAGE_SUBSCRIPTIONS, predicates)?;
-    if let Some(p) = where_.residual.first() {
+    // A `subscriptionKey` predicate filters the requested keys themselves
+    // (the `wanted` rows, whose column shares its name); every other one
+    // filters the rows of the per-key seek. A key list inside the seek would
+    // turn its equality into a multi-range and sort it.
+    let (on_key, on_row): (Vec<Predicate>, Vec<Predicate>) = predicates
+        .iter()
+        .cloned()
+        .partition(|p| p.field == "subscriptionKey");
+    let key_where = crate::query::predicate_clauses(&CORRELATED_MESSAGE_SUBSCRIPTIONS, &on_key)?;
+    let row_where = crate::query::predicate_clauses(&CORRELATED_MESSAGE_SUBSCRIPTIONS, &on_row)?;
+    if let Some(p) = key_where.residual.first().or(row_where.residual.first()) {
         return Err(ReadModelError::InvalidValue {
             field: p.field.clone(),
             reason: "ordered subscription reads push every predicate into SQL",
         });
     }
-    let mut clauses = where_.clauses;
+    let mut clauses = row_where.clauses;
     clauses.push(INSTANCE_SCOPED.to_owned());
-    clauses.push(format!(
-        "subscription_key IN ({})",
-        vec!["?"; subscription_keys.len()].join(", ")
-    ));
-    let mut params = where_.params;
-    params.extend(subscription_keys.iter().map(|k| Value::Int(*k as i64)));
+    clauses.push("subscription_key = wanted.subscription_key".to_owned());
+    // Bind in statement order: the keys, the seek's predicates, then the
+    // key filter.
+    let mut params: Vec<Value> = subscription_keys
+        .iter()
+        .map(|k| Value::Int(*k as i64))
+        .collect();
+    params.extend(row_where.params);
+    params.extend(key_where.params);
     if params.len() > MAX_CANDIDATE_PARAMS {
         return Err(ReadModelError::InvalidValue {
             field: "subscriptionKey".to_owned(),
             reason: TOO_MANY_VALUES,
         });
     }
-    let mut stmt = conn.prepare_cached(&format!(
-        "SELECT {CORRELATED_MESSAGE_SUBSCRIPTION_COLS} FROM {HIST} WHERE rowid IN \
-         (SELECT MAX(rowid) FROM {HIST} WHERE {} GROUP BY subscription_key)",
-        clauses.join(" AND ")
+    let mut stmt = conn.prepare_cached(&latest_settled_sql(
+        subscription_keys.len(),
+        &clauses,
+        &key_where.clauses,
     ))?;
     let rows = stmt.query_map(
         rusqlite::params_from_iter(params.iter()),
