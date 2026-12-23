@@ -31,7 +31,7 @@ const SYSTEM_READ: &str = "[[security.authorizations.grants]]\nowner-type = \"pr
 
 /// Every file grant the operations below need.
 const ALL_OPERATIONS: &str = "[[security.authorizations.grants]]\nowner-type = \"principal\"\nowner-id = \"static:default\"\nresource-type = \"MESSAGE\"\npermissions = [\"CORRELATE\"]\n\
-[[security.authorizations.grants]]\nowner-type = \"principal\"\nowner-id = \"static:default\"\nresource-type = \"PROCESS_INSTANCE\"\npermissions = [\"CANCEL_PROCESS_INSTANCE\", \"READ\"]\n\
+[[security.authorizations.grants]]\nowner-type = \"principal\"\nowner-id = \"static:default\"\nresource-type = \"PROCESS_INSTANCE\"\npermissions = [\"CANCEL_PROCESS_INSTANCE\", \"CREATE_PROCESS_INSTANCE\", \"READ\"]\n\
 [[security.authorizations.grants]]\nowner-type = \"principal\"\nowner-id = \"static:default\"\nresource-type = \"JOB\"\npermissions = [\"WORK\"]\n\
 [[security.authorizations.grants]]\nowner-type = \"principal\"\nowner-id = \"static:default\"\nresource-type = \"SIGNAL\"\npermissions = [\"CORRELATE\"]\n";
 
@@ -203,6 +203,76 @@ fn rest_and_falcon_decide_alike_in_every_enforcement_state() {
                     falcon, expected,
                     "Falcon {:?} ({state:?}, granted {granted})",
                     op.frame
+                );
+            }
+        }
+    }
+}
+
+/// The frames a client may send on the public `/falcon` socket
+/// (`ClientFrame::is_public`, #3519 review): only instance creation is left to
+/// the engine; job completion, failure and errors (whose result mapping loses
+/// the engine's forbidden status) and the job subscription and credits keep
+/// the file-grant check in every enforcement state.
+#[test]
+fn public_falcon_frames_delegate_only_engine_checked_commands() {
+    let headers = bearer();
+    let remote: IpAddr = [203, 0, 113, 7].into();
+    let cases = [
+        (
+            frame(
+                serde_json::json!({"type": "createInstance", "corr": 1, "processDefinitionId": "p"}),
+            ),
+            true,
+        ),
+        (
+            frame(serde_json::json!({"type": "completeJob", "corr": 1, "jobKey": "1"})),
+            false,
+        ),
+        (
+            frame(serde_json::json!({"type": "failJob", "corr": 1, "jobKey": "1"})),
+            false,
+        ),
+        (
+            frame(
+                serde_json::json!({"type": "throwError", "corr": 1, "jobKey": "1", "errorCode": "e"}),
+            ),
+            false,
+        ),
+        (
+            frame(serde_json::json!({"type": "subscribe", "jobType": "t"})),
+            false,
+        ),
+        (
+            frame(serde_json::json!({"type": "jobCredits", "jobType": "t", "n": 1})),
+            false,
+        ),
+    ];
+    for state in [
+        Enforcement::Off,
+        Enforcement::RequestedNotEffective,
+        Enforcement::Effective,
+    ] {
+        for (grants, granted) in [(ALL_OPERATIONS, true), ("", false)] {
+            let gate = gate(grants, state);
+            let up = RequestParts::new(&headers, Some(remote), "/falcon", None)
+                .with_method(&Method::GET);
+            let GateVerdict::Allow(principal) = gate.check(&Method::GET, &up) else {
+                panic!("upgrade admitted ({state:?})");
+            };
+            for (f, engine_checked) in &cases {
+                assert!(f.is_public(), "{f:?}");
+                assert_eq!(
+                    crate::security_mapping::falcon_engine_checked(f),
+                    *engine_checked,
+                    "{f:?}"
+                );
+                let expected =
+                    granted || (*engine_checked && matches!(state, Enforcement::Effective));
+                assert_eq!(
+                    gate.authorize_frame(&principal, f),
+                    expected,
+                    "{f:?} ({state:?}, granted {granted})"
                 );
             }
         }

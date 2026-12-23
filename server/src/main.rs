@@ -22609,8 +22609,28 @@ impl ServerImpl {
             policies.push(on);
             cluster.push(on);
         }
-        self.engine_enforcement
-            .observe_commands(engine_enforcement::all_partitions_enforce(&cluster));
+        // #3519 review: an older leader may strip forwarded callers, so the
+        // gateway also needs every peer to retain them; once latched, links
+        // to a peer that does not are refused (it is fenced from this node).
+        let all_enforce = engine_enforcement::all_partitions_enforce(&cluster);
+        let retention = all_enforce
+            && self
+                .peers
+                .all_peers_support(
+                    nano_falcon_protocol::cluster_join::FEATURE_AUTHZ_CALLER_RETENTION,
+                )
+                .await;
+        if self
+            .engine_enforcement
+            .observe_commands(engine_enforcement::commands_effective(
+                all_enforce,
+                retention,
+            ))
+        {
+            self.peers
+                .require_feature(nano_falcon_protocol::cluster_join::FEATURE_AUTHZ_CALLER_RETENTION)
+                .await;
+        }
         self.engine_enforcement
             .observe(engine_enforcement::all_enforce(&policies))
     }

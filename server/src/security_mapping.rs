@@ -131,6 +131,24 @@ const QUERY_ROUTES: &[&str] = &[
     "/variables/search",
 ];
 
+/// Engine-checked commands deliberately NOT delegated: their adapters lose
+/// the engine's forbidden status (see [`ENGINE_CHECKED_REST`]). Pinned by a
+/// test so one is not re-added without fixing its adapter.
+#[cfg(test)]
+const NOT_DELEGATED_REST: &[(&str, &str)] = &[
+    ("POST", "/deployments"),
+    ("POST", "/resources/{}/deletion"),
+    ("POST", "/jobs/{}/completion"),
+    ("POST", "/jobs/{}/failure"),
+    ("POST", "/jobs/{}/error"),
+    ("PATCH", "/jobs/{}"),
+    ("POST", "/user-tasks/{}/completion"),
+    ("POST", "/user-tasks/{}/assignment"),
+    ("DELETE", "/user-tasks/{}/assignee"),
+    ("PATCH", "/user-tasks/{}"),
+    ("POST", "/decision-instances/{}/deletion"),
+];
+
 /// Whether `path` (under `/v2`) is exactly one of the [`QUERY_ROUTES`]; a
 /// `{}` template segment matches any non-empty segment.
 fn is_query_route(path: &str) -> bool {
@@ -356,9 +374,14 @@ pub fn rest(method: &Method, path: &str) -> Option<(Action, Resource)> {
 /// process-definition suspension by filter, business-id assignment, the
 /// per-instance incident resolution, ad-hoc activation, documents, agents,
 /// cluster variables and identity administration.
+///
+/// A command is listed only when its local AND forwarded adapters carry the
+/// engine's `AuthorizationRejected` through as the shared `FORBIDDEN`
+/// problem, so a caller denied by both grant sets still gets 403 (#3519
+/// review). Deployment, resource deletion, job and user-task mutations and
+/// decision-instance deletion collapse it into 400/500 today, so they keep
+/// the gateway check ([`NOT_DELEGATED_REST`]) until their adapters do.
 const ENGINE_CHECKED_REST: &[(&str, &str)] = &[
-    ("POST", "/deployments"),
-    ("POST", "/resources/{}/deletion"),
     ("POST", "/process-instances"),
     ("POST", "/process-instances/{}/cancellation"),
     ("POST", "/process-instances/{}/deletion"),
@@ -368,18 +391,9 @@ const ENGINE_CHECKED_REST: &[(&str, &str)] = &[
     ("POST", "/process-instances/{}/resumption"),
     ("PUT", "/element-instances/{}/variables"),
     ("POST", "/incidents/{}/resolution"),
-    ("POST", "/jobs/{}/completion"),
-    ("POST", "/jobs/{}/failure"),
-    ("POST", "/jobs/{}/error"),
-    ("PATCH", "/jobs/{}"),
-    ("POST", "/user-tasks/{}/completion"),
-    ("POST", "/user-tasks/{}/assignment"),
-    ("DELETE", "/user-tasks/{}/assignee"),
-    ("PATCH", "/user-tasks/{}"),
     ("POST", "/messages/publication"),
     ("POST", "/messages/correlation"),
     ("POST", "/decision-definitions/evaluation"),
-    ("POST", "/decision-instances/{}/deletion"),
     ("POST", "/conditionals/evaluation"),
 ];
 
@@ -419,28 +433,32 @@ pub fn rest_engine_checked(method: &Method, path: &str) -> bool {
 pub fn falcon_engine_checked(frame: &ClientFrame) -> bool {
     use ClientFrame as F;
     match frame {
-        F::CompleteJob { .. }
-        | F::FailJob { .. }
-        | F::ThrowError { .. }
-        | F::UpdateJobRetries { .. }
-        | F::UpdateJobTimeout { .. }
-        | F::UpdateJob { .. }
-        | F::CreateInstance { .. }
+        F::CreateInstance { .. }
         | F::ForwardCreate { .. }
-        | F::Deploy { .. }
         | F::PublishMessage { .. }
         | F::CancelInstance { .. }
         | F::DeleteInstanceHistory { .. }
-        | F::DeleteDecisionInstance { .. }
         | F::SuspendInstance { .. }
         | F::ResumeInstance { .. }
         | F::MigrateInstance { .. }
         | F::ModifyInstance { .. }
         | F::SetVariables { .. }
         | F::SetProcessDefinitionSuspension { .. }
+        | F::ResolveIncident { .. } => true,
+        // Engine-checked, but their result mapping (`map_job_events`, the
+        // deployment, deletion and user-task adapters) loses the engine's
+        // forbidden status, so the gateway keeps the check (#3519 review,
+        // the frame twin of `NOT_DELEGATED_REST`).
+        F::CompleteJob { .. }
+        | F::FailJob { .. }
+        | F::ThrowError { .. }
+        | F::UpdateJobRetries { .. }
+        | F::UpdateJobTimeout { .. }
+        | F::UpdateJob { .. }
+        | F::Deploy { .. }
+        | F::DeleteDecisionInstance { .. }
         | F::DeleteResource { .. }
-        | F::ResolveIncident { .. }
-        | F::ForwardUserTask { .. } => true,
+        | F::ForwardUserTask { .. } => false,
         // Only the two commands this frame forwards, both engine-checked.
         F::ForwardInstanceLessCreate { command, .. } => matches!(
             command,
@@ -677,6 +695,15 @@ mod tests {
             let (action, _) = rest(&method, &path).unwrap();
             assert_ne!(action, Action::Read, "{m} {path}");
             assert!(!rest_engine_checked(&Method::GET, &path), "GET {path}");
+        }
+        // Engine-checked commands whose adapters lose the forbidden status
+        // stay with the gateway, and are still registered commands.
+        for (m, t) in NOT_DELEGATED_REST {
+            assert!(generated.iter().any(|g| g == t), "{m} {t} is not a route");
+            let path = format!("/v2{}", t.replace("{}", "1"));
+            let method = Method::from_bytes(m.as_bytes()).unwrap();
+            assert!(!rest_engine_checked(&method, &path), "{m} {path}");
+            assert!(!ENGINE_CHECKED_REST.contains(&(m, t)), "{m} {t}");
         }
         assert!(!rest_engine_checked(
             &Method::POST,

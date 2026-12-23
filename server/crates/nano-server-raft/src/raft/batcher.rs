@@ -197,7 +197,8 @@ pub(super) async fn start_admission_shed_gate(
 }
 
 /// How long the caller gate waits for this leader to apply everything
-/// committed before it refuses an attributed command (#3519 review).
+/// committed and read the policy before it refuses an attributed command
+/// (#3519 review).
 const CALLER_GATE_APPLY_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Whether the enforcement policy is in force on this partition, read after
@@ -208,14 +209,19 @@ pub(super) async fn applied_policy_in_force(
     raft: &openraft::Raft<RaftConfig>,
     engine: &DeepthiHandle,
 ) -> Option<bool> {
-    match tokio::time::timeout(CALLER_GATE_APPLY_WAIT, raft.ensure_linearizable()).await {
-        Ok(Ok(_)) => Some(
-            engine
-                .with(|journal| !journal.engine().state().identity.enforcement.is_off())
-                .await,
-        ),
-        _ => None,
-    }
+    // The whole read is bounded, barrier AND mailbox read, and uses the
+    // fallible actor API: a stalled actor times out and a dead one answers
+    // `None`, so the batcher refuses the attributed commands instead of
+    // waiting forever or panicking (#3519 review).
+    tokio::time::timeout(CALLER_GATE_APPLY_WAIT, async {
+        raft.ensure_linearizable().await.ok()?;
+        engine
+            .try_with(|journal| !journal.engine().state().identity.enforcement.is_off())
+            .await
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// Whether every member of `raft`'s current membership — itself included

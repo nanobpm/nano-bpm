@@ -595,6 +595,14 @@ pub const FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE: &str = "authz-enforcement-po
 /// peer that does not.
 pub const FEATURE_AUTHZ_ENFORCEMENT_POLICY_GUARD: &str = "authz-enforcement-policy-guard-v1";
 
+/// Caller retention under enforcement (#3519): a leader on this binary never
+/// strips a command's caller claims while the enforcement policy is in force
+/// on its partition. An older leader may strip them, which makes the engine
+/// skip the check, so a gateway leaves engine-checked commands to the engine
+/// only once every peer advertises this, and from then on refuses links to a
+/// peer that does not.
+pub const FEATURE_AUTHZ_CALLER_RETENTION: &str = "authz-caller-retention-v1";
+
 /// The pre-#2828 enforcement-policy token (decode only, no per-command
 /// checks): what v0.21–v0.24.0 peers advertise and their leaders' gates
 /// require. Neither advertised nor required by this build.
@@ -754,6 +762,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_AUTHZ_ENFORCEMENT_POLICY,
     FEATURE_AUTHZ_ENFORCEMENT_POLICY_FENCE,
     FEATURE_AUTHZ_ENFORCEMENT_POLICY_GUARD,
+    FEATURE_AUTHZ_CALLER_RETENTION,
     FEATURE_IDENTITY_REVISION,
     FEATURE_ADHOC_TOOL_BOUNDARIES,
     FEATURE_LEADER_QUORUM_PROBE,

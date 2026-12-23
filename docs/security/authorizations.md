@@ -200,20 +200,28 @@ each Falcon frame alike):
   policy in force from its own applied replica of **every** partition of the
   cluster (a command may be forwarded to any of them). A partition this node
   does not host, or cannot read, is unknown, so a node that hosts only some
-  partitions keeps the gateway check. The flag only latches on, as the policy
-  only rolls forward, so there is no moment, during a rolling upgrade or while
-  enforcement is being switched on, when neither layer checks;
+  partitions keeps the gateway check. Every cluster peer must also advertise
+  caller retention (`authz-caller-retention-v1`): an older leader may strip a
+  forwarded command's caller, which would leave it unchecked, so a
+  mixed-version cluster keeps the gateway check, and once the flag latches
+  this node refuses links to a peer without it. The flag only latches on, as
+  the policy only rolls forward, so there is no moment, during a rolling
+  upgrade or while enforcement is being switched on, when neither layer checks;
 - the caller has engine caller claims (a cluster peer, the metrics-exempt or
   an exempt caller has none, and a command without claims is not checked by
   the engine);
 - the request is a command the engine checks with the caller
   (`server/src/security_mapping.rs`, `ENGINE_CHECKED_REST` and
-  `falcon_engine_checked`): deploy, resource deletion, process instance
-  create / cancel / delete / migrate / modify / suspend / resume (by key),
-  element-instance variables, incident resolution, job complete / fail /
-  throw error / update, user task complete / assign / unassign / update,
-  message publish and correlate, decision evaluation and decision instance
-  deletion, conditional evaluation.
+  `falcon_engine_checked`): process instance create / cancel / delete /
+  migrate / modify / suspend / resume (by key), element-instance variables,
+  incident resolution, message publish and correlate, decision evaluation,
+  conditional evaluation.
+
+Deploy, resource deletion, job complete / fail / throw error / update, user
+task complete / assign / unassign / update and decision instance deletion are
+checked by the engine too, but keep the gateway check: their adapters do not
+yet carry the engine's refusal through as a 403, so delegating them would turn
+a denial into a 400 or 500.
 
 These keep the gateway check even when enforcement is effective, because the
 engine does not authorize them with the caller: job activation (and Falcon job

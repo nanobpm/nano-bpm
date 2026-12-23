@@ -110,6 +110,14 @@ pub fn all_partitions_enforce(cluster: &[Option<bool>]) -> bool {
     all_enforce(cluster)
 }
 
+/// Whether the gateway may start leaving commands to the engine (#3519):
+/// every partition enforces AND every peer retains forwarded callers
+/// (`FEATURE_AUTHZ_CALLER_RETENTION`), so no older leader can strip a
+/// caller and leave the command unchecked by both layers.
+pub fn commands_effective(all_partitions_enforce: bool, all_peers_retain_callers: bool) -> bool {
+    all_partitions_enforce && all_peers_retain_callers
+}
+
 /// The ONE decision, shared by REST and Falcon (#3519), of whether the gateway
 /// may leave a client command's authorization to the engine instead of
 /// checking its `[security.authorizations]` grants:
@@ -438,6 +446,11 @@ mod tests {
         assert!(!all_partitions_enforce(&[]));
         assert!(!all_partitions_enforce(&[Some(true), None]));
         assert!(all_partitions_enforce(&[Some(true), Some(true)]));
+        // A mixed-version cluster (a peer without caller retention) never
+        // delegates, even with every partition enforcing.
+        assert!(!commands_effective(true, false));
+        assert!(!commands_effective(false, true));
+        assert!(commands_effective(true, true));
         let status = Status::default();
         assert!(!status.commands_effective());
         assert!(status.observe_commands(true));
