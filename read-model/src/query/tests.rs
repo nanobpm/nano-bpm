@@ -113,6 +113,7 @@ const QT: ResourceDecl = ResourceDecl {
     table: "qt",
     key_column: "key",
     fields: FIELDS,
+    seeds: &[],
     guards: &[],
 };
 
