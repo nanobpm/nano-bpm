@@ -830,6 +830,167 @@ mod tests {
         );
     }
 
+    /// Runs one compiled page of `spec`, returning `(sort value, key)` rows
+    /// in scan order and the VM steps it took.
+    fn run_page(s: &ReadStore, spec: &QuerySpec) -> (Vec<(Value, i64)>, i64) {
+        let q = crate::query::compiler::compile(&INCIDENTS, spec, None, spec.limit).unwrap();
+        s.with_read_conn(|c| {
+            let mut stmt = c.prepare(&q.sql)?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(q.params.iter()), |r| {
+                    let key: i64 = r.get(0)?;
+                    let v: i64 = r.get(1)?;
+                    Ok((Value::Int(v), key))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let steps = stmt.get_status(rusqlite::StatementStatus::VmStep);
+            Ok((rows, i64::from(steps)))
+        })
+        .unwrap()
+    }
+
+    /// Incidents tied on high-bit (`> i64::MAX`, stored negative)
+    /// `elementInstanceKey`s, mixed with low ones, page out each row exactly
+    /// once and in the canonical order, walking `searchAfter` from the start
+    /// and `searchBefore` from the end, in both sort directions: a sign error
+    /// in a cursor's tie or beyond arm drops or repeats rows (#3884 review).
+    #[test]
+    fn high_bit_tied_cursor_pages_return_each_row_once() {
+        let s = ReadStore::open(None).unwrap();
+        let high = 1u64 << 63;
+        let eiks = [3u64, 9, high + 2, high + 5, u64::MAX];
+        let mut expected: Vec<(Value, i64)> = Vec::new();
+        let mut k = 0u64;
+        for eik in eiks {
+            for _ in 0..7 {
+                k += 1;
+                // Keys from both unsigned halves, too.
+                let key = if k.is_multiple_of(2) { high + k } else { k };
+                s.export(&[&raised(key, 101, eik, k)]).unwrap();
+                expected.push((Value::Int(eik as i64), key as i64));
+            }
+        }
+        // Noise in another instance, which the scope filter must exclude.
+        s.export(&[&raised(999, 102, high + 2, 1)]).unwrap();
+        for descending in [false, true] {
+            let base = QuerySpec {
+                predicates: vec![Predicate::new(
+                    "processInstanceKey",
+                    Op::Eq,
+                    vec![Value::Int(101)],
+                )],
+                sort: Some(Sort {
+                    field: "elementInstanceKey".into(),
+                    descending,
+                }),
+                limit: 3,
+                ..QuerySpec::default()
+            };
+            let mut want = expected.clone();
+            want.sort_by(|a, b| {
+                crate::query::compiler::row_order(&INCIDENTS, &base, (&a.0, a.1), (&b.0, b.1))
+            });
+            for direction in [PageDirection::After, PageDirection::Before] {
+                let mut seen: Vec<(Value, i64)> = Vec::new();
+                let mut cursor: Option<Cursor> = None;
+                for _ in 0..100 {
+                    let spec = QuerySpec {
+                        cursor: cursor.clone(),
+                        direction,
+                        ..base.clone()
+                    };
+                    let (rows, _) = run_page(&s, &spec);
+                    let Some(last) = rows.last() else { break };
+                    cursor = Some(Cursor {
+                        sort_value: last.0.clone(),
+                        key: last.1,
+                    });
+                    seen.extend(rows);
+                }
+                if direction == PageDirection::Before {
+                    seen.reverse();
+                }
+                assert_eq!(seen, want, "descending={descending} {direction:?}");
+            }
+        }
+    }
+
+    /// A cross-key sort (scope on one key, sort on the other) with a cursor
+    /// midway through the range, on a value with ties on both sides of the
+    /// cursor and distinct values around it, reads only a page's worth: the
+    /// beyond arm must not read its whole range before the limit, nor the tie
+    /// arm walk the skipped keys (#3884 review).
+    #[test]
+    fn cross_key_sorts_with_mid_range_cursors_read_a_page() {
+        let steps_for = |n: u64| {
+            let s = ReadStore::open(None).unwrap();
+            // Instance 101: elementInstanceKey in tie groups of 4.
+            // elementInstanceKey 1_000_000: processInstanceKey in tie groups of 4.
+            let events: Vec<Event> = (1..=n)
+                .flat_map(|k| {
+                    [
+                        raised(k, 101, 5000 + k / 4, k),
+                        raised(n + k, 200 + k / 4, 1_000_000, k),
+                    ]
+                })
+                .collect();
+            for chunk in events.chunks(1000) {
+                let refs: Vec<&Event> = chunk.iter().collect();
+                s.export(&refs).unwrap();
+            }
+            let mid = n / 2 + 1; // `mid / 4` group holds mid - 1 and mid + 1 too
+            let cases = [
+                (
+                    "processInstanceKey",
+                    101i64,
+                    "elementInstanceKey",
+                    5000 + mid / 4,
+                    mid,
+                ),
+                (
+                    "elementInstanceKey",
+                    1_000_000,
+                    "processInstanceKey",
+                    200 + mid / 4,
+                    n + mid,
+                ),
+            ];
+            let mut total = 0;
+            for (filter, value, sort, sort_value, key) in cases {
+                for descending in [false, true] {
+                    for direction in [PageDirection::After, PageDirection::Before] {
+                        let spec = QuerySpec {
+                            predicates: vec![Predicate::new(
+                                filter,
+                                Op::Eq,
+                                vec![Value::Int(value)],
+                            )],
+                            sort: Some(Sort {
+                                field: sort.into(),
+                                descending,
+                            }),
+                            cursor: Some(Cursor {
+                                sort_value: Value::Int(sort_value as i64),
+                                key: key as i64,
+                            }),
+                            direction,
+                            limit: 11,
+                        };
+                        let (rows, steps) = run_page(&s, &spec);
+                        assert_eq!(rows.len(), 11, "{filter} {sort} {descending} {direction:?}");
+                        total += steps;
+                    }
+                }
+            }
+            total
+        };
+        let (small, large) = (steps_for(2_000), steps_for(20_000));
+        assert!(
+            large <= small.saturating_mul(2).max(2_000),
+            "mid-range cross-key page took {large} VM steps at 20k rows vs {small} at 2k"
+        );
+    }
+
     /// A store written by a build without the #3884 scope-sort indexes gains
     /// them on reopen (indexes apply at every open; no schema version bump),
     /// and the reopened store serves a scoped key sort from them.
