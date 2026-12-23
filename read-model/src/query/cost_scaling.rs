@@ -314,8 +314,9 @@ fn guard_codes(resource: &ResourceDecl, field: &str) -> Option<(i64, Vec<i64>)> 
     Some((m, seen))
 }
 
-/// How many fixture variants `shape` is measured over: one per history code
-/// of a guarded field (see [`guard_codes`]), two for a sort (distinct
+/// How many fixture variants `shape` is measured over: two per history code
+/// of a guarded filter (see [`guard_codes`]; each code is measured as the
+/// history and, swapped, as the matching side), two for a sort (distinct
 /// values, then two growing tie groups), one otherwise. A shape is flat only
 /// when every variant is.
 pub fn variant_count(resource: &ResourceDecl, shape: &CostShape) -> usize {
@@ -324,7 +325,7 @@ pub fn variant_count(resource: &ResourceDecl, shape: &CostShape) -> usize {
         CostShape::Filter {
             field,
             op: Op::Eq | Op::In | Op::Neq | Op::NotIn,
-        } => guard_codes(resource, field).map_or(1, |(_, h)| h.len().max(1)),
+        } => guard_codes(resource, field).map_or(1, |(_, h)| h.len().saturating_mul(2).max(1)),
         CostShape::Filter { .. } => 1,
         CostShape::Pair { a, b } => {
             let n = |f| guard_codes(resource, f).map_or(1, |(_, h)| h.len().max(1));
@@ -377,6 +378,12 @@ fn pair_fixture(
         .collect();
     for i in 0..n {
         // A unique column can never repeat the matching value.
+        // Both unique: neither matching value can be reused, so every
+        // history row is distinct on both sides.
+        if ta.unique && tb.unique {
+            rows.push(vec![xa(i), xb(i)]);
+            continue;
+        }
         let keep_a = i % 2 == 0 && !ta.unique || tb.unique;
         rows.push(if keep_a {
             vec![ma.clone(), xb(i)]
@@ -444,9 +451,13 @@ fn shape_plan(
     // against one history code per variant (see [`guard_codes`]).
     if let Some((m, h)) = guard_codes(resource, f.name)
         && matches!(op, Op::Eq | Op::In | Op::Neq | Op::NotIn)
-        && let Some(x) = h.get(variant)
+        && let Some(x) = h.get(variant % h.len().max(1))
     {
-        let x = *x;
+        // Variants past `h.len()` swap the roles: a fixed set of rows holds
+        // the history code and the growing history holds the guard's code,
+        // so a query matching the uncovered side (`= 0` of an `IN (1)`
+        // guard) is measured too.
+        let (m, x) = if variant >= h.len() { (*x, m) } else { (m, *x) };
         // `=`/`IN` name the matching code, `!=`/`NOT IN` the history's.
         let pick = if matches!(op, Op::Eq | Op::In) { m } else { x };
         return Ok(Plan {
@@ -769,5 +780,32 @@ mod tests {
             descending: false,
         };
         assert_eq!(variant_count(&JOBS, &sort), 2);
+    }
+
+    /// #4202 review: a guarded filter is measured with each side as the
+    /// matching one, so `hasFailedWithRetriesLeft = 0` (outside the `IN (1)`
+    /// partial index) is covered, not only `= 1`.
+    #[test]
+    fn guarded_filter_measures_both_matching_sides() {
+        use crate::query::resources::jobs::JOBS;
+        let shape = CostShape::Filter {
+            field: "hasFailedWithRetriesLeft",
+            op: Op::Eq,
+        };
+        assert_eq!(variant_count(&JOBS, &shape), 2);
+        let target = Column {
+            name: "x".into(),
+            integer: true,
+            not_null: true,
+            has_default: false,
+            unique: false,
+        };
+        let picks: Vec<String> = (0..2)
+            .map(|v| {
+                let p = shape_plan(&JOBS, &shape, &target, 4, v).unwrap();
+                format!("{:?}", p.predicate.unwrap())
+            })
+            .collect();
+        assert_ne!(picks[0], picks[1], "both sides matched: {picks:?}");
     }
 }

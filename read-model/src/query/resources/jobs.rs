@@ -518,6 +518,12 @@ pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[(
 pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[
     crate::query::cost_scaling::CostGap {
         resource: "jobs",
+        shape: "filter hasFailedWithRetriesLeft Eq",
+        reason: "`= 0` is outside the `IN (1)` partial index: it scans the history",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4218",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "jobs",
         shape: "filter jobKey Neq",
         reason: "only one row of a unique column can fail `!=`: the match set is the table",
         issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
