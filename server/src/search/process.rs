@@ -498,9 +498,10 @@ impl ServerImpl {
         }
         Ok(Resp::Status200_TheProcessInstanceSearchResult(
             page_or_400!(
-                nanobpmn_search::process_instance::search_process_instances(
+                nanobpmn_search::process_instance::search_process_instances_visible(
                     &self.read_source(),
                     query_body,
+                    &visible,
                 ),
                 Resp
             ),
