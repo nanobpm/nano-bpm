@@ -56,9 +56,7 @@ use std::thread;
 use std::time::Duration;
 
 use nano_server_storage::readstore::{ProjectionSink, ReadStore};
-use nano_server_storage::remote_sink::{
-    Ack, BatchTransport, InflightIndex, RemoteSink, active_at_watermark,
-};
+use nano_server_storage::remote_sink::{Ack, BatchTransport, BootSeed, InflightIndex, RemoteSink};
 use nanobpmn_engine_core::{Event, Key};
 
 /// Deterministic xorshift, so a failure reproduces.
@@ -106,7 +104,7 @@ fn identity(event: &Event) -> (bool, Key) {
 /// Whether an instance never terminates in the journal: only a snapshot
 /// adoption can remove it from the engine (no terminal event is ever exported).
 fn is_orphan(key: Key) -> bool {
-    key % 8 == 0
+    key.is_multiple_of(8)
 }
 
 /// A journal of creations and terminals in a random interleaving. Orphan keys
@@ -356,11 +354,10 @@ fn remote_restart_with_saturated_transport_and_concurrent_snapshot_install() {
             })
             .collect();
         let boot_live = engine_live(&lives, prev_limit, &dropped.lock().unwrap());
-        let seed = active_at_watermark(&boot_live, &tail);
+        let seed = BootSeed::new(boot_live.clone(), &tail);
         let transport = SaturatedTransport::start(remote.clone(), rng.next());
-        let sink = Arc::new(
-            RemoteSink::new(0, store.clone(), transport.clone()).with_active_seed(seed.clone()),
-        );
+        let sink =
+            Arc::new(RemoteSink::new(0, store.clone(), transport.clone()).with_active_seed(seed));
         let index = sink.index_handle();
         // Remote mode seeds the gauge with the recovered live count and does
         // not apply the boot-tail delta (`boot_gauge_plan` in server/src/main.rs).

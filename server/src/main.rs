@@ -5351,7 +5351,7 @@ impl ReadExporterCfg {
         &self,
         pid: u64,
         shard: Arc<ReadStore>,
-        active_seed: std::collections::BTreeSet<Key>,
+        active_seed: remote_sink::BootSeed,
     ) -> (
         Arc<dyn ProjectionSink>,
         Option<Arc<remote_sink::InflightIndex>>,
@@ -5658,14 +5658,14 @@ fn build_server(
     // so the boot redelivery delta is not applied again (see
     // `boot_inflight_delta`): a remote transport that stalls mid-tail can no
     // longer leave the gauge stale.
-    let mut active_seeds: std::collections::HashMap<u64, std::collections::BTreeSet<Key>> =
+    let mut active_seeds: std::collections::HashMap<u64, remote_sink::BootSeed> =
         std::collections::HashMap::new();
     let mut live_total = 0usize;
     if remote_mode {
         for (pid, tail) in boot_tails.iter() {
             let live = live_by_pid.remove(pid).unwrap_or_default();
             live_total = live_total.saturating_add(live.len());
-            active_seeds.insert(*pid, remote_sink::active_at_watermark(&live, tail));
+            active_seeds.insert(*pid, remote_sink::BootSeed::new(live, tail));
         }
     }
     let gauge_plan = boot_gauge_plan(remote_mode, live_total);
