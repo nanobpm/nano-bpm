@@ -11881,13 +11881,25 @@ impl ServerImpl {
                         format!("No process instance with key {key}."),
                     ))
                 }
-                (s, _) => {
-                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                        "Peer error",
-                        500,
-                        format!("peer node {node} returned status {s}"),
-                    ))
-                }
+                (s, _) => match self.process_instance_from_replica(key).await {
+                    // The projecting owner is unreachable (a failover, #4165):
+                    // serve the instance from this node's Raft replica engine.
+                    Some(row) => Resp::Status200_TheProcessInstanceIsSuccessfullyReturned(
+                        process_instance_result(
+                            &row,
+                            &readstore::RootResolver::new(|k| self.store.process_instance(k)),
+                        ),
+                    ),
+                    // No replica copy to answer from: the instance may exist on
+                    // the unreachable owner, so the answer is a retryable 503
+                    // (lifted from the 500 variant by `engine_forbidden::guard`).
+                    None => {
+                        Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(rejection(
+                            ProblemKind::Unavailable,
+                            format!("peer node {node} returned status {s}"),
+                        ))
+                    }
+                },
             });
         }
         match result {
@@ -15595,6 +15607,29 @@ impl ServerImpl {
     /// Callers consult this only AFTER missing their local store, so `None`
     /// yields a genuine 404 from local state. With Raft off this is exactly
     /// `remote_owner_of` either way.
+    /// Instance `key` read straight from the engine of the Raft member this
+    /// node hosts for its partition (owned or replica), for a by-key read whose
+    /// projecting owner is unreachable (#4165). Every RF>1 member applies the
+    /// committed log, so a survivor can answer during a failover. `None` when
+    /// Raft is off, the partition is not hosted here, the engine does not hold
+    /// the instance (e.g. evicted once terminal) or its actor is dead.
+    async fn process_instance_from_replica(
+        &self,
+        key: u64,
+    ) -> Option<readstore::ProcessInstanceRow> {
+        if !self.raft_replicated() {
+            return None;
+        }
+        let part = self.raft.get(partition_of(key))?;
+        let now_ms = now_millis();
+        part.sm_engine()
+            .try_with(move |j| {
+                readstore::process_instance_row_from_state(j.engine().state(), key, now_ms)
+            })
+            .await
+            .flatten()
+    }
+
     pub(crate) fn read_route(&self, key: u64) -> Option<u32> {
         self.remote_owner_of(key)
     }

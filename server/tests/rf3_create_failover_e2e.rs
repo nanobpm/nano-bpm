@@ -386,9 +386,9 @@ fn rf3_rest_creates_cover_every_partition_after_failover_and_restart() {
     wait_creates_accepted(&c, "failover", &mut keys);
     c.assert_running();
     assert_creates_cover_every_partition(&c, "failover", &mut keys);
-    // Reads by key during the failover are not asserted here: they still
-    // route to the stopped static owner (#4165). Every instance is read back
-    // from every member once the cluster is whole again, below.
+    // Reads by key are served on every survivor during the failover, even
+    // for partitions whose projecting owner is the stopped member (#4165).
+    assert_visible_everywhere(&c, "failover", &keys);
 
     // 3. restart: the failover incumbents keep leadership, which is the
     // #2690 case (the restarted node statically owns a partition it does not

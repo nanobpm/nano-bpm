@@ -10848,7 +10848,30 @@ fn instance_identity(
     state: &nanobpmn_engine_core::State,
     inst: &nanobpmn_engine_core::ProcessInstance,
 ) -> rusqlite::Result<(String, i32)> {
-    let pinned = (inst.process_definition_key != 0)
+    if let Some(identity) = deployed_identity(state, inst) {
+        return Ok(identity);
+    }
+    Ok(tx
+        .cquery_row(
+            "SELECT key, version FROM process_definitions WHERE process_id = ?1 \
+             ORDER BY version DESC LIMIT 1",
+            params![inst.process_id],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i32>(1)?)),
+        )
+        .optional()?
+        .map(|(k, v)| (k.to_string(), v))
+        .unwrap_or_else(|| ("-1".to_string(), 0)))
+}
+
+/// The `(definition key, version)` an instance is pinned to, resolved from
+/// engine state alone (live definition, deletion archive, then the latest
+/// definition of its process id for a legacy unpinned instance). `None` when
+/// the state carries no matching definition.
+fn deployed_identity(
+    state: &nanobpmn_engine_core::State,
+    inst: &nanobpmn_engine_core::ProcessInstance,
+) -> Option<(String, i32)> {
+    (inst.process_definition_key != 0)
         .then(|| {
             state
                 .process_by_key(inst.process_definition_key)
@@ -10863,20 +10886,45 @@ fn instance_identity(
         // #3104 review: an unpinned (legacy) instance resolves against the
         // snapshot's own latest definition first, so a pass that runs before
         // the seed projects `process_definitions` already sees the target.
-        .or_else(|| state.processes.get(&inst.process_id));
-    if let Some(deployed) = pinned {
-        return Ok((deployed.key.to_string(), deployed.version));
-    }
-    Ok(tx
-        .cquery_row(
-            "SELECT key, version FROM process_definitions WHERE process_id = ?1 \
-             ORDER BY version DESC LIMIT 1",
-            params![inst.process_id],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i32>(1)?)),
-        )
-        .optional()?
-        .map(|(k, v)| (k.to_string(), v))
-        .unwrap_or_else(|| ("-1".to_string(), 0)))
+        .or_else(|| state.processes.get(&inst.process_id))
+        .map(|deployed| (deployed.key.to_string(), deployed.version))
+}
+
+/// Builds the read-model row of instance `key` straight from engine `state`,
+/// with the same mapping the snapshot seed projects (`process_definition_id`
+/// is the process id, suspension from `suspended_at`). Serves a by-key read
+/// from a Raft replica's engine while the partition's projecting owner is
+/// unreachable (#4165). `end_date_ms` is not recorded in engine state, so a
+/// terminal instance reports `now_ms`, as the seed does.
+pub fn process_instance_row_from_state(
+    state: &nanobpmn_engine_core::State,
+    key: Key,
+    now_ms: u64,
+) -> Option<ProcessInstanceRow> {
+    let inst = state.instances.get(&key)?;
+    let (process_definition_key, version) =
+        deployed_identity(state, inst).unwrap_or_else(|| ("-1".to_string(), 0));
+    let state_value = if inst.suspended_at.is_some() && inst.state == ProcessInstanceState::Active {
+        ProcessInstanceState::Suspended
+    } else {
+        inst.state
+    };
+    Some(ProcessInstanceRow {
+        key: inst.key,
+        process_id: inst.process_id.clone(),
+        process_definition_id: inst.process_id.clone(),
+        process_definition_key,
+        version,
+        state: state_value,
+        start_date_ms: inst.created_at,
+        has_incident: !inst.incidents.is_empty(),
+        tags: inst.tags.clone(),
+        business_id: inst.business_id.clone(),
+        parent_process_instance_key: inst.parent_process_instance_key,
+        parent_element_instance_key: inst.parent_element_instance_key,
+        suspended_date_ms: inst.suspended_at,
+        end_date_ms: is_terminal_instance(inst.state).then(|| now_ms.max(inst.created_at)),
+    })
 }
 
 /// Whether a snapshot message subscription is a LIVE wait the read model
