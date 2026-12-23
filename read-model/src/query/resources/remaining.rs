@@ -403,6 +403,108 @@ pub const INDEXES: &[IndexDecl] = &[
         ],
         where_clause: None,
     },
+    // The same scope sorts under a `state` filter: equality on scope and
+    // state, so an ACTIVE page never walks the scope's resolved history.
+    IndexDecl {
+        name: "qx_incidents_instance_state_self_order",
+        table: "incidents",
+        columns: &[
+            "instance_key",
+            "state",
+            "(instance_key < 0)",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_incidents_instance_state_self_order_desc",
+        table: "incidents",
+        columns: &[
+            "instance_key",
+            "state",
+            "(instance_key < 0) DESC",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_incidents_instance_state_element_instance_order",
+        table: "incidents",
+        columns: &[
+            "instance_key",
+            "state",
+            "(element_instance_key < 0)",
+            "element_instance_key",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_incidents_instance_state_element_instance_order_desc",
+        table: "incidents",
+        columns: &[
+            "instance_key",
+            "state",
+            "(element_instance_key < 0) DESC",
+            "element_instance_key DESC",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_incidents_element_instance_state_self_order",
+        table: "incidents",
+        columns: &[
+            "element_instance_key",
+            "state",
+            "(element_instance_key < 0)",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_incidents_element_instance_state_self_order_desc",
+        table: "incidents",
+        columns: &[
+            "element_instance_key",
+            "state",
+            "(element_instance_key < 0) DESC",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_incidents_element_instance_state_instance_order",
+        table: "incidents",
+        columns: &[
+            "element_instance_key",
+            "state",
+            "(instance_key < 0)",
+            "instance_key",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_incidents_element_instance_state_instance_order_desc",
+        table: "incidents",
+        columns: &[
+            "element_instance_key",
+            "state",
+            "(instance_key < 0) DESC",
+            "instance_key DESC",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
 ];
 
 #[cfg(test)]
@@ -411,7 +513,7 @@ mod tests {
 
     use super::*;
     use crate::ReadStore;
-    use crate::query::testing::{explain_spec, plan_scans, plan_uses_index};
+    use crate::query::testing::{explain_spec, plan_scans, plan_seeks_eq, plan_uses_index};
     use crate::query::{Predicate, QuerySpec, Sort, Value};
 
     fn raised(key: u64, instance: u64, eik: u64, at: u64) -> Event {
@@ -582,8 +684,24 @@ mod tests {
                     let plan = s
                         .with_read_conn(|c| explain_spec(c, &INCIDENTS, &spec))
                         .unwrap();
+                    // With a scope and a state filter, the lookup must seek
+                    // on both: an index that seeks on the scope alone and
+                    // filters `state` row by row walks the instance's whole
+                    // resolved history before filling an ACTIVE page.
+                    let seeks_both = match (scope, state) {
+                        (Some(p), Some(_)) => {
+                            let col = if p.field == "processInstanceKey" {
+                                "instance_key"
+                            } else {
+                                "element_instance_key"
+                            };
+                            plan_seeks_eq(&plan, col, false) && plan_seeks_eq(&plan, "state", false)
+                        }
+                        _ => true,
+                    };
                     if plan.iter().any(|l| l.contains("TEMP B-TREE"))
                         || plan_scans(&plan, "incidents")
+                        || !seeks_both
                     {
                         failures.push(format!(
                             "scope={:?} state={} sort={sort:?}: {plan:?}",
@@ -610,11 +728,13 @@ mod tests {
             .map(|i| i.name)
             .filter(|n| {
                 n.contains("_self_order")
-                    || n.starts_with("qx_incidents_instance_element_instance_order")
-                    || n.starts_with("qx_incidents_element_instance_instance_order")
+                    || n.contains("instance_element_instance_order")
+                    || n.contains("instance_state_element_instance_order")
+                    || n.contains("element_instance_instance_order")
+                    || n.contains("element_instance_state_instance_order")
             })
             .collect();
-        assert_eq!(new.len(), 8, "{new:?}");
+        assert_eq!(new.len(), 16, "{new:?}");
         drop(ReadStore::open(Some(&path)).unwrap());
         {
             let c = rusqlite::Connection::open(&path).unwrap();
