@@ -1625,6 +1625,8 @@ fn build_event_witnesses() -> Vec<Event> {
         },
         // #2404 start-dispatch-ack-v1 latch record (additive variant).
         Event::StartDispatchAckActivated { partition: 1 },
+        // #4222 adhoc-container-outputs-v1 latch record (additive variant).
+        Event::AdhocContainerOutputsActivated { partition: 1 },
         // #1949 receipt settlement (additive variants).
         Event::MessageCorrelationSettled {
             subscription_key: 21,

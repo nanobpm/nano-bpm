@@ -195,6 +195,8 @@ impl Engine {
         // the backlog scan the latch would otherwise end.
         if !self.defer_gate_follow_ons {
             self.emit_remote_buffered_delivery_activation(log);
+            // #4222: likewise the ad-hoc container outputs latch.
+            self.emit_adhoc_container_outputs_activation(log);
         }
         self.remote_backlog_scan_pending = false;
         // Every engine test exercises the parent -> children index the

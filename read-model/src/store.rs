@@ -46,7 +46,7 @@ pub use open_waits::{OpenWait, OpenWaitKinds, OpenWaitQuery, merge_open_wait_pag
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 51;
+const SCHEMA_VERSION: i64 = 53;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -131,10 +131,10 @@ const SUBSCRIPTION_BUSINESS_ID_SCHEMA_VERSION: i64 = 38;
 /// the cursor was already applied, so a surviving row followed each of them.
 /// Archived rows keep `0` (unknown) and fall back to the in-batch look-ahead.
 const DECISION_EVENT_POSITION_SCHEMA_VERSION: i64 = 40;
-/// v51: `decision_instances.decision_instance_key`, the unique integer key the
+/// v53: `decision_instances.decision_instance_key`, the unique integer key the
 /// query layer pages decision instances by (#3871). The migration across it
 /// mints keys for the rows that predate it ([`assign_decision_instance_keys`]).
-const DECISION_INSTANCE_KEY_SCHEMA_VERSION: i64 = 51;
+const DECISION_INSTANCE_KEY_SCHEMA_VERSION: i64 = 53;
 /// v39 added `sequence_flows_taken` (#3206). A store migrated across it
 /// starts with no taken-flow history while its warm cursor keeps the
 /// already-projected `SequenceFlowTaken` events below it, so the migration
@@ -253,7 +253,7 @@ const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = -6684617178283925435;
+const SCHEMA_FINGERPRINT: i64 = -4832524908643286482;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -538,7 +538,10 @@ CREATE TABLE variables (
 -- full table scan. `scope_key` is served by the UNIQUE(scope_key, name) index
 -- and `key` by the primary key.
 CREATE INDEX idx_variables_instance ON variables(instance_key);
-CREATE INDEX idx_variables_name ON variables(name);
+-- `name` then unsigned key order (#4137): the query layer's `name` pages
+-- (`searchVariables`) read in index order instead of sorting every variable
+-- of that name. Reconcile rebuilds the older `(name)`-only shape on open.
+CREATE INDEX idx_variables_name ON variables(name, (key < 0), key);
 CREATE TABLE decision_requirements (
     drg_id        TEXT PRIMARY KEY,
     drg_key       INTEGER NOT NULL,
@@ -677,7 +680,7 @@ CREATE TABLE decision_instances (
     event_position            INTEGER NOT NULL DEFAULT 0,
     -- The query layer's unique integer keyset tie-breaker (#3871), minted
     -- per store in projection order (0 = not yet assigned: a row migrated
-    -- from before v51 or restored from the archive, see
+    -- from before v53 or restored from the archive, see
     -- `assign_decision_instance_keys`).
     decision_instance_key     INTEGER NOT NULL DEFAULT 0
 );
@@ -16677,6 +16680,7 @@ fn project_event(
         | Event::EnforcementPolicyFenced { .. }
         | Event::MessageCorrelationAckV2Activated { .. }
         | Event::StartDispatchAckActivated { .. }
+        | Event::AdhocContainerOutputsActivated { .. }
         | Event::MessageSubscriptionClosing { .. }
         | Event::MessageSubscriptionOpening { .. }
         | Event::MultiInstanceActivated { .. }
@@ -28437,14 +28441,22 @@ mod decision_deletion_tests {
         );
     }
 
-    /// #3871 upgrade: a store written before v51 has no
+    /// #3871 upgrade: a store written before v53 has no
     /// `decision_instance_key`. Reopening it adds the column and its indexes
     /// and mints keys for the existing rows in `(evaluation, idx)` order;
-    /// the next projected row continues after them.
+    /// the next projected row continues after them. Covers every version
+    /// below the boundary that a store may sit at, including v51 and v52.
     #[cfg(feature = "native")]
     #[test]
     fn upgrade_mints_decision_instance_keys_for_existing_rows() {
-        let dir = temp_dir("dik-upgrade");
+        for from in [50, 51, super::DECISION_INSTANCE_KEY_SCHEMA_VERSION - 1] {
+            upgrade_mints_decision_instance_keys_from(from);
+        }
+    }
+
+    #[cfg(feature = "native")]
+    fn upgrade_mints_decision_instance_keys_from(from: i64) {
+        let dir = temp_dir(&format!("dik-upgrade-v{from}"));
         let path = dir.join("read-model.sqlite");
         {
             let store = ReadStore::open(Some(&path)).unwrap();
@@ -28453,7 +28465,7 @@ mod decision_deletion_tests {
                 .unwrap();
         }
         {
-            // Roll the store back to v50: no column, no indexes on it.
+            // Roll the store back to `from`: no column, no indexes on it.
             let conn = rusqlite::Connection::open(&path).unwrap();
             let indexes: Vec<String> = conn
                 .prepare(
@@ -28470,11 +28482,10 @@ mod decision_deletion_tests {
                 conn.execute_batch(&format!("DROP INDEX \"{name}\""))
                     .unwrap();
             }
-            conn.execute_batch(
-                "ALTER TABLE decision_instances DROP COLUMN decision_instance_key; \
-                 UPDATE meta SET v = 50 WHERE k = 'schema_version';",
-            )
-            .unwrap();
+            conn.execute_batch("ALTER TABLE decision_instances DROP COLUMN decision_instance_key;")
+                .unwrap();
+            conn.execute("UPDATE meta SET v = ?1 WHERE k = 'schema_version'", [from])
+                .unwrap();
         }
         let store = ReadStore::open(Some(&path)).unwrap();
         assert_eq!(

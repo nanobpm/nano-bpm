@@ -1645,7 +1645,8 @@ fn snapshot_without_latch_field_relatches_from_pending_fanouts() {
 #[test]
 fn snapshot_format_version_orders_the_latches() {
     use crate::{
-        snapshot_format_version as v, PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION as V9,
+        snapshot_format_version as v, PRE_ADHOC_CONTAINER_OUTPUTS_SNAPSHOT_FORMAT_VERSION as V16,
+        PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION as V9,
         PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION as V12,
         PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION as V13,
         PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION as V7,
@@ -1655,11 +1656,12 @@ fn snapshot_format_version_orders_the_latches() {
         PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION as V8,
         PRE_SCOPE_TEARDOWN_STAGES_SNAPSHOT_FORMAT_VERSION as V14,
         PRE_SIGNAL_OUTPUT_STAGING_SNAPSHOT_FORMAT_VERSION as V15,
-        PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION as V5, SNAPSHOT_FORMAT_VERSION as V16,
+        PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION as V5, SNAPSHOT_FORMAT_VERSION as V17,
     };
-    for mask in 0u16..2048 {
+    for mask in 0u16..4096 {
         let staged = mask & 512 != 0;
         let output = mask & 1024 != 0;
+        let adhoc = mask & 2048 != 0;
         let (sda, fanout, policy, revision, script, teardown, boundary, fenced, config) = (
             mask & 1 != 0,
             mask & 2 != 0,
@@ -1671,7 +1673,9 @@ fn snapshot_format_version_orders_the_latches() {
             mask & 128 != 0,
             mask & 256 != 0,
         );
-        let expected = if output {
+        let expected = if adhoc {
+            V17
+        } else if output {
             V16
         } else if staged {
             V15
@@ -1698,9 +1702,9 @@ fn snapshot_format_version_orders_the_latches() {
         };
         let got = v(
             sda, fanout, policy, revision, script, teardown, boundary, fenced, config, staged,
-            output,
+            output, adhoc,
         );
-        assert_eq!(got, expected, "{mask:011b}");
+        assert_eq!(got, expected, "{mask:012b}");
     }
     const {
         assert!(
@@ -1715,6 +1719,7 @@ fn snapshot_format_version_orders_the_latches() {
                 && V13 < V14
                 && V14 < V15
                 && V15 < V16
+                && V16 < V17
         )
     };
 }

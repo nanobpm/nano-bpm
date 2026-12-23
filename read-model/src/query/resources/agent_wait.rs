@@ -98,6 +98,7 @@ pub const AGENT_INSTANCES: ResourceDecl = ResourceDecl {
             sortable: true,
         },
     ],
+    seeds: &[],
     guards: &[],
 };
 

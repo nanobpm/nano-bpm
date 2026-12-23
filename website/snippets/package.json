@@ -9,7 +9,7 @@
   },
   "devDependencies": {
     "@nanobpm/nano-agent-graph-engine": "^0.18.13",
-    "@nanobpm/workflow": "^0.20.0",
-    "typescript": "^7.0.2"
+    "@nanobpm/workflow": "^0.20.1",
+    "typescript": "^7.1.2"
   }
 }

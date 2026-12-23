@@ -120,6 +120,7 @@ control_frame_with_aliases!(
     "config_distribution_control",
     "scope_teardown_stages_control",
     "signal_output_staging_control",
+    "adhoc_container_outputs_control",
 );
 
 /// The control frame as WRITTEN (#2404, #2660). Identical to
@@ -138,7 +139,9 @@ control_frame_with_aliases!(
 /// is recorded (#3464), `config_distribution_control` once a revisioned
 /// configuration write ever applied (#3606), `scope_teardown_stages_control`
 /// once a scope teardown was staged (#3698), `signal_output_staging_control`
-/// once a signal recipient output was staged (#3611, #4052). A reader
+/// once a signal recipient output was staged (#3611, #4052),
+/// `adhoc_container_outputs_control` once the ad-hoc container outputs latch
+/// is recorded (#4222). A reader
 /// predating a latch requires one of
 /// the keys it knows, so it REFUSES a post-latch snapshot (missing field)
 /// instead of silently dropping the latched state (pending dispatches and
@@ -175,6 +178,8 @@ impl serde::Serialize for KeyedControlFrame<'_> {
 fn control_frame_key(state: &nanobpmn_engine_core::State) -> &'static str {
     let version = state.snapshot_format_version();
     if version >= nanobpmn_engine_core::SNAPSHOT_FORMAT_VERSION {
+        "adhoc_container_outputs_control"
+    } else if version >= nanobpmn_engine_core::PRE_ADHOC_CONTAINER_OUTPUTS_SNAPSHOT_FORMAT_VERSION {
         "signal_output_staging_control"
     } else if version >= nanobpmn_engine_core::PRE_SIGNAL_OUTPUT_STAGING_SNAPSHOT_FORMAT_VERSION {
         "scope_teardown_stages_control"
@@ -2060,6 +2065,67 @@ mod tests {
             let restored = read_streaming_engine_snapshot(&path).expect("this build reads it");
             assert_eq!(restored.state.signal_output_staging_latched, latched);
             assert_eq!(restored.state.scope_teardown_staged, scope);
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    /// #4222: a partition that recorded the ad-hoc container outputs latch
+    /// writes its control frame under `adhoc_container_outputs_control`, which
+    /// a pre-#4222 reader (the #3611 frame shape) refuses, while one that did
+    /// not stays readable by it; this build restores both with the latch.
+    #[test]
+    fn an_adhoc_container_outputs_latch_fences_pre_4222_readers() {
+        /// Byte-for-byte the pre-#4222 (#3611) control frame shape.
+        #[derive(serde::Deserialize)]
+        #[allow(dead_code, reason = "decode-only witness of the old reader")]
+        struct PreAdhocContainerOutputsControlFrame {
+            covered_events: u64,
+            #[serde(
+                alias = "latched_control",
+                alias = "fanout_control",
+                alias = "policy_control",
+                alias = "revision_control",
+                alias = "script_tools_control",
+                alias = "teardown_control",
+                alias = "enforcement_control",
+                alias = "boundary_listeners_control",
+                alias = "config_distribution_control",
+                alias = "scope_teardown_stages_control",
+                alias = "signal_output_staging_control"
+            )]
+            control: EngineSnapshot,
+        }
+        for (latched, staged) in [(false, false), (false, true), (true, false), (true, true)] {
+            let engine = engine_with_instances(3);
+            let (control, instances) =
+                Engine::decompose_state_for_streaming(engine.state().clone());
+            let mut snap = control_snapshot(&control, &engine);
+            snap.state.adhoc_container_outputs_latched = latched;
+            snap.state.signal_output_staging_latched = staged;
+            let path = tmp_path(&format!("adhoc-container-outputs-{latched}-{staged}"));
+            write_streaming_snapshot(StreamWrite {
+                path: &path,
+                header_line: &header_line(),
+                covered_events: 7,
+                base_id: None,
+                control: snap,
+                instances,
+                cold: &[],
+                read_cold: |_key| Err(invalid_data("no cold tier in this test")),
+                resolve_spilled: |_snap| Ok(()),
+                control_only: false,
+            })
+            .expect("streaming write");
+            let text = std::fs::read_to_string(&path).expect("read back");
+            let control_line = text.lines().nth(1).expect("control frame line");
+            assert_eq!(
+                serde_json::from_str::<PreAdhocContainerOutputsControlFrame>(control_line).is_err(),
+                latched,
+                "a pre-#4222 reader must refuse iff the latch is recorded"
+            );
+            let restored = read_streaming_engine_snapshot(&path).expect("this build reads it");
+            assert_eq!(restored.state.adhoc_container_outputs_latched, latched);
+            assert_eq!(restored.state.signal_output_staging_latched, staged);
             let _ = std::fs::remove_file(&path);
         }
     }

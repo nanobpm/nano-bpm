@@ -197,6 +197,7 @@ mod tests {
             ops: &[Op::Eq],
             sortable: true,
         }],
+        seeds: &[],
         guards: &[],
     };
 

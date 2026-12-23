@@ -237,17 +237,39 @@ const INSTANCE_FILTER_INDEX: &[(&str, &[&str])] = &[
         &[
             "qx_process_instances_state_unsigned_key",
             "idx_process_instances_state",
+            // The #3999 filter × sort composites lead with `state` too.
+            "qx_process_instances_state_definition_id",
+            "qx_process_instances_state_definition_id_desc",
+            "qx_process_instances_state_start_date",
+            "qx_process_instances_state_start_date_desc",
+            "qx_process_instances_state_version",
+            "qx_process_instances_state_version_desc",
         ],
     ),
     (
         "suspended",
-        &["qx_process_instances_suspended_state_unsigned_key"],
+        &[
+            "qx_process_instances_suspended_state_unsigned_key",
+            "qx_process_instances_suspended_unsigned_key",
+            "qx_process_instances_suspended_definition_id",
+            "qx_process_instances_suspended_definition_id_desc",
+            "qx_process_instances_suspended_start_date",
+            "qx_process_instances_suspended_start_date_desc",
+            "qx_process_instances_suspended_version",
+            "qx_process_instances_suspended_version_desc",
+        ],
     ),
     (
         "hasIncident",
         &[
             "qx_process_instances_has_incident",
             "qx_process_instances_has_incident_desc",
+            "qx_process_instances_has_incident_definition_id",
+            "qx_process_instances_has_incident_definition_id_desc",
+            "qx_process_instances_has_incident_start_date",
+            "qx_process_instances_has_incident_start_date_desc",
+            "qx_process_instances_has_incident_version",
+            "qx_process_instances_has_incident_version_desc",
         ],
     ),
     (

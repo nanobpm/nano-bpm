@@ -177,7 +177,40 @@ pub const ROUTES: &[SearchRoute] = &[
         method: "POST",
         path: "/variables/search",
         budget_ms: SEARCH_BUDGET_MS,
-        expected_over_budget: true,
-        probe: |s| full_load(s.variables().len()),
+        expected_over_budget: false,
+        // The handler's query-layer reads (`search::remaining::variables_layer`):
+        // the capped key-only count, the first page's keys, then that page's
+        // rows only.
+        probe: |s| {
+            use nanobpmn_read_model::VariablePushdown;
+            use nanobpmn_read_model::query::resources::remaining::VARIABLES;
+            use nanobpmn_read_model::query::{QuerySpec, ReadOptions, RowBudget};
+            const TOTAL_CAP: usize = 10_000;
+            let read = |limit: usize| {
+                s.select_keys(
+                    &VARIABLES,
+                    &QuerySpec {
+                        limit,
+                        ..QuerySpec::default()
+                    },
+                    ReadOptions {
+                        budget: RowBudget(limit + 2),
+                        explain: false,
+                    },
+                    &mut |_, _, _| Ok(true),
+                )
+                .expect("variable keys over the fixture")
+            };
+            let (_, count) = read(TOTAL_CAP);
+            let (page, stats) = read(PAGE as usize);
+            let rows = s.variables_matching(&VariablePushdown {
+                keys: Some(page.items.iter().map(|k| *k as u64).collect()),
+                ..VariablePushdown::default()
+            });
+            outcome(
+                (count.rows_scanned + stats.rows_scanned) as usize + rows.len(),
+                rows.len(),
+            )
+        },
     },
 ];

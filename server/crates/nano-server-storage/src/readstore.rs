@@ -2282,6 +2282,7 @@ mod tests {
                     sortable: false,
                 },
             ],
+            seeds: &[],
             guards: &[],
         };
         let base = QuerySpec {

@@ -131,6 +131,8 @@ impl Engine {
             adhoc_tool_boundaries: true,
             adhoc_script_tools: true,
             deployment_reused_definition: true,
+            adhoc_container_outputs: true,
+            adhoc_container_outputs_envelope: false,
             legacy_config_distribution: false,
             usage_assigned_at: true,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
@@ -525,6 +527,61 @@ impl Engine {
     /// [`Self::set_deployment_reused_definition`]).
     pub fn deployment_reused_definition(&self) -> bool {
         self.deployment_reused_definition
+    }
+
+    /// Sets whether the NEXT commands apply an ad-hoc sub-process's own
+    /// `zeebe:output` mappings when it completes (#4222, `CLUSTER_VERSION`
+    /// 22). The Raft apply loop sets it from each replicated entry's mark, so
+    /// an entry written before every member supports it journals exactly as
+    /// the previous release did on every replica. Defaults to `true` (the
+    /// current semantics).
+    ///
+    /// A local (non-replicated) setting: it never records the partition's
+    /// activation latch. The Raft apply loop uses
+    /// [`Self::set_adhoc_container_outputs_envelope`] instead.
+    pub fn set_adhoc_container_outputs(&mut self, enabled: bool) {
+        self.adhoc_container_outputs = enabled;
+        self.adhoc_container_outputs_envelope = false;
+    }
+
+    /// Sets, for the NEXT applied command, the replicated envelope's
+    /// `adhoc_container_outputs` mark (#4222, `CLUSTER_VERSION` 22): `true`
+    /// only once the leader confirmed that EVERY member applies ad-hoc
+    /// container output mappings. One-way latch, committed through the Raft
+    /// log: the first command applied under a marked envelope records
+    /// [`Event::AdhocContainerOutputsActivated`], and from then on every
+    /// completing ad-hoc sub-process applies its mappings even when a later
+    /// entry is unmarked (the leader saw a member restart or go unreachable,
+    /// or a new leader has not yet learnt its peers' capabilities). Before
+    /// the latch an unmarked entry completes the container exactly as the
+    /// previous release did, so a mixed-version cluster agrees.
+    pub fn set_adhoc_container_outputs_envelope(&mut self, marked: bool) {
+        self.adhoc_container_outputs = marked;
+        self.adhoc_container_outputs_envelope = marked;
+    }
+
+    /// Whether commands currently apply ad-hoc container output mappings:
+    /// the per-command setting ([`Self::set_adhoc_container_outputs`],
+    /// [`Self::set_adhoc_container_outputs_envelope`]) or the partition's
+    /// durable activation latch (#4222).
+    pub fn adhoc_container_outputs(&self) -> bool {
+        self.adhoc_container_outputs || self.state.adhoc_container_outputs_latched
+    }
+
+    /// Whether this partition recorded the one-way
+    /// `adhoc-container-outputs-v1` activation latch (#4222): its log and
+    /// snapshots then depend on the capability, so every peer must have it.
+    pub fn adhoc_container_outputs_latched(&self) -> bool {
+        self.state.adhoc_container_outputs_latched
+    }
+
+    /// Records the one-time `adhoc-container-outputs-v1` activation latch
+    /// (#4222) on the first command applied under a marked envelope.
+    pub(super) fn emit_adhoc_container_outputs_activation(&mut self, log: &mut Vec<Event>) {
+        if self.adhoc_container_outputs_envelope && !self.state.adhoc_container_outputs_latched {
+            let partition = self.partition_id;
+            self.emit(log, Event::AdhocContainerOutputsActivated { partition });
+        }
     }
 
     /// Sets whether the NEXT cluster-variable / global-task-listener
@@ -1287,6 +1344,8 @@ impl Engine {
             adhoc_tool_boundaries: true,
             adhoc_script_tools: true,
             deployment_reused_definition: true,
+            adhoc_container_outputs: true,
+            adhoc_container_outputs_envelope: false,
             legacy_config_distribution: false,
             usage_assigned_at: true,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
