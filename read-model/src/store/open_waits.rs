@@ -28,6 +28,17 @@ use super::{
 };
 use crate::query::ReadModelError;
 
+/// The most open wait states a wait-states search counts for `totalItems`
+/// (#3835): a larger total is reported as this bound with
+/// `hasMoreTotalItems`, so a page never counts every open wait state.
+pub const OPEN_WAITS_COUNT_CAP: u64 = 10_000;
+
+/// The most source rows one wait-states search may read across its keyset
+/// chunks while a residual filter rejects rows (#3835); a search that needs
+/// more fails with [`ReadModelError::RowBudgetExceeded`] instead of walking
+/// every open wait state.
+pub const OPEN_WAITS_ROW_BUDGET: usize = 10_000;
+
 /// Which wait-state sources a page reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct OpenWaitKinds {
@@ -104,24 +115,30 @@ struct Source {
     cols: &'static str,
     key: &'static str,
     /// The open-row predicate, spelled exactly as the `qx_` partial index's
-    /// `WHERE` so SQLite can use it (`None`: every row is open).
+    /// `WHERE` so SQLite can use it (`None`: every row is open); for the
+    /// event waits, the one `wait_type` this source reads (#3835).
     open: Option<String>,
-    /// The wait-order partial index the unscoped page must read, pinned with
-    /// `INDEXED BY` where the table also carries query-layer indexes that
-    /// seek the open-row predicate alone (`user_tasks`' `state` indexes,
-    /// #3878): SQLite would otherwise pick one and sort every open row.
-    wait_order_index: Option<&'static str>,
+    /// The wait-order index an unscoped page reads, ordered by the full page
+    /// order `(element_instance_key, (key < 0), key)`.
+    order_index: &'static str,
+    /// The same order prefixed by `instance_key`, for instance-scoped pages
+    /// (#3835): each named instance is one seek on it.
+    instance_index: &'static str,
 }
 
 impl Source {
-    /// The page query's `FROM` target: the table, pinned to its wait-order
-    /// index on an unscoped page (a scoped one keeps the planner's choice,
-    /// since an instance index bounds it tighter).
-    fn from(&self, q: &OpenWaitQuery<'_>) -> String {
-        match (self.wait_order_index, q.instances) {
-            (Some(index), None) => format!("{} INDEXED BY {index}", self.table),
-            _ => self.table.to_string(),
-        }
+    /// The page query's `FROM` target, pinned with `INDEXED BY` to the index
+    /// that serves the page order, so a query-layer index seeking only the
+    /// open-row predicate (`user_tasks`' `state` indexes, #3878) can never
+    /// win and sort every open row; a missing index fails the query loudly
+    /// instead of degrading to a scan.
+    fn from(&self, instance: Option<i64>) -> String {
+        let index = if instance.is_some() {
+            self.instance_index
+        } else {
+            self.order_index
+        };
+        format!("{} INDEXED BY {index}", self.table)
     }
 }
 
@@ -134,7 +151,8 @@ fn sources(kinds: OpenWaitKinds) -> Vec<(Source, Kind)> {
                 cols: JOB_COLS,
                 key: "key",
                 open: Some(open_jobs_predicate()),
-                wait_order_index: None,
+                order_index: "qx_jobs_open_wait_order",
+                instance_index: "qx_jobs_open_instance_wait_order",
             },
             Kind::Job,
         ));
@@ -146,7 +164,8 @@ fn sources(kinds: OpenWaitKinds) -> Vec<(Source, Kind)> {
                 cols: MESSAGE_SUBSCRIPTION_COLS,
                 key: "subscription_key",
                 open: None,
-                wait_order_index: None,
+                order_index: "qx_message_subscriptions_wait_order",
+                instance_index: "qx_message_subscriptions_instance_wait_order",
             },
             Kind::Message,
         ));
@@ -158,21 +177,24 @@ fn sources(kinds: OpenWaitKinds) -> Vec<(Source, Kind)> {
                 cols: USER_TASK_COLS,
                 key: "key",
                 open: Some(open_user_tasks_predicate()),
-                wait_order_index: Some("qx_user_tasks_open_wait_order"),
+                order_index: "qx_user_tasks_open_wait_order",
+                instance_index: "qx_user_tasks_open_instance_wait_order",
             },
             Kind::UserTask,
         ));
     }
-    let events = kinds.event_types();
-    if !events.is_empty() {
-        let types: Vec<String> = events.iter().map(|t| format!("'{}'", t.as_str())).collect();
+    // One source per selected event-wait type (#3835): an equality on the
+    // `wait_type` prefix of the order index seeks that type's rows, so a
+    // TIMER-only page never skips over the SIGNAL / CONDITION entries.
+    for t in kinds.event_types() {
         out.push((
             Source {
                 table: "event_waits",
                 cols: EVENT_WAIT_COLS,
                 key: "wait_key",
-                open: Some(format!("wait_type IN ({})", types.join(", "))),
-                wait_order_index: None,
+                open: Some(format!("wait_type = '{}'", t.as_str())),
+                order_index: "qx_event_waits_wait_order",
+                instance_index: "qx_event_waits_instance_wait_order",
             },
             Kind::Event,
         ));
@@ -215,15 +237,19 @@ fn unsigned_after(col: &str, cursor: i64) -> String {
 
 /// The `WHERE` clauses of one source in one `element_instance_key` sign
 /// segment, or `None` when the cursor lies beyond the whole segment.
-fn segment_clauses(src: &Source, q: &OpenWaitQuery<'_>, negative: bool) -> Option<Vec<String>> {
+fn segment_clauses(
+    src: &Source,
+    q: &OpenWaitQuery<'_>,
+    instance: Option<i64>,
+    negative: bool,
+) -> Option<Vec<String>> {
     let eik = "element_instance_key";
     let mut clauses = Vec::new();
     if let Some(open) = &src.open {
         clauses.push(open.clone());
     }
-    if let Some(instances) = q.instances {
-        let list: Vec<String> = instances.iter().map(|k| (*k as i64).to_string()).collect();
-        clauses.push(format!("instance_key IN ({})", list.join(", ")));
+    if let Some(k) = instance {
+        clauses.push(format!("instance_key = {k}"));
     }
     clauses.push(if negative {
         format!("{eik} < 0")
@@ -253,6 +279,7 @@ fn read_source(
     src: &Source,
     kind: Kind,
     q: &OpenWaitQuery<'_>,
+    instance: Option<i64>,
     out: &mut Vec<OpenWait>,
 ) -> rusqlite::Result<()> {
     let mut taken = 0usize;
@@ -260,13 +287,13 @@ fn read_source(
         if taken >= q.limit {
             break;
         }
-        let Some(clauses) = segment_clauses(src, q, negative) else {
+        let Some(clauses) = segment_clauses(src, q, instance, negative) else {
             continue;
         };
         let sql = format!(
             "SELECT {} FROM {} WHERE {} ORDER BY element_instance_key, ({key} < 0), {key} LIMIT ?1",
             src.cols,
-            src.from(q),
+            src.from(instance),
             clauses.join(" AND "),
             key = src.key,
         );
@@ -324,26 +351,36 @@ impl ReadStore {
         self.with_read_conn(|conn| {
             let mut pages = Vec::new();
             let mut read = 0usize;
+            // An instance-scoped page is one seek per named instance on the
+            // `instance_key`-prefixed order index, merged (#3835).
+            let scopes = scope_keys(q.instances);
             for (src, kind) in sources(q.kinds) {
-                let mut page = Vec::new();
-                read_source(conn, &src, kind, q, &mut page).map_err(ReadModelError::Sqlite)?;
-                read = read.saturating_add(page.len());
-                pages.push(page);
+                for instance in &scopes {
+                    let mut page = Vec::new();
+                    read_source(conn, &src, kind, q, *instance, &mut page)
+                        .map_err(ReadModelError::Sqlite)?;
+                    read = read.saturating_add(page.len());
+                    pages.push(page);
+                }
             }
             Ok((merge_open_wait_pages(pages, q.limit), read))
         })
     }
 
     /// How many open wait-state rows `instances` / `kinds` select (the
-    /// search's `totalItems` when no residual filter applies). Counts the
-    /// narrow `qx_` index entries only; reads no row.
+    /// search's `totalItems` when no residual filter applies), counting at
+    /// most `cap + 1` index entries (#3835): the result is the exact count
+    /// when it is at most `cap`, otherwise `(cap, true)` — a lower bound the
+    /// search reports with `hasMoreTotalItems`, so a page never counts every
+    /// open wait state. Reads no row.
     pub fn count_open_waits(
         &self,
         instances: Option<&[Key]>,
         kinds: OpenWaitKinds,
-    ) -> Result<u64, ReadModelError> {
+        cap: u64,
+    ) -> Result<(u64, bool), ReadModelError> {
         if instances.is_some_and(<[Key]>::is_empty) {
-            return Ok(0);
+            return Ok((0, false));
         }
         let q = OpenWaitQuery {
             instances,
@@ -354,31 +391,58 @@ impl ReadStore {
         self.with_read_conn(|conn| {
             let mut total = 0u64;
             for (src, _) in sources(kinds) {
-                let mut clauses = Vec::new();
-                if let Some(open) = &src.open {
-                    clauses.push(open.clone());
+                for instance in scope_keys(q.instances) {
+                    // Entries still worth counting: one past the cap proves
+                    // the total exceeds it.
+                    let left = cap.saturating_add(1).saturating_sub(total);
+                    if left == 0 {
+                        return Ok((cap, true));
+                    }
+                    let mut clauses = Vec::new();
+                    if let Some(open) = &src.open {
+                        clauses.push(open.clone());
+                    }
+                    if let Some(k) = instance {
+                        clauses.push(format!("instance_key = {k}"));
+                    }
+                    let filter = if clauses.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" WHERE {}", clauses.join(" AND "))
+                    };
+                    let n: i64 = conn
+                        .query_row(
+                            &format!(
+                                "SELECT COUNT(*) FROM (SELECT 1 FROM {}{filter} LIMIT ?1)",
+                                src.from(instance)
+                            ),
+                            [i64::try_from(left).unwrap_or(i64::MAX)],
+                            |r| r.get(0),
+                        )
+                        .map_err(ReadModelError::Sqlite)?;
+                    total = total.saturating_add(u64::try_from(n).unwrap_or(0));
                 }
-                if let Some(instances) = q.instances {
-                    let list: Vec<String> =
-                        instances.iter().map(|k| (*k as i64).to_string()).collect();
-                    clauses.push(format!("instance_key IN ({})", list.join(", ")));
-                }
-                let filter = if clauses.is_empty() {
-                    String::new()
-                } else {
-                    format!(" WHERE {}", clauses.join(" AND "))
-                };
-                let n: i64 = conn
-                    .query_row(
-                        &format!("SELECT COUNT(*) FROM {}{filter}", src.table),
-                        [],
-                        |r| r.get(0),
-                    )
-                    .map_err(ReadModelError::Sqlite)?;
-                total = total.saturating_add(u64::try_from(n).unwrap_or(0));
             }
-            Ok(total)
+            Ok(if total > cap {
+                (cap, true)
+            } else {
+                (total, false)
+            })
         })
+    }
+}
+
+/// The instance scopes a read seeks: each distinct named instance, or the
+/// one unscoped read.
+fn scope_keys(instances: Option<&[Key]>) -> Vec<Option<i64>> {
+    match instances {
+        None => vec![None],
+        Some(keys) => {
+            let mut keys: Vec<Key> = keys.to_vec();
+            keys.sort_unstable();
+            keys.dedup();
+            keys.into_iter().map(|k| Some(k as i64)).collect()
+        }
     }
 }
 
@@ -391,13 +455,14 @@ pub(crate) fn explain_open_waits(
 ) -> Vec<(&'static str, String)> {
     let mut out = Vec::new();
     for (src, _) in sources(q.kinds) {
-        let Some(clauses) = segment_clauses(&src, q, false) else {
+        let instance = q.instances.and_then(|i| i.first()).map(|k| *k as i64);
+        let Some(clauses) = segment_clauses(&src, q, instance, false) else {
             continue;
         };
         let sql = format!(
             "EXPLAIN QUERY PLAN SELECT {} FROM {} WHERE {} ORDER BY element_instance_key, ({key} < 0), {key} LIMIT 10",
             src.cols,
-            src.from(q),
+            src.from(instance),
             clauses.join(" AND "),
             key = src.key,
         );
@@ -586,10 +651,21 @@ mod tests {
                         limit: usize::MAX,
                     },
                 );
+                let n = full.len() as u64;
                 assert_eq!(
-                    store.count_open_waits(instances, kinds).unwrap(),
-                    full.len() as u64
+                    store.count_open_waits(instances, kinds, u64::MAX).unwrap(),
+                    (n, false)
                 );
+                // The bounded count (#3835): exact up to the cap, else the
+                // cap flagged as a lower bound.
+                for cap in [0, 1, n.saturating_sub(1), n, n + 1] {
+                    let want = if n > cap { (cap, true) } else { (n, false) };
+                    assert_eq!(
+                        store.count_open_waits(instances, kinds, cap).unwrap(),
+                        want,
+                        "kinds {kinds:?} cap {cap}"
+                    );
+                }
                 for limit in [1usize, 2, 7, 50, 1_000] {
                     let mut after = None;
                     let mut walked = Vec::new();
@@ -640,7 +716,7 @@ mod tests {
         for (src, kind) in sources(q.kinds) {
             let mut page = Vec::new();
             let conn = store.conn.lock().unwrap();
-            read_source(&conn, &src, kind, &q, &mut page).unwrap();
+            read_source(&conn, &src, kind, &q, None, &mut page).unwrap();
             per_source += page.len();
         }
         assert_eq!(read, per_source);
@@ -678,7 +754,10 @@ mod tests {
                 reset(&store).unwrap();
                 for query in [&q, &user_tasks] {
                     assert!(store.open_waits_page(query).unwrap().is_empty());
-                    assert_eq!(store.count_open_waits(None, query.kinds).unwrap(), 0);
+                    assert_eq!(
+                        store.count_open_waits(None, query.kinds, u64::MAX).unwrap(),
+                        (0, false)
+                    );
                 }
             }
         }
@@ -713,34 +792,103 @@ mod tests {
         }
     }
 
-    /// Each source page walks its `qx_` wait-order index in page order: no
-    /// table scan and no full sort (a sort of only the right part of the
-    /// order, within one element instance, is bounded by the page).
+    /// Each source page walks its `qx_` wait-order index in the FULL page
+    /// order, `(key < 0)` included (#3835): no table scan and no temp sort
+    /// of any part of the order, unscoped, instance-scoped (the
+    /// `instance_key`-prefixed index) and for every single event-wait type
+    /// (the `wait_type`-prefixed index seeks that type's rows).
     #[test]
     fn pages_read_the_wait_order_indexes() {
         let store = fixture();
         let conn = store.conn.lock().unwrap();
-        for after in [None, Some((5, 0))] {
-            let q = OpenWaitQuery {
-                instances: None,
-                kinds: OpenWaitKinds::ALL,
-                after,
-                limit: 10,
-            };
-            let plans = explain_open_waits(&conn, &q);
-            assert_eq!(plans.len(), 4);
-            for (table, plan) in plans {
-                assert!(plan.contains("qx_"), "{table} plan: {plan}");
-                assert!(
-                    !plan.split(" | ").any(|r| r == format!("SCAN {table}")),
-                    "{table} plan: {plan}"
-                );
-                assert!(
-                    !plan.contains("USE TEMP B-TREE FOR ORDER BY"),
-                    "{table} plan: {plan}"
-                );
+        let none = OpenWaitKinds::default();
+        let kinds = [
+            OpenWaitKinds::ALL,
+            OpenWaitKinds {
+                timer: true,
+                ..none
+            },
+            OpenWaitKinds {
+                signal: true,
+                ..none
+            },
+            OpenWaitKinds {
+                condition: true,
+                ..none
+            },
+        ];
+        let scopes: [Option<&[Key]>; 2] = [None, Some(&[3])];
+        for kinds in kinds {
+            for instances in scopes {
+                for after in [None, Some((5, 0)), Some((5, (1u64 << 63) | 9))] {
+                    let q = OpenWaitQuery {
+                        instances,
+                        kinds,
+                        after,
+                        limit: 10,
+                    };
+                    let plans = explain_open_waits(&conn, &q);
+                    let expected = sources(kinds).len();
+                    assert_eq!(plans.len(), expected);
+                    for (table, plan) in plans {
+                        let index = if instances.is_some() {
+                            "instance_wait_order"
+                        } else {
+                            "wait_order"
+                        };
+                        assert!(
+                            plan.contains("qx_") && plan.contains(index),
+                            "{table} plan: {plan}"
+                        );
+                        if instances.is_some() || table == "event_waits" {
+                            // An equality prefix seeks, never walks the index.
+                            assert!(plan.contains("SEARCH"), "{table} plan: {plan}");
+                        }
+                        assert!(
+                            !plan.split(" | ").any(|r| r == format!("SCAN {table}")),
+                            "{table} plan: {plan}"
+                        );
+                        assert!(!plan.contains("TEMP B-TREE"), "{table} plan: {plan}");
+                    }
+                }
             }
         }
+    }
+
+    /// A one-type event page reads only that type's rows (#3835): with the
+    /// other types' open waits ahead of it in the page order, the per-source
+    /// read is still the page, not the skipped rows.
+    #[test]
+    fn a_one_type_event_page_reads_only_its_type() {
+        let store = ReadStore::open(None).unwrap();
+        store
+            .with_read_conn(|c| {
+                for k in 1..=500i64 {
+                    let ty = if k > 490 { "TIMER" } else { "SIGNAL" };
+                    c.execute(
+                        "INSERT INTO event_waits (wait_key, wait_type, instance_key, \
+                         element_instance_key, element_id, detail) VALUES (?1, ?2, 1, ?1, 'e', 'd')",
+                        rusqlite::params![k, ty],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let q = OpenWaitQuery {
+            instances: None,
+            kinds: OpenWaitKinds {
+                timer: true,
+                ..OpenWaitKinds::default()
+            },
+            after: None,
+            limit: 3,
+        };
+        let (rows, read) = store.open_waits_page_counted(&q).unwrap();
+        assert_eq!(
+            rows.iter().map(OpenWait::order_key).collect::<Vec<_>>(),
+            vec![(491, 491), (492, 492), (493, 493)]
+        );
+        assert_eq!(read, 3);
     }
 
     /// The declared partial indexes spell the reader's open-row predicates,

@@ -1440,17 +1440,24 @@ impl ReadModel {
     }
 
     /// How many open wait-state rows `instances` / `kinds` select across
-    /// every shard (#3756).
+    /// every shard (#3756), bounded by `cap` (#3835): the exact total when it
+    /// is at most `cap`, otherwise `(cap, true)`. Each shard counts at most
+    /// the entries the cap still leaves.
     pub fn count_open_waits(
         &self,
         instances: Option<&[Key]>,
         kinds: OpenWaitKinds,
-    ) -> Result<u64, nanobpmn_read_model::query::ReadModelError> {
+        cap: u64,
+    ) -> Result<(u64, bool), nanobpmn_read_model::query::ReadModelError> {
         let mut total = 0u64;
         for shard in &self.shards {
-            total = total.saturating_add(shard.count_open_waits(instances, kinds)?);
+            let (n, more) = shard.count_open_waits(instances, kinds, cap.saturating_sub(total))?;
+            total = total.saturating_add(n);
+            if more {
+                return Ok((cap, true));
+            }
         }
-        Ok(total)
+        Ok((total, false))
     }
 
     /// Every correlated (historical) message subscription across all shards.

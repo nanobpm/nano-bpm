@@ -80,6 +80,60 @@ fn residual_page_total(seen: usize, more: bool, after_cursor: bool) -> (i64, boo
     (seen.saturating_add(i64::from(more)), more || after_cursor)
 }
 
+/// One keyset page of the default-order wait-states search (#3756): reads
+/// chunks of the open sources through `fetch(cursor, chunk)` (returning the
+/// merged rows and the source rows read before the merge), keeps the rows
+/// `accept` maps to a match, and stops at `limit` matches plus a look-ahead
+/// match (`more`) or when the sources are exhausted. The first chunk is the
+/// page plus its look-ahead row; a residual filter that rejects rows widens
+/// later chunks up to [`WAIT_STATE_MAX_CHUNK`]. The source rows read across
+/// all chunks are bounded by `budget` (#3835, cf. the query layer's
+/// `select_page`): a page that needs more fails with
+/// [`RowBudgetExceeded`](readstore::query::ReadModelError::RowBudgetExceeded)
+/// instead of walking every open wait state.
+fn keyset_wait_page<T>(
+    after: Option<(u64, u64)>,
+    limit: usize,
+    budget: usize,
+    mut fetch: impl FnMut(
+        Option<(u64, u64)>,
+        usize,
+    )
+        -> Result<(Vec<readstore::OpenWait>, usize), readstore::query::ReadModelError>,
+    mut accept: impl FnMut(readstore::OpenWait) -> Option<T>,
+) -> Result<(Vec<T>, bool), readstore::query::ReadModelError> {
+    let mut items: Vec<T> = Vec::new();
+    let mut cursor = after;
+    let mut read = 0usize;
+    let mut chunk = limit.saturating_add(1);
+    loop {
+        let left = budget.saturating_sub(read);
+        if left == 0 {
+            return Err(readstore::query::ReadModelError::RowBudgetExceeded { budget });
+        }
+        let ask = chunk.min(left);
+        let (rows, n) = fetch(cursor, ask)?;
+        read = read.saturating_add(n);
+        let exhausted = rows.len() < ask;
+        for row in rows {
+            cursor = Some(row.order_key());
+            let Some(item) = accept(row) else {
+                continue;
+            };
+            if items.len() == limit {
+                return Ok((items, true));
+            }
+            items.push(item);
+        }
+        if exhausted {
+            return Ok((items, false));
+        }
+        chunk = chunk
+            .saturating_mul(2)
+            .min(WAIT_STATE_MAX_CHUNK.max(limit.saturating_add(1)));
+    }
+}
+
 impl ServerImpl {
     /// Every open wait state in the read model whose type `wants` accepts —
     /// the single collector behind `searchElementInstanceWaitStates` (when
@@ -486,57 +540,50 @@ impl ServerImpl {
         {
             let kinds = wait_kinds(&wants);
             let instances = scope.as_deref();
-            let mut items: Vec<WaitState> = Vec::new();
-            let mut cursor = after;
-            let mut more = false;
-            // The first chunk is the page plus its look-ahead row; a residual
-            // filter that rejects rows widens later chunks (bounded).
-            let mut chunk = limit.saturating_add(1);
-            loop {
-                let (rows, read) = self
-                    .store
-                    .open_waits_page_counted(&readstore::OpenWaitQuery {
-                        instances,
-                        kinds,
-                        after: cursor,
-                        limit: chunk,
-                    })
-                    .map_err(|_| ())?;
-                let exhausted = rows.len() < chunk;
-                // Rows read before the per-source and per-shard merges
-                // truncated them to the chunk (#3830).
-                scanned.fetch_add(read, std::sync::atomic::Ordering::Relaxed);
-                for row in rows {
-                    cursor = Some(row.order_key());
-                    let Some(ws) = self.wait_state_of(row, kinds) else {
-                        continue;
-                    };
-                    if !matches(&ws) {
-                        continue;
-                    }
-                    if items.len() == limit {
-                        more = true;
-                        break;
-                    }
-                    items.push(ws);
+            let page = keyset_wait_page(
+                after,
+                limit,
+                readstore::OPEN_WAITS_ROW_BUDGET,
+                |cursor, chunk| {
+                    let (rows, read) =
+                        self.store
+                            .open_waits_page_counted(&readstore::OpenWaitQuery {
+                                instances,
+                                kinds,
+                                after: cursor,
+                                limit: chunk,
+                            })?;
+                    // Rows read before the per-source and per-shard merges
+                    // truncated them to the chunk (#3830).
+                    scanned.fetch_add(read, std::sync::atomic::Ordering::Relaxed);
+                    Ok((rows, read))
+                },
+                |row| self.wait_state_of(row, kinds).filter(|ws| matches(ws)),
+            );
+            let (items, more) = match page {
+                Ok(p) => p,
+                Err(readstore::query::ReadModelError::RowBudgetExceeded { budget }) => {
+                    return Ok(Resp::Status400_TheProvidedDataIsNotValid(crate::rejection(
+                        crate::ProblemKind::InvalidArgument,
+                        format!(
+                            "this wait-state search reads more than {budget} rows; narrow the \
+                             filter (for example by processInstanceKey)"
+                        ),
+                    )));
                 }
-                if more || exhausted {
-                    break;
-                }
-                chunk = chunk
-                    .saturating_mul(2)
-                    .min(WAIT_STATE_MAX_CHUNK.max(limit + 1));
-            }
-            // Exact total from the narrow index counts when SQL selects
-            // exactly the matches; otherwise counting would need the full
-            // scan this path avoids, so the total is the lower bound seen,
-            // flagged by `hasMoreTotalItems`.
+                Err(_) => return Err(()),
+            };
+            // The total from the narrow index counts when SQL selects
+            // exactly the matches, bounded by `OPEN_WAITS_COUNT_CAP` (#3835:
+            // a larger total is the cap flagged by `hasMoreTotalItems`);
+            // otherwise counting would need the full scan this path avoids,
+            // so the total is the lower bound seen, flagged the same way.
             let (total, has_more_total) = if wait_filter_is_exact(filter) {
-                let total = self
+                let (total, capped) = self
                     .store
-                    .count_open_waits(instances, kinds)
+                    .count_open_waits(instances, kinds, readstore::OPEN_WAITS_COUNT_CAP)
                     .map_err(|_| ())?;
-                (i64::try_from(total).unwrap_or(i64::MAX), false)
+                (i64::try_from(total).unwrap_or(i64::MAX), capped)
             } else {
                 residual_page_total(items.len(), more, after.is_some())
             };
@@ -1074,7 +1121,7 @@ pub(crate) fn agent_layer_page(
 
 #[cfg(test)]
 mod tests {
-    use super::{is_canonical_key, residual_page_total};
+    use super::{is_canonical_key, keyset_wait_page, residual_page_total};
 
     #[test]
     fn only_canonical_decimal_keys_are_exact() {
@@ -1093,6 +1140,86 @@ mod tests {
         assert_eq!(residual_page_total(2, false, true), (2, true));
         assert_eq!(residual_page_total(3, true, false), (4, true));
         assert_eq!(residual_page_total(2, false, false), (2, false));
+    }
+
+    /// `n` open timer waits, one per element instance `1..=n`.
+    fn timers(n: i64) -> nanobpmn_read_model::ReadStore {
+        let store = nanobpmn_read_model::ReadStore::open(None).expect("store");
+        store
+            .with_read_conn(|c| {
+                for k in 1..=n {
+                    c.execute(
+                        "INSERT INTO event_waits (wait_key, wait_type, instance_key, \
+                         element_instance_key, element_id, detail) \
+                         VALUES (?1, 'TIMER', 1, ?1, 'e', 'd')",
+                        [k],
+                    )?;
+                }
+                Ok(())
+            })
+            .expect("insert");
+        store
+    }
+
+    fn page_of(
+        store: &nanobpmn_read_model::ReadStore,
+        limit: usize,
+        budget: usize,
+        accept: impl Fn(u64) -> bool,
+    ) -> (
+        Result<(Vec<u64>, bool), nanobpmn_read_model::query::ReadModelError>,
+        usize,
+    ) {
+        let mut read = 0usize;
+        let kinds = nanobpmn_read_model::OpenWaitKinds {
+            timer: true,
+            ..Default::default()
+        };
+        let page = keyset_wait_page(
+            None,
+            limit,
+            budget,
+            |after, chunk| {
+                let (rows, n) =
+                    store.open_waits_page_counted(&nanobpmn_read_model::OpenWaitQuery {
+                        instances: None,
+                        kinds,
+                        after,
+                        limit: chunk,
+                    })?;
+                read += n;
+                Ok((rows, n))
+            },
+            |row| Some(row.order_key().0).filter(|k| accept(*k)),
+        );
+        (page, read)
+    }
+
+    /// The residual-filter keyset loop spends a cumulative row budget
+    /// (#3835): a filter that rejects every row fails with
+    /// `RowBudgetExceeded` after reading at most the budget, instead of
+    /// walking every open wait state; within the budget it pages normally.
+    #[test]
+    fn the_residual_keyset_loop_is_row_budgeted() {
+        use nanobpmn_read_model::query::ReadModelError;
+        let store = timers(300);
+        let (page, read) = page_of(&store, 2, 50, |_| false);
+        assert!(
+            matches!(page, Err(ReadModelError::RowBudgetExceeded { budget: 50 })),
+            "{page:?}"
+        );
+        assert!(read <= 50, "read {read}");
+        // A sparse match inside the budget is found, with its look-ahead.
+        let (page, read) = page_of(&store, 2, 1_000, |k| k % 40 == 0);
+        assert_eq!(page.unwrap(), (vec![40, 80], true));
+        assert!(read <= 1_000, "read {read}");
+        // Exhausting the sources within the budget is not an error.
+        let (page, _) = page_of(&store, 2, 1_000, |_| false);
+        assert_eq!(page.unwrap(), (vec![], false));
+        // An unfiltered page needs one chunk, whatever the budget left.
+        let (page, read) = page_of(&store, 3, 4, |_| true);
+        assert_eq!(page.unwrap(), (vec![1, 2, 3], true));
+        assert_eq!(read, 4);
     }
 }
 
