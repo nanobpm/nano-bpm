@@ -4233,9 +4233,9 @@ pub struct State {
     /// the host requires every named capability of every peer. Additive.
     #[cfg_attr(
         feature = "serde",
-        serde(default, skip_serializing_if = "BTreeSet::is_empty")
+        serde(default, skip_serializing_if = "SharedSet::is_empty")
     )]
-    pub activated_capabilities: BTreeSet<String>,
+    pub activated_capabilities: SharedSet<String>,
     /// Whether this partition's journal carries an
     /// [`crate::Event::EnforcementPolicyFenced`] downgrade fence (#3597):
     /// the one-way switch from the pre-#3455 policy stamp and snapshot

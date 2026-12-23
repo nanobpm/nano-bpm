@@ -605,7 +605,7 @@ impl Engine {
 
     /// Every capability this partition durably activated (#4237): its log
     /// and snapshots then depend on them, so every peer must have them.
-    pub fn activated_capabilities(&self) -> &BTreeSet<String> {
+    pub fn activated_capabilities(&self) -> &crate::shared_map::SharedSet<String> {
         &self.state.activated_capabilities
     }
 
