@@ -770,4 +770,44 @@ impl ServerImpl {
             )),
         }
     }
+
+    /// Registers the fresh receiver boot recovery built for `p`'s adopted
+    /// lineage `(epoch, leader)` (#3704 review). A stale announcement that beat
+    /// recovery may have left an adoption mark; when the register still names
+    /// exactly the recovered lineage, no newer adoption is pending, so the mark
+    /// is cleared atomically with the install. A newer adoption (the register
+    /// moved past the record) keeps its mark until its own rebuild installs.
+    fn install_recovered_receiver(
+        &self,
+        p: u64,
+        part: Arc<crate::raft::RaftPartition>,
+        epoch: u64,
+        leader: u64,
+    ) {
+        let map = self
+            .promotion_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.raft.insert(part);
+        if recovered_receiver_clears_mark(map.get(&p).copied(), epoch, leader) {
+            self.promotion_adoption_pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&p);
+        }
+    }
+}
+
+/// Pure decision (#3704 review): whether installing the fresh receiver boot
+/// recovery built for the recorded adoption `(epoch, leader)` clears `p`'s
+/// adoption mark, given the promotion `register` read under its lock. Only
+/// when the register names exactly the recovered lineage: a stale mark is then
+/// satisfied by this receiver, while a newer (unpersisted) adoption has moved
+/// the register and keeps its mark.
+pub(crate) fn recovered_receiver_clears_mark(
+    register: Option<(u64, u64)>,
+    epoch: u64,
+    leader: u64,
+) -> bool {
+    register == Some((epoch, leader))
 }
