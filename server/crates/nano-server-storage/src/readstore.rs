@@ -1554,6 +1554,26 @@ impl ReadModel {
             .collect()
     }
 
+    /// The audit entries of `keys` (global keys, #4138), each read from its
+    /// partition's shard; a key without an entry is skipped.
+    pub fn audit_logs_by_keys(&self, keys: &[Key]) -> Vec<nanobpmn_read_model::AuditLogRow> {
+        let mut by_partition: std::collections::BTreeMap<u64, Vec<u64>> =
+            std::collections::BTreeMap::new();
+        for k in keys {
+            by_partition
+                .entry(nanobpmn_engine_core::partition_of(*k))
+                .or_default()
+                .push(nanobpmn_engine_core::local_of(*k));
+        }
+        let mut out = Vec::with_capacity(keys.len());
+        for (pid, local) in by_partition {
+            if let Some(shard) = self.shard_for_partition(pid) {
+                out.extend(globalise(pid, shard.audit_logs_by_keys(&local)));
+            }
+        }
+        out
+    }
+
     /// One audit entry by its global key.
     pub fn audit_log(&self, key: Key) -> Option<nanobpmn_read_model::AuditLogRow> {
         let pid = nanobpmn_engine_core::partition_of(key);
@@ -1743,6 +1763,9 @@ impl ReadModel {
         // (no shards) must reject an invalid spec exactly like a ReadStore,
         // never answer it with an empty page.
         nanobpmn_read_model::query::validate(resource, spec)?;
+        if nanobpmn_read_model::query::resources::remaining::has_shard_local_keys(resource) {
+            return self.select_shard_local_keys(resource, spec, opts, residual);
+        }
         let mut pages = Vec::with_capacity(self.shards.len());
         for shard in &self.shards {
             pages.push(shard.select_keys(resource, spec, opts, residual)?);
@@ -1750,6 +1773,52 @@ impl ReadModel {
         Ok(nanobpmn_read_model::query::merge_key_pages(
             resource, spec, pages,
         ))
+    }
+
+    /// [`Self::select_keys`] for a resource whose stored keys are shard-local
+    /// (the audit log, #4138): each shard's keys are composed with its
+    /// partition, exactly as [`Self::audit_logs`] globalises its rows, so the
+    /// merged page orders and pages by global key like the in-memory pipeline
+    /// over those rows. The global keys a spec carries (a key-field predicate,
+    /// the cursor) are translated per shard: a key predicate only reaches its
+    /// own partition's shard, and a cursor from another shard becomes a bound
+    /// that admits exactly the rows ordered after (or before) it globally.
+    fn select_shard_local_keys(
+        &self,
+        resource: &nanobpmn_read_model::query::ResourceDecl,
+        spec: &nanobpmn_read_model::query::QuerySpec,
+        opts: nanobpmn_read_model::query::ReadOptions,
+        residual: &mut nanobpmn_read_model::query::conn::ResidualFn<'_>,
+    ) -> Result<
+        (
+            nanobpmn_read_model::query::Page<i64>,
+            nanobpmn_read_model::query::QueryStats,
+        ),
+        nanobpmn_read_model::query::ReadModelError,
+    > {
+        use nanobpmn_engine_core::compose_key;
+        use nanobpmn_read_model::query as q;
+        let global = |pid: u64, local: i64| compose_key(pid, local as u64) as i64;
+        let mut pages = Vec::with_capacity(self.shards.len());
+        for (pid, shard) in self.shards() {
+            let Some(local) = shard_local_spec(resource, spec, pid)? else {
+                continue;
+            };
+            let (page, stats) = shard.select_keys(resource, &local, opts, residual)?;
+            let map = |c: q::Cursor| q::Cursor {
+                sort_value: c.sort_value,
+                key: global(pid, c.key),
+            };
+            let page = q::Page {
+                items: page.items.iter().map(|k| global(pid, *k)).collect(),
+                rows: page.rows.into_iter().map(map).collect(),
+                has_more: page.has_more,
+                first: page.first.map(map),
+                last: page.last.map(map),
+            };
+            pages.push((page, stats));
+        }
+        Ok(q::merge_key_pages(resource, spec, pages))
     }
 
     /// Both phases of a declarative search (ADR 0073) over every shard: each
@@ -1776,6 +1845,14 @@ impl ReadModel {
     > {
         use nanobpmn_read_model::query as q;
         q::validate(resource, spec)?;
+        if q::resources::remaining::has_shard_local_keys(resource) {
+            // Its keys would need per-shard translation (see
+            // `select_shard_local_keys`), which this fused read does not do.
+            return Err(q::ReadModelError::InvalidValue {
+                field: resource.name.to_string(),
+                reason: "a resource with shard-local keys is read through select_keys",
+            });
+        }
         let mut by_key = std::collections::BTreeMap::new();
         let mut pages = Vec::with_capacity(self.shards.len());
         for shard in &self.shards {
@@ -2117,6 +2194,111 @@ fn latest_per_id<S, T>(
     out
 }
 
+/// `spec` (over global keys) as partition `pid`'s shard-local spec, or `None`
+/// when no row of that shard can match it (#4138). Global order is
+/// `(partition, local key)`, so against a cursor of partition `c`: a shard
+/// below `c` holds only keys before the cursor's, and one above `c` only keys
+/// after it. Under a sort, ties order by key, so a lower shard must exclude
+/// rows equal to the cursor's sort value and a higher one include them; the
+/// cursor key `-1` (the unsigned maximum, which no local key reaches) with
+/// the value itself, or shifted one step back, expresses exactly that.
+fn shard_local_spec(
+    resource: &nanobpmn_read_model::query::ResourceDecl,
+    spec: &nanobpmn_read_model::query::QuerySpec,
+    pid: u64,
+) -> Result<Option<nanobpmn_read_model::query::QuerySpec>, nanobpmn_read_model::query::ReadModelError>
+{
+    use nanobpmn_engine_core::{local_of, partition_of};
+    use nanobpmn_read_model::query::{Cursor, Op, PageDirection, ReadModelError, Value};
+    const BEYOND_EVERY_LOCAL_KEY: i64 = -1;
+    let mut local = spec.clone();
+    for p in &mut local.predicates {
+        let on_key = resource
+            .fields
+            .iter()
+            .any(|f| f.name == p.field && f.column == resource.key_column);
+        if !on_key {
+            continue;
+        }
+        // Only operators whose shard-local rewrite is exact are accepted;
+        // anything else fails closed rather than being misread as equality
+        // (a `Neq`/`NotIn` value from another partition would alias a local
+        // key here).
+        match p.op {
+            Op::Eq | Op::In => {}
+            // A key is never NULL: nothing matches / every row matches.
+            Op::IsNull => return Ok(None),
+            Op::IsNotNull => continue,
+            Op::Neq | Op::NotIn | Op::Gt | Op::Gte | Op::Lt | Op::Lte | Op::Like => {
+                return Err(ReadModelError::InvalidValue {
+                    field: p.field.clone(),
+                    reason: "a sharded key filter supports only eq, in and exists",
+                });
+            }
+        }
+        let mut values = Vec::with_capacity(p.values.len());
+        for v in &p.values {
+            let Value::Int(g) = v else {
+                return Err(ReadModelError::InvalidValue {
+                    field: p.field.clone(),
+                    reason: "a shard-local key filter needs integer keys",
+                });
+            };
+            let g = *g as u64;
+            if partition_of(g) == pid {
+                values.push(Value::Int(local_of(g) as i64));
+            }
+        }
+        if values.is_empty() {
+            return Ok(None);
+        }
+        p.values = values;
+    }
+    let Some(cursor) = &spec.cursor else {
+        return Ok(Some(local));
+    };
+    let at = cursor.key as u64;
+    let cursor_pid = partition_of(at);
+    if cursor_pid == pid {
+        local.cursor = Some(Cursor {
+            sort_value: cursor.sort_value.clone(),
+            key: local_of(at) as i64,
+        });
+        return Ok(Some(local));
+    }
+    let lower = pid < cursor_pid;
+    let after = spec.direction == PageDirection::After;
+    let Some(sort) = &spec.sort else {
+        // Key order: a whole shard is on one side of the cursor.
+        return Ok(if lower != after {
+            local.cursor = None;
+            Some(local)
+        } else {
+            None
+        });
+    };
+    let sort_value = if lower {
+        cursor.sort_value.clone()
+    } else {
+        let Value::Int(v) = cursor.sort_value else {
+            return Err(ReadModelError::InvalidValue {
+                field: sort.field.clone(),
+                reason: "a shard-local cursor needs an integer sort value",
+            });
+        };
+        Value::Int(if sort.descending {
+            v.saturating_add(1)
+        } else {
+            v.saturating_sub(1)
+        })
+    };
+    local.cursor = Some(Cursor {
+        sort_value,
+        key: BEYOND_EVERY_LOCAL_KEY,
+    });
+    Ok(Some(local))
+}
+
 /// Composes each shard-local audit key with its shard's partition (#2705).
 fn globalise(
     pid: u64,
@@ -2132,6 +2314,57 @@ fn globalise(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn shard_local_spec_never_reads_a_non_equality_key_filter_as_equality() {
+        use nanobpmn_engine_core::compose_key;
+        use nanobpmn_read_model::query::{
+            Op, Predicate, QuerySpec, Value, resources::remaining::AUDIT_LOGS,
+        };
+        let spec = |op, values| QuerySpec {
+            predicates: vec![Predicate::new("auditLogKey", op, values)],
+            limit: 10,
+            ..QuerySpec::default()
+        };
+        // Exists: every shard is searched, unchanged.
+        for pid in 0..3 {
+            let s = spec(Op::IsNotNull, vec![]);
+            assert_eq!(
+                super::shard_local_spec(&AUDIT_LOGS, &s, pid).unwrap(),
+                Some(s)
+            );
+        }
+        // Null: no key is NULL, so no shard is searched.
+        assert_eq!(
+            super::shard_local_spec(&AUDIT_LOGS, &spec(Op::IsNull, vec![]), 0).unwrap(),
+            None
+        );
+        // Every other non-equality operator fails closed.
+        let g = Value::Int(compose_key(1, 5) as i64);
+        for op in [
+            Op::Neq,
+            Op::NotIn,
+            Op::Gt,
+            Op::Gte,
+            Op::Lt,
+            Op::Lte,
+            Op::Like,
+        ] {
+            assert!(
+                super::shard_local_spec(&AUDIT_LOGS, &spec(op, vec![g.clone()]), 0).is_err(),
+                "{op:?}"
+            );
+        }
+        // Equality still routes to its own partition only.
+        assert_eq!(
+            super::shard_local_spec(&AUDIT_LOGS, &spec(Op::Eq, vec![g.clone()]), 0).unwrap(),
+            None
+        );
+        assert_eq!(
+            super::shard_local_spec(&AUDIT_LOGS, &spec(Op::Eq, vec![g]), 1).unwrap(),
+            Some(spec(Op::Eq, vec![Value::Int(5)]))
+        );
+    }
     use super::*;
 
     /// #3448: a shard with a held suffix pending is excluded from an orphan
