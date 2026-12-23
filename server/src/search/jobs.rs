@@ -588,7 +588,17 @@ impl ServerImpl {
         let mut total = 0u64;
         let mut total_capped = false;
         let mut budget = SharedBudget::new(opts.budget.0);
+        // A fallback read (`skip_rows_on_more`) caps the matches over every
+        // shard, not per shard (#3904): each shard reads at most what the
+        // shards before it left of `spec.limit` (one row once nothing is left,
+        // to detect an overflow), and a shard that overflows stops the read.
+        // So at most `spec.limit + 1` rows are loaded, whatever the shard count.
+        let cap = spec.limit;
+        let mut kept = 0usize;
         for shard in shards {
+            if skip_rows_on_more {
+                spec.limit = cap.saturating_sub(kept).max(1);
+            }
             let shard_opts = ReadOptions {
                 budget: budget.next_shard(),
                 ..opts
@@ -639,11 +649,17 @@ impl ServerImpl {
                 })?
                 .ok_or(JobsReadError::BadCursor)?;
             budget.charge(page.1.rows_scanned);
+            kept = kept.saturating_add(page.0.items.len());
+            let overflow = skip_rows_on_more && (page.0.has_more || kept > cap);
             pages.push(page);
             rows.extend(shard_rows.into_iter().map(|r| (r.key, r)));
             total = total.saturating_add(n.0);
             total_capped |= n.1;
+            if overflow {
+                break;
+            }
         }
+        spec.limit = cap;
         let (page, stats) = merge_key_pages(&JOBS, &spec, pages);
         Ok(JobsRead {
             page,
