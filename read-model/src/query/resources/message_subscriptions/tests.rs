@@ -736,3 +736,44 @@ fn ordered_correlation_reads_reject_residual_predicates() {
         Ok(())
     });
 }
+
+/// #4126: [`CorrelationOrder::seek_params`] is exactly what a cursor walk
+/// binds, so a caller that reserves it (plus the `LIMIT`) never selects a
+/// walk whose later chunk or cursor page fails with too many values.
+#[test]
+fn seek_params_is_exactly_what_a_cursor_walk_binds() {
+    with_seeded(|c| {
+        let from = correlations(c, vec![], 10_000, false)?[0].clone();
+        let keys = |n: usize| {
+            Predicate::new(
+                "subscriptionKey",
+                Op::In,
+                (0..n).map(|i| Value::Int(i as i64)).collect(),
+            )
+        };
+        for field in [
+            "messageKey",
+            "subscriptionKey",
+            "processInstanceKey",
+            "elementInstanceKey",
+            "elementId",
+            "messageName",
+            "correlationKey",
+            "correlationTime",
+            "partitionId",
+        ] {
+            let order = CorrelationOrder::from_field(field).expect("walkable");
+            let room = MAX_CANDIDATE_PARAMS - 1 - order.seek_params();
+            let read = |n: usize| {
+                correlations_in_order(c, &[keys(n)], order, false, false, Some(&from), 5)
+            };
+            assert!(read(room).is_ok(), "{field}: {room} values fit");
+            assert!(
+                matches!(read(room + 1), Err(ReadModelError::InvalidValue { .. })),
+                "{field}: {} values overflow",
+                room + 1
+            );
+        }
+        Ok(())
+    });
+}

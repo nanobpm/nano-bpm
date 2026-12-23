@@ -549,6 +549,18 @@ impl CorrelationOrder {
         }
     }
 
+    /// The parameters the cursor seek of a walk in this order binds: one
+    /// per comparison of the lexicographic "strictly after" disjunction over
+    /// [`order_terms`] (`n` terms bind `n (n + 1) / 2`). A caller adds them
+    /// (and the `LIMIT`) to its filter's values before choosing the walk.
+    pub fn seek_params(self) -> usize {
+        let width = |o: Self| if o.column().1 { 2usize } else { 1 };
+        let n = width(self)
+            .saturating_add(width(Self::MessageKey))
+            .saturating_add(width(Self::SubscriptionKey));
+        n.saturating_mul(n.saturating_add(1)) / 2
+    }
+
     /// The stored value of this column in `row`.
     fn value(self, row: &CorrelatedMessageSubscriptionRow) -> Value {
         let key = |k: u64| Value::Int(k as i64);

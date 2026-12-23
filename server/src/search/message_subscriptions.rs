@@ -938,10 +938,23 @@ impl ServerImpl {
         // A sort the history can be walked in (#4126) reads only the page's
         // candidates; any other sort (a joined attribute, several keys) keeps
         // the bounded in-memory reference path.
-        let read = match correlated_walk_order(&sort) {
-            Some((order, descending)) => {
-                self.correlated_page_walked(filter, &pushed, &sort, order, descending, page_request)
-            }
+        // The walk's cursor seek binds extra parameters: a filter list that
+        // leaves no room for them keeps the reference path, which accepts it.
+        let read = match correlated_walk_order(&sort).filter(|(order, _)| {
+            pushed
+                .value_count()
+                .saturating_add(order.seek_params())
+                .saturating_add(1)
+                <= layer::MAX_CANDIDATE_PARAMS
+        }) {
+            Some(walk_order) => self.correlated_page_walked(
+                filter,
+                &pushed,
+                &sort,
+                walk_order,
+                page_request,
+                CANDIDATE_BUDGET,
+            ),
             None => self.correlated_page_in_memory(filter, &pushed, &sort, page_request),
         };
         let page = match read {
@@ -1119,12 +1132,6 @@ fn correlated_walk_order(sort: &[query::SortKey]) -> Option<(layer::CorrelationO
 /// a logarithmic number of times, never once per page row.
 const WALK_CHUNK: usize = 256;
 
-/// Matches a walked correlated search counts for `totalItems`, per search:
-/// the reach of the in-memory path's candidate budget, so every total the
-/// in-memory path reported stays exact. Beyond it the total is this lower
-/// bound with `hasMoreTotalItems`, instead of failing the page.
-const CORRELATED_TOTAL_CAP: usize = CANDIDATE_BUDGET;
-
 /// A correlated search page and its response envelope.
 struct CorrPage {
     items: Vec<CorrEntry>,
@@ -1150,6 +1157,8 @@ struct CorrWalk<'a> {
     order: layer::CorrelationOrder,
     descending: bool,
     backwards: bool,
+    /// Rows read per shard at most (plus one probe row).
+    budget: usize,
 }
 
 /// What a walk found on one shard.
@@ -1319,17 +1328,14 @@ impl ServerImpl {
         };
         let mut scanned = 0usize;
         let mut chunk = WALK_CHUNK;
+        // Up to `budget + 1` rows are read: the extra row is only a probe
+        // that another candidate exists, so a shard holding exactly
+        // `budget` candidates is served (and counted) exactly, as the
+        // reference path serves it.
+        let reach = walk.budget.saturating_add(1);
         while out.counted < count_upto.max(keep) {
-            let left = CANDIDATE_BUDGET.saturating_sub(scanned);
-            if left == 0 {
-                if out.kept.len() < keep {
-                    return Err(NarrowFilter::Budget(CANDIDATE_BUDGET));
-                }
-                out.budget_stopped = true;
-                break;
-            }
-            let n = chunk.min(left);
-            let rows = shard
+            let n = chunk.min(reach.saturating_sub(scanned));
+            let mut rows = shard
                 .with_read_conn(|c| {
                     layer::correlations_in_order(
                         c,
@@ -1342,8 +1348,11 @@ impl ServerImpl {
                     )
                 })
                 .map_err(narrow)?;
-            scanned = scanned.saturating_add(rows.len());
             let exhausted = rows.len() < n;
+            let in_budget = walk.budget.saturating_sub(scanned);
+            let over = rows.len() > in_budget;
+            rows.truncate(in_budget);
+            scanned = scanned.saturating_add(rows.len());
             pos = rows.last().cloned();
             for e in self.correlated_entries(rows)? {
                 if !corr_matches(walk.filter, &e) {
@@ -1353,6 +1362,14 @@ impl ServerImpl {
                 if out.kept.len() < keep {
                     out.kept.push(e);
                 }
+            }
+            if over {
+                // A candidate beyond the budget exists.
+                if out.kept.len() < keep {
+                    return Err(NarrowFilter::Budget(walk.budget));
+                }
+                out.budget_stopped = true;
+                break;
             }
             if exhausted {
                 break;
@@ -1395,18 +1412,17 @@ impl ServerImpl {
     /// in bounded chunks and stops once it holds the page; the per-shard
     /// pages merge in the reference order. The candidate budget therefore
     /// applies after the cursor, not to the whole filter. The total is
-    /// counted by the same walk from the first row, up to
-    /// [`CORRELATED_TOTAL_CAP`] (beyond it, a lower bound with
-    /// `hasMoreTotalItems`). Page-for-page identical to
+    /// counted by the same walk from the first row, up to `budget` per shard
+    /// (beyond it, a lower bound with `hasMoreTotalItems`). Page-for-page identical to
     /// [`Self::correlated_page_in_memory`] wherever that one answers.
     fn correlated_page_walked(
         &self,
         filter: Option<&models::CorrelatedMessageSubscriptionFilter>,
         pushed: &Pushed,
         sort: &[query::SortKey],
-        order: layer::CorrelationOrder,
-        descending: bool,
+        (order, descending): (layer::CorrelationOrder, bool),
         page: Option<&models::SearchQueryPageRequest>,
+        budget: usize,
     ) -> Result<CorrPage, CorrPageError> {
         let window = corr_window(page).map_err(CorrPageError::Cursor)?;
         let Some(predicates) = pushed.predicates("subscriptionKey", true) else {
@@ -1430,6 +1446,7 @@ impl ServerImpl {
             .iter()
             .map(|p| p.values.len())
             .fold(0, usize::saturating_add)
+            .saturating_add(order.seek_params())
             .saturating_add(1)
             > layer::MAX_CANDIDATE_PARAMS
         {
@@ -1448,6 +1465,7 @@ impl ServerImpl {
             order,
             descending,
             backwards,
+            budget,
         };
         // (from, backwards, keep, whether this walk also counts the total)
         let (from, backwards, keep, counts) = match window {
@@ -1473,12 +1491,19 @@ impl ServerImpl {
                 false,
             ),
         };
+        // Every shard counts under its own budget, exactly as the reference
+        // path reads each shard under its own budget, and the counts sum
+        // unclipped: a shard that stopped at its budget makes the total a
+        // lower bound (`hasMoreTotalItems`) instead of failing the page.
         let mut found = Vec::new();
         let mut total = 0usize;
         let mut capped = false;
-        let cap_left = |total: usize| CORRELATED_TOTAL_CAP.saturating_add(1).saturating_sub(total);
         for shard in &shards {
-            let count_upto = if counts { cap_left(total) } else { keep };
+            let count_upto = if counts {
+                budget.saturating_add(1)
+            } else {
+                keep
+            };
             let out =
                 self.walk_correlations(shard, &walk(backwards), from.clone(), keep, count_upto)?;
             if counts {
@@ -1489,18 +1514,11 @@ impl ServerImpl {
         }
         if !counts {
             for shard in &shards {
-                let left = cap_left(total);
-                if left == 0 {
-                    break;
-                }
-                let out = self.walk_correlations(shard, &walk(false), None, 0, left)?;
+                let out =
+                    self.walk_correlations(shard, &walk(false), None, 0, budget.saturating_add(1))?;
                 total = total.saturating_add(out.counted);
                 capped |= out.budget_stopped;
             }
-        }
-        if total > CORRELATED_TOTAL_CAP {
-            capped = true;
-            total = CORRELATED_TOTAL_CAP;
         }
         sort_corr_entries(&mut found, sort);
         let items: Vec<CorrEntry> = match window {
@@ -1662,9 +1680,9 @@ mod tests {
                                 filter.as_ref(),
                                 &pushed,
                                 &sort,
-                                order,
-                                desc,
+                                (order, desc),
                                 page.as_ref(),
+                                CANDIDATE_BUDGET,
                             )
                             .ok()
                             .expect("walked page");
@@ -1743,14 +1761,78 @@ mod tests {
                 None,
                 &pushed,
                 &[],
-                layer::CorrelationOrder::MessageKey,
-                false,
+                (layer::CorrelationOrder::MessageKey, false),
                 Some(&p),
+                CANDIDATE_BUDGET,
             );
             let reference = server.correlated_page_in_memory(None, &pushed, &[], Some(&p));
             assert!(matches!(walked, Err(CorrPageError::Cursor(_))));
             assert!(matches!(reference, Err(CorrPageError::Cursor(_))));
         }
+    }
+
+    /// #4126: the walked read's per-shard budget is the reference path's: a
+    /// shard holding exactly `budget` candidates is served and counted
+    /// exactly (one probe row decides whether more exist), even when the
+    /// residual filter keeps fewer rows than the page asks for; one candidate
+    /// more makes the total a lower bound, or a 400 if the page is short.
+    #[tokio::test]
+    async fn walked_correlated_budget_boundary_probes_for_another_candidate() {
+        let server = ServerImpl::default();
+        seed_correlations(&server);
+        let pushed = Pushed::correlated(None);
+        // 90 history rows, 78 with a projected instance.
+        let page = |filter: Option<&models::CorrelatedMessageSubscriptionFilter>,
+                    pushed: &Pushed,
+                    budget: usize| {
+            let p: models::SearchQueryPageRequest =
+                serde_json::from_value(serde_json::json!({ "limit": 100 })).unwrap();
+            server.correlated_page_walked(
+                filter,
+                pushed,
+                &[],
+                (layer::CorrelationOrder::MessageKey, false),
+                Some(&p),
+                budget,
+            )
+        };
+        let exact = page(None, &pushed, 90).ok().expect("exact budget");
+        assert_eq!(exact.items.len(), 78);
+        assert_eq!(exact.response.total_items, 78);
+        assert!(!exact.response.has_more_total_items);
+        // A residual filter keeping one row under an exactly-met budget.
+        let one: models::CorrelatedMessageSubscriptionFilter =
+            serde_json::from_value(serde_json::json!({ "processDefinitionId": "proc1" })).unwrap();
+        let narrowed = Pushed::correlated(Some(&one));
+        let reference = server
+            .correlated_page_in_memory(Some(&one), &narrowed, &[], None)
+            .ok()
+            .expect("reference");
+        let walked = page(Some(&one), &narrowed, 90).ok().expect("exact budget");
+        assert_eq!(page_keys(&walked), page_keys(&reference));
+        assert!(!walked.response.has_more_total_items);
+        // One row over the budget, page short of its limit: narrow the filter.
+        assert!(matches!(
+            page(None, &pushed, 89),
+            Err(CorrPageError::Narrow(NarrowFilter::Budget(89)))
+        ));
+        // One row over, page satisfied: a lower-bound total, not clipped
+        // below what was counted.
+        let p: models::SearchQueryPageRequest =
+            serde_json::from_value(serde_json::json!({ "limit": 5 })).unwrap();
+        let bounded = server
+            .correlated_page_walked(
+                None,
+                &pushed,
+                &[],
+                (layer::CorrelationOrder::MessageKey, false),
+                Some(&p),
+                89,
+            )
+            .ok()
+            .expect("bounded");
+        assert!(bounded.response.has_more_total_items);
+        assert!(bounded.response.total_items >= 5);
     }
 
     /// Partition 4096+ keys are stored as negative `i64`s; `$eq` and `$in`
