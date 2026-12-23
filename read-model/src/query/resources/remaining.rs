@@ -4,7 +4,8 @@
 //! searchable resources (fields, operators, sortability) and, next to them,
 //! the indexes that serve them.
 //!
-//! Migrated so far: `searchIncidents` ([`INCIDENTS`]).
+//! Migrated so far: `searchIncidents` ([`INCIDENTS`]) and `searchUserTasks`
+//! ([`USER_TASKS`]).
 
 use crate::query::{ColumnType, FieldDecl, IndexDecl, Op, ResourceDecl};
 
@@ -66,8 +67,73 @@ pub const INCIDENTS: ResourceDecl = ResourceDecl {
     guards: &[],
 };
 
+/// Stored `user_tasks.state` codes (the projection's `user_task_state_code`;
+/// pinned by `user_task_state_codes_match_the_projection`).
+pub const USER_TASK_STATE_CREATED: i64 = 0;
+pub const USER_TASK_STATE_COMPLETED: i64 = 1;
+pub const USER_TASK_STATE_CANCELED: i64 = 2;
+
+/// `POST /v2/user-tasks/search`.
+///
+/// Sorts the layer serves: key order (the default) and `creationDate`, each
+/// ordering exactly as the in-memory projection
+/// (`nanobpmn_search::user_task::user_task_sort_val`): keys unsigned,
+/// `creationDate` by its (saturated, never negative) epoch milliseconds.
+/// `assignee` is nullable; the handler pushes only a non-empty equality, which
+/// a `NULL` never satisfies in SQL or in the matcher.
+pub const USER_TASKS: ResourceDecl = ResourceDecl {
+    name: "user_tasks",
+    table: "user_tasks",
+    key_column: "key",
+    fields: &[
+        FieldDecl {
+            name: "userTaskKey",
+            column: "key",
+            ty: ColumnType::Key,
+            ops: KEY_OPS,
+            sortable: false,
+        },
+        FieldDecl {
+            name: "processInstanceKey",
+            column: "instance_key",
+            ty: ColumnType::Key,
+            ops: KEY_OPS,
+            sortable: false,
+        },
+        FieldDecl {
+            name: "elementInstanceKey",
+            column: "element_instance_key",
+            ty: ColumnType::Key,
+            ops: KEY_OPS,
+            sortable: false,
+        },
+        FieldDecl {
+            name: "state",
+            column: "state",
+            ty: ColumnType::Integer,
+            ops: &[Op::Eq, Op::In],
+            sortable: false,
+        },
+        FieldDecl {
+            name: "assignee",
+            column: "assignee",
+            ty: ColumnType::Text,
+            ops: &[Op::Eq],
+            sortable: false,
+        },
+        FieldDecl {
+            name: "creationDate",
+            column: "created_at_ms",
+            ty: ColumnType::Integer,
+            ops: RANGE_OPS,
+            sortable: true,
+        },
+    ],
+    guards: &[],
+};
+
 /// The family's searchable resources.
-pub const RESOURCES: &[ResourceDecl] = &[INCIDENTS];
+pub const RESOURCES: &[ResourceDecl] = &[INCIDENTS, USER_TASKS];
 
 /// Indexes the family's fields need; applied idempotently at store open.
 /// `processInstanceKey` equality is served by the schema's
@@ -304,6 +370,154 @@ pub const INDEXES: &[IndexDecl] = &[
         table: "incidents",
         columns: &[
             "element_instance_key",
+            "state",
+            "created_at_ms DESC",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
+    // `searchUserTasks` (#3878): key order and `creationDate` (both
+    // directions; DESC keeps the ascending key tie-break), unscoped and
+    // under each equality filter, so every page reads in index order.
+    IndexDecl {
+        name: "qx_user_tasks_key_order",
+        table: "user_tasks",
+        columns: &["(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_user_tasks_created_key",
+        table: "user_tasks",
+        columns: &["created_at_ms", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_user_tasks_created_key_desc",
+        table: "user_tasks",
+        columns: &["created_at_ms DESC", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_user_tasks_instance_key",
+        table: "user_tasks",
+        columns: &["instance_key", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_user_tasks_instance_created_key",
+        table: "user_tasks",
+        columns: &["instance_key", "created_at_ms", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_user_tasks_instance_created_key_desc",
+        table: "user_tasks",
+        columns: &["instance_key", "created_at_ms DESC", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_user_tasks_element_instance_key",
+        table: "user_tasks",
+        columns: &["element_instance_key", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_user_tasks_element_instance_created_key",
+        table: "user_tasks",
+        columns: &["element_instance_key", "created_at_ms", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_user_tasks_element_instance_created_key_desc",
+        table: "user_tasks",
+        columns: &[
+            "element_instance_key",
+            "created_at_ms DESC",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_user_tasks_state_key",
+        table: "user_tasks",
+        columns: &["state", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_user_tasks_state_created_key",
+        table: "user_tasks",
+        columns: &["state", "created_at_ms", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_user_tasks_state_created_key_desc",
+        table: "user_tasks",
+        columns: &["state", "created_at_ms DESC", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_user_tasks_assignee_key",
+        table: "user_tasks",
+        columns: &["assignee", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_user_tasks_assignee_created_key",
+        table: "user_tasks",
+        columns: &["assignee", "created_at_ms", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_user_tasks_assignee_created_key_desc",
+        table: "user_tasks",
+        columns: &["assignee", "created_at_ms DESC", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    // The open tasks of one instance, and one assignee's open inbox:
+    // equality on both columns, so neither walks the other states' history.
+    IndexDecl {
+        name: "qx_user_tasks_instance_state_key",
+        table: "user_tasks",
+        columns: &["instance_key", "state", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_user_tasks_instance_state_created_key",
+        table: "user_tasks",
+        columns: &["instance_key", "state", "created_at_ms", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_user_tasks_instance_state_created_key_desc",
+        table: "user_tasks",
+        columns: &[
+            "instance_key",
+            "state",
+            "created_at_ms DESC",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_user_tasks_assignee_state_key",
+        table: "user_tasks",
+        columns: &["assignee", "state", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_user_tasks_assignee_state_created_key",
+        table: "user_tasks",
+        columns: &["assignee", "state", "created_at_ms", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_user_tasks_assignee_state_created_key_desc",
+        table: "user_tasks",
+        columns: &[
+            "assignee",
             "state",
             "created_at_ms DESC",
             "(key < 0)",
@@ -663,20 +877,24 @@ mod tests {
 
     /// Every declared `qx_incidents_*` index exists on `s`.
     fn assert_indexes_present(s: &ReadStore, when: &str) {
-        let present: Vec<String> = s
+        // Every declared query-layer index, checked against its own table, so
+        // an index on another table (e.g. `user_tasks`) is not reported missing.
+        let present: Vec<(String, String)> = s
             .with_read_conn(|c| {
-                let mut st = c.prepare(
-                    "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'incidents'",
-                )?;
-                let rows = st.query_map([], |r| r.get(0))?;
+                let mut st =
+                    c.prepare("SELECT name, tbl_name FROM sqlite_master WHERE type = 'index'")?;
+                let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
                 Ok(rows.collect::<Result<_, _>>()?)
             })
             .unwrap();
         for decl in INDEXES {
             assert!(
-                present.iter().any(|n| n == decl.name),
-                "{when}: index {} missing; present: {present:?}",
-                decl.name
+                present
+                    .iter()
+                    .any(|(n, t)| n == decl.name && t == decl.table),
+                "{when}: index {} on {} missing; present: {present:?}",
+                decl.name,
+                decl.table
             );
         }
     }
@@ -1234,5 +1452,275 @@ mod tests {
             })
             .unwrap();
         assert_eq!(rows, vec![(2, i64::MAX), (1, 0)]);
+    }
+
+    fn task_created(key: u64, instance: u64, assignee: Option<&str>, at: u64) -> Event {
+        Event::UserTaskCreated {
+            user_task_key: key,
+            instance_key: instance,
+            element_instance_key: 2000 + key,
+            element_id: "task".into(),
+            created_at: at,
+            assignee: assignee.map(str::to_owned),
+            candidate_groups: vec![],
+            candidate_users: vec![],
+            due_date: None,
+            follow_up_date: None,
+            priority: 50,
+            form_key: None,
+            external_form_reference: None,
+        }
+    }
+
+    fn task_store() -> ReadStore {
+        let s = ReadStore::open(None).unwrap();
+        for k in 1..=40u64 {
+            let who = ["ann", "bob"][(k % 2) as usize];
+            s.export(&[&task_created(k, 100 + k % 3, Some(who), 10 * k)])
+                .unwrap();
+        }
+        s.export(&[&Event::UserTaskCompleted {
+            user_task_key: 7,
+            instance_key: 101,
+            completed_at: 500,
+        }])
+        .unwrap();
+        s.export(&[&Event::UserTaskCanceled {
+            user_task_key: 8,
+            instance_key: 102,
+            canceled_at: 500,
+        }])
+        .unwrap();
+        s
+    }
+
+    #[test]
+    fn user_task_state_codes_match_the_projection() {
+        let s = task_store();
+        let states: Vec<(i64, i64)> = s
+            .with_read_conn(|c| {
+                let mut st =
+                    c.prepare("SELECT key, state FROM user_tasks WHERE key IN (6, 7, 8)")?;
+                let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                Ok(rows.collect::<Result<_, _>>()?)
+            })
+            .unwrap();
+        assert!(states.contains(&(6, USER_TASK_STATE_CREATED)));
+        assert!(states.contains(&(7, USER_TASK_STATE_COMPLETED)));
+        assert!(states.contains(&(8, USER_TASK_STATE_CANCELED)));
+    }
+
+    /// Every filter the handler pushes (alone, and the instance/assignee +
+    /// state pairs), under key order and `creationDate` both ways, reads in
+    /// index order: no temp sort, no table scan.
+    #[test]
+    fn user_task_pages_need_no_temp_sort_or_scan() {
+        let s = task_store();
+        let created = || Predicate::new("state", Op::Eq, vec![Value::Int(USER_TASK_STATE_CREATED)]);
+        let filters: Vec<Vec<Predicate>> = vec![
+            vec![],
+            vec![Predicate::new("userTaskKey", Op::Eq, vec![Value::Int(3)])],
+            vec![Predicate::new(
+                "processInstanceKey",
+                Op::Eq,
+                vec![Value::Int(101)],
+            )],
+            vec![Predicate::new(
+                "elementInstanceKey",
+                Op::Eq,
+                vec![Value::Int(2003)],
+            )],
+            vec![created()],
+            vec![Predicate::new(
+                "assignee",
+                Op::Eq,
+                vec![Value::Text("ann".into())],
+            )],
+            vec![
+                Predicate::new("processInstanceKey", Op::Eq, vec![Value::Int(101)]),
+                created(),
+            ],
+            vec![
+                Predicate::new("assignee", Op::Eq, vec![Value::Text("ann".into())]),
+                created(),
+            ],
+        ];
+        let sorts = [
+            None,
+            Some(Sort {
+                field: "creationDate".into(),
+                descending: false,
+            }),
+            Some(Sort {
+                field: "creationDate".into(),
+                descending: true,
+            }),
+        ];
+        for predicates in &filters {
+            for sort in &sorts {
+                let spec = QuerySpec {
+                    predicates: predicates.clone(),
+                    sort: sort.clone(),
+                    limit: 10,
+                    ..QuerySpec::default()
+                };
+                let plan = s
+                    .with_read_conn(|c| explain_spec(c, &USER_TASKS, &spec))
+                    .unwrap();
+                let name: Vec<&str> = predicates.iter().map(|p| p.field.as_str()).collect();
+                assert!(
+                    !plan.iter().any(|l| l.contains("TEMP B-TREE")),
+                    "{name:?} {sort:?}: {plan:?}"
+                );
+                assert!(
+                    !plan_scans(&plan, "user_tasks"),
+                    "{name:?} {sort:?}: {plan:?}"
+                );
+            }
+        }
+    }
+
+    /// The instance/assignee + state pairs constrain the index lookup on both
+    /// columns, so a capped count never walks the other states' history.
+    #[test]
+    fn user_task_scope_and_state_both_constrain_the_lookup() {
+        let s = task_store();
+        let created = Predicate::new("state", Op::Eq, vec![Value::Int(USER_TASK_STATE_CREATED)]);
+        for (scope, index, constraint) in [
+            (
+                Predicate::new("processInstanceKey", Op::Eq, vec![Value::Int(101)]),
+                "qx_user_tasks_instance_state_key",
+                "instance_key=? AND state=?",
+            ),
+            (
+                Predicate::new("assignee", Op::Eq, vec![Value::Text("ann".into())]),
+                "qx_user_tasks_assignee_state_key",
+                "assignee=? AND state=?",
+            ),
+        ] {
+            let spec = QuerySpec {
+                predicates: vec![scope.clone(), created.clone()],
+                limit: 10,
+                ..QuerySpec::default()
+            };
+            let plan = s
+                .with_read_conn(|c| explain_spec(c, &USER_TASKS, &spec))
+                .unwrap();
+            assert!(plan_uses_index(&plan, index), "{}: {plan:?}", scope.field);
+            assert!(
+                plan.iter()
+                    .any(|l| l.contains(index) && l.contains(constraint)),
+                "{}: {plan:?}",
+                scope.field
+            );
+        }
+    }
+
+    /// Instance + state ordered by `creationDate` (either direction) walks
+    /// one composite index on all three, so a page never scans the instance's
+    /// other-state history nor sorts its matches.
+    #[test]
+    fn user_task_instance_state_creation_order_uses_the_composite_index() {
+        let s = task_store();
+        for (descending, index) in [
+            (false, "qx_user_tasks_instance_state_created_key"),
+            (true, "qx_user_tasks_instance_state_created_key_desc"),
+        ] {
+            let spec = QuerySpec {
+                predicates: vec![
+                    Predicate::new("processInstanceKey", Op::Eq, vec![Value::Int(101)]),
+                    Predicate::new("state", Op::Eq, vec![Value::Int(USER_TASK_STATE_CREATED)]),
+                ],
+                sort: Some(Sort {
+                    field: "creationDate".into(),
+                    descending,
+                }),
+                limit: 1,
+                ..QuerySpec::default()
+            };
+            let plan = s
+                .with_read_conn(|c| explain_spec(c, &USER_TASKS, &spec))
+                .unwrap();
+            assert!(
+                plan.iter()
+                    .any(|l| l.contains(index) && l.contains("instance_key=? AND state=?")),
+                "{descending}: {plan:?}"
+            );
+            assert!(!plan.iter().any(|l| l.contains("TEMP B-TREE")), "{plan:?}");
+        }
+    }
+
+    /// A `created_at` past `i64::MAX` saturates on write, so SQL order and the
+    /// clamping mapper agree on `creationDate` cursors.
+    #[test]
+    fn oversized_user_task_creation_time_saturates() {
+        let s = ReadStore::open(None).unwrap();
+        s.export(&[&task_created(1, 100, None, 0)]).unwrap();
+        s.export(&[&task_created(2, 100, None, u64::MAX)]).unwrap();
+        let rows: Vec<(i64, i64)> = s
+            .with_read_conn(|c| {
+                let mut st = c.prepare(
+                    "SELECT key, created_at_ms FROM user_tasks ORDER BY created_at_ms DESC",
+                )?;
+                let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                Ok(rows.collect::<Result<_, _>>()?)
+            })
+            .unwrap();
+        assert_eq!(rows, vec![(2, i64::MAX), (1, 0)]);
+    }
+
+    /// Upgrade: a store written by a build without the #3878 user-task indexes
+    /// gains every one on reopen (indexes apply at every open; no schema
+    /// version bump), and the reopened store serves an assignee inbox page
+    /// from them.
+    #[test]
+    fn reopening_an_older_store_adds_the_user_task_indexes() {
+        use crate::query::rusqlite::Connection;
+        let dir = std::env::temp_dir().join(format!("qx-upgrade-3878-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rm.sqlite");
+        let new: Vec<&str> = INDEXES
+            .iter()
+            .filter(|i| i.table == "user_tasks")
+            .map(|i| i.name)
+            .collect();
+        assert_eq!(new.len(), 21, "{new:?}");
+        drop(ReadStore::open(Some(&path)).unwrap());
+        {
+            let c = Connection::open(&path).unwrap();
+            for n in &new {
+                c.execute_batch(&format!("DROP INDEX main.\"{n}\""))
+                    .unwrap();
+            }
+        }
+        let store = ReadStore::open(Some(&path)).unwrap();
+        store
+            .with_read_conn(|c| {
+                for n in &new {
+                    let k: i64 = c.query_row(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?1",
+                        [n],
+                        |r| r.get(0),
+                    )?;
+                    assert_eq!(k, 1, "{n} missing after reopen");
+                }
+                let spec = QuerySpec {
+                    predicates: vec![
+                        Predicate::new("assignee", Op::Eq, vec![Value::Text("ann".into())]),
+                        Predicate::new("state", Op::Eq, vec![Value::Int(USER_TASK_STATE_CREATED)]),
+                    ],
+                    limit: 10,
+                    ..QuerySpec::default()
+                };
+                let plan = explain_spec(c, &USER_TASKS, &spec)?;
+                assert!(
+                    plan_uses_index(&plan, "qx_user_tasks_assignee_state_key"),
+                    "{plan:?}"
+                );
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

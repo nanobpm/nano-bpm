@@ -136,8 +136,41 @@ pub const ROUTES: &[SearchRoute] = &[
         method: "POST",
         path: "/user-tasks/search",
         budget_ms: SEARCH_BUDGET_MS,
-        expected_over_budget: true,
-        probe: |s| full_load(s.user_tasks().len()),
+        expected_over_budget: false,
+        // The handler's query-layer reads (`search::remaining::user_tasks_layer`):
+        // the capped key-only count, the first page's keys, then that page's
+        // rows only.
+        probe: |s| {
+            use nanobpmn_read_model::RowPushdown;
+            use nanobpmn_read_model::query::resources::remaining::USER_TASKS;
+            use nanobpmn_read_model::query::{QuerySpec, ReadOptions, RowBudget};
+            const TOTAL_CAP: usize = 10_000;
+            let read = |limit: usize| {
+                s.select_keys(
+                    &USER_TASKS,
+                    &QuerySpec {
+                        limit,
+                        ..QuerySpec::default()
+                    },
+                    ReadOptions {
+                        budget: RowBudget(limit + 2),
+                        explain: false,
+                    },
+                    &mut |_, _, _| Ok(true),
+                )
+                .expect("user task keys over the fixture")
+            };
+            let (_, count) = read(TOTAL_CAP);
+            let (page, stats) = read(PAGE as usize);
+            let rows = s.user_tasks_matching(&RowPushdown {
+                keys: Some(page.items.iter().map(|k| *k as u64).collect()),
+                ..RowPushdown::default()
+            });
+            outcome(
+                (count.rows_scanned + stats.rows_scanned) as usize + rows.len(),
+                rows.len(),
+            )
+        },
     },
     SearchRoute {
         operation_id: "searchVariables",
