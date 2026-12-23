@@ -15,6 +15,12 @@ pub(super) enum BootGate {
     /// As [`RefuseDiverged`](Self::RefuseDiverged), with outbound replication
     /// held until released (#2241, [`RaftPartition::bootstrap_member_held`]).
     RefuseDivergedHeld,
+    /// As [`RefuseDiverged`](Self::RefuseDiverged), for a FRESH lineage formed
+    /// on an empty durable log (#3703,
+    /// [`RaftPartition::bootstrap_fresh_durable_member`]): the engine's state
+    /// is the baseline, and an applied-entry record in its (volatile) journal
+    /// belongs to the lost lineage, so it is never adopted.
+    RefuseDivergedFreshLog,
 }
 
 /// A Raft-managed partition: the openraft instance plus handles to its stores.
@@ -330,6 +336,45 @@ impl RaftPartition {
         .await
     }
 
+    /// Boots a member that forms a FRESH lineage on an EMPTY durable log in
+    /// `log_dir` (#3703): a manually promoted observer switching from its
+    /// volatile replica log to a durable one. The engine already holds the
+    /// recovered baseline; its journal's applied-entry record names the lost
+    /// lineage's log, so it is ignored (as on the volatile path) rather than
+    /// seeded as `last_applied` of the new log. Fails when `log_dir` already
+    /// holds anything: resuming an existing log is
+    /// [`bootstrap_member`](Self::bootstrap_member)'s job.
+    pub async fn bootstrap_fresh_durable_member(
+        node_id: NodeId,
+        partition_id: u64,
+        engine: DeepthiHandle,
+        transport: Arc<dyn RaftTransport>,
+        log_dir: std::path::PathBuf,
+        evict_eligible: bool,
+    ) -> anyhow::Result<Self> {
+        let occupied = match std::fs::read_dir(&log_dir) {
+            Ok(mut entries) => entries.next().is_some(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e.into()),
+        };
+        anyhow::ensure!(
+            !occupied,
+            "partition {partition_id}: a fresh durable lineage needs an empty log directory, \
+             but {} is not empty",
+            log_dir.display()
+        );
+        Self::bootstrap_member_inner(
+            node_id,
+            partition_id,
+            engine,
+            transport,
+            Some(log_dir),
+            evict_eligible,
+            BootGate::RefuseDivergedFreshLog,
+        )
+        .await
+    }
+
     /// [`bootstrap_member`](Self::bootstrap_member) with outbound replication
     /// HELD (#2241): the member runs (re-applies its log, can be snapshotted
     /// and purged) but sends no RPC to any peer until
@@ -414,7 +459,9 @@ impl RaftPartition {
         // before a known-diverged journal is fenced (#1691). A recovery-only
         // boot (#1701) was gated (marker present, engine fenced) by its caller.
         let recovering = match gate {
-            BootGate::RefuseDiverged | BootGate::RefuseDivergedHeld => {
+            BootGate::RefuseDiverged
+            | BootGate::RefuseDivergedHeld
+            | BootGate::RefuseDivergedFreshLog => {
                 refuse_diverged_boot_before_setup(
                     &engine,
                     journal_durable_dir.as_deref(),
@@ -462,7 +509,7 @@ impl RaftPartition {
                 log_dir.is_none(),
                 "partition {partition_id}: a recovery-only member never resumes a durable log"
             );
-        } else if log_dir.is_some() {
+        } else if log_dir.is_some() && gate != BootGate::RefuseDivergedFreshLog {
             state_machine.restore_newest_boot_state().await?;
         } else {
             state_machine.restore_from_current_snapshot().await?;
