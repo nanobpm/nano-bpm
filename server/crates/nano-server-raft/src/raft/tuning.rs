@@ -365,6 +365,41 @@ pub fn log_retention(
     }
 }
 
+/// What backs a partition's Raft log. The P3 interim window (#3404) only applies
+/// to a disk-backed log: an in-memory log ([`MemLogStore`]) would hold the whole
+/// extra window as full entries in RAM even after every follower caught up, so it
+/// keeps the plain `NANOBPMN_RAFT_KEEP_LOGS` window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogBacking {
+    /// A durable [`RaftLogStore`](crate::raft_logstore::RaftLogStore): retained
+    /// entries live on disk, only a bounded hot window stays resident.
+    Disk,
+    /// A volatile [`MemLogStore`]: every retained entry is resident.
+    Memory,
+}
+
+/// The lagging-retention window that applies to a log with this backing: the
+/// configured window for a disk-backed log, `0` for an in-memory one. Pure.
+pub fn lagging_retain_for(backing: LogBacking, lagging_retain: u64) -> u64 {
+    match backing {
+        LogBacking::Disk => lagging_retain,
+        LogBacking::Memory => 0,
+    }
+}
+
+/// The log-retention knobs for a log with this backing, from the operator
+/// settings (`NANOBPMN_RAFT_KEEP_LOGS`, `NANOBPMN_RAFT_LAGGING_RETAIN`,
+/// `NANOBPMN_RAFT_PURGE_BATCH`).
+pub fn log_retention_for(backing: LogBacking) -> LogRetention {
+    log_retention(
+        raft_env_u64("NANOBPMN_RAFT_KEEP_LOGS", DEFAULT_KEEP_LOGS),
+        lagging_retain_for(backing, lagging_retain_entries()),
+        std::env::var("NANOBPMN_RAFT_PURGE_BATCH")
+            .ok()
+            .and_then(|v| v.parse().ok()),
+    )
+}
+
 /// The shared openraft tuning for a nanobpmn partition group: a brisk cadence so
 /// elections settle quickly. All three timings are env-overridable for tuning
 /// (read once at bootstrap, never in the hot path) — on a heavily contended box a
@@ -373,14 +408,10 @@ pub fn log_retention(
 /// openraft's own snapshot policy is `Never`: the app-side cadence driver
 /// (`snapshot_cadence`) snapshots on the per-partition jittered threshold (see
 /// [`snapshot_logs_for_partition`]) scaled by the recovery multiplier.
-pub(super) fn raft_config() -> Config {
-    let retention = log_retention(
-        raft_env_u64("NANOBPMN_RAFT_KEEP_LOGS", DEFAULT_KEEP_LOGS),
-        lagging_retain_entries(),
-        std::env::var("NANOBPMN_RAFT_PURGE_BATCH")
-            .ok()
-            .and_then(|v| v.parse().ok()),
-    );
+///
+/// The log-retention window depends on the log's `backing` (see
+/// [`log_retention_for`]); every other setting is shared.
+pub(super) fn raft_config(retention: LogRetention) -> Config {
     Config {
         heartbeat_interval: raft_env_u64("NANOBPMN_RAFT_HEARTBEAT_MS", 250),
         election_timeout_min: raft_env_u64("NANOBPMN_RAFT_ELECTION_MIN_MS", 500),
@@ -400,7 +431,8 @@ pub(super) fn raft_config() -> Config {
         // than shipping the retained log tail.
         //
         // P3 config-only interim (#3404): the window also covers the lagging
-        // retention (`NANOBPMN_RAFT_LAGGING_RETAIN`), see [`log_retention`].
+        // retention (`NANOBPMN_RAFT_LAGGING_RETAIN`) on a disk-backed log, see
+        // [`log_retention_for`].
         max_in_snapshot_log_to_keep: retention.max_in_snapshot_log_to_keep,
         // Purge in batches sized to the retained window (see [`log_retention`]).
         purge_batch_size: retention.purge_batch_size,
@@ -638,6 +670,21 @@ mod log_retention_tests {
         );
         assert_eq!(log_retention(1_000, 400_000, Some(64)).purge_batch_size, 64);
         assert_eq!(log_retention(1_000, 400_000, Some(0)).purge_batch_size, 1);
+    }
+
+    /// An in-memory log keeps the plain `keep_logs` window: the lagging window
+    /// would pin that many full entries in RAM (#3404).
+    #[test]
+    fn only_a_disk_backed_log_gets_the_lagging_window() {
+        use super::{LogBacking, lagging_retain_for};
+        assert_eq!(lagging_retain_for(LogBacking::Disk, 400_000), 400_000);
+        assert_eq!(lagging_retain_for(LogBacking::Memory, 400_000), 0);
+        let mem = log_retention(
+            DEFAULT_KEEP_LOGS,
+            lagging_retain_for(LogBacking::Memory, 400_000),
+            None,
+        );
+        assert_eq!(mem.max_in_snapshot_log_to_keep, DEFAULT_KEEP_LOGS);
     }
 
     #[test]

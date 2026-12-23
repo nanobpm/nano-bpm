@@ -315,7 +315,9 @@ async fn a_fresh_learner_catches_up_from_a_multi_chunk_snapshot() {
 /// forever.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_slow_final_install_completes_within_the_scaled_deadline() {
-    let per_chunk = Duration::from_millis(raft_config().install_snapshot_timeout);
+    let per_chunk = Duration::from_millis(
+        raft_config(log_retention_for(LogBacking::Disk)).install_snapshot_timeout,
+    );
     let chunks = run(Fault::DelayFinal(per_chunk + per_chunk / 2)).await;
     let t = transfers(&chunks);
     assert_eq!(

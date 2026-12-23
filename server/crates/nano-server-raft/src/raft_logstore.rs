@@ -482,6 +482,47 @@ fn parse_seg_start(name: &str) -> Option<u64> {
         .ok()
 }
 
+/// Demotes the coldest (lowest-index) resident entries of `log` to
+/// descriptor-only until `ram_bytes` is at or below `budget`, never demoting the
+/// newest entry. `cursor` is the demotion frontier (nothing below it is
+/// resident) and is advanced past every demoted entry. Returns the bytes freed.
+/// A no-op when `budget == 0` (demotion disabled) or already within budget.
+///
+/// The one demotion routine: the steady-state append path and the restart
+/// replay in [`RaftLogStore::open`] both use it, so a recovered log is held to
+/// the same budget while it is being decoded, not only after (#3404).
+fn demote_to_budget(
+    log: &mut BTreeMap<u64, Stored>,
+    ram_bytes: &mut usize,
+    budget: usize,
+    cursor: &mut u64,
+) -> usize {
+    if budget == 0 || *ram_bytes <= budget {
+        return 0;
+    }
+    let newest = log.keys().next_back().copied();
+    let mut freed = 0usize;
+    while *ram_bytes > budget {
+        // Find the lowest-index still-resident entry at or above the frontier.
+        let next = log
+            .range(*cursor..)
+            .find(|(_, s)| s.entry.is_some())
+            .map(|(idx, _)| *idx);
+        let Some(idx) = next else { break };
+        // Never demote the newest entry (hot replication target).
+        if Some(idx) == newest {
+            break;
+        }
+        if let Some(s) = log.get_mut(&idx) {
+            s.entry = None;
+            *ram_bytes = ram_bytes.saturating_sub(s.ram_len);
+            freed += s.ram_len;
+        }
+        *cursor = idx + 1;
+    }
+    freed
+}
+
 struct Inner {
     dir: PathBuf,
     /// Open append handle on the *active* (last) segment. Replaced when the active
@@ -513,6 +554,10 @@ struct Inner {
     /// Invariant: nothing below it is ever resident (purge only drops below it;
     /// truncate only drops a recent suffix; append only adds above it).
     demote_scan_from: u64,
+    /// Test-only: the largest resident footprint reached while `open` replayed
+    /// the segments (before each per-segment demotion).
+    #[cfg(test)]
+    replay_peak_ram: usize,
     last_purged: Option<LogId>,
     committed: Option<LogId>,
     vote: Option<Vote>,
@@ -563,32 +608,12 @@ impl Inner {
     /// The single most-recent entry is always kept resident so a just-appended
     /// entry — the one steady-state replication needs — is never served from disk.
     fn enforce_ram_budget(&mut self) {
-        if self.ram_budget == 0 || self.ram_bytes <= self.ram_budget {
-            return;
-        }
-        let newest = self.log.keys().next_back().copied();
-        let mut freed = 0usize;
-        let mut cursor = self.demote_scan_from;
-        while self.ram_bytes > self.ram_budget {
-            // Find the lowest-index still-resident entry at or above the frontier.
-            let next = self
-                .log
-                .range(cursor..)
-                .find(|(_, s)| s.entry.is_some())
-                .map(|(idx, _)| *idx);
-            let Some(idx) = next else { break };
-            // Never demote the newest entry (hot replication target).
-            if Some(idx) == newest {
-                break;
-            }
-            if let Some(s) = self.log.get_mut(&idx) {
-                s.entry = None;
-                self.ram_bytes -= s.ram_len;
-                freed += s.ram_len;
-            }
-            cursor = idx + 1;
-        }
-        self.demote_scan_from = cursor;
+        let freed = demote_to_budget(
+            &mut self.log,
+            &mut self.ram_bytes,
+            self.ram_budget,
+            &mut self.demote_scan_from,
+        );
         if freed > 0 {
             crate::metrics::raft_log_ram_delta(-(freed as i64));
         }
@@ -754,7 +779,47 @@ fn migrate_legacy_log(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// A read handle on a durable log store's per-entry byte footprint, for the
+/// compaction governor. Holds the store weakly, so it never keeps a dropped
+/// store alive; a probe with no store (the volatile `MemLogStore`, or a dropped
+/// store) reports `0`.
+#[derive(Clone, Default)]
+pub struct LogBytesProbe {
+    inner: Option<std::sync::Weak<Mutex<Inner>>>,
+}
+
+impl LogBytesProbe {
+    /// On-disk bytes of the retained entries a snapshot does NOT cover: every
+    /// entry above `snapshot_index` (every retained entry when there is no
+    /// snapshot). The retained window below the snapshot (`max_in_snapshot_log_to_keep`,
+    /// which the P3 interim makes large) is excluded, so a governor keyed on
+    /// this cannot re-trigger a snapshot just because the retained, already
+    /// snapshotted prefix is large (#3404).
+    pub fn bytes_after(&self, snapshot_index: Option<u64>) -> i64 {
+        let Some(inner) = self.inner.as_ref().and_then(std::sync::Weak::upgrade) else {
+            return 0;
+        };
+        let inner = inner.lock().unwrap_or_else(|e| e.into_inner());
+        let from = match snapshot_index {
+            Some(i) => i.saturating_add(1),
+            None => 0,
+        };
+        let mut total = 0usize;
+        for s in inner.log.range(from..).map(|(_, s)| s) {
+            total = total.saturating_add(s.len);
+        }
+        i64::try_from(total).unwrap_or(i64::MAX)
+    }
+}
+
 impl RaftLogStore {
+    /// A [`LogBytesProbe`] on this store, for the compaction governor.
+    pub fn bytes_probe(&self) -> LogBytesProbe {
+        LogBytesProbe {
+            inner: Some(Arc::downgrade(&self.inner)),
+        }
+    }
+
     /// Exact serialized JSON length of the largest retained (non-purged) entry,
     /// or 0 for an empty log. Startup uses it to refuse a reduced RPC cap the
     /// retained log could not replicate under (#2302 review).
@@ -952,6 +1017,12 @@ impl RaftLogStore {
     /// and `state.json` to reconstruct the in-memory index, the persisted vote and
     /// the purge/commit markers.
     pub fn open(dir: impl AsRef<Path>) -> io::Result<Self> {
+        Self::open_with_budget(dir, ram_budget_from_env())
+    }
+
+    /// [`open`](Self::open) with an explicit resident-RAM budget (`0` disables
+    /// demotion).
+    fn open_with_budget(dir: impl AsRef<Path>, ram_budget: usize) -> io::Result<Self> {
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir)?;
 
@@ -979,9 +1050,17 @@ impl RaftLogStore {
         // best-effort) but filtered out here so a crash mid-purge never resurrects
         // purged entries. A sealed segment entirely at or below the marker is pure
         // garbage — unlink it now to reclaim the space.
+        //
+        // The resident-RAM budget is enforced while replaying, after each
+        // segment: older entries are kept as disk references (`entry == None`),
+        // so peak decoded memory is the budget plus one segment's records, not
+        // the whole retained log (#3404).
         let mut log: BTreeMap<u64, Stored> = BTreeMap::new();
         let mut log_bytes: usize = 0;
         let mut ram_total: usize = 0;
+        let mut demote_scan_from: u64 = 0;
+        #[cfg(test)]
+        let mut replay_peak_ram: usize = 0;
         let mut segments: Vec<SegMeta> = Vec::new();
         let mut active_bytes: usize = 0;
         for (pos, &start) in starts.iter().enumerate() {
@@ -1007,6 +1086,11 @@ impl RaftLogStore {
                     );
                 }
             }
+            #[cfg(test)]
+            {
+                replay_peak_ram = replay_peak_ram.max(ram_total);
+            }
+            demote_to_budget(&mut log, &mut ram_total, ram_budget, &mut demote_scan_from);
             let fully_purged = matches!((last, purged_upto), (Some(l), Some(p)) if l <= p);
             if fully_purged && !is_last {
                 let _ = fs::remove_file(&path);
@@ -1044,8 +1128,10 @@ impl RaftLogStore {
                 log,
                 log_bytes,
                 ram_bytes: ram_total,
-                ram_budget: ram_budget_from_env(),
-                demote_scan_from: 0,
+                ram_budget,
+                demote_scan_from,
+                #[cfg(test)]
+                replay_peak_ram,
                 last_purged: state.last_purged,
                 committed: state.committed,
                 vote,
@@ -1664,6 +1750,100 @@ mod tests {
         let mut reopened = RaftLogStore::open(&dir).unwrap();
         assert_eq!(indices_in(&mut reopened).await, vec![0, 1, 2, 3]);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #3404: a restart replays the retained log under the resident-RAM budget.
+    /// Older entries become disk references while the segments are decoded, so
+    /// the peak resident footprint during replay is the budget plus one
+    /// segment, not the whole retained log, and every entry stays readable.
+    #[tokio::test]
+    async fn replay_holds_the_ram_budget_while_decoding_segments() {
+        let dir = tmp_dir("replay-budget");
+        let per_entry = serde_json::to_vec(&entry(0)).unwrap().len() + 1;
+        let segments: Vec<(u64, Vec<u64>)> = (0..8u64)
+            .map(|seg| (seg * 4, (seg * 4..seg * 4 + 4).collect()))
+            .collect();
+        for (start, idx) in &segments {
+            write_segment(&dir, *start, idx);
+        }
+        let total = per_entry * 32;
+        let budget = per_entry * 2;
+        let mut store = RaftLogStore::open_with_budget(&dir, budget).unwrap();
+        {
+            let inner = store.inner.lock().unwrap_or_else(|e| e.into_inner());
+            // Budget + one 4-entry segment (with a little slack for the
+            // variable-width index in each record).
+            let bound = budget + per_entry * 4 + 16;
+            assert!(
+                inner.replay_peak_ram <= bound,
+                "replay peaked at {} bytes, bound {bound} (whole log {total})",
+                inner.replay_peak_ram
+            );
+            assert!(inner.ram_bytes <= budget, "the budget holds after open");
+            let resident = inner.log.values().filter(|s| s.entry.is_some()).count();
+            assert!(resident <= 2, "{resident} entries stayed resident");
+        }
+        assert_eq!(indices_in(&mut store).await, (0..32).collect::<Vec<_>>());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With demotion disabled (`budget == 0`) replay keeps every entry
+    /// resident, the documented opt-out.
+    #[tokio::test]
+    async fn replay_with_demotion_disabled_keeps_every_entry_resident() {
+        let dir = tmp_dir("replay-nobudget");
+        write_segment(&dir, 0, &[0, 1, 2, 3]);
+        write_segment(&dir, 4, &[4, 5, 6, 7]);
+        let store = RaftLogStore::open_with_budget(&dir, 0).unwrap();
+        let inner = store.inner.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(inner.log.values().filter(|s| s.entry.is_some()).count(), 8);
+        drop(inner);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #3404: the governor's byte trigger counts only the bytes above the last
+    /// snapshot. A retained, already-snapshotted prefix larger than the
+    /// threshold must not trigger another snapshot; the same bytes above the
+    /// snapshot must.
+    #[tokio::test]
+    async fn an_already_snapshotted_prefix_above_the_threshold_does_not_retrigger() {
+        use crate::raft::should_compact;
+        let dir = tmp_dir("probe-prefix");
+        write_segment(&dir, 0, &(0..20).collect::<Vec<_>>());
+        let store = RaftLogStore::open(&dir).unwrap();
+        let probe = store.bytes_probe();
+        let per_entry = (serde_json::to_vec(&entry(5)).unwrap().len() + 1) as i64;
+        let whole = store
+            .bytes_handle()
+            .load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(probe.bytes_after(None), whole);
+        // Snapshot at 18: only entry 19 is above it.
+        let above = probe.bytes_after(Some(18));
+        assert!(above > 0 && above <= per_entry + 2, "above = {above}");
+        let threshold = per_entry * 10;
+        assert!(
+            whole >= threshold,
+            "the retained prefix is over the threshold"
+        );
+        // One new entry after the snapshot, applied this tick (not quiescent).
+        assert!(
+            !should_compact(19, 18, above, threshold, Some(18)),
+            "an already-snapshotted prefix must not retrigger a snapshot"
+        );
+        // The same bytes NOT covered by a snapshot do trigger.
+        assert!(should_compact(
+            19,
+            0,
+            probe.bytes_after(Some(0)),
+            threshold,
+            Some(18)
+        ));
+        // A probe outliving its store reports nothing.
+        drop(store);
+        assert_eq!(probe.bytes_after(None), 0);
+        assert_eq!(LogBytesProbe::default().bytes_after(None), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

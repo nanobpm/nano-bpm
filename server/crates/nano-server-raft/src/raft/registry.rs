@@ -114,7 +114,7 @@ impl RaftRegistry {
 /// entries are being applied. Under large variable payloads (~1 MB batched
 /// entries) that leaves two gaps this governor closes:
 ///
-/// - **Byte cadence:** when a partition's live log exceeds
+/// - **Byte cadence:** when a partition's log above its last snapshot exceeds
 ///   [`snapshot_bytes_threshold`], trigger a snapshot now rather than waiting for
 ///   `LogsSinceLast` entries — bounding the committed log (hence RSS) by *bytes*.
 /// - **Quiescence compaction:** when a partition stops applying (its
@@ -130,11 +130,15 @@ impl RaftRegistry {
 /// indices, its live log bytes, the byte threshold, and the `last_applied` observed
 /// on the previous tick, decide whether to trigger a snapshot now.
 ///
+/// `log_bytes` is the bytes ABOVE the last snapshot (the governor passes
+/// [`RaftPartition::unsnapshotted_log_bytes`]), never the whole retained log:
+/// the retained window below the snapshot is already compacted (#3404).
+///
 /// Triggers when there is an un-snapshotted log tail AND either the log has grown
 /// past `byte_threshold` (byte cadence) or the partition applied nothing since the
 /// previous tick (quiescence). Returns `false` when the log is already fully
 /// snapshotted, so an idle-and-already-compacted partition is never re-triggered.
-pub(super) fn should_compact(
+pub(crate) fn should_compact(
     last_applied: u64,
     snapshot: u64,
     log_bytes: i64,
@@ -170,7 +174,7 @@ pub fn spawn_compaction_governor(registry: Arc<RaftRegistry>) {
                 if should_compact(
                     last_applied,
                     snapshot,
-                    part.log_bytes(),
+                    part.unsnapshotted_log_bytes(),
                     byte_threshold,
                     was,
                 ) {

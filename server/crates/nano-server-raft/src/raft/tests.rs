@@ -6,6 +6,9 @@ mod identity_replication;
 /// #3675: the app-side snapshot sender across real Raft groups.
 mod snapshot_transfer;
 
+/// #3404: the P3 interim log-retention window on a real openraft group.
+mod log_retention;
+
 use nanobpmn_engine_core::ProcessBuilder;
 
 use super::*;

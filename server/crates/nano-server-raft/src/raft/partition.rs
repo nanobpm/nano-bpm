@@ -28,6 +28,10 @@ pub struct RaftPartition {
     /// compaction governor simply never byte-triggers. Read by the governor to
     /// decide byte-based snapshots — see [`snapshot_bytes_threshold`].
     log_bytes: Arc<AtomicI64>,
+    /// Per-entry byte probe on the durable log store, so the governor can count
+    /// only the bytes a snapshot does not cover. Empty (reports `0`) for the
+    /// volatile `MemLogStore`.
+    log_probe: crate::raft_logstore::LogBytesProbe,
     /// Cumulative bytes this member (as leader) has streamed to each replication
     /// target during an `InstallSnapshot`. Shared with the partition's
     /// [`PartitionNetwork`]. Read by the hand-off catch-up loop
@@ -145,7 +149,7 @@ impl RaftPartition {
         )
         .await?;
         // Config validation is fallible too, so it also runs after the gate.
-        let config = Arc::new(partition_raft_config().validate()?);
+        let config = Arc::new(partition_raft_config(partition_id, LogBacking::Memory).validate()?);
         let state_machine = Arc::new(PartitionStateMachine::new(
             engine,
             partition_id,
@@ -188,6 +192,7 @@ impl RaftPartition {
             partition_id,
             batcher,
             log_bytes: Arc::new(AtomicI64::new(0)),
+            log_probe: Default::default(),
             snapshot_progress,
             sm_engine,
             sm_epoch,
@@ -234,10 +239,11 @@ impl RaftPartition {
         )
         .await?;
         // Config validation is fallible too, so it also runs after the gate.
-        let config = Arc::new(partition_raft_config().validate()?);
+        let config = Arc::new(partition_raft_config(partition_id, LogBacking::Disk).validate()?);
         let log_store = crate::raft_logstore::RaftLogStore::open(&log_dir)?;
         refuse_unreplicable_retained_log(&log_store)?;
         let log_bytes = log_store.bytes_handle();
+        let log_probe = log_store.bytes_probe();
         let stamp_engine = engine.clone();
         let engine_for_orphans = engine.clone();
         let state_machine = Arc::new(PartitionStateMachine::new(
@@ -287,6 +293,7 @@ impl RaftPartition {
             partition_id,
             batcher,
             log_bytes,
+            log_probe,
             snapshot_progress,
             sm_engine,
             sm_epoch,
@@ -438,7 +445,12 @@ impl RaftPartition {
             BootGate::RecoveryOnly => true,
         };
         // Config validation is fallible too, so it also runs after the gate.
-        let config = Arc::new(partition_raft_config().validate()?);
+        let backing = if log_dir.is_some() {
+            LogBacking::Disk
+        } else {
+            LogBacking::Memory
+        };
+        let config = Arc::new(partition_raft_config(partition_id, backing).validate()?);
         let state_machine = Arc::new(PartitionStateMachine::new(
             engine,
             partition_id,
@@ -492,16 +504,17 @@ impl RaftPartition {
         // `Raft` inside each arm avoids needing a common concrete store type. The
         // durable arm also captures the store's live-byte handle for the governor;
         // the volatile arm has none (never byte-triggered).
-        let (raft, log_bytes, snapshot_cadence) = match log_dir {
+        let (raft, log_bytes, log_probe, snapshot_cadence) = match log_dir {
             Some(dir) => {
                 let log_store = crate::raft_logstore::RaftLogStore::open(dir)?;
                 refuse_unreplicable_retained_log(&log_store)?;
                 let log_bytes = log_store.bytes_handle();
+                let log_probe = log_store.bytes_probe();
                 let raft =
                     openraft::Raft::new(node_id, config, network, log_store, state_machine).await?;
                 let snapshot_cadence =
                     spawn_snapshot_cadence(&raft, snapshot_logs_for_partition(partition_id));
-                (raft, log_bytes, snapshot_cadence)
+                (raft, log_bytes, log_probe, snapshot_cadence)
             }
             None => {
                 let log_store = MemLogStore::default();
@@ -509,7 +522,12 @@ impl RaftPartition {
                     openraft::Raft::new(node_id, config, network, log_store, state_machine).await?;
                 let snapshot_cadence =
                     spawn_snapshot_cadence(&raft, snapshot_logs_for_partition(partition_id));
-                (raft, Arc::new(AtomicI64::new(0)), snapshot_cadence)
+                (
+                    raft,
+                    Arc::new(AtomicI64::new(0)),
+                    Default::default(),
+                    snapshot_cadence,
+                )
             }
         };
         let batcher = Batcher::spawn(raft.clone(), stamp_engine, digest.clone(), transport);
@@ -536,6 +554,7 @@ impl RaftPartition {
             partition_id,
             batcher,
             log_bytes,
+            log_probe,
             snapshot_progress,
             sm_engine,
             sm_epoch,
@@ -1306,6 +1325,20 @@ impl RaftPartition {
     /// Applied-log index and the index the last local snapshot covers, for the
     /// compaction governor. `unsnapshotted = last_applied − snapshot` is the log
     /// tail a snapshot would compact away.
+    /// Live log bytes above the current snapshot: the part of the retained log
+    /// a snapshot would compact. The compaction governor's byte trigger reads
+    /// this, not [`log_bytes`](Self::log_bytes), so the retained,
+    /// already-snapshotted window never re-triggers a snapshot (#3404).
+    pub(super) fn unsnapshotted_log_bytes(&self) -> i64 {
+        let snapshot = self
+            .raft
+            .metrics()
+            .borrow_watched()
+            .snapshot
+            .map(|l| l.index);
+        self.log_probe.bytes_after(snapshot)
+    }
+
     pub(super) fn compaction_indices(&self) -> (u64, u64) {
         let metrics = self.raft.metrics();
         let m = metrics.borrow_watched();
@@ -1317,14 +1350,50 @@ impl RaftPartition {
 
 /// The partition's openraft config: [`raft_config`], plus the test-only
 /// election switch.
-fn partition_raft_config() -> openraft::Config {
+fn partition_raft_config(partition_id: u64, backing: LogBacking) -> openraft::Config {
+    #[cfg(test)]
+    let retention = test_log_retention(partition_id).unwrap_or_else(|| log_retention_for(backing));
+    #[cfg(not(test))]
+    let retention = {
+        let _ = partition_id;
+        log_retention_for(backing)
+    };
     #[allow(unused_mut, reason = "mutated only by the test-only election switch")]
-    let mut config = raft_config();
+    let mut config = raft_config(retention);
     #[cfg(test)]
     if TEST_DISABLE_ELECTIONS.with(std::cell::Cell::get) {
         config.enable_elect = false;
     }
     config
+}
+
+/// Test-only per-partition log-retention override, keyed by partition id so a
+/// test that shrinks the window cannot leak it into a concurrently running test
+/// on another partition id.
+#[cfg(test)]
+static TEST_LOG_RETENTION: std::sync::Mutex<BTreeMap<u64, LogRetention>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+#[cfg(test)]
+pub(crate) fn set_test_log_retention(partition_id: u64, retention: Option<LogRetention>) {
+    let mut map = TEST_LOG_RETENTION.lock().unwrap_or_else(|e| e.into_inner());
+    match retention {
+        Some(r) => {
+            map.insert(partition_id, r);
+        }
+        None => {
+            map.remove(&partition_id);
+        }
+    }
+}
+
+#[cfg(test)]
+fn test_log_retention(partition_id: u64) -> Option<LogRetention> {
+    TEST_LOG_RETENTION
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&partition_id)
+        .copied()
 }
 
 #[cfg(test)]
