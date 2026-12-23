@@ -8,9 +8,9 @@
 //!   `{2, 3}`: a draining instance projects as terminated). Sortable fields
 //!   are NOT NULL columns, so the layer's order is the in-memory order.
 //! * [`PROCESS_DEFINITIONS`] backs `POST /v2/process-definitions/search`.
-//!   `isLatestVersion` is derived in SQL by one seek per row on
-//!   `(process_id, version)`; every shard holds every definition, so the
-//!   per-shard value is the global one.
+//!   `isLatestVersion` reads the projected `is_latest` column (#4236),
+//!   maintained on every definition write; every shard holds every
+//!   definition, so the per-shard value is the global one.
 
 use crate::query::testing::QueryShape;
 use crate::query::{ColumnType, ExprSeed, FieldDecl, FieldSeed, IndexDecl, Op, ResourceDecl};
@@ -108,8 +108,7 @@ pub const PROCESS_DEFINITIONS: ResourceDecl = ResourceDecl {
         field("version", "version", ColumnType::Integer, EQ_IN, true),
         field(
             "isLatestVersion",
-            "version = (SELECT MAX(l.version) FROM process_definitions l \
-             WHERE l.process_id = process_definitions.process_id)",
+            "is_latest",
             ColumnType::Integer,
             &[Op::Eq],
             false,
@@ -122,13 +121,7 @@ pub const PROCESS_DEFINITIONS: ResourceDecl = ResourceDecl {
             false,
         ),
     ],
-    seeds: &[FieldSeed {
-        field: "isLatestVersion",
-        seed: ExprSeed::LatestInGroup {
-            group: "process_id",
-            version: "version",
-        },
-    }],
+    seeds: &[],
     guards: &[],
 };
 
@@ -146,9 +139,7 @@ const fn admit(filter: Option<&'static str>, sort: &'static str, descending: boo
 /// unfiltered DESC sort, and each sort in both directions under a `$eq` on
 /// a low-cardinality filter (`suspended`, `version`), where one value can
 /// match most definitions. Each is served by an index in [`INDEXES`] with no
-/// temp sort; the plan guard in `resources/mod.rs` pins it. The
-/// `isLatestVersion` filter is a correlated `MAX(version)` expression no
-/// index can lead with, so its shapes stay in the guard's ratchet.
+/// temp sort; the plan guard in `resources/mod.rs` pins it.
 pub const PROCESS_DEFINITIONS_ADMITTED_SHAPES: &[QueryShape] = &[
     admit(None, "processDefinitionKey", true),
     admit(None, "processDefinitionId", true),
@@ -512,6 +503,32 @@ pub const INDEXES: &[IndexDecl] = &[
         columns: &["process_id DESC", "(key < 0)", "key"],
         where_clause: None,
     },
+    // #4236: the projected `is_latest` flag, alone and leading each pair it
+    // is filtered with, so `isLatestVersion` reads only matching rows.
+    IndexDecl {
+        name: "qx_process_definitions_is_latest",
+        table: "process_definitions",
+        columns: &["is_latest", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_process_definitions_is_latest_process_id",
+        table: "process_definitions",
+        columns: &["is_latest", "process_id", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_process_definitions_is_latest_version",
+        table: "process_definitions",
+        columns: &["is_latest", "version", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_process_definitions_is_latest_suspended",
+        table: "process_definitions",
+        columns: &["is_latest", "suspended", "(key < 0)", "key"],
+        where_clause: None,
+    },
     IndexDecl {
         name: "qx_process_definitions_version",
         table: "process_definitions",
@@ -588,25 +605,12 @@ pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[
 
 /// This family's entries of the cost-scaling allow-list (#3982); see
 /// [`Family::cost_gaps`](super::Family::cost_gaps).
-pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] =
-    &[crate::query::cost_scaling::CostGap {
-        resource: "process_definitions",
-        shape: "filter isLatestVersion Eq",
-        reason: "a correlated MAX(version) per row: no index selects on it",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4236",
-    }];
+pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[];
 
 /// This family's entries of the two-field cost ratchet (#3982); see
 /// [`Family::pair_cost_ratchet`](super::Family::pair_cost_ratchet).
-pub const PAIR_COST_RATCHET: &[(&str, usize, &str)] = &[
-    (
-        "process_definitions",
-        3,
-        "https://github.com/nanobpm/nano-bpm/issues/4182",
-    ),
-    (
-        "process_instances",
-        8,
-        "https://github.com/nanobpm/nano-bpm/issues/4182",
-    ),
-];
+pub const PAIR_COST_RATCHET: &[(&str, usize, &str)] = &[(
+    "process_instances",
+    8,
+    "https://github.com/nanobpm/nano-bpm/issues/4182",
+)];

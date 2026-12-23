@@ -49,7 +49,7 @@ pub use open_waits::{
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 53;
+const SCHEMA_VERSION: i64 = 54;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -138,6 +138,9 @@ const DECISION_EVENT_POSITION_SCHEMA_VERSION: i64 = 40;
 /// query layer pages decision instances by (#3871). The migration across it
 /// mints keys for the rows that predate it ([`assign_decision_instance_keys`]).
 const DECISION_INSTANCE_KEY_SCHEMA_VERSION: i64 = 53;
+/// The schema version that adds the projected `process_definitions.is_latest`
+/// column (#4236); its migration backfills every existing row.
+const PROCESS_DEFINITION_IS_LATEST_SCHEMA_VERSION: i64 = 54;
 /// v39 added `sequence_flows_taken` (#3206). A store migrated across it
 /// starts with no taken-flow history while its warm cursor keeps the
 /// already-projected `SequenceFlowTaken` events below it, so the migration
@@ -256,7 +259,7 @@ const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = -6395812213320268474;
+const SCHEMA_FINGERPRINT: i64 = 3029925038505549623;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -416,7 +419,13 @@ CREATE TABLE process_definitions (
     -- re-seeded older transition never undoes a newer one. Pre-revision
     -- records (revision 0) fall back to the position guard, only while no
     -- revisioned transition has been projected (the upgrade boundary).
-    suspension_revision INTEGER NOT NULL DEFAULT 0
+    suspension_revision INTEGER NOT NULL DEFAULT 0,
+    -- 1 iff this row holds the highest version of its process_id (#4236).
+    -- Projected (never derived per query) so the isLatestVersion search
+    -- filter is an index seek; maintained by `refresh_process_latest` on
+    -- every insert/delete of a definition row. Indexed by the query
+    -- layer's `qx_process_definitions_is_latest*` indexes.
+    is_latest  INTEGER NOT NULL DEFAULT 0
 );
 -- UNIQUE enforces one row per (process_id, version) so a redeploy of the same
 -- version can never create ambiguous \"latest version per id\" rows, and the
@@ -6435,6 +6444,9 @@ impl ReadStore {
                 "INSERT OR REPLACE INTO meta (k, v) VALUES (?1, 1)",
                 params![AUDIT_FAIL_ARCHIVE_BACKFILL_KEY],
             )?;
+        }
+        if stored_version.is_none_or(|v| v < PROCESS_DEFINITION_IS_LATEST_SCHEMA_VERSION) {
+            refresh_all_process_latest(conn)?;
         }
         let new_version = stored_version.map_or(SCHEMA_VERSION, |v| v.max(SCHEMA_VERSION));
         conn.execute(
@@ -12699,6 +12711,69 @@ fn project_process_definitions(
     Ok(())
 }
 
+/// The single definition of "latest" (#4236): the highest `version` of the
+/// row's `process_id` -- the same expression the search used to derive per
+/// row. Every shard and replica holds every definition, so the per-store
+/// value is the global one.
+const PROCESS_LATEST_EXPR: &str = "(version = (SELECT MAX(l.version) FROM process_definitions l \
+     WHERE l.process_id = process_definitions.process_id))";
+
+/// Recomputes the projected `is_latest` flag for every version of
+/// `process_id`. Idempotent; called after any insert/update/delete of a
+/// definition row, so deploy, deletion of the latest version, replay and
+/// re-delivery all leave the column equal to [`PROCESS_LATEST_EXPR`].
+fn refresh_process_latest(conn: &Connection, process_id: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        &format!(
+            "UPDATE process_definitions SET is_latest = {PROCESS_LATEST_EXPR} \
+             WHERE process_id = ?1 AND is_latest IS NOT {PROCESS_LATEST_EXPR}"
+        ),
+        params![process_id],
+    )?;
+    Ok(())
+}
+
+/// Recomputes `is_latest` for every definition row (the v54 backfill).
+fn refresh_all_process_latest(conn: &Connection) -> rusqlite::Result<()> {
+    if !table_exists(conn, "process_definitions")? {
+        return Ok(());
+    }
+    conn.execute(
+        &format!(
+            "UPDATE process_definitions SET is_latest = {PROCESS_LATEST_EXPR} \
+             WHERE is_latest IS NOT {PROCESS_LATEST_EXPR}"
+        ),
+        [],
+    )?;
+    Ok(())
+}
+
+/// Refreshes `is_latest` after a definition upsert: the row's group and,
+/// if the upsert moved the key to another `process_id`, the group it left.
+fn refresh_latest_after_upsert(
+    conn: &Connection,
+    previous_id: Option<&str>,
+    process_id: &str,
+) -> rusqlite::Result<()> {
+    refresh_process_latest(conn, process_id)?;
+    if let Some(prev) = previous_id
+        && prev != process_id
+    {
+        refresh_process_latest(conn, prev)?;
+    }
+    Ok(())
+}
+
+/// The `process_id` a definition row currently has, if the row exists.
+fn process_id_of(conn: &Connection, key: i64) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT process_id FROM process_definitions WHERE key = ?1",
+        params![key],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
 /// Upserts one deployed process version and its element metadata. Shared by
 /// the full seed ([`project_process_definitions`]) and the #2589 replay
 /// prerequisites, so both project a definition row identically.
@@ -12709,6 +12784,7 @@ fn project_process_definition(
 ) -> rusqlite::Result<()> {
     {
         let def = &deployed.definition;
+        let previous_id = process_id_of(tx, deployed.key as i64)?;
         tx.cexecute(
             "INSERT INTO process_definitions (process_id, key, version, name, xml, start_form_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
              ON CONFLICT(key) DO UPDATE SET process_id = excluded.process_id, version = excluded.version, name = excluded.name, xml = excluded.xml, start_form_id = excluded.start_form_id",
@@ -12721,6 +12797,7 @@ fn project_process_definition(
                 def.start_form_id.as_ref()
             ],
         )?;
+        refresh_latest_after_upsert(tx, previous_id.as_deref(), &def.id)?;
         tx.cexecute(
             "UPDATE process_definitions SET suspended = ?2, suspension_revision = ?3 WHERE key = ?1",
             params![
@@ -13982,10 +14059,15 @@ fn project_resource_deleted(
                  SELECT key, xml FROM process_definitions WHERE key = ?1",
                 params![key],
             )?;
+            let deleted_id = process_id_of(tx, key)?;
             tx.cexecute(
                 "DELETE FROM process_definitions WHERE key = ?1",
                 params![key],
             )?;
+            if let Some(id) = deleted_id {
+                // The previous version (if any) becomes the latest (#4236).
+                refresh_process_latest(tx, &id)?;
+            }
             tx.cexecute(
                 "DELETE FROM definition_elements WHERE process_definition_key = ?1",
                 params![key],
@@ -14544,6 +14626,7 @@ fn project_event(
             // instance). Search returns every retained version and marks the latest
             // per id with `is_latest`. `ON CONFLICT(key)` refreshes idempotently on
             // replay/re-delivery of the same ProcessDeployed event.
+            let previous_id = process_id_of(tx, *process_definition_key as i64)?;
             tx.cexecute(
                 "INSERT INTO process_definitions (process_id, key, version, name, xml, start_form_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
                  ON CONFLICT(key) DO UPDATE SET process_id = excluded.process_id, version = excluded.version, name = excluded.name, xml = excluded.xml, start_form_id = excluded.start_form_id",
@@ -14556,6 +14639,7 @@ fn project_event(
                     process.start_form_id.as_ref()
                 ],
             )?;
+            refresh_latest_after_upsert(tx, previous_id.as_deref(), &process.id)?;
             // Element metadata (type + BPMN name) keyed by (definition, element
             // id): the per-element lifecycle events carry only an element id, so
             // the element-instance read model resolves `type`/`elementName` here,
@@ -20422,6 +20506,179 @@ mod definition_xml_tests {
         store.export(&[&change(true, 0)]).unwrap();
         store.export(&[&deployed_event(42, "")]).unwrap();
         assert!(store.process_definition_by_key(42).unwrap().suspended);
+    }
+
+    /// #4236: the projected `is_latest` column equals the expression it
+    /// replaces on every row, and the search's own derivation agrees.
+    fn assert_is_latest_projected(store: &ReadStore) -> Vec<(u64, bool)> {
+        let conn = store.conn.lock().unwrap();
+        let drift: i64 = conn
+            .query_row(
+                &format!(
+                    "SELECT COUNT(*) FROM process_definitions \
+                     WHERE is_latest IS NOT {}",
+                    super::PROCESS_LATEST_EXPR
+                ),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(drift, 0, "is_latest drifted from MAX(version) per id");
+        let mut rows: Vec<(u64, bool)> = conn
+            .prepare("SELECT key, is_latest FROM process_definitions ORDER BY key")
+            .unwrap()
+            .query_map([], |r| {
+                Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? != 0))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        drop(conn);
+        let mut derived: Vec<(u64, bool)> = store
+            .process_definitions()
+            .iter()
+            .map(|d| (d.key, d.is_latest))
+            .collect();
+        derived.sort();
+        rows.sort();
+        assert_eq!(rows, derived);
+        rows
+    }
+
+    fn deleted_process(key: u64) -> Event {
+        Event::ResourceDeleted {
+            resource_key: key,
+            kind: nanobpmn_engine_core::DeletedResourceKind::Process,
+            delete_history: false,
+        }
+    }
+
+    #[test]
+    fn is_latest_column_follows_deploy_redelivery_and_deletion() {
+        let store = ReadStore::open(None).unwrap();
+        let events = [
+            deployed_event_versioned("p", 10, 1, ""),
+            deployed_event_versioned("p", 11, 2, ""),
+            deployed_event_versioned("q", 20, 1, ""),
+        ];
+        store.export(&events.iter().collect::<Vec<_>>()).unwrap();
+        assert_eq!(
+            assert_is_latest_projected(&store),
+            vec![(10, false), (11, true), (20, true)]
+        );
+        // The same events applied twice (replay overlap, re-delivery).
+        store.export(&events.iter().collect::<Vec<_>>()).unwrap();
+        store.export(&[&events[0]]).unwrap();
+        assert_eq!(
+            assert_is_latest_projected(&store),
+            vec![(10, false), (11, true), (20, true)]
+        );
+        // A new version supersedes the latest.
+        store
+            .export(&[&deployed_event_versioned("p", 12, 3, "")])
+            .unwrap();
+        assert_eq!(
+            assert_is_latest_projected(&store),
+            vec![(10, false), (11, false), (12, true), (20, true)]
+        );
+        // Deleting the latest: the previous version becomes latest.
+        store.export(&[&deleted_process(12)]).unwrap();
+        assert_eq!(
+            assert_is_latest_projected(&store),
+            vec![(10, false), (11, true), (20, true)]
+        );
+        // Deleting a superseded version leaves the latest alone; the same
+        // deletion applied twice is a no-op.
+        store.export(&[&deleted_process(10)]).unwrap();
+        store.export(&[&deleted_process(10)]).unwrap();
+        assert_eq!(
+            assert_is_latest_projected(&store),
+            vec![(11, true), (20, true)]
+        );
+        store.export(&[&deleted_process(11)]).unwrap();
+        assert_eq!(assert_is_latest_projected(&store), vec![(20, true)]);
+    }
+
+    #[test]
+    fn is_latest_column_follows_rebuild_and_archive_restore() {
+        use nanobpmn_engine_core::{DeployedProcess, State};
+        let mk = |id: &str, key: u64, version: i32| {
+            let def: ProcessDefinition = ProcessBuilder::new(id)
+                .start_event("s")
+                .end_event("e")
+                .connect("s", "e")
+                .build()
+                .unwrap();
+            DeployedProcess {
+                key,
+                version,
+                deployment_key: 0,
+                definition: def,
+            }
+        };
+        let mut state = State::default();
+        for d in [mk("p", 10, 1), mk("p", 11, 2), mk("q", 20, 1)] {
+            state.process_versions.insert(d.key, d);
+        }
+        // Rebuild from the engine snapshot, twice (idempotent).
+        let store = ReadStore::open(None).unwrap();
+        store.seed_from_engine_state(&state).unwrap();
+        store.seed_from_engine_state(&state).unwrap();
+        assert_eq!(
+            assert_is_latest_projected(&store),
+            vec![(10, false), (11, true), (20, true)]
+        );
+        // A version restored from the deletion archive above the live latest
+        // becomes latest until its deletion replays.
+        state
+            .deleted_resource_archive
+            .processes
+            .insert(12, mk("p", 12, 3));
+        store.restore_definition_prerequisites(&state).unwrap();
+        assert_eq!(
+            assert_is_latest_projected(&store),
+            vec![(10, false), (11, false), (12, true), (20, true)]
+        );
+        store.export(&[&deleted_process(12)]).unwrap();
+        assert_eq!(
+            assert_is_latest_projected(&store),
+            vec![(10, false), (11, true), (20, true)]
+        );
+    }
+
+    /// #4236: upgrading a v53 store backfills `is_latest` on every row.
+    #[test]
+    fn v54_upgrade_backfills_process_definition_is_latest() {
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export(&[
+                &deployed_event_versioned("p", 10, 1, ""),
+                &deployed_event_versioned("p", 11, 2, ""),
+                &deployed_event_versioned("q", 20, 1, ""),
+            ])
+            .unwrap();
+        {
+            let conn = store.conn.lock().unwrap();
+            // Legacy (v53) shape: no column.
+            conn.execute_batch(
+                "DROP INDEX IF EXISTS qx_process_definitions_is_latest; \
+                 DROP INDEX IF EXISTS qx_process_definitions_is_latest_process_id; \
+                 DROP INDEX IF EXISTS qx_process_definitions_is_latest_version; \
+                 DROP INDEX IF EXISTS qx_process_definitions_is_latest_suspended; \
+                 ALTER TABLE process_definitions DROP COLUMN is_latest",
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE meta SET v = ?1 WHERE k = 'schema_version'",
+                rusqlite::params![super::PROCESS_DEFINITION_IS_LATEST_SCHEMA_VERSION - 1],
+            )
+            .unwrap();
+            ReadStore::ensure_schema_on(&conn).unwrap();
+        }
+        assert_eq!(
+            assert_is_latest_projected(&store),
+            vec![(10, false), (11, true), (20, true)]
+        );
     }
 
     #[test]
