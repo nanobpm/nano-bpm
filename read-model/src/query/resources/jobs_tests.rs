@@ -918,3 +918,60 @@ fn pushed_range_filters_do_not_scale_with_history() {
         "steps grow with the history outside the range"
     );
 }
+
+/// A broad time range (matching nearly every row) combined with a selective
+/// equality filter must not be planned through the range index: the range's
+/// selectivity hint must not override the equality index (#3983). Its VM
+/// cost stays bounded by the equality filter's few rows, not the history.
+#[test]
+fn broad_range_with_selective_equality_does_not_scale_with_history() {
+    let steps = |history: i64| {
+        let store = ReadStore::open(None).unwrap();
+        store
+            .with_read_conn(|c| {
+                for i in 0..history + 5 {
+                    // Five jobs of instance 7 / type `rare`; the rest are
+                    // other instances, all inside the broad range.
+                    let target = i >= history;
+                    c.execute(
+                        "INSERT INTO jobs (key, instance_key, element_instance_key, element_id, \
+                         job_type, state, retries, process_definition_id, \
+                         process_definition_key, created_at_ms, last_update_ms, end_ms, \
+                         deadline_ms) \
+                         VALUES (?1, ?2, 1, 'e', ?3, 4, 0, 'p', '1', ?4, ?4, ?4, ?4)",
+                        rusqlite::params![
+                            i + 1,
+                            if target { 7 } else { 100 + i },
+                            if target { "rare" } else { "common" },
+                            1_000 + i,
+                        ],
+                    )?;
+                }
+                let mut out = Vec::new();
+                for (field, value) in [
+                    ("processInstanceKey", Value::Int(7)),
+                    ("type", Value::Text("rare".into())),
+                ] {
+                    for range in ["creationTime", "lastUpdateTime", "endTime", "deadline"] {
+                        let spec = QuerySpec {
+                            predicates: vec![
+                                Predicate::new(range, Op::Gte, vec![Value::Int(0)]),
+                                Predicate::new(field, Op::Eq, vec![value.clone()]),
+                            ],
+                            limit: 50,
+                            ..Default::default()
+                        };
+                        out.push(vm_steps(c, &spec));
+                    }
+                }
+                Ok(out)
+            })
+            .unwrap()
+    };
+    let small = steps(100);
+    let large = steps(5_000);
+    assert_eq!(
+        small, large,
+        "a broad range overrides the selective equality index"
+    );
+}

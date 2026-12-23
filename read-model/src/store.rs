@@ -18226,7 +18226,8 @@ pub(crate) mod writability_tests {
         {
             let conn = rusqlite::Connection::open(&path).unwrap();
             conn.execute_batch(
-                "ALTER TABLE jobs DROP COLUMN last_event_identity_ms;
+                "DROP INDEX IF EXISTS qx_jobs_last_update;
+                 ALTER TABLE jobs DROP COLUMN last_event_identity_ms;
                  ALTER TABLE jobs DROP COLUMN last_update_ms;
                  UPDATE meta SET v = 11 WHERE k = 'schema_version';",
             )
