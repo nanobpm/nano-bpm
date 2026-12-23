@@ -361,22 +361,45 @@ pub fn compile(
                 Some(f) => {
                     check_cursor_value(f, &cur.sort_value)?;
                     let s = &operand(f.column);
+                    // A key sort orders by `({s} < 0), {s}`, so its ordering
+                    // indexes lead with the sign term: the tie arm states the
+                    // (constant) sign too, so it seeks through the equality
+                    // prefix instead of filtering a scope row by row (#3884).
+                    let tie = match (f.ty, &cur.sort_value) {
+                        (ColumnType::Key, Value::Int(v)) => {
+                            format!("({s} < 0) = {} AND {s} = ?", i32::from(*v < 0))
+                        }
+                        _ => format!("{s} = ?"),
+                    };
                     let mut arms: Vec<(String, Vec<Value>, Option<String>)> = key_arms
                         .into_iter()
                         .map(|a| {
                             (
-                                format!("{s} = ? AND {a}"),
+                                format!("{tie} AND {a}"),
                                 vec![cur.sort_value.clone()],
                                 Some(key_only.clone()),
                             )
                         })
                         .collect();
                     match (f.ty, &cur.sort_value) {
-                        (ColumnType::Key, Value::Int(v)) => arms.extend(
-                            unsigned_beyond_arms(s, *v, !ascending)
-                                .into_iter()
-                                .map(|a| (a, Vec::new(), None)),
-                        ),
+                        (ColumnType::Key, Value::Int(v)) => {
+                            // Each beyond arm fixes the sort value's unsigned
+                            // half, so it orders without the (constant) sign
+                            // term: SQLite cannot prove it constant through
+                            // the alias and would sort the whole arm range
+                            // before `LIMIT` (#3884 review).
+                            let key_order = if rowid_key {
+                                format!("{KEY_ALIAS} {key_dir}")
+                            } else {
+                                format!("({KEY_ALIAS} < 0) {key_dir}, {KEY_ALIAS} {key_dir}")
+                            };
+                            let beyond_order = format!(" ORDER BY {SORT_ALIAS} {dir}, {key_order}");
+                            arms.extend(
+                                unsigned_beyond_arms(s, *v, !ascending)
+                                    .into_iter()
+                                    .map(|a| (a, Vec::new(), Some(beyond_order.clone()))),
+                            )
+                        }
                         _ => {
                             arms.push((format!("{s} {cmp} ?"), vec![cur.sort_value.clone()], None))
                         }
