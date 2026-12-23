@@ -3440,10 +3440,12 @@ fn scope_teardown_stages_survive_a_real_rolling_upgrade() {
     c.start(lagging, Bin::New);
     c.env.retain(|(k, _)| *k != "RUST_LOG");
     wait_ready(&c, lagging);
-    // Caught up before its log is read: new traffic on every partition, then
-    // its log matches its peers' up to the committed floor.
+    // Caught up before its log is read. Its Raft log is not compared here: an
+    // install purges the whole log through the snapshot, so when the snapshot
+    // already covers the new traffic the member holds no entry to compare. The
+    // engine state below is compared instead, and the logs again in step 5.
     keys.extend(create_on_every_partition(&c, lagging, "demo"));
-    assert_restarted_matches_prefix(&c, lagging);
+    wait_caught_up(&c, lagging);
     let installed = installed_snapshot_indices(&c.log_of_boot(lagging, c.last_boot(lagging)));
     let floor = behind.iter().copied().min().unwrap_or(-1);
     assert!(
