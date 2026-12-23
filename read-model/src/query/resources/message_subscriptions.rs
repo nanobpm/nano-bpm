@@ -554,11 +554,26 @@ impl CorrelationOrder {
     /// [`order_terms`] (`n` terms bind `n (n + 1) / 2`). A caller adds them
     /// (and the `LIMIT`) to its filter's values before choosing the walk.
     pub fn seek_params(self) -> usize {
+        if self.index_served() {
+            // The signed-range walk binds one bound (or group) value.
+            return 1;
+        }
         let width = |o: Self| if o.column().1 { 2usize } else { 1 };
         let n = width(self)
             .saturating_add(width(Self::MessageKey))
             .saturating_add(width(Self::SubscriptionKey));
         n.saturating_mul(n.saturating_add(1)) / 2
+    }
+
+    /// Whether an existing history index serves this order (#4126): the
+    /// primary key `(message_key, subscription_key)` leads with
+    /// `message_key`, and `idx_correlated_message_subscriptions_instance`
+    /// indexes `instance_key`. These orders walk by
+    /// [`correlations_in_order`]'s signed-range reads (no full scan, no sort
+    /// of the history); every other order is index-free and walks only when
+    /// a keyed filter bounds the candidates (the caller decides).
+    pub fn index_served(self) -> bool {
+        matches!(self, Self::MessageKey | Self::InstanceKey)
     }
 
     /// The stored value of this column in `row`.
@@ -653,6 +668,17 @@ pub fn correlations_in_order(
             reason: "ordered correlation reads push every predicate into SQL",
         });
     }
+    if order.index_served() {
+        return walk_index_served(
+            conn,
+            predicates,
+            where_,
+            order,
+            (descending, backwards),
+            from,
+            limit,
+        );
+    }
     let terms = order_terms(order, descending, backwards, from);
     let mut clauses = where_.clauses;
     let mut params = where_.params;
@@ -702,6 +728,185 @@ pub fn correlations_in_order(
         map_correlated_message_subscription,
     )?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// The signed half of the key column an index-served walk reads, in walk
+/// order: unsigned ascending is the non-negative range, then the negative
+/// one (high-partition keys); descending is the reverse.
+fn signed_ranges(ascending: bool) -> [bool; 2] {
+    // `true` = the negative range.
+    if ascending {
+        [false, true]
+    } else {
+        [true, false]
+    }
+}
+
+/// The SQL of one index-served range read (#4126): the rows of `column`'s
+/// `negative` (or non-negative) half matching `clauses`, strictly past a
+/// bound value when `bounded`, in signed `column` order (which is unsigned
+/// order within one half), at most `LIMIT ?` rows. Each half is one index
+/// range, so the read never scans or sorts the history; rows sharing a
+/// `column` value are regrouped and tie-sorted by the caller.
+pub(crate) fn index_range_sql(
+    clauses: &[String],
+    column: &str,
+    negative: bool,
+    bounded: bool,
+    ascending: bool,
+) -> String {
+    let mut all: Vec<String> = clauses.to_vec();
+    all.push(format!("{column} {} 0", if negative { "<" } else { ">=" }));
+    if bounded {
+        all.push(format!("{column} {} ?", if ascending { ">" } else { "<" }));
+    }
+    format!(
+        "SELECT {CORRELATED_MESSAGE_SUBSCRIPTION_COLS} FROM {HIST} WHERE {} ORDER BY {column} {} LIMIT ?",
+        all.join(" AND "),
+        if ascending { "ASC" } else { "DESC" }
+    )
+}
+
+/// The SQL of one index-served group read: every row matching `clauses`
+/// whose `column` equals the bound value (an index equality seek).
+pub(crate) fn index_group_sql(clauses: &[String], column: &str) -> String {
+    let mut all: Vec<String> = clauses.to_vec();
+    all.push(format!("{column} = ?"));
+    format!(
+        "SELECT {CORRELATED_MESSAGE_SUBSCRIPTION_COLS} FROM {HIST} WHERE {}",
+        all.join(" AND ")
+    )
+}
+
+/// The walk order of two rows: `order`'s key unsigned (reversed when the
+/// walk runs against the sort), then `(message_key, subscription_key)`
+/// unsigned (reversed for a backwards walk), as [`order_terms`] orders it.
+fn walk_cmp(
+    order: CorrelationOrder,
+    (descending, backwards): (bool, bool),
+    a: &CorrelatedMessageSubscriptionRow,
+    b: &CorrelatedMessageSubscriptionRow,
+) -> std::cmp::Ordering {
+    let key = |r: &CorrelatedMessageSubscriptionRow| match order {
+        CorrelationOrder::InstanceKey => r.instance_key,
+        _ => r.message_key,
+    };
+    let primary = key(a).cmp(&key(b));
+    let primary = if descending == backwards {
+        primary
+    } else {
+        primary.reverse()
+    };
+    let tie = (a.message_key, a.subscription_key).cmp(&(b.message_key, b.subscription_key));
+    primary.then(if backwards { tie.reverse() } else { tie })
+}
+
+/// [`correlations_in_order`] for an [`CorrelationOrder::index_served`]
+/// order: reads the key's two signed halves one after the other (each an
+/// index range, so the sign term no index holds is never sorted), regroups
+/// the rows sharing a key value (an index equality seek completes a group a
+/// `LIMIT` split) and tie-sorts each group in memory.
+fn walk_index_served(
+    conn: &Connection,
+    predicates: &[Predicate],
+    where_: crate::query::compiler::WhereClauses,
+    order: CorrelationOrder,
+    dirs: (bool, bool),
+    from: Option<&CorrelatedMessageSubscriptionRow>,
+    limit: usize,
+) -> Result<Vec<CorrelatedMessageSubscriptionRow>, ReadModelError> {
+    let (descending, backwards) = dirs;
+    let ascending = descending == backwards;
+    let (column, _) = order.column();
+    if where_.params.len().saturating_add(2) > MAX_CANDIDATE_PARAMS {
+        return Err(ReadModelError::InvalidValue {
+            field: predicates
+                .iter()
+                .max_by_key(|p| p.values.len())
+                .map(|p| p.field.clone())
+                .unwrap_or_default(),
+            reason: TOO_MANY_VALUES,
+        });
+    }
+    let key_of = |r: &CorrelatedMessageSubscriptionRow| -> i64 {
+        match order {
+            CorrelationOrder::InstanceKey => r.instance_key as i64,
+            _ => r.message_key as i64,
+        }
+    };
+    let group = |value: i64| -> Result<Vec<CorrelatedMessageSubscriptionRow>, ReadModelError> {
+        let mut params = where_.params.clone();
+        params.push(Value::Int(value));
+        let mut stmt = conn.prepare_cached(&index_group_sql(&where_.clauses, column))?;
+        let rows = stmt.query_map(
+            rusqlite::params_from_iter(params.iter()),
+            map_correlated_message_subscription,
+        )?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    };
+    let cmp = |a: &CorrelatedMessageSubscriptionRow, b: &CorrelatedMessageSubscriptionRow| {
+        walk_cmp(order, dirs, a, b)
+    };
+    let mut out: Vec<CorrelatedMessageSubscriptionRow> = Vec::new();
+    let mut bound = None;
+    if let Some(from) = from {
+        // The rest of the start row's own group, then strictly past it.
+        let mut rows = group(key_of(from))?;
+        rows.retain(|r| cmp(r, from) == std::cmp::Ordering::Greater);
+        rows.sort_by(cmp);
+        out.extend(rows);
+        bound = Some(key_of(from));
+    }
+    for negative in signed_ranges(ascending) {
+        // A start position in the later half skips the earlier one; past
+        // the start position's half, a range is read from its first row.
+        let range_bound = match bound {
+            Some(b) if (b < 0) == negative => Some(b),
+            Some(b) if signed_ranges(ascending)[0] == (b < 0) => None,
+            Some(_) => continue,
+            None => None,
+        };
+        let mut range_bound = range_bound;
+        while out.len() < limit {
+            let n = limit.saturating_sub(out.len()).saturating_add(1);
+            let mut params = where_.params.clone();
+            if let Some(b) = range_bound {
+                params.push(Value::Int(b));
+            }
+            params.push(Value::Int(i64::try_from(n).unwrap_or(i64::MAX)));
+            let sql = index_range_sql(
+                &where_.clauses,
+                column,
+                negative,
+                range_bound.is_some(),
+                ascending,
+            );
+            let mut stmt = conn.prepare_cached(&sql)?;
+            let mut rows = stmt
+                .query_map(
+                    rusqlite::params_from_iter(params.iter()),
+                    map_correlated_message_subscription,
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let full = rows.len() == n;
+            let Some(last) = rows.last().map(key_of) else {
+                break;
+            };
+            if full {
+                // `LIMIT` may have split the last group: read it whole.
+                rows.retain(|r| key_of(r) != last);
+                rows.extend(group(last)?);
+            }
+            rows.sort_by(cmp);
+            out.extend(rows);
+            range_bound = Some(last);
+            if !full {
+                break;
+            }
+        }
+    }
+    out.truncate(limit);
+    Ok(out)
 }
 
 /// The correlation `(message_key, subscription_key)` on this shard, by

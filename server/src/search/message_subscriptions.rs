@@ -98,6 +98,13 @@ impl Pushed {
         }
     }
 
+    /// Whether an indexed key pins the correlation candidates (#4126): the
+    /// primary key's leading `messageKey` or the indexed
+    /// `processInstanceKey`, so any order sorts only those keyed rows.
+    fn keyed_bound(&self) -> bool {
+        self.message_key.is_some() || self.process_instance_key.is_some()
+    }
+
     /// Total candidate values pinned across every field (an upper bound on
     /// the `?` parameters the predicates bind, before the `LIMIT`).
     fn value_count(&self) -> usize {
@@ -937,16 +944,16 @@ impl ServerImpl {
         let pushed = Pushed::correlated(filter);
         // A sort the history can be walked in (#4126) reads only the page's
         // candidates; any other sort (a joined attribute, several keys) keeps
-        // the bounded in-memory reference path.
+        // the bounded in-memory reference path. The walk is taken only where
+        // it never sorts the whole history: an order an existing index
+        // serves, or any native order under a keyed filter that bounds the
+        // candidates. Every other unfiltered order keeps the bounded path
+        // (and its 400 above the candidate budget).
         // The walk's cursor seek binds extra parameters: a filter list that
         // leaves no room for them keeps the reference path, which accepts it.
-        let read = match correlated_walk_order(&sort).filter(|(order, _)| {
-            pushed
-                .value_count()
-                .saturating_add(order.seek_params())
-                .saturating_add(1)
-                <= layer::MAX_CANDIDATE_PARAMS
-        }) {
+        let read = match correlated_walk_order(&sort)
+            .filter(|(order, _)| walk_admitted(*order, &pushed))
+        {
             Some(walk_order) => self.correlated_page_walked(
                 filter,
                 &pushed,
@@ -1125,6 +1132,20 @@ fn correlated_walk_order(sort: &[query::SortKey]) -> Option<(layer::CorrelationO
         [k] => layer::CorrelationOrder::from_field(&k.field).map(|o| (o, k.descending)),
         _ => None,
     }
+}
+
+/// Whether a correlated search filtered by `pushed` walks the history in
+/// `order` (#4126) rather than taking the bounded reference path: only when
+/// the walk never sorts the whole history (an index-served order, or a
+/// keyed filter bounding the candidates) and its cursor seek still fits the
+/// parameter bound.
+fn walk_admitted(order: layer::CorrelationOrder, pushed: &Pushed) -> bool {
+    (order.index_served() || pushed.keyed_bound())
+        && pushed
+            .value_count()
+            .saturating_add(order.seek_params())
+            .saturating_add(1)
+            <= layer::MAX_CANDIDATE_PARAMS
 }
 
 /// Rows read by the first ordered chunk of a walked correlated search; each
@@ -1623,6 +1644,43 @@ mod tests {
     /// in-memory page, cursors and total for every walkable sort, filters
     /// with and without residual parts, forward / offset / backward pages,
     /// high-partition keys and rows whose instance is not projected.
+    /// #4126 review: an unfiltered search walks only the orders an index
+    /// serves (the default `messageKey` and `processInstanceKey`); every
+    /// other order keeps the bounded reference path unless a keyed filter
+    /// (`messageKey` / `processInstanceKey`) bounds the candidates.
+    #[test]
+    fn only_index_served_or_keyed_walks_are_admitted() {
+        let unfiltered = Pushed::default();
+        let keyed = |json: serde_json::Value| {
+            Pushed::correlated(Some(&serde_json::from_value(json).unwrap()))
+        };
+        let by_instance = keyed(serde_json::json!({"processInstanceKey": "7"}));
+        let by_message = keyed(serde_json::json!({"messageKey": "7"}));
+        let by_name = keyed(serde_json::json!({"messageName": "m"}));
+        for field in [
+            "messageKey",
+            "subscriptionKey",
+            "processInstanceKey",
+            "elementInstanceKey",
+            "elementId",
+            "messageName",
+            "correlationKey",
+            "correlationTime",
+            "partitionId",
+        ] {
+            let order = layer::CorrelationOrder::from_field(field).unwrap();
+            let served = matches!(field, "messageKey" | "processInstanceKey");
+            assert_eq!(walk_admitted(order, &unfiltered), served, "{field}");
+            assert_eq!(walk_admitted(order, &by_name), served, "{field}");
+            assert!(walk_admitted(order, &by_instance), "{field}");
+            assert!(walk_admitted(order, &by_message), "{field}");
+        }
+        assert_eq!(
+            correlated_walk_order(&[]),
+            Some((layer::CorrelationOrder::MessageKey, false))
+        );
+    }
+
     #[tokio::test]
     async fn walked_correlated_pages_equal_the_in_memory_reference() {
         let server = ServerImpl::default();

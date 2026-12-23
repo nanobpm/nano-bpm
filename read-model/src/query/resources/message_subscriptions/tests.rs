@@ -635,6 +635,19 @@ fn ordered_correlation_walks_match_the_reference_sort() {
              correlation_time_ms, partition_id) VALUES (?1, ?1, ?1, ?1, 'el1', 'msg1', 'ck1', 7, 2)",
             [high],
         )?;
+        // Groups that share an index-served key: a negative and positive
+        // subscription key under one message key (unsigned tie order within
+        // a group), and an instance group wider than a chunk (a `LIMIT`
+        // splits it).
+        let ins = "INSERT INTO correlated_message_subscriptions (message_key, subscription_key, \
+             instance_key, element_instance_key, element_id, message_name, correlation_key, \
+             correlation_time_ms, partition_id) VALUES (?1, ?2, ?3, 1, 'el1', 'msg1', 'ck1', 7, 2)";
+        for sub in [1i64, 2] {
+            c.execute(ins, [high, sub, 9])?;
+        }
+        for i in 0..9i64 {
+            c.execute(ins, [9000 + i, 9000 + i, 42])?;
+        }
         let orders = [
             CorrelationOrder::MessageKey,
             CorrelationOrder::SubscriptionKey,
@@ -773,6 +786,61 @@ fn seek_params_is_exactly_what_a_cursor_walk_binds() {
                 "{field}: {} values overflow",
                 room + 1
             );
+        }
+        Ok(())
+    });
+}
+
+/// #4126 review: every read of an index-served walk (the default
+/// `messageKey` order and `processInstanceKey`) is an index range or
+/// equality seek, in both signed halves, bounded or not, in both
+/// directions: never a full scan of the history, never a temp B-tree sort.
+#[test]
+fn index_served_walks_neither_scan_nor_sort_the_history() {
+    with_seeded(|c| {
+        for order in [CorrelationOrder::MessageKey, CorrelationOrder::InstanceKey] {
+            assert!(order.index_served());
+            let (column, _) = order.column();
+            let mut plans = Vec::new();
+            for negative in [false, true] {
+                for bounded in [false, true] {
+                    for ascending in [false, true] {
+                        let sql = index_range_sql(&[], column, negative, bounded, ascending);
+                        let mut params = Vec::new();
+                        if bounded {
+                            params.push(Value::Int(5));
+                        }
+                        params.push(Value::Int(10));
+                        plans.push((sql.clone(), crate::query::explain(c, &sql, &params)?));
+                    }
+                }
+            }
+            let sql = index_group_sql(&[], column);
+            plans.push((
+                sql.clone(),
+                crate::query::explain(c, &sql, &[Value::Int(5)])?,
+            ));
+            for (sql, plan) in plans {
+                assert!(
+                    crate::query::testing::plan_is_page_bounded(&plan),
+                    "{order:?}: {sql}: {plan:?}"
+                );
+                assert!(
+                    plan.iter().any(|l| l.contains("SEARCH")),
+                    "{order:?}: {sql}: {plan:?}"
+                );
+            }
+        }
+        for order in [
+            CorrelationOrder::SubscriptionKey,
+            CorrelationOrder::ElementInstanceKey,
+            CorrelationOrder::ElementId,
+            CorrelationOrder::MessageName,
+            CorrelationOrder::CorrelationKey,
+            CorrelationOrder::CorrelationTime,
+            CorrelationOrder::PartitionId,
+        ] {
+            assert!(!order.index_served(), "{order:?}");
         }
         Ok(())
     });
