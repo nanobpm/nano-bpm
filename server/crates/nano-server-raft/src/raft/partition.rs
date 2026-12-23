@@ -119,7 +119,7 @@ impl RaftPartition {
         )
         .await?;
         // Config validation is fallible too, so it also runs after the gate.
-        let config = Arc::new(raft_config(partition_id).validate()?);
+        let config = Arc::new(raft_config().validate()?);
         let state_machine = Arc::new(PartitionStateMachine::new(
             engine,
             partition_id,
@@ -146,6 +146,7 @@ impl RaftPartition {
             outbound_open.clone(),
         );
         let raft = openraft::Raft::new(node_id, config, network, log_store, state_machine).await?;
+        spawn_snapshot_cadence(&raft, snapshot_logs_for_partition(partition_id));
 
         let mut members = BTreeMap::new();
         members.insert(node_id, BasicNode::new(addr));
@@ -204,7 +205,7 @@ impl RaftPartition {
         )
         .await?;
         // Config validation is fallible too, so it also runs after the gate.
-        let config = Arc::new(raft_config(partition_id).validate()?);
+        let config = Arc::new(raft_config().validate()?);
         let log_store = crate::raft_logstore::RaftLogStore::open(&log_dir)?;
         refuse_unreplicable_retained_log(&log_store)?;
         let log_bytes = log_store.bytes_handle();
@@ -237,6 +238,7 @@ impl RaftPartition {
             outbound_open.clone(),
         );
         let raft = openraft::Raft::new(node_id, config, network, log_store, state_machine).await?;
+        spawn_snapshot_cadence(&raft, snapshot_logs_for_partition(partition_id));
 
         // A fresh log needs the one-shot membership bootstrap; a recovered log
         // already carries it, so initializing again would be an error.
@@ -404,7 +406,7 @@ impl RaftPartition {
             BootGate::RecoveryOnly => true,
         };
         // Config validation is fallible too, so it also runs after the gate.
-        let config = Arc::new(raft_config(partition_id).validate()?);
+        let config = Arc::new(raft_config().validate()?);
         let state_machine = Arc::new(PartitionStateMachine::new(
             engine,
             partition_id,
@@ -465,12 +467,14 @@ impl RaftPartition {
                 let log_bytes = log_store.bytes_handle();
                 let raft =
                     openraft::Raft::new(node_id, config, network, log_store, state_machine).await?;
+                spawn_snapshot_cadence(&raft, snapshot_logs_for_partition(partition_id));
                 (raft, log_bytes)
             }
             None => {
                 let log_store = MemLogStore::default();
                 let raft =
                     openraft::Raft::new(node_id, config, network, log_store, state_machine).await?;
+                spawn_snapshot_cadence(&raft, snapshot_logs_for_partition(partition_id));
                 (raft, Arc::new(AtomicI64::new(0)))
             }
         };
