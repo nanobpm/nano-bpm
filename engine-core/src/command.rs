@@ -1711,13 +1711,17 @@ impl UserTaskChangeset {
 
 impl Command {
     /// Clears the sequence-flow ids (#3241) of every process definition this
-    /// command carries: a deployment's definitions, or the
-    /// [`crate::Event::ProcessDeployed`] records of an install. The replication
-    /// leader calls it while any member predates the field (#4128), so the
-    /// entry decodes to the same definition on every replica and on replay.
-    /// A record fragment is opaque JSON and is left alone; it is cut from a
-    /// record that was journaled from an already-stripped deployment.
-    /// Returns whether any id was present.
+    /// command newly deploys. The replication leader calls it while any
+    /// member predates the field (#4128), so the entry decodes to the same
+    /// definition on every replica and on replay.
+    ///
+    /// An install ([`Command::InstallDeployment`]) is deliberately left alone:
+    /// it copies a definition partition 0 already committed, whose ids record
+    /// that deployment's own decision. Stripping the copy when the gate
+    /// happens to be closed (an unreachable member) would give other
+    /// partitions an id-less version of a definition partition 0 holds with
+    /// ids. A copy of a deployment made while an old member was present
+    /// carries no ids already. Returns whether any id was present.
     pub fn strip_sequence_flow_ids(&mut self) -> bool {
         let mut had = false;
         match self {
@@ -1730,11 +1734,6 @@ impl Command {
             Command::DeployBundle(bundle) => {
                 for process in &mut bundle.processes {
                     had |= process.strip_sequence_flow_ids();
-                }
-            }
-            Command::InstallDeployment { events, .. } => {
-                for event in events {
-                    had |= event.strip_sequence_flow_ids();
                 }
             }
             _ => {}

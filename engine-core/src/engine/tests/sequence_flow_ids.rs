@@ -102,6 +102,10 @@ fn redeploying_same_xml_over_legacy_definition_is_duplicate() {
     strip_flow_ids(&mut legacy);
     assert!(eq(&legacy, &parsed));
     assert!(eq(&parsed, &parsed));
+    // A submission the leader stripped (an older or unreachable member,
+    // #4128) over a definition deployed with ids is the same model too, so
+    // an unchanged redeploy during an outage creates no id-less version.
+    assert!(eq(&parsed, &legacy));
     // A recorded id that differs is a genuine change.
     let mut renamed = parsed.clone();
     for el in renamed.elements.values_mut() {

@@ -880,11 +880,13 @@ fn next_version_above(latest: Option<i32>, deleted: impl Iterator<Item = i32>) -
 }
 
 /// Definition equality for the idempotent-redeploy check, tolerating a
-/// definition persisted before sequence-flow ids were recorded (#3241): where
-/// the EXISTING flow carries no id (`None`, the serde default for a legacy
-/// journal/snapshot), the submitted flow's id is ignored. Every other field —
-/// and any id the existing definition does carry — must still match, so a
-/// genuine model change is never masked.
+/// missing sequence-flow id on EITHER side: an existing definition persisted
+/// before ids were recorded (#3241, `None` is the serde default for a legacy
+/// journal/snapshot), or a submission the replication leader stripped while
+/// a member was older or unreachable (#4128) over a definition deployed with
+/// ids. Where either flow has no id, the ids are ignored. Every other field,
+/// and two ids that are both present, must still match, so a genuine model
+/// change is never masked.
 pub(super) fn definitions_equal_modulo_legacy_flow_ids(
     existing: &crate::model::ProcessDefinition,
     submitted: &crate::model::ProcessDefinition,
@@ -898,8 +900,8 @@ pub(super) fn definitions_equal_modulo_legacy_flow_ids(
             return false;
         };
         for (i, flow) in el.outgoing.iter_mut().enumerate() {
-            if old.outgoing.get(i).is_some_and(|f| f.id.is_none()) {
-                flow.id = None;
+            if old.outgoing.get(i).is_none_or(|f| f.id.is_none()) || flow.id.is_none() {
+                flow.id = old.outgoing.get(i).and_then(|f| f.id.clone());
             }
         }
     }
@@ -908,8 +910,8 @@ pub(super) fn definitions_equal_modulo_legacy_flow_ids(
             return false;
         };
         for (j, flow) in def.inner_flows.iter_mut().enumerate() {
-            if old.inner_flows.get(j).is_some_and(|f| f.id.is_none()) {
-                flow.id = None;
+            if old.inner_flows.get(j).is_none_or(|f| f.id.is_none()) || flow.id.is_none() {
+                flow.id = old.inner_flows.get(j).and_then(|f| f.id.clone());
             }
         }
     }

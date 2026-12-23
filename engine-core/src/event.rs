@@ -3360,25 +3360,6 @@ impl Event {
         }
     }
 
-    /// Clears the sequence-flow ids (#3241, #4128) of the process definition
-    /// this record carries: a `ProcessDeployed`, or a staged install batch
-    /// holding one (at any nesting). The record-level half of
-    /// [`crate::Command::strip_sequence_flow_ids`]. Returns whether any id was
-    /// present.
-    pub fn strip_sequence_flow_ids(&mut self) -> bool {
-        match self {
-            Event::ProcessDeployed { process, .. } => process.strip_sequence_flow_ids(),
-            Event::DeploymentInstallStaged { records, .. } => {
-                let mut had = false;
-                for record in records {
-                    had |= record.strip_sequence_flow_ids();
-                }
-                had
-            }
-            _ => false,
-        }
-    }
-
     /// Whether this record carries a process definition with an inline-FEEL
     /// script-task ad-hoc tool (#2906): a `ProcessDeployed` whose definition
     /// has one, or a staged install batch holding such a record (at any

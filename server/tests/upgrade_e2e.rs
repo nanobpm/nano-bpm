@@ -1821,6 +1821,38 @@ fn deploy_and_run(c: &Cluster, via: usize, id: &str) {
     }
 }
 
+/// Asserts whether the replicated definition of `process` carries its
+/// sequence-flow id (`flow_id`) in `member`'s Raft log, on every partition
+/// that holds it: the deployment on partition 0 and every install copy
+/// distributed to the others. At least one carrier must exist, so the check
+/// never passes vacuously.
+fn assert_replicated_flow_ids(c: &Cluster, member: usize, process: &str, expected: bool) {
+    let name = format!("\"{process}\"");
+    let mut carriers = 0;
+    for p in 0..PARTITIONS {
+        for item in raft_items(&c.members[member].data, p) {
+            // A definition-carrying item (a deploy or an install copy) names
+            // the process and lists its `elements`; a create names only the id.
+            if !item.payload.contains(&name) || !item.payload.contains("\"elements\"") {
+                continue;
+            }
+            carriers += 1;
+            assert_eq!(
+                item.payload.contains("\"flow_id\""),
+                expected,
+                "node {member} partition {p} entry {} for {process}: expected the \
+                 replicated definition {} sequence-flow ids",
+                item.index,
+                if expected { "to carry" } else { "to omit" }
+            );
+        }
+    }
+    assert!(
+        carriers > 0,
+        "node {member} holds no replicated definition of {process} in its Raft log"
+    );
+}
+
 #[test]
 #[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
 fn sequence_flow_ids_agree_across_a_real_rolling_upgrade() {
@@ -1853,6 +1885,7 @@ fn sequence_flow_ids_agree_across_a_real_rolling_upgrade() {
     let mut deployed = Vec::new();
     deploy_and_run(&c, 0, "all_old");
     deployed.push("all_old");
+    assert_replicated_flow_ids(&c, 0, "all_old", old_writes_ids);
     c.assert_no_divergence("on the all-old cluster");
 
     // One member upgraded: an old leader deploys and runs, the new
@@ -1864,6 +1897,7 @@ fn sequence_flow_ids_agree_across_a_real_rolling_upgrade() {
     ensure_partition0_led_by(&mut c, Bin::Old);
     deploy_and_run(&c, 0, "old_leader");
     deployed.push("old_leader");
+    assert_replicated_flow_ids(&c, 0, "old_leader", old_writes_ids);
     c.assert_no_divergence("with an old leader and a new follower");
 
     // Two members upgraded: a new leader deploys and runs, the old follower
@@ -1875,6 +1909,7 @@ fn sequence_flow_ids_agree_across_a_real_rolling_upgrade() {
     ensure_partition0_led_by(&mut c, Bin::New);
     deploy_and_run(&c, 2, "new_leader");
     deployed.push("new_leader");
+    assert_replicated_flow_ids(&c, 0, "new_leader", old_writes_ids);
     c.assert_no_divergence("with a new leader and an old follower");
 
     // Every member upgraded: a restart replays every retained entry, old
@@ -1885,6 +1920,7 @@ fn sequence_flow_ids_agree_across_a_real_rolling_upgrade() {
     wait_all_partitions_led(&c);
     deploy_and_run(&c, 1, "all_new");
     deployed.push("all_new");
+    assert_replicated_flow_ids(&c, 0, "all_new", true);
     c.assert_no_divergence("on the all-new cluster");
     for id in 0..NODES {
         kill_and_await_reelection(&mut c, id);

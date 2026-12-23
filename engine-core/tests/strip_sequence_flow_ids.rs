@@ -93,7 +93,7 @@ fn a_parsed_definition_carries_the_flow_id_until_stripped() {
 }
 
 #[test]
-fn every_definition_carrier_is_stripped() {
+fn every_deployment_carrier_is_stripped() {
     let bundle = DeploymentBundle {
         processes: vec![parsed()],
         decisions: Vec::new(),
@@ -115,11 +115,6 @@ fn every_definition_carrier_is_stripped() {
     let carriers = [
         Command::DeployResources(vec![parsed(), parsed()]),
         Command::DeployBundle(bundle),
-        Command::InstallDeployment {
-            events: vec![deployed, staged],
-            stage: Default::default(),
-            fragment: None,
-        },
     ];
     for mut command in carriers {
         assert!(json(&command).contains("flow_id"));
@@ -128,4 +123,17 @@ fn every_definition_carrier_is_stripped() {
     }
     let mut other = Command::create_instance("p");
     assert!(!other.strip_sequence_flow_ids());
+    // An install copies a definition partition 0 already committed: it keeps
+    // that deployment's ids even when the gate is closed (an unreachable
+    // member), or other partitions would hold an id-less copy of a version
+    // partition 0 holds with ids (#4128 review).
+    let mut install = Command::InstallDeployment {
+        events: vec![deployed, staged],
+        stage: Default::default(),
+        fragment: None,
+    };
+    let before = json(&install);
+    assert!(before.contains("flow_id"));
+    assert!(!install.strip_sequence_flow_ids());
+    assert_eq!(json(&install), before);
 }
