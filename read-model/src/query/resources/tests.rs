@@ -237,3 +237,165 @@ pub(super) fn reopen_without_indexes(tag: &str, names: &[&str]) -> (ReadStore, s
         .unwrap();
     (store, dir)
 }
+
+/// The generic cost-scaling guard (#3982) over one family: every
+/// single-field filter and sort shape of its resources is flat in
+/// non-matching history or on its `cost_gaps` allow-list (and every listed
+/// shape still needs its entry), and the count of non-flat two-field
+/// combinations matches its `pair_cost_ratchet` exactly.
+fn family_costs_are_flat_or_listed(name: &str) {
+    use crate::query::cost_scaling::{HISTORY, cost_shapes, measure, pair_shapes};
+    let family = FAMILIES.iter().find(|f| f.name == name).unwrap();
+    let store = ReadStore::open(None).unwrap();
+    let mut failures = Vec::new();
+    store
+        .with_read_conn(|c| {
+            for r in family.resources {
+                let listed = |id: &str| {
+                    family
+                        .cost_gaps
+                        .iter()
+                        .any(|g| g.resource == r.name && g.shape == id)
+                };
+                let shapes = cost_shapes(r);
+                for s in &shapes {
+                    let v = measure(c, r, s, HISTORY).unwrap_or_else(|e| panic!("{} {}: {e}", r.name, s.id()));
+                    match (v.is_flat(), listed(&s.id())) {
+                        (false, false) => failures.push(format!(
+                            "{} `{}` is not flat in history ({v:?}): fix it, or list it in COST_GAPS with a reason and an issue",
+                            r.name,
+                            s.id()
+                        )),
+                        (true, true) => failures.push(format!(
+                            "{} `{}` is flat now ({v:?}): drop its COST_GAPS entry",
+                            r.name,
+                            s.id()
+                        )),
+                        _ => {}
+                    }
+                }
+                let mut grows = 0usize;
+                for s in pair_shapes(r) {
+                    let v = measure(c, r, &s, HISTORY).unwrap_or_else(|e| panic!("{} {}: {e}", r.name, s.id()));
+                    if !v.is_flat() {
+                        grows += 1;
+                    }
+                }
+                let want = family
+                    .pair_cost_ratchet
+                    .iter()
+                    .find(|(n, _, _)| *n == r.name)
+                    .map_or(0, |(_, n, _)| *n);
+                if grows != want {
+                    failures.push(format!(
+                        "{}: {grows} two-field combinations grow, PAIR_COST_RATCHET says {want}",
+                        r.name
+                    ));
+                }
+                for g in family.cost_gaps.iter().filter(|g| g.resource == r.name) {
+                    if !shapes.iter().any(|s| s.id() == g.shape) {
+                        failures.push(format!("{}: COST_GAPS names unknown shape `{}`", r.name, g.shape));
+                    }
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    for g in family.cost_gaps {
+        assert!(
+            family.resources.iter().any(|r| r.name == g.resource),
+            "COST_GAPS names resource {} outside family {name}",
+            g.resource
+        );
+        assert!(
+            g.issue.starts_with("https://github.com/") && !g.reason.is_empty(),
+            "{} `{}` needs a reason and an issue URL",
+            g.resource,
+            g.shape
+        );
+    }
+    for (n, _, _) in family.pair_cost_ratchet {
+        assert!(
+            family.resources.iter().any(|r| r.name == *n),
+            "PAIR_COST_RATCHET names resource {n} outside family {name}"
+        );
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// One test per family, so they run in parallel; the list is pinned to
+/// [`FAMILIES`] so a new family cannot be left unguarded.
+macro_rules! cost_guard_tests {
+    ($($test:ident => $family:literal),* $(,)?) => {
+        $(
+            #[test]
+            fn $test() {
+                family_costs_are_flat_or_listed($family);
+            }
+        )*
+
+        #[test]
+        fn every_family_has_a_cost_guard_test() {
+            let guarded = [$($family),*];
+            let all: Vec<&str> = FAMILIES.iter().map(|f| f.name).collect();
+            assert_eq!(guarded.to_vec(), all);
+        }
+    };
+}
+
+cost_guard_tests! {
+    cost_guard_jobs => "jobs",
+    cost_guard_message_subscriptions => "message_subscriptions",
+    cost_guard_decisions => "decisions",
+    cost_guard_process => "process",
+    cost_guard_element_instances => "element_instances",
+    cost_guard_remaining => "remaining",
+    cost_guard_agent_wait => "agent_wait",
+}
+
+/// Red first (#3982): the guard fails on the pre-#3978 jobs `state` filter.
+/// Before #3978 the open-jobs partial indexes did not exist, so `state IN
+/// (CREATED, ACTIVATED)` walked the whole covering key-order index
+/// (`SCAN jobs USING COVERING INDEX qx_jobs_key_order`). The old
+/// index-only plan check passed that plan; the cost guard and the tightened
+/// `plan_scans` both reject it.
+#[test]
+fn cost_guard_catches_the_pre_3978_jobs_state_filter() {
+    use crate::query::cost_scaling::{CostShape, HISTORY, measure};
+    use crate::query::testing::{explain_spec, plan_scans};
+    use crate::query::{Op, PageDirection, Predicate, QuerySpec, Value};
+    let shape = CostShape::Filter {
+        field: "state",
+        op: Op::In,
+    };
+    let store = ReadStore::open(None).unwrap();
+    store
+        .with_read_conn(|c| {
+            assert!(measure(c, &jobs::JOBS, &shape, HISTORY).unwrap().is_flat());
+            // Back to the pre-#3978 (and pre-#3880) index set.
+            for i in jobs::INDEXES.iter().filter(|i| i.where_clause.is_some()) {
+                c.execute_batch(&format!("DROP INDEX main.\"{}\"", i.name))?;
+            }
+            let v = measure(c, &jobs::JOBS, &shape, HISTORY).unwrap();
+            assert!(!v.is_flat(), "{v:?}");
+            let spec = QuerySpec {
+                predicates: vec![Predicate::new(
+                    "state",
+                    Op::In,
+                    jobs::OPEN_STATES.iter().map(|s| Value::Int(*s)).collect(),
+                )],
+                direction: PageDirection::After,
+                limit: 50,
+                ..QuerySpec::default()
+            };
+            let plan = explain_spec(c, &jobs::JOBS, &spec)?;
+            assert!(
+                plan.iter()
+                    .any(|l| l.trim() == "SCAN jobs USING COVERING INDEX qx_jobs_key_order"),
+                "{plan:?}"
+            );
+            assert!(plan_scans(&plan, "jobs"), "{plan:?}");
+            Ok(())
+        })
+        .unwrap();
+}

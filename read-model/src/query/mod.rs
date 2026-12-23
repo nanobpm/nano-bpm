@@ -15,6 +15,7 @@
 
 pub mod compiler;
 pub mod conn;
+pub mod cost_scaling;
 pub mod error;
 pub mod field;
 pub mod read;

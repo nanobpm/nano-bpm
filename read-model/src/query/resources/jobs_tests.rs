@@ -8,7 +8,8 @@ use rusqlite::Connection;
 use super::*;
 use crate::ReadStore;
 use crate::query::testing::{
-    differential_walk, explain_spec, plan_scans, plan_uses_index, spec_matches,
+    differential_walk, explain_spec, plan_is_page_bounded, plan_scans, plan_uses_index,
+    spec_matches,
 };
 use crate::query::{PageDirection, Predicate, QuerySpec, Sort, Value, compile};
 
@@ -213,7 +214,23 @@ fn every_declared_filter_uses_an_index() {
                         limit: 50,
                     };
                     let plan = explain_spec(c, &JOBS, &spec)?;
-                    assert!(!plan_scans(&plan, "jobs"), "{} {op:?}: {plan:?}", f.name);
+                    // A full index walk is a scan (#3982), unless the index is
+                    // partial: its predicate is the filter (open jobs only).
+                    let partial_walk = INDEXES
+                        .iter()
+                        .filter(|i| i.where_clause.is_some())
+                        .any(|i| plan_uses_index(&plan, i.name));
+                    // Known gap: a mixed open/closed `state IN` implies no
+                    // guard and walks the key order (tracked in
+                    // https://github.com/nanobpm/nano-bpm/issues/4190).
+                    let mixed_state = f.name == "state"
+                        && op == Op::In
+                        && plan_uses_index(&plan, "qx_jobs_key_order");
+                    assert!(
+                        !plan_scans(&plan, "jobs") || partial_walk || mixed_state,
+                        "{} {op:?}: {plan:?}",
+                        f.name
+                    );
                     let served = INDEXES
                         .iter()
                         .map(|i| i.name)
@@ -260,7 +277,9 @@ fn every_sortable_field_is_index_ordered() {
                         };
                         let plan = explain_spec(c, &JOBS, &spec)?;
                         let what = format!("{} desc={descending} {direction:?}", f.name);
-                        assert!(!plan_scans(&plan, "jobs"), "{what}: {plan:?}");
+                        // An unfiltered sort walks its ordering index and stops at
+                        // `LIMIT`: page-bounded, so a full-walk scan is expected.
+                        assert!(plan_is_page_bounded(&plan), "{what}: {plan:?}");
                         assert!(
                             !plan.iter().any(|l| l.contains("TEMP B-TREE")),
                             "{what} sorts in a temp B-tree: {plan:?}"

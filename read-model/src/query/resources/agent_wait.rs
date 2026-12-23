@@ -267,6 +267,18 @@ pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[(
     "https://github.com/nanobpm/nano-bpm/issues/3993",
 )];
 
+/// This family's entries of the cost-scaling allow-list (#3982); see
+/// [`Family::cost_gaps`](super::Family::cost_gaps).
+pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[];
+
+/// This family's entries of the two-field cost ratchet (#3982); see
+/// [`Family::pair_cost_ratchet`](super::Family::pair_cost_ratchet).
+pub const PAIR_COST_RATCHET: &[(&str, usize, &str)] = &[(
+    "agent_instances",
+    21,
+    "https://github.com/nanobpm/nano-bpm/issues/4182",
+)];
+
 #[cfg(test)]
 mod tests {
     //! Agent-instance declarations against the real `agent_instances` schema:
@@ -278,7 +290,9 @@ mod tests {
 
     use super::{AGENT_INSTANCES, INDEXES};
     use crate::ReadStore;
-    use crate::query::testing::{differential_walk, explain_spec, plan_scans, spec_matches};
+    use crate::query::testing::{
+        differential_walk, explain_spec, plan_is_page_bounded, plan_scans, spec_matches,
+    };
     use crate::query::{Op, Predicate, QuerySpec, Sort, Value};
 
     #[derive(Clone, Debug)]
@@ -501,10 +515,16 @@ mod tests {
             let plan = store
                 .with_read_conn(|c| explain_spec(c, &AGENT_INSTANCES, &spec))
                 .unwrap();
-            assert!(
-                !plan_scans(&plan, "agent_instances"),
-                "{spec:?} scans agent_instances: {plan:?}"
-            );
+            // A filter must seek (#3982: a full index walk is a scan); an
+            // unfiltered sort walks its ordering index up to `LIMIT`.
+            if spec.predicates.is_empty() {
+                assert!(plan_is_page_bounded(&plan), "{spec:?}: {plan:?}");
+            } else {
+                assert!(
+                    !plan_scans(&plan, "agent_instances"),
+                    "{spec:?} scans agent_instances: {plan:?}"
+                );
+            }
             assert!(
                 plan.iter().any(|l| l.contains("agent_instances USING ")),
                 "{spec:?} reads no declared index: {plan:?}"

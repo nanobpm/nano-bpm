@@ -265,7 +265,7 @@ fn select_page_in_batches<T>(
 
 /// The `WHERE` of a read that must select exactly what `predicates` select:
 /// a predicate the SQL cannot express fails closed instead of widening it.
-fn exact_where(
+pub(crate) fn exact_where(
     resource: &ResourceDecl,
     predicates: &[Predicate],
 ) -> Result<(String, Vec<Value>), ReadModelError> {

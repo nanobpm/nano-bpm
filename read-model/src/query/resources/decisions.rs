@@ -565,6 +565,182 @@ pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[
     ),
 ];
 
+/// This family's entries of the cost-scaling allow-list (#3982); see
+/// [`Family::cost_gaps`](super::Family::cost_gaps).
+pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_definitions",
+        shape: "filter decisionDefinitionKey Neq",
+        reason: "only one row of a unique column can fail `!=`: the match set is the table",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_definitions",
+        shape: "filter decisionDefinitionKey NotIn",
+        reason: "only one row of a unique column can fail `!=`: the match set is the table",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_definitions",
+        shape: "filter decisionDefinitionId Neq",
+        reason: "only one row of a unique column can fail `!=`: the match set is the table",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_definitions",
+        shape: "filter decisionDefinitionId NotIn",
+        reason: "only one row of a unique column can fail `!=`: the match set is the table",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_definitions",
+        shape: "filter name Neq",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_definitions",
+        shape: "filter name NotIn",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_definitions",
+        shape: "filter version Neq",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_definitions",
+        shape: "filter version NotIn",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_definitions",
+        shape: "filter decisionRequirementsKey Neq",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_definitions",
+        shape: "filter decisionRequirementsKey NotIn",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_definitions",
+        shape: "filter decisionRequirementsId Neq",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_definitions",
+        shape: "filter decisionRequirementsId NotIn",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_definitions",
+        shape: "filter decisionRequirementsName Neq",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_definitions",
+        shape: "filter decisionRequirementsName NotIn",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_definitions",
+        shape: "filter decisionRequirementsVersion Neq",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_definitions",
+        shape: "filter decisionRequirementsVersion NotIn",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_requirements",
+        shape: "filter decisionRequirementsKey Neq",
+        reason: "only one row of a unique column can fail `!=`: the match set is the table",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_requirements",
+        shape: "filter decisionRequirementsKey NotIn",
+        reason: "only one row of a unique column can fail `!=`: the match set is the table",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_requirements",
+        shape: "filter decisionRequirementsId Neq",
+        reason: "only one row of a unique column can fail `!=`: the match set is the table",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_requirements",
+        shape: "filter decisionRequirementsId NotIn",
+        reason: "only one row of a unique column can fail `!=`: the match set is the table",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_requirements",
+        shape: "filter decisionRequirementsName Neq",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_requirements",
+        shape: "filter decisionRequirementsName NotIn",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_requirements",
+        shape: "filter version Neq",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_requirements",
+        shape: "filter version NotIn",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_requirements",
+        shape: "filter resourceName Neq",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_requirements",
+        shape: "filter resourceName NotIn",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+];
+
+/// This family's entries of the two-field cost ratchet (#3982); see
+/// [`Family::pair_cost_ratchet`](super::Family::pair_cost_ratchet).
+pub const PAIR_COST_RATCHET: &[(&str, usize, &str)] = &[
+    (
+        "decision_definitions",
+        19,
+        "https://github.com/nanobpm/nano-bpm/issues/4182",
+    ),
+    (
+        "decision_requirements",
+        3,
+        "https://github.com/nanobpm/nano-bpm/issues/4182",
+    ),
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;

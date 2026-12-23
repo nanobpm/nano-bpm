@@ -1,0 +1,662 @@
+//! The generic cost-scaling guard (#3982): a declared filter or sort must
+//! cost the same however much non-matching history the table holds.
+//!
+//! An `EXPLAIN QUERY PLAN` test proves only that a search reads through an
+//! index, not that the index is selective: a filter that walks a whole
+//! covering index passes it, yet costs O(history) (#3978: the jobs `state`
+//! filter walked `qx_jobs_key_order`). This guard measures cost instead. For
+//! every [`CostShape`] of a [`ResourceDecl`] (each declared filter field ×
+//! pushed operator, and each sortable field in both directions) it seeds a
+//! fresh store with a fixed matching set plus `n` non-matching rows, runs the
+//! compiled phase-1 query (both page directions) and the count query to
+//! completion, and reads SQLite's [`StatementStatus::VmStep`]. Comparing `n`
+//! with `4n` is deterministic: no wall clock is involved.
+//!
+//! The fixture is derived from the declarations and the table's own schema
+//! (`pragma_table_info`), never written per family: the target column takes
+//! the shape's matching / non-matching values, every other `NOT NULL`
+//! column without a default a distinct per-row value.
+
+use rusqlite::{Connection, StatementStatus};
+
+use super::ReadModelError;
+use super::compiler::{PageDirection, Predicate, QuerySpec, ROWID, Sort, compile};
+use super::field::{ColumnType, FieldDecl, Op, ResourceDecl, Value};
+use super::read::exact_where;
+
+/// Rows every filter shape matches (the fixed matching set).
+pub const MATCHING: usize = 20;
+
+/// Page size the guard reads (smaller than [`MATCHING`], so a page stops at
+/// its `LIMIT` when the shape is index-ordered).
+pub const PAGE: usize = 10;
+
+/// Allowed growth from `n` to `4n` non-matching rows, in percent.
+pub const MAX_GROWTH_PERCENT: u64 = 10;
+
+/// One measured shape of a resource.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CostShape {
+    /// A single predicate `field op value`, default key order.
+    Filter { field: &'static str, op: Op },
+    /// Two `$eq` predicates, default key order: the matching set carries
+    /// both values, every non-matching row exactly one of them (the
+    /// adversarial history for an index on only one of the two fields).
+    Pair { a: &'static str, b: &'static str },
+    /// No filter, sorted by `field`.
+    Sort {
+        field: &'static str,
+        descending: bool,
+    },
+}
+
+impl CostShape {
+    /// The stable id an allow-list entry names: `filter <field> <Op>` or
+    /// `sort <field> asc|desc`.
+    pub fn id(&self) -> String {
+        match self {
+            Self::Filter { field, op } => format!("filter {field} {op:?}"),
+            Self::Pair { a, b } => format!("filter {a} Eq + {b} Eq"),
+            Self::Sort { field, descending } => {
+                format!("sort {field} {}", if *descending { "desc" } else { "asc" })
+            }
+        }
+    }
+}
+
+/// Every single-field cost shape of `resource`: each field × each operator
+/// it pushes, then each sortable field ascending and descending.
+pub fn cost_shapes(resource: &ResourceDecl) -> Vec<CostShape> {
+    let mut out = Vec::new();
+    for f in resource.fields {
+        for op in f.ops {
+            out.push(CostShape::Filter {
+                field: f.name,
+                op: *op,
+            });
+        }
+    }
+    for f in resource.fields.iter().filter(|f| f.sortable) {
+        for descending in [false, true] {
+            out.push(CostShape::Sort {
+                field: f.name,
+                descending,
+            });
+        }
+    }
+    out
+}
+
+/// Every two-field `$eq` combination of `resource` (fields that push `$eq`).
+pub fn pair_shapes(resource: &ResourceDecl) -> Vec<CostShape> {
+    let eq: Vec<&'static str> = resource
+        .fields
+        .iter()
+        .filter(|f| f.ops.contains(&Op::Eq))
+        .map(|f| f.name)
+        .collect();
+    let mut out = Vec::new();
+    for (i, a) in eq.iter().enumerate() {
+        for b in &eq[i + 1..] {
+            out.push(CostShape::Pair { a, b });
+        }
+    }
+    out
+}
+
+/// The outcome of measuring one shape.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CostVerdict {
+    /// Cost at `n` and `4n` non-matching rows stays within
+    /// [`MAX_GROWTH_PERCENT`].
+    Flat { small: u64, large: u64 },
+    /// Cost grows with non-matching history.
+    Grows { small: u64, large: u64 },
+    /// The generic fixture cannot express the shape (the field reads an
+    /// expression that is not a single table column, or the operator cannot
+    /// leave `n` rows non-matching on this column).
+    Unseedable(String),
+}
+
+impl CostVerdict {
+    pub fn is_flat(&self) -> bool {
+        matches!(self, Self::Flat { .. })
+    }
+}
+
+/// One allow-listed single-field shape (see `Family::cost_gaps`).
+#[derive(Clone, Copy, Debug)]
+pub struct CostGap {
+    pub resource: &'static str,
+    /// The [`CostShape::id`].
+    pub shape: &'static str,
+    pub reason: &'static str,
+    /// URL of the issue tracking the fix.
+    pub issue: &'static str,
+}
+
+/// Non-matching rows of the small fixture (the large one holds four times
+/// as many).
+pub const HISTORY: usize = 250;
+
+/// Why a shape could not be measured.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CostError {
+    /// The generic fixture cannot express the shape (see
+    /// [`CostVerdict::Unseedable`]).
+    Unseedable(String),
+    /// Seeding or running the queries failed: a defect, never allow-listed.
+    Failed(String),
+}
+
+impl From<CostError> for String {
+    fn from(e: CostError) -> Self {
+        match e {
+            CostError::Unseedable(s) | CostError::Failed(s) => s,
+        }
+    }
+}
+
+fn failed(e: impl std::fmt::Display) -> CostError {
+    CostError::Failed(e.to_string())
+}
+
+/// One column of the resource table.
+#[derive(Clone, Debug)]
+struct Column {
+    name: String,
+    integer: bool,
+    not_null: bool,
+    has_default: bool,
+    /// The key, or the sole column of a UNIQUE index.
+    unique: bool,
+}
+
+fn table_columns(conn: &Connection, table: &str) -> Result<Vec<Column>, ReadModelError> {
+    let mut stmt =
+        conn.prepare("SELECT name, type, \"notnull\", dflt_value FROM pragma_table_info(?1)")?;
+    let rows = stmt.query_map([table], |r| {
+        let ty: String = r.get(1)?;
+        Ok(Column {
+            name: r.get(0)?,
+            integer: ty.to_ascii_uppercase().contains("INT"),
+            not_null: r.get::<_, i64>(2)? != 0,
+            has_default: r.get::<_, Option<String>>(3)?.is_some(),
+            unique: false,
+        })
+    })?;
+    let mut cols: Vec<Column> = rows.collect::<Result<_, _>>()?;
+    let mut uq = conn.prepare(
+        "SELECT ii.name FROM pragma_index_list(?1) il, pragma_index_info(il.name) ii \
+         WHERE il.\"unique\" = 1 GROUP BY il.name HAVING COUNT(*) = 1",
+    )?;
+    let unique: Vec<String> = uq
+        .query_map([table], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    for c in &mut cols {
+        c.unique = unique.contains(&c.name);
+    }
+    Ok(cols)
+}
+
+/// Whether a UNIQUE index of `table` covers only columns `a` and `b` (so
+/// the pair of values identifies at most one row).
+fn unique_together(
+    conn: &Connection,
+    table: &str,
+    a: &str,
+    b: &str,
+) -> Result<bool, ReadModelError> {
+    let mut stmt = conn.prepare(
+        "SELECT COUNT(*) = SUM(ii.name IN (?2, ?3)) FROM pragma_index_list(?1) il, \
+         pragma_index_info(il.name) ii WHERE il.\"unique\" = 1 GROUP BY il.name",
+    )?;
+    let rows = stmt.query_map([table, a, b], |r| r.get::<_, bool>(0))?;
+    for r in rows {
+        if r? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The table column a field's declared column reads: the column itself, or
+/// the one table column an expression (`MAX(created_at_ms, 0)`) mentions
+/// monotonically. `None` when it reads no column or several.
+fn target_column<'a>(field: &FieldDecl, columns: &'a [Column]) -> Option<&'a Column> {
+    if let Some(c) = columns.iter().find(|c| c.name == field.column) {
+        return Some(c);
+    }
+    let tokens: Vec<&str> = field
+        .column
+        .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+        .filter(|t| !t.is_empty())
+        .collect();
+    let mut hits = columns.iter().filter(|c| tokens.contains(&c.name.as_str()));
+    let one = hits.next()?;
+    // Only a clamp (`MAX(col, 0)`) is known to preserve the column's order
+    // and equality on the non-negative values the fixture writes.
+    let clamp = field.column.trim().to_ascii_uppercase()
+        == format!("MAX({}, 0)", one.name.to_ascii_uppercase());
+    (hits.next().is_none() && clamp).then_some(one)
+}
+
+/// The value the fixture writes into the target column of row `i`.
+#[derive(Clone, Debug)]
+enum Cell {
+    Null,
+    Int(i64),
+    Text(String),
+}
+
+impl Cell {
+    fn value(&self) -> Value {
+        match self {
+            Self::Null => Value::Null,
+            Self::Int(i) => Value::Int(*i),
+            Self::Text(s) => Value::Text(s.clone()),
+        }
+    }
+}
+
+/// A seeded fixture: the target cells of the matching and the non-matching
+/// rows, and the predicate (if any) that selects exactly the matching ones.
+struct Plan {
+    matching: Vec<Cell>,
+    non_matching: Vec<Cell>,
+    predicate: Option<Predicate>,
+}
+
+/// A fixture over one or more target columns: per row, one cell per target.
+struct Fixture {
+    targets: Vec<Column>,
+    rows: Vec<Vec<Cell>>,
+    predicates: Vec<Predicate>,
+}
+
+/// The `$eq` codes of a field the guards partition (#3978): the first
+/// guard's first code (matching) and the second guard's (history).
+fn guard_codes(resource: &ResourceDecl, field: &str) -> Option<(i64, i64)> {
+    let guarded: Vec<&super::field::LiteralGuard> = resource
+        .guards
+        .iter()
+        .filter(|g| g.field == field)
+        .collect();
+    match guarded[..] {
+        [first, second, ..] => Some((*first.values.first()?, *second.values.first()?)),
+        _ => None,
+    }
+}
+
+/// The fixture of a [`CostShape::Pair`].
+#[allow(clippy::too_many_arguments, reason = "one fixture's inputs")]
+fn pair_fixture(
+    resource: &ResourceDecl,
+    joint_unique: bool,
+    a: &FieldDecl,
+    b: &FieldDecl,
+    ta: Column,
+    tb: Column,
+    n: usize,
+) -> Result<Fixture, CostError> {
+    if ta.name == tb.name {
+        return Err(CostError::Unseedable(
+            "both fields read the same column".into(),
+        ));
+    }
+    // (matching cell, non-matching cell of row i) for one field.
+    let side = |f: &FieldDecl, t: &Column| -> (Cell, Box<dyn Fn(usize) -> Cell>) {
+        if let Some((m, x)) = guard_codes(resource, f.name) {
+            return (Cell::Int(m), Box::new(move |_| Cell::Int(x)));
+        }
+        let ty = f.ty;
+        if t.unique || joint_unique {
+            (band(ty, false, 0), Box::new(move |i| band(ty, true, i)))
+        } else {
+            (band(ty, false, 0), Box::new(move |_| band(ty, true, 0)))
+        }
+    };
+    let (ma, xa) = side(a, &ta);
+    let (mb, xb) = side(b, &tb);
+    let matching = if ta.unique || tb.unique || joint_unique {
+        1
+    } else {
+        MATCHING
+    };
+    let mut rows: Vec<Vec<Cell>> = (0..matching)
+        .map(|_| vec![ma.clone(), mb.clone()])
+        .collect();
+    for i in 0..n {
+        // A unique column can never repeat the matching value.
+        let keep_a = i % 2 == 0 && !ta.unique || tb.unique;
+        rows.push(if keep_a {
+            vec![ma.clone(), xb(i)]
+        } else {
+            vec![xa(i), mb.clone()]
+        });
+    }
+    let predicates = vec![
+        Predicate::new(a.name, Op::Eq, vec![ma.value()]),
+        Predicate::new(b.name, Op::Eq, vec![mb.value()]),
+    ];
+    Ok(Fixture {
+        targets: vec![ta, tb],
+        rows,
+        predicates,
+    })
+}
+
+/// Value of the "low" (`lo = true`) or "high" band at position `i`. Integer
+/// bands are disjoint and ordered (low < high); text bands are `m…` (high)
+/// and `a…` (low), so `m*` matches only the high band.
+fn band(ty: ColumnType, lo: bool, i: usize) -> Cell {
+    let i = i64::try_from(i).unwrap_or(i64::MAX);
+    match (ty, lo) {
+        (ColumnType::Text, true) => Cell::Text(format!("a{i:08}")),
+        (ColumnType::Text, false) => Cell::Text(format!("m{i:08}")),
+        (_, true) => Cell::Int(1 + i),
+        (_, false) => Cell::Int(1_000_000_000 + i),
+    }
+}
+
+fn shape_plan(
+    resource: &ResourceDecl,
+    shape: &CostShape,
+    target: &Column,
+    n: usize,
+) -> Result<Plan, CostError> {
+    let (field, op) = match *shape {
+        CostShape::Pair { .. } => return Err(failed("a pair has its own fixture")),
+        CostShape::Sort { .. } => {
+            // Every row is a candidate; the page must stop at its LIMIT.
+            return Ok(Plan {
+                matching: Vec::new(),
+                non_matching: (0..n)
+                    .map(|i| band(sort_ty(resource, shape), i % 2 == 0, i))
+                    .collect(),
+                predicate: None,
+            });
+        }
+        CostShape::Filter { field, op } => (field, op),
+    };
+    let f = resource
+        .field(field)
+        .ok_or_else(|| failed("undeclared field"))?;
+    let unique = target.unique;
+    let ty = f.ty;
+    // A field with literal guards (#3978) is only ever filtered on the
+    // stored codes the guards partition: match the first guard's first
+    // code against the second guard's history (open jobs among completed).
+    if let Some((m, x)) = guard_codes(resource, f.name)
+        && matches!(op, Op::Eq | Op::In | Op::Neq | Op::NotIn)
+    {
+        // `=`/`IN` name the matching code, `!=`/`NOT IN` the history's.
+        let pick = if matches!(op, Op::Eq | Op::In) { m } else { x };
+        return Ok(Plan {
+            matching: (0..MATCHING).map(|_| Cell::Int(m)).collect(),
+            non_matching: (0..n).map(|_| Cell::Int(x)).collect(),
+            predicate: Some(Predicate::new(field, op, vec![Value::Int(pick)])),
+        });
+    }
+    let same = |lo: bool, k: usize| -> Vec<Cell> {
+        if unique {
+            (0..k).map(|i| band(ty, lo, i)).collect()
+        } else {
+            (0..k).map(|_| band(ty, lo, 0)).collect()
+        }
+    };
+    let hi = |i| band(ty, false, i).value();
+    let lo = |i| band(ty, true, i).value();
+    let (matching, non_matching, values) = match op {
+        Op::Eq if unique => (same(false, 1), same(true, n), vec![hi(0)]),
+        Op::In if unique => (same(false, 2), same(true, n), vec![hi(0), hi(1)]),
+        Op::Eq => (same(false, MATCHING), same(true, n), vec![hi(0)]),
+        // A second value no row carries, so the IN list is a real list.
+        Op::In => (
+            same(false, MATCHING),
+            same(true, n),
+            vec![hi(0), hi(MATCHING + 1)],
+        ),
+        Op::Neq | Op::NotIn if unique => {
+            return Err(CostError::Unseedable(
+                "only one row of a unique column can fail `!=`".into(),
+            ));
+        }
+        Op::Neq => (same(false, MATCHING), same(true, n), vec![lo(0)]),
+        Op::NotIn => (same(false, MATCHING), same(true, n), vec![lo(0)]),
+        // Low band below the threshold, high band above it.
+        Op::Gt | Op::Gte => {
+            let m: Vec<Cell> = (0..MATCHING).map(|i| band(ty, false, i)).collect();
+            let nm: Vec<Cell> = (0..n).map(|i| band(ty, true, i)).collect();
+            (m, nm, vec![hi(0)])
+        }
+        Op::Lt | Op::Lte => {
+            let m: Vec<Cell> = (0..MATCHING).map(|i| band(ty, true, i)).collect();
+            let nm: Vec<Cell> = (0..n).map(|i| band(ty, false, i)).collect();
+            (m, nm, vec![hi(0)])
+        }
+        Op::Like => (
+            (0..MATCHING).map(|i| band(ty, false, i)).collect(),
+            (0..n).map(|i| band(ty, true, i)).collect(),
+            vec![Value::Text("m*".into())],
+        ),
+        Op::IsNull | Op::IsNotNull if target.not_null || unique => {
+            return Err(CostError::Unseedable("the column is NOT NULL".into()));
+        }
+        Op::IsNull => (
+            (0..MATCHING).map(|_| Cell::Null).collect(),
+            same(true, n),
+            Vec::new(),
+        ),
+        Op::IsNotNull => (
+            same(false, MATCHING),
+            (0..n).map(|_| Cell::Null).collect(),
+            Vec::new(),
+        ),
+    };
+    // `Gt`/`Lt` exclude the boundary value itself: move it past the band.
+    let values = match op {
+        Op::Gt => vec![lo(n)],
+        Op::Gte => vec![hi(0)],
+        Op::Lt => vec![hi(0)],
+        Op::Lte => vec![lo(MATCHING)],
+        _ => values,
+    };
+    Ok(Plan {
+        matching,
+        non_matching,
+        predicate: Some(Predicate::new(field, op, values)),
+    })
+}
+
+fn sort_ty(resource: &ResourceDecl, shape: &CostShape) -> ColumnType {
+    let name = match shape {
+        CostShape::Sort { field, .. } | CostShape::Filter { field, .. } => *field,
+        CostShape::Pair { a, .. } => *a,
+    };
+    resource.field(name).map_or(ColumnType::Integer, |f| f.ty)
+}
+
+/// Inserts the fixture rows: matching first, then non-matching, each with a
+/// distinct key (unless the target is the key) and a distinct value in every
+/// other `NOT NULL` column without a default.
+fn seed(
+    conn: &Connection,
+    resource: &ResourceDecl,
+    columns: &[Column],
+    fixture: &Fixture,
+) -> Result<(), CostError> {
+    let explicit: Vec<&Column> = columns
+        .iter()
+        .filter(|c| {
+            fixture.targets.iter().any(|t| t.name == c.name)
+                || (resource.key_column != ROWID && c.name == resource.key_column)
+                || (c.not_null && !c.has_default)
+        })
+        .collect();
+    let names: Vec<String> = explicit.iter().map(|c| format!("\"{}\"", c.name)).collect();
+    let marks = vec!["?"; explicit.len()].join(", ");
+    let sql = format!(
+        "INSERT INTO \"{}\" ({}) VALUES ({marks})",
+        resource.table,
+        names.join(", ")
+    );
+    let mut stmt = conn.prepare(&sql).map_err(failed)?;
+    for (i, cells) in fixture.rows.iter().enumerate() {
+        let row: Vec<Value> = explicit
+            .iter()
+            .map(|c| {
+                let at = fixture.targets.iter().position(|t| t.name == c.name);
+                if let Some(cell) = at.and_then(|k| cells.get(k)) {
+                    cell.value()
+                } else {
+                    let i = i64::try_from(i).unwrap_or(i64::MAX);
+                    // Keys well clear of the bands a key target uses.
+                    if c.integer {
+                        Value::Int(5_000_000_000 + i)
+                    } else if c.name.ends_with("_json") {
+                        Value::Text("{}".into())
+                    } else {
+                        Value::Text(format!("v{i:08}"))
+                    }
+                }
+            })
+            .collect();
+        stmt.execute(rusqlite::params_from_iter(row.iter()))
+            .map_err(|e| failed(format!("seeding {}: {e}", resource.table)))?;
+    }
+    Ok(())
+}
+
+fn run_steps(conn: &Connection, sql: &str, params: &[Value]) -> Result<u64, ReadModelError> {
+    let mut stmt = conn.prepare(sql)?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(params.iter()))?;
+    while rows.next()?.is_some() {}
+    drop(rows);
+    Ok(u64::try_from(stmt.get_status(StatementStatus::VmStep)).unwrap_or(0))
+}
+
+/// VM steps of `shape` over a store holding its matching set plus `n`
+/// non-matching rows: the first page in both directions, plus the count
+/// query for a filter. Runs inside a transaction on `conn` that it rolls
+/// back, so `conn` (an empty store with the declared indexes) is left as it
+/// was and the next shape starts from the same empty table.
+pub fn shape_cost(
+    conn: &Connection,
+    resource: &ResourceDecl,
+    shape: &CostShape,
+    n: usize,
+) -> Result<u64, CostError> {
+    let tx = conn.unchecked_transaction().map_err(failed)?;
+    let out = (|| -> Result<u64, CostError> {
+        let conn: &Connection = &tx;
+        let columns = table_columns(conn, resource.table).map_err(failed)?;
+        let target_of = |name: &str| -> Result<(&'static FieldDecl, Column), CostError> {
+            let f = resource
+                .field(name)
+                .ok_or_else(|| failed("undeclared field"))?;
+            let mut t = target_column(f, &columns)
+                .ok_or_else(|| {
+                    CostError::Unseedable(format!("`{}` is not a single table column", f.column))
+                })?
+                .clone();
+            t.unique |= t.name == resource.key_column;
+            Ok((f, t))
+        };
+        let fixture = match shape {
+            CostShape::Pair { a, b } => {
+                let (fa, ta) = target_of(a)?;
+                let (fb, tb) = target_of(b)?;
+                let joint =
+                    unique_together(conn, resource.table, &ta.name, &tb.name).map_err(failed)?;
+                pair_fixture(resource, joint, fa, fb, ta, tb, n)?
+            }
+            CostShape::Sort { field, .. } | CostShape::Filter { field, .. } => {
+                let (_, target) = target_of(field)?;
+                let plan = shape_plan(resource, shape, &target, n)?;
+                Fixture {
+                    targets: vec![target],
+                    rows: plan
+                        .matching
+                        .into_iter()
+                        .chain(plan.non_matching)
+                        .map(|c| vec![c])
+                        .collect(),
+                    predicates: plan.predicate.into_iter().collect(),
+                }
+            }
+        };
+        seed(conn, resource, &columns, &fixture)?;
+        let sort = match shape {
+            CostShape::Sort { field, descending } => Some(Sort {
+                field: (*field).into(),
+                descending: *descending,
+            }),
+            CostShape::Filter { .. } | CostShape::Pair { .. } => None,
+        };
+        let predicates = fixture.predicates;
+        let mut total = 0u64;
+        for direction in [PageDirection::After, PageDirection::Before] {
+            let spec = QuerySpec {
+                predicates: predicates.clone(),
+                sort: sort.clone(),
+                cursor: None,
+                direction,
+                limit: PAGE,
+            };
+            let q = compile(resource, &spec, None, PAGE + 1).map_err(failed)?;
+            total = total.saturating_add(run_steps(conn, &q.sql, &q.params).map_err(failed)?);
+        }
+        // A predicate with no exact SQL form (a pushed-down superset such as
+        // `$like`) has no count query: its total is decided elsewhere.
+        if !predicates.is_empty()
+            && let Ok((filter, params)) = exact_where(resource, &predicates)
+        {
+            let sql = format!("SELECT COUNT(*) FROM \"{}\"{filter}", resource.table);
+            total = total.saturating_add(run_steps(conn, &sql, &params).map_err(failed)?);
+        }
+        Ok(total)
+    })();
+    drop(tx);
+    out
+}
+
+/// Measures `shape` at `n` and `4n` non-matching rows.
+pub fn measure(
+    conn: &Connection,
+    resource: &ResourceDecl,
+    shape: &CostShape,
+    n: usize,
+) -> Result<CostVerdict, String> {
+    let small = match shape_cost(conn, resource, shape, n) {
+        Ok(s) => s,
+        Err(CostError::Unseedable(why)) => return Ok(CostVerdict::Unseedable(why)),
+        Err(CostError::Failed(e)) => return Err(e),
+    };
+    let large = shape_cost(conn, resource, shape, n.saturating_mul(4)).map_err(String::from)?;
+    let limit = small.saturating_add(small.saturating_mul(MAX_GROWTH_PERCENT) / 100);
+    Ok(if large <= limit {
+        CostVerdict::Flat { small, large }
+    } else {
+        CostVerdict::Grows { small, large }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shape_ids_are_stable() {
+        let f = CostShape::Filter {
+            field: "state",
+            op: Op::Eq,
+        };
+        assert_eq!(f.id(), "filter state Eq");
+        let s = CostShape::Sort {
+            field: "type",
+            descending: true,
+        };
+        assert_eq!(s.id(), "sort type desc");
+    }
+}

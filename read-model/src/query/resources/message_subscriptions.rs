@@ -1110,5 +1110,61 @@ pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[
     ),
 ];
 
+/// This family's entries of the cost-scaling allow-list (#3982); see
+/// [`Family::cost_gaps`](super::Family::cost_gaps).
+pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[
+    crate::query::cost_scaling::CostGap {
+        resource: "messageSubscriptions",
+        shape: "sort messageSubscriptionKey asc",
+        reason: "the sort reads every row into a temp B-tree: no index in unsigned key order",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/3995",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "messageSubscriptions",
+        shape: "sort messageSubscriptionKey desc",
+        reason: "the sort reads every row into a temp B-tree: no index in unsigned key order",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/3995",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "messageSubscriptions",
+        shape: "sort processInstanceKey asc",
+        reason: "the sort reads every row into a temp B-tree: no index in unsigned key order",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/3995",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "messageSubscriptions",
+        shape: "sort processInstanceKey desc",
+        reason: "the sort reads every row into a temp B-tree: no index in unsigned key order",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/3995",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "messageSubscriptions",
+        shape: "sort elementInstanceKey asc",
+        reason: "the sort reads every row into a temp B-tree: no index in unsigned key order",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/3995",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "messageSubscriptions",
+        shape: "sort elementInstanceKey desc",
+        reason: "the sort reads every row into a temp B-tree: no index in unsigned key order",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/3995",
+    },
+];
+
+/// This family's entries of the two-field cost ratchet (#3982); see
+/// [`Family::pair_cost_ratchet`](super::Family::pair_cost_ratchet).
+pub const PAIR_COST_RATCHET: &[(&str, usize, &str)] = &[
+    (
+        "correlatedMessageSubscriptions",
+        18,
+        "https://github.com/nanobpm/nano-bpm/issues/4182",
+    ),
+    (
+        "messageSubscriptions",
+        10,
+        "https://github.com/nanobpm/nano-bpm/issues/4182",
+    ),
+];
+
 #[cfg(test)]
 mod tests;

@@ -96,7 +96,13 @@ connection.
 - `query::testing::differential_walk` compares the layer with the in-memory reference over every
   page, forwards and backwards (results, order, `has_more`), per operator.
 - `query::testing::{explain_spec, plan_uses_index, plan_scans}` assert that each declared filter
-  is served by its index and never by a table scan.
+  is served by its index and never by a scan (a full walk of an index with no seek counts as one).
+- `query::cost_scaling` is the generic cost-scaling guard (#3982): for every declared filter field ×
+  pushed operator, every sortable field in both directions and every two-field `$eq` combination,
+  it seeds a fixed matching set plus N and 4N non-matching rows and asserts the SQLite VM steps of
+  the phase-1 page (both directions) and the count stay flat. Shapes that grow sit on each
+  family's `COST_GAPS` allow-list (reason + tracking issue) or `PAIR_COST_RATCHET` count; both are
+  ratchets that fail when a shape regresses and when one is fixed but still listed.
 - An nwf-scale CI benchmark pre-registers every search route with a latency budget.
 
 ### 8. engine-wasm parity through `source.rs`
