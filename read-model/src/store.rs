@@ -4015,6 +4015,7 @@ fn incident_kind_from(code: i64) -> IncidentKind {
 
 // --- denormalized read rows (carry everything a result projection needs) ---
 
+#[derive(Clone)]
 pub struct ProcessInstanceRow {
     pub key: Key,
     pub process_id: String,
@@ -10894,12 +10895,12 @@ fn deployed_identity(
 /// with the same mapping the snapshot seed projects (`process_definition_id`
 /// is the process id, suspension from `suspended_at`). Serves a by-key read
 /// from a Raft replica's engine while the partition's projecting owner is
-/// unreachable (#4165). `end_date_ms` is not recorded in engine state, so a
-/// terminal instance reports `now_ms`, as the seed does.
+/// unreachable (#4165). Engine state records no completion instant, so a
+/// terminal instance reports no `end_date_ms` rather than a per-request time
+/// that would change on every read and disagree with the owner's projection.
 pub fn process_instance_row_from_state(
     state: &nanobpmn_engine_core::State,
     key: Key,
-    now_ms: u64,
 ) -> Option<ProcessInstanceRow> {
     let inst = state.instances.get(&key)?;
     let (process_definition_key, version) =
@@ -10923,8 +10924,33 @@ pub fn process_instance_row_from_state(
         parent_process_instance_key: inst.parent_process_instance_key,
         parent_element_instance_key: inst.parent_element_instance_key,
         suspended_date_ms: inst.suspended_at,
-        end_date_ms: is_terminal_instance(inst.state).then(|| now_ms.max(inst.created_at)),
+        end_date_ms: None,
     })
+}
+
+/// The row of instance `key` followed by the rows of its call-activity
+/// ancestors, all read from engine `state` (#4165). A replica answering for an
+/// unreachable owner has none of the partition's rows in its read model, so the
+/// ancestor chain must come from the same engine to resolve the true
+/// `rootProcessInstanceKey`. The walk stops at a missing ancestor, a cycle, or
+/// after `state.instances.len()` steps.
+pub fn process_instance_chain_from_state(
+    state: &nanobpmn_engine_core::State,
+    key: Key,
+) -> Vec<ProcessInstanceRow> {
+    let mut rows: Vec<ProcessInstanceRow> = Vec::new();
+    let mut next = Some(key);
+    while let Some(k) = next {
+        if rows.len() > state.instances.len() || rows.iter().any(|r| r.key == k) {
+            break;
+        }
+        let Some(row) = process_instance_row_from_state(state, k) else {
+            break;
+        };
+        next = row.parent_process_instance_key;
+        rows.push(row);
+    }
+    rows
 }
 
 /// Whether a snapshot message subscription is a LIVE wait the read model
@@ -21136,6 +21162,89 @@ mod definition_xml_tests {
     /// The genuinely-HELD case is a returned-to-`Created` row whose
     /// `last_update_ms` has advanced past `created_at_ms` (non-fresh); see
     /// `replayed_activation_is_held_on_a_non_fresh_row`.
+    /// #4165 review: a replica read of a nested call-activity instance walks
+    /// its whole ancestor chain from engine state (so the root is the top-level
+    /// instance, not the immediate parent), and a terminal instance reports a
+    /// stable (absent) end date instead of the request time.
+    #[test]
+    fn replica_chain_reaches_top_level_root_and_terminal_end_date_is_stable() {
+        use nanobpmn_engine_core::{ProcessInstance, ProcessInstanceState, State};
+
+        use crate::store::{
+            RootResolver, process_instance_chain_from_state, process_instance_row_from_state,
+        };
+
+        let mk = |key: u64, parent: Option<u64>, st: ProcessInstanceState| ProcessInstance {
+            start_message_key: None,
+            key,
+            process_id: "p".to_string(),
+            process_definition_key: 0,
+            state: st,
+            terminated_epoch: 0,
+            suspended_at: None,
+            created_at: 50,
+            tags: Vec::new(),
+            business_id: None,
+            parent_process_instance_key: parent,
+            parent_element_instance_key: None,
+            active: Default::default(),
+            scopes: Default::default(),
+            variables: Default::default(),
+            join_counts: Default::default(),
+            join_flow_arrivals: Default::default(),
+            join_instances: Default::default(),
+            parked_joins: Default::default(),
+            activating: Default::default(),
+            gateway_routes: Default::default(),
+            races: Default::default(),
+            gateway_subscriptions: Default::default(),
+            gateway_triggers: Default::default(),
+            latched_activations: Default::default(),
+            incidents: Vec::new(),
+            variables_spilled: false,
+            multi_instances: Default::default(),
+            adhoc_instances: Default::default(),
+            scope_parents: Default::default(),
+            scope_variables: Default::default(),
+            esp_held_payloads: Default::default(),
+            compensable: Default::default(),
+            compensation_waits: Default::default(),
+            agent_instances: Default::default(),
+            agent_history: Default::default(),
+            migrations: Vec::new(),
+            last_root_completed: None,
+        };
+        let mut state = State::default();
+        state
+            .instances
+            .insert(1, mk(1, None, ProcessInstanceState::Active));
+        state
+            .instances
+            .insert(2, mk(2, Some(1), ProcessInstanceState::Active));
+        state
+            .instances
+            .insert(3, mk(3, Some(2), ProcessInstanceState::Completed));
+
+        let chain = process_instance_chain_from_state(&state, 3);
+        assert_eq!(
+            chain.iter().map(|r| r.key).collect::<Vec<_>>(),
+            vec![3, 2, 1]
+        );
+        let resolver = RootResolver::new(|k| chain.iter().find(|r| r.key == k).cloned());
+        assert_eq!(resolver.root_of_row(&chain[0]), 1);
+
+        let first = process_instance_row_from_state(&state, 3).map(|r| r.end_date_ms);
+        let again = process_instance_row_from_state(&state, 3).map(|r| r.end_date_ms);
+        assert_eq!(first, Some(None));
+        assert_eq!(first, again);
+
+        // A self-parent cycle terminates.
+        state
+            .instances
+            .insert(4, mk(4, Some(4), ProcessInstanceState::Active));
+        assert_eq!(process_instance_chain_from_state(&state, 4).len(), 1);
+    }
+
     #[test]
     fn seed_from_engine_state_seeds_the_replay_floor_from_the_max_job_instant() {
         use nanobpmn_engine_core::{Job, JobKind, ProcessInstance, State};

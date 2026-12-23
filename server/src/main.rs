@@ -11884,10 +11884,19 @@ impl ServerImpl {
                 (s, _) => match self.process_instance_from_replica(key).await {
                     // The projecting owner is unreachable (a failover, #4165):
                     // serve the instance from this node's Raft replica engine.
-                    Some(row) => Resp::Status200_TheProcessInstanceIsSuccessfullyReturned(
+                    // Ancestors come from the same replica engine (the read
+                    // model has none of the partition's rows), falling back to
+                    // the local store for a cross-partition parent.
+                    Some(chain) => Resp::Status200_TheProcessInstanceIsSuccessfullyReturned(
                         process_instance_result(
-                            &row,
-                            &readstore::RootResolver::new(|k| self.store.process_instance(k)),
+                            &chain[0],
+                            &readstore::RootResolver::new(|k| {
+                                chain
+                                    .iter()
+                                    .find(|r| r.key == k)
+                                    .cloned()
+                                    .or_else(|| self.store.process_instance(k))
+                            }),
                         ),
                     ),
                     // No replica copy to answer from: the instance may exist on
@@ -15612,19 +15621,25 @@ impl ServerImpl {
     /// projecting owner is unreachable (#4165). Every RF>1 member applies the
     /// committed log, so a survivor can answer during a failover. `None` when
     /// Raft is off, the partition is not hosted here, the engine does not hold
-    /// the instance (e.g. evicted once terminal) or its actor is dead.
+    /// the instance (e.g. evicted once terminal), its actor is dead, or its
+    /// journal is fenced (an aborted raft entry may have left partial,
+    /// non-durable effects that recovery discards). The first row is `key`'s,
+    /// followed by its ancestors held by the same engine.
     async fn process_instance_from_replica(
         &self,
         key: u64,
-    ) -> Option<readstore::ProcessInstanceRow> {
+    ) -> Option<Vec<readstore::ProcessInstanceRow>> {
         if !self.raft_replicated() {
             return None;
         }
         let part = self.raft.get(partition_of(key))?;
-        let now_ms = now_millis();
         part.sm_engine()
             .try_with(move |j| {
-                readstore::process_instance_row_from_state(j.engine().state(), key, now_ms)
+                if j.is_fenced() {
+                    return None;
+                }
+                let chain = readstore::process_instance_chain_from_state(j.engine().state(), key);
+                (!chain.is_empty()).then_some(chain)
             })
             .await
             .flatten()
