@@ -180,6 +180,90 @@ pub(super) async fn cluster_capability_gate(
 pub(crate) const SEQUENCE_FLOW_IDS_FEATURE: &str =
     nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_DRAIN;
 
+/// The capabilities among [`LATCHABLE_FEATURES`] whose gate asks only this
+/// group's members (the gate guards a record only this partition's replicas
+/// journal); every other latchable gate is cluster-wide (ADR 0066).
+const GROUP_SCOPED_LATCHABLE: [&str; 3] = [
+    nano_falcon_protocol::cluster_join::FEATURE_TERMINAL_DEADLINES,
+    nano_falcon_protocol::cluster_join::FEATURE_CANCEL_SUSPENDED_INSTANCE,
+    nano_falcon_protocol::cluster_join::FEATURE_CALLER_ATTRIBUTION,
+];
+
+/// The live, per-entry verdict of a latchable capability's gate: what the
+/// batcher asked before #4237, and still asks until the partition latches it.
+pub(super) async fn live_latchable_gate(
+    raft: &openraft::Raft<RaftConfig>,
+    transport: &dyn RaftTransport,
+    feature: &'static str,
+) -> bool {
+    if GROUP_SCOPED_LATCHABLE.contains(&feature) {
+        all_members_support(raft, transport, feature).await
+    } else {
+        cluster_capability_gate(raft, transport, feature).await
+    }
+}
+
+/// One batch's verdict for every [`LATCHABLE_FEATURES`] gate (#4237): open
+/// when the partition durably activated the capability (from this replica's
+/// APPLIED engine state, which every replica holds), else the live gate.
+/// `due` lists the capabilities the batch must activate.
+pub(super) struct LatchableGates {
+    open: [bool; LATCHABLE_FEATURES.len()],
+    due: Vec<&'static str>,
+}
+
+impl LatchableGates {
+    /// Gathers the verdicts: the impure collector around
+    /// [`due_activations`], the pure decision kernel.
+    pub(super) async fn gather(
+        raft: &openraft::Raft<RaftConfig>,
+        transport: &dyn RaftTransport,
+        engine: &DeepthiHandle,
+    ) -> Self {
+        let latched: [bool; LATCHABLE_FEATURES.len()] = engine
+            .with(|journal| LATCHABLE_FEATURES.map(|f| journal.capability_activated(f)))
+            .await;
+        let mut live = [false; LATCHABLE_FEATURES.len()];
+        for (i, feature) in LATCHABLE_FEATURES.iter().enumerate() {
+            if !latched[i] {
+                live[i] = live_latchable_gate(raft, transport, feature).await;
+            }
+        }
+        let latch_gate = live.iter().any(|open| *open)
+            && cluster_capability_gate(raft, transport, FEATURE_CAPABILITY_ACTIVATION_LATCH).await;
+        let due = due_activations(latch_gate, &latched, &live)
+            .into_iter()
+            .filter_map(|i| LATCHABLE_FEATURES.get(i).copied())
+            .collect();
+        let mut open = [false; LATCHABLE_FEATURES.len()];
+        for i in 0..open.len() {
+            open[i] = latched[i] || live[i];
+        }
+        Self { open, due }
+    }
+
+    /// Whether `feature`'s gate is open for this batch. A feature outside
+    /// the table is never open here (its gate is asked live elsewhere).
+    pub(super) fn open(&self, feature: &str) -> bool {
+        LATCHABLE_FEATURES
+            .iter()
+            .position(|f| *f == feature)
+            .is_some_and(|i| self.open[i])
+    }
+
+    /// Names the due capabilities in the first item that can carry them.
+    pub(super) fn activate_in(&self, items: &mut [ReplicatedCommand]) {
+        if self.due.is_empty() {
+            return;
+        }
+        for item in items {
+            if item.activate_capabilities(&self.due) {
+                return;
+            }
+        }
+    }
+}
+
 /// The disk-pressure start-admission shed decision (#2277): this leader's own
 /// disk is degraded and every member honours the stamp. The single predicate
 /// for both the batcher stamp and the tick's held-start-timer gate.
@@ -391,17 +475,17 @@ impl Batcher {
                 }
                 let mut items: Vec<ReplicatedCommand> =
                     subs.iter().map(|s| s.item.clone()).collect();
+                // #4237: the latchable gates, open for good once the
+                // partition activated the capability, so a member that
+                // restarts or is down no longer switches it back off.
+                let latchable =
+                    LatchableGates::gather(&raft, transport.as_ref(), &fence_engine).await;
                 // Rolling-upgrade gate for envelope deadline stamps (#1856
                 // review): a member that does not advertise the capability
                 // would ignore them and diverge, so strip until every member
                 // does (the pre-#1570 behaviour: `deadline: None` everywhere).
                 if items.iter().any(|i| !i.terminal_deadlines.is_empty())
-                    && !all_members_support(
-                        &raft,
-                        transport.as_ref(),
-                        nano_falcon_protocol::cluster_join::FEATURE_TERMINAL_DEADLINES,
-                    )
-                    .await
+                    && !latchable.open(nano_falcon_protocol::cluster_join::FEATURE_TERMINAL_DEADLINES)
                 {
                     items
                         .iter_mut()
@@ -411,12 +495,8 @@ impl Batcher {
                 // an older member rejects it, so keep the old behaviour on
                 // every replica until every member advertises the capability.
                 if items.iter().any(ReplicatedCommand::terminates_suspended)
-                    && !all_members_support(
-                        &raft,
-                        transport.as_ref(),
-                        nano_falcon_protocol::cluster_join::FEATURE_CANCEL_SUSPENDED_INSTANCE,
-                    )
-                    .await
+                    && !latchable
+                        .open(nano_falcon_protocol::cluster_join::FEATURE_CANCEL_SUSPENDED_INSTANCE)
                 {
                     items
                         .iter_mut()
@@ -530,13 +610,7 @@ impl Batcher {
                 // entry is applied under them only once every member, of this
                 // group and of the cluster, enforces them too. Until then
                 // every replica applies the previous release's limits.
-                if cluster_capability_gate(
-                    &raft,
-                    transport.as_ref(),
-                    nano_falcon_protocol::cluster_join::FEATURE_STORED_VALUE_BOUNDS,
-                )
-                .await
-                {
+                if latchable.open(nano_falcon_protocol::cluster_join::FEATURE_STORED_VALUE_BOUNDS) {
                     items
                         .iter_mut()
                         .for_each(ReplicatedCommand::enable_stored_value_bounds);
@@ -546,13 +620,7 @@ impl Batcher {
                 // entries, so the new limits need their own cluster-wide
                 // decision. Until every member advertises v2, every replica
                 // evaluates with the v1 semantics.
-                if cluster_capability_gate(
-                    &raft,
-                    transport.as_ref(),
-                    nano_falcon_protocol::cluster_join::FEATURE_STORED_VALUE_BOUNDS_V2,
-                )
-                .await
-                {
+                if latchable.open(nano_falcon_protocol::cluster_join::FEATURE_STORED_VALUE_BOUNDS_V2) {
                     items
                         .iter_mut()
                         .for_each(ReplicatedCommand::enable_stored_value_bounds_v2);
@@ -575,13 +643,7 @@ impl Batcher {
                 // semantics (`CLUSTER_VERSION` 8): an entry runs the new
                 // routing only once every member runs it too. Until then
                 // every replica applies the previous release's routing.
-                if cluster_capability_gate(
-                    &raft,
-                    transport.as_ref(),
-                    nano_falcon_protocol::cluster_join::FEATURE_ADHOC_TOOL_BOUNDARIES,
-                )
-                .await
-                {
+                if latchable.open(nano_falcon_protocol::cluster_join::FEATURE_ADHOC_TOOL_BOUNDARIES) {
                     items
                         .iter_mut()
                         .for_each(ReplicatedCommand::enable_adhoc_tool_boundaries);
@@ -623,13 +685,7 @@ impl Batcher {
                 // script-task tool, only once every member does too. Until
                 // then every replica applies the previous release's routing
                 // and an entry carrying a script tool is refused pre-log.
-                if cluster_capability_gate(
-                    &raft,
-                    transport.as_ref(),
-                    nano_falcon_protocol::cluster_join::FEATURE_ADHOC_SCRIPT_TOOLS,
-                )
-                .await
-                {
+                if latchable.open(nano_falcon_protocol::cluster_join::FEATURE_ADHOC_SCRIPT_TOOLS) {
                     items
                         .iter_mut()
                         .for_each(ReplicatedCommand::enable_adhoc_script_tools);
@@ -639,13 +695,7 @@ impl Batcher {
                 // names the definition it reused only once every member does
                 // too. Until then every replica journals the previous
                 // release's `DeploymentCreated`, so the digest chains agree.
-                if cluster_capability_gate(
-                    &raft,
-                    transport.as_ref(),
-                    nano_falcon_protocol::cluster_join::FEATURE_DEPLOYMENT_REUSED_DEFINITION,
-                )
-                .await
-                {
+                if latchable.open(nano_falcon_protocol::cluster_join::FEATURE_DEPLOYMENT_REUSED_DEFINITION) {
                     items
                         .iter_mut()
                         .for_each(ReplicatedCommand::enable_deployment_reused_definition);
@@ -673,12 +723,7 @@ impl Batcher {
                 // every replica journals the previous release's records, so
                 // an older follower's digest chain agrees.
                 if items.iter().any(|item| item.command.is_config_lifecycle())
-                    && cluster_capability_gate(
-                        &raft,
-                        transport.as_ref(),
-                        nano_falcon_protocol::cluster_join::FEATURE_CONFIG_DISTRIBUTION,
-                    )
-                    .await
+                    && latchable.open(nano_falcon_protocol::cluster_join::FEATURE_CONFIG_DISTRIBUTION)
                 {
                     items
                         .iter_mut()
@@ -721,13 +766,7 @@ impl Batcher {
                 // too. An older replica would omit it, so its entry digest
                 // chain would diverge and fail-stop it; until then every
                 // replica journals the legacy timestamp-free assignment.
-                if cluster_capability_gate(
-                    &raft,
-                    transport.as_ref(),
-                    nano_falcon_protocol::cluster_join::FEATURE_USAGE_METRICS,
-                )
-                .await
-                {
+                if latchable.open(nano_falcon_protocol::cluster_join::FEATURE_USAGE_METRICS) {
                     items
                         .iter_mut()
                         .for_each(ReplicatedCommand::enable_usage_assigned_at);
@@ -761,12 +800,7 @@ impl Batcher {
                 // entry digest chain would diverge and fail-stop it; until
                 // then every replica journals the command unattributed.
                 if items.iter().any(|item| item.caller.is_some())
-                    && !all_members_support(
-                        &raft,
-                        transport.as_ref(),
-                        nano_falcon_protocol::cluster_join::FEATURE_CALLER_ATTRIBUTION,
-                    )
-                    .await
+                    && !latchable.open(nano_falcon_protocol::cluster_join::FEATURE_CALLER_ATTRIBUTION)
                 {
                     items.iter_mut().for_each(ReplicatedCommand::strip_caller);
                 }
@@ -781,9 +815,7 @@ impl Batcher {
                 // must keep matching. The entry carries the decision, so it is
                 // the same on every replica and on replay, and an older
                 // leader's entry needs no flag.
-                if !cluster_capability_gate(&raft, transport.as_ref(), SEQUENCE_FLOW_IDS_FEATURE)
-                    .await
-                {
+                if !latchable.open(SEQUENCE_FLOW_IDS_FEATURE) {
                     items
                         .iter_mut()
                         .for_each(ReplicatedCommand::strip_sequence_flow_ids);
@@ -805,7 +837,7 @@ impl Batcher {
                 // decoder's recursion limit, so once persisted it would wedge
                 // replication and log recovery before the engine's apply-time
                 // guard ever ran. Pre-log, so no replica sees the entry.
-                let (items, subs, n) = {
+                let (mut items, subs, n) = {
                     let mut kept_items = Vec::with_capacity(items.len());
                     let mut kept_subs = Vec::with_capacity(subs.len());
                     for (item, s) in items.into_iter().zip(subs) {
@@ -825,6 +857,13 @@ impl Batcher {
                 if n == 0 {
                     continue;
                 }
+                // #4237: activate, through the log, every latchable
+                // capability whose live gate is open and which the partition
+                // has not latched yet (only once every member also runs the
+                // latch). Every replica journals the latch on applying this
+                // entry, so later entries keep the capability on whatever a
+                // member's reachability.
+                latchable.activate_in(&mut items);
                 // Carry this (leader) replica's latest chain digest so
                 // followers can compare at that index (#1664).
                 // Rolling-upgrade gate (#1664 / #1661): stamp only while
@@ -1026,6 +1065,7 @@ impl Batcher {
                 signal_output_staging: false,
                 // Decided by the batcher at proposal time (#4222).
                 adhoc_container_outputs: false,
+                activate_capabilities: Vec::new(),
                 // Decided by the batcher at proposal time (#3597).
                 enforcement_policy_fenced: false,
                 budget_semantics: BUDGET_SEMANTICS_CURRENT,

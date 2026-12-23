@@ -11373,7 +11373,11 @@ fn fanout_cluster_version_is_single_sourced() {
     );
     assert_eq!(
         SUPPORTED_CLUSTER_VERSION,
-        CLUSTER_VERSION_ADHOC_CONTAINER_OUTPUTS
+        CLUSTER_VERSION_CAPABILITY_ACTIVATION
+    );
+    assert_eq!(
+        CLUSTER_VERSION_CAPABILITY_ACTIVATION,
+        CLUSTER_VERSION_ADHOC_CONTAINER_OUTPUTS + 1
     );
     assert_eq!(
         CLUSTER_VERSION_ADHOC_CONTAINER_OUTPUTS,
@@ -12124,6 +12128,92 @@ fn adhoc_container_outputs_entry_is_rejected_by_previous_release_decoder() {
     );
     policy.enable_adhoc_container_outputs();
     assert!(!policy.adhoc_container_outputs);
+}
+
+/// #4237 previous-release decoder regression: a release supporting at most
+/// `CLUSTER_VERSION_ADHOC_CONTAINER_OUTPUTS` ignores the unknown
+/// `activate_capabilities` list (and would never latch the capability), so
+/// an activating entry carries `CLUSTER_VERSION_CAPABILITY_ACTIVATION`
+/// whatever other latch is set. An entry activating nothing keeps its
+/// previous stamp and shape, the charge covers the list's bytes, a stripped
+/// or older stamp is refused, an unknown name fails closed, and a
+/// policy-bearing entry never carries the list.
+#[test]
+fn capability_activation_entry_is_rejected_by_previous_release_decoder() {
+    use nanobpmn_engine_core::identity::{IdentityCommand, authz::AuthorizationPolicy};
+    const PREVIOUS_SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_ADHOC_CONTAINER_OUTPUTS;
+    let cluster_version = |json: &str| -> u32 {
+        serde_json::from_str::<serde_json::Value>(json).unwrap()["cluster_version"]
+            .as_u64()
+            .unwrap_or(0) as u32
+    };
+    for mask in 0u8..16 {
+        let mut entry = ReplicatedCommand::new(Command::TriggerTimers { now: 1 }, 1);
+        if mask & 1 != 0 {
+            entry.enable_adhoc_container_outputs();
+        }
+        if mask & 2 != 0 {
+            entry.enable_fanout_byte_bounds();
+            entry.enable_signal_output_staging();
+        }
+        if mask & 4 != 0 {
+            entry.enable_usage_assigned_at();
+        }
+        let features: &[&'static str] = if mask & 8 != 0 {
+            &LATCHABLE_FEATURES
+        } else {
+            &LATCHABLE_FEATURES[..1]
+        };
+        let unmarked = serde_json::to_string(&entry).unwrap();
+        assert!(!unmarked.contains("activate_capabilities"), "{unmarked}");
+        assert!(cluster_version(&unmarked) <= PREVIOUS_SUPPORTED_CLUSTER_VERSION);
+        let unmarked_bytes = entry.approx_bytes();
+        assert!(entry.activate_capabilities(features));
+        let marked = serde_json::to_string(&entry).unwrap();
+        assert!(marked.contains("activate_capabilities"), "{marked}");
+        assert_eq!(
+            cluster_version(&marked),
+            CLUSTER_VERSION_CAPABILITY_ACTIVATION,
+            "{marked}"
+        );
+        assert!(
+            entry.approx_bytes() - unmarked_bytes >= (marked.len() - unmarked.len()) as u64,
+            "{marked}"
+        );
+        let back: ReplicatedCommand = serde_json::from_str(&marked).unwrap();
+        assert_eq!(back.activate_capabilities.len(), features.len());
+        assert_eq!(
+            back.cluster_version_latches(),
+            entry.cluster_version_latches()
+        );
+        let current = format!(r#","cluster_version":{CLUSTER_VERSION_CAPABILITY_ACTIVATION}"#);
+        for forged in [
+            marked.replace(&current, ""),
+            marked.replace(
+                &current,
+                &format!(r#","cluster_version":{PREVIOUS_SUPPORTED_CLUSTER_VERSION}"#),
+            ),
+            marked.replace(LATCHABLE_FEATURES[0], "made-up-capability-v9"),
+        ] {
+            assert!(
+                serde_json::from_str::<ReplicatedCommand>(&forged).is_err(),
+                "{forged}"
+            );
+        }
+    }
+    let mut policy = ReplicatedCommand::new(
+        Command::Identity {
+            command: IdentityCommand::SetEnforcementPolicy(AuthorizationPolicy {
+                authorizations_enabled: true,
+                multi_tenancy_checks_enabled: true,
+            }),
+            local_users_enabled: false,
+            stamp_revisions: false,
+        },
+        1,
+    );
+    assert!(!policy.activate_capabilities(&LATCHABLE_FEATURES));
+    assert!(policy.activate_capabilities.is_empty());
 }
 
 /// #3733 previous-release decoder regression: a release supporting at most
