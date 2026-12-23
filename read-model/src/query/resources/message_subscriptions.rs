@@ -26,10 +26,15 @@ use crate::query::{
     Value, compile,
 };
 use crate::store::{
-    CORRELATED_MESSAGE_SUBSCRIPTION_COLS, MESSAGE_SUBSCRIPTION_COLS, PROCESS_INSTANCES_SQL,
-    map_correlated_message_subscription, map_instance, map_message_subscription,
+    CORRELATED_MESSAGE_SUBSCRIPTION_COLS, MESSAGE_START_SUBSCRIPTION_COLS,
+    MESSAGE_SUBSCRIPTION_COLS, PROCESS_DEFINITION_SELECT_SQL, PROCESS_INSTANCES_SQL,
+    map_correlated_message_subscription, map_instance, map_message_start_subscription,
+    map_message_subscription, map_process_definition,
 };
-use crate::{CorrelatedMessageSubscriptionRow, MessageSubscriptionRow, ProcessInstanceRow};
+use crate::{
+    CorrelatedMessageSubscriptionRow, MessageStartSubscriptionRow, MessageSubscriptionRow,
+    ProcessDefinitionRow, ProcessInstanceRow,
+};
 
 /// Operators pushed into SQL for the family's fields: the equality set the
 /// gateway extracts from a Camunda filter (`$eq` / `$in`).
@@ -428,6 +433,17 @@ fn fetch_by_keys<T>(
     Ok(keys.iter().filter_map(|k| by_key.remove(k)).collect())
 }
 
+/// `values` sorted and deduplicated, so a chunked `IN (…)` read never
+/// selects one row in two chunks when a duplicate straddles a
+/// [`FETCH_CHUNK`] boundary. Every chunked reader whose result is a list
+/// (not a key-set map) chunks over this.
+fn distinct<T: Ord + Clone>(values: &[T]) -> Vec<T> {
+    let mut out = values.to_vec();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 /// Number of columns in a `, `-separated column list.
 fn col_count(cols: &str) -> usize {
     cols.split(',').count()
@@ -486,7 +502,7 @@ pub fn process_instances_by_keys(
     conn: &Connection,
     keys: &[u64],
 ) -> Result<Vec<ProcessInstanceRow>, ReadModelError> {
-    let keys: Vec<i64> = keys.iter().map(|&k| k as i64).collect();
+    let keys: Vec<i64> = distinct(keys).iter().map(|&k| k as i64).collect();
     let mut out = Vec::with_capacity(keys.len());
     for chunk in keys.chunks(FETCH_CHUNK) {
         let marks = vec!["?"; chunk.len()].join(", ");
@@ -529,6 +545,122 @@ pub fn correlation_definitions(
     }
     Ok(out)
 }
+
+/// The subset of `keys` that are open subscriptions on this shard, read by
+/// primary key in chunks (the keyed open-membership check of a
+/// `CORRELATED`-only search, which never reads the open rows themselves).
+pub fn open_subscription_keys(
+    conn: &Connection,
+    keys: &[u64],
+) -> Result<std::collections::HashSet<u64>, ReadModelError> {
+    let mut out = std::collections::HashSet::new();
+    for chunk in keys.chunks(FETCH_CHUNK) {
+        let marks = vec!["?"; chunk.len()].join(", ");
+        let mut stmt = conn.prepare(&format!(
+            "SELECT subscription_key FROM {OPEN} WHERE subscription_key IN ({marks})"
+        ))?;
+        let params: Vec<i64> = chunk.iter().map(|&k| k as i64).collect();
+        for row in stmt.query_map(rusqlite::params_from_iter(params.iter()), |r| {
+            r.get::<_, i64>(0)
+        })? {
+            out.insert(row? as u64);
+        }
+    }
+    Ok(out)
+}
+
+/// The message start event subscriptions (#1499) on this shard, optionally
+/// pinned to `message_names` (served by the `message_name` primary key),
+/// under `budget`: more matches fail with
+/// [`ReadModelError::RowBudgetExceeded`] after reading `budget + 1` rows.
+/// `Some(&[])` matches nothing.
+pub fn message_start_subscriptions(
+    conn: &Connection,
+    message_names: Option<&[String]>,
+    budget: usize,
+) -> Result<Vec<MessageStartSubscriptionRow>, ReadModelError> {
+    let head = format!("SELECT {MESSAGE_START_SUBSCRIPTION_COLS} FROM message_start_subscriptions");
+    let limit = i64::try_from(budget.saturating_add(1)).unwrap_or(i64::MAX);
+    let mut out = Vec::new();
+    let mut push = |row: MessageStartSubscriptionRow| {
+        if out.len() == budget {
+            return Err(ReadModelError::RowBudgetExceeded { budget });
+        }
+        out.push(row);
+        Ok(())
+    };
+    match message_names {
+        None => {
+            let mut stmt = conn.prepare_cached(&format!("{head} LIMIT ?"))?;
+            for row in stmt.query_map([limit], map_message_start_subscription)? {
+                push(row?)?;
+            }
+        }
+        Some(names) => {
+            for chunk in distinct(names).chunks(FETCH_CHUNK) {
+                let marks = vec!["?"; chunk.len()].join(", ");
+                let mut stmt =
+                    conn.prepare(&format!("{head} WHERE message_name IN ({marks}) LIMIT ?"))?;
+                let mut params: Vec<rusqlite::types::Value> = chunk
+                    .iter()
+                    .map(|n| rusqlite::types::Value::Text(n.clone()))
+                    .collect();
+                params.push(rusqlite::types::Value::Integer(limit));
+                for row in stmt.query_map(
+                    rusqlite::params_from_iter(params.iter()),
+                    map_message_start_subscription,
+                )? {
+                    push(row?)?;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The deployed process definitions among `keys` on this shard (with
+/// `is_latest`), read by primary key in chunks. Absent keys are missing.
+pub fn process_definitions_by_keys(
+    conn: &Connection,
+    keys: &[u64],
+) -> Result<Vec<ProcessDefinitionRow>, ReadModelError> {
+    let keys = distinct(keys);
+    let mut out = Vec::with_capacity(keys.len());
+    for chunk in keys.chunks(FETCH_CHUNK) {
+        let marks = vec!["?"; chunk.len()].join(", ");
+        let mut stmt = conn.prepare(&format!(
+            "{PROCESS_DEFINITION_SELECT_SQL} WHERE pd.key IN ({marks})"
+        ))?;
+        let params: Vec<i64> = chunk.iter().map(|&k| k as i64).collect();
+        for row in stmt.query_map(
+            rusqlite::params_from_iter(params.iter()),
+            map_process_definition,
+        )? {
+            out.push(row?);
+        }
+    }
+    Ok(out)
+}
+
+/// This family's resources with an explicitly declared admitted filter ×
+/// sort shape list (#3887); see [`Family::admitted`](super::Family::admitted).
+pub const ADMITTED: &[(&str, &[crate::query::testing::QueryShape])] =
+    &[("correlatedMessageSubscriptions", CORRELATED_ADMITTED_SHAPES)];
+
+/// This family's entries of the plan-guard ratchet (#3887); see
+/// [`Family::unbounded_ratchet`](super::Family::unbounded_ratchet).
+pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[
+    (
+        "messageSubscriptions",
+        78,
+        "https://github.com/nanobpm/nano-bpm/issues/3995",
+    ),
+    (
+        "correlatedMessageSubscriptions",
+        89,
+        "https://github.com/nanobpm/nano-bpm/issues/3996",
+    ),
+];
 
 #[cfg(test)]
 mod tests;

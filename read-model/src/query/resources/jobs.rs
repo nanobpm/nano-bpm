@@ -98,7 +98,7 @@ pub const JOBS: ResourceDecl = ResourceDecl {
             sortable: true,
         },
     ],
-    guards: &[OPEN_GUARD],
+    guards: &[OPEN_GUARD, CLOSED_GUARD],
 };
 
 /// Stored codes of the open job states (REST `CREATED`, which covers
@@ -121,9 +121,44 @@ pub const OPEN_GUARD: LiteralGuard = LiteralGuard {
 /// carries the same predicate).
 pub const OPEN_WHERE: &str = "state IN (0, 1)";
 
+/// The one spelling of the clamped creation-time expression.
+macro_rules! created_at_sort {
+    () => {
+        "MAX(created_at_ms, 0)"
+    };
+}
+
+/// Stored codes of the closed job states: every state not in
+/// [`OPEN_STATES`] (pinned by a test, so a new state lands in one or the
+/// other).
+pub const CLOSED_STATES: &[i64] = &[
+    state_code(JobState::Failed),
+    state_code(JobState::Errored),
+    state_code(JobState::Completed),
+    state_code(JobState::Canceled),
+];
+
+/// A closed-state filter (`state` = / IN only closed codes) also emits the
+/// literal `state IN (2, 3, 4, 5)`, so it reads [`CLOSED_WHERE`]'s
+/// state-leading partial index: `state = FAILED` seeks its own rows instead
+/// of walking the key order past every other job (#3880). Partial, so the
+/// open-wait readers' `state IN (0, 1)` scans can never pick it.
+pub const CLOSED_GUARD: LiteralGuard = LiteralGuard {
+    field: "state",
+    values: CLOSED_STATES,
+};
+
+/// The closed-jobs partial-index predicate: exactly
+/// `CLOSED_GUARD.sql("state")` (pinned by a test).
+pub const CLOSED_WHERE: &str = "state IN (2, 3, 4, 5)";
+
 /// `created_at_ms` as `crate::store::map_job` reads it: a negative stored
 /// value is clamped to 0.
-const CREATED_AT_SORT: &str = "MAX(created_at_ms, 0)";
+const CREATED_AT_SORT: &str = created_at_sort!();
+
+/// [`CREATED_AT_SORT`] as a descending index term (derived, so the two can
+/// never drift apart).
+const CREATED_AT_SORT_DESC: &str = concat!(created_at_sort!(), " DESC");
 
 /// The family's searchable resources.
 pub const RESOURCES: &[ResourceDecl] = &[JOBS];
@@ -136,11 +171,14 @@ pub const RESOURCES: &[ResourceDecl] = &[JOBS];
 /// every match in a temp B-tree. Engine-key sorts order the same way, so they
 /// get a fully unsigned-ordered index each.
 ///
-/// `state` has no index of its own: a leading `state` index wins the
+/// `state` has no full index of its own: a leading `state` index wins the
 /// planner's (statistics-free) choice for the open-wait readers' `state IN
-/// (0, 1)` scans and makes them sort (pinned by their plan tests). A `state`
-/// filter instead walks the key-order index, which covers `state`, so it is
-/// decided from index entries alone, without touching a table row.
+/// (0, 1)` scans and makes them sort (pinned by their plan tests). Open
+/// states read the open partial indexes; closed states seek the
+/// state-leading closed partial index (`qx_jobs_closed_state`), which those
+/// readers cannot use. A mixed open/closed `state` filter walks the
+/// key-order index, which covers `state`, so it is decided from index
+/// entries alone, without touching a table row.
 pub const INDEXES: &[IndexDecl] = &[
     IndexDecl {
         name: "qx_jobs_key_order",
@@ -164,6 +202,14 @@ pub const INDEXES: &[IndexDecl] = &[
         table: "jobs",
         columns: &["job_type", "(key < 0)", "key", "state"],
         where_clause: Some(OPEN_WHERE),
+    },
+    // Closed jobs only, state-leading (#3880): `state = <closed>` seeks its
+    // rows in key order.
+    IndexDecl {
+        name: "qx_jobs_closed_state",
+        table: "jobs",
+        columns: &["state", "(key < 0)", "key"],
+        where_clause: Some(CLOSED_WHERE),
     },
     IndexDecl {
         name: "qx_jobs_instance",
@@ -224,6 +270,57 @@ pub const INDEXES: &[IndexDecl] = &[
         ],
         where_clause: None,
     },
+    // Mixed-direction twins (#3880): a `DESC` sort breaks ties by ASCENDING
+    // key, which the ascending indexes above cannot give without a temp
+    // B-tree over every tie. Each twin serves the `DESC` sort forwards and
+    // its `searchBefore` backwards (pinned by
+    // `every_sortable_field_is_index_ordered`).
+    IndexDecl {
+        name: "qx_jobs_type_desc",
+        table: "jobs",
+        columns: &["job_type DESC", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_jobs_element_id_desc",
+        table: "jobs",
+        columns: &["element_id DESC", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_jobs_definition_id_desc",
+        table: "jobs",
+        columns: &["process_definition_id DESC", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_jobs_created_desc",
+        table: "jobs",
+        columns: &[CREATED_AT_SORT_DESC, "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_jobs_instance_order_desc",
+        table: "jobs",
+        columns: &[
+            "(instance_key < 0) DESC",
+            "instance_key DESC",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_jobs_element_instance_order_desc",
+        table: "jobs",
+        columns: &[
+            "(element_instance_key < 0) DESC",
+            "element_instance_key DESC",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
 ];
 
 /// The stored code of a job state: the value the `state` field compares.
@@ -265,6 +362,18 @@ pub fn jobs_on(conn: &Connection, keys: &[i64]) -> Result<Vec<JobRow>, ReadModel
     }
     Ok(keys.iter().filter_map(|k| by_key.remove(k)).collect())
 }
+
+/// This family's resources with an explicitly declared admitted filter ×
+/// sort shape list (#3887); see [`Family::admitted`](super::Family::admitted).
+pub const ADMITTED: &[(&str, &[crate::query::testing::QueryShape])] = &[];
+
+/// This family's entries of the plan-guard ratchet (#3887); see
+/// [`Family::unbounded_ratchet`](super::Family::unbounded_ratchet).
+pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[(
+    "jobs",
+    81,
+    "https://github.com/nanobpm/nano-bpm/issues/3994",
+)];
 
 #[cfg(test)]
 #[path = "jobs_tests.rs"]

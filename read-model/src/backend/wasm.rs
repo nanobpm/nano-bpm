@@ -50,5 +50,7 @@ pub(crate) fn open_connection(path: Option<&Path>) -> rusqlite::Result<Connectio
     if let Some(path) = path {
         return Err(rusqlite::Error::InvalidPath(path.to_path_buf()));
     }
-    Connection::open_in_memory()
+    let mut conn = Connection::open_in_memory()?;
+    crate::query::step_budget::install(&mut conn)?;
+    Ok(conn)
 }

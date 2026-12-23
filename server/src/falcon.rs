@@ -1282,9 +1282,14 @@ async fn session_watchdog(
 /// correlation id so the caller can match the denial to its pending request
 /// (`0` is reserved for uncorrelated frames and unparseable input).
 fn reject_frame(frame: &ClientFrame, reason: &str) -> ServerFrame {
+    reject_frame_with(frame, 403, reason)
+}
+
+/// [`reject_frame`] with an explicit status.
+fn reject_frame_with(frame: &ClientFrame, status: u16, reason: &str) -> ServerFrame {
     ServerFrame::CommandResult {
         corr: frame.corr(),
-        status: 403,
+        status,
         body: Some(Value::String(reason.to_string())),
     }
 }
@@ -1364,6 +1369,17 @@ async fn reader_loop(
                     && !crate::security_gate::authorize_frame(p, &frame)
                 {
                     refuse_forbidden_frame(server, conn, &frame);
+                    continue;
+                }
+                // #4092: strict engine enforcement holds a client's ordinary
+                // write frames until the policy is in force on this node.
+                // Checked on both channels: a peer forwarding a client's
+                // create or cancellation reaches this node on `/cluster`, and
+                // this node may not have the policy yet even when the
+                // forwarding node does. Intra-cluster frames classify as
+                // `ClusterPeer`, which strict mode never holds.
+                if !strict_admits_on(server, channel, &text, &frame) {
+                    refuse_frame(server, conn, &frame, Refusal::EnforcementPending);
                     continue;
                 }
                 // #2700: the frame's command records its caller. On the
@@ -3643,10 +3659,14 @@ async fn handle_client_frame_body(
             // then land in the clean receiver instead of colliding with our
             // still-live prior-epoch committed log. Handled inline on this lane, so
             // the ack is sent only after the rebuild has completed.
-            server.handle_promotion(partition, epoch, leader_node).await;
+            // 200 only when we now follow `leader_node`'s lineage: a refused
+            // (fence-losing) or failed adoption answers 409, so the promoter
+            // never mistakes a voter that kept its lineage for one that
+            // stepped down (#3590).
+            let adopted = server.handle_promotion(partition, epoch, leader_node).await;
             conn.send(ServerFrame::CommandResult {
                 corr,
-                status: 200,
+                status: if adopted { 200 } else { 409 },
                 body: None,
             });
         }
@@ -4203,7 +4223,88 @@ fn reserve_await_slot(conn: &Connection, corr: u64) -> Option<tokio::sync::Owned
 /// the client's window with denied creates, and its later creates would hang
 /// waiting for credits instead of getting their `403`.
 fn refuse_forbidden_frame(server: &ServerImpl, conn: &Arc<Connection>, frame: &ClientFrame) {
-    crate::metrics::record_stream_frame("rejected_forbidden");
+    refuse_frame(server, conn, frame, Refusal::Forbidden);
+}
+
+/// Why a frame is refused before it runs: each reason carries its own status,
+/// so a temporary hold is never reported as an authorization denial.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Refusal {
+    /// The principal is not authorized: `403`.
+    Forbidden,
+    /// Strict mode holds the write until enforcement is in force (#4092):
+    /// `503`, retryable.
+    EnforcementPending,
+}
+
+impl Refusal {
+    fn status(self) -> u16 {
+        match self {
+            Refusal::Forbidden => 403,
+            Refusal::EnforcementPending => 503,
+        }
+    }
+
+    fn metric(self) -> &'static str {
+        match self {
+            Refusal::Forbidden => "rejected_forbidden",
+            Refusal::EnforcementPending => "rejected_enforcement_pending",
+        }
+    }
+
+    fn reason(self) -> &'static str {
+        match self {
+            Refusal::Forbidden => "forbidden",
+            Refusal::EnforcementPending => crate::engine_enforcement::STRICT_REFUSAL,
+        }
+    }
+
+    fn frame(self, frame: &ClientFrame) -> ServerFrame {
+        reject_frame_with(frame, self.status(), self.reason())
+    }
+}
+
+/// Whether strict engine enforcement (#4092) admits this client frame.
+pub(crate) fn strict_admits(server: &ServerImpl, frame: &ClientFrame) -> bool {
+    let status = &server.engine_enforcement;
+    if !status.strict() || status.effective() {
+        return true;
+    }
+    let (action, resource) = crate::security_mapping::falcon(frame);
+    status.admits(action, resource.kind)
+}
+
+/// [`strict_admits`] for a frame received on `channel` (#4092): a frame a
+/// peer forwarded on the authenticated cluster channel as a trusted operator
+/// action ([`nano_falcon_protocol::OPERATOR_MEMBER`]) keeps the exemption it
+/// had on the forwarding node. The member is ignored on the client channel,
+/// so a client can never claim it.
+pub(crate) fn strict_admits_on(
+    server: &ServerImpl,
+    channel: Channel,
+    text: &str,
+    frame: &ClientFrame,
+) -> bool {
+    // Strict off (the default) or policy in force: admit without re-parsing
+    // the frame text, so the hot forwarding path pays no second parse.
+    let status = &server.engine_enforcement;
+    if !status.strict() || status.effective() {
+        return true;
+    }
+    let operator =
+        matches!(channel, Channel::Cluster) && nano_falcon_protocol::decode_frame_operator(text);
+    operator || strict_admits(server, frame)
+}
+
+/// Refuses a frame before it runs, handing back a create's submission credit
+/// (see [`refuse_forbidden_frame`]).
+fn refuse_frame(
+    server: &ServerImpl,
+    conn: &Arc<Connection>,
+    frame: &ClientFrame,
+    refusal: Refusal,
+) {
+    crate::metrics::record_stream_frame(refusal.metric());
     if matches!(frame, ClientFrame::CreateInstance { .. })
         && consume_submission_credit(
             &conn.submission_outstanding,
@@ -4213,7 +4314,7 @@ fn refuse_forbidden_frame(server: &ServerImpl, conn: &Arc<Connection>, frame: &C
     {
         grant_submission_credit_if_clear(server, conn, 1);
     }
-    conn.send(reject_frame(frame, "forbidden"));
+    conn.send(refusal.frame(frame));
 }
 
 /// Grants `n` submission credits to a connection unless intake is hard-blocked,
@@ -5335,6 +5436,24 @@ mod registry_tests {
             rx.try_recv().is_err(),
             "the intra-cluster peer wire is never reconciled or rejected"
         );
+    }
+
+    /// #4092 review: with strict mode off the gate admits a cluster frame
+    /// before reading its text, so a forwarded frame is never parsed twice.
+    #[test]
+    fn strict_off_admits_a_cluster_frame_without_parsing_it() {
+        let server = crate::ServerImpl::default();
+        assert!(!server.engine_enforcement.strict());
+        let cancel: ClientFrame = serde_json::from_value(serde_json::json!({
+            "type": "cancelInstance", "corr": 1, "instanceKey": "1"
+        }))
+        .expect("a cancel frame");
+        assert!(strict_admits_on(
+            &server,
+            Channel::Cluster,
+            "not json {",
+            &cancel
+        ));
     }
 
     /// Review on #2841: a halted dispatcher sweep counts a withheld create only
@@ -8978,6 +9097,29 @@ mod reject_frame_tests {
         match reject_frame(&ClientFrame::Heartbeat, "forbidden") {
             ServerFrame::CommandResult { corr, .. } => assert_eq!(corr, 0),
             other => panic!("unexpected frame {other:?}"),
+        }
+    }
+
+    /// #4092: a strict-mode hold is a retryable `503`, a denial a `403`; both
+    /// keep the correlation id.
+    #[test]
+    fn refusals_carry_their_own_status() {
+        let frame = ClientFrame::GetByKey {
+            corr: 9,
+            kind: ReadKind::Incident,
+            key: 7,
+        };
+        for (refusal, want) in [
+            (Refusal::Forbidden, 403),
+            (Refusal::EnforcementPending, 503),
+        ] {
+            match refusal.frame(&frame) {
+                ServerFrame::CommandResult { corr, status, body } => {
+                    assert_eq!((corr, status), (9, want));
+                    assert_eq!(body, Some(Value::String(refusal.reason().to_string())));
+                }
+                other => panic!("unexpected frame {other:?}"),
+            }
         }
     }
 }

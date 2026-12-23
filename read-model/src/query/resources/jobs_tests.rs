@@ -210,8 +210,10 @@ fn every_declared_filter_uses_an_index() {
         .unwrap();
 }
 
-/// Each sortable field's sort walks an index in page order: no temp B-tree,
-/// so a page reads `limit + 1` index entries, not every row.
+/// Each sortable field's sort walks an index in page order, ascending and
+/// descending, forwards and backwards (#3880: a `DESC` sort breaks ties by
+/// ascending key): no temp B-tree, so a page reads `limit + 1` index
+/// entries, not every row.
 #[test]
 fn every_sortable_field_is_index_ordered() {
     let store = ReadStore::open(None).unwrap();
@@ -219,23 +221,27 @@ fn every_sortable_field_is_index_ordered() {
         .with_read_conn(|c| {
             seed(c)?;
             for f in JOBS.fields.iter().filter(|f| f.sortable) {
-                let spec = QuerySpec {
-                    predicates: vec![],
-                    sort: Some(Sort {
-                        field: f.name.to_owned(),
-                        descending: false,
-                    }),
-                    cursor: None,
-                    direction: PageDirection::After,
-                    limit: 50,
-                };
-                let plan = explain_spec(c, &JOBS, &spec)?;
-                assert!(!plan_scans(&plan, "jobs"), "{}: {plan:?}", f.name);
-                assert!(
-                    !plan.iter().any(|l| l.contains("TEMP B-TREE")),
-                    "{} sorts in a temp B-tree: {plan:?}",
-                    f.name
-                );
+                for descending in [false, true] {
+                    for direction in [PageDirection::After, PageDirection::Before] {
+                        let spec = QuerySpec {
+                            predicates: vec![],
+                            sort: Some(Sort {
+                                field: f.name.to_owned(),
+                                descending,
+                            }),
+                            cursor: None,
+                            direction,
+                            limit: 50,
+                        };
+                        let plan = explain_spec(c, &JOBS, &spec)?;
+                        let what = format!("{} desc={descending} {direction:?}", f.name);
+                        assert!(!plan_scans(&plan, "jobs"), "{what}: {plan:?}");
+                        assert!(
+                            !plan.iter().any(|l| l.contains("TEMP B-TREE")),
+                            "{what} sorts in a temp B-tree: {plan:?}"
+                        );
+                    }
+                }
             }
             Ok(())
         })
@@ -401,19 +407,106 @@ fn open_job_searches_use_an_open_partial_index() {
         .unwrap();
 }
 
-/// The open partial indexes' predicate is exactly the guard's literal term,
-/// so the planner can match them (a drifted string silently disables them).
+/// Each partial index's predicate is exactly one guard's literal term, so the
+/// planner can match it (a drifted string silently disables it).
 #[test]
-fn open_partial_indexes_match_the_open_guard() {
+fn partial_indexes_match_a_guard() {
     let column = JOBS.field(OPEN_GUARD.field).unwrap().column;
     assert_eq!(OPEN_WHERE, OPEN_GUARD.sql(column));
+    assert_eq!(CLOSED_WHERE, CLOSED_GUARD.sql(column));
     let partial: Vec<_> = INDEXES
         .iter()
         .filter(|i| i.where_clause.is_some())
         .collect();
     assert!(!partial.is_empty());
     for i in partial {
-        assert_eq!(i.where_clause, Some(OPEN_WHERE), "{}", i.name);
+        assert!(
+            matches!(i.where_clause, Some(w) if w == OPEN_WHERE || w == CLOSED_WHERE),
+            "{}",
+            i.name
+        );
+    }
+}
+
+/// Open and closed codes partition the job states: every state is in
+/// exactly one guard, so a new state cannot silently miss its index.
+#[test]
+fn open_and_closed_states_partition_the_states() {
+    for s in STATES {
+        let c = state_code(s);
+        assert!(
+            OPEN_STATES.contains(&c) != CLOSED_STATES.contains(&c),
+            "{s:?}"
+        );
+    }
+    assert_eq!(OPEN_STATES.len() + CLOSED_STATES.len(), STATES.len());
+}
+
+/// `state = <closed>` searches over a history dominated by other states.
+fn closed_specs() -> Vec<QuerySpec> {
+    [JobState::Failed, JobState::Errored, JobState::Canceled]
+        .into_iter()
+        .map(|s| QuerySpec {
+            predicates: vec![Predicate {
+                field: "state".to_owned(),
+                op: Op::Eq,
+                values: vec![Value::Int(state_code(s))],
+            }],
+            sort: None,
+            cursor: None,
+            direction: PageDirection::After,
+            limit: 50,
+        })
+        .collect()
+}
+
+/// #3880: a closed-state search seeks the state-leading closed partial
+/// index, in page order, so its cost does not grow with the other states'
+/// history (it walked the whole key-order index before).
+#[test]
+fn closed_state_searches_seek_and_do_not_scale_with_history() {
+    for spec in closed_specs() {
+        let run = |completed| {
+            let store = ReadStore::open(None).unwrap();
+            store
+                .with_read_conn(|c| {
+                    seed_history(c, completed)?;
+                    for k in 0..3 {
+                        c.execute(
+                            "INSERT INTO jobs (key, instance_key, element_instance_key, \
+                             element_id, job_type, state, retries, process_definition_id, \
+                             process_definition_key, created_at_ms) \
+                             VALUES (?1, 1, 2, 'e', 'probe', ?2, 3, 'p', '7', 0)",
+                            rusqlite::params![
+                                completed * 3 + k,
+                                match &spec.predicates[0].values[0] {
+                                    Value::Int(i) => *i,
+                                    _ => unreachable!(),
+                                }
+                            ],
+                        )?;
+                    }
+                    let plan = explain_spec(c, &JOBS, &spec)?;
+                    Ok((vm_steps(c, &spec), plan))
+                })
+                .unwrap()
+        };
+        let ((small, plan), (large, _)) = (run(2_000), run(8_000));
+        assert!(
+            plan_uses_index(&plan, "qx_jobs_closed_state"),
+            "{:?}: {plan:?}",
+            spec.predicates
+        );
+        assert!(
+            !plan.iter().any(|l| l.contains("TEMP B-TREE")),
+            "{:?} sorts in a temp B-tree: {plan:?}",
+            spec.predicates
+        );
+        assert!(
+            large <= small + small / 10,
+            "{:?}: {small} VM steps at 2k completed jobs, {large} at 8k",
+            spec.predicates
+        );
     }
 }
 
@@ -449,4 +542,240 @@ fn the_open_guard_is_emitted_only_when_implied() {
     assert!(!sql("state", Op::Neq, vec![created.clone()]).contains(OPEN_WHERE));
     assert!(!sql("state", Op::NotIn, vec![created, activated]).contains(OPEN_WHERE));
     assert!(!sql("type", Op::Eq, vec![Value::Text("0".to_owned())]).contains(OPEN_WHERE));
+    let failed = code(JobState::Failed);
+    assert!(sql("state", Op::Eq, vec![failed.clone()]).contains(CLOSED_WHERE));
+    assert!(!sql("state", Op::Eq, vec![failed.clone()]).contains(OPEN_WHERE));
+    assert!(
+        !sql(
+            "state",
+            Op::In,
+            vec![failed.clone(), code(JobState::Created)]
+        )
+        .contains(CLOSED_WHERE)
+    );
+    assert!(!sql("state", Op::Neq, vec![failed]).contains(CLOSED_WHERE));
+}
+
+/// #3880: the batched residual (one `jobs_on` read per batch) pages exactly
+/// as the per-key residual (one `job_on` per candidate) does, for every
+/// limit around the batch and chunk sizes, both sort directions and both
+/// walk directions, while asking for far fewer reads.
+#[test]
+fn batched_residual_pages_like_the_per_key_residual() {
+    use crate::query::{RESIDUAL_BATCH, ReadOptions, RowBudget, select_page, select_page_batched};
+    let store = ReadStore::open(None).unwrap();
+    store
+        .with_read_conn(|c| {
+            seed_history(c, 700)?;
+            let opts = ReadOptions {
+                budget: RowBudget(100_000),
+                explain: false,
+            };
+            // `jobKey > ?` is not a declared operator: always residual.
+            let residual = Predicate {
+                field: "jobKey".to_owned(),
+                op: Op::Gt,
+                values: vec![Value::Int(300)],
+            };
+            for limit in [0, 1, RESIDUAL_BATCH - 1, RESIDUAL_BATCH, 300, 1_000] {
+                for descending in [false, true] {
+                    for direction in [PageDirection::After, PageDirection::Before] {
+                        let spec = QuerySpec {
+                            predicates: vec![residual.clone()],
+                            sort: Some(Sort {
+                                field: "type".to_owned(),
+                                descending,
+                            }),
+                            cursor: None,
+                            direction,
+                            limit,
+                        };
+                        let mut per_key_reads = 0usize;
+                        let (a, sa) = select_page(
+                            c,
+                            &JOBS,
+                            &spec,
+                            opts,
+                            |conn, k, p| {
+                                per_key_reads += 1;
+                                Ok(job_on(conn, k)?
+                                    .is_some_and(|r| spec_matches(&JOBS, &r, p, value_of)))
+                            },
+                            |_, k| Ok(k.to_vec()),
+                        )?;
+                        let mut batch_reads = 0usize;
+                        let (b, sb) = select_page_batched(
+                            c,
+                            &JOBS,
+                            &spec,
+                            opts,
+                            |conn, keys, p| {
+                                batch_reads += 1;
+                                assert!(keys.len() <= RESIDUAL_BATCH);
+                                let rows = jobs_on(conn, keys)?;
+                                let ok: std::collections::HashSet<i64> = rows
+                                    .iter()
+                                    .filter(|r| spec_matches(&JOBS, *r, p, value_of))
+                                    .map(|r| r.key as i64)
+                                    .collect();
+                                Ok(keys.iter().map(|k| ok.contains(k)).collect())
+                            },
+                            |_, k| Ok(k.to_vec()),
+                        )?;
+                        let what = format!("limit={limit} desc={descending} {direction:?}");
+                        assert_eq!(a, b, "{what}");
+                        assert_eq!(sa, sb, "{what}");
+                        assert!(
+                            batch_reads <= per_key_reads.div_ceil(RESIDUAL_BATCH) + 1,
+                            "{what}: {batch_reads} batches for {per_key_reads} candidates"
+                        );
+                    }
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// #3880: the budgeted total counts without `ORDER BY` and stops at its cap:
+/// exact below it, `(cap, true)` above it.
+#[test]
+fn capped_count_is_exact_below_the_cap_and_flags_above_it() {
+    use crate::query::{count_matching, count_matching_capped};
+    let store = ReadStore::open(None).unwrap();
+    store
+        .with_read_conn(|c| {
+            seed_history(c, 100)?;
+            let probe = vec![Predicate {
+                field: "type".to_owned(),
+                op: Op::Eq,
+                values: vec![Value::Text("probe".to_owned())],
+            }];
+            let exact = count_matching(c, &JOBS, &probe)?;
+            assert_eq!(exact, 103);
+            assert_eq!(count_matching_capped(c, &JOBS, &probe, 103)?, (103, false));
+            assert_eq!(
+                count_matching_capped(c, &JOBS, &probe, 1_000)?,
+                (103, false)
+            );
+            assert_eq!(count_matching_capped(c, &JOBS, &probe, 102)?, (102, true));
+            assert_eq!(count_matching_capped(c, &JOBS, &[], 0)?, (0, true));
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// #4111: a sparse filter no index seeks (`state != COMPLETED` over a
+/// growing completed history) stays within the count's VM step budget, and a
+/// spent budget reports a lower bound with `capped`. Below the budget the
+/// count is exact.
+#[test]
+fn capped_count_bounds_vm_steps_while_excluded_history_grows() {
+    use crate::query::step_budget::{STEP_GRANULARITY, steps_for_rows};
+    use crate::query::{count_matching, count_matching_capped, count_matching_capped_steps};
+    let open = vec![Predicate {
+        field: "state".to_owned(),
+        op: Op::Neq,
+        values: vec![Value::Int(state_code(JobState::Completed))],
+    }];
+    let cap = 100;
+    let budget = steps_for_rows(cap);
+    let mut spent = Vec::new();
+    for history in [100, 10_000, 60_000] {
+        let store = ReadStore::open(None).unwrap();
+        store
+            .with_read_conn(|c| {
+                seed_history(c, history)?;
+                let exact = count_matching(c, &JOBS, &open)?;
+                assert_eq!(exact, 5);
+                let (n, capped, steps) = count_matching_capped_steps(c, &JOBS, &open, cap, budget)?;
+                assert!(steps <= budget + STEP_GRANULARITY, "{history}: {steps}");
+                if capped {
+                    assert!(n <= exact, "a capped count is a lower bound");
+                } else {
+                    assert_eq!(n, exact);
+                }
+                if history == 100 {
+                    assert_eq!(count_matching_capped(c, &JOBS, &open, cap)?, (5, false));
+                }
+                if history == 60_000 {
+                    assert!(capped, "the scan must be cut short, not finished");
+                }
+                spent.push(steps);
+                Ok(())
+            })
+            .unwrap();
+    }
+    // The bound holds however much history is excluded.
+    assert!(spent[2] <= budget + STEP_GRANULARITY);
+}
+
+/// #4111: the page read is bounded the same way: a sparse SQL filter that
+/// would examine far more rows than the row budget pays for fails closed.
+#[test]
+fn page_scan_behind_a_sparse_filter_fails_closed_on_the_step_budget() {
+    use crate::query::{ReadModelError, ReadOptions, RowBudget, select_page};
+    let store = ReadStore::open(None).unwrap();
+    store
+        .with_read_conn(|c| {
+            seed_history(c, 60_000)?;
+            let spec = QuerySpec {
+                predicates: vec![Predicate {
+                    field: "state".to_owned(),
+                    op: Op::Neq,
+                    values: vec![Value::Int(state_code(JobState::Completed))],
+                }],
+                limit: 10,
+                ..QuerySpec::default()
+            };
+            let r = select_page(
+                c,
+                &JOBS,
+                &spec,
+                ReadOptions {
+                    budget: RowBudget(100),
+                    explain: false,
+                },
+                |_, _, _| Ok(true),
+                |_, k| Ok(k.to_vec()),
+            );
+            assert!(
+                matches!(r, Err(ReadModelError::RowBudgetExceeded { budget: 100 })),
+                "{r:?}"
+            );
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// An existing store opened by a build without the #3880 job indexes (the
+/// closed-state seek and the descending-sort twins) gains them on reopen, and
+/// the reopened store serves a closed-state search from them.
+#[test]
+fn reopening_an_older_store_adds_the_job_seek_indexes() {
+    let new: Vec<&str> = INDEXES
+        .iter()
+        .map(|i| i.name)
+        .filter(|n| n.ends_with("_desc") || *n == "qx_jobs_closed_state")
+        .collect();
+    assert_eq!(new.len(), 7, "{new:?}");
+    let (store, dir) = super::super::tests::reopen_without_indexes("3880", &new);
+    store
+        .with_read_conn(|c| {
+            let spec = QuerySpec {
+                predicates: vec![Predicate {
+                    field: "state".to_owned(),
+                    op: crate::query::Op::Eq,
+                    values: vec![Value::Int(CLOSED_STATES[0])],
+                }],
+                limit: 10,
+                ..Default::default()
+            };
+            let plan = explain_spec(c, &JOBS, &spec)?;
+            assert!(plan_uses_index(&plan, "qx_jobs_closed_state"), "{plan:?}");
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+    std::fs::remove_dir_all(&dir).unwrap();
 }

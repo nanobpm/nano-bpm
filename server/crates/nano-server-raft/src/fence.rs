@@ -76,5 +76,71 @@ pub fn next_epoch(cur_epoch: u64, cur_leader: u64, me: u64) -> u64 {
     }
 }
 
+/// The epoch stride of one manual-recovery GENERATION (ADR 0072, #3590):
+/// generation `g` promotes at epoch `g * RECOVERY_EPOCH_STRIDE`.
+pub const RECOVERY_EPOCH_STRIDE: u64 = 1 << 32;
+
+/// Why an operator-supplied recovery generation (#3590) cannot be used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryGenerationError {
+    /// Generation 0 is the voters' own lineage, never a recovery.
+    Zero,
+    /// `generation * RECOVERY_EPOCH_STRIDE` overflows the fence epoch.
+    TooLarge { max: u64 },
+    /// The generation's epoch does not supersede the epoch this observer
+    /// already saw: the operator must choose at least `min`.
+    NotAbove { seen_epoch: u64, min: u64 },
+}
+
+impl std::fmt::Display for RecoveryGenerationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Zero => write!(
+                f,
+                "recovery generation must be at least 1: choose one higher than every \
+                 generation used in an earlier observer promotion of this cluster"
+            ),
+            Self::TooLarge { max } => write!(f, "recovery generation must be at most {max}"),
+            Self::NotAbove { seen_epoch, min } => write!(
+                f,
+                "recovery generation is not above the fence epoch {seen_epoch} this observer \
+                 already saw: choose at least {min}, and higher than every generation used in \
+                 an earlier observer promotion of this cluster"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for RecoveryGenerationError {}
+
+/// The epoch a manually promoted observer claims at the operator-supplied
+/// recovery `generation`, for a partition whose register it last saw at
+/// `seen_epoch` (#3590).
+///
+/// The generation is chosen by the operator, never guessed: two observers
+/// that both last saw the same epoch cannot tell their recoveries apart
+/// locally, so any derived epoch could tie (and the lower node id would win,
+/// leaving a returning voter unfenced). Distinct generations give distinct
+/// epochs, and the later recovery (the higher generation) always wins. Fails
+/// closed when the generation is 0, overflows, or does not supersede what
+/// this observer already saw.
+#[inline]
+pub fn recovery_epoch(generation: u64, seen_epoch: u64) -> Result<u64, RecoveryGenerationError> {
+    if generation == 0 {
+        return Err(RecoveryGenerationError::Zero);
+    }
+    let max = u64::MAX / RECOVERY_EPOCH_STRIDE;
+    let Some(epoch) = generation.checked_mul(RECOVERY_EPOCH_STRIDE) else {
+        return Err(RecoveryGenerationError::TooLarge { max });
+    };
+    if epoch <= seen_epoch {
+        return Err(RecoveryGenerationError::NotAbove {
+            seen_epoch,
+            min: (seen_epoch / RECOVERY_EPOCH_STRIDE).saturating_add(1),
+        });
+    }
+    Ok(epoch)
+}
+
 #[cfg(test)]
 mod tests;

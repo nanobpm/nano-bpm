@@ -127,6 +127,208 @@ async fn enabling_needs_an_administrator_then_enforces_and_cannot_be_undone() {
     assert!(enforcing(&server).await);
 }
 
+/// A router behind the strict-mode middleware (#4092) whose handlers answer
+/// `200`, so a request's status says only whether the gate let it through.
+fn strict_router(server: &ServerImpl) -> axum::Router {
+    axum::Router::new()
+        .fallback(|| async { "ok" })
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&server.engine_enforcement),
+            crate::security_gate::strict_engine_enforcement,
+        ))
+}
+
+async fn rest_status(router: &axum::Router, method: &str, path: &str) -> u16 {
+    use tower::ServiceExt;
+    let req = http::Request::builder()
+        .method(method)
+        .uri(path)
+        .body(axum::body::Body::empty())
+        .expect("request");
+    router
+        .clone()
+        .oneshot(req)
+        .await
+        .expect("infallible")
+        .status()
+        .as_u16()
+}
+
+/// Every surface strict mode classifies: client writes are held while the
+/// policy is not in force; reads, identity set-up and operator traffic pass.
+async fn assert_strict_gate(server: &ServerImpl, holding: bool) {
+    let router = strict_router(server);
+    let write = if holding { 503 } else { 200 };
+    assert_eq!(
+        rest_status(&router, "POST", "/v2/messages/publication").await,
+        write
+    );
+    assert_eq!(
+        rest_status(&router, "POST", "/v2/process-instances").await,
+        write
+    );
+    assert_eq!(
+        rest_status(&router, "POST", "/v2/process-instances/search").await,
+        200,
+        "a search is a read"
+    );
+    assert_eq!(
+        rest_status(&router, "GET", "/v2/process-instances/1").await,
+        200
+    );
+    for identity in [
+        "/v2/authorizations",
+        "/v2/users",
+        "/v2/roles/admin/users/root",
+        "/v2/mapping-rules",
+        "/v2/groups",
+        "/v2/tenants",
+    ] {
+        assert_eq!(
+            rest_status(&router, "POST", identity).await,
+            200,
+            "{identity}"
+        );
+    }
+    assert_eq!(
+        rest_status(&router, "PUT", "/v2/roles/admin/users/root").await,
+        200
+    );
+    assert_eq!(
+        rest_status(&router, "POST", "/cluster/v2/status").await,
+        200
+    );
+    let publish: nano_falcon_protocol::ClientFrame = serde_json::from_value(serde_json::json!({
+        "type": "publishMessage", "corr": 1, "name": "go", "correlationKey": "k"
+    }))
+    .expect("a publish frame");
+    assert_eq!(
+        crate::falcon::strict_admits(server, &publish),
+        !holding,
+        "the Falcon frame is held exactly like its REST twin"
+    );
+    assert_forwarded_operator_exemption(server, holding);
+    assert_mcp_gate(server, holding).await;
+}
+
+/// A cancellation forwarded on `/cluster` keeps a trusted operator action's
+/// exemption on the owner, but a forwarded client cancellation, or a client
+/// claiming the operator member on `/falcon`, is held (#4092).
+fn assert_forwarded_operator_exemption(server: &ServerImpl, holding: bool) {
+    use nano_falcon_protocol::{Channel, ClientFrame, encode_forwarded_frame};
+    let cancel: ClientFrame = serde_json::from_value(serde_json::json!({
+        "type": "cancelInstance", "corr": 1, "instanceKey": "1"
+    }))
+    .expect("a cancel frame");
+    let alice = CallerClaims::user("alice");
+    let client = encode_forwarded_frame(&cancel, Some(&alice), false).expect("encodes");
+    let operator = encode_forwarded_frame(&cancel, None, true).expect("encodes");
+    let admits =
+        |channel, text: &str| crate::falcon::strict_admits_on(server, channel, text, &cancel);
+    assert_eq!(
+        admits(Channel::Cluster, &client),
+        !holding,
+        "forwarded client write"
+    );
+    assert!(
+        admits(Channel::Cluster, &operator),
+        "forwarded operator cancel"
+    );
+    assert_eq!(
+        admits(Channel::Client, &operator),
+        !holding,
+        "client cannot claim operator"
+    );
+}
+
+/// MCP write tools are held like their REST twins; read tools run (#4092).
+async fn assert_mcp_gate(server: &ServerImpl, holding: bool) {
+    let refused =
+        |v: &serde_json::Value| v.to_string().contains(engine_enforcement::STRICT_REFUSAL);
+    let cluster = crate::mcp::cluster_tools::cluster_tool_servers().remove(0);
+    let call = |name: &str| {
+        crate::mcp::handle_tool_call(
+            server,
+            &cluster,
+            serde_json::json!(1),
+            serde_json::json!({ "name": name, "arguments": {} }),
+        )
+    };
+    for write in [
+        "createProcessInstance",
+        "resolveIncident",
+        "completeUserTask",
+    ] {
+        assert_eq!(refused(&call(write).await), holding, "{write}");
+    }
+    assert!(!refused(&call("getTopology").await), "a read tool runs");
+}
+
+#[tokio::test]
+async fn strict_mode_holds_client_writes_until_an_administrator_lets_enforcement_in() {
+    let server = ServerImpl::default();
+    server
+        .engine_enforcement
+        .configure(engine_enforcement::Setting {
+            desired: Some(true),
+            strict: true,
+        });
+    let metrics = metrics_body(&server).await;
+    assert!(
+        metrics.contains("nanobpm_engine_enforcement_requested 1\n"),
+        "{metrics}"
+    );
+    assert!(
+        metrics.contains("nanobpm_engine_enforcement_effective 0\n"),
+        "{metrics}"
+    );
+
+    // Started with no administrator: enforcement cannot switch on, writes held.
+    assert_eq!(reconcile(&server, true).await, Ok(Step::NoAdministrator));
+    assert!(!server.refresh_engine_enforcement_effective().await);
+    assert_strict_gate(&server, true).await;
+
+    // Identity set-up is not held: an administrator is created ...
+    grant(
+        &server,
+        "root",
+        AuthorizationResourceType::Authorization,
+        AuthorizationResourceType::Authorization.supported(),
+    )
+    .await;
+    assert!(!server.refresh_engine_enforcement_effective().await);
+    // ... the reconcile then enables the policy, and writes resume.
+    assert!(matches!(
+        reconcile(&server, true).await,
+        Ok(Step::Enable(_))
+    ));
+    assert!(server.refresh_engine_enforcement_effective().await);
+    assert_strict_gate(&server, false).await;
+    let metrics = metrics_body(&server).await;
+    assert!(
+        metrics.contains("nanobpm_engine_enforcement_effective 1\n"),
+        "{metrics}"
+    );
+}
+
+#[tokio::test]
+async fn without_strict_mode_nothing_is_held() {
+    let server = ServerImpl::default();
+    server
+        .engine_enforcement
+        .configure(engine_enforcement::Setting {
+            desired: Some(true),
+            strict: false,
+        });
+    assert!(!server.refresh_engine_enforcement_effective().await);
+    assert_strict_gate(&server, false).await;
+    let metrics = metrics_body(&server).await;
+    assert!(
+        metrics.contains("nanobpm_engine_enforcement_strict 0\n"),
+        "{metrics}"
+    );
+}
+
 /// #4091: the reconciler checks for an administrator, then submits the
 /// policy. The last administrator's grant is revoked in between: the guarded
 /// command is rejected on the state it applies to and enforcement stays off.
@@ -249,4 +451,32 @@ async fn the_guarded_policy_waits_for_every_peer() {
             .await;
     }
     assert_eq!(server.identity_cluster_ready(&guarded).await, Ok(()));
+}
+
+/// #4092 defect class: a console mutation that drops operator provenance is
+/// exempt locally but refused (503) by a remote owner while strict mode is
+/// pending. Every console call into a shared mutation core must therefore run
+/// inside `operator_origin`, so a forwarded frame carries the exemption.
+#[test]
+fn every_console_mutation_core_runs_with_operator_origin() {
+    let src = include_str!("console_api.rs");
+    let mut checked = 0;
+    for (i, line) in src.lines().enumerate() {
+        let calls_core = line.contains("_core(") || line.contains("resolve_incident_operator(");
+        if !calls_core || line.trim_start().starts_with("//") || line.contains("fn ") {
+            continue;
+        }
+        checked += 1;
+        let start = i.saturating_sub(2);
+        let window: Vec<&str> = src.lines().skip(start).take(i - start + 1).collect();
+        assert!(
+            window.iter().any(|l| l.contains("operator_origin(")),
+            "console_api.rs:{} calls a mutation core without operator_origin: {line}",
+            i + 1
+        );
+    }
+    assert!(
+        checked >= 5,
+        "expected the five console mutations, found {checked}"
+    );
 }

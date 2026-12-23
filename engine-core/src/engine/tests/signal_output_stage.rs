@@ -153,6 +153,74 @@ fn an_oversized_recipient_output_is_staged_within_the_budget() {
     );
 }
 
+/// #4064: a staging builds the recipient's output once and slices every
+/// continuation (and the commit) from it, instead of rebuilding the whole
+/// output per chunk (O(K x N)); a cold engine rebuilds it once, identically.
+#[test]
+fn a_staging_builds_the_output_once() {
+    let (mut engine, _, mut log) = engine_with_log(BUDGET);
+    let mut commands = vec![engine.apply_command(broadcast()).unwrap()];
+    // Stage two chunks, then restart from the journal mid-staging.
+    let key = engine.pending_fanout_keys()[0];
+    commands.push(
+        engine
+            .apply_command(Command::ContinueFanout { key })
+            .unwrap(),
+    );
+    assert_eq!(engine.signal_output_plan_builds.get(), 1, "one build");
+    log.extend(commands.iter().flatten().cloned());
+    let mut cold = Engine::replay(log.iter().cloned());
+    cold.set_fanout_byte_budget(BUDGET);
+    let mut cold_commands = Vec::new();
+    continue_all(&mut cold, &mut cold_commands);
+    continue_all(&mut engine, &mut commands);
+    let staged = count(&commands, |e| matches!(e, Event::SignalOutputStaged { .. }));
+    assert!(staged > 2, "the output is split into {staged} chunks");
+    assert_eq!(engine.signal_output_plan_builds.get(), 1, "built once");
+    assert_eq!(cold.signal_output_plan_builds.get(), 1, "rebuilt once");
+    assert_eq!(commands[2..], cold_commands[..], "identical chunks");
+    assert_eq!(cold.state(), engine.state());
+}
+
+/// #4064: a retained plan is keyed by the input bounds it was evaluated
+/// under; a bounds change between chunks rebuilds it, as a cold engine would.
+#[test]
+fn a_bounds_change_rebuilds_the_retained_plan() {
+    let (mut engine, _) = engine_with(BUDGET);
+    engine.apply_command(broadcast()).unwrap();
+    let key = engine.pending_fanout_keys()[0];
+    engine
+        .apply_command(Command::ContinueFanout { key })
+        .unwrap();
+    assert_eq!(engine.signal_output_plan_builds.get(), 1);
+    engine.set_input_bounds(crate::model::InputBounds::Bounded);
+    engine
+        .apply_command(Command::ContinueFanout { key })
+        .unwrap();
+    assert_eq!(engine.signal_output_plan_builds.get(), 2, "rebuilt");
+}
+
+/// #4064: output mappings can read cluster variables, which staging does not
+/// halt, so any cluster-variable write drops every retained plan.
+#[test]
+fn a_cluster_variable_write_drops_retained_plans() {
+    let (mut engine, _) = engine_with(BUDGET);
+    engine.apply_command(broadcast()).unwrap();
+    assert!(!engine.signal_output_plan_cache.is_empty(), "plan retained");
+    engine
+        .apply_command(Command::CreateClusterVariable {
+            tenant_id: None,
+            name: "cv".into(),
+            value: Value::Null,
+            kind: crate::cluster_vars::ClusterVariableKind::Json,
+            metadata: BTreeMap::new(),
+            distributed: false,
+            revision: 0,
+        })
+        .unwrap();
+    assert!(engine.signal_output_plan_cache.is_empty(), "plan dropped");
+}
+
 /// Replaying the journal of a staged delivery rebuilds the same state.
 #[test]
 fn a_staged_delivery_replays_to_the_same_state() {
@@ -1437,4 +1505,123 @@ fn deferred_staging_draws_case(conditional: bool) {
     );
     let replayed = Engine::replay(log.iter().cloned());
     assert_eq!(replayed.state(), engine.state());
+}
+
+/// #4052 red/green: while the leader leaves the `signal-output-staging-v1`
+/// envelope bit off (a mixed-version cluster), an oversized recipient is
+/// delivered whole, as the previous release: no `SignalOutputStaged` (nor
+/// any other #3611 record) reaches the journal, nothing latches, and the
+/// instance ends exactly as without a budget.
+#[test]
+fn staging_disabled_by_the_envelope_never_journals_a_staged_record() {
+    let (mut engine, ik) = engine_with(BUDGET);
+    engine.set_signal_output_staging(false);
+    let mut commands = vec![engine.apply_command(broadcast()).unwrap()];
+    continue_all(&mut engine, &mut commands);
+    assert_eq!(
+        count(&commands, |e| matches!(
+            e,
+            Event::SignalOutputStaged { .. }
+                | Event::SignalOutputCommitted { .. }
+                | Event::SignalOutputStagingCleared { .. }
+        )),
+        0,
+        "a mixed-version cluster never receives a staged record"
+    );
+    assert_eq!(
+        count(&commands, |e| matches!(e, Event::SignalCorrelated { .. })),
+        1
+    );
+    assert!(!engine.signal_output_staging_required());
+    assert!(engine.state().snapshot_format_version() < crate::SNAPSHOT_FORMAT_VERSION);
+    let instance = engine.state().instances.get(&ik).unwrap();
+    assert_eq!(*instance.variables, unbounded_variables());
+}
+
+/// #4052: the first staged record latches the capability requirement; the
+/// latch is one-way (it outlives the commit), survives a snapshot round trip
+/// and journal replay, selects the current snapshot format, and keeps
+/// staging enabled once the envelope bit is off again.
+#[test]
+fn the_staging_latch_survives_snapshot_and_replay() {
+    let (mut engine, _ik, mut log) = engine_with_log(BUDGET);
+    assert!(!engine.signal_output_staging_required());
+    let first = engine.apply_command(broadcast()).unwrap();
+    assert!(
+        count(std::slice::from_ref(&first), |e| matches!(
+            e,
+            Event::SignalOutputStaged { .. }
+        )) > 0
+    );
+    assert!(engine.signal_output_staging_required());
+    log.extend(first);
+    let mut commands = Vec::new();
+    continue_all(&mut engine, &mut commands);
+    log.extend(commands.into_iter().flatten());
+    assert!(engine.state().staged_signal_outputs.is_empty());
+    assert!(
+        engine.signal_output_staging_required(),
+        "the latch outlives the commit"
+    );
+    assert_eq!(
+        engine.state().snapshot_format_version(),
+        crate::SNAPSHOT_FORMAT_VERSION
+    );
+    let replayed = Engine::replay(log.iter().cloned());
+    assert!(
+        replayed.signal_output_staging_required(),
+        "replay restores it"
+    );
+    let restored = Engine::from_snapshot(engine.snapshot());
+    assert!(
+        restored.signal_output_staging_required(),
+        "snapshot keeps it"
+    );
+    let json = serde_json::to_string(&engine.snapshot()).unwrap();
+    let decoded: crate::EngineSnapshot = serde_json::from_str(&json).unwrap();
+    assert!(Engine::from_snapshot(decoded).signal_output_staging_required());
+
+    // Latched: a later broadcast stages even with the envelope bit off.
+    let mut restored = restored;
+    restored.set_fanout_byte_budget(BUDGET);
+    restored.set_signal_output_staging(false);
+    restored
+        .apply_command(Command::create_instance_with("await-signal", blob()))
+        .unwrap();
+    let out = restored.apply_command(broadcast()).unwrap();
+    let mut commands = vec![out];
+    continue_all(&mut restored, &mut commands);
+    assert!(count(&commands, |e| matches!(e, Event::SignalOutputStaged { .. })) > 0);
+}
+
+/// #4052 review red/green: a snapshot written by #3611 before the sticky
+/// latch existed holds staged outputs with the latch absent (false). It
+/// must still require the capability, select the current snapshot format,
+/// and stay latched after the staging commits and erases the evidence.
+#[test]
+fn a_pre_latch_snapshot_with_staged_outputs_backfills_the_latch() {
+    let (mut engine, _ik) = engine_with(BUDGET);
+    engine.apply_command(broadcast()).unwrap();
+    assert!(!engine.state().staged_signal_outputs.is_empty());
+    let mut snapshot = engine.snapshot();
+    snapshot.state.signal_output_staging_latched = false;
+    // Before restoration the evidence alone already selects the format.
+    assert!(snapshot.state.signal_output_staging_required());
+    assert_eq!(
+        snapshot.state.snapshot_format_version(),
+        crate::SNAPSHOT_FORMAT_VERSION
+    );
+    let mut restored = Engine::from_snapshot(snapshot);
+    assert!(restored.state().signal_output_staging_latched, "backfilled");
+    let mut commands = Vec::new();
+    continue_all(&mut restored, &mut commands);
+    assert!(restored.state().staged_signal_outputs.is_empty());
+    assert!(
+        restored.signal_output_staging_required(),
+        "outlives the commit"
+    );
+    assert_eq!(
+        restored.state().snapshot_format_version(),
+        crate::SNAPSHOT_FORMAT_VERSION
+    );
 }

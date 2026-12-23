@@ -58,6 +58,12 @@ impl Engine {
         if !snapshot.state.pending_fanouts.is_empty() {
             snapshot.state.fanout_continuations_latched = true;
         }
+        // #4052 review: a snapshot written by #3611 before the sticky latch
+        // existed can hold staged signal outputs without it; latch it from
+        // that evidence before a commit or clear can erase it.
+        if !snapshot.state.staged_signal_outputs.is_empty() {
+            snapshot.state.signal_output_staging_latched = true;
+        }
         // #3927 review: a snapshot written before the sticky latch existed
         // can hold id-bearing subscriptions without it; latch it from that
         // evidence before evicting the last one can erase it.
@@ -182,6 +188,9 @@ impl Engine {
             boundary_payloads: std::collections::BTreeMap::new(),
             preapplied_signal_outputs: std::collections::BTreeSet::new(),
             committed_signal_outputs: std::collections::BTreeMap::new(),
+            signal_output_plan_cache: std::collections::BTreeMap::new(),
+            #[cfg(test)]
+            signal_output_plan_builds: std::cell::Cell::new(0),
             gateway_trigger_payloads: std::collections::BTreeMap::new(),
             pending_timer_fires: std::collections::VecDeque::new(),
             pending_signal_delivery: None,
@@ -212,6 +221,7 @@ impl Engine {
             fanout_byte_budget: super::fanout::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND,
             fanout_teardown_continuations: false,
             scope_teardown_stages: true,
+            signal_output_staging: true,
             adhoc_tool_boundaries: true,
             adhoc_script_tools: true,
             deployment_reused_definition: true,
@@ -1694,8 +1704,24 @@ impl Engine {
 /// never announcing the outstanding containers). Writing v15 makes such a
 /// build refuse the snapshot as `FormatMismatch` and fall back to replay,
 /// which rejects the journaled [`crate::Event::ScopeTeardownStaged`] as
-/// `UnknownVariant` (fail closed).
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 15;
+/// `UnknownVariant` (fail closed). A partition that also staged a signal
+/// recipient output writes version `16`: see
+/// [`PRE_SIGNAL_OUTPUT_STAGING_SNAPSHOT_FORMAT_VERSION`].
+///
+/// Version `16` is written once the partition journaled a staged signal
+/// recipient output (`State::signal_output_staging_latched`, #3611, #4052),
+/// whatever other latch is set. Its `staged_signal_outputs` buffer (and the
+/// instance halt it implies) is an unknown field a pre-#3611 build would
+/// silently drop. Writing v16 makes such a build refuse the snapshot as
+/// `FormatMismatch` and fall back to replay, which rejects the journaled
+/// [`crate::Event::SignalOutputStaged`] as `UnknownVariant` (fail closed).
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 16;
+
+/// The snapshot format version written once a scope teardown was staged
+/// (#3698), whatever older latch is set, but no signal recipient output was
+/// ever staged (#3611, #4052): the newest format a pre-#3611 build reads. See
+/// [`SNAPSHOT_FORMAT_VERSION`].
+pub const PRE_SIGNAL_OUTPUT_STAGING_SNAPSHOT_FORMAT_VERSION: u32 = 15;
 
 /// The snapshot format version written once the state depends on revisioned
 /// configuration distribution (#3606), whatever older latch is set, but no
@@ -1775,7 +1801,9 @@ pub const PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION: u32 = 5;
 pub const PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION: u32 = 6;
 
 /// The snapshot format version to WRITE for a snapshot whose state has the
-/// given one-way latches: [`SNAPSHOT_FORMAT_VERSION`] once a scope teardown
+/// given one-way latches: [`SNAPSHOT_FORMAT_VERSION`] once a signal recipient
+/// output was ever staged (#3611, #4052), else
+/// [`PRE_SIGNAL_OUTPUT_STAGING_SNAPSHOT_FORMAT_VERSION`] once a scope teardown
 /// was ever staged (#3698), else
 /// [`PRE_SCOPE_TEARDOWN_STAGES_SNAPSHOT_FORMAT_VERSION`] once a revisioned
 /// configuration write was ever applied (#3606), else
@@ -1813,9 +1841,12 @@ pub const fn snapshot_format_version(
     enforcement_policy_fenced: bool,
     config_distribution_latched: bool,
     scope_teardown_staged: bool,
+    signal_output_staging_latched: bool,
 ) -> u32 {
-    if scope_teardown_staged {
+    if signal_output_staging_latched {
         SNAPSHOT_FORMAT_VERSION
+    } else if scope_teardown_staged {
+        PRE_SIGNAL_OUTPUT_STAGING_SNAPSHOT_FORMAT_VERSION
     } else if config_distribution_latched {
         PRE_SCOPE_TEARDOWN_STAGES_SNAPSHOT_FORMAT_VERSION
     } else if boundary_canceling_listeners_latched {
@@ -1855,7 +1886,15 @@ impl State {
             self.enforcement_policy_fenced,
             self.config_distribution_required(),
             self.scope_teardown_staged,
+            self.signal_output_staging_required(),
         )
+    }
+
+    /// Whether this state depends on `signal-output-staging-v1` (#4052):
+    /// the sticky latch, or staged outputs a pre-latch (#3611) snapshot
+    /// carried without it. A reader without the capability drops them.
+    pub fn signal_output_staging_required(&self) -> bool {
+        self.signal_output_staging_latched || !self.staged_signal_outputs.is_empty()
     }
 
     /// Whether this state depends on revisioned configuration distribution
