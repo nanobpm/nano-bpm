@@ -64,6 +64,7 @@ pub const INCIDENTS: ResourceDecl = ResourceDecl {
             sortable: true,
         },
     ],
+    seeds: &[],
     guards: &[],
 };
 
@@ -129,6 +130,7 @@ pub const USER_TASKS: ResourceDecl = ResourceDecl {
             sortable: true,
         },
     ],
+    seeds: &[],
     guards: &[],
 };
 
