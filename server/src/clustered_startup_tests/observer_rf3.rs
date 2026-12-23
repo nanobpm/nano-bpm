@@ -2680,3 +2680,166 @@ async fn failed_marker_retirement_fences_the_member() {
         "the register does not move, so a retry still wins the fence"
     );
 }
+
+/// Builds a fresh process for `node` over the same topology: empty in-memory
+/// engines, no Raft member hosted yet.
+fn restart_process(node: &ServerImpl) -> ServerImpl {
+    let topology = node.engine.topology().clone();
+    let journals: Vec<Journal> = topology
+        .local_partitions()
+        .iter()
+        .map(|p| Journal::in_memory_partition(*p))
+        .collect();
+    build_server_in_memory(journals, topology)
+}
+
+/// #3704: a returning voter that stepped down to a promoted observer's
+/// lineage records the adoption durably and discards its old voting log
+/// before it acknowledges. Restarted, the returned voters boot every
+/// partition as a receiver of the promoted lineage: they never resume or
+/// form the old group, so they cannot re-form the old quorum while the
+/// promoted observer still accepts writes. Red before the fix: the
+/// restarted owner formed its partition's old voting group again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn returned_voters_restart_as_receivers_and_never_reform_the_old_quorum() {
+    let nodes = start_observer_cluster().await;
+    let observer = &nodes[OBSERVER as usize];
+    let roots: Vec<tempfile::TempDir> = (0..2)
+        .map(|_| tempfile::tempdir().expect("tempdir"))
+        .collect();
+    for (i, root) in roots.iter().enumerate() {
+        set_promotion_root(&nodes[i], root.path());
+        // The in-process voters replicate onto volatile logs: a stand-in
+        // for each one's durable voting log of the old lineage.
+        for p in 0..3u64 {
+            let dir = crate::promoted_lineage::member_dir(root.path(), p);
+            std::fs::create_dir_all(&dir).expect("old voting log");
+            std::fs::write(dir.join("old-lineage"), b"voting log").expect("old entry");
+        }
+    }
+    assert!(
+        eventually(|| (0..3).all(|p| leader_view(&nodes[0], p).is_some())).await,
+        "every partition elects a leader"
+    );
+    deploy_obs(&nodes[leader_view(&nodes[0], 0).expect("p0 leader") as usize]).await;
+    for p in 0..3u64 {
+        let leader = &nodes[leader_view(&nodes[0], p).expect("leader") as usize];
+        assert!(
+            await_observer_learner(leader, p).await,
+            "observer learns p{p}"
+        );
+        create_obs_on(leader, p).await;
+        let idx = leader
+            .raft_registry()
+            .get(p)
+            .expect("leader hosts p")
+            .raft
+            .metrics()
+            .borrow()
+            .last_log_index;
+        observer
+            .raft_registry()
+            .get(p)
+            .expect("observer hosts p")
+            .raft
+            .wait(Some(std::time::Duration::from_secs(30)))
+            .applied_index_at_least(idx, "the observer applies the leader's log")
+            .await
+            .unwrap_or_else(|e| panic!("observer p{p} up to {idx:?}: {e}"));
+    }
+    kill_every_voter(&nodes).await;
+    let report = observer
+        .promote_observer(1)
+        .await
+        .expect("promotion allowed once every voter is lost");
+    let epochs: Vec<u64> = report.iter().map(|r| r.epoch).collect();
+
+    // Voters 0 and 1 return (a quorum of the old group); voter 2 stays lost.
+    for i in 0..2u32 {
+        observer.peers.heal_node(i).await;
+        nodes[i as usize].peers.heal_node(OBSERVER).await;
+    }
+    nodes[0].peers.heal_node(1).await;
+    nodes[1].peers.heal_node(0).await;
+    let me = u64::from(OBSERVER);
+    assert!(
+        eventually(|| (0..2).all(|i| (0..3u64)
+            .all(|p| nodes[i].receiver_adopted_for(p) == Some((epochs[p as usize], me)))))
+        .await,
+        "the fence loop makes both returning voters step down on every partition"
+    );
+    for (i, root) in roots.iter().enumerate() {
+        let record = crate::adopted_lineage::read_record(root.path())
+            .expect("readable record")
+            .expect("the step-down is recorded durably");
+        assert_eq!(record.node, i as u64);
+        for p in 0..3u64 {
+            assert_eq!(
+                record.of(p),
+                Some(crate::adopted_lineage::AdoptedPartition {
+                    partition: p,
+                    epoch: epochs[p as usize],
+                    leader: me,
+                }),
+                "node {i} recorded p{p}'s adopted lineage"
+            );
+            assert!(
+                !crate::promoted_lineage::member_dir(root.path(), p).exists(),
+                "node {i} discarded its old voting log of p{p}"
+            );
+        }
+    }
+
+    // Restart both returned voters as fresh processes over the same data
+    // roots. Each must come back without any voting membership of the old
+    // group: hosting one (resumed or freshly formed) is what lets the old
+    // quorum elect a leader beside the promoted observer.
+    for node in &nodes[..2] {
+        for p in 0..3u64 {
+            if let Some(part) = node.raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+    let restarted: Vec<ServerImpl> = (0..2).map(|i| restart_process(&nodes[i])).collect();
+    for (node, root) in restarted.iter().zip(&roots) {
+        set_promotion_root(node, root.path());
+        for n in 0..4u32 {
+            node.peers.fail_node(n).await;
+        }
+    }
+    tokio::time::timeout(
+        std::time::Duration::from_secs(90),
+        futures_util::future::join_all(restarted.iter().map(|n| n.raft_bootstrap())),
+    )
+    .await
+    .expect("the returned voters boot");
+    // Several election timeouts.
+    tokio::time::sleep(std::time::Duration::from_millis(2000)).await;
+    for (i, node) in restarted.iter().enumerate() {
+        for p in 0..3u64 {
+            assert!(node.raft_registry().get(p).is_some(), "node {i} hosts p{p}");
+            assert_eq!(
+                voters_of(node, p),
+                Vec::<u64>::new(),
+                "node {i} hosts p{p} as a receiver, not a member of the old voting group"
+            );
+            assert!(!node.i_lead_raft(p), "node {i} never leads p{p}");
+            assert!(
+                node.promotion_epoch_is(p, epochs[p as usize], me),
+                "node {i} still follows the promoted lineage of p{p}"
+            );
+            assert_eq!(node.receiver_adopted_for(p), Some((epochs[p as usize], me)));
+        }
+    }
+    for p in 0..3u64 {
+        assert!(observer.i_lead_raft(p), "the observer still leads p{p}");
+    }
+    for node in nodes.iter().chain(&restarted) {
+        for p in 0..3u64 {
+            if let Some(part) = node.raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+}

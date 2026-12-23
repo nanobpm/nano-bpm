@@ -44,6 +44,7 @@ mod search_handler_bench;
 // Always built (not console-gated): the REST poll registry feeds the published
 // `nanobpm_job_type_workers` gauge on every build — only the console *routes*
 // that render the data stay feature-gated (issue #1294).
+mod adopted_lineage;
 mod consumers;
 #[cfg(test)]
 mod decision_instance_filter_date_tests;
@@ -25305,6 +25306,12 @@ impl ServerImpl {
 
             // #3703: resume a committed manual observer promotion's lineage.
             let promoted = server.recover_promoted_lineage_at_boot(&topology);
+            // #3704: partitions this node stepped down from to a promoted
+            // observer's lineage before the restart. Each is hosted as a
+            // receiver of that lineage, never on its old voting log, and is
+            // never formed here, so returning voters cannot re-form the old
+            // quorum beside the promoted observer.
+            let adopted = server.recover_adopted_lineages_at_boot(&topology);
 
             // Host a member for every partition this node replicates. For a
             // partition this node OWNS, the Raft state machine drives the SAME
@@ -25327,7 +25334,10 @@ impl ServerImpl {
                 // FRESH receiver (empty log) after the probe instead; a partition
                 // with no incumbent resumes its on-disk lineage there. Followers
                 // (non-owned replicas) host now — a learner never campaigns.
-                if server.reclaim_via_handoff && topology.leader_of(p) == topology.node_id {
+                if server.reclaim_via_handoff
+                    && topology.leader_of(p) == topology.node_id
+                    && !adopted.contains_key(&p)
+                {
                     continue;
                 }
                 // A partition this node OWNS is served + exported locally; its
@@ -25349,6 +25359,12 @@ impl ServerImpl {
                 if let Some(epoch) = promoted.as_ref().and_then(|m| m.epoch_of(p)) {
                     server
                         .resume_promoted_partition(p, epoch, engine, transport.clone())
+                        .await;
+                    continue;
+                }
+                if let Some(entry) = adopted.get(&p) {
+                    server
+                        .host_adopted_receiver(p, *entry, engine, transport.clone(), evict_terminal)
                         .await;
                     continue;
                 }
@@ -25639,6 +25655,11 @@ impl ServerImpl {
                 // Phase E: a reachable peer leads this owned partition — defer to a
                 // leadership hand-off (recovery tick) instead of forming a competing
                 // group. Leave the member an uninitialized receiver.
+                // #3704: likewise a partition this node stepped down from: it
+                // follows the adopted lineage and never forms the old group.
+                if adopted.contains_key(&p) {
+                    continue;
+                }
                 if handoff_incumbents.contains(&p) {
                     tracing::info!(
                         "raft: node {} deferring partition {p} to leadership hand-off (a peer leads it)",
@@ -29014,6 +29035,16 @@ impl ServerImpl {
         {
             return false;
         }
+        // #3704: a returning voter stepping down to a promoted observer's
+        // lineage records the adoption durably, and discards its old voting
+        // log, BEFORE it acknowledges; a restart then boots it as a receiver
+        // and never re-forms the old quorum. A failure leaves the adoption
+        // pending, so the member stays fenced and a re-announcement retries.
+        if let Some((epoch, _)) = expected
+            && !self.persist_adopted_lineage(p, epoch, leader_node)
+        {
+            return false;
+        }
         // Test-only overlap probe: entering the critical section increments the
         // depth, leaving it decrements. The rebuild lock keeps this at most 1; a
         // concurrent rebuild that slipped past the lock would push it to 2.
@@ -29055,6 +29086,9 @@ impl ServerImpl {
                 self.install_raft_group(p, part.clone(), adoption_token);
                 self.bind_unseeded_generation(p, &part);
                 if let Some((epoch, _)) = expected {
+                    // #3704: the old member is retired, so its voting log
+                    // can go; boot finishes a discard that fails here.
+                    self.discard_adopted_voting_log(p);
                     self.receiver_adopted
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())

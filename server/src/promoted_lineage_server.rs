@@ -8,8 +8,8 @@ use std::sync::Arc;
 use crate::deepthi::DeepthiHandle;
 use crate::{
     CompletedObserverPromotion, ObserverPromotion, ObserverPromotionError, ServerImpl,
-    promoted_lineage, promotion_formed_epoch_marker, raft_log_dir_for, refuse_to_start,
-    restart_safe_formed_epoch,
+    adopted_lineage, promoted_lineage, promotion_formed_epoch_marker, raft_log_dir_for,
+    refuse_to_start, restart_safe_formed_epoch,
 };
 
 impl ServerImpl {
@@ -520,5 +520,135 @@ pub(crate) fn fmt_promotion_error(
              an observer; retry the promotion"
         ),
         _ => Ok(()),
+    }
+}
+
+impl ServerImpl {
+    /// Persists this node's step-down to `leader_node`'s lineage of `p` at
+    /// `epoch` (#3704), when [`adopted_lineage::must_persist`] says so.
+    /// `false` when the record could not be written: the step-down must not
+    /// be acknowledged.
+    pub(crate) fn persist_adopted_lineage(&self, p: u64, epoch: u64, leader_node: u64) -> bool {
+        let Some(root) = self.observer_promotion_root() else {
+            return true;
+        };
+        let topology = self.engine.topology();
+        let leader_is_observer = u32::try_from(leader_node).is_ok_and(|n| topology.is_observer(n));
+        if !adopted_lineage::must_persist(
+            leader_is_observer,
+            adopted_lineage::is_recorded(&root, p),
+        ) {
+            return true;
+        }
+        let me = u64::from(topology.node_id);
+        match adopted_lineage::record_adoption(&root, me, p, epoch, leader_node) {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::error!(
+                    "node {me} cannot record its adoption of node {leader_node}'s lineage of \
+                     partition {p} (epoch {epoch}); not acknowledging the step-down: {e}"
+                );
+                false
+            }
+        }
+    }
+
+    /// Discards the old voting log of `p` once its member retired (#3704),
+    /// when an adoption record covers `p`. Best effort: boot finishes it.
+    pub(crate) fn discard_adopted_voting_log(&self, p: u64) {
+        let Some(root) = self.observer_promotion_root() else {
+            return;
+        };
+        if !matches!(adopted_lineage::read_record(&root), Ok(Some(r)) if r.of(p).is_some()) {
+            return;
+        }
+        if let Err(e) = adopted_lineage::discard_voting_log(&root, p) {
+            tracing::warn!(
+                "cannot discard the superseded voting log of partition {p} ({e}); it is \
+                 discarded at the next boot"
+            );
+        }
+    }
+
+    /// The receiver lineages this node recorded before a restart (#3704).
+    /// Seeds the promotion register and the completed-adoption record of
+    /// each, so the node follows the recorded leader and never forms or
+    /// resumes the old group. Refuses to start on an unreadable or foreign
+    /// record. Empty without a data root.
+    pub(crate) fn recover_adopted_lineages_at_boot(
+        &self,
+        topology: &crate::cluster::Topology,
+    ) -> std::collections::HashMap<u64, adopted_lineage::AdoptedPartition> {
+        let Some(root) = self.observer_promotion_root() else {
+            return std::collections::HashMap::new();
+        };
+        let me = u64::from(topology.node_id);
+        let record = match adopted_lineage::recover_at_boot(&root, me, topology.num_partitions) {
+            Ok(Some(record)) => record,
+            Ok(None) => return std::collections::HashMap::new(),
+            Err(e) => refuse_to_start(&e),
+        };
+        let mut map = self
+            .promotion_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut adopted = self
+            .receiver_adopted
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut out = std::collections::HashMap::new();
+        for e in &record.partitions {
+            let (cur_epoch, cur_leader) = map
+                .get(&e.partition)
+                .copied()
+                .unwrap_or((0, crate::fence::NO_LEADER));
+            if crate::fence::wins(cur_epoch, cur_leader, e.epoch, e.leader) {
+                map.insert(e.partition, (e.epoch, e.leader));
+            }
+            adopted.insert(e.partition, (e.epoch, e.leader));
+            out.insert(e.partition, *e);
+        }
+        out
+    }
+
+    /// Hosts partition `p` at boot as a fresh receiver of the lineage this
+    /// node recorded adopting (#3704), never on its old voting log. Skips a
+    /// partition already hosted.
+    pub(crate) async fn host_adopted_receiver(
+        &self,
+        p: u64,
+        adopted: adopted_lineage::AdoptedPartition,
+        engine: DeepthiHandle,
+        transport: Arc<dyn crate::raft_net::RaftTransport>,
+        evict_terminal: bool,
+    ) {
+        let me = u64::from(self.engine.topology().node_id);
+        let _rebuild_guard = self.partition_rebuild_lock(p).lock_owned().await;
+        if self.raft_registry().get(p).is_some() {
+            return;
+        }
+        match crate::raft::RaftPartition::bootstrap_receiver_healing(
+            me,
+            p,
+            engine,
+            transport,
+            evict_terminal,
+        )
+        .await
+        {
+            Ok(part) => {
+                self.raft_registry().insert(Arc::new(part));
+                tracing::warn!(
+                    "node {me} hosts partition {p} as a receiver of node {}'s lineage (epoch \
+                     {}) it adopted before the restart; it does not resume its old voting \
+                     log (#3704)",
+                    adopted.leader,
+                    adopted.epoch
+                );
+            }
+            Err(e) => refuse_to_start(&format!(
+                "partition {p}: cannot host the adopted receiver lineage: {e}"
+            )),
+        }
     }
 }

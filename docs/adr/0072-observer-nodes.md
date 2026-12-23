@@ -152,10 +152,9 @@ never promotes itself.
   - **Restart behaviour.** With a data directory, the promoted observer survives a restart (see
     *Durable promoted lineage* below). Without one (an in-memory deployment) the promoted lineage
     stays volatile: the report says `"durable": false`, and a restart loses the recovered state and
-    later writes and boots the node as an observer again. Do not restart the returning voters
-    after a promotion: a returning voter keeps its adopted receiver lineage only in memory, so
-    another restart can let the old voters re-form their quorum beside the promoted observer
-    (https://github.com/nanobpm/nano-bpm/issues/3704). If a
+    later writes and boots the node as an observer again. A returning voter may be restarted
+    after it stepped down (https://github.com/nanobpm/nano-bpm/issues/3704): see *Returning
+    voters*. If a
     promoted lineage's Raft core shuts down, it is not rebuilt; re-run the command with a higher
     generation.
   - **Reseeding of receivers.** A receiver rebuilt empty (its engine died or was fenced) is
@@ -177,6 +176,19 @@ never promotes itself.
     adoption is recorded per `(epoch, leader)`, not yet bound to the live receiver member, so a
     receiver that is later rebuilt is still reported as adopted until the fence loop re-adds it
     (https://github.com/nanobpm/nano-bpm/issues/3773).
+    With a data directory the step-down is durable (#3704, `adopted_lineage`): before it
+    retires its old member and acknowledges, the voter writes `<data_dir>/raft/adopted-lineage.json`
+    (the adopted epoch and leader of each partition; temp file, fsync, rename, fsync of the
+    directory), and once the old member is retired it deletes its old voting log
+    `<data_dir>/raft/p<N>`. If the record cannot be written the step-down is not acknowledged and
+    the fence loop retries. At boot every recorded partition is hosted as a fresh receiver of the
+    recorded leader, with the promotion register seeded from the record; it never resumes the old
+    log (a leftover one is deleted) and is never formed as a group by this node, so restarted
+    returning voters cannot re-form the old quorum beside the promoted observer. A record that is
+    unreadable, names another node or an unknown partition refuses to start. The record only
+    moves forward (a later adoption of the partition rewrites it); it is never retired
+    automatically, so voting stays with the promoted lineage until the operator re-forms the
+    cluster (https://github.com/nanobpm/nano-bpm/issues/4104).
   - **One promotion at a time, per observer.** A node-wide guard serializes requests on one
     observer, and each partition is staged under its own rebuild lock. There is no single lock
     held across every partition from staging to publish, and nothing coordinates two observers:
@@ -227,7 +239,7 @@ https://github.com/nanobpm/nano-bpm/issues/3703. Two decisions:
   the persisted formed-epoch watermark (`<data_dir>/raft/p<N>.promotion-formed-epoch`) is not the
   marked epoch (`promoted_lineage::verify_recovered_lineage`). The completed-promotion record and
   the fence loop are restored too, so a repeated request at the same generation is idempotent.
-  Fencing the returning old voters stays in https://github.com/nanobpm/nano-bpm/issues/3704.
+  Fencing the returning old voters across their restart is delivered by https://github.com/nanobpm/nano-bpm/issues/3704 (see *Returning voters*).
 - **No restaging over a committed lineage.** While a committed marker exists, any new promotion
   request (any generation) is refused with HTTP 409 before anything changes: no marker removal,
   no directory cleared, no member touched. Clearing the marked directories before replacements
