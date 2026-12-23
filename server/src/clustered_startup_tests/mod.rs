@@ -21910,6 +21910,22 @@ fn raft_applied_total(node: &ServerImpl) -> u64 {
         .sum()
 }
 
+/// openraft publishes `last_applied` on its metrics watch asynchronously,
+/// after the `client_write` that applied the entry has already returned, so a
+/// read straight after the write can observe the previous value. Wait
+/// (bounded) for the published total to pass `floor`; return the last value.
+async fn wait_raft_applied_above(node: &ServerImpl, floor: u64) -> u64 {
+    let mut total = raft_applied_total(node);
+    for _ in 0..250 {
+        if total > floor {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        total = raft_applied_total(node);
+    }
+    total
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn standalone_decision_evaluate_and_delete_replicate_through_raft() {
     // #1305 review: a standalone evaluation (and its deletion) is a durable
@@ -21957,7 +21973,7 @@ async fn standalone_decision_evaluate_and_delete_replicate_through_raft() {
         Resp::Status200_TheDecisionWasEvaluated(r) => r,
         other => panic!("evaluate through raft should be 200, got {other:?}"),
     };
-    let after_eval = raft_applied_total(&node0);
+    let after_eval = wait_raft_applied_above(&node0, before).await;
     assert!(
         after_eval > before,
         "the evaluation entered the Raft log ({before} -> {after_eval})"
@@ -21998,7 +22014,7 @@ async fn standalone_decision_evaluate_and_delete_replicate_through_raft() {
         ),
         "{deleted:?}"
     );
-    let after_delete = raft_applied_total(&node0);
+    let after_delete = wait_raft_applied_above(&node0, after_eval).await;
     assert!(
         after_delete > after_eval,
         "the deletion entered the Raft log ({after_eval} -> {after_delete})"
