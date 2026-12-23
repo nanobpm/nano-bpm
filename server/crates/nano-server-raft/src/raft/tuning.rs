@@ -347,6 +347,11 @@ pub struct LogRetention {
 /// whose gap fits the window catches up by log replication, exactly as under
 /// P3; a larger gap installs a snapshot, which P3 also did once its cap was hit.
 /// The cost is that the window is retained on disk even with no lagging target.
+/// The unit of that cost is one **disk-backed partition replica**: every
+/// replica keeps its own window, so a node hosting `n` disk-backed replicas
+/// retains up to `n` windows (at 0.5–2 KiB per entry, the 400_000-entry
+/// default is roughly 200–800 MiB per replica, not per node). In-memory
+/// partitions keep only `keep_logs`.
 ///
 /// The purge batch is sized to the window (`window / 16`, floored at openraft's
 /// default 256) so a large window is purged in a few large deletes rather than

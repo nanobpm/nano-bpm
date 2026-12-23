@@ -410,9 +410,29 @@ struct ScannedEntry {
 /// valid for random-access reads regardless of codec. Also returns the total bytes
 /// walked (the physical segment size, used for append/roll accounting). Errors on a
 /// malformed/torn record, matching the pre-codec line-based scan's strictness.
+///
+/// Test-only collecting wrapper over [`scan_segment_each`]; replay streams
+/// records instead, so it never holds a whole segment's decoded entries.
+#[cfg(test)]
 fn scan_segment(path: &Path) -> io::Result<(Vec<ScannedEntry>, usize)> {
-    let raw = fs::read(path)?;
     let mut out = Vec::new();
+    let total = scan_segment_each(path, |r| {
+        out.push(r);
+        Ok(())
+    })?;
+    Ok((out, total))
+}
+
+/// Streams a segment file's records to `on_record` one at a time, in file
+/// order, and returns the physical segment size. Only one decoded entry exists
+/// at a time here: a compressed segment can decode to far more than its
+/// on-disk size, so the caller (startup replay) enforces the resident-RAM
+/// budget per record, not per segment (#3404).
+fn scan_segment_each(
+    path: &Path,
+    mut on_record: impl FnMut(ScannedEntry) -> io::Result<()>,
+) -> io::Result<usize> {
+    let raw = fs::read(path)?;
     let mut i = 0usize;
     while i < raw.len() {
         let (rec_len, is_frame) = if raw[i] == FRAME_MAGIC {
@@ -461,17 +481,17 @@ fn scan_segment(path: &Path) -> io::Result<(Vec<ScannedEntry>, usize)> {
         } else {
             rec_len
         };
-        out.push(ScannedEntry {
+        on_record(ScannedEntry {
             index: entry.log_id.index,
             log_id: entry.log_id,
             offset: i,
             len: rec_len,
             ram_len,
             entry,
-        });
+        })?;
         i += rec_len;
     }
-    Ok((out, raw.len()))
+    Ok(raw.len())
 }
 
 /// Parses a segment file name (`seg-<start>.ndjson`) back to its start index.
@@ -1052,9 +1072,10 @@ impl RaftLogStore {
         // garbage — unlink it now to reclaim the space.
         //
         // The resident-RAM budget is enforced while replaying, after each
-        // segment: older entries are kept as disk references (`entry == None`),
-        // so peak decoded memory is the budget plus one segment's records, not
-        // the whole retained log (#3404).
+        // record: older entries are kept as disk references (`entry == None`),
+        // so peak decoded memory is the budget plus one entry, not a segment
+        // (which, compressed, can decode far past its on-disk size) and not the
+        // whole retained log (#3404).
         let mut log: BTreeMap<u64, Stored> = BTreeMap::new();
         let mut log_bytes: usize = 0;
         let mut ram_total: usize = 0;
@@ -1066,9 +1087,8 @@ impl RaftLogStore {
         for (pos, &start) in starts.iter().enumerate() {
             let is_last = pos + 1 == starts.len();
             let path = seg_path(&dir, start);
-            let (records, seg_bytes) = scan_segment(&path)?;
             let mut last: Option<u64> = None;
-            for r in records {
+            let seg_bytes = scan_segment_each(&path, |r| {
                 last = Some(r.index);
                 if purged_upto.map(|p| r.index > p).unwrap_or(true) {
                     log_bytes += r.len;
@@ -1084,13 +1104,14 @@ impl RaftLogStore {
                             entry: Some(r.entry),
                         },
                     );
+                    #[cfg(test)]
+                    {
+                        replay_peak_ram = replay_peak_ram.max(ram_total);
+                    }
+                    demote_to_budget(&mut log, &mut ram_total, ram_budget, &mut demote_scan_from);
                 }
-            }
-            #[cfg(test)]
-            {
-                replay_peak_ram = replay_peak_ram.max(ram_total);
-            }
-            demote_to_budget(&mut log, &mut ram_total, ram_budget, &mut demote_scan_from);
+                Ok(())
+            })?;
             let fully_purged = matches!((last, purged_upto), (Some(l), Some(p)) if l <= p);
             if fully_purged && !is_last {
                 let _ = fs::remove_file(&path);
@@ -1756,7 +1777,7 @@ mod tests {
     /// #3404: a restart replays the retained log under the resident-RAM budget.
     /// Older entries become disk references while the segments are decoded, so
     /// the peak resident footprint during replay is the budget plus one
-    /// segment, not the whole retained log, and every entry stays readable.
+    /// entry, not the whole retained log, and every entry stays readable.
     #[tokio::test]
     async fn replay_holds_the_ram_budget_while_decoding_segments() {
         let dir = tmp_dir("replay-budget");
@@ -1772,9 +1793,9 @@ mod tests {
         let mut store = RaftLogStore::open_with_budget(&dir, budget).unwrap();
         {
             let inner = store.inner.lock().unwrap_or_else(|e| e.into_inner());
-            // Budget + one 4-entry segment (with a little slack for the
-            // variable-width index in each record).
-            let bound = budget + per_entry * 4 + 16;
+            // Budget + one entry (with a little slack for the variable-width
+            // index in each record).
+            let bound = budget + per_entry + 16;
             assert!(
                 inner.replay_peak_ram <= bound,
                 "replay peaked at {} bytes, bound {bound} (whole log {total})",
@@ -1785,6 +1806,42 @@ mod tests {
             assert!(resident <= 2, "{resident} entries stayed resident");
         }
         assert_eq!(indices_in(&mut store).await, (0..32).collect::<Vec<_>>());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #3404 review: a compressed segment decodes to far more than its on-disk
+    /// size, so the budget must hold per decoded record, not after a whole
+    /// segment is decoded. One segment of highly compressible frames, budget of
+    /// two entries: the replay peak stays within the budget plus one entry.
+    #[tokio::test]
+    async fn replay_holds_the_ram_budget_inside_a_compressed_segment() {
+        let dir = tmp_dir("replay-budget-compressed");
+        let mut file = Vec::new();
+        let mut ram_len = 0usize;
+        for i in 0..16u64 {
+            let (frame, json) = framed_record(&big_entry(i, 64 * 1024));
+            ram_len = ram_len.max(json.len() + 1);
+            file.extend_from_slice(&frame);
+        }
+        std::fs::write(seg_path(&dir, 0), &file).unwrap();
+        let decoded_total = ram_len * 16;
+        assert!(
+            file.len() * 4 < decoded_total,
+            "the segment is compressible"
+        );
+        let budget = ram_len * 2;
+        let mut store = RaftLogStore::open_with_budget(&dir, budget).unwrap();
+        {
+            let inner = store.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let bound = budget + ram_len;
+            assert!(
+                inner.replay_peak_ram <= bound,
+                "replay peaked at {} bytes inside one segment, bound {bound} (decoded {decoded_total})",
+                inner.replay_peak_ram
+            );
+            assert!(inner.ram_bytes <= budget, "the budget holds after open");
+        }
+        assert_eq!(indices_in(&mut store).await, (0..16).collect::<Vec<_>>());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

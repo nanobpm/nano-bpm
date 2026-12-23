@@ -60,15 +60,29 @@ async fn boot(
     part
 }
 
-/// Proposes until the leader's log reaches `target` exactly.
+/// Grows the leader's log to `target` exactly. The starting index is read from
+/// the Raft core (its committed index: every earlier proposal has returned, so
+/// nothing is in flight), not from metrics, which can trail a returned
+/// `propose`; a fixed number of proposals is submitted, then the metrics are
+/// awaited (#3404 review).
 async fn grow_to(leader: &RaftPartition, target: u64) {
-    while last_log(leader) < target {
+    let start = leader
+        .raft
+        .with_raft_state(|st| st.local_committed().map(|l| l.index).unwrap_or(0))
+        .await
+        .expect("read raft state");
+    assert!(start <= target, "log at {start} is already past {target}");
+    for _ in start..target {
         leader
             .propose(deploy_command(), 2_000)
             .await
             .expect("propose");
     }
-    assert_eq!(last_log(leader), target, "one entry per proposal");
+    assert!(
+        wait_until(5_000, || last_log(leader) == target).await,
+        "one entry per proposal: log at {}, want {target}",
+        last_log(leader)
+    );
 }
 
 /// Snapshots the leader at its applied index `at` and waits for it.
