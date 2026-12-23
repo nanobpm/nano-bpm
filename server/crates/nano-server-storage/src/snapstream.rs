@@ -80,34 +80,47 @@ pub(crate) struct InstanceChunk {
     end: bool,
 }
 
-/// The control frame: everything in the snapshot **except** the per-instance
-/// payloads, plus the absolute event count the snapshot covers. `control` is the
-/// full [`EngineSnapshot`] with `state.instances` emptied (and the per-instance
-/// jobs/timers/subscriptions/incidents lifted out into the instance chunks).
-#[derive(serde::Serialize, serde::Deserialize)]
-pub(crate) struct ControlFrame {
-    covered_events: u64,
-    /// Written under the key [`control_frame_key`] derives from the state's
-    /// one-way latches (#2404, #2660), see [`KeyedControlFrame`].
-    #[serde(
-        alias = "latched_control",
-        alias = "fanout_control",
-        alias = "policy_control",
-        alias = "revision_control",
-        alias = "script_tools_control",
-        alias = "teardown_control",
-        alias = "enforcement_control",
-        alias = "boundary_listeners_control",
-        alias = "config_distribution_control",
-        alias = "scope_teardown_stages_control",
-        alias = "signal_output_staging_control"
-    )]
-    control: EngineSnapshot,
-    /// The rebase-floor identity this snapshot was stamped with (#1405), see
-    /// `seglog::PersistedSnapshot::base_id`. Additive: absent decodes as `None`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    base_id: Option<u64>,
+/// Declares [`ControlFrame`]'s legacy `control` key aliases ONCE (#4158): the
+/// one list generates both the serde aliases and [`KNOWN_CONTROL_FRAME_KEYS`],
+/// so a supported alias can never be missing from the downgrade classifier.
+macro_rules! control_frame_with_aliases {
+    ($($alias:literal),+ $(,)?) => {
+        /// The control frame: everything in the snapshot **except** the per-instance
+        /// payloads, plus the absolute event count the snapshot covers. `control` is the
+        /// full [`EngineSnapshot`] with `state.instances` emptied (and the per-instance
+        /// jobs/timers/subscriptions/incidents lifted out into the instance chunks).
+        #[derive(serde::Serialize, serde::Deserialize)]
+        pub(crate) struct ControlFrame {
+            covered_events: u64,
+            /// Written under the key [`control_frame_key`] derives from the state's
+            /// one-way latches (#2404, #2660), see [`KeyedControlFrame`].
+            #[serde($(alias = $alias),+)]
+            control: EngineSnapshot,
+            /// The rebase-floor identity this snapshot was stamped with (#1405), see
+            /// `seglog::PersistedSnapshot::base_id`. Additive: absent decodes as `None`.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            base_id: Option<u64>,
+        }
+
+        /// Every key a [`ControlFrame`] is read from: the canonical `control`
+        /// and each of its serde aliases, generated from the same list.
+        const KNOWN_CONTROL_FRAME_KEYS: &[&str] = &["control", $($alias),+];
+    };
 }
+
+control_frame_with_aliases!(
+    "latched_control",
+    "fanout_control",
+    "policy_control",
+    "revision_control",
+    "script_tools_control",
+    "teardown_control",
+    "enforcement_control",
+    "boundary_listeners_control",
+    "config_distribution_control",
+    "scope_teardown_stages_control",
+    "signal_output_staging_control",
+);
 
 /// The control frame as WRITTEN (#2404, #2660). Identical to
 /// [`ControlFrame`] except that the engine skeleton is keyed by
@@ -834,24 +847,6 @@ where
     }
     Ok(base_id)
 }
-
-/// Every key a [`ControlFrame`] is read from: the canonical `control` and each
-/// of its serde aliases. Kept in step with the aliases by
-/// `known_control_frame_keys_all_decode`.
-const KNOWN_CONTROL_FRAME_KEYS: &[&str] = &[
-    "control",
-    "latched_control",
-    "fanout_control",
-    "policy_control",
-    "revision_control",
-    "script_tools_control",
-    "teardown_control",
-    "enforcement_control",
-    "boundary_listeners_control",
-    "config_distribution_control",
-    "scope_teardown_stages_control",
-    "signal_output_staging_control",
-];
 
 /// The `format_version` of an envelope header line, if it parses as one.
 fn envelope_format_version(header_line: &str) -> Option<u64> {
