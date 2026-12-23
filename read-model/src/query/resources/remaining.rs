@@ -753,6 +753,32 @@ pub const INDEXES: &[IndexDecl] = &[
         columns: &["process_instance_key", "user_task_key", "(key < 0)", "key"],
         where_clause: None,
     },
+    // The pair sorted by timestamp, in both directions: neither single-scope
+    // timestamp index constrains the other scope, so a page would walk it.
+    IndexDecl {
+        name: "qx_audit_logs_instance_user_task_time_key",
+        table: "audit_logs",
+        columns: &[
+            "process_instance_key",
+            "user_task_key",
+            "timestamp_ms",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_audit_logs_instance_user_task_time_key_desc",
+        table: "audit_logs",
+        columns: &[
+            "process_instance_key",
+            "user_task_key",
+            "timestamp_ms DESC",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
     // A scope key sorted by a key column (#3884). The compiler orders key
     // sorts as `(col < 0), col, (key < 0), key`; SQLite cannot see that the
     // `(col < 0)` term is constant under `col = ?`, so a sort by the scope's
@@ -2308,6 +2334,34 @@ mod tests {
         }
     }
 
+    /// The combined instance + user-task filter sorted by timestamp seeks a
+    /// pair-prefixed timestamp index in both directions, so a page never
+    /// walks one scope's entries that miss the other scope (#4282 review).
+    #[test]
+    fn audit_log_pair_filter_timestamp_sort_uses_pair_index() {
+        let s = audit_store(60);
+        let key = |f: &str, v: i64| Predicate::new(f, Op::Eq, vec![Value::Int(v)]);
+        for (descending, index) in [
+            (false, "qx_audit_logs_instance_user_task_time_key"),
+            (true, "qx_audit_logs_instance_user_task_time_key_desc"),
+        ] {
+            let spec = QuerySpec {
+                predicates: vec![key("processInstanceKey", 101), key("userTaskKey", 201)],
+                sort: Some(Sort {
+                    field: "timestamp".into(),
+                    descending,
+                }),
+                limit: 10,
+                ..QuerySpec::default()
+            };
+            let plan = s
+                .with_read_conn(|c| explain_spec(c, &AUDIT_LOGS, &spec))
+                .unwrap();
+            assert!(plan_uses_index(&plan, index), "{descending}: {plan:?}");
+            assert!(plan_is_page_bounded(&plan), "{descending}: {plan:?}");
+        }
+    }
+
     /// An existing store (opened before #4138) gains the audit-log indexes
     /// on its next open: they are applied at every open, so no schema bump.
     #[test]
@@ -2321,7 +2375,7 @@ mod tests {
             .filter(|i| i.table == "audit_logs")
             .map(|i| i.name)
             .collect();
-        assert_eq!(new.len(), 10, "{new:?}");
+        assert_eq!(new.len(), 12, "{new:?}");
         drop(ReadStore::open(Some(&path)).unwrap());
         {
             let c = Connection::open(&path).unwrap();

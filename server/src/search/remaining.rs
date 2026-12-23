@@ -2858,7 +2858,11 @@ mod audit_logs_layer_tests {
                      ?2, 'USER', '<default>', ?3, ?4, ?5)",
                     nanobpmn_read_model::query::rusqlite::params![
                         key as i64,
-                        if k.is_multiple_of(6) { "FAIL" } else { "SUCCESS" },
+                        if k.is_multiple_of(6) {
+                            "FAIL"
+                        } else {
+                            "SUCCESS"
+                        },
                         1_000 + (k % 5) as i64,
                         instance,
                         task,
