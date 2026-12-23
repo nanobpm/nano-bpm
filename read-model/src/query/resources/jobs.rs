@@ -363,6 +363,18 @@ pub fn jobs_on(conn: &Connection, keys: &[i64]) -> Result<Vec<JobRow>, ReadModel
     Ok(keys.iter().filter_map(|k| by_key.remove(k)).collect())
 }
 
+/// This family's resources with an explicitly declared admitted filter ×
+/// sort shape list (#3887); see [`Family::admitted`](super::Family::admitted).
+pub const ADMITTED: &[(&str, &[crate::query::testing::QueryShape])] = &[];
+
+/// This family's entries of the plan-guard ratchet (#3887); see
+/// [`Family::unbounded_ratchet`](super::Family::unbounded_ratchet).
+pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[(
+    "jobs",
+    81,
+    "https://github.com/nanobpm/nano-bpm/issues/3994",
+)];
+
 #[cfg(test)]
 #[path = "jobs_tests.rs"]
 mod tests;

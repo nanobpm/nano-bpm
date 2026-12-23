@@ -2038,6 +2038,28 @@ pub fn tool_properties_of(properties: &BTreeMap<String, String>) -> BTreeMap<Str
 }
 
 impl ProcessDefinition {
+    /// Clears every sequence-flow id (#3241) this definition carries: the
+    /// element outgoing flows and the ad-hoc inner flows. A release before
+    /// v0.24.0 does not know the `flow_id` member and drops it on decode, so
+    /// a definition replicated to such a member must not carry it, or the
+    /// two sides journal different events (#4128). Execution never depends
+    /// on the id: it only labels [`crate::Event::SequenceFlowTaken`].
+    /// Returns whether any id was present.
+    pub fn strip_sequence_flow_ids(&mut self) -> bool {
+        let mut had = false;
+        for element in self.elements.values_mut() {
+            for flow in &mut element.outgoing {
+                had |= flow.id.take().is_some();
+            }
+        }
+        for adhoc in &mut self.adhoc {
+            for flow in &mut adhoc.inner_flows {
+                had |= flow.id.take().is_some();
+            }
+        }
+        had
+    }
+
     /// Whether this definition carries an inline-FEEL script-task ad-hoc tool
     /// ([`AdHocToolKind::ScriptTask`], #2906) in any ad-hoc catalog (nested
     /// catalogs are listed in [`Self::adhoc`] too). A binary predating the
