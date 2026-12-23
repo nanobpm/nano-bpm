@@ -220,6 +220,18 @@ impl CountingProxy {
         peers.iter().filter(|p| own.contains(p)).count()
     }
 
+    /// Blocks until the proxy has accepted at least `n` connections (any peer).
+    fn wait_for_accepts(&self, n: usize) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.peers.lock().unwrap_or_else(|e| e.into_inner()).len() < n {
+            assert!(
+                Instant::now() < deadline,
+                "proxy never accepted {n} connections"
+            );
+            std::thread::yield_now();
+        }
+    }
+
     /// Asserts the test's own clients opened at most `max` connections; on
     /// failure prints every accepted peer and which ones were ours.
     fn assert_accepted_at_most(&self, max: usize, what: &str) {
@@ -499,4 +511,34 @@ fn job_commands_keep_the_connection_alive() {
     assert_eq!(resp.status, 200, "{}", resp.body);
 
     assert_eq!(proxy.accepted(), 1, "every request reused one connection");
+}
+
+/// Regression for #4251: a connection the test did not open through
+/// [`CountingProxy::connect`] (another process on the loopback) is excluded,
+/// while an extra registered connection still breaks the bound.
+#[test]
+fn counting_proxy_counts_only_registered_clients() {
+    // Upstream need only accept TCP; the kernel backlog does that.
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy = CountingProxy::start(upstream.local_addr().unwrap().port());
+
+    let _stranger = TcpStream::connect(("127.0.0.1", proxy.port)).unwrap();
+    proxy.wait_for_accepts(1);
+    assert_eq!(proxy.accepted(), 0, "unregistered peer must not count");
+
+    let _first = proxy.connect();
+    proxy.wait_for_accepts(2);
+    assert_eq!(proxy.accepted(), 1);
+    proxy.assert_accepted_at_most(1, "one registered client");
+
+    let _second = proxy.connect();
+    proxy.wait_for_accepts(3);
+    assert_eq!(proxy.accepted(), 2);
+    let over = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        proxy.assert_accepted_at_most(1, "two registered clients")
+    }));
+    assert!(
+        over.is_err(),
+        "an extra registered connection must fail the bound"
+    );
 }
