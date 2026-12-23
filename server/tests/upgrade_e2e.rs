@@ -1830,21 +1830,26 @@ fn assert_replicated_flow_ids(c: &Cluster, member: usize, process: &str, expecte
     let name = format!("\"{process}\"");
     let mut carriers = 0;
     for p in 0..PARTITIONS {
-        for item in raft_items(&c.members[member].data, p) {
-            // A definition-carrying item (a deploy or an install copy) names
-            // the process and lists its `elements`; a create names only the id.
-            if !item.payload.contains(&name) || !item.payload.contains("\"elements\"") {
-                continue;
-            }
-            carriers += 1;
-            assert_eq!(
-                item.payload.contains("\"flow_id\""),
-                expected,
-                "node {member} partition {p} entry {} for {process}: expected the \
+        // Read the batches directly: `raft_items` stamps each item with the
+        // latch envelope field, which this non-latch feature has none of.
+        for (index, normal) in raft_batches(&c.members[member].data, p) {
+            for raw in normal["items"].as_array().into_iter().flatten() {
+                let payload = raw.to_string();
+                // A definition-carrying item (a deploy or an install copy) names
+                // the process and lists its `elements`; a create names only the id.
+                if !payload.contains(&name) || !payload.contains("\"elements\"") {
+                    continue;
+                }
+                carriers += 1;
+                assert_eq!(
+                    payload.contains("\"flow_id\""),
+                    expected,
+                    "node {member} partition {p} entry {} for {process}: expected the \
                  replicated definition {} sequence-flow ids",
-                item.index,
-                if expected { "to carry" } else { "to omit" }
-            );
+                    index,
+                    if expected { "to carry" } else { "to omit" }
+                );
+            }
         }
     }
     assert!(

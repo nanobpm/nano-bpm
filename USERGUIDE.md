@@ -769,7 +769,10 @@ Sequence-flow ids (#3241) are recorded on a deployment only while every member
 runs v0.24.0 or later (#4128). A release before v0.24.0 does not know them, so a
 process deployed while such a member is present is stored without them, and its
 taken flows carry no flow id, as on the older release. A process deployed
-after every member is upgraded records them. This is not a latch: it records
+after every member is upgraded records them. Redeploying an unchanged process
+that has ids while such a member is present, or while any member is
+unreachable, creates a new version without ids: every release applies the same
+rule to that entry, so the replicas stay identical. This is not a latch: it records
 nothing, and the cluster can still admit an older member.
 
 Latches are **one-way**:
