@@ -29433,7 +29433,8 @@ impl ServerImpl {
     /// on `None`; best-effort syncs simply retry on the next tick.
     async fn required_cluster_features(&self) -> Option<Vec<&'static str>> {
         use nano_falcon_protocol::cluster_join::{
-            FEATURE_ADHOC_SCRIPT_TOOLS as AST, FEATURE_AUTHZ_ENFORCEMENT_POLICY as EP,
+            FEATURE_ADHOC_CONTAINER_OUTPUTS as ACO, FEATURE_ADHOC_SCRIPT_TOOLS as AST,
+            FEATURE_AUTHZ_ENFORCEMENT_POLICY as EP,
             FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE as EPE,
             FEATURE_AUTHZ_ENFORCEMENT_POLICY_FENCE as EPF,
             FEATURE_BOUNDARY_CANCELING_LISTENERS as BCL, FEATURE_CLUSTER_VARIABLES as CV,
@@ -29475,9 +29476,11 @@ impl ServerImpl {
         // admission never accepts a peer the outbound transport rejects.
         // #3927: likewise the subscription process id envelope bit, latched by
         // the transport for every entry it replicates with the bit set.
+        // #4222: likewise the ad-hoc container output mappings bit, latched
+        // by the transport for every entry it replicates with the bit set.
         // Every transport-latched capability without an engine-state
         // predicate belongs in this list.
-        for latched in [EP, SPIE] {
+        for latched in [EP, SPIE, ACO] {
             if self.peers.requires_feature(latched) {
                 required.push(latched);
             }

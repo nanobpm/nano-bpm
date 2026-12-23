@@ -29723,6 +29723,47 @@ async fn latched_subscription_process_id_envelope_survives_admission() {
     );
 }
 
+/// #4222 review: an already-latched `adhoc-container-outputs` requirement
+/// (the transport latches it for every entry it replicates with the bit set)
+/// survives into `/cluster` admission, so an otherwise-compatible older
+/// replacement is refused on the incoming join exactly as outbound
+/// replication refuses it.
+#[tokio::test]
+async fn latched_adhoc_container_outputs_survives_admission() {
+    use nano_falcon_protocol::cluster_join::FEATURE_ADHOC_CONTAINER_OUTPUTS as ACO;
+    let topology = cluster::Topology {
+        node_id: 0,
+        peers: vec![
+            "http://127.0.0.1:1".to_string(),
+            "http://127.0.0.1:2".to_string(),
+        ],
+        num_partitions: 1,
+        replication_factor: 2,
+        observers: Vec::new(),
+    };
+    let server = build_server_in_memory(
+        vec![Journal::in_memory_from_events(0, Vec::new())],
+        topology,
+    );
+    let required = server
+        .required_cluster_features()
+        .await
+        .expect("engine answered");
+    assert!(
+        !required.contains(&ACO),
+        "required before latch: {required:?}"
+    );
+    server.peers.require_feature(ACO).await;
+    let required = server
+        .required_cluster_features()
+        .await
+        .expect("engine answered");
+    assert!(
+        required.contains(&ACO),
+        "latched container outputs dropped: {required:?}"
+    );
+}
+
 /// #3597 review: the leader-tick fencing gate. The fence is proposed only by
 /// the current leader, only while the policy is in force and unfenced, and
 /// only once every member decodes the fence — never prematurely in a
