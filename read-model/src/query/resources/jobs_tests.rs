@@ -975,3 +975,43 @@ fn broad_range_with_selective_equality_does_not_scale_with_history() {
         "a broad range overrides the selective equality index"
     );
 }
+
+/// A presence floor (`$exists: true`, spelled `> 0` by the gateway) matches
+/// nearly every row, so with the default key order it must keep the
+/// key-ordered scan that stops at `LIMIT` instead of sorting the whole
+/// matching history through a time index (#3983).
+#[test]
+fn presence_floor_alone_does_not_scale_with_history() {
+    let steps = |history: i64| {
+        let store = ReadStore::open(None).unwrap();
+        store
+            .with_read_conn(|c| {
+                for i in 0..history {
+                    c.execute(
+                        "INSERT INTO jobs (key, instance_key, element_instance_key, element_id, \
+                         job_type, state, retries, process_definition_id, \
+                         process_definition_key, created_at_ms, last_update_ms, end_ms, \
+                         deadline_ms) \
+                         VALUES (?1, 1, 1, 'e', 't', 4, 0, 'p', '1', ?2, ?2, ?2, ?2)",
+                        rusqlite::params![i + 1, 1_000 + i],
+                    )?;
+                }
+                let mut out = Vec::new();
+                for range in ["creationTime", "lastUpdateTime", "endTime", "deadline"] {
+                    for (op, v) in [(Op::Gt, 0), (Op::Gte, 0)] {
+                        let spec = QuerySpec {
+                            predicates: vec![Predicate::new(range, op, vec![Value::Int(v)])],
+                            limit: 50,
+                            ..Default::default()
+                        };
+                        out.push(vm_steps(c, &spec));
+                    }
+                }
+                Ok(out)
+            })
+            .unwrap()
+    };
+    let small = steps(200);
+    let large = steps(5_000);
+    assert_eq!(small, large, "a presence floor sorts the whole history");
+}

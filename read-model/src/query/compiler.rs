@@ -201,8 +201,16 @@ pub fn predicate_clauses(
         // walking the key-order index and testing every row, a cost that
         // grows with the rows outside the range. `likelihood` is a planner
         // hint only; SQLite still uses the wrapped term for an index seek.
+        //
+        // A lower bound at or below zero on a non-key column is a presence
+        // floor (the gateway spells `$exists: true` and its "0 means
+        // absent" guard as `> 0`), so it matches nearly every row: it gets
+        // no hint, keeping the key-ordered scan that stops at `LIMIT`.
+        let floor = matches!(p.op, Op::Gt | Op::Gte)
+            && matches!(p.values.as_slice(), [Value::Int(v)] if *v <= 0);
         let range = |op: &str| match f.ty {
             ColumnType::Key => unsigned_cmp_sql(c, op),
+            _ if floor => format!("{c} {op} ?"),
             _ => format!("likelihood({c} {op} ?, {RANGE_LIKELIHOOD})"),
         };
         let clause = match p.op {
