@@ -941,6 +941,9 @@ pub(crate) mod user_tasks_layer {
         {
             return None;
         }
+        let process_instance_key_set = process_instance_key.is_some();
+        let assignee_set = assignee.is_some();
+        let bounded_by_key = user_task_key.is_some() || element_instance_key.is_some();
         let mut preds = Vec::new();
         match tenant_id {
             None => {}
@@ -981,6 +984,13 @@ pub(crate) mod user_tasks_layer {
                 Predicate::new("assignee", Op::Eq, vec![Value::Text(a.clone())]),
             ),
             Some(_) => return None,
+        }
+        // No index leads with both `instance_key` and `assignee`, so an
+        // instance + assignee intersection would walk one side's whole
+        // population filtering the other (and can exhaust the execution
+        // budget) unless a task or element-instance key bounds it: defer it.
+        if process_instance_key_set && assignee_set && !bounded_by_key {
+            return None;
         }
         Some(preds)
     }
@@ -1625,6 +1635,7 @@ mod user_tasks_layer_tests {
             json!({ "tenantId": "<default>" }),
             json!({ "state": "CREATED", "processInstanceKey": "102" }),
             json!({ "state": "CREATED", "assignee": "bob" }),
+            json!({ "processInstanceKey": "101", "assignee": "ann", "userTaskKey": "5" }),
             json!({ "state": "COMPLETED", "elementInstanceKey": "1001", "tenantId": "<default>" }),
         ]
     }
@@ -1694,6 +1705,14 @@ mod user_tasks_layer_tests {
                 Value::Null,
             ),
             (json!({ "$or": [{ "assignee": "ann" }] }), Value::Null),
+            (
+                json!({ "processInstanceKey": "101", "assignee": "ann" }),
+                Value::Null,
+            ),
+            (
+                json!({ "processInstanceKey": "101", "state": "CREATED", "assignee": "ann" }),
+                Value::Null,
+            ),
             (Value::Null, json!([{ "field": "priority" }])),
             (
                 Value::Null,

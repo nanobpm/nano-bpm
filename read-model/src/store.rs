@@ -3069,6 +3069,27 @@ fn normalize_legacy_created_timestamps(conn: &Connection) -> rusqlite::Result<()
             }
         }
     }
+    // A terminal update stores `MAX(created_at_ms, completed_at)`, so a legacy
+    // row with a wrapped creation keeps a small completion instant that is now
+    // below the repaired creation; replay yields completion >= creation, so
+    // lift it to match. NULL (an open task) stays NULL.
+    if table_exists(conn, "user_tasks")? {
+        let has_col = conn
+            .query_row(
+                "SELECT 1 FROM pragma_table_info('user_tasks') WHERE name = 'completion_date_ms'",
+                [],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if has_col {
+            conn.execute(
+                "UPDATE user_tasks SET completion_date_ms = created_at_ms \
+                 WHERE completion_date_ms IS NOT NULL AND completion_date_ms < created_at_ms",
+                [],
+            )?;
+        }
+    }
     Ok(())
 }
 
@@ -17480,7 +17501,8 @@ pub(crate) mod writability_tests {
                  (1, 10, 11, 'a', 0, 0, 'p', '1', 1, NULL), \
                  (2, 10, 12, 'b', 0, -1, 'p', '1', 1, NULL), \
                  (3, 10, 13, 'c', 1, -1, 'p', '1', 1, -1), \
-                 (4, 10, 14, 'd', 1, 5, 'p', '1', 1, 7);",
+                 (4, 10, 14, 'd', 1, 5, 'p', '1', 1, 7), \
+                 (5, 10, 15, 'e', 1, -1, 'p', '1', 1, 5000);",
             )
             .unwrap();
         }
@@ -17502,6 +17524,7 @@ pub(crate) mod writability_tests {
                 (2, i64::MAX, None),
                 (3, i64::MAX, Some(i64::MAX)),
                 (4, 5, Some(7)),
+                (5, i64::MAX, Some(i64::MAX)),
             ]
         );
     }
