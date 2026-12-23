@@ -1168,3 +1168,62 @@ fn selective_equalities_pick_their_own_key_order_index() {
         );
     }
 }
+
+/// A store written by a build before #3995 (no open-table sort indexes, and
+/// the filter indexes on their old single-column / pair shapes) is upgraded
+/// at reopen: the new indexes are created, the reshaped ones rebuilt, and
+/// every admitted open shape is page-bounded again. Indexes apply at every
+/// open, so no schema version bump is involved.
+#[test]
+fn reopening_a_pre_3995_store_bounds_every_admitted_open_shape() {
+    use crate::query::testing::shape_is_page_bounded;
+    let added: Vec<&str> = INDEXES
+        .iter()
+        .filter(|i| i.table == "message_subscriptions")
+        .map(|i| i.name)
+        .collect();
+    let (store, dir) = crate::query::resources::tests::reopen_without_indexes("3995", &added);
+    drop(store);
+    let path = dir.join("rm.sqlite");
+    {
+        // The pre-#3995 shapes of the indexes it reshaped.
+        let c = Connection::open(&path).unwrap();
+        for n in &added {
+            c.execute_batch(&format!("DROP INDEX main.\"{n}\""))
+                .unwrap();
+        }
+        c.execute_batch(
+            "CREATE INDEX qx_message_subscriptions_message_name \
+               ON message_subscriptions (message_name);
+             CREATE INDEX qx_message_subscriptions_correlation_key \
+               ON message_subscriptions (correlation_key);
+             CREATE INDEX qx_message_subscriptions_element_id \
+               ON message_subscriptions (element_id);
+             CREATE INDEX qx_message_subscriptions_name_correlation_key \
+               ON message_subscriptions (message_name, correlation_key);",
+        )
+        .unwrap();
+        for a in OPEN_ADMITTED_SHAPES {
+            if a.filter.is_none() && a.sort.is_none() {
+                assert!(
+                    !shape_is_page_bounded(&c, &MESSAGE_SUBSCRIPTIONS, a).unwrap(),
+                    "the old store already bounds the default page"
+                );
+            }
+        }
+    }
+    let store = ReadStore::open(Some(&path)).unwrap();
+    store
+        .with_read_conn(|c| {
+            for a in OPEN_ADMITTED_SHAPES {
+                assert!(
+                    shape_is_page_bounded(c, &MESSAGE_SUBSCRIPTIONS, a)?,
+                    "{a:?} unbounded after reopen"
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

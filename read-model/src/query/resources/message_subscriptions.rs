@@ -104,24 +104,98 @@ pub const RESOURCES: &[ResourceDecl] = &[MESSAGE_SUBSCRIPTIONS, CORRELATED_MESSA
 /// `element_instance_key` by `qx_message_subscriptions_wait_order`
 /// (`agent_wait`). The EXPLAIN tests pin every pushed field either way.
 pub const INDEXES: &[IndexDecl] = &[
+    // `OPEN_ADMITTED_SHAPES` (#3995). The layer orders open rows by unsigned
+    // key, `(subscription_key < 0), subscription_key`, so every index ends
+    // in that pair: it is the tie order (ascending, also under a `DESC`
+    // sort) and a key sort `DESC` walks the ascending pair backwards.
+    index("qx_message_subscriptions_key_order", OPEN, &[KEY_SIGN, KEY]),
     index(
         "qx_message_subscriptions_message_name",
         OPEN,
-        &["message_name"],
+        &["message_name", KEY_SIGN, KEY],
     ),
     index(
         "qx_message_subscriptions_correlation_key",
         OPEN,
-        &["correlation_key"],
+        &["correlation_key", KEY_SIGN, KEY],
     ),
-    index("qx_message_subscriptions_element_id", OPEN, &["element_id"]),
+    index(
+        "qx_message_subscriptions_element_id",
+        OPEN,
+        &["element_id", KEY_SIGN, KEY],
+    ),
     // A `messageName` + `correlationKey` search (#3894) seeks both columns
     // instead of walking every row of one name to match a few keys. The
     // history table's twin is `qx_correlated_message_subscriptions_name_correlation_key`.
     index(
         "qx_message_subscriptions_name_correlation_key",
         OPEN,
-        &["message_name", "correlation_key"],
+        &["message_name", "correlation_key", KEY_SIGN, KEY],
+    ),
+    index(
+        "qx_message_subscriptions_name_correlation_key_desc",
+        OPEN,
+        &["message_name", "correlation_key DESC", KEY_SIGN, KEY],
+    ),
+    index(
+        "qx_message_subscriptions_element_id_correlation_key",
+        OPEN,
+        &["element_id", "correlation_key", KEY_SIGN, KEY],
+    ),
+    index(
+        "qx_message_subscriptions_element_id_correlation_key_desc",
+        OPEN,
+        &["element_id", "correlation_key DESC", KEY_SIGN, KEY],
+    ),
+    index(
+        "qx_message_subscriptions_message_name_desc",
+        OPEN,
+        &["message_name DESC", KEY_SIGN, KEY],
+    ),
+    index(
+        "qx_message_subscriptions_correlation_key_desc",
+        OPEN,
+        &["correlation_key DESC", KEY_SIGN, KEY],
+    ),
+    index(
+        "qx_message_subscriptions_element_id_desc",
+        OPEN,
+        &["element_id DESC", KEY_SIGN, KEY],
+    ),
+    index(
+        "qx_message_subscriptions_instance_order",
+        OPEN,
+        &["(instance_key < 0)", "instance_key", KEY_SIGN, KEY],
+    ),
+    index(
+        "qx_message_subscriptions_instance_order_desc",
+        OPEN,
+        &[
+            "(instance_key < 0) DESC",
+            "instance_key DESC",
+            KEY_SIGN,
+            KEY,
+        ],
+    ),
+    index(
+        "qx_message_subscriptions_element_instance_order",
+        OPEN,
+        &[
+            "(element_instance_key < 0)",
+            "element_instance_key",
+            KEY_SIGN,
+            KEY,
+        ],
+    ),
+    index(
+        "qx_message_subscriptions_element_instance_order_desc",
+        OPEN,
+        &[
+            "(element_instance_key < 0) DESC",
+            "element_instance_key DESC",
+            KEY_SIGN,
+            KEY,
+        ],
     ),
     index(
         "qx_correlated_message_subscriptions_subscription",
@@ -338,7 +412,46 @@ pub const CORRELATED_ADMITTED_SHAPES: &[QueryShape] = &[
     admit(Some("elementId"), Some("correlationKey"), true),
 ];
 
+/// The filter × sort shapes the open subscriptions admit (#3995): the
+/// default (unsigned key) order and every sort in both directions,
+/// unfiltered; and, under a `$eq` on the low-cardinality `messageName` /
+/// `elementId` (one message or catch event can own most open
+/// subscriptions), the default order and the `messageSubscriptionKey` and
+/// `correlationKey` sorts in both directions. Each is served by an index in
+/// `INDEXES` with no temp sort; the plan guard in `resources/mod.rs` pins
+/// it. Instance-key filters match few rows each, and `correlationKey` is
+/// high-cardinality, so their shapes stay in the guard's ratchet.
+pub const OPEN_ADMITTED_SHAPES: &[QueryShape] = &[
+    admit(None, None, false),
+    admit(None, Some("messageSubscriptionKey"), false),
+    admit(None, Some("messageSubscriptionKey"), true),
+    admit(None, Some("processInstanceKey"), false),
+    admit(None, Some("processInstanceKey"), true),
+    admit(None, Some("elementInstanceKey"), false),
+    admit(None, Some("elementInstanceKey"), true),
+    admit(None, Some("elementId"), false),
+    admit(None, Some("elementId"), true),
+    admit(None, Some("messageName"), false),
+    admit(None, Some("messageName"), true),
+    admit(None, Some("correlationKey"), false),
+    admit(None, Some("correlationKey"), true),
+    admit(Some("messageName"), None, false),
+    admit(Some("messageName"), Some("messageSubscriptionKey"), false),
+    admit(Some("messageName"), Some("messageSubscriptionKey"), true),
+    admit(Some("messageName"), Some("correlationKey"), false),
+    admit(Some("messageName"), Some("correlationKey"), true),
+    admit(Some("elementId"), None, false),
+    admit(Some("elementId"), Some("messageSubscriptionKey"), false),
+    admit(Some("elementId"), Some("messageSubscriptionKey"), true),
+    admit(Some("elementId"), Some("correlationKey"), false),
+    admit(Some("elementId"), Some("correlationKey"), true),
+];
+
 const OPEN: &str = "message_subscriptions";
+/// The open table's unsigned key order, `(subscription_key < 0),
+/// subscription_key`: the tie order every `OPEN` sort index ends in.
+const KEY_SIGN: &str = "(subscription_key < 0)";
+const KEY: &str = "subscription_key";
 const HIST: &str = "correlated_message_subscriptions";
 
 const fn index(
@@ -1632,15 +1745,21 @@ pub fn process_definitions_by_keys(
 
 /// This family's resources with an explicitly declared admitted filter ×
 /// sort shape list (#3887); see [`Family::admitted`](super::Family::admitted).
-pub const ADMITTED: &[(&str, &[crate::query::testing::QueryShape])] =
-    &[("correlatedMessageSubscriptions", CORRELATED_ADMITTED_SHAPES)];
+pub const ADMITTED: &[(&str, &[crate::query::testing::QueryShape])] = &[
+    ("messageSubscriptions", OPEN_ADMITTED_SHAPES),
+    ("correlatedMessageSubscriptions", CORRELATED_ADMITTED_SHAPES),
+];
 
 /// This family's entries of the plan-guard ratchet (#3887); see
 /// [`Family::unbounded_ratchet`](super::Family::unbounded_ratchet).
+///
+/// #3995 lowered `messageSubscriptions` from 78 to 46 with
+/// [`OPEN_ADMITTED_SHAPES`]; the rest are instance-key and `correlationKey`
+/// filters (few rows each) and text sorts under a filter.
 pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[
     (
         "messageSubscriptions",
-        78,
+        46,
         "https://github.com/nanobpm/nano-bpm/issues/3995",
     ),
     (
@@ -1653,78 +1772,6 @@ pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[
 /// This family's entries of the cost-scaling allow-list (#3982); see
 /// [`Family::cost_gaps`](super::Family::cost_gaps).
 pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[
-    crate::query::cost_scaling::CostGap {
-        resource: "messageSubscriptions",
-        shape: "sort messageSubscriptionKey asc",
-        reason: "the sort reads every row into a temp B-tree: no index in unsigned key order",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/3995",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "messageSubscriptions",
-        shape: "sort messageSubscriptionKey desc",
-        reason: "the sort reads every row into a temp B-tree: no index in unsigned key order",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/3995",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "messageSubscriptions",
-        shape: "sort processInstanceKey asc",
-        reason: "the sort reads every row into a temp B-tree: no index in unsigned key order",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/3995",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "messageSubscriptions",
-        shape: "sort processInstanceKey desc",
-        reason: "the sort reads every row into a temp B-tree: no index in unsigned key order",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/3995",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "messageSubscriptions",
-        shape: "sort elementInstanceKey asc",
-        reason: "the sort reads every row into a temp B-tree: no index in unsigned key order",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/3995",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "messageSubscriptions",
-        shape: "sort elementInstanceKey desc",
-        reason: "the sort reads every row into a temp B-tree: no index in unsigned key order",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/3995",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "messageSubscriptions",
-        shape: "sort elementId asc",
-        reason: "the index cannot order a tie group: a page sorts the whole growing group",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "messageSubscriptions",
-        shape: "sort elementId desc",
-        reason: "the index cannot order a tie group: a page sorts the whole growing group",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "messageSubscriptions",
-        shape: "sort messageName asc",
-        reason: "the index cannot order a tie group: a page sorts the whole growing group",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "messageSubscriptions",
-        shape: "sort messageName desc",
-        reason: "the index cannot order a tie group: a page sorts the whole growing group",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "messageSubscriptions",
-        shape: "sort correlationKey asc",
-        reason: "the index cannot order a tie group: a page sorts the whole growing group",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "messageSubscriptions",
-        shape: "sort correlationKey desc",
-        reason: "the index cannot order a tie group: a page sorts the whole growing group",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
-    },
     crate::query::cost_scaling::CostGap {
         resource: "correlatedMessageSubscriptions",
         shape: "sort messageKey asc",
@@ -1761,7 +1808,7 @@ pub const PAIR_COST_RATCHET: &[(&str, usize, &str)] = &[
     ),
     (
         "messageSubscriptions",
-        10,
+        8,
         "https://github.com/nanobpm/nano-bpm/issues/4182",
     ),
 ];
