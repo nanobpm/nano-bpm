@@ -117,6 +117,8 @@ impl Gen {
         engine.set_start_dispatch_ack(runtime.event_gateway_runtime());
         // #3080: and names an identical redeployment's reused definition.
         engine.set_deployment_reused_definition(runtime.event_gateway_runtime());
+        // #4222: and applies an ad-hoc sub-process's own output mappings.
+        engine.set_adhoc_container_outputs(runtime.event_gateway_runtime());
         engine.set_boundary_canceling_listeners(runtime.event_gateway_runtime());
         Self {
             engine,

@@ -650,6 +650,22 @@ impl Batcher {
                         .iter_mut()
                         .for_each(ReplicatedCommand::enable_deployment_reused_definition);
                 }
+                // Rolling-upgrade boundary of the #4222 ad-hoc container
+                // output mappings (`CLUSTER_VERSION` 22): a completing ad-hoc
+                // sub-process applies its own `zeebe:output` mappings only
+                // once every member does too. Until then every replica
+                // completes it as the previous release did.
+                if cluster_capability_gate(
+                    &raft,
+                    transport.as_ref(),
+                    nano_falcon_protocol::cluster_join::FEATURE_ADHOC_CONTAINER_OUTPUTS,
+                )
+                .await
+                {
+                    items
+                        .iter_mut()
+                        .for_each(ReplicatedCommand::enable_adhoc_container_outputs);
+                }
                 // Rolling-upgrade boundary of the #3606 ordered configuration
                 // distribution (#3733, `CLUSTER_VERSION` 19): a
                 // cluster-variable / global-listener write is revisioned (and
@@ -1008,6 +1024,8 @@ impl Batcher {
                 scope_teardown_stages: false,
                 // Decided by the batcher at proposal time (#4052).
                 signal_output_staging: false,
+                // Decided by the batcher at proposal time (#4222).
+                adhoc_container_outputs: false,
                 // Decided by the batcher at proposal time (#3597).
                 enforcement_policy_fenced: false,
                 budget_semantics: BUDGET_SEMANTICS_CURRENT,
