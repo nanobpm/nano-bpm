@@ -1,0 +1,16 @@
+//! REST handlers split out of `main.rs` by API area (#3380, ADR 0064). Each
+//! area module holds that area's `impl ServerImpl` handlers (the `*_impl`
+//! methods the generated `stub_impls` delegate to) and their area-only
+//! helpers; `main.rs` keeps wiring only. Tests for an area go in a sibling
+//! `<area>_tests.rs` file, never inline.
+
+mod jobs;
+
+#[cfg(test)]
+mod tests;
+
+/// Every area module's source, for the source-scanning guards
+/// (`bare_spawn_caller_guard`, `no_direct_engine_apply_guard`): handler code
+/// moved out of `main.rs` must stay under the same guards.
+#[cfg(test)]
+pub(crate) const AREA_SOURCES: &[(&str, &str)] = &[("jobs.rs", include_str!("jobs.rs"))];

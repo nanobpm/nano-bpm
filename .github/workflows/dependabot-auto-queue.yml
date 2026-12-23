@@ -54,6 +54,7 @@ on:
     # per-SHA marker prevents a second queue comment. merge-gates.test.mjs
     # derives this list from .github/workflows and fails on drift.
     workflows:
+      - AI Agent connector harness (script tools on RF3, nightly)
       - CI
       - Dependency audit
       - Kani (engine-core proofs, nightly)

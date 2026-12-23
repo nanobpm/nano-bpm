@@ -142,6 +142,28 @@ pub const DEFINITION_VERSION_BASE: i64 = 1_000_000;
 pub const JOB_TYPES: u64 = 16;
 
 /// The process instance key element instance / job / agent `i` belongs to.
+/// The benchmark wall-clock deadline (`NANOBPMN_BENCH_DEADLINE_S`, default
+/// 1800 s), shared by every benchmark phase that builds this fixture.
+pub fn deadline() -> std::time::Duration {
+    let secs = std::env::var("NANOBPMN_BENCH_DEADLINE_S")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(1_800);
+    std::time::Duration::from_secs(secs)
+}
+
+/// Enforces the deadline independently of the benchmark thread: a fixture
+/// build, probe, handler call or worker join that blocks can never return to
+/// check a deadline itself, so a watchdog thread exits the process
+/// unsuccessfully once it passes. Each benchmark process starts its own.
+pub fn spawn_watchdog(limit: std::time::Duration) {
+    std::thread::spawn(move || {
+        std::thread::sleep(limit);
+        eprintln!("FAIL deadline of {limit:?} exceeded (watchdog)");
+        std::process::exit(1);
+    });
+}
+
 pub fn instance_of(i: u64, scale: &Scale) -> i64 {
     PI_BASE + (i % scale.process_instances.max(1)) as i64
 }

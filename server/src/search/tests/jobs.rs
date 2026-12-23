@@ -259,10 +259,119 @@ fn filters(server: &ServerImpl) -> Vec<(Option<models::JobFilter>, bool)> {
     f.state = Some(models::JobStateFilterProperty::AdvancedJobStateFilter(adv));
     push(f, true);
 
-    // Residual-only filters: the matcher runs over every candidate.
+    // Error, retries-left and time filters (#3983): exact in SQL.
     let mut f = models::JobFilter::new();
     f.error_message = Some(models::StringFilterProperty::String("boom".into()));
-    push(f, false);
+    push(f, true);
+    for adv in [
+        {
+            let mut a = models::AdvancedStringFilter::new();
+            a.dollar_exists = Some(false);
+            a
+        },
+        {
+            let mut a = models::AdvancedStringFilter::new();
+            a.dollar_exists = Some(true);
+            a.dollar_neq = Some("nope".into());
+            a
+        },
+        {
+            let mut a = models::AdvancedStringFilter::new();
+            a.dollar_in = Some(vec!["boom".into(), "x".into()]);
+            a.dollar_not_in = Some(vec!["x".into()]);
+            a
+        },
+    ] {
+        let mut f = models::JobFilter::new();
+        f.error_message = Some(models::StringFilterProperty::AdvancedStringFilter(
+            adv.clone(),
+        ));
+        push(f, true);
+        let mut f = models::JobFilter::new();
+        f.error_code = Some(models::StringFilterProperty::AdvancedStringFilter(adv));
+        push(f, true);
+    }
+    for want in [true, false] {
+        let mut f = models::JobFilter::new();
+        f.has_failed_with_retries_left = Some(want);
+        push(f, true);
+    }
+    // `$like` pushes its prefix; the matcher decides the pattern.
+    for pat in ["bo*", "b?om", "*m", "boom", "zz*"] {
+        let mut a = models::AdvancedStringFilter::new();
+        a.dollar_like = Some(pat.into());
+        let mut f = models::JobFilter::new();
+        f.error_message = Some(models::StringFilterProperty::AdvancedStringFilter(a));
+        push(f, false);
+        let mut a = models::AdvancedStringFilter::new();
+        a.dollar_like = Some(pat.replace("boom", "demo-work").replace("bo", "de"));
+        let mut f = models::JobFilter::new();
+        f.r_type = Some(models::StringFilterProperty::AdvancedStringFilter(a));
+        push(f, false);
+    }
+    // Time filters around a real timestamp, `0` (absent for creationTime)
+    // and `$exists`, for every time field.
+    let dt = |ms: i64| chrono::DateTime::from_timestamp_millis(ms).expect("valid");
+    let created = a.created_at_ms as i64;
+    let updated = jobs
+        .iter()
+        .filter_map(|j| j.last_update_ms)
+        .max()
+        .unwrap_or(0) as i64;
+    let deadline = jobs.iter().filter_map(|j| j.deadline_ms).max().unwrap_or(0) as i64;
+    for (field, t) in [
+        ("creationTime", created),
+        ("lastUpdateTime", updated),
+        ("endTime", updated),
+        ("deadline", deadline),
+    ] {
+        let mut advs: Vec<models::AdvancedDateTimeFilter> = Vec::new();
+        for exists in [Some(true), Some(false)] {
+            let mut a = models::AdvancedDateTimeFilter::new();
+            a.dollar_exists = exists;
+            advs.push(a);
+        }
+        for v in [0, t - 1, t, t + 1] {
+            let mut a = models::AdvancedDateTimeFilter::new();
+            a.dollar_gte = Some(dt(v));
+            advs.push(a);
+            let mut a = models::AdvancedDateTimeFilter::new();
+            a.dollar_lt = Some(dt(v));
+            advs.push(a);
+            let mut a = models::AdvancedDateTimeFilter::new();
+            a.dollar_gt = Some(dt(v));
+            a.dollar_lte = Some(dt(v + 10_000_000));
+            a.dollar_neq = Some(dt(t));
+            advs.push(a);
+            let mut a = models::AdvancedDateTimeFilter::new();
+            a.dollar_eq = Some(dt(v));
+            advs.push(a);
+            let mut a = models::AdvancedDateTimeFilter::new();
+            a.dollar_in = Some(vec![dt(v), dt(0)]);
+            a.dollar_exists = Some(false);
+            advs.push(a);
+        }
+        let mut props: Vec<models::DateTimeFilterProperty> = advs
+            .into_iter()
+            .map(models::DateTimeFilterProperty::AdvancedDateTimeFilter)
+            .collect();
+        props.push(models::DateTimeFilterProperty::DateTimeUtc(dt(t)));
+        for p in props {
+            let mut f = models::JobFilter::new();
+            match field {
+                "creationTime" => f.creation_time = Some(p),
+                "lastUpdateTime" => f.last_update_time = Some(p),
+                "endTime" => f.end_time = Some(p),
+                _ => f.deadline = Some(types::Nullable::Present(p)),
+            }
+            push(f, true);
+        }
+    }
+    let mut f = models::JobFilter::new();
+    f.deadline = Some(types::Nullable::Null);
+    push(f, true);
+
+    // Residual-only filters: the matcher runs over every candidate.
     let mut f = models::JobFilter::new();
     f.worker = Some(models::StringFilterProperty::String("worker-a".into()));
     push(f, false);
@@ -275,6 +384,11 @@ fn filters(server: &ServerImpl) -> Vec<(Option<models::JobFilter>, bool)> {
 #[tokio::test]
 async fn query_layer_job_search_matches_the_in_memory_reference() {
     let server = seeded(9, 2, 3).await;
+    matches_the_reference(&server).await;
+}
+
+/// Every filter x sort x pagination shape agrees with the reference.
+async fn matches_the_reference(server: &ServerImpl) {
     let sorts: Vec<Option<Vec<models::JobSearchQuerySortRequest>>> = vec![
         None,
         Some(sort("jobKey", true)),
@@ -286,7 +400,7 @@ async fn query_layer_job_search_matches_the_in_memory_reference() {
         Some(sort("state", false)),
         Some(sort("worker", true)),
     ];
-    for (filter, exact) in filters(&server) {
+    for (filter, exact) in filters(server) {
         for s in &sorts {
             let base = |page: Option<models::SearchQueryPageRequest>| {
                 let mut q = models::JobSearchQuery::new();
@@ -295,12 +409,12 @@ async fn query_layer_job_search_matches_the_in_memory_reference() {
                 q.page = page;
                 q
             };
-            check(&server, &base(None), exact).await;
+            check(server, &base(None), exact).await;
             let mut off = models::OffsetPagination::new();
             off.from = Some(2);
             off.limit = Some(3);
             check(
-                &server,
+                server,
                 &base(Some(models::SearchQueryPageRequest::OffsetPagination(off))),
                 exact,
             )
@@ -314,7 +428,7 @@ async fn query_layer_job_search_matches_the_in_memory_reference() {
                 p.after = after.clone();
                 p.limit = Some(2);
                 let r = check(
-                    &server,
+                    server,
                     &base(Some(
                         models::SearchQueryPageRequest::CursorForwardPagination(p),
                     )),
@@ -335,7 +449,7 @@ async fn query_layer_job_search_matches_the_in_memory_reference() {
                 p.before = before.clone();
                 p.limit = Some(2);
                 let r = check(
-                    &server,
+                    server,
                     &base(Some(
                         models::SearchQueryPageRequest::CursorBackwardPagination(p),
                     )),
@@ -350,6 +464,55 @@ async fn query_layer_job_search_matches_the_in_memory_reference() {
             }
         }
     }
+}
+
+/// #3979: completed jobs moved to the cold table are still searched, with
+/// the same items, order, cursors and totals as before the move.
+#[tokio::test]
+async fn job_search_is_unchanged_when_completed_jobs_go_cold() {
+    let server = seeded(9, 2, 3).await;
+    let done = server
+        .activate_for_stream("demo-work", "worker-b", 2, 60_000, None)
+        .await;
+    assert_eq!(done.len(), 2, "activated");
+    for job in &done {
+        let key: u64 = job.job_key.0.parse().expect("numeric job key");
+        server
+            .complete_job_for_stream(key, Default::default(), None, None)
+            .await
+            .expect("complete commits")
+            .wait()
+            .await;
+    }
+    let completed = || {
+        server
+            .store
+            .jobs()
+            .iter()
+            .filter(|j| j.state == nanobpmn_engine_core::JobState::Completed)
+            .count()
+    };
+    for _ in 0..500 {
+        if completed() == 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(completed(), 2, "the completed jobs projected");
+    let all = || async {
+        match server
+            .search_jobs_impl(&Some(models::JobSearchQuery::new()))
+            .await
+            .expect("runs")
+        {
+            Resp::Status200_TheJobSearchResult(r) => (keys_of(&r), r.page.total_items),
+            other => panic!("{other:?}"),
+        }
+    };
+    let before = all().await;
+    assert_eq!(server.store.archive_cold_jobs(u64::MAX, 1, 100), 2);
+    assert_eq!(all().await, before);
+    matches_the_reference(&server).await;
 }
 
 /// A cursor naming a job the search does not match (or no job) is rejected,
@@ -387,9 +550,31 @@ fn job_pushdown_classifies_each_filter_field() {
     assert!(p.exact);
     assert_eq!(p.predicates.len(), 1);
 
+    // Error, retries-left and time filters push exactly (#3983); a `$like`
+    // pushes its prefix range and stays residual.
     let mut f = models::JobFilter::new();
     f.error_code = Some(models::StringFilterProperty::String("E".into()));
-    assert!(!job_pushdown(&f).expect("satisfiable").exact);
+    f.has_failed_with_retries_left = Some(true);
+    f.creation_time = Some(models::DateTimeFilterProperty::DateTimeUtc(
+        chrono::DateTime::from_timestamp_millis(5).expect("valid"),
+    ));
+    let p = job_pushdown(&f).expect("satisfiable");
+    assert!(p.exact);
+    assert_eq!(p.predicates.len(), 4, "{:?}", p.predicates);
+
+    let mut adv = models::AdvancedStringFilter::new();
+    adv.dollar_like = Some("ab\\*c*".into());
+    let mut f = models::JobFilter::new();
+    f.error_message = Some(models::StringFilterProperty::AdvancedStringFilter(adv));
+    let p = job_pushdown(&f).expect("satisfiable");
+    assert!(!p.exact);
+    assert_eq!(
+        p.predicates,
+        vec![
+            Predicate::new("errorMessage", Op::Lt, vec![Value::Text("ab*d".into())]),
+            Predicate::new("errorMessage", Op::Gte, vec![Value::Text("ab*c".into())]),
+        ]
+    );
 
     let mut f = models::JobFilter::new();
     f.job_key = Some(models::JobKeyFilterProperty::JobKey(models::JobKey(
@@ -402,6 +587,30 @@ fn job_pushdown_classifies_each_filter_field() {
     let mut f = models::JobFilter::new();
     f.element_id = Some(models::StringFilterProperty::AdvancedStringFilter(adv));
     assert!(job_pushdown(&f).is_none());
+}
+
+/// A `$like` literal prefix stops at the first wildcard, unescapes `\`,
+/// and its upper bound is the least string above every extension.
+#[test]
+fn like_prefix_and_its_upper_bound() {
+    assert_eq!(like_prefix("abc"), "abc");
+    assert_eq!(like_prefix("ab*c"), "ab");
+    assert_eq!(like_prefix("a?c"), "a");
+    assert_eq!(like_prefix("*x"), "");
+    assert_eq!(like_prefix("a\\?b*"), "a?b");
+    assert_eq!(like_prefix("a\\"), "a");
+    assert_eq!(prefix_upper_bound("ab").as_deref(), Some("ac"));
+    assert_eq!(
+        prefix_upper_bound("a\u{D7FF}").as_deref(),
+        Some("a\u{E000}")
+    );
+    assert_eq!(
+        prefix_upper_bound("a\u{10FFFF}").as_deref(),
+        Some("b"),
+        "carries past char::MAX"
+    );
+    assert_eq!(prefix_upper_bound("\u{10FFFF}"), None);
+    assert_eq!(prefix_upper_bound(""), None);
 }
 
 /// Every REST job state maps to at least one stored state code.
@@ -682,4 +891,84 @@ async fn exact_totals_are_capped_and_flag_more() {
         batches >= 1 && batches <= server.store.shards().len(),
         "{batches}"
     );
+}
+
+/// `server`'s jobs split over two fresh shards: the first `split` keys on
+/// one, the rest on the other.
+fn two_shard_jobs(server: &ServerImpl, split: usize) -> ServerImpl {
+    use nanobpmn_read_model::query::rusqlite::types::Value as SqlValue;
+    let (_, src) = server.store.shards().into_iter().next().expect("a shard");
+    let rows: Vec<Vec<SqlValue>> = src
+        .with_read_conn(|c| {
+            let mut stmt = c.prepare("SELECT * FROM jobs ORDER BY rowid")?;
+            let cols = stmt.column_count();
+            let rows = stmt
+                .query_map([], |r| {
+                    (0..cols)
+                        .map(|i| r.get::<_, SqlValue>(i))
+                        .collect::<Result<Vec<_>, _>>()
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .expect("read jobs");
+    let shard = |part: &[Vec<SqlValue>]| {
+        let store = readstore::ReadStore::open(None).expect("open");
+        store
+            .with_read_conn(|c| {
+                for row in part {
+                    let marks = vec!["?"; row.len()].join(", ");
+                    c.execute(
+                        &format!("INSERT INTO jobs VALUES ({marks})"),
+                        nanobpmn_read_model::query::rusqlite::params_from_iter(row.iter()),
+                    )?;
+                }
+                Ok(())
+            })
+            .expect("insert jobs");
+        std::sync::Arc::new(store)
+    };
+    ServerImpl {
+        store: std::sync::Arc::new(readstore::ReadModel::from_shards(vec![
+            (0, shard(&rows[..split])),
+            (1, shard(&rows[split..])),
+        ])),
+        ..ServerImpl::default()
+    }
+}
+
+/// #3904: the fallback's match cap holds over every shard, not per shard.
+/// Two shards that each fit the cap alone but exceed it together overflow
+/// (the 400 path), and no more than `cap + 1` rows are loaded; matches that
+/// fit the cap together still read in full.
+#[tokio::test]
+async fn fallback_cap_is_combined_across_shards() {
+    let server = two_shard_jobs(&seeded(6, 0, 0).await, 3);
+    assert_eq!(server.store.shards().len(), 2);
+    let opts = ReadOptions {
+        budget: RowBudget(JOB_SEARCH_ROW_BUDGET),
+        explain: false,
+    };
+    let mut residual = |_: &nanobpmn_read_model::query::rusqlite::Connection,
+                        keys: &[i64],
+                        _: &[Predicate]|
+     -> Result<Vec<bool>, ReadModelError> { Ok(vec![true; keys.len()]) };
+    for preds in [vec![], vec![force_residual()]] {
+        for (cap, overflow) in [(3, true), (4, true), (5, true), (6, false), (7, false)] {
+            let spec = QuerySpec {
+                predicates: preds.clone(),
+                limit: cap,
+                ..Default::default()
+            };
+            let read = server
+                .read_jobs(&spec, opts, &mut residual, None, None, true)
+                .unwrap_or_else(|_| panic!("cap {cap} reads"));
+            assert_eq!(read.page.has_more, overflow, "cap {cap}");
+            assert!(read.rows.len() <= cap + 1, "cap {cap}: {}", read.rows.len());
+            if !overflow {
+                assert_eq!(read.page.items.len(), 6, "cap {cap}");
+                assert_eq!(read.rows.len(), 6, "cap {cap}");
+            }
+        }
+    }
 }
