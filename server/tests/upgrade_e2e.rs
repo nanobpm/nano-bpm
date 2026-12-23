@@ -3044,7 +3044,17 @@ fn assert_teardowns_journaled(c: &Cluster, probes: &[String], phase: &str) -> Ve
 /// their teardowns journaled. Returns the probes.
 fn teardown_round(c: &mut Cluster, via: &[usize], phase: &str) -> Vec<String> {
     let probes = create_on_every_partition(c, via[0], TEARDOWN_PROCESS);
-    assert_state_on(c, via, &probes, "ACTIVE");
+    // Only a partition's owner journals and serves its instances, so probes of
+    // a stopped owner cannot be read until it is back.
+    let readable: Vec<String> = probes
+        .iter()
+        .filter(|k| {
+            let partition = nanobpmn_engine_core::partition_of(k.parse::<u64>().unwrap());
+            c.running(partition as usize % NODES)
+        })
+        .cloned()
+        .collect();
+    assert_state_on(c, via, &readable, "ACTIVE");
     let body = format!(r#"{{"signalName":"{TEARDOWN_SIGNAL}"}}"#);
     let mut last = None;
     wait_for(
@@ -3056,8 +3066,8 @@ fn teardown_round(c: &mut Cluster, via: &[usize], phase: &str) -> Vec<String> {
         },
         c,
     );
-    assert_state_on(c, via, &probes, "COMPLETED");
-    assert_teardowns_journaled(c, &probes, phase);
+    assert_state_on(c, via, &readable, "COMPLETED");
+    assert_teardowns_journaled(c, &readable, phase);
     probes
 }
 
