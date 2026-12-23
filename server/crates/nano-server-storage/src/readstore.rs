@@ -1806,7 +1806,7 @@ impl ReadModel {
             };
             let (page, stats) = shard.select_keys(resource, &local, opts, residual)?;
             let map = |c: q::Cursor| q::Cursor {
-                sort_value: c.sort_value,
+                sort_values: c.sort_values,
                 key: global(pid, c.key),
             };
             let page = q::Page {
@@ -2264,14 +2264,16 @@ fn shard_local_spec(
     let cursor_pid = partition_of(at);
     if cursor_pid == pid {
         local.cursor = Some(Cursor {
-            sort_value: cursor.sort_value.clone(),
+            sort_values: cursor.sort_values.clone(),
             key: local_of(at) as i64,
         });
         return Ok(Some(local));
     }
     let lower = pid < cursor_pid;
     let after = spec.direction == PageDirection::After;
-    let Some(sort) = &spec.sort else {
+    // Ties on the whole sort tuple order by global key, so by shard: step
+    // the innermost criterion to put the tie group on the right side.
+    let Some(sort) = spec.sort.last() else {
         // Key order: a whole shard is on one side of the cursor.
         return Ok(if lower != after {
             local.cursor = None;
@@ -2280,23 +2282,22 @@ fn shard_local_spec(
             None
         });
     };
-    let sort_value = if lower {
-        cursor.sort_value.clone()
-    } else {
-        let Value::Int(v) = cursor.sort_value else {
+    let mut sort_values = cursor.sort_values.clone();
+    if !lower {
+        let Some(Value::Int(v)) = sort_values.last_mut() else {
             return Err(ReadModelError::InvalidValue {
                 field: sort.field.clone(),
                 reason: "a shard-local cursor needs an integer sort value",
             });
         };
-        Value::Int(if sort.descending {
+        *v = if sort.descending {
             v.saturating_add(1)
         } else {
             v.saturating_sub(1)
-        })
-    };
+        };
+    }
     local.cursor = Some(Cursor {
-        sort_value,
+        sort_values,
         key: BEYOND_EVERY_LOCAL_KEY,
     });
     Ok(Some(local))

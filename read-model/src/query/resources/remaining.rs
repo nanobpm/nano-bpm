@@ -210,6 +210,7 @@ pub const AUDIT_LOGS: ResourceDecl = ResourceDecl {
     name: "audit_logs",
     table: "audit_logs",
     key_column: "key",
+    identity: &[],
     fields: &[
         FieldDecl {
             name: "auditLogKey",
@@ -2316,13 +2317,13 @@ mod tests {
                 for cursor in [
                     None,
                     Some(Cursor {
-                        sort_value: Value::Int(1_003),
+                        sort_values: vec![Value::Int(1_003)],
                         key: 10,
                     }),
                 ] {
                     let spec = QuerySpec {
                         predicates: predicates.clone(),
-                        sort: sort.clone(),
+                        sort: sort.clone().into_iter().collect(),
                         cursor: cursor.clone(),
                         direction: PageDirection::After,
                         limit: 10,
@@ -2358,10 +2359,10 @@ mod tests {
         ] {
             let spec = QuerySpec {
                 predicates: vec![key("processInstanceKey", 101), key("userTaskKey", 201)],
-                sort: Some(Sort {
+                sort: vec![Sort {
                     field: "timestamp".into(),
                     descending,
-                }),
+                }],
                 limit: 10,
                 ..QuerySpec::default()
             };
@@ -2408,10 +2409,10 @@ mod tests {
                 }
                 let spec = QuerySpec {
                     predicates: vec![Predicate::new("userTaskKey", Op::Eq, vec![Value::Int(201)])],
-                    sort: Some(Sort {
+                    sort: vec![Sort {
                         field: "timestamp".into(),
                         descending: true,
-                    }),
+                    }],
                     limit: 10,
                     ..QuerySpec::default()
                 };
