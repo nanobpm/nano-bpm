@@ -55,6 +55,8 @@ pub struct Scale {
     pub message_subscriptions: u64,
     /// Correlation history: correlated message subscription rows.
     pub correlated_message_subscriptions: u64,
+    /// Process variables (`searchVariables`), spread over the instances.
+    pub variables: u64,
 }
 
 impl Scale {
@@ -76,6 +78,7 @@ impl Scale {
         open_user_tasks: 500,
         message_subscriptions: 2_000,
         correlated_message_subscriptions: 100_000,
+        variables: 300_000,
     };
 
     /// A tiny shape with the same proportions, for tests.
@@ -95,6 +98,7 @@ impl Scale {
         open_user_tasks: 5,
         message_subscriptions: 20,
         correlated_message_subscriptions: 100,
+        variables: 300,
     };
 
     /// `NANOBPMN_BENCH_SCALE=smoke` selects [`Scale::SMOKE`]; anything else
@@ -126,6 +130,8 @@ pub const DRG_BASE: i64 = 10 << 40;
 pub const MSUB_BASE: i64 = 11 << 40;
 /// Message keys of the correlation history.
 pub const MESSAGE_BASE: i64 = 12 << 40;
+/// Variable keys.
+pub const VARIABLE_BASE: i64 = 13 << 40;
 
 /// Distinct message names subscriptions spread over.
 pub const MESSAGE_NAMES: u64 = 24;
@@ -422,6 +428,25 @@ pub fn build(path: &Path, scale: &Scale) -> rusqlite::Result<ReadStore> {
                 format!("message-{}", i % MESSAGE_NAMES),
                 format!("corr-closed-{i}"),
                 T0_MS + i as i64 * 200,
+            ])?;
+        }
+    }
+    {
+        let mut var = tx.prepare(
+            "INSERT INTO variables (key, instance_key, scope_key, name, value, \
+             process_definition_id, process_definition_key) \
+             VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6)",
+        )?;
+        for i in 0..scale.variables {
+            let pi = i % scale.process_instances.max(1);
+            let def = definition_of(pi);
+            var.execute(params![
+                VARIABLE_BASE + i as i64,
+                PI_BASE + pi as i64,
+                format!("var-{}", i / scale.process_instances.max(1)),
+                format!("\"value-{i}\""),
+                format!("process-{def}"),
+                (1_000 + def).to_string(),
             ])?;
         }
     }
