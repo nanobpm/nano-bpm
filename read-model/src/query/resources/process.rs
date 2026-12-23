@@ -152,6 +152,55 @@ pub const PROCESS_DEFINITIONS_ADMITTED_SHAPES: &[QueryShape] = &[
     admit(Some("version"), "processDefinitionId", true),
 ];
 
+/// A shape admitted for process instances (#3999): `filter` `$eq`, sorted
+/// by `sort` (`None`: the default key order).
+const fn shape(
+    filter: Option<&'static str>,
+    sort: Option<&'static str>,
+    descending: bool,
+) -> QueryShape {
+    QueryShape {
+        filter,
+        sort,
+        descending,
+    }
+}
+
+/// The filter × sort shapes process instances admit (#3999). Every
+/// unfiltered sort is already page-bounded by the single-column sort
+/// indexes; these add each common sort (`processDefinitionId`, `startDate`,
+/// `processDefinitionVersion`) in both directions under a `$eq` on a
+/// low-cardinality filter (`state`, `hasIncident`, `suspended`), where one
+/// value can match most instances, plus the default and key orders under
+/// `suspended`. Each is served by an index in [`INDEXES`] with no temp sort.
+/// The rest — high-cardinality filters (`processDefinitionId`/`Key`,
+/// `processDefinitionVersion`), which narrow the match set themselves, and
+/// sorting by the boolean `hasIncident` under a filter — stay in the guard's
+/// ratchet.
+pub const PROCESS_INSTANCES_ADMITTED_SHAPES: &[QueryShape] = &[
+    shape(Some("suspended"), None, false),
+    shape(Some("suspended"), Some("processInstanceKey"), false),
+    shape(Some("suspended"), Some("processInstanceKey"), true),
+    shape(Some("state"), Some("processDefinitionId"), false),
+    shape(Some("state"), Some("processDefinitionId"), true),
+    shape(Some("state"), Some("startDate"), false),
+    shape(Some("state"), Some("startDate"), true),
+    shape(Some("state"), Some("processDefinitionVersion"), false),
+    shape(Some("state"), Some("processDefinitionVersion"), true),
+    shape(Some("hasIncident"), Some("processDefinitionId"), false),
+    shape(Some("hasIncident"), Some("processDefinitionId"), true),
+    shape(Some("hasIncident"), Some("startDate"), false),
+    shape(Some("hasIncident"), Some("startDate"), true),
+    shape(Some("hasIncident"), Some("processDefinitionVersion"), false),
+    shape(Some("hasIncident"), Some("processDefinitionVersion"), true),
+    shape(Some("suspended"), Some("processDefinitionId"), false),
+    shape(Some("suspended"), Some("processDefinitionId"), true),
+    shape(Some("suspended"), Some("startDate"), false),
+    shape(Some("suspended"), Some("startDate"), true),
+    shape(Some("suspended"), Some("processDefinitionVersion"), false),
+    shape(Some("suspended"), Some("processDefinitionVersion"), true),
+];
+
 /// The family's searchable resources.
 pub const RESOURCES: &[ResourceDecl] = &[PROCESS_INSTANCES, PROCESS_DEFINITIONS];
 
@@ -273,6 +322,159 @@ pub const INDEXES: &[IndexDecl] = &[
         columns: &["version DESC", "(key < 0)", "key"],
         where_clause: None,
     },
+    // `PROCESS_INSTANCES_ADMITTED_SHAPES` (#3999): a low-cardinality `$eq`
+    // filter (`state`, `hasIncident`, `suspended`) followed by the sort
+    // column, ascending and descending, with ties by the ascending unsigned
+    // key. `suspended` also gets the bare key order.
+    IndexDecl {
+        name: "qx_process_instances_suspended_unsigned_key",
+        table: "process_instances",
+        columns: &["(suspended_date_ms IS NOT NULL)", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_process_instances_state_definition_id",
+        table: "process_instances",
+        columns: &["state", "process_definition_id", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_process_instances_state_definition_id_desc",
+        table: "process_instances",
+        columns: &["state", "process_definition_id DESC", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_process_instances_state_start_date",
+        table: "process_instances",
+        columns: &["state", "start_date_ms", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_process_instances_state_start_date_desc",
+        table: "process_instances",
+        columns: &["state", "start_date_ms DESC", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_process_instances_state_version",
+        table: "process_instances",
+        columns: &["state", "version", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_process_instances_state_version_desc",
+        table: "process_instances",
+        columns: &["state", "version DESC", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_process_instances_has_incident_definition_id",
+        table: "process_instances",
+        columns: &["has_incident", "process_definition_id", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_process_instances_has_incident_definition_id_desc",
+        table: "process_instances",
+        columns: &[
+            "has_incident",
+            "process_definition_id DESC",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_process_instances_has_incident_start_date",
+        table: "process_instances",
+        columns: &["has_incident", "start_date_ms", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_process_instances_has_incident_start_date_desc",
+        table: "process_instances",
+        columns: &["has_incident", "start_date_ms DESC", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_process_instances_has_incident_version",
+        table: "process_instances",
+        columns: &["has_incident", "version", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_process_instances_has_incident_version_desc",
+        table: "process_instances",
+        columns: &["has_incident", "version DESC", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_process_instances_suspended_definition_id",
+        table: "process_instances",
+        columns: &[
+            "(suspended_date_ms IS NOT NULL)",
+            "process_definition_id",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_process_instances_suspended_definition_id_desc",
+        table: "process_instances",
+        columns: &[
+            "(suspended_date_ms IS NOT NULL)",
+            "process_definition_id DESC",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_process_instances_suspended_start_date",
+        table: "process_instances",
+        columns: &[
+            "(suspended_date_ms IS NOT NULL)",
+            "start_date_ms",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_process_instances_suspended_start_date_desc",
+        table: "process_instances",
+        columns: &[
+            "(suspended_date_ms IS NOT NULL)",
+            "start_date_ms DESC",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_process_instances_suspended_version",
+        table: "process_instances",
+        columns: &[
+            "(suspended_date_ms IS NOT NULL)",
+            "version",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_process_instances_suspended_version_desc",
+        table: "process_instances",
+        columns: &[
+            "(suspended_date_ms IS NOT NULL)",
+            "version DESC",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
     IndexDecl {
         name: "qx_process_definitions_unsigned_key",
         table: "process_definitions",
@@ -351,15 +553,17 @@ pub const INDEXES: &[IndexDecl] = &[
 
 /// This family's resources with an explicitly declared admitted filter ×
 /// sort shape list (#3887); see [`Family::admitted`](super::Family::admitted).
-pub const ADMITTED: &[(&str, &[crate::query::testing::QueryShape])] =
-    &[("process_definitions", PROCESS_DEFINITIONS_ADMITTED_SHAPES)];
+pub const ADMITTED: &[(&str, &[crate::query::testing::QueryShape])] = &[
+    ("process_instances", PROCESS_INSTANCES_ADMITTED_SHAPES),
+    ("process_definitions", PROCESS_DEFINITIONS_ADMITTED_SHAPES),
+];
 
 /// This family's entries of the plan-guard ratchet (#3887); see
 /// [`Family::unbounded_ratchet`](super::Family::unbounded_ratchet).
 pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[
     (
         "process_instances",
-        43,
+        22,
         "https://github.com/nanobpm/nano-bpm/issues/3999",
     ),
     (
@@ -396,7 +600,7 @@ pub const PAIR_COST_RATCHET: &[(&str, usize, &str)] = &[
     ),
     (
         "process_instances",
-        16,
+        12,
         "https://github.com/nanobpm/nano-bpm/issues/4182",
     ),
 ];

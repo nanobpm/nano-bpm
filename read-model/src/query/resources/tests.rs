@@ -464,3 +464,55 @@ fn every_declared_index_survives_reset_and_reseed() {
     s.reset_for_reseed().unwrap();
     assert_eq!(missing(&s), Vec::<&str>::new(), "after reseed");
 }
+
+/// Upgrade (#3999): a store written before the process-instance admitted
+/// shapes lacks their indexes, so an admitted shape sorts every match; a
+/// reopen applies the indexes and bounds every admitted shape by the page.
+#[test]
+fn reopening_a_pre_3999_store_bounds_every_admitted_process_instance_shape() {
+    use super::process::{INDEXES, PROCESS_INSTANCES, PROCESS_INSTANCES_ADMITTED_SHAPES};
+    use crate::query::testing::shape_is_page_bounded;
+    let added: Vec<&str> = INDEXES
+        .iter()
+        .filter(|i| {
+            i.name.starts_with("qx_process_instances_state_")
+                && i.name != "qx_process_instances_state_unsigned_key"
+                || i.name.starts_with("qx_process_instances_has_incident_")
+                    && i.name != "qx_process_instances_has_incident_desc"
+                || i.name.starts_with("qx_process_instances_suspended_")
+                    && i.name != "qx_process_instances_suspended_state_unsigned_key"
+        })
+        .map(|i| i.name)
+        .collect();
+    assert_eq!(added.len(), 19, "{added:?}");
+    let (store, dir) = reopen_without_indexes("3999", &added);
+    drop(store);
+    let path = dir.join("rm.sqlite");
+    {
+        let c = Connection::open(&path).unwrap();
+        for n in &added {
+            c.execute_batch(&format!("DROP INDEX main.\"{n}\""))
+                .unwrap();
+        }
+        for a in PROCESS_INSTANCES_ADMITTED_SHAPES {
+            assert!(
+                !shape_is_page_bounded(&c, &PROCESS_INSTANCES, a).unwrap(),
+                "the old store already bounds {a:?}"
+            );
+        }
+    }
+    let store = ReadStore::open(Some(&path)).unwrap();
+    store
+        .with_read_conn(|c| {
+            for a in PROCESS_INSTANCES_ADMITTED_SHAPES {
+                assert!(
+                    shape_is_page_bounded(c, &PROCESS_INSTANCES, a)?,
+                    "{a:?} unbounded after reopen"
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
