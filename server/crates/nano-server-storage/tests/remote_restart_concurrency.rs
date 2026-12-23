@@ -8,7 +8,8 @@
 //!
 //! * an **engine** thread appends to the journal step by step and, once per
 //!   run, adopts a Raft snapshot (its position jumps ahead in one step, and the
-//!   instances the snapshot no longer holds vanish without a terminal event);
+//!   instances the snapshot no longer holds vanish without a terminal event:
+//!   both journal terminals it jumps past, and orphan keys that never get one);
 //! * an **exporter** thread redelivers the unacknowledged boot tail (seeded by
 //!   `active_at_watermark`), marks the boot redelivered, then exports new
 //!   events through `RemoteSink`, publishing each outcome to the in-flight
@@ -17,9 +18,14 @@
 //!   saturated: `send` blocks, and acks arrive out of order;
 //! * a **reconcile** thread runs the in-flight sweep against the engine's live
 //!   set while the snapshot is adopted (candidates first, then the live set,
-//!   then the drained flag, as the runtime does);
+//!   then the drain fence, as the runtime does; the fence is the upstream
+//!   exporter queue, like the runtime's `exporter_queue_drained`);
 //! * an **observer** thread polls the ack-gated watermark and acts as the
-//!   compactor, compacting the journal up to it.
+//!   compactor, deleting journal entries up to it; every restart reads its
+//!   boot tail back from the surviving entries.
+//!
+//! The in-flight gauge mirrors production: unsigned and saturating, seeded at
+//! boot with the recovered live count, with no boot-tail delta applied.
 //!
 //! Each run ends with a crash: the transport stops acknowledging while batches
 //! are still queued or being delivered. The properties checked:
@@ -31,7 +37,10 @@
 //!   the remote target and the watermark sits at the journal end;
 //! * no duplicate delivery: an event is delivered more than once only when it
 //!   was in an unacknowledged boot tail, at most once more per such restart;
-//! * the in-flight gauge and the index land exactly on the engine's live count.
+//! * the in-flight gauge and the index land exactly on the engine's live count,
+//!   so a snapshot-dropped key is retired exactly once;
+//! * every exported terminal is reported in `terminal_keys` exactly once, even
+//!   when the sweep retired its key before the terminal was exported.
 
 #![allow(
     clippy::unwrap_used,
@@ -40,7 +49,7 @@
 )]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -94,7 +103,14 @@ fn identity(event: &Event) -> (bool, Key) {
     }
 }
 
-/// A journal of creations and terminals in a random interleaving.
+/// Whether an instance never terminates in the journal: only a snapshot
+/// adoption can remove it from the engine (no terminal event is ever exported).
+fn is_orphan(key: Key) -> bool {
+    key % 8 == 0
+}
+
+/// A journal of creations and terminals in a random interleaving. Orphan keys
+/// ([`is_orphan`]) are created but never terminated.
 fn journal(len: usize, rng: &mut Rng) -> Vec<Event> {
     let mut out = Vec::with_capacity(len);
     let mut live: Vec<Key> = Vec::new();
@@ -102,7 +118,9 @@ fn journal(len: usize, rng: &mut Rng) -> Vec<Event> {
     while out.len() < len {
         if live.is_empty() || rng.below(5) < 3 {
             out.push(created(next));
-            live.push(next);
+            if !is_orphan(next) {
+                live.push(next);
+            }
             next += 1;
         } else {
             let k = live.swap_remove(rng.below(live.len() as u64) as usize);
@@ -228,18 +246,48 @@ impl BatchTransport for SaturatedTransport {
     }
 }
 
+/// The engine's live set at `pos`, minus the orphans an adopted snapshot dropped.
+fn engine_live(lives: &[BTreeSet<Key>], pos: usize, dropped: &BTreeSet<Key>) -> BTreeSet<Key> {
+    lives[pos].difference(dropped).copied().collect()
+}
+
+/// The production gauge update (`inflight_saturating_add_signed` in
+/// `server/src/main.rs`): unsigned and saturating, so a decrement published
+/// before its increment at zero leaves the gauge one too high, where a signed
+/// counter would cancel and hide it.
+fn gauge_add(gauge: &AtomicUsize, delta: i64) {
+    let mut cur = gauge.load(Ordering::SeqCst);
+    loop {
+        let next = if delta >= 0 {
+            cur.saturating_add(delta as usize)
+        } else {
+            cur.saturating_sub(delta.unsigned_abs() as usize)
+        };
+        match gauge.compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return,
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
 /// One reconcile sweep, in the runtime's order: candidates, then the engine's
-/// live/resident set, then the drained flag. Returns the gauge decrement.
+/// live/resident set, then the drain fence. The fence is the upstream exporter
+/// queue (events the engine committed that the exporter has not yet applied),
+/// as the runtime's `exporter_queue_drained`, NOT the remote acks: an acked
+/// transport says nothing about terminals still waiting to be exported.
+/// Returns the gauge decrement.
 fn sweep(
     index: &InflightIndex,
-    sink: &RemoteSink,
     engine_pos: &AtomicUsize,
+    dropped: &Mutex<BTreeSet<Key>>,
+    queued: &AtomicU64,
     lives: &[BTreeSet<Key>],
 ) -> usize {
     let candidates = index.candidates();
-    let live = &lives[engine_pos.load(Ordering::SeqCst)];
-    let drained = sink.export_drained();
-    index.retire_absent(&candidates, live, live, drained, &|_| true)
+    let pos = engine_pos.load(Ordering::SeqCst);
+    let live = engine_live(lives, pos, &dropped.lock().unwrap());
+    let drained = queued.load(Ordering::SeqCst) == 0;
+    index.retire_absent(&candidates, &live, &live, drained, &|_| true)
 }
 
 #[test]
@@ -254,6 +302,13 @@ fn remote_restart_with_saturated_transport_and_concurrent_snapshot_install() {
         .enumerate()
         .map(|(i, e)| (identity(e), i))
         .collect();
+    // The journal as stored on disk: compaction really deletes entries, and
+    // every restart reads its boot tail from what survives.
+    let stored: Arc<Mutex<Vec<Option<Event>>>> =
+        Arc::new(Mutex::new(journal.iter().cloned().map(Some).collect()));
+    // Orphans dropped by adopted snapshots; persists across restarts.
+    let dropped: Arc<Mutex<BTreeSet<Key>>> = Arc::new(Mutex::new(BTreeSet::new()));
+    let mut dropped_total = 0usize;
     let remote = Arc::new(Remote {
         index_of,
         delivered: Mutex::new(vec![0; LEN]),
@@ -290,36 +345,76 @@ fn remote_restart_with_saturated_transport_and_concurrent_snapshot_install() {
             *slot += 1;
         }
 
-        // Boot: the engine replayed the journal to `prev_limit`.
-        let tail: Vec<Event> = journal[wm..prev_limit].to_vec();
-        let seed = active_at_watermark(&lives[prev_limit], &tail);
+        // Boot: the engine recovered to `prev_limit`; the unacked tail is read
+        // back from the surviving journal, so a premature compaction fails here.
+        let tail: Vec<Event> = stored.lock().unwrap()[wm..prev_limit]
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                e.clone()
+                    .unwrap_or_else(|| panic!("boot tail event {} was compacted", wm + i))
+            })
+            .collect();
+        let boot_live = engine_live(&lives, prev_limit, &dropped.lock().unwrap());
+        let seed = active_at_watermark(&boot_live, &tail);
         let transport = SaturatedTransport::start(remote.clone(), rng.next());
         let sink = Arc::new(
             RemoteSink::new(0, store.clone(), transport.clone()).with_active_seed(seed.clone()),
         );
         let index = sink.index_handle();
-        let gauge = Arc::new(AtomicI64::new(seed.len() as i64));
+        // Remote mode seeds the gauge with the recovered live count and does
+        // not apply the boot-tail delta (`boot_gauge_plan` in server/src/main.rs).
+        let gauge = Arc::new(AtomicUsize::new(boot_live.len()));
         let engine_pos = Arc::new(AtomicUsize::new(prev_limit));
+        // Events committed by the engine and not yet applied by the exporter.
+        let queued = Arc::new(AtomicU64::new((prev_limit - wm) as u64));
+        let reported: Arc<Mutex<Vec<Key>>> = Arc::new(Mutex::new(Vec::new()));
+        // Completed reconcile sweeps, so the exporter can force a sweep into
+        // the window between a snapshot jump and the export of its backlog.
+        let sweeps = Arc::new(AtomicUsize::new(0));
         let exporter_done = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let compacted_now = Arc::new(AtomicUsize::new(compacted));
 
         // Engine: appends, and adopts a snapshot once mid-run.
         let engine = {
-            let engine_pos = engine_pos.clone();
+            let (engine_pos, queued, dropped, lives) = (
+                engine_pos.clone(),
+                queued.clone(),
+                dropped.clone(),
+                lives.clone(),
+            );
             let mut rng = Rng(rng.next());
             thread::spawn(move || {
                 let mut pos = prev_limit;
                 let adopt_at = prev_limit + (limit - prev_limit) / 3;
                 let mut adopted = false;
                 while pos < limit {
-                    let step = if !adopted && pos >= adopt_at {
+                    let install = !adopted && pos >= adopt_at;
+                    let step = if install {
                         adopted = true;
                         (limit - prev_limit) / 3 // snapshot install
                     } else {
                         1 + rng.below(6) as usize
                     };
-                    pos = (pos + step).min(limit);
+                    let next = (pos + step).min(limit);
+                    // Committed events enter the exporter queue before the
+                    // engine's state shows them.
+                    queued.fetch_add((next - pos) as u64, Ordering::SeqCst);
+                    if install {
+                        // The snapshot no longer holds some live orphans
+                        // (already created, many already exported): they
+                        // vanish with no terminal event.
+                        let mut d = dropped.lock().unwrap();
+                        let gone: Vec<Key> = lives[pos]
+                            .iter()
+                            .filter(|k| is_orphan(**k) && !d.contains(k))
+                            .step_by(2)
+                            .copied()
+                            .collect();
+                        d.extend(gone);
+                    }
+                    pos = next;
                     engine_pos.store(pos, Ordering::SeqCst);
                     thread::sleep(Duration::from_micros(100 + rng.below(400)));
                 }
@@ -328,24 +423,32 @@ fn remote_restart_with_saturated_transport_and_concurrent_snapshot_install() {
 
         // Exporter: boot redelivery, then new events up to the engine.
         let exporter = {
-            let (transport, sink, journal, engine_pos, gauge, done) = (
+            let sweeps = sweeps.clone();
+            let stop_sweeps = stop.clone();
+            let (transport, sink, stored, engine_pos, gauge, done, queued, reported) = (
                 transport.clone(),
                 sink.clone(),
-                journal.clone(),
+                stored.clone(),
                 engine_pos.clone(),
                 gauge.clone(),
                 exporter_done.clone(),
+                queued.clone(),
+                reported.clone(),
             );
             let mut rng = Rng(rng.next());
             thread::spawn(move || {
-                let publish = |events: &[Event]| {
+                let publish = |events: &[Event], count: bool| {
                     let refs: Vec<&Event> = events.iter().collect();
                     let o = sink.export_at(None, &refs).unwrap();
-                    gauge.fetch_add(o.inflight_delta, Ordering::SeqCst);
+                    if count {
+                        gauge_add(&gauge, o.inflight_delta);
+                    }
                     sink.outcome_published();
+                    reported.lock().unwrap().extend(o.terminal_keys);
+                    queued.fetch_sub(events.len() as u64, Ordering::SeqCst);
                 };
-                for chunk in journal[wm..prev_limit].chunks(7) {
-                    publish(chunk);
+                for chunk in tail.chunks(7) {
+                    publish(chunk, false);
                 }
                 sink.boot_redelivered();
                 let mut pos = prev_limit;
@@ -355,13 +458,33 @@ fn remote_restart_with_saturated_transport_and_concurrent_snapshot_install() {
                         thread::yield_now();
                         continue;
                     }
+                    if head - pos > 24 {
+                        // Snapshot install: its backlog (terminals included)
+                        // is still queued. Let the sweep run first, so keys
+                        // whose terminal is queued are retired ahead of it.
+                        let seen = sweeps.load(Ordering::SeqCst);
+                        while sweeps.load(Ordering::SeqCst) < seen + 2
+                            && !stop_sweeps.load(Ordering::SeqCst)
+                        {
+                            thread::yield_now();
+                        }
+                    }
                     let end = head.min(pos + 1 + rng.below(9) as usize);
                     if !last && end + 24 >= limit {
                         // The process dies with this stretch unacknowledged
                         // (queued, or delivered without its ack).
                         transport.die();
                     }
-                    publish(&journal[pos..end]);
+                    let batch: Vec<Event> = stored.lock().unwrap()[pos..end]
+                        .iter()
+                        .enumerate()
+                        .map(|(i, e)| {
+                            e.clone().unwrap_or_else(|| {
+                                panic!("event {} compacted before export", pos + i)
+                            })
+                        })
+                        .collect();
+                    publish(&batch, true);
                     pos = end;
                 }
                 done.store(true, Ordering::SeqCst);
@@ -370,18 +493,21 @@ fn remote_restart_with_saturated_transport_and_concurrent_snapshot_install() {
 
         // Reconcile sweep, racing the snapshot install and the exporter.
         let reconcile = {
-            let (sink, index, engine_pos, lives, gauge, stop) = (
-                sink.clone(),
+            let sweeps = sweeps.clone();
+            let (index, engine_pos, dropped, queued, lives, gauge, stop) = (
                 index.clone(),
                 engine_pos.clone(),
+                dropped.clone(),
+                queued.clone(),
                 lives.clone(),
                 gauge.clone(),
                 stop.clone(),
             );
             thread::spawn(move || {
                 while !stop.load(Ordering::SeqCst) {
-                    let removed = sweep(&index, &sink, &engine_pos, &lives);
-                    gauge.fetch_sub(removed as i64, Ordering::SeqCst);
+                    let removed = sweep(&index, &engine_pos, &dropped, &queued, &lives);
+                    gauge_add(&gauge, -(removed as i64));
+                    sweeps.fetch_add(1, Ordering::SeqCst);
                     thread::sleep(Duration::from_micros(150));
                 }
             })
@@ -390,11 +516,12 @@ fn remote_restart_with_saturated_transport_and_concurrent_snapshot_install() {
         // Observer + compactor: the watermark is monotonic and never passes
         // an undelivered event.
         let observer = {
-            let (store, remote, stop, compacted_now) = (
+            let (store, remote, stop, compacted_now, stored) = (
                 store.clone(),
                 remote.clone(),
                 stop.clone(),
                 compacted_now.clone(),
+                stored.clone(),
             );
             thread::spawn(move || {
                 let mut seen = wm;
@@ -408,7 +535,13 @@ fn remote_restart_with_saturated_transport_and_concurrent_snapshot_install() {
                         panic!("watermark {now} passed undelivered event {j}");
                     }
                     drop(delivered);
-                    compacted_now.fetch_max(now, Ordering::SeqCst);
+                    // Compact: really delete the journal below the watermark.
+                    let from = compacted_now.fetch_max(now, Ordering::SeqCst);
+                    if now > from {
+                        for e in &mut stored.lock().unwrap()[from..now] {
+                            *e = None;
+                        }
+                    }
                     seen = now;
                     if finished {
                         return;
@@ -430,19 +563,43 @@ fn remote_restart_with_saturated_transport_and_concurrent_snapshot_install() {
         observer.join().unwrap();
 
         // Gauge and index are exact against the engine at `limit`.
-        let removed = sweep(&index, &sink, &engine_pos, &lives);
-        gauge.fetch_sub(removed as i64, Ordering::SeqCst);
-        let live = lives[limit].len() as i64;
+        let removed = sweep(&index, &engine_pos, &dropped, &queued, &lives);
+        gauge_add(&gauge, -(removed as i64));
+        assert_eq!(
+            queued.load(Ordering::SeqCst),
+            0,
+            "exporter queue not drained"
+        );
+        let live = engine_live(&lives, limit, &dropped.lock().unwrap()).len();
         assert_eq!(
             gauge.load(Ordering::SeqCst),
             live,
             "run {run}: gauge drifted"
         );
-        assert_eq!(
-            index.active_count() as i64,
-            live,
-            "run {run}: index drifted"
+        assert_eq!(index.active_count(), live, "run {run}: index drifted");
+
+        // Every terminal this run exported (boot tail included) was reported
+        // exactly once, even when the sweep retired its key first because the
+        // snapshot install jumped the engine past it.
+        let mut expected: Vec<Key> = journal[wm..limit]
+            .iter()
+            .filter_map(|e| match identity(e) {
+                (true, k) => Some(k),
+                (false, _) => None,
+            })
+            .collect();
+        expected.sort_unstable();
+        let mut got = reported.lock().unwrap().clone();
+        got.sort_unstable();
+        assert_eq!(got, expected, "run {run}: terminal reports lost or doubled");
+
+        // The snapshot really removed published live keys without a terminal.
+        let d = dropped.lock().unwrap().len();
+        assert!(
+            d > dropped_total,
+            "run {run}: the snapshot dropped no live key"
         );
+        dropped_total = d;
 
         if !last {
             // Crash while the saturated transport still holds unacked batches.
