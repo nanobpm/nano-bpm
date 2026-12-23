@@ -208,7 +208,7 @@ does, and flows taken after the migration are visible to a reader of `B`.
 A migration changes no flow's stamp. This differs from Camunda, which
 re-stamps the flows still waiting at a parallel or inclusive gateway with the
 target process (https://github.com/nanobpm/nano-bpm/issues/4207). A flow
-whose origin is unknown (taken before read-model schema 51, or replayed from
+whose origin is unknown (taken before read-model schema 52, or replayed from
 a journal tail that cannot name its process) is shown only to a caller who
 may read every process.
 Not yet filtered: the aggregate job and process statistics, wait-state,
