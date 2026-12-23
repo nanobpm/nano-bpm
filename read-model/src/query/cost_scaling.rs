@@ -326,12 +326,25 @@ pub fn variant_count(resource: &ResourceDecl, shape: &CostShape) -> usize {
             field,
             op: Op::Eq | Op::In | Op::Neq | Op::NotIn,
         } => guard_codes(resource, field).map_or(1, |(_, h)| h.len().saturating_mul(2).max(1)),
+        // A lower bound is also measured as a presence floor (`> 0`): the
+        // compiler plans bounds `<= 0` without the range hint (#3983), so
+        // that plan gets its own fixture of zero-valued history.
+        CostShape::Filter { field, op: Op::Gt } if zero_floor_field(resource, field) => 2,
         CostShape::Filter { .. } => 1,
         CostShape::Pair { a, b } => {
             let n = |f| guard_codes(resource, f).map_or(1, |(_, h)| h.len().max(1));
             n(a).max(n(b))
         }
     }
+}
+
+/// Whether a `>` filter on `field` is also measured as a zero floor:
+/// an integer, non-key field (a key range is planned unsigned, never as a
+/// floor).
+fn zero_floor_field(resource: &ResourceDecl, field: &str) -> bool {
+    resource
+        .field(field)
+        .is_some_and(|f| !matches!(f.ty, ColumnType::Text | ColumnType::Key))
 }
 
 /// The fixture of a [`CostShape::Pair`].
@@ -464,6 +477,16 @@ fn shape_plan(
             matching: (0..MATCHING).map(|_| Cell::Int(m)).collect(),
             non_matching: (0..n).map(|_| Cell::Int(x)).collect(),
             predicate: Some(Predicate::new(field, op, vec![Value::Int(pick)])),
+        });
+    }
+    // The zero-floor variant: fixed positive matches over growing
+    // zero-valued history (an absent value stored as `0`), queried as the
+    // presence floor `> 0` (`$exists: true`).
+    if variant == 1 && op == Op::Gt && zero_floor_field(resource, field) {
+        return Ok(Plan {
+            matching: (0..MATCHING).map(|i| band(ty, false, i)).collect(),
+            non_matching: (0..n).map(|_| Cell::Int(0)).collect(),
+            predicate: Some(Predicate::new(field, op, vec![Value::Int(0)])),
         });
     }
     let same = |lo: bool, k: usize| -> Vec<Cell> {
@@ -807,5 +830,34 @@ mod tests {
             })
             .collect();
         assert_ne!(picks[0], picks[1], "both sides matched: {picks:?}");
+    }
+
+    /// #4202 review: `> 0` (a presence floor) is planned without the range
+    /// hint, so it is measured against growing zero-valued history too.
+    #[test]
+    fn lower_bound_is_measured_as_a_zero_floor() {
+        use crate::query::resources::jobs::JOBS;
+        let shape = CostShape::Filter {
+            field: "creationTime",
+            op: Op::Gt,
+        };
+        assert_eq!(variant_count(&JOBS, &shape), 2);
+        let target = Column {
+            name: "x".into(),
+            integer: true,
+            not_null: true,
+            has_default: false,
+            unique: false,
+        };
+        let p = shape_plan(&JOBS, &shape, &target, 4, 1).unwrap();
+        assert!(p.non_matching.iter().all(|c| c.value() == Value::Int(0)));
+        assert!(p.matching.iter().all(|c| c.value() != Value::Int(0)));
+        assert_eq!(
+            format!("{:?}", p.predicate.unwrap()),
+            format!(
+                "{:?}",
+                Predicate::new("creationTime", Op::Gt, vec![Value::Int(0)])
+            )
+        );
     }
 }
