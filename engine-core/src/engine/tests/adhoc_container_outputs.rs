@@ -575,7 +575,11 @@ fn the_first_marked_entry_records_the_latch_without_an_adhoc_completion() {
     let first = engine
         .apply_command(Command::DeployProcess(container_process(Shape::default())))
         .unwrap();
-    assert_eq!(activations(&first), 1, "activated on the first marked entry");
+    assert_eq!(
+        activations(&first),
+        1,
+        "activated on the first marked entry"
+    );
     assert!(engine.adhoc_container_outputs_latched());
     let second = engine
         .apply_command(Command::DeployProcess(container_process(Shape::default())))
@@ -638,7 +642,10 @@ fn after_activation_resolving_a_mapping_incident_reruns_the_mapping() {
     engine
         .apply_command(Command::resolve_incident(incident_key))
         .unwrap();
-    assert!(!reached_after(&engine), "the mapping ran again and failed again");
+    assert!(
+        !reached_after(&engine),
+        "the mapping ran again and failed again"
+    );
     assert_eq!(engine.active_incidents().len(), 1);
     let incident_key = engine.active_incidents()[0].key;
     engine
@@ -668,7 +675,12 @@ fn the_latch_survives_snapshot_install_and_replay() {
         engine.state.snapshot_format_version(),
         crate::SNAPSHOT_FORMAT_VERSION
     );
-    assert!(crate::PRE_ADHOC_CONTAINER_OUTPUTS_SNAPSHOT_FORMAT_VERSION < crate::SNAPSHOT_FORMAT_VERSION);
+    const {
+        assert!(
+            crate::PRE_ADHOC_CONTAINER_OUTPUTS_SNAPSHOT_FORMAT_VERSION
+                < crate::SNAPSHOT_FORMAT_VERSION
+        );
+    }
 
     let mut restored = Engine::from_snapshot(engine.snapshot());
     restored.set_adhoc_container_outputs_envelope(false);

@@ -10355,15 +10355,31 @@ async fn adhoc_container_completion(
         .propose(Command::create_instance_with("p", vars), now + 1)
         .await
         .expect("create");
+    // Replicated activation, so every replica holds the activated job the
+    // completion below refers to.
+    leader
+        .propose(
+            Command::activate_jobs("tool", "w", 8, 60_000, now + 2),
+            now + 2,
+        )
+        .await
+        .expect("activate");
     let jobs = leader
         .sm_engine()
-        .with(move |j| j.activate_jobs_with_fetch("tool", "w", 8, 60_000, now + 2, Vec::new()))
+        .with(|j| {
+            j.engine()
+                .state()
+                .jobs
+                .values()
+                .map(|job| job.key)
+                .collect::<Vec<_>>()
+        })
         .await;
     assert_eq!(jobs.len(), 1, "the tool job");
     let item = leader
         .propose_result(
             Command::complete_job_with(
-                jobs[0].key,
+                jobs[0],
                 BTreeMap::from([("result".to_string(), Value::Str("toolA".into()))]),
             ),
             now + 3,
@@ -10456,9 +10472,8 @@ async fn adhoc_container_outputs_survive_a_voter_down_and_a_leader_change() {
     // The leader goes away: a voter is unavailable and leadership changes.
     *down.lock().unwrap_or_else(|e| e.into_inner()) = Some(0);
     parts[0].raft.shutdown().await.ok();
-    let new_leader = |p: &RaftPartition| {
-        matches!(p.raft.metrics().borrow().current_leader, Some(1) | Some(2))
-    };
+    let new_leader =
+        |p: &RaftPartition| matches!(p.raft.metrics().borrow().current_leader, Some(1) | Some(2));
     assert!(wait_until(10_000, || new_leader(&parts[1]) && new_leader(&parts[2])).await);
     let leader_id = parts[1]
         .raft

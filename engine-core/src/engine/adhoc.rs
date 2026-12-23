@@ -3291,7 +3291,8 @@ impl Engine {
         // Unmarked replicated entries (`adhoc_container_outputs` off) keep
         // the previous release's completion bit-for-bit, until the
         // partition's one-way activation latch is recorded.
-        let container_outputs = if self.adhoc_container_outputs() && !is_mi_child && !is_nested_tool {
+        let container_outputs = if self.adhoc_container_outputs() && !is_mi_child && !is_nested_tool
+        {
             let outputs = self.io_outputs(instance_key, &element_id);
             if outputs.is_empty() {
                 BTreeMap::new()

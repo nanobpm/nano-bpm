@@ -1674,7 +1674,8 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 // release's completion, which drops them,
                                 // unless the partition already latched it (a
                                 // member restart must not lose the outputs).
-                                journal.set_adhoc_container_outputs_envelope(adhoc_container_outputs);
+                                journal
+                                    .set_adhoc_container_outputs_envelope(adhoc_container_outputs);
                                 // The leader's replicated rolling-upgrade
                                 // decisions (#1949, #2037), re-armed before
                                 // EVERY apply so no command inherits another's.
