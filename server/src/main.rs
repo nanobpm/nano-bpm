@@ -89,6 +89,7 @@ mod retry_after;
 mod secrets;
 mod security_gate;
 mod security_mapping;
+mod sequence_flows_read;
 mod stub_impls;
 
 // Cross-crate peer-uplink integration tests. `peer` moved into
@@ -11844,6 +11845,8 @@ impl ServerImpl {
                     ))
                 }
                 (s, _) => match self.process_instance_from_replica(key).await {
+                    // #2704: the replica row is authorized like a local one.
+                    Some(chain) if !visible.admits(&chain[0].process_definition_id) => forbidden(),
                     // The projecting owner is unreachable (a failover, #4165):
                     // serve the instance from this node's Raft replica engine.
                     // Ancestors come from the same replica engine (the read
@@ -17600,91 +17603,6 @@ impl ServerImpl {
         );
         Ok(Resp::Status200_TheProcessInstanceWaitStateStatisticsResult(
             models::ProcessInstanceWaitStateStatisticsQueryResult { items },
-        ))
-    }
-
-    /// `getProcessInstanceSequenceFlows` (#3206): the sequence flows the
-    /// instance took, projected from `SequenceFlowTaken` by flow id (#3241),
-    /// or for a legacy event without one as a `(source, target)` pair
-    /// resolved from the definition XML ([`sequence_flow_ids`]). An unknown
-    /// instance yields an empty list.
-    pub(crate) async fn get_process_instance_sequence_flows_impl(
-        &self,
-        path_params: &models::GetProcessInstanceSequenceFlowsPathParams,
-    ) -> Result<apis::process_instance::GetProcessInstanceSequenceFlowsResponse, ()> {
-        use apis::process_instance::GetProcessInstanceSequenceFlowsResponse as Resp;
-        let Ok(key) = path_params.process_instance_key.parse::<u64>() else {
-            return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                ProblemKind::InvalidArgument,
-                format!(
-                    "Process instance key '{}' is not a valid key.",
-                    path_params.process_instance_key
-                ),
-            )));
-        };
-        // #2704: an instance the caller cannot read is `403`.
-        match self.instance_read_denied(key).await {
-            Some(crate::read_authz::InstanceReadRefusal::Forbidden(p)) => {
-                return Ok(Resp::Status403_Forbidden(p));
-            }
-            Some(crate::read_authz::InstanceReadRefusal::Unavailable(p)) => {
-                return Ok(Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p));
-            }
-            None => {}
-        }
-        let Some(instance) = self.store.process_instance(key) else {
-            return Ok(Resp::Status200_TheProcessInstanceSequenceFlowsResult(
-                models::ProcessInstanceSequenceFlowsQueryResult { items: Vec::new() },
-            ));
-        };
-        // #2704: authorize against the row this answer is built from, not
-        // only the preflight's snapshot (the instance may have migrated in
-        // between).
-        let scope = self.read_scope(ReadFamily::ProcessInstance).await;
-        if !scope.admits(&instance.process_definition_id) {
-            return Ok(Resp::Status403_Forbidden(
-                ReadFamily::ProcessInstance.forbidden(),
-            ));
-        }
-        // #2704: each taken flow is authorized by the process it was taken
-        // under, as Camunda filters on the flow row's own process id: after
-        // a migration, a reader of the target only does not see the flows
-        // taken under the source. A flow of unknown origin is shown only to
-        // a caller who may read every process.
-        let (taken_ids, taken_pairs) = visible_taken_flows(
-            &scope,
-            self.store.sequence_flow_ids_taken(key),
-            self.store.sequence_flows_taken(key),
-        );
-        let xml = instance
-            .process_definition_key
-            .parse::<u64>()
-            .ok()
-            // A deleted definition whose history was kept still resolves.
-            .and_then(|k| self.store.history_definition_xml(k))
-            .unwrap_or_default();
-        let root =
-            readstore::RootResolver::new(|k| self.store.process_instance(k)).root_of_row(&instance);
-        let items = sequence_flow_ids(&xml, &taken_ids, &taken_pairs)
-            .into_iter()
-            .map(|flow_id| models::ProcessInstanceSequenceFlowResult {
-                sequence_flow_id: flow_id.clone(),
-                process_instance_key: models::ProcessInstanceKey(key.to_string()),
-                root_process_instance_key: types::Nullable::Present(models::ProcessInstanceKey(
-                    root.to_string(),
-                )),
-                process_definition_key: types::Nullable::Present(models::ProcessDefinitionKey(
-                    instance.process_definition_key.clone(),
-                )),
-                process_definition_id: types::Nullable::Present(
-                    instance.process_definition_id.clone(),
-                ),
-                element_id: flow_id,
-                tenant_id: "<default>".to_string(),
-            })
-            .collect();
-        Ok(Resp::Status200_TheProcessInstanceSequenceFlowsResult(
-            models::ProcessInstanceSequenceFlowsQueryResult { items },
         ))
     }
 

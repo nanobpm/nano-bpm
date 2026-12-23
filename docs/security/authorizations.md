@@ -200,13 +200,17 @@ sequence flows, element and wait-state statistics, the call hierarchy (which
 stops at the first ancestor the caller cannot read), element-instance incident
 searches, and a definition's element statistics (`READ_PROCESS_INSTANCE` on
 its process). A user task's form takes the user-task scope of the task get.
-Each taken sequence flow is also authorized by the process it was taken
-under, as Camunda filters on the flow row's own process id: after a
-migration from `A` to `B`, a reader of `B` only does not see the flows
-taken under `A`. A migration re-stamps only the flows still waiting at a
-join with the target process. A flow whose origin is unknown (taken before
-read-model schema 50, or replayed across a later migration) is shown only
-to a caller who may read every process.
+Each taken sequence flow is authorized by the process it was taken under,
+as Camunda filters on the flow row's own process id, rather than by the
+instance's current process: after a migration from `A` to `B`, a reader of
+`B` only does not see the flows taken under `A`, a reader of `A` only still
+does, and flows taken after the migration are visible to a reader of `B`.
+A migration changes no flow's stamp. This differs from Camunda, which
+re-stamps the flows still waiting at a parallel or inclusive gateway with the
+target process (https://github.com/nanobpm/nano-bpm/issues/4207). A flow
+whose origin is unknown (taken before read-model schema 51, or replayed from
+a journal tail that cannot name its process) is shown only to a caller who
+may read every process.
 Not yet filtered: the aggregate job and process statistics, wait-state,
 agent-instance, message-subscription, audit-log and batch-operation searches,
 and form reads by key or start form

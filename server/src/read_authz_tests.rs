@@ -992,3 +992,58 @@ async fn migrated_instance_sequence_flows_follow_their_own_process() {
         Ok(before)
     );
 }
+
+/// #2704 (R9048, #4207): after `pa` -> `pb`, a `pa`-only reader still sees
+/// the flows taken under `pa`: each flow is authorized by its own origin,
+/// not gated on the instance's current process.
+#[tokio::test]
+async fn migrated_instance_source_only_reader_sees_source_flows() {
+    let f = fixture().await;
+    let instance = f.instances["pa"];
+    let before = sequence_flow_ids(&f.server, instance)
+        .await
+        .expect("an internal caller reads every flow");
+    let target = f
+        .server
+        .store
+        .process_definitions()
+        .into_iter()
+        .find(|d| d.process_id == "pb")
+        .expect("pb is deployed")
+        .key;
+    assert!(matches!(
+        f.server
+            .migrate_instance_core(instance, target, vec![("work".into(), "work".into())])
+            .await,
+        MigrateInstanceOutcome::Migrated
+    ));
+    let mut projected = false;
+    for _ in 0..300 {
+        if f.server
+            .store
+            .process_instance(instance)
+            .is_some_and(|i| i.process_definition_id == "pb")
+        {
+            projected = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(projected, "the read model projects the migration");
+    // No grant: neither the instance nor any flow is readable.
+    assert_eq!(
+        as_alice(sequence_flow_ids(&f.server, instance)).await,
+        Err(403)
+    );
+    grant(
+        &f.server,
+        AuthorizationResourceType::ProcessDefinition,
+        ResourceMatcher::Id("pa".into()),
+        PermissionType::ReadProcessInstance,
+    )
+    .await;
+    assert_eq!(
+        as_alice(sequence_flow_ids(&f.server, instance)).await,
+        Ok(before)
+    );
+}
