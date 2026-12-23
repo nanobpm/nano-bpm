@@ -35,6 +35,7 @@ pub trait ReadSource {
     fn element_instances_matching(&self, pushdown: &RowPushdown) -> Vec<ElementInstanceRow>;
     fn jobs_matching(&self, pushdown: &RowPushdown) -> Vec<JobRow>;
     fn incidents_matching(&self, pushdown: &RowPushdown) -> Vec<IncidentRow>;
+    fn user_tasks_matching(&self, pushdown: &RowPushdown) -> Vec<UserTaskRow>;
     fn form_by_key(&self, key: Key) -> Option<FormRow>;
     fn resource_by_key_meta(&self, key: Key) -> Option<ResourceMetaRow>;
     /// Phase 1 of a declarative search (ADR 0073): the page's keys in sort
@@ -139,6 +140,13 @@ macro_rules! impl_read_source {
             ) -> Vec<$crate::readstore::IncidentRow> {
                 let $s = self;
                 $inner.incidents_matching(pushdown)
+            }
+            fn user_tasks_matching(
+                &self,
+                pushdown: &$crate::readstore::RowPushdown,
+            ) -> Vec<$crate::readstore::UserTaskRow> {
+                let $s = self;
+                $inner.user_tasks_matching(pushdown)
             }
             fn form_by_key(&self, key: u64) -> Option<$crate::readstore::FormRow> {
                 let $s = self;

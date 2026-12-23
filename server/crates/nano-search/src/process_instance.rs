@@ -1447,6 +1447,12 @@ mod scan_guard_tests {
         ) -> Vec<nanobpmn_read_model::IncidentRow> {
             self.n(self.inner.incidents_matching(p))
         }
+        fn user_tasks_matching(
+            &self,
+            p: &nanobpmn_read_model::RowPushdown,
+        ) -> Vec<nanobpmn_read_model::UserTaskRow> {
+            self.n(self.inner.user_tasks_matching(p))
+        }
         fn select_keys(
             &self,
             resource: &nanobpmn_read_model::query::ResourceDecl,
