@@ -9269,6 +9269,19 @@ impl ReadStore {
             .or_corrupt("query decision_instance")
     }
 
+    /// A single decision-instance by its store-minted `decision_instance_key`
+    /// (#3871): the query layer's page key (`qx_decision_instances_key`).
+    pub fn decision_instance_by_instance_key(&self, key: i64) -> Option<DecisionInstanceRow> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let sql = format!(
+            "SELECT {DECISION_INSTANCE_COLS} FROM decision_instances \
+             WHERE decision_instance_key = ?1"
+        );
+        conn.query_row(&sql, params![key], map_decision_instance)
+            .optional()
+            .or_corrupt("query decision_instance_by_instance_key")
+    }
+
     /// Every decision-instance row sharing a `decision_evaluation_key` (one per
     /// evaluated decision in that evaluation), ordered by within-evaluation index.
     /// Used by the DeleteDecisionInstance handler to resolve the owning process

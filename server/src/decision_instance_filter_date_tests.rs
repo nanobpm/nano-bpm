@@ -30,6 +30,7 @@ fn row(key: u64, date_ms: u64) -> readstore::DecisionInstanceRow {
         rules_json: "[]".into(),
         tenant_id: "<default>".into(),
         business_id: None,
+        decision_instance_key: key as i64,
     }
 }
 

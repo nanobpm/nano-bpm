@@ -1543,6 +1543,16 @@ impl ReadModel {
             .collect()
     }
 
+    /// A single decision-instance by its store-minted `decision_instance_key`
+    /// (#3871). The key is unique only within one shard's store, so the query
+    /// layer pages by it only on a single-shard node; this answers the first
+    /// shard holding it.
+    pub fn decision_instance_by_instance_key(&self, key: i64) -> Option<DecisionInstanceRow> {
+        self.shards
+            .iter()
+            .find_map(|s| s.decision_instance_by_instance_key(key))
+    }
+
     /// A single decision-instance by its composite `<key>-<idx>` id. The row is
     /// keyed by a string (not a partition-encoding numeric key), so its shard is
     /// unknown — scan every shard for the first match.
