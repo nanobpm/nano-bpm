@@ -1454,6 +1454,12 @@ impl ReadModel {
         Ok((merge_open_wait_pages(pages, q.limit), read))
     }
 
+    /// How many per-source reads one page of `q` fans out to across every
+    /// shard (#3835 review): [`OpenWaitQuery::fan_out`] per shard.
+    pub fn open_waits_fan_out(&self, q: &OpenWaitQuery<'_>) -> usize {
+        q.fan_out().saturating_mul(self.shards.len())
+    }
+
     /// How many open wait-state rows `instances` / `kinds` select across
     /// every shard (#3756), bounded by `cap` (#3835): the exact total when it
     /// is at most `cap`, otherwise `(cap, true)`. Each shard counts at most

@@ -114,6 +114,19 @@ pub struct OpenWaitQuery<'a> {
     pub max_read: usize,
 }
 
+impl OpenWaitQuery<'_> {
+    /// How many per-source reads one page of this query fans out to on one
+    /// store: one per selected source per named instance (#3835 review).
+    /// Each read materializes at most `limit` rows, so a page reads at most
+    /// `fan_out() * limit` rows before the merge; a caller budgeting the
+    /// merged rows it walks scales its raw-read allowance by this.
+    pub fn fan_out(&self) -> usize {
+        sources(self.kinds)
+            .len()
+            .saturating_mul(scope_keys(self.instances).len())
+    }
+}
+
 /// One source table of the wait states.
 struct Source {
     table: &'static str,
