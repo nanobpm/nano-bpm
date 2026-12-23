@@ -82,7 +82,9 @@ never promotes itself.
   `nanobpm-gateway-rest-server cluster promote-observer --generation <N> [--url <observer base URL>]`, which posts
   to it (sending `NANOBPM_API_TOKEN` as a bearer token when set). The response lists, per
   partition, the promotion epoch, whether the observer now leads it, and `appliedIndex`: the last
-  entry of the lost lineage the observer had applied, i.e. the recovery point.
+  entry of the lost lineage the observer had applied, i.e. the recovery point, and `durable`:
+  whether the promoted lineage is on a durable Raft log that survives a restart (`false` only
+  without a data directory).
 - **Recovery generation.** The operator must supply the generation; it is never defaulted or
   derived (a request without a positive one is refused, 400, with how to choose it). Generation
   `N` promotes at epoch `N * 2^32` (`fence::recovery_epoch`). Two observers that last saw the
@@ -92,8 +94,10 @@ never promotes itself.
   cluster; the highest wins. A generation whose epoch does not supersede the register the
   observer already saw is refused (409) before anything changes, naming the minimum. A repeated
   request with the same generation returns the completed report while that promotion is still
-  live; once a promoted lineage's core has shut down (it is not rebuilt as a receiver) the
-  operator re-runs the command with a higher generation.
+  live. Once a promoted lineage's core has shut down (it is not rebuilt as a receiver) the
+  operator re-runs the command with a higher generation, but only on a node without a durable
+  promoted lineage: a node with a committed promotion marker (#3703, below) refuses any new
+  promotion (409) and the operator restarts it to recover that lineage.
 - **Liveness probe.** A voter that answers the observer's handshake and refuses the link
   (version, observer-set or required-feature mismatch, an HTTP rejection) is alive, so it counts
   as reachable and refuses the promotion. Only a voter that does not answer counts as lost.
@@ -145,12 +149,13 @@ never promotes itself.
   returning voters still hold past that point are discarded when they rejoin as receivers.
 - **Operating limits.** This first slice is a minimal, fail-closed promotion. Read these limits
   before using it; take a backup of the promoted node first.
-  - **Restart behaviour.** Do not restart the promoted observer or the returning voters after a
-    promotion. The promoted lineage's Raft log is volatile, so a restart of the promoted observer
-    loses the recovered state and later writes and boots it as an observer again
-    (https://github.com/nanobpm/nano-bpm/issues/3703). A returning voter keeps its adopted
-    receiver lineage only in memory, so another restart can let the old voters re-form their
-    quorum beside the promoted observer (https://github.com/nanobpm/nano-bpm/issues/3704). If a
+  - **Restart behaviour.** With a data directory, the promoted observer survives a restart (see
+    *Durable promoted lineage* below). Without one (an in-memory deployment) the promoted lineage
+    stays volatile: the report says `"durable": false`, and a restart loses the recovered state and
+    later writes and boots the node as an observer again. Do not restart the returning voters
+    after a promotion: a returning voter keeps its adopted receiver lineage only in memory, so
+    another restart can let the old voters re-form their quorum beside the promoted observer
+    (https://github.com/nanobpm/nano-bpm/issues/3704). If a
     promoted lineage's Raft core shuts down, it is not rebuilt; re-run the command with a higher
     generation.
   - **Reseeding of receivers.** A receiver rebuilt empty (its engine died or was fenced) is
@@ -186,6 +191,60 @@ never promotes itself.
   takes writes. It then creates, activates a job and fires a timer through the normal server
   paths, and a returning voter rejoins as a learner while the production reconciliation loop
   runs, without being handed voting back.
+
+### Durable promoted lineage
+
+https://github.com/nanobpm/nano-bpm/issues/3703. Two decisions:
+
+- **Observers stay cheap; the promotion switches to a durable journal.** An observer keeps
+  replicating onto volatile in-memory logs and journals. Only a promotion moves it to a durable
+  Raft log per partition, `<data_dir>/raft/p<N>` (the voters' layout), in `server/src/promoted_lineage.rs`:
+  1. Before any lineage changes, a staging record (`<data_dir>/raft/observer-promotion.staging`,
+     the partitions being staged) is written and fsynced, and the member directories are
+     cleared. A failure here discards the partial staging and refuses the promotion (HTTP 500).
+     When a committed marker already exists this step is never reached: the promotion is refused
+     first (see below).
+  2. Each partition forms its fresh single-voter group on an empty durable log
+     (`RaftPartition::bootstrap_fresh_durable_member`, which ignores the volatile journal's
+     applied record of the lost lineage) and holds every proposal.
+  3. Once every partition is promoted, each one snapshots its recovered baseline into its durable
+     directory (`ensure_promotion_seed_snapshot`; the snapshot files are fsynced).
+  4. The marker `<data_dir>/raft/observer-promotion.json` (node, generation, and each partition's
+     epoch; the leader is the node) is written last and atomically: temp file, fsync, rename,
+     fsync of the directory. Then the staging record is removed.
+
+  No write is accepted before step 4: the lineages are published (proposals released) only after
+  it. If any step fails, every partition is rolled back to a receiver, the staged directories are
+  discarded and the node remains an observer. A crash before the marker leaves only the staging
+  record; at boot the node discards the staged directories and boots as an observer. Without a
+  data directory the lineage stays volatile, and the report's `durable` is `false`.
+- **The marker overrides the configured observer role.** At boot an observer with a committed
+  marker hosts each marked partition on its durable log, as that partition's sole voter, and
+  seeds the promotion register `(epoch, this node)`, so the lineage is served and not demoted.
+  `observer_membership_guard` is skipped only for these partitions; the others stay observers.
+  The node refuses to start when the marker names another node or a partition the cluster does
+  not have, or when the recovered log disagrees with it: its voters are not exactly this node, or
+  the persisted formed-epoch watermark (`<data_dir>/raft/p<N>.promotion-formed-epoch`) is not the
+  marked epoch (`promoted_lineage::verify_recovered_lineage`). The completed-promotion record and
+  the fence loop are restored too, so a repeated request at the same generation is idempotent.
+  Fencing the returning old voters stays in https://github.com/nanobpm/nano-bpm/issues/3704.
+- **No restaging over a committed lineage.** While a committed marker exists, any new promotion
+  request (any generation) is refused with HTTP 409 before anything changes: no marker removal,
+  no directory cleared, no member touched. Clearing the marked directories before replacements
+  exist could lose acknowledged writes. The error tells the operator that this node already holds
+  a durable promoted lineage: restart the node to recover it, or let the node adopt a newer
+  lineage, which retires the marker partition by partition. `begin_staging` refuses too, as a
+  second guard. A new promotion is allowed again only once the marker is fully retired. A
+  repeated request at the same generation while the promotion is live stays idempotent.
+- **Test.** `clustered_startup_tests::observer_rf3::promoted_observer_lineage_survives_a_restart`:
+  a failed promotion leaves no marker and no staged directory; a promotion, writes, then a restart
+  of the promoted observer as a fresh process: every partition is led again by the node as sole
+  voter with its writes, and takes new ones; a marker whose epoch disagrees with the recovered log
+  is refused; a higher-generation request with one promoted core shut down and the others still
+  leading is refused with the marker and directories untouched, and the restart then recovers
+  every acknowledged write. Unit tests in `promoted_lineage` cover a crash between baseline and marker (boots as
+  an observer, partial files removed), the mismatched-marker refusals, and staging refused over a
+  committed marker until it is fully retired.
 
 ### Not in this decision's first slice
 
