@@ -4045,15 +4045,16 @@ fn raft_snapshot_status(c: &Cluster, id: usize) -> Option<Vec<(i128, i128)>> {
 /// One mixed-binary snapshot catch-up: `sender` (the only other member left
 /// running) must ship a snapshot to `lagger`, restarted EMPTY as `lagger_bin`.
 ///
-/// While `lagger` is down, instances are created until `sender` has
-/// compacted and purged its Raft log on every partition, so `lagger` can only
-/// catch up from a snapshot. Then the third member is stopped: `sender` is the
-/// sole up-to-date member and must lead every partition (an empty member can
-/// never win an election against it), so every partition's snapshot crosses
-/// `sender`'s binary -> `lagger_bin`. With `NANOBPMN_RAFT_MAX_RPC_BYTES` at its
-/// 64 KiB floor each chunk carries at most 8 KiB, so every transfer is
-/// multi-chunk. `lagger` must install a snapshot covering `sender`'s purge
-/// point on every partition and answer every instance.
+/// First, with every member up, instances are created through every member
+/// until `sender` has compacted and purged its Raft log on every partition.
+/// `lagger` is then stopped and its data wiped, so it can only catch up from a
+/// snapshot. Then the third member is stopped: `sender` is the sole up-to-date
+/// member and must lead every partition (an empty member can never win an
+/// election against it), so every partition's snapshot crosses `sender`'s
+/// binary -> `lagger_bin`. With `NANOBPMN_RAFT_MAX_RPC_BYTES` at its 64 KiB
+/// floor each chunk carries at most 8 KiB, so every transfer is multi-chunk.
+/// `lagger` must install a snapshot covering `sender`'s purge point on every
+/// partition and answer every instance.
 fn mixed_snapshot_catch_up(
     c: &mut Cluster,
     keys: &mut Vec<String>,
@@ -4065,52 +4066,40 @@ fn mixed_snapshot_catch_up(
     let sender_bin = c.members[sender].child.as_ref().map(|x| x.1).unwrap();
     let third_bin = c.members[third].child.as_ref().map(|x| x.1).unwrap();
     eprintln!("[upgrade] snapshot {sender_bin:?} node {sender} -> {lagger_bin:?} node {lagger}");
-    kill_and_await_reelection(c, lagger);
 
-    // Grow the log past the snapshot threshold until the sender purged it.
+    // Grow the log past the snapshot threshold until the sender purged it on
+    // every partition. This runs while every member is up: an old release
+    // places a create only on a partition its receiving node owns, so with
+    // the lagger down nothing ever reached the lagger's own partition and it
+    // never purged. Creating through every member reaches every partition
+    // under both placement policies. The lagger's data is wiped below, so it
+    // still restarts empty and can only catch up from a snapshot.
     let deadline = Instant::now() + Duration::from_secs(180);
-    //
-    // A create lands on a partition the receiving node chooses (balanced
-    // placement prefers the partitions it leads), so creating only through
-    // `sender` can leave a partition led by the third member with too few
-    // entries to ever reach the snapshot threshold. Drive each partition that
-    // has not purged yet through its current leader instead.
     let purged = loop {
-        let status = raft_snapshot_status(c, sender);
-        if let Some(s) = &status
+        if let Some(s) = raft_snapshot_status(c, sender)
             && s.iter().all(|&(_, purged)| purged > 0)
         {
             break s.iter().map(|&(_, purged)| purged).collect::<Vec<_>>();
         }
-        let leaders = raft_status(c, sender).unwrap_or_default();
-        let mut via: Vec<usize> = Vec::new();
-        for (p, &(_, purged)) in status.iter().flatten().enumerate() {
-            if purged > 0 {
-                continue;
-            }
-            let leader = leaders
-                .get(p)
-                .and_then(|&(l, _)| usize::try_from(l).ok())
-                .filter(|&l| l < NODES && l != lagger)
-                .unwrap_or(sender);
-            if !via.contains(&leader) {
-                via.push(leader);
-            }
-        }
-        if via.is_empty() {
-            via.push(sender);
-        }
-        for id in via {
-            keys.extend(create_instances(c, id, 6));
+        for id in 0..NODES {
+            keys.extend(create_instances(c, id, 3));
         }
         assert!(
             Instant::now() < deadline,
-            "node {sender} never purged its Raft log on every partition\n{}",
+            "node {sender} never purged its Raft log on every partition: {:?}\n{}",
+            raft_snapshot_status(c, sender),
             tail(&c.all_logs())
         );
     };
+    kill_and_await_reelection(c, lagger);
     let _ = std::fs::remove_dir_all(&c.members[lagger].data);
 
+    // The third member restarts below behind the sender's purge point, so it
+    // also catches up from a snapshot. A release before v0.22.0 never projects
+    // what an installed snapshot carries (#3024), so let it apply every
+    // instance first: its own journal then re-exports them on restart, and
+    // the snapshot carries nothing it has not already projected.
+    assert_receiver_caught_up(c, sender, third);
     c.kill(third);
     c.start(lagger, lagger_bin);
     wait_ready(c, lagger);
@@ -4136,6 +4125,12 @@ fn mixed_snapshot_catch_up(
     c.start(third, third_bin);
     wait_ready(c, third);
     wait_all_partitions_led(c);
+    // The restarted third member catches up from a snapshot as well. Let it
+    // finish before creating more: a create committed while it is still
+    // installing reaches it only through that snapshot, which a release
+    // before v0.22.0 never projects (#3024).
+    assert_receiver_caught_up(c, sender, third);
+    let installed_keys = keys.len();
     keys.extend(create_instances(c, lagger, 3));
     if lagger_bin == Bin::Old && !old_receiver_projects_installed_snapshot() {
         // Releases before v0.22.0 never reseed their read model from a Raft
@@ -4146,16 +4141,65 @@ fn mixed_snapshot_catch_up(
         // the install must deliver on the receiver instead — its Raft state
         // caught up with the sender and its engine state agrees with the
         // replica digests — and the full read-model visibility everywhere else.
+        //
+        // Reads are routed to a partition's static owner, the only member
+        // that projects it (#2130), so the instances of the lagger's OWN
+        // partition that only the installed snapshot carries are absent from
+        // every member's answer, not just the lagger's. Instances created
+        // after the install are exported normally and stay asserted.
         assert_receiver_caught_up(c, sender, lagger);
-        assert_visible_on(
-            c,
-            keys,
-            &(0..NODES).filter(|&id| id != lagger).collect::<Vec<_>>(),
-        );
+        let servable = servable_after_unprojected_install(keys, installed_keys, lagger);
+        assert_visible_everywhere(c, &servable);
     } else {
         assert_visible_everywhere(c, keys);
     }
     c.assert_no_divergence("mixed snapshot catch-up");
+}
+
+/// The keys a cluster still serves after `lagger`, an old receiver that never
+/// projects an installed snapshot (releases before v0.22.0), installed one:
+/// all but those of the first `installed` keys (the ones only the snapshot
+/// carries) on a partition `lagger` statically owns, since by-key reads are
+/// answered by the owner's read model (#2130).
+fn servable_after_unprojected_install(
+    keys: &[String],
+    installed: usize,
+    lagger: usize,
+) -> Vec<String> {
+    keys.iter()
+        .enumerate()
+        .filter(|&(i, key)| {
+            i >= installed
+                || key
+                    .parse::<u64>()
+                    .map(nanobpmn_engine_core::partition_of)
+                    .is_ok_and(|p| p as usize % NODES != lagger)
+        })
+        .map(|(_, key)| key.clone())
+        .collect()
+}
+
+#[test]
+fn unprojected_install_drops_only_snapshot_carried_keys_of_the_lagger_partition() {
+    // Keys minted on partitions 0, 1 and 2 (the partition lives in the high
+    // bits; partition p's first key is p << 51 | 1).
+    let on = |p: u64, n: u64| ((p << 51) | n).to_string();
+    for p in 0..PARTITIONS {
+        assert_eq!(nanobpmn_engine_core::partition_of((p << 51) | 7), p);
+    }
+    let keys = vec![on(0, 1), on(1, 1), on(2, 1), on(2, 5), on(1, 9)];
+    // The first four predate the install; the lagger (node 2) owns partition 2.
+    assert_eq!(
+        servable_after_unprojected_install(&keys, 4, 2),
+        vec![on(0, 1), on(1, 1), on(1, 9)]
+    );
+    // A key of the lagger's partition created after the install stays asserted.
+    let mut later = keys.clone();
+    later.push(on(2, 13));
+    assert_eq!(
+        servable_after_unprojected_install(&later, 5, 2),
+        vec![on(0, 1), on(1, 1), on(1, 9), on(2, 13)]
+    );
 }
 
 /// First release whose receiver reseeds its read model from a Raft snapshot
