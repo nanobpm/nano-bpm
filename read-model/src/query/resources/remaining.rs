@@ -431,7 +431,12 @@ pub const INDEXES: &[IndexDecl] = &[
     IndexDecl {
         name: "qx_user_tasks_element_instance_created_key_desc",
         table: "user_tasks",
-        columns: &["element_instance_key", "created_at_ms DESC", "(key < 0)", "key"],
+        columns: &[
+            "element_instance_key",
+            "created_at_ms DESC",
+            "(key < 0)",
+            "key",
+        ],
         where_clause: None,
     },
     IndexDecl {
@@ -493,7 +498,13 @@ pub const INDEXES: &[IndexDecl] = &[
     IndexDecl {
         name: "qx_user_tasks_assignee_state_created_key_desc",
         table: "user_tasks",
-        columns: &["assignee", "state", "created_at_ms DESC", "(key < 0)", "key"],
+        columns: &[
+            "assignee",
+            "state",
+            "created_at_ms DESC",
+            "(key < 0)",
+            "key",
+        ],
         where_clause: None,
     },
 ];
@@ -837,10 +848,22 @@ mod tests {
         let filters: Vec<Vec<Predicate>> = vec![
             vec![],
             vec![Predicate::new("userTaskKey", Op::Eq, vec![Value::Int(3)])],
-            vec![Predicate::new("processInstanceKey", Op::Eq, vec![Value::Int(101)])],
-            vec![Predicate::new("elementInstanceKey", Op::Eq, vec![Value::Int(2003)])],
+            vec![Predicate::new(
+                "processInstanceKey",
+                Op::Eq,
+                vec![Value::Int(101)],
+            )],
+            vec![Predicate::new(
+                "elementInstanceKey",
+                Op::Eq,
+                vec![Value::Int(2003)],
+            )],
             vec![created()],
-            vec![Predicate::new("assignee", Op::Eq, vec![Value::Text("ann".into())])],
+            vec![Predicate::new(
+                "assignee",
+                Op::Eq,
+                vec![Value::Text("ann".into())],
+            )],
             vec![
                 Predicate::new("processInstanceKey", Op::Eq, vec![Value::Int(101)]),
                 created(),
@@ -877,7 +900,10 @@ mod tests {
                     !plan.iter().any(|l| l.contains("TEMP B-TREE")),
                     "{name:?} {sort:?}: {plan:?}"
                 );
-                assert!(!plan_scans(&plan, "user_tasks"), "{name:?} {sort:?}: {plan:?}");
+                assert!(
+                    !plan_scans(&plan, "user_tasks"),
+                    "{name:?} {sort:?}: {plan:?}"
+                );
             }
         }
     }
@@ -910,7 +936,8 @@ mod tests {
                 .unwrap();
             assert!(plan_uses_index(&plan, index), "{}: {plan:?}", scope.field);
             assert!(
-                plan.iter().any(|l| l.contains(index) && l.contains(constraint)),
+                plan.iter()
+                    .any(|l| l.contains(index) && l.contains(constraint)),
                 "{}: {plan:?}",
                 scope.field
             );
@@ -956,7 +983,8 @@ mod tests {
         {
             let c = Connection::open(&path).unwrap();
             for n in &new {
-                c.execute_batch(&format!("DROP INDEX main.\"{n}\"")).unwrap();
+                c.execute_batch(&format!("DROP INDEX main.\"{n}\""))
+                    .unwrap();
             }
         }
         let store = ReadStore::open(Some(&path)).unwrap();

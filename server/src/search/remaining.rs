@@ -513,6 +513,9 @@ pub(crate) mod layer {
         Ok(true)
     }
 
+    /// A row's key and its value under the sort.
+    pub(crate) type Position<R> = dyn Fn(&R, &Option<Sort>) -> (u64, Value);
+
     /// One served page: its rows, the capped count and whether it was capped.
     pub(crate) struct Served<R> {
         pub(crate) rows: Vec<R>,
@@ -534,7 +537,7 @@ pub(crate) mod layer {
         /// Whether a fetched row still matches the request's filter.
         pub(crate) keep: &'a dyn Fn(&R) -> bool,
         /// The row's key and its value under `sort` (the cursor position).
-        pub(crate) position: &'a dyn Fn(&R, &Option<Sort>) -> (u64, Value),
+        pub(crate) position: &'a Position<R>,
     }
 
     /// Runs `req`: count, then select and fetch the page (with bounded
@@ -662,8 +665,10 @@ pub(crate) mod layer {
     ) -> Vec<R> {
         let mut out = Vec::with_capacity(keys.len());
         for chunk in keys.chunks(FETCH_CHUNK) {
-            let mut rows: std::collections::HashMap<u64, R> =
-                read(chunk.to_vec()).into_iter().map(|r| (key_of(&r), r)).collect();
+            let mut rows: std::collections::HashMap<u64, R> = read(chunk.to_vec())
+                .into_iter()
+                .map(|r| (key_of(&r), r))
+                .collect();
             out.extend(chunk.iter().filter_map(|k| rows.remove(k)));
         }
         out
@@ -688,10 +693,10 @@ pub(crate) mod incidents_layer {
     use nanobpmn_search::source::ReadSource;
     use nanobpmn_search::{incident, models, query};
 
-    #[cfg(test)]
-    pub(crate) use super::layer::{MAX_REFILLS, MAX_SELECTIONS, TOTAL_CAP};
     pub(crate) use super::layer::LayerError;
     use super::layer::{self, canonical_key, eq};
+    #[cfg(test)]
+    pub(crate) use super::layer::{MAX_REFILLS, MAX_SELECTIONS, TOTAL_CAP};
 
     /// The filter as layer predicates, or `None` when some part of it is not
     /// exactly expressible (the in-memory matcher then answers the request).
@@ -806,12 +811,16 @@ pub(crate) mod incidents_layer {
     }
 
     fn fetch<S: ReadSource + ?Sized>(store: &S, keys: &[u64]) -> Vec<IncidentRow> {
-        layer::fetch_in_order(keys, |r: &IncidentRow| r.key, |keys| {
-            store.incidents_matching(&RowPushdown {
-                keys: Some(keys),
-                ..RowPushdown::default()
-            })
-        })
+        layer::fetch_in_order(
+            keys,
+            |r: &IncidentRow| r.key,
+            |keys| {
+                store.incidents_matching(&RowPushdown {
+                    keys: Some(keys),
+                    ..RowPushdown::default()
+                })
+            },
+        )
     }
 
     /// Runs the search on the layer, or `None` for the in-memory pipeline.
@@ -1003,12 +1012,16 @@ pub(crate) mod user_tasks_layer {
     }
 
     fn fetch<S: ReadSource + ?Sized>(store: &S, keys: &[u64]) -> Vec<UserTaskRow> {
-        layer::fetch_in_order(keys, |r: &UserTaskRow| r.key, |keys| {
-            store.user_tasks_matching(&RowPushdown {
-                keys: Some(keys),
-                ..RowPushdown::default()
-            })
-        })
+        layer::fetch_in_order(
+            keys,
+            |r: &UserTaskRow| r.key,
+            |keys| {
+                store.user_tasks_matching(&RowPushdown {
+                    keys: Some(keys),
+                    ..RowPushdown::default()
+                })
+            },
+        )
     }
 
     /// Runs the search on the layer, or `None` for the in-memory pipeline.
@@ -1839,6 +1852,10 @@ mod user_tasks_layer_tests {
             ),
             "{err:?}"
         );
-        assert!(r.calls.get() <= layer::MAX_SELECTIONS + 2, "{}", r.calls.get());
+        assert!(
+            r.calls.get() <= layer::MAX_SELECTIONS + 2,
+            "{}",
+            r.calls.get()
+        );
     }
 }

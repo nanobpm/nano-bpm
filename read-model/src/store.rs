@@ -3051,9 +3051,7 @@ fn normalize_legacy_created_timestamps(conn: &Connection) -> rusqlite::Result<()
         }
         let has_col = conn
             .query_row(
-                &format!(
-                    "SELECT 1 FROM pragma_table_info('{table}') WHERE name = 'created_at_ms'"
-                ),
+                &format!("SELECT 1 FROM pragma_table_info('{table}') WHERE name = 'created_at_ms'"),
                 [],
                 |_| Ok(()),
             )
