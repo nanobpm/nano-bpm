@@ -1471,6 +1471,12 @@ mod scan_guard_tests {
         fn audit_logs_by_keys(&self, keys: &[Key]) -> Vec<nanobpmn_read_model::AuditLogRow> {
             self.inner.audit_logs_by_keys(keys)
         }
+        fn resources_meta_by_keys(
+            &self,
+            keys: &[Key],
+        ) -> Vec<nanobpmn_read_model::ResourceMetaRow> {
+            self.inner.resources_meta_by_keys(keys)
+        }
         fn form_by_key(&self, key: Key) -> Option<nanobpmn_read_model::FormRow> {
             self.inner.form_by_key(key)
         }
