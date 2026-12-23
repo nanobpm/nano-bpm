@@ -115,6 +115,14 @@ pub const INDEXES: &[IndexDecl] = &[
         &["correlation_key"],
     ),
     index("qx_message_subscriptions_element_id", OPEN, &["element_id"]),
+    // A `messageName` + `correlationKey` search (#3894) seeks both columns
+    // instead of walking every row of one name to match a few keys. The
+    // history table's twin is `qx_correlated_message_subscriptions_name_correlation_key`.
+    index(
+        "qx_message_subscriptions_name_correlation_key",
+        OPEN,
+        &["message_name", "correlation_key"],
+    ),
     index(
         "qx_correlated_message_subscriptions_subscription",
         HIST,

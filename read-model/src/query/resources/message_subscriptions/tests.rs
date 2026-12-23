@@ -891,3 +891,94 @@ fn index_served_group_reads_are_bounded_by_the_group_budget() {
         Ok(())
     });
 }
+
+/// Seeds a skewed table: one message name across many correlation keys, so
+/// a single-column index would walk every row of the name (#3894).
+fn seed_one_name_many_keys(c: &Connection) -> Result<(), ReadModelError> {
+    for i in 0..2000i64 {
+        c.execute(
+            "INSERT INTO message_subscriptions (subscription_key, instance_key, \
+             element_instance_key, element_id, message_name, correlation_key, created_at_ms) \
+             VALUES (?1, 1, ?1, 'el', 'hot', ?2, 0)",
+            rusqlite::params![50_000 + i, format!("k{i}")],
+        )?;
+        c.execute(
+            "INSERT INTO correlated_message_subscriptions (message_key, subscription_key, \
+             instance_key, element_instance_key, element_id, message_name, correlation_key, \
+             correlation_time_ms, partition_id) VALUES (?1, ?1, 1, ?1, 'el', 'hot', ?2, 0, 1)",
+            rusqlite::params![50_000 + i, format!("k{i}")],
+        )?;
+    }
+    Ok(())
+}
+
+/// Each resource and the composite index that must serve its
+/// `messageName` + `correlationKey` search.
+const NAME_KEY_INDEXES: [(&ResourceDecl, &str); 2] = [
+    (
+        &MESSAGE_SUBSCRIPTIONS,
+        "qx_message_subscriptions_name_correlation_key",
+    ),
+    (
+        &CORRELATED_MESSAGE_SUBSCRIPTIONS,
+        "qx_correlated_message_subscriptions_name_correlation_key",
+    ),
+];
+
+/// Asserts the combined filter seeks the composite index and returns the
+/// one matching row within a budget far below the name's row count.
+fn assert_name_key_search_uses_composite(c: &Connection) -> Result<(), ReadModelError> {
+    seed_one_name_many_keys(c)?;
+    c.execute_batch("ANALYZE")?;
+    for (resource, index) in NAME_KEY_INDEXES {
+        let preds = vec![
+            Predicate::new("messageName", Op::Eq, vec![Value::Text("hot".into())]),
+            Predicate::new("correlationKey", Op::Eq, vec![Value::Text("k7".into())]),
+        ];
+        let (sql, params) = candidate_sql(resource, preds, 10, None)?;
+        let plan = crate::query::read::explain(c, &sql, &params)?;
+        assert!(
+            // The history's ascending and `_desc` twins seek alike.
+            crate::query::testing::plan_uses_index(&plan, index)
+                || crate::query::testing::plan_uses_index(&plan, &format!("{index}_desc")),
+            "{}: {plan:?}",
+            resource.name
+        );
+        assert!(
+            plan.iter()
+                .any(|l| l.contains("message_name=? AND correlation_key=?")),
+            "{} does not seek both columns: {plan:?}",
+            resource.name
+        );
+    }
+    let name_key = || {
+        vec![
+            Predicate::new("messageName", Op::Eq, vec![Value::Text("hot".into())]),
+            Predicate::new("correlationKey", Op::Eq, vec![Value::Text("k7".into())]),
+        ]
+    };
+    assert_eq!(open_subscriptions(c, name_key(), 10)?.len(), 1);
+    assert_eq!(correlations(c, name_key(), 10, false)?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn name_and_correlation_key_searches_seek_the_composite_index() {
+    with_seeded(assert_name_key_search_uses_composite);
+}
+
+/// A store opened by a build without the #3894 composite index gains it on
+/// reopen (indexes apply at every open, so no schema version bump), and the
+/// reopened store serves the combined search through it.
+#[test]
+fn reopening_an_older_store_adds_the_name_correlation_key_index() {
+    let (store, dir) = crate::query::resources::tests::reopen_without_indexes(
+        "3894",
+        &["qx_message_subscriptions_name_correlation_key"],
+    );
+    drop(store);
+    let c = Connection::open(dir.join("rm.sqlite")).unwrap();
+    assert_name_key_search_uses_composite(&c).unwrap();
+    drop(c);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
