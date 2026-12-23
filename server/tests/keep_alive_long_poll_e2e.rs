@@ -220,13 +220,20 @@ impl CountingProxy {
         peers.iter().filter(|p| own.contains(p)).count()
     }
 
-    /// Blocks until the proxy has accepted at least `n` connections (any peer).
-    fn wait_for_accepts(&self, n: usize) {
+    /// Blocks until the proxy has accepted the peer at `addr`. Waiting on a
+    /// specific address (not a total count) keeps stray loopback dials from
+    /// satisfying the wait before the connection under test is accepted.
+    fn wait_for_peer(&self, addr: SocketAddr) {
         let deadline = Instant::now() + Duration::from_secs(10);
-        while self.peers.lock().unwrap_or_else(|e| e.into_inner()).len() < n {
+        while !self
+            .peers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&addr)
+        {
             assert!(
                 Instant::now() < deadline,
-                "proxy never accepted {n} connections"
+                "proxy never accepted peer {addr}"
             );
             std::thread::yield_now();
         }
@@ -522,17 +529,17 @@ fn counting_proxy_counts_only_registered_clients() {
     let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
     let proxy = CountingProxy::start(upstream.local_addr().unwrap().port());
 
-    let _stranger = TcpStream::connect(("127.0.0.1", proxy.port)).unwrap();
-    proxy.wait_for_accepts(1);
+    let stranger = TcpStream::connect(("127.0.0.1", proxy.port)).unwrap();
+    proxy.wait_for_peer(stranger.local_addr().unwrap());
     assert_eq!(proxy.accepted(), 0, "unregistered peer must not count");
 
-    let _first = proxy.connect();
-    proxy.wait_for_accepts(2);
+    let first = proxy.connect();
+    proxy.wait_for_peer(first.reader.get_ref().local_addr().unwrap());
     assert_eq!(proxy.accepted(), 1);
     proxy.assert_accepted_at_most(1, "one registered client");
 
-    let _second = proxy.connect();
-    proxy.wait_for_accepts(3);
+    let second = proxy.connect();
+    proxy.wait_for_peer(second.reader.get_ref().local_addr().unwrap());
     assert_eq!(proxy.accepted(), 2);
     let over = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         proxy.assert_accepted_at_most(1, "two registered clients")
