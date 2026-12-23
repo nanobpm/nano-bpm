@@ -95,25 +95,38 @@ pub const FAMILIES: &[Family] = &[
 ];
 
 /// Creates every family's declared indexes that do not exist yet.
+/// Also the cold-jobs mirrors of the jobs family's indexes (#3979).
 pub fn apply_indexes(conn: &Connection) -> rusqlite::Result<()> {
-    apply(conn, FAMILIES.iter().flat_map(|f| f.indexes.iter()))
+    apply(conn, FAMILIES.iter().flat_map(|f| f.indexes.iter()))?;
+    apply_sql(conn, jobs::cold_indexes().into_iter())
 }
 
 fn apply<'a>(
     conn: &Connection,
     indexes: impl Iterator<Item = &'a IndexDecl>,
 ) -> rusqlite::Result<()> {
-    for idx in indexes {
+    apply_sql(
+        conn,
+        indexes.map(|idx| (idx.name.to_string(), idx.ddl(), idx.stored_sql())),
+    )
+}
+
+/// Creates each `(name, ddl, stored sql)` index.
+fn apply_sql(
+    conn: &Connection,
+    indexes: impl Iterator<Item = (String, String, String)>,
+) -> rusqlite::Result<()> {
+    for (name, ddl, stored) in indexes {
         // `IF NOT EXISTS` matches on the name alone: a same-named index left
         // with another table, column list or predicate (an older declaration)
         // would be kept silently and the search would not get the index it
         // declares. Rebuild any index whose shape differs from its declaration.
-        if let Some(found) = existing_sql(conn, idx.name)?
-            && found != idx.stored_sql()
+        if let Some(found) = existing_sql(conn, &name)?
+            && found != stored
         {
-            conn.execute_batch(&format!("DROP INDEX main.\"{}\"", idx.name))?;
+            conn.execute_batch(&format!("DROP INDEX main.\"{name}\""))?;
         }
-        conn.execute_batch(&idx.ddl())?;
+        conn.execute_batch(&ddl)?;
     }
     Ok(())
 }

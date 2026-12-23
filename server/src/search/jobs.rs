@@ -28,7 +28,7 @@
 //! fallback: the matching rows, at most [`FALLBACK_MAX_ROWS`], are sorted and
 //! paged in memory with the shared `nano-search` pipeline.
 
-use nanobpmn_read_model::query::resources::jobs::{JOBS, job_on, jobs_on, state_code};
+use nanobpmn_read_model::query::resources::jobs::{JOBS, JOBS_COLD, job_on, jobs_on, state_code};
 use nanobpmn_read_model::query::{
     Cursor, Op, Page, PageDirection, Predicate, QuerySpec, QueryStats, ReadModelError, ReadOptions,
     RowBudget, Sort, Value, count_matching_capped, merge_key_pages, select_page_batched, validate,
@@ -822,7 +822,10 @@ impl ServerImpl {
                             None => return Ok(None),
                         }
                     }
-                    let page = select_page_batched(
+                    // Hot, then cold jobs (#3979): a key lives in exactly
+                    // one table, so the merged page is one `jobs` table's.
+                    // The cold read spends what the hot one left.
+                    let hot = select_page_batched(
                         conn,
                         &JOBS,
                         &spec,
@@ -830,6 +833,24 @@ impl ServerImpl {
                         &mut *residual,
                         |_, k| Ok(k.to_vec()),
                     )?;
+                    let cold_opts = ReadOptions {
+                        budget: RowBudget(
+                            shard_opts
+                                .budget
+                                .0
+                                .saturating_sub(hot.1.rows_scanned as usize),
+                        ),
+                        ..shard_opts
+                    };
+                    let cold = select_page_batched(
+                        conn,
+                        &JOBS_COLD,
+                        &spec,
+                        cold_opts,
+                        &mut *residual,
+                        |_, k| Ok(k.to_vec()),
+                    )?;
+                    let page = merge_key_pages(&JOBS, &spec, vec![hot, cold]);
                     let shard_rows = if skip_rows_on_more && page.0.has_more {
                         Vec::new()
                     } else {
@@ -839,7 +860,19 @@ impl ServerImpl {
                     // what the cap leaves after the shards before it.
                     let n = match count {
                         Some((p, cap)) => {
-                            count_matching_capped(conn, &JOBS, p, cap.saturating_sub(total))?
+                            let cap = cap.saturating_sub(total);
+                            let hot = count_matching_capped(conn, &JOBS, p, cap)?;
+                            if hot.1 {
+                                hot
+                            } else {
+                                let cold = count_matching_capped(
+                                    conn,
+                                    &JOBS_COLD,
+                                    p,
+                                    cap.saturating_sub(hot.0),
+                                )?;
+                                (hot.0.saturating_add(cold.0), cold.1)
+                            }
                         }
                         None => (0, false),
                     };

@@ -384,6 +384,11 @@ fn filters(server: &ServerImpl) -> Vec<(Option<models::JobFilter>, bool)> {
 #[tokio::test]
 async fn query_layer_job_search_matches_the_in_memory_reference() {
     let server = seeded(9, 2, 3).await;
+    matches_the_reference(&server).await;
+}
+
+/// Every filter x sort x pagination shape agrees with the reference.
+async fn matches_the_reference(server: &ServerImpl) {
     let sorts: Vec<Option<Vec<models::JobSearchQuerySortRequest>>> = vec![
         None,
         Some(sort("jobKey", true)),
@@ -395,7 +400,7 @@ async fn query_layer_job_search_matches_the_in_memory_reference() {
         Some(sort("state", false)),
         Some(sort("worker", true)),
     ];
-    for (filter, exact) in filters(&server) {
+    for (filter, exact) in filters(server) {
         for s in &sorts {
             let base = |page: Option<models::SearchQueryPageRequest>| {
                 let mut q = models::JobSearchQuery::new();
@@ -404,12 +409,12 @@ async fn query_layer_job_search_matches_the_in_memory_reference() {
                 q.page = page;
                 q
             };
-            check(&server, &base(None), exact).await;
+            check(server, &base(None), exact).await;
             let mut off = models::OffsetPagination::new();
             off.from = Some(2);
             off.limit = Some(3);
             check(
-                &server,
+                server,
                 &base(Some(models::SearchQueryPageRequest::OffsetPagination(off))),
                 exact,
             )
@@ -423,7 +428,7 @@ async fn query_layer_job_search_matches_the_in_memory_reference() {
                 p.after = after.clone();
                 p.limit = Some(2);
                 let r = check(
-                    &server,
+                    server,
                     &base(Some(
                         models::SearchQueryPageRequest::CursorForwardPagination(p),
                     )),
@@ -444,7 +449,7 @@ async fn query_layer_job_search_matches_the_in_memory_reference() {
                 p.before = before.clone();
                 p.limit = Some(2);
                 let r = check(
-                    &server,
+                    server,
                     &base(Some(
                         models::SearchQueryPageRequest::CursorBackwardPagination(p),
                     )),
@@ -459,6 +464,55 @@ async fn query_layer_job_search_matches_the_in_memory_reference() {
             }
         }
     }
+}
+
+/// #3979: completed jobs moved to the cold table are still searched, with
+/// the same items, order, cursors and totals as before the move.
+#[tokio::test]
+async fn job_search_is_unchanged_when_completed_jobs_go_cold() {
+    let server = seeded(9, 2, 3).await;
+    let done = server
+        .activate_for_stream("demo-work", "worker-b", 2, 60_000, None)
+        .await;
+    assert_eq!(done.len(), 2, "activated");
+    for job in &done {
+        let key: u64 = job.job_key.0.parse().expect("numeric job key");
+        server
+            .complete_job_for_stream(key, Default::default(), None, None)
+            .await
+            .expect("complete commits")
+            .wait()
+            .await;
+    }
+    let completed = || {
+        server
+            .store
+            .jobs()
+            .iter()
+            .filter(|j| j.state == nanobpmn_engine_core::JobState::Completed)
+            .count()
+    };
+    for _ in 0..500 {
+        if completed() == 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(completed(), 2, "the completed jobs projected");
+    let all = || async {
+        match server
+            .search_jobs_impl(&Some(models::JobSearchQuery::new()))
+            .await
+            .expect("runs")
+        {
+            Resp::Status200_TheJobSearchResult(r) => (keys_of(&r), r.page.total_items),
+            other => panic!("{other:?}"),
+        }
+    };
+    let before = all().await;
+    assert_eq!(server.store.archive_cold_jobs(u64::MAX, 1, 100), 2);
+    assert_eq!(all().await, before);
+    matches_the_reference(&server).await;
 }
 
 /// A cursor naming a job the search does not match (or no job) is rejected,

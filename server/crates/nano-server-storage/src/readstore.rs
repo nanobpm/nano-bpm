@@ -677,6 +677,32 @@ impl ReadModel {
         })
     }
 
+    /// Moves every shard's completed / canceled jobs that ended at or before
+    /// `cutoff_ms` to its cold jobs table (#3979), in batches of at most
+    /// `batch` (one short write transaction each) and at most `max_batches`
+    /// per shard per call. Returns the jobs moved; a shard error is logged
+    /// and that shard is retried on the next call.
+    pub fn archive_cold_jobs(&self, cutoff_ms: u64, batch: usize, max_batches: usize) -> usize {
+        let mut moved = 0usize;
+        for shard in &self.shards {
+            for _ in 0..max_batches {
+                match shard.archive_cold_jobs(cutoff_ms, batch) {
+                    Ok(n) => {
+                        moved = moved.saturating_add(n);
+                        if n < batch {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "cold-job archival failed (#3979); retried next pass");
+                        break;
+                    }
+                }
+            }
+        }
+        moved
+    }
+
     /// Fixes every shard's archived-correlation GC floor (#2291) — the durable
     /// upgrade boundary. Call only after boot catch-up, so pre-upgrade rows a
     /// lagging catch-up archived are protected. A failure is logged and leaves
