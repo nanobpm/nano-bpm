@@ -155,6 +155,45 @@ pub const INDEXES: &[IndexDecl] = &[
         &["subscription_key"],
         INSTANCE_SCOPED,
     ),
+    // A single-value equality filter seeks its own (field, subscription_key)
+    // range in key order (#4142 review), so a selective filter never walks
+    // unrelated scoped history. One per `SCOPED_KEY_ORDER_INDEXES` entry.
+    partial(
+        SCOPED_KEY_ORDER_INDEXES[0].1,
+        HIST,
+        &["instance_key", "subscription_key"],
+        INSTANCE_SCOPED,
+    ),
+    partial(
+        SCOPED_KEY_ORDER_INDEXES[1].1,
+        HIST,
+        &["element_instance_key", "subscription_key"],
+        INSTANCE_SCOPED,
+    ),
+    partial(
+        SCOPED_KEY_ORDER_INDEXES[2].1,
+        HIST,
+        &["element_id", "subscription_key"],
+        INSTANCE_SCOPED,
+    ),
+    partial(
+        SCOPED_KEY_ORDER_INDEXES[3].1,
+        HIST,
+        &["message_name", "subscription_key"],
+        INSTANCE_SCOPED,
+    ),
+    partial(
+        SCOPED_KEY_ORDER_INDEXES[4].1,
+        HIST,
+        &["correlation_key", "subscription_key"],
+        INSTANCE_SCOPED,
+    ),
+    partial(
+        SCOPED_KEY_ORDER_INDEXES[5].1,
+        HIST,
+        &["message_key", "subscription_key"],
+        INSTANCE_SCOPED,
+    ),
     index(
         "qx_correlated_message_subscriptions_correlation_key",
         HIST,
@@ -1115,7 +1154,13 @@ fn subscriptions_in_order<T>(
                 params.push(Value::Int(b));
             }
             params.push(limit_value(n));
-            let sql = subscription_range_sql(table, cols, &all, primary_ascending);
+            let sql = subscription_range_sql(
+                table,
+                cols,
+                &all,
+                primary_ascending,
+                settled_key_order_index(resource, predicates),
+            );
             out.extend(run(&sql, params)?);
         }
         return Ok(out);
@@ -1177,16 +1222,81 @@ fn subscriptions_in_order<T>(
     run(&sql, params)
 }
 
+/// The settled history's `(column, subscription_key)` scoped indexes: a
+/// walk in subscription-key order under a single-value equality on
+/// `column` seeks that index's range (#4142 review).
+pub(crate) const SCOPED_KEY_ORDER_INDEXES: [(&str, &str); 6] = [
+    (
+        "instance_key",
+        "qx_correlated_message_subscriptions_scoped_instance_sub",
+    ),
+    (
+        "element_instance_key",
+        "qx_correlated_message_subscriptions_scoped_element_instance_sub",
+    ),
+    (
+        "element_id",
+        "qx_correlated_message_subscriptions_scoped_element_id_sub",
+    ),
+    (
+        "message_name",
+        "qx_correlated_message_subscriptions_scoped_name_sub",
+    ),
+    (
+        "correlation_key",
+        "qx_correlated_message_subscriptions_scoped_correlation_key_sub",
+    ),
+    (
+        "message_key",
+        "qx_correlated_message_subscriptions_scoped_message_key_sub",
+    ),
+];
+
+/// The index a settled walk in subscription-key order reads under
+/// `predicates`: the `(column, subscription_key)` index of the first
+/// single-value equality (a selective filter seeks its own range), else the
+/// scoped subscription-key index.
+pub(crate) fn settled_key_order_index(
+    resource: &ResourceDecl,
+    predicates: &[Predicate],
+) -> &'static str {
+    for p in predicates {
+        let single_eq = match p.op {
+            Op::Eq => p.values.len() == 1,
+            Op::In => p.values.len() == 1,
+            _ => false,
+        };
+        if !single_eq {
+            continue;
+        }
+        let Some(f) = resource.field(&p.field) else {
+            continue;
+        };
+        for (column, name) in SCOPED_KEY_ORDER_INDEXES {
+            if column == f.column {
+                return name;
+            }
+        }
+    }
+    "qx_correlated_message_subscriptions_scoped_subscription"
+}
+
 /// One signed half of an index-served (subscription-key) walk over `table`
-/// under `clauses`. The history reads `INDEXED BY` the instance-scoped
-/// subscription-key index (#4142 review), so no filter can steer the
-/// planner into sorting the matching rows before `LIMIT`; the open table is
-/// keyed by `subscription_key` itself (its rowid).
-fn subscription_range_sql(table: &str, cols: &str, clauses: &[String], ascending: bool) -> String {
+/// under `clauses`. The history reads `INDEXED BY` `history_index` (a
+/// [`settled_key_order_index`]), so no filter can steer the planner into
+/// sorting the matching rows before `LIMIT`; the open table is keyed by
+/// `subscription_key` itself (its rowid).
+fn subscription_range_sql(
+    table: &str,
+    cols: &str,
+    clauses: &[String],
+    ascending: bool,
+    history_index: &str,
+) -> String {
     let indexed = if table == HIST {
-        " INDEXED BY qx_correlated_message_subscriptions_scoped_subscription"
+        format!(" INDEXED BY {history_index}")
     } else {
-        ""
+        String::new()
     };
     format!(
         "SELECT {cols} FROM {table}{indexed} WHERE {} ORDER BY subscription_key {} LIMIT ?",

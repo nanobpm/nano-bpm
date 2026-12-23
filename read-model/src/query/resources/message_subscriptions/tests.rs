@@ -959,12 +959,13 @@ fn settled_subscription_key_walks_use_the_scoped_index_and_never_sort() {
                             CORRELATED_MESSAGE_SUBSCRIPTION_COLS,
                             &clauses,
                             ascending,
+                            settled_key_order_index(&CORRELATED_MESSAGE_SUBSCRIPTIONS, &preds),
                         );
                         let plan = crate::query::explain(c, &sql, &params)?;
                         assert!(
                             crate::query::testing::plan_uses_index(
                                 &plan,
-                                "qx_correlated_message_subscriptions_scoped_subscription"
+                                settled_key_order_index(&CORRELATED_MESSAGE_SUBSCRIPTIONS, &preds)
                             ) && !plan.iter().any(|l| l.contains("TEMP B-TREE")),
                             "{preds:?}: {sql}: {plan:?}"
                         );
@@ -1041,4 +1042,38 @@ fn latest_settled_correlations_seek_one_row_per_key() {
         assert!(in_key(vec![5])?.is_empty(), "a key the filter excludes");
         Ok(())
     });
+}
+
+/// #4142 review: a single-value equality on any indexed history column
+/// seeks its own `(column, subscription_key)` scoped index, so a selective
+/// filter with no match reads no unrelated history; every mapped index is
+/// declared with exactly those columns under the scoped predicate.
+#[test]
+fn selective_equalities_pick_their_own_key_order_index() {
+    for (column, name) in SCOPED_KEY_ORDER_INDEXES {
+        let decl = INDEXES.iter().find(|i| i.name == name).expect("declared");
+        assert_eq!(decl.columns, &[column, "subscription_key"]);
+        assert_eq!(decl.where_clause, Some(INSTANCE_SCOPED));
+        let f = CORRELATED_MESSAGE_SUBSCRIPTIONS
+            .fields
+            .iter()
+            .find(|f| f.column == column)
+            .expect("field");
+        let v = match f.ty {
+            ColumnType::Text => Value::Text("x".into()),
+            _ => Value::Int(1),
+        };
+        for op in [Op::Eq, Op::In] {
+            let preds = vec![Predicate::new(f.name, op, vec![v.clone()])];
+            assert_eq!(
+                settled_key_order_index(&CORRELATED_MESSAGE_SUBSCRIPTIONS, &preds),
+                name
+            );
+        }
+        let multi = vec![Predicate::new(f.name, Op::In, vec![v.clone(), v.clone()])];
+        assert_eq!(
+            settled_key_order_index(&CORRELATED_MESSAGE_SUBSCRIPTIONS, &multi),
+            "qx_correlated_message_subscriptions_scoped_subscription"
+        );
+    }
 }
