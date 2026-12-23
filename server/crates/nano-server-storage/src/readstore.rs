@@ -2209,7 +2209,7 @@ fn shard_local_spec(
 ) -> Result<Option<nanobpmn_read_model::query::QuerySpec>, nanobpmn_read_model::query::ReadModelError>
 {
     use nanobpmn_engine_core::{local_of, partition_of};
-    use nanobpmn_read_model::query::{Cursor, PageDirection, ReadModelError, Value};
+    use nanobpmn_read_model::query::{Cursor, Op, PageDirection, ReadModelError, Value};
     const BEYOND_EVERY_LOCAL_KEY: i64 = -1;
     let mut local = spec.clone();
     for p in &mut local.predicates {
@@ -2219,6 +2219,22 @@ fn shard_local_spec(
             .any(|f| f.name == p.field && f.column == resource.key_column);
         if !on_key {
             continue;
+        }
+        // Only operators whose shard-local rewrite is exact are accepted;
+        // anything else fails closed rather than being misread as equality
+        // (a `Neq`/`NotIn` value from another partition would alias a local
+        // key here).
+        match p.op {
+            Op::Eq | Op::In => {}
+            // A key is never NULL: nothing matches / every row matches.
+            Op::IsNull => return Ok(None),
+            Op::IsNotNull => continue,
+            Op::Neq | Op::NotIn | Op::Gt | Op::Gte | Op::Lt | Op::Lte | Op::Like => {
+                return Err(ReadModelError::InvalidValue {
+                    field: p.field.clone(),
+                    reason: "a sharded key filter supports only eq, in and exists",
+                });
+            }
         }
         let mut values = Vec::with_capacity(p.values.len());
         for v in &p.values {
@@ -2298,6 +2314,57 @@ fn globalise(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn shard_local_spec_never_reads_a_non_equality_key_filter_as_equality() {
+        use nanobpmn_engine_core::compose_key;
+        use nanobpmn_read_model::query::{
+            Op, Predicate, QuerySpec, Value, resources::remaining::AUDIT_LOGS,
+        };
+        let spec = |op, values| QuerySpec {
+            predicates: vec![Predicate::new("auditLogKey", op, values)],
+            limit: 10,
+            ..QuerySpec::default()
+        };
+        // Exists: every shard is searched, unchanged.
+        for pid in 0..3 {
+            let s = spec(Op::IsNotNull, vec![]);
+            assert_eq!(
+                super::shard_local_spec(&AUDIT_LOGS, &s, pid).unwrap(),
+                Some(s)
+            );
+        }
+        // Null: no key is NULL, so no shard is searched.
+        assert_eq!(
+            super::shard_local_spec(&AUDIT_LOGS, &spec(Op::IsNull, vec![]), 0).unwrap(),
+            None
+        );
+        // Every other non-equality operator fails closed.
+        let g = Value::Int(compose_key(1, 5) as i64);
+        for op in [
+            Op::Neq,
+            Op::NotIn,
+            Op::Gt,
+            Op::Gte,
+            Op::Lt,
+            Op::Lte,
+            Op::Like,
+        ] {
+            assert!(
+                super::shard_local_spec(&AUDIT_LOGS, &spec(op, vec![g.clone()]), 0).is_err(),
+                "{op:?}"
+            );
+        }
+        // Equality still routes to its own partition only.
+        assert_eq!(
+            super::shard_local_spec(&AUDIT_LOGS, &spec(Op::Eq, vec![g.clone()]), 0).unwrap(),
+            None
+        );
+        assert_eq!(
+            super::shard_local_spec(&AUDIT_LOGS, &spec(Op::Eq, vec![g]), 1).unwrap(),
+            Some(spec(Op::Eq, vec![Value::Int(5)]))
+        );
+    }
     use super::*;
 
     /// #3448: a shard with a held suffix pending is excluded from an orphan
