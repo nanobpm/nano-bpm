@@ -1092,6 +1092,13 @@ fn corr_matches(
         && query::match_string(&f.tenant_id, "<default>")
 }
 
+/// Whether `filter` names a field joined from the correlation's definition
+/// (`processDefinitionId` / `processDefinitionKey`), so matching needs the
+/// hydrated entry rather than [`ServerImpl::correlated_entries_unhydrated`].
+fn filter_needs_definition(filter: Option<&models::CorrelatedMessageSubscriptionFilter>) -> bool {
+    filter.is_some_and(|f| f.process_definition_id.is_some() || f.process_definition_key.is_some())
+}
+
 /// The reference sort value of `field` for `e`.
 fn corr_sort_val(e: &CorrEntry, field: &str) -> query::SortVal {
     match field {
@@ -1301,6 +1308,37 @@ impl ServerImpl {
         Ok(entries)
     }
 
+    /// The correlation `rows` whose owning instance is projected, joined
+    /// only to that instance's presence (#4151): the count-only rows of a
+    /// walk whose filter names no joined definition field. The definition
+    /// fields are left empty, so the result must only be matched by a
+    /// filter for which [`filter_needs_definition`] is false, and never
+    /// returned. Keeps exactly the rows [`Self::correlated_entries`] keeps.
+    fn correlated_entries_unhydrated(
+        &self,
+        rows: Vec<readstore::CorrelatedMessageSubscriptionRow>,
+    ) -> Result<Vec<CorrEntry>, NarrowFilter> {
+        let instances = instances_by_key(&self.store, rows.iter().map(|r| r.instance_key))?;
+        Ok(rows
+            .into_iter()
+            .filter(|row| instances.contains_key(&row.instance_key))
+            .map(|row| CorrEntry {
+                message_key: row.message_key,
+                subscription_key: row.subscription_key,
+                process_definition_id: String::new(),
+                process_definition_key: None,
+                process_instance_key: row.instance_key,
+                element_id: row.element_id,
+                element_instance_key: row.element_instance_key,
+                message_name: row.message_name,
+                correlation_key: row.correlation_key,
+                correlation_time_ms: row.correlation_time_ms,
+                partition_id: row.partition_id,
+                business_id: row.business_id,
+            })
+            .collect())
+    }
+
     /// The reference path: every candidate under the per-shard budget,
     /// joined, matched, sorted and paged in memory. Serves the sorts no
     /// history walk orders ([`correlated_walk_order`]).
@@ -1375,7 +1413,14 @@ impl ServerImpl {
             rows.truncate(in_budget);
             scanned = scanned.saturating_add(rows.len());
             pos = rows.last().cloned();
-            for e in self.correlated_entries(rows)? {
+            // Count-only chunks skip the definition hydration when the
+            // filter cannot observe it (#4151).
+            let entries = if out.kept.len() >= keep && !filter_needs_definition(walk.filter) {
+                self.correlated_entries_unhydrated(rows)?
+            } else {
+                self.correlated_entries(rows)?
+            };
+            for e in entries {
                 if !corr_matches(walk.filter, &e) {
                     continue;
                 }
@@ -1679,6 +1724,57 @@ mod tests {
             correlated_walk_order(&[]),
             Some((layer::CorrelationOrder::MessageKey, false))
         );
+    }
+
+    /// #4151: the count walk's unhydrated join keeps exactly the rows the
+    /// hydrated join keeps and matches them identically under every filter
+    /// that names no joined definition field; a filter naming one is
+    /// routed to the hydrated join.
+    #[test]
+    fn unhydrated_count_join_matches_the_hydrated_join() {
+        let server = ServerImpl::default();
+        seed_correlations(&server);
+        let Ok(rows) =
+            server.correlation_rows(&Pushed::correlated(None), true, CANDIDATE_BUDGET, false)
+        else {
+            panic!("rows");
+        };
+        let Ok(full) = server.correlated_entries(rows.clone()) else {
+            panic!("hydrated");
+        };
+        let Ok(bare) = server.correlated_entries_unhydrated(rows) else {
+            panic!("unhydrated");
+        };
+        assert_eq!(full.len(), 78);
+        let keys = |v: &[CorrEntry]| v.iter().map(corr_key).collect::<Vec<_>>();
+        assert_eq!(keys(&full), keys(&bare));
+        let parse = |j: serde_json::Value| {
+            serde_json::from_value::<models::CorrelatedMessageSubscriptionFilter>(j).unwrap()
+        };
+        for j in [
+            serde_json::json!({}),
+            serde_json::json!({ "messageName": "msg1" }),
+            serde_json::json!({ "partitionId": 2, "elementId": { "$like": "el*" } }),
+            serde_json::json!({ "businessId": { "$exists": true }, "tenantId": "<default>" }),
+            serde_json::json!({ "elementInstanceKey": { "$exists": false } }),
+        ] {
+            let f = parse(j.clone());
+            assert!(!filter_needs_definition(Some(&f)), "{j}");
+            let m = |v: &[CorrEntry]| {
+                v.iter()
+                    .filter(|e| corr_matches(Some(&f), e))
+                    .map(corr_key)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(m(&full), m(&bare), "{j}");
+        }
+        assert!(!filter_needs_definition(None));
+        for j in [
+            serde_json::json!({ "processDefinitionId": "proc1" }),
+            serde_json::json!({ "processDefinitionKey": "900" }),
+        ] {
+            assert!(filter_needs_definition(Some(&parse(j.clone()))), "{j}");
+        }
     }
 
     #[tokio::test]
