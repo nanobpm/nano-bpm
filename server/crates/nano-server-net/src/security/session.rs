@@ -57,6 +57,26 @@ fn digest(id: &str) -> [u8; 32] {
     Sha256::digest(id.as_bytes()).into()
 }
 
+/// A console session's internal key: the digest of its cookie value, as the
+/// store keys it. Tables that refer to a console session (app sessions,
+/// handoffs, connection handles) hold this, never the cookie value, so a dump
+/// of them exposes no live credential. `Debug` prints nothing of it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SessionKey([u8; 32]);
+
+impl SessionKey {
+    /// The key of the session whose cookie value is `id`.
+    pub fn of(id: &str) -> Self {
+        Self(digest(id))
+    }
+}
+
+impl std::fmt::Debug for SessionKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SessionKey(..)")
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Session {
     principal: Principal,
@@ -143,7 +163,12 @@ impl SessionStore {
     /// The principal of the live session `id` as of `now`; an expired session
     /// is removed.
     pub fn lookup_at(&self, id: &str, now: u64) -> Option<Principal> {
-        let key = digest(id);
+        self.lookup_key_at(&SessionKey::of(id), now)
+    }
+
+    /// [`Self::lookup_at`] by the session's internal key.
+    pub fn lookup_key_at(&self, key: &SessionKey, now: u64) -> Option<Principal> {
+        let key = key.0;
         let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         match map.get(&key) {
             Some(s) if s.expires_at > now => Some(s.principal.clone()),
@@ -197,7 +222,7 @@ impl SessionStore {
 #[derive(Debug, Clone)]
 pub struct SessionHandle {
     store: std::sync::Arc<SessionStore>,
-    id: String,
+    key: SessionKey,
     principal: Principal,
 }
 
@@ -205,10 +230,19 @@ impl SessionHandle {
     /// A handle on session `id` in `store` as of `now`: `None` unless it is
     /// live then.
     pub fn capture_at(store: std::sync::Arc<SessionStore>, id: &str, now: u64) -> Option<Self> {
-        let principal = store.lookup_at(id, now)?;
+        Self::capture_key_at(store, SessionKey::of(id), now)
+    }
+
+    /// [`Self::capture_at`] by the session's internal key.
+    pub fn capture_key_at(
+        store: std::sync::Arc<SessionStore>,
+        key: SessionKey,
+        now: u64,
+    ) -> Option<Self> {
+        let principal = store.lookup_key_at(&key, now)?;
         Some(Self {
             store,
-            id: id.to_owned(),
+            key,
             principal,
         })
     }
@@ -218,6 +252,16 @@ impl SessionHandle {
         Self::capture_at(store, id, now_secs())
     }
 
+    /// [`Self::capture_key_at`] now.
+    pub fn capture_key(store: std::sync::Arc<SessionStore>, key: SessionKey) -> Option<Self> {
+        Self::capture_key_at(store, key, now_secs())
+    }
+
+    /// The key of the captured session.
+    pub fn key(&self) -> SessionKey {
+        self.key
+    }
+
     /// The session's principal when it was captured.
     pub fn principal(&self) -> &Principal {
         &self.principal
@@ -225,7 +269,7 @@ impl SessionHandle {
 
     /// Whether the session is still live as of `now`.
     pub fn is_live_at(&self, now: u64) -> bool {
-        self.store.lookup_at(&self.id, now).is_some()
+        self.store.lookup_key_at(&self.key, now).is_some()
     }
 
     /// [`Self::is_live_at`] now.
@@ -268,6 +312,24 @@ pub fn cookie_value<'a>(headers: &'a axum::http::HeaderMap, name: &str) -> Optio
         .filter(|v| !v.is_empty())
 }
 
+/// Every non-empty value of cookie `name`, in header order. A parent-domain
+/// cookie of the same name can sit beside the host's own, so a reader that must
+/// not be shadowed checks them all instead of taking the first.
+pub fn cookie_values<'a>(
+    headers: &'a axum::http::HeaderMap,
+    name: &'a str,
+) -> impl Iterator<Item = &'a str> + 'a {
+    headers
+        .get_all(axum::http::header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .filter(move |(k, _)| k.trim() == name)
+        .map(|(_, v)| v.trim())
+        .filter(|v| !v.is_empty())
+}
+
 /// The `Set-Cookie` value that stores session `id` until `expires_at`.
 pub fn session_cookie(id: &str, expires_at: u64, now: u64) -> String {
     format!(
@@ -302,6 +364,83 @@ pub struct SessionProvider {
     pub store: std::sync::Arc<SessionStore>,
     /// Operator-allowed cross-origin browser origins (as for Basic).
     pub allowed_origins: Vec<String>,
+    /// App UI isolation is on (#2854): a session-cookie request must carry a
+    /// provenance signal (`Origin`, `Sec-Fetch-Site` or `Referer`). A sibling
+    /// app host receives the `SameSite=Lax` console cookie on same-site
+    /// requests, so a request with none of the three cannot be told apart
+    /// from one an app made, and is refused. Off: unchanged behaviour.
+    pub require_provenance: bool,
+}
+
+/// Whether the request carries any browser provenance header.
+fn has_provenance(req: &RequestParts<'_>) -> bool {
+    use axum::http::header;
+    req.headers.contains_key(header::ORIGIN)
+        || req.headers.contains_key("sec-fetch-site")
+        || req.headers.contains_key(header::REFERER)
+}
+
+/// The `Referer` fallback for a session-cookie request that carries neither
+/// `Origin` nor `Sec-Fetch-Site` (an older browser, or a request type that
+/// omits both): a `Referer` from another origin, e.g. an embedded app UI on
+/// the app origin (#2854), must not ride the console session. A request with
+/// `Origin` or `Sec-Fetch-Site` was already judged by
+/// [`super::basic::browser_origin_permitted`]; one with no `Referer` is
+/// unaffected. An unreadable `Referer` fails closed.
+fn referer_permitted(req: &RequestParts<'_>) -> bool {
+    use axum::http::header;
+    if req.headers.contains_key(header::ORIGIN) || req.headers.contains_key("sec-fetch-site") {
+        return true;
+    }
+    let Some(referer) = req.headers.get(header::REFERER) else {
+        return true;
+    };
+    let Ok(referer) = referer.to_str() else {
+        return false;
+    };
+    let Some((scheme, rest)) = referer.trim().split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    // The full origin, scheme included: without a proxy-supplied
+    // `X-Forwarded-Proto`, the console cookie is `Secure`, so it only
+    // arrives over HTTPS (or on a loopback host, which browsers treat as
+    // secure): an `http://` Referer elsewhere is another origin.
+    if !req.headers.contains_key("x-forwarded-proto")
+        && !scheme.eq_ignore_ascii_case("https")
+        && !is_loopback_authority(authority)
+    {
+        return false;
+    }
+    super::basic::same_origin_as_request(req, &format!("{scheme}://{authority}"))
+}
+
+/// Whether `authority` names a loopback host (`localhost`, `127.0.0.1`,
+/// `[::1]`, with or without a port).
+fn is_loopback_authority(authority: &str) -> bool {
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// The one provenance rule for a request riding the console session cookie,
+/// shared by [`SessionProvider`] and the gate-exempt session/logout handlers
+/// (#2854): the Basic origin check always; with app UI isolation on, also a
+/// same-origin `Referer` (when it is the only signal) and some provenance
+/// header at all. Isolation off keeps the pre-#2854 behaviour.
+pub fn session_provenance_permitted(
+    req: &RequestParts<'_>,
+    allowed_origins: &[String],
+    require_provenance: bool,
+) -> bool {
+    super::basic::browser_origin_permitted(req, allowed_origins)
+        && (!require_provenance || (referer_permitted(req) && has_provenance(req)))
 }
 
 impl AuthProvider for SessionProvider {
@@ -312,7 +451,7 @@ impl AuthProvider for SessionProvider {
     fn authenticate(&self, req: &RequestParts<'_>) -> Option<Result<Principal, AuthError>> {
         let id = cookie_value(req.headers, SESSION_COOKIE)?;
         let principal = self.store.lookup(id)?;
-        if !super::basic::browser_origin_permitted(req, &self.allowed_origins) {
+        if !session_provenance_permitted(req, &self.allowed_origins, self.require_provenance) {
             return Some(Err(AuthError::new(
                 NAME,
                 AuthFailureReason::InvalidCredential,
@@ -348,6 +487,7 @@ mod tests {
         let p = SessionProvider {
             store,
             allowed_origins: vec![],
+            require_provenance: false,
         };
         let mut h = axum::http::HeaderMap::new();
         h.insert(
@@ -474,6 +614,7 @@ mod tests {
         let p = SessionProvider {
             store: store.clone(),
             allowed_origins: vec![],
+            require_provenance: false,
         };
         let n = store.create(alice(), None).unwrap();
         let mut h = axum::http::HeaderMap::new();
@@ -493,6 +634,104 @@ mod tests {
             auth(&h).unwrap().unwrap_err().reason,
             AuthFailureReason::InvalidCredential,
             "cross-site use of the cookie is refused"
+        );
+        h.remove("sec-fetch-site");
+        // #2854: an app served from a separate, same-site app origin cannot
+        // use the console session: browsers attach the `SameSite=Lax` cookie
+        // to same-site requests, so the provider itself refuses them.
+        h.insert("sec-fetch-site", "same-site".parse().unwrap());
+        assert!(auth(&h).unwrap().is_err(), "same-site use is refused");
+        h.remove("sec-fetch-site");
+        h.insert("host", "nano.example.com".parse().unwrap());
+        h.insert("origin", "https://apps.nano.example.com".parse().unwrap());
+        assert!(
+            auth(&h).unwrap().is_err(),
+            "a request from the app origin (no Sec-Fetch-Site) is refused"
+        );
+        h.remove("origin");
+        // With neither `Origin` nor `Sec-Fetch-Site`, a `Referer` from the
+        // app origin (or any other origin, or an unreadable one) is refused
+        // with isolation on; a console-origin `Referer` is not. Isolation
+        // off keeps the pre-#2854 behaviour: the Referer is not consulted.
+        let iso = SessionProvider {
+            store: store.clone(),
+            allowed_origins: vec![],
+            require_provenance: true,
+        };
+        let iso_auth = |h: &axum::http::HeaderMap| {
+            iso.authenticate(&RequestParts::new(h, None, "/v2/topology", None))
+        };
+
+        for bad in [
+            "https://apps.nano.example.com/console/app-view/acme/",
+            "https://nano.example.com.evil.test/",
+            "https://nano.example.com:8443/",
+            "null",
+            "ftp://nano.example.com/",
+            // Right host, wrong scheme: the HTTPS console's origin differs.
+            "http://nano.example.com/console/",
+        ] {
+            h.insert("referer", bad.parse().unwrap());
+            assert!(iso_auth(&h).unwrap().is_err(), "referer {bad} is refused");
+            assert_eq!(
+                auth(&h).unwrap().unwrap(),
+                alice(),
+                "referer {bad}, isolation off"
+            );
+        }
+        for good in [
+            "https://nano.example.com/console/",
+            "https://NANO.example.com?x",
+        ] {
+            h.insert("referer", good.parse().unwrap());
+            assert_eq!(iso_auth(&h).unwrap().unwrap(), alice(), "referer {good}");
+        }
+        // A proxy-supplied scheme is authoritative: an `https` Referer to a
+        // console the proxy reports as `http` is refused, a matching one is not.
+        h.insert("x-forwarded-proto", "http".parse().unwrap());
+        h.insert(
+            "referer",
+            "https://nano.example.com/console/".parse().unwrap(),
+        );
+        assert!(
+            iso_auth(&h).unwrap().is_err(),
+            "scheme disagrees with proxy"
+        );
+        h.insert(
+            "referer",
+            "http://nano.example.com/console/".parse().unwrap(),
+        );
+        assert_eq!(
+            iso_auth(&h).unwrap().unwrap(),
+            alice(),
+            "scheme matches proxy"
+        );
+        h.remove("x-forwarded-proto");
+        // A loopback console over plain HTTP keeps working.
+        h.insert("host", "localhost:8080".parse().unwrap());
+        h.insert("referer", "http://localhost:8080/console/".parse().unwrap());
+        assert_eq!(iso_auth(&h).unwrap().unwrap(), alice(), "loopback http");
+        h.insert("host", "nano.example.com".parse().unwrap());
+        h.remove("referer");
+        h.remove("host");
+        // Isolation off: no provenance header at all is still admitted.
+        assert_eq!(
+            auth(&h).unwrap().unwrap(),
+            alice(),
+            "no provenance, isolation off"
+        );
+        // Isolation on: a live console cookie with Origin, Referer and
+        // Sec-Fetch-Site all absent is refused (#2854); any one signal
+        // that passes its own check is admitted.
+        assert!(
+            iso_auth(&h).unwrap().is_err(),
+            "no provenance, isolation on"
+        );
+        h.insert("sec-fetch-site", "same-origin".parse().unwrap());
+        assert_eq!(
+            iso_auth(&h).unwrap().unwrap(),
+            alice(),
+            "same-origin, isolation on"
         );
         h.remove("sec-fetch-site");
         store.remove(&n.id);

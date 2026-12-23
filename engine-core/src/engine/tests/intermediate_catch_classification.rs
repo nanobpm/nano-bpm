@@ -168,6 +168,7 @@ fn every_kind() -> ProcessDefinition {
     let gw = def.elements.get_mut("gw").unwrap();
     for to in ids {
         gw.outgoing.push(crate::model::SequenceFlow {
+            id: None,
             to,
             condition: None,
             is_default: false,

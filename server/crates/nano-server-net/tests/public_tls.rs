@@ -471,3 +471,160 @@ async fn cluster_tls_issue_client_certificates_pass_client_ca() {
     let anonymous = client_config(&ca_pem, None, PqMode::Prefer);
     assert!(tls_request(addr, anonymous, GET_TOPOLOGY).await.is_none());
 }
+
+/// Writes `<name>.pem`/`<name>.key` for a client leaf signed by `ca` whose
+/// only SAN is the URI `uri`.
+fn client_leaf(dir: &Path, name: &str, ca: &Ca, uri: &str) -> (PathBuf, PathBuf) {
+    let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    params.subject_alt_names = vec![rcgen::SanType::URI(uri.try_into().unwrap())];
+    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+    let issuer = rcgen::Issuer::from_ca_cert_der(ca.cert.der(), &ca.key).unwrap();
+    let cert = params.signed_by(&key, &issuer).unwrap();
+    let (c, k) = (
+        dir.join(format!("{name}.pem")),
+        dir.join(format!("{name}.key")),
+    );
+    std::fs::write(&c, cert.pem()).unwrap();
+    std::fs::write(&k, key.serialize_pem()).unwrap();
+    (c, k)
+}
+
+/// Authenticates through the chain, then authorizes `GET /v2/process-instances`
+/// as `READ` on `PROCESS_INSTANCE` with the grants authorizer (a stand-in for
+/// the server's route mapping; the authorizer is the production one).
+struct GrantsGate {
+    chain: nano_server_net::security::ProviderChain,
+    authz: nano_server_net::security::authorizer::GrantsAuthorizer,
+}
+
+impl nano_server_net::security::gate::RequestGate for GrantsGate {
+    fn check(
+        &self,
+        method: &axum::http::Method,
+        req: &nano_server_net::security::RequestParts<'_>,
+    ) -> nano_server_net::security::gate::GateVerdict {
+        use nano_server_net::security::authz::{
+            Action, Authorizer, Decision, Resource, ResourceType,
+        };
+        use nano_server_net::security::gate::{GateVerdict, authenticate_and_record};
+        match authenticate_and_record(&self.chain, method, req) {
+            Err(e) => GateVerdict::Unauthorized(e),
+            Ok(p) => match self.authz.authorize(
+                &p,
+                &Action::Read,
+                &Resource::of(ResourceType::ProcessInstance),
+            ) {
+                Decision::Allow => GateVerdict::Allow(p),
+                _ => GateVerdict::Forbidden(p),
+            },
+        }
+    }
+}
+
+/// #2630: a verified client certificate maps to a `cert:<san-uri>` principal
+/// through the registry-built chain, and authorization applies to it: the
+/// granted identity is allowed, another CA-signed identity is forbidden, and a
+/// client without a certificate is unauthenticated.
+#[tokio::test]
+async fn a_verified_client_certificate_maps_to_an_authorized_principal() {
+    use nano_server_net::security::config::FileConfig;
+    use nano_server_net::security::registry::{RegistryInputs, build_providers};
+    let dir = tempfile::tempdir().unwrap();
+    let (ca, ca_path) = make_ca(dir.path(), "ca");
+    let (cert, key, _) = leaf(dir.path(), "server", &ca);
+    let (w_cert, w_key) = client_leaf(dir.path(), "worker", &ca, "spiffe://corp/worker");
+    let (o_cert, o_key) = client_leaf(dir.path(), "other", &ca, "spiffe://corp/other");
+
+    let file: FileConfig = toml::from_str(
+        r#"
+        [security]
+        providers = ["client-cert"]
+        [security.client-cert]
+        identity = "san-uri"
+        [security.authorizations]
+        enabled = true
+        [[security.authorizations.grants]]
+        owner-type = "principal"
+        owner-id = "cert:spiffe://corp/worker"
+        resource-type = "PROCESS_INSTANCE"
+        permissions = ["READ"]
+        "#,
+    )
+    .unwrap();
+    file.validate().unwrap();
+    let files = WatchedFileFactory::default();
+    let providers = build_providers(&file.security, &files, &RegistryInputs::default()).unwrap();
+    let gate = GrantsGate {
+        chain: nano_server_net::security::ProviderChain::new(providers),
+        authz: nano_server_net::security::authorizer::GrantsAuthorizer::new(
+            &file.security.authorizations,
+        ),
+    };
+    let router = Router::new()
+        .route(
+            "/v2/process-instances",
+            get(
+                |axum::Extension(p): axum::Extension<nano_server_net::security::Principal>| async move {
+                    p.qualified_id()
+                },
+            ),
+        )
+        .route(
+            "/peer",
+            get(
+                |ConnectInfo(PeerAddr(a)): ConnectInfo<PeerAddr>| async move { a.ip().to_string() },
+            ),
+        );
+    let router = nano_server_net::security::gate::apply_gate(router, Arc::new(gate));
+    let router = nano_server_net::with_tls_peer(router);
+
+    let mut s = section(&cert, &key);
+    s.client_ca = Some(ca_path.clone());
+    s.client_auth = Some(ClientAuthMode::Optional);
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener =
+        TlsListener::with_loopback_plaintext(tcp, server_config(&s, &files).unwrap().unwrap())
+            .unwrap();
+    let addr = axum::serve::Listener::local_addr(&listener).unwrap();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<nano_server_net::TlsPeer>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    const GET_PI: &str =
+        "GET /v2/process-instances HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    let worker = client_config(&ca_path, Some((&w_cert, &w_key)), PqMode::Prefer);
+    let (ok, _) = tls_request(addr, worker.clone(), GET_PI).await.unwrap();
+    assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+    assert!(ok.ends_with("cert:spiffe://corp/worker"), "{ok}");
+    // The TlsPeer connect info is re-exposed as ConnectInfo<PeerAddr>.
+    let (peer, _) = tls_request(
+        addr,
+        worker,
+        "GET /peer HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    assert!(peer.starts_with("HTTP/1.1 200"), "{peer}");
+    assert!(peer.ends_with("127.0.0.1"), "{peer}");
+
+    let other = client_config(&ca_path, Some((&o_cert, &o_key)), PqMode::Prefer);
+    let (forbidden, _) = tls_request(addr, other, GET_PI).await.unwrap();
+    assert!(forbidden.starts_with("HTTP/1.1 403"), "{forbidden}");
+
+    let anonymous = client_config(&ca_path, None, PqMode::Prefer);
+    let (unauth, _) = tls_request(addr, anonymous, GET_PI).await.unwrap();
+    assert!(unauth.starts_with("HTTP/1.1 401"), "{unauth}");
+
+    // A client cannot assert a certificate over loopback plaintext.
+    let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    tcp.write_all(GET_PI.as_bytes()).await.unwrap();
+    let mut out = String::new();
+    tcp.read_to_string(&mut out).await.unwrap();
+    assert!(out.starts_with("HTTP/1.1 401"), "{out}");
+}

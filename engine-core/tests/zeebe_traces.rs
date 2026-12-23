@@ -1144,12 +1144,16 @@ impl<'a> NanoRun<'a> {
                 instance_key,
                 from,
                 to,
+                flow_id,
             } => {
-                let id = self
-                    .sc
-                    .flows
-                    .get(&(from.to_string(), to.to_string()))
-                    .cloned()
+                let id = flow_id
+                    .clone()
+                    .or_else(|| {
+                        self.sc
+                            .flows
+                            .get(&(from.to_string(), to.to_string()))
+                            .cloned()
+                    })
                     .unwrap_or_else(|| format!("?{from}->{to}"));
                 vec![event(
                     "PROCESS_INSTANCE",
@@ -3892,6 +3896,7 @@ fn multi_instance_body_outgoing_flow_uses_the_enclosing_scope() {
         instance_key: inst,
         from: "mi".into(),
         to: "next".into(),
+        flow_id: None,
     });
     assert_eq!(out[0]["value"]["flowScopeKey"], json!(sub), "{out:?}");
 }

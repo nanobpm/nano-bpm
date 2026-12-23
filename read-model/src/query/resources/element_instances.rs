@@ -1,0 +1,737 @@
+//! `element_instances` family declarations (ADR 0073, seam (b)).
+//!
+//! The element-instance table is the largest in the read model (~1.5M rows
+//! at nwf scale). This module declares its searchable fields, the indexes
+//! that serve them, and the family's SQL reads:
+//!
+//! * [`ELEMENT_INSTANCES`]: the `searchElementInstances` resource. Phase 1
+//!   selects only `(key, sort)` through an index; [`fetch`] then reads the
+//!   wide columns for the returned page only (narrow-then-fetch).
+//! * [`count`]: the exact `totalItems` of a fully pushed-down filter, an
+//!   index-only `COUNT(*)` with no row materialised.
+//! * [`instance_statistics`]: per-element counters of one process instance,
+//!   aggregated in SQL (`GROUP BY element_id` over a covering index), so the
+//!   statistics route never loads element-instance rows.
+
+use rusqlite::{Connection, OptionalExtension, params_from_iter};
+
+use crate::query::{
+    ColumnType, FieldDecl, IndexDecl, Op, QuerySpec, ReadModelError, ResourceDecl, Value, compile,
+};
+use crate::store::{ELEMENT_INSTANCE_COLS, map_element_instance};
+use crate::{ElementInstanceRow, ElementInstanceState};
+
+/// Equality-style operators served by an index on the column.
+const EQ_IN: &[Op] = &[Op::Eq, Op::In];
+/// Equality and range operators on an indexed column.
+const RANGE: &[Op] = &[Op::Eq, Op::In, Op::Gt, Op::Gte, Op::Lt, Op::Lte];
+
+/// The pseudo-field a caller filters on to run its full in-memory matcher as
+/// a residual predicate (no SQL operator, so it is always residual).
+pub const MATCHER_FIELD: &str = "matcher";
+
+/// `searchElementInstances`.
+pub const ELEMENT_INSTANCES: ResourceDecl = ResourceDecl {
+    name: "element_instances",
+    table: "element_instances",
+    key_column: "element_instance_key",
+    fields: &[
+        FieldDecl {
+            name: "elementInstanceKey",
+            column: "element_instance_key",
+            ty: ColumnType::Key,
+            ops: EQ_IN,
+            sortable: true,
+        },
+        FieldDecl {
+            name: "processInstanceKey",
+            column: "instance_key",
+            ty: ColumnType::Key,
+            ops: EQ_IN,
+            sortable: true,
+        },
+        FieldDecl {
+            name: "processDefinitionKey",
+            column: "process_definition_key",
+            ty: ColumnType::Text,
+            ops: EQ_IN,
+            sortable: false,
+        },
+        FieldDecl {
+            name: "processDefinitionId",
+            column: "process_definition_id",
+            ty: ColumnType::Text,
+            ops: EQ_IN,
+            sortable: true,
+        },
+        FieldDecl {
+            name: "elementId",
+            column: "element_id",
+            ty: ColumnType::Text,
+            ops: EQ_IN,
+            sortable: true,
+        },
+        FieldDecl {
+            name: "type",
+            column: "element_type",
+            ty: ColumnType::Text,
+            ops: EQ_IN,
+            sortable: true,
+        },
+        FieldDecl {
+            name: "state",
+            column: "state",
+            ty: ColumnType::Integer,
+            ops: EQ_IN,
+            sortable: false,
+        },
+        FieldDecl {
+            name: "hasIncident",
+            column: "has_incident",
+            ty: ColumnType::Integer,
+            ops: &[Op::Eq],
+            sortable: false,
+        },
+        FieldDecl {
+            name: "incidentKey",
+            column: "incident_key",
+            ty: ColumnType::Key,
+            ops: EQ_IN,
+            sortable: false,
+        },
+        FieldDecl {
+            name: "tenantId",
+            column: "tenant_id",
+            ty: ColumnType::Text,
+            ops: EQ_IN,
+            sortable: true,
+        },
+        FieldDecl {
+            name: "startDate",
+            column: "start_date_ms",
+            ty: ColumnType::Integer,
+            ops: RANGE,
+            sortable: true,
+        },
+        FieldDecl {
+            name: MATCHER_FIELD,
+            column: "1",
+            ty: ColumnType::Integer,
+            ops: &[],
+            sortable: false,
+        },
+    ],
+    guards: &[],
+};
+
+/// The family's searchable resources.
+pub const RESOURCES: &[ResourceDecl] = &[ELEMENT_INSTANCES];
+
+pub const IDX_DEFINITION_KEY: &str = "qx_ei_definition_key";
+pub const IDX_DEFINITION_ID: &str = "qx_ei_definition_id";
+pub const IDX_ELEMENT_ID: &str = "qx_ei_element_id";
+pub const IDX_TYPE: &str = "qx_ei_type";
+pub const IDX_STATE: &str = "qx_ei_state";
+pub const IDX_INCIDENT: &str = "qx_ei_has_incident";
+pub const IDX_INCIDENT_KEY: &str = "qx_ei_incident_key";
+pub const IDX_TENANT: &str = "qx_ei_tenant";
+pub const IDX_START: &str = "qx_ei_start";
+/// Covering index of [`instance_statistics`]: the `GROUP BY` reads it alone.
+pub const IDX_INSTANCE_STATS: &str = "qx_ei_instance_stats";
+
+const fn by(name: &'static str, columns: &'static [&'static str]) -> IndexDecl {
+    IndexDecl {
+        name,
+        table: "element_instances",
+        columns,
+        where_clause: None,
+    }
+}
+
+/// Indexes the family's fields need; applied idempotently at store open.
+/// Each filter index carries the key last, so a filter on it walks rows in
+/// key order (the default sort) without a temp B-tree.
+pub const INDEXES: &[IndexDecl] = &[
+    by(
+        IDX_DEFINITION_KEY,
+        &["process_definition_key", "element_instance_key"],
+    ),
+    by(
+        IDX_DEFINITION_ID,
+        &["process_definition_id", "element_instance_key"],
+    ),
+    by(IDX_ELEMENT_ID, &["element_id", "element_instance_key"]),
+    by(IDX_TYPE, &["element_type", "element_instance_key"]),
+    by(IDX_STATE, &["state", "element_instance_key"]),
+    by(IDX_INCIDENT, &["has_incident", "element_instance_key"]),
+    IndexDecl {
+        name: IDX_INCIDENT_KEY,
+        table: "element_instances",
+        columns: &["incident_key"],
+        where_clause: Some("incident_key IS NOT NULL"),
+    },
+    by(IDX_TENANT, &["tenant_id", "element_instance_key"]),
+    by(IDX_START, &["start_date_ms", "element_instance_key"]),
+    by(
+        IDX_INSTANCE_STATS,
+        &["instance_key", "element_id", "state", "has_incident"],
+    ),
+];
+
+/// The stored code of an element-instance state (the `state` column).
+pub fn state_code(s: ElementInstanceState) -> i64 {
+    match s {
+        ElementInstanceState::Active => 0,
+        ElementInstanceState::Completed => 1,
+        ElementInstanceState::Terminated => 2,
+    }
+}
+
+/// The value of declared field `field` of `row`, exactly as the column
+/// stores it: the reference the differential tests compare SQL against.
+pub fn field_value(row: &ElementInstanceRow, field: &str) -> Value {
+    match field {
+        "elementInstanceKey" => Value::Int(row.element_instance_key as i64),
+        "processInstanceKey" => Value::Int(row.instance_key as i64),
+        "processDefinitionKey" => Value::Text(row.process_definition_key.clone()),
+        "processDefinitionId" => Value::Text(row.process_definition_id.clone()),
+        "elementId" => Value::Text(row.element_id.clone()),
+        "type" => Value::Text(row.element_type.clone()),
+        "state" => Value::Int(state_code(row.state)),
+        "hasIncident" => Value::Int(i64::from(row.has_incident)),
+        "incidentKey" => row
+            .incident_key
+            .map_or(Value::Null, |k| Value::Int(k as i64)),
+        "tenantId" => Value::Text(row.tenant_id.clone()),
+        "startDate" => Value::Int(row.start_date_ms as i64),
+        _ => Value::Int(1),
+    }
+}
+
+/// Phase 2 of a search: the wide rows of `keys` (one page), in `keys` order.
+/// Keys no longer present are skipped.
+pub fn fetch(conn: &Connection, keys: &[i64]) -> Result<Vec<ElementInstanceRow>, ReadModelError> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {ELEMENT_INSTANCE_COLS} FROM element_instances WHERE element_instance_key = ?1"
+    ))?;
+    let mut out = Vec::with_capacity(keys.len());
+    for &k in keys {
+        if let Some(row) = stmt.query_row([k], map_element_instance).optional()? {
+            out.push(row);
+        }
+    }
+    Ok(out)
+}
+
+/// One element instance by key (a primary-key point read).
+pub fn load(conn: &Connection, key: i64) -> Result<Option<ElementInstanceRow>, ReadModelError> {
+    Ok(fetch(conn, &[key])?.into_iter().next())
+}
+
+/// The number of rows `spec`'s pushed-down predicates select (cursor, sort
+/// and limit ignored). Exact only when every predicate is pushed down; a
+/// caller with a residual predicate must not use it as `totalItems`.
+pub fn count(conn: &Connection, spec: &QuerySpec) -> Result<u64, ReadModelError> {
+    let spec = QuerySpec {
+        cursor: None,
+        sort: None,
+        ..spec.clone()
+    };
+    let q = compile(&ELEMENT_INSTANCES, &spec, None, 0)?;
+    // The compiled statement binds the LIMIT last; the count has none.
+    let params = q
+        .params
+        .get(..q.params.len().saturating_sub(1))
+        .unwrap_or(&[]);
+    let n: i64 = conn.query_row(&count_sql(&q.sql), params_from_iter(params.iter()), |r| {
+        r.get(0)
+    })?;
+    Ok(u64::try_from(n).unwrap_or(0))
+}
+
+/// Rewrites a compiled phase-1 `SELECT key, sort FROM t WHERE … ORDER BY …
+/// LIMIT ?` into `SELECT COUNT(*) FROM t WHERE …`.
+pub fn count_sql(select: &str) -> String {
+    let from = select.find(" FROM ").unwrap_or(0);
+    let end = select.rfind(" ORDER BY ").unwrap_or(select.len());
+    format!("SELECT COUNT(*){}", select.get(from..end).unwrap_or(""))
+}
+
+/// Candidates a search may examine per shard to compute `totalItems`; the
+/// single source for the handler and its benchmark probe.
+pub const COUNT_SCAN_CAP: usize = 10_000;
+
+/// [`count`] bounded to `cap`: SQLite stops after `cap + 1` matching index
+/// entries, so a broad pushed-down filter costs at most `cap + 1` steps.
+/// Returns `(min(n, cap), n <= cap)`; `false` means the total is a lower
+/// bound (`hasMoreTotalItems`).
+pub fn count_capped(
+    conn: &Connection,
+    spec: &QuerySpec,
+    cap: usize,
+) -> Result<(u64, bool), ReadModelError> {
+    let spec = QuerySpec {
+        cursor: None,
+        sort: None,
+        ..spec.clone()
+    };
+    let q = compile(&ELEMENT_INSTANCES, &spec, None, 0)?;
+    let params = q
+        .params
+        .get(..q.params.len().saturating_sub(1))
+        .unwrap_or(&[]);
+    let from = q.sql.find(" FROM ").unwrap_or(0);
+    let end = q.sql.rfind(" ORDER BY ").unwrap_or(q.sql.len());
+    let limit = i64::try_from(cap).unwrap_or(i64::MAX).saturating_add(1);
+    let sql = format!(
+        "SELECT COUNT(*) FROM (SELECT 1{} LIMIT {limit})",
+        q.sql.get(from..end).unwrap_or("")
+    );
+    let n: i64 = conn.query_row(&sql, params_from_iter(params.iter()), |r| r.get(0))?;
+    let n = u64::try_from(n).unwrap_or(0);
+    let cap = u64::try_from(cap).unwrap_or(u64::MAX);
+    Ok((n.min(cap), n <= cap))
+}
+
+/// Per-element counters of one process instance's element instances.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ElementCounts {
+    pub element_id: String,
+    /// Active without an incident.
+    pub active: i64,
+    /// Terminated.
+    pub canceled: i64,
+    /// Active with an incident.
+    pub incidents: i64,
+    pub completed: i64,
+}
+
+/// The SQL of [`instance_statistics`]: a `GROUP BY` over the covering
+/// [`IDX_INSTANCE_STATS`] index, ordered by element id (BINARY).
+pub const INSTANCE_STATISTICS_SQL: &str = "SELECT element_id, \
+     SUM(state = 0 AND has_incident = 0), \
+     SUM(state = 2), \
+     SUM(state = 0 AND has_incident <> 0), \
+     SUM(state = 1) \
+     FROM element_instances WHERE instance_key = ?1 \
+     GROUP BY element_id ORDER BY element_id";
+
+/// Element statistics of process instance `instance_key`, aggregated in
+/// SQL: no element-instance row is materialised.
+pub fn instance_statistics(
+    conn: &Connection,
+    instance_key: i64,
+) -> Result<Vec<ElementCounts>, ReadModelError> {
+    let mut stmt = conn.prepare_cached(INSTANCE_STATISTICS_SQL)?;
+    let rows = stmt.query_map([instance_key], |r| {
+        Ok(ElementCounts {
+            element_id: r.get(0)?,
+            active: r.get(1)?,
+            canceled: r.get(2)?,
+            incidents: r.get(3)?,
+            completed: r.get(4)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "tests")]
+mod tests {
+    use super::*;
+    use crate::ReadStore;
+    use crate::query::testing::{
+        differential_walk, explain_spec, plan_scans, plan_uses_index, spec_matches,
+    };
+    use crate::query::{Predicate, Sort, explain};
+
+    fn row(i: i64) -> ElementInstanceRow {
+        // Spread keys over both halves of the unsigned range (the high
+        // partition stores as negative i64) and give every column repeats.
+        let key = if i % 5 == 0 { -1000 - i } else { 10 + i * 3 };
+        let state = match i % 4 {
+            0 | 1 => ElementInstanceState::Active,
+            2 => ElementInstanceState::Completed,
+            _ => ElementInstanceState::Terminated,
+        };
+        let has_incident = i % 7 == 0 && state == ElementInstanceState::Active;
+        ElementInstanceRow {
+            element_instance_key: key as u64,
+            instance_key: if i % 9 == 0 {
+                (-5_i64) as u64
+            } else {
+                100 + (i % 4) as u64
+            },
+            process_definition_id: format!("proc{}", i % 3),
+            process_definition_key: format!("{}", 7 + i % 2),
+            element_id: format!("el{}", i % 6),
+            element_name: (i % 2 == 0).then(|| format!("Name {i}")),
+            element_type: ["SERVICE_TASK", "START_EVENT", "END_EVENT"][(i % 3) as usize].into(),
+            state,
+            start_date_ms: (1_000 + (i % 11) * 10) as u64,
+            end_date_ms: (state != ElementInstanceState::Active).then_some(5_000),
+            scope_key: 0,
+            incident_key: has_incident.then_some((900 + i) as u64),
+            has_incident,
+            tenant_id: if i % 8 == 0 {
+                "t1".into()
+            } else {
+                "<default>".into()
+            },
+        }
+    }
+
+    fn rows() -> Vec<ElementInstanceRow> {
+        (0..48).map(row).collect()
+    }
+
+    fn insert(c: &Connection, rows: &[ElementInstanceRow]) {
+        for r in rows {
+            c.execute(
+                "INSERT INTO element_instances (element_instance_key, instance_key, \
+                 process_definition_id, process_definition_key, element_id, element_name, \
+                 element_type, state, start_date_ms, end_date_ms, scope_key, incident_key, \
+                 has_incident, tenant_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                rusqlite::params![
+                    r.element_instance_key as i64,
+                    r.instance_key as i64,
+                    r.process_definition_id,
+                    r.process_definition_key,
+                    r.element_id,
+                    r.element_name,
+                    r.element_type,
+                    state_code(r.state),
+                    r.start_date_ms as i64,
+                    r.end_date_ms.map(|v| v as i64),
+                    r.scope_key as i64,
+                    r.incident_key.map(|v| v as i64),
+                    i64::from(r.has_incident),
+                    r.tenant_id,
+                ],
+            )
+            .unwrap();
+        }
+    }
+
+    fn with_rows<T>(f: impl FnOnce(&Connection, &[ElementInstanceRow]) -> T) -> T {
+        let store = ReadStore::open(None).unwrap();
+        let rows = rows();
+        store
+            .with_read_conn(|c| {
+                insert(c, &rows);
+                Ok(f(c, &rows))
+            })
+            .unwrap()
+    }
+
+    fn fields() -> impl Iterator<Item = &'static FieldDecl> {
+        ELEMENT_INSTANCES
+            .fields
+            .iter()
+            .filter(|f| f.name != MATCHER_FIELD)
+    }
+
+    /// Sample operand sets of `field`: values present in the rows (both
+    /// halves of the key range) and one absent.
+    fn samples(field: &FieldDecl, rows: &[ElementInstanceRow]) -> Vec<Value> {
+        let mut vals: Vec<Value> = rows
+            .iter()
+            .map(|r| field_value(r, field.name))
+            .filter(|v| *v != Value::Null)
+            .collect();
+        vals.sort();
+        vals.dedup();
+        let mut out: Vec<Value> = [0, vals.len() / 2, vals.len().saturating_sub(1)]
+            .iter()
+            .filter_map(|&i| vals.get(i).cloned())
+            .collect();
+        out.push(match field.ty {
+            ColumnType::Text => Value::Text("absent".into()),
+            _ => Value::Int(424_242),
+        });
+        out
+    }
+
+    fn walk(c: &Connection, rows: &[ElementInstanceRow], spec: &QuerySpec) {
+        let sort = spec.sort.as_ref().map(|s| s.field.clone());
+        let preds = spec.predicates.clone();
+        differential_walk(
+            c,
+            &ELEMENT_INSTANCES,
+            spec,
+            rows,
+            |r| r.element_instance_key as i64,
+            |r| field_value(r, sort.as_deref().unwrap_or("elementInstanceKey")),
+            |r| spec_matches(&ELEMENT_INSTANCES, r, &preds, field_value),
+            |c, key, residual| {
+                let row = load(c, key)?.unwrap();
+                Ok(spec_matches(
+                    &ELEMENT_INSTANCES,
+                    &row,
+                    residual,
+                    field_value,
+                ))
+            },
+        )
+        .unwrap_or_else(|e| panic!("{spec:?}: {e}"));
+    }
+
+    fn sorts() -> Vec<Option<Sort>> {
+        let mut out = vec![None];
+        for f in fields().filter(|f| f.sortable) {
+            for descending in [false, true] {
+                out.push(Some(Sort {
+                    field: f.name.into(),
+                    descending,
+                }));
+            }
+        }
+        out
+    }
+
+    /// Every declared filter field x operator, through every page in both
+    /// directions, agrees with the in-memory reference.
+    #[test]
+    fn every_filter_operator_matches_the_reference() {
+        with_rows(|c, rows| {
+            for f in fields() {
+                let samples = samples(f, rows);
+                for &op in f.ops {
+                    let operands: Vec<Vec<Value>> = match op {
+                        Op::In => vec![samples.clone(), vec![], samples[..1].to_vec()],
+                        _ => samples.iter().map(|v| vec![v.clone()]).collect(),
+                    };
+                    for values in operands {
+                        for limit in [1, 4, 100] {
+                            walk(
+                                c,
+                                rows,
+                                &QuerySpec {
+                                    predicates: vec![Predicate::new(f.name, op, values.clone())],
+                                    limit,
+                                    ..QuerySpec::default()
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    /// Every sortable field, both directions, with and without a filter.
+    #[test]
+    fn every_sort_pages_like_the_reference() {
+        with_rows(|c, rows| {
+            for sort in sorts() {
+                for preds in [
+                    vec![],
+                    vec![Predicate::new("state", Op::Eq, vec![Value::Int(0)])],
+                ] {
+                    for limit in [1, 5, 100] {
+                        walk(
+                            c,
+                            rows,
+                            &QuerySpec {
+                                predicates: preds.clone(),
+                                sort: sort.clone(),
+                                limit,
+                                ..QuerySpec::default()
+                            },
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    /// The matcher pseudo-field is always residual: the handler's full
+    /// in-memory matcher decides, chunk by chunk, and pages still agree.
+    #[test]
+    fn matcher_residual_pages_like_the_reference() {
+        with_rows(|c, rows| {
+            let q = compile(
+                &ELEMENT_INSTANCES,
+                &QuerySpec {
+                    predicates: vec![Predicate::new(MATCHER_FIELD, Op::Eq, vec![Value::Int(1)])],
+                    ..QuerySpec::default()
+                },
+                None,
+                10,
+            )
+            .unwrap();
+            assert_eq!(q.residual.len(), 1, "matcher must never reach SQL");
+            for limit in [1, 3, 100] {
+                let spec = QuerySpec {
+                    predicates: vec![
+                        Predicate::new("processInstanceKey", Op::Eq, vec![Value::Int(101)]),
+                        Predicate::new(MATCHER_FIELD, Op::Eq, vec![Value::Int(1)]),
+                    ],
+                    limit,
+                    ..QuerySpec::default()
+                };
+                differential_walk(
+                    c,
+                    &ELEMENT_INSTANCES,
+                    &spec,
+                    rows,
+                    |r| r.element_instance_key as i64,
+                    |r| Value::Int(r.element_instance_key as i64),
+                    |r| r.instance_key == 101 && r.element_id != "el1",
+                    |c, key, _| Ok(load(c, key)?.unwrap().element_id != "el1"),
+                )
+                .unwrap();
+            }
+        });
+    }
+
+    /// One EXPLAIN QUERY PLAN per declared filter field and operator: the
+    /// filter is served by its index and never by a scan of the table.
+    #[test]
+    fn every_declared_filter_uses_its_index() {
+        let index_of = |field: &str| match field {
+            "elementInstanceKey" | "processInstanceKey" => None,
+            "processDefinitionKey" => Some(IDX_DEFINITION_KEY),
+            "processDefinitionId" => Some(IDX_DEFINITION_ID),
+            "elementId" => Some(IDX_ELEMENT_ID),
+            "type" => Some(IDX_TYPE),
+            "state" => Some(IDX_STATE),
+            "hasIncident" => Some(IDX_INCIDENT),
+            "incidentKey" => Some(IDX_INCIDENT_KEY),
+            "tenantId" => Some(IDX_TENANT),
+            "startDate" => Some(IDX_START),
+            other => panic!("undeclared index for {other}"),
+        };
+        with_rows(|c, rows| {
+            for f in fields() {
+                let v = samples(f, rows).remove(0);
+                for &op in f.ops {
+                    let values = match op {
+                        Op::In => vec![v.clone(), v.clone()],
+                        _ => vec![v.clone()],
+                    };
+                    let spec = QuerySpec {
+                        predicates: vec![Predicate::new(f.name, op, values)],
+                        limit: 50,
+                        ..QuerySpec::default()
+                    };
+                    let plan = explain_spec(c, &ELEMENT_INSTANCES, &spec).unwrap();
+                    assert!(
+                        !plan_scans(&plan, "element_instances"),
+                        "{} {op:?} scans: {plan:?}",
+                        f.name
+                    );
+                    match index_of(f.name) {
+                        Some(idx) => assert!(
+                            plan_uses_index(&plan, idx),
+                            "{} {op:?} must use {idx}: {plan:?}",
+                            f.name
+                        ),
+                        None if f.name == "processInstanceKey" => assert!(
+                            plan_uses_index(&plan, "idx_element_instances_instance")
+                                || plan_uses_index(&plan, IDX_INSTANCE_STATS),
+                            "processInstanceKey {op:?}: {plan:?}"
+                        ),
+                        // The key is the rowid: a primary-key search.
+                        None => assert!(
+                            plan.iter().any(|l| l.contains("INTEGER PRIMARY KEY")),
+                            "{} {op:?}: {plan:?}",
+                            f.name
+                        ),
+                    }
+                }
+            }
+        });
+    }
+
+    /// `count` is the exact number of matches of a pushed-down filter and
+    /// reads only an index.
+    #[test]
+    fn count_matches_the_reference_and_reads_an_index() {
+        with_rows(|c, rows| {
+            for f in fields() {
+                for v in samples(f, rows) {
+                    let preds = vec![Predicate::new(f.name, Op::Eq, vec![v])];
+                    let spec = QuerySpec {
+                        predicates: preds.clone(),
+                        limit: 1,
+                        ..QuerySpec::default()
+                    };
+                    let want = rows
+                        .iter()
+                        .filter(|r| spec_matches(&ELEMENT_INSTANCES, *r, &preds, field_value))
+                        .count() as u64;
+                    assert_eq!(count(c, &spec).unwrap(), want, "{preds:?}");
+                    let q = compile(&ELEMENT_INSTANCES, &spec, None, 0).unwrap();
+                    let params = &q.params[..q.params.len() - 1];
+                    let plan = explain(c, &count_sql(&q.sql), params).unwrap();
+                    assert!(!plan_scans(&plan, "element_instances"), "{plan:?}");
+                }
+            }
+            assert_eq!(count(c, &QuerySpec::default()).unwrap(), rows.len() as u64);
+        });
+    }
+
+    /// `count_capped` agrees with `count` below the cap and reports a lower
+    /// bound (never more than `cap`) at or above it.
+    #[test]
+    fn count_capped_bounds_the_total() {
+        with_rows(|c, rows| {
+            let n = rows.len() as u64;
+            assert!(n >= 2, "fixture too small");
+            let spec = QuerySpec::default();
+            assert_eq!(count_capped(c, &spec, rows.len()).unwrap(), (n, true));
+            assert_eq!(count_capped(c, &spec, rows.len() + 5).unwrap(), (n, true));
+            assert_eq!(count_capped(c, &spec, 1).unwrap(), (1, false));
+            assert_eq!(count_capped(c, &spec, 0).unwrap(), (0, false));
+            for f in fields() {
+                for v in samples(f, rows) {
+                    let spec = QuerySpec {
+                        predicates: vec![Predicate::new(f.name, Op::Eq, vec![v])],
+                        ..QuerySpec::default()
+                    };
+                    let exact = count(c, &spec).unwrap();
+                    assert_eq!(count_capped(c, &spec, 10_000).unwrap(), (exact, true));
+                }
+            }
+        });
+    }
+
+    /// Statistics aggregate in SQL over the covering index and agree with
+    /// the in-memory slot mapping (Active+incident -> incidents,
+    /// Terminated -> canceled).
+    #[test]
+    fn instance_statistics_group_by_matches_the_reference() {
+        with_rows(|c, rows| {
+            let plan = explain(c, INSTANCE_STATISTICS_SQL, &[Value::Int(101)]).unwrap();
+            assert!(plan_uses_index(&plan, IDX_INSTANCE_STATS), "{plan:?}");
+            assert!(!plan_scans(&plan, "element_instances"), "{plan:?}");
+            assert!(
+                !plan.iter().any(|l| l.contains("TEMP B-TREE")),
+                "GROUP BY must walk the index in order: {plan:?}"
+            );
+            for instance in [100_u64, 101, 102, 103, (-5_i64) as u64, 77] {
+                let mut want: std::collections::BTreeMap<String, ElementCounts> =
+                    std::collections::BTreeMap::new();
+                for r in rows.iter().filter(|r| r.instance_key == instance) {
+                    let e = want.entry(r.element_id.clone()).or_insert(ElementCounts {
+                        element_id: r.element_id.clone(),
+                        ..ElementCounts::default()
+                    });
+                    match (r.state, r.has_incident) {
+                        (ElementInstanceState::Active, false) => e.active += 1,
+                        (ElementInstanceState::Active, true) => e.incidents += 1,
+                        (ElementInstanceState::Terminated, _) => e.canceled += 1,
+                        (ElementInstanceState::Completed, _) => e.completed += 1,
+                    }
+                }
+                let got = instance_statistics(c, instance as i64).unwrap();
+                assert_eq!(got, want.into_values().collect::<Vec<_>>(), "{instance}");
+            }
+        });
+    }
+}

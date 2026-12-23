@@ -24,6 +24,11 @@
 //!    member's data is refused by the cluster with a clear error instead of
 //!    silently misapplying the post-latch log.
 //!
+//! `adhoc_script_tools_survive_a_real_rolling_upgrade` (#3177) runs the same
+//! phases for `adhoc-script-tools-v1` with ad-hoc script-tool traffic: the
+//! deployment is fenced while an old member remains, a script tool evaluates
+//! after the upgrade, and its scope state survives snapshot recovery.
+//!
 //! Ignored by default: it needs the old binary. Run it through
 //! `scripts/upgrade-harness.sh run <outdir>` (nightly workflow
 //! `upgrade-harness-nightly.yml`).
@@ -69,6 +74,7 @@ fn envelope_field() -> &'static str {
         "message-correlation-ack-v1" => "remote_buffered_delivery",
         "message-correlation-ack-v2" => "message_correlation_ack_v2",
         "start-dispatch-ack-v1" => "start_dispatch_ack",
+        "adhoc-script-tools-v1" => "adhoc_script_tools",
         other => panic!("unsupported NANO_UPGRADE_FEATURE {other:?}"),
     }
 }
@@ -138,6 +144,9 @@ struct Cluster {
     members: Vec<Member>,
     /// Extra environment every member boots with (scenario-specific knobs).
     extra_env: Vec<(&'static str, String)>,
+    /// Extra environment for every member boot (a binary that does not know a
+    /// variable ignores it).
+    env: Vec<(&'static str, &'static str)>,
 }
 
 impl Cluster {
@@ -177,6 +186,7 @@ impl Cluster {
             nodes,
             members,
             extra_env: Vec::new(),
+            env: Vec::new(),
         }
     }
 
@@ -219,6 +229,19 @@ impl Cluster {
             // The forced-snapshot endpoint is opt-in (off by default).
             .env("NANOBPMN_DEBUG_JOURNAL_SNAPSHOT", "1")
             .envs(self.extra_env.iter().map(|(k, v)| (k, v)))
+            // #3592: switch off the ADR-0020 Tier-1 fsync guard. All three
+            // members share the runner's one disk, so the members in a recovery
+            // window (a restarted owner, a failover incumbent) inflate the
+            // fsync latency of the one member that is not. Tier-1 relaxes only
+            // on recovering members, so that healthy member alone sheds every
+            // forwarded create with a 503, and `create_on_every_partition`
+            // never lands one on the partition it leads (CI: landed per
+            // partition `[0, 30, 30]` with only Tier-1 refusals, every member
+            // reachable and equally weighted). On real hardware each member has
+            // its own disk; admission control is not what this harness tests.
+            // Binaries without the knob ignore it.
+            .env("NANOBPMN_TIER1", "0")
+            .envs(self.env.iter().copied())
             .stdin(Stdio::null())
             .stdout(file.try_clone().unwrap())
             .stderr(file);
@@ -413,7 +436,12 @@ fn create_instances(c: &Cluster, via: usize, n: usize) -> Vec<String> {
 /// non-owner is therefore not asserted; every new member and the owner still
 /// serve it.
 fn assert_visible_everywhere(c: &mut Cluster, keys: &[String]) {
-    for id in 0..NODES {
+    assert_visible_on(c, keys, &(0..NODES).collect::<Vec<_>>());
+}
+
+/// [`assert_visible_everywhere`], restricted to `members`.
+fn assert_visible_on(c: &mut Cluster, keys: &[String], members: &[usize]) {
+    for &id in members {
         assert!(
             c.running(id),
             "node {id} exited unexpectedly\n{}",
@@ -664,6 +692,59 @@ fn kill_and_await_reelection(c: &mut Cluster, id: usize) {
     );
 }
 
+/// The member every live node reports as partition 0's leader, if they agree.
+fn partition0_leader(c: &Cluster) -> Option<usize> {
+    let mut seen = None;
+    for j in (0..NODES).filter(|&j| c.members[j].child.is_some()) {
+        let leader = usize::try_from(raft_status(c, j)?.first()?.0).ok()?;
+        if seen.is_some_and(|s| s != leader) {
+            return None;
+        }
+        seen = Some(leader);
+    }
+    seen
+}
+
+/// Makes partition 0's leader a member running [`Bin::New`] while the single
+/// remaining old member stays in the cluster: when it leads, it is crashed so
+/// the (all-upgraded) survivors elect one of their own, then restarted on the
+/// old binary (it rejoins as a follower of the stable new leader). Callers must
+/// have exactly one old member left, or the re-election could pick another
+/// old member.
+fn ensure_partition0_led_by_new(c: &mut Cluster) {
+    let old_members = (0..NODES)
+        .filter(|&j| c.members[j].child.as_ref().map(|x| x.1) == Some(Bin::Old))
+        .count();
+    assert_eq!(
+        old_members, 1,
+        "ensure_partition0_led_by_new needs exactly one old member to guarantee an upgraded leader"
+    );
+    let runs_new =
+        |c: &Cluster, j: usize| c.members[j].child.as_ref().map(|x| x.1) == Some(Bin::New);
+    let mut leader = None;
+    wait_for(
+        "every live member to agree on partition 0's leader",
+        Duration::from_secs(60),
+        || {
+            leader = partition0_leader(c);
+            leader.is_some()
+        },
+        c,
+    );
+    let Some(old) = leader.filter(|&l| !runs_new(c, l)) else {
+        return;
+    };
+    kill_and_await_reelection(c, old);
+    c.start(old, Bin::Old);
+    wait_ready(c, old);
+    wait_for(
+        "an upgraded member to lead partition 0 with the old member back",
+        Duration::from_secs(60),
+        || partition0_leader(c).is_some_and(|l| runs_new(c, l)),
+        c,
+    );
+}
+
 /// Checks one boot log (#2116): the node's first clock tick happened while its
 /// Raft registry was still empty — before [`FIRST_REGISTRATION_LOG`] — and took
 /// the Raft path. A build without the #2054 fix ticks that window through the
@@ -727,6 +808,109 @@ fn first_tick_check_rejects_unfixed_and_unordered_builds() {
         "{FIRST_REGISTRATION_LOG} partition=0\n{FIRST_TICK_LOG} path=Raft registry_empty=false\n"
     );
     assert!(ticked_before_first_registration(&late).is_err());
+}
+
+/// How an old binary started on post-latch data has (so far) responded.
+#[derive(Debug, PartialEq, Eq)]
+enum RollbackRefusal {
+    /// Neither refusal is visible yet: keep polling.
+    Pending,
+    /// The data was refused: the process failed closed on a record it cannot
+    /// replay, or (still running) refused every partition on the committed-
+    /// cluster-version check (#2404) and so applies nothing.
+    Refused,
+    /// The old binary did something unsafe or unclear.
+    Wrong(&'static str),
+}
+
+/// Pure classifier for the rollback-refusal phase (#2655). Either refusal is
+/// correct downgrade protection: a journal carrying a record the old binary
+/// cannot decode fails closed on replay (the process exits non-zero), while a
+/// journal it CAN still read is refused per partition by the committed-
+/// cluster-version check: the process stays up (it logs `forming best-effort`
+/// and keeps running) but hosts none of its partitions. Every rollback phase
+/// shares this one definition, so no scenario can again assume "refusal means
+/// exit" and time out on the still-running-but-refusing path.
+fn classify_rollback(exited_ok: Option<bool>, log: &str) -> RollbackRefusal {
+    let fail_closed = log.contains("cannot replay") && log.contains("fail-closed");
+    let version_refused = (0..PARTITIONS).all(|p| {
+        log.contains(&format!(
+            "failed to host partition {p}: replicated entry carries committed cluster version"
+        ))
+    }) && log.contains("downgrading is not supported");
+    match exited_ok {
+        Some(true) => RollbackRefusal::Wrong("exited successfully"),
+        Some(false) if fail_closed || version_refused => RollbackRefusal::Refused,
+        Some(false) => RollbackRefusal::Wrong("exited without a clear refusal error"),
+        None if version_refused => RollbackRefusal::Refused,
+        None => RollbackRefusal::Pending,
+    }
+}
+
+/// Wait (bounded) for the old binary on member `id` to refuse `what`, then
+/// make sure it is stopped.
+fn await_rollback_refusal(c: &mut Cluster, id: usize, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let exited_ok = c.exited(id).map(|s| s.success());
+        let log = c.log_of_boot(id, c.last_boot(id));
+        match classify_rollback(exited_ok, &log) {
+            RollbackRefusal::Refused => break,
+            RollbackRefusal::Wrong(why) => {
+                panic!("the old binary {why} on {what}\n{}", tail(&log))
+            }
+            RollbackRefusal::Pending => {}
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the old binary kept running on {what} without refusing it\n{}",
+            tail(&log)
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    if c.exited(id).is_none() {
+        c.kill(id);
+    }
+}
+
+/// #2655 red/green: the exact refusal the previous release logged in CI run
+/// 50142708919 (still running, every partition refused by the committed-
+/// cluster-version check) must count as a refusal, not a timeout.
+#[test]
+fn rollback_classifier_accepts_a_running_binary_that_refused_every_partition() {
+    let refuse = |p: u64| {
+        format!(
+            "ERROR raft: failed to host partition {p}: replicated entry carries committed \
+             cluster version 12, but this binary supports at most 8: the cluster has been \
+             upgraded past this release and downgrading is not supported; start a binary at \
+             least as new as the one that committed the transition\n"
+        )
+    };
+    let all: String = (0..PARTITIONS).map(refuse).collect::<String>()
+        + "INFO raft settle: forming best-effort\nINFO post-recovery GC skipped\n";
+    assert_eq!(classify_rollback(None, &all), RollbackRefusal::Refused);
+    assert_eq!(
+        classify_rollback(Some(false), &all),
+        RollbackRefusal::Refused
+    );
+    // Only some partitions refused yet: keep waiting.
+    let some: String = (0..PARTITIONS - 1).map(refuse).collect();
+    assert_eq!(classify_rollback(None, &some), RollbackRefusal::Pending);
+    // Fail-closed replay exit.
+    let replay = "cannot replay journal record; fail-closed\n";
+    assert_eq!(
+        classify_rollback(Some(false), replay),
+        RollbackRefusal::Refused
+    );
+    assert_eq!(classify_rollback(None, replay), RollbackRefusal::Pending);
+    assert!(matches!(
+        classify_rollback(Some(true), replay),
+        RollbackRefusal::Wrong(_)
+    ));
+    assert!(matches!(
+        classify_rollback(Some(false), "boot\n"),
+        RollbackRefusal::Wrong(_)
+    ));
 }
 
 /// One member's `/debug/raft` view: per partition, `(leader, applied)` —
@@ -1198,6 +1382,10 @@ fn drive_until_covered(
 #[test]
 #[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
 fn capability_latch_survives_a_real_mixed_binary_rolling_upgrade() {
+    if feature() == ENFORCEMENT_FEATURE {
+        eprintln!("[upgrade] skipped: {ENFORCEMENT_FEATURE} is a setting, not a capability latch");
+        return;
+    }
     envelope_field(); // fail fast on an unsupported NANO_UPGRADE_FEATURE
     assert_old_binary_predates_feature();
     let mut c = Cluster::new("latch");
@@ -1322,34 +1510,23 @@ fn capability_latch_survives_a_real_mixed_binary_rolling_upgrade() {
     }
 
     // ---- Phase 4: rollback refusal. Latches are one-way: the OLD binary
-    // started on node 2's post-latch data must refuse it (fail closed on the
-    // journal record it cannot replay) instead of silently applying the
-    // post-latch log with legacy semantics.
+    // started on node 2's post-latch data must refuse it instead of silently
+    // applying the post-latch log with legacy semantics. Two refusals are
+    // correct downgrade protection:
+    // - a journal carrying a record the old binary cannot decode fails closed
+    //   on replay, and the process exits non-zero;
+    // - a journal it CAN still read (this scenario deploys only `demo`, so
+    //   e.g. the `adhoc-script-tools-v1` cell leaves no undecodable record)
+    //   is refused per partition by the committed-cluster-version check
+    //   (#2404). Released binaries log that refusal for every partition and
+    //   keep the process up with NO partition hosted, so whether the process
+    //   also exits depends on whether the version-carrying entry sits in the
+    //   journal tail (fatal replay) or only in the Raft log (per-partition
+    //   refusal) — a race on snapshot timing, not a property of the latch.
+    //   Waiting only for an exit made this cell fail intermittently.
     c.kill(2);
     c.start(2, Bin::Old);
-    let deadline = Instant::now() + Duration::from_secs(90);
-    let status = loop {
-        if let Some(status) = c.exited(2) {
-            break status;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the old binary kept running on post-latch data\n{}",
-            tail(&c.log_of_boot(2, c.last_boot(2)))
-        );
-        std::thread::sleep(Duration::from_millis(200));
-    };
-    let old_log = c.log_of_boot(2, c.last_boot(2));
-    assert!(
-        !status.success(),
-        "the old binary exited successfully on post-latch data\n{}",
-        tail(&old_log)
-    );
-    assert!(
-        old_log.contains("cannot replay") && old_log.contains("fail-closed"),
-        "the old binary did not refuse post-latch data with a clear error\n{}",
-        tail(&old_log)
-    );
+    await_rollback_refusal(&mut c, 2, "post-latch data");
 
     assert_latch_ordering(&c, &barrier);
 
@@ -1395,35 +1572,37 @@ fn straight_through_bpmn(id: &str) -> String {
 /// Deploys one named resource through `via` as multipart, retrying transient
 /// errors (a leader election after a member swap) until it is accepted.
 fn deploy_resource(c: &Cluster, via: usize, filename: &str, content: &str) {
+    wait_for(
+        &format!("deployment of {filename} through node {via}"),
+        Duration::from_secs(90),
+        || deploy_attempt(c, via, filename, content).is_some_and(|(status, _)| status == 200),
+        c,
+    );
+}
+
+/// One multipart deployment attempt through `via`: the HTTP status and the
+/// whole raw response, or `None` when the member did not answer.
+fn deploy_attempt(c: &Cluster, via: usize, filename: &str, content: &str) -> Option<(u16, String)> {
     let boundary = "----nanoUpgradeBoundary";
     let body = format!(
         "--{boundary}\r\nContent-Disposition: form-data; name=\"resources\"; \
          filename=\"{filename}\"\r\nContent-Type: application/octet-stream\r\n\r\n{content}\r\n\
          --{boundary}--\r\n"
     );
-    wait_for(
-        &format!("deployment of {filename} through node {via}"),
-        Duration::from_secs(90),
-        || {
-            let Ok(mut s) = TcpStream::connect(("127.0.0.1", c.port(via))) else {
-                return false;
-            };
-            let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
-            let req = format!(
-                "POST /v2/deployments HTTP/1.1\r\nHost: localhost\r\n\
-                 Content-Type: multipart/form-data; boundary={boundary}\r\n\
-                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            if s.write_all(req.as_bytes()).is_err() {
-                return false;
-            }
-            let mut raw = Vec::new();
-            let _ = s.read_to_end(&mut raw);
-            String::from_utf8_lossy(&raw).split_whitespace().nth(1) == Some("200")
-        },
-        c,
+    let mut s = TcpStream::connect(("127.0.0.1", c.port(via))).ok()?;
+    let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
+    let req = format!(
+        "POST /v2/deployments HTTP/1.1\r\nHost: localhost\r\n\
+         Content-Type: multipart/form-data; boundary={boundary}\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
     );
+    s.write_all(req.as_bytes()).ok()?;
+    let mut raw = Vec::new();
+    let _ = s.read_to_end(&mut raw);
+    let raw = String::from_utf8_lossy(&raw).into_owned();
+    let status = raw.split_whitespace().nth(1)?.parse().ok()?;
+    Some((status, raw))
 }
 
 /// Creates instances of `process` through `via` until the created keys cover
@@ -1432,17 +1611,21 @@ fn deploy_resource(c: &Cluster, via: usize, filename: &str, content: &str) {
 /// another partition. Returns the keys.
 fn create_on_every_partition(c: &Cluster, via: usize, process: &str) -> Vec<String> {
     let mut keys = Vec::new();
-    let mut covered = vec![false; PARTITIONS as usize];
+    let mut landed = vec![0usize; PARTITIONS as usize];
+    let mut refused: Vec<String> = Vec::new();
     let body = format!(r#"{{"processDefinitionId":"{process}"}}"#);
     let mut attempts = 0;
-    while !covered.iter().all(|c| *c) {
+    while landed.contains(&0) {
         attempts += 1;
-        assert!(
-            attempts <= 20 * PARTITIONS as usize,
-            "creates of {process} through node {via} never covered every partition \
-             ({covered:?})\n{}",
-            tail(&c.all_logs())
-        );
+        if attempts > 20 * PARTITIONS as usize {
+            panic!(
+                "creates of {process} through node {via} never covered every partition \
+                 (creates landed per partition: {landed:?}; refused attempts: {refused:?})\n\
+                 {}\n{}",
+                placement_diagnostics(c),
+                tail(&c.all_logs())
+            );
+        }
         let mut key = None;
         wait_for(
             &format!("a committed create of {process} through node {via}"),
@@ -1453,16 +1636,43 @@ fn create_on_every_partition(c: &Cluster, via: usize, process: &str) -> Vec<Stri
                     key = v["processInstanceKey"].as_str().map(str::to_string);
                     key.is_some()
                 }
-                _ => false,
+                other => {
+                    // Keep the first few refusals verbatim: a create that never
+                    // reaches a partition is either refused here or rerouted.
+                    if refused.len() < 8 {
+                        refused.push(format!("{other:?}"));
+                    }
+                    false
+                }
             },
             c,
         );
         let key = key.unwrap();
         let p = nanobpmn_engine_core::partition_of(key.parse::<u64>().unwrap());
-        covered[p as usize] = true;
+        landed[p as usize] += 1;
         keys.push(key);
     }
     keys
+}
+
+/// Every member's view of create placement, for a coverage failure: who leads
+/// each partition (`/debug/raft`) and the gossiped peer create-load that
+/// weighted placement reads (`/debug/peers`). A partition that creates never
+/// reach is either led somewhere the ingress does not forward to, or its leader
+/// is weighted out (gossiped as shedding) or unreachable from the ingress
+/// (#3592). Unreachable members are reported as such.
+fn placement_diagnostics(c: &Cluster) -> String {
+    let mut out = String::from("placement diagnostics (#3592):");
+    for id in 0..NODES {
+        for path in ["/debug/raft", "/debug/peers"] {
+            let answer = match request(c.port(id), "GET", path, None) {
+                Some((code, body)) => format!("{code} {body}"),
+                None => "no answer".to_string(),
+            };
+            out.push_str(&format!("\n  node {id} {path}: {answer}"));
+        }
+    }
+    out
 }
 
 /// #2284: deployments delivered through every partition's own Raft log stay
@@ -1995,6 +2205,638 @@ fn start_dispatch_latch_survives_a_real_rolling_upgrade() {
     assert_starts_exactly_once(&mut c, published);
 }
 
+/// Process id of the ad-hoc script-tool probe (#3177).
+const SCRIPT_TOOLS_PROCESS: &str = "upg_script_tools";
+/// Job type of the probe's AI Agent container (the agent job).
+const SCRIPT_TOOLS_AGENT: &str = "upg-script-tools-agent";
+/// Job type of the probe's `Hold` tool step, which keeps a seeded script-tool
+/// path (and its scope) live across snapshot recovery.
+const SCRIPT_TOOLS_HOLD: &str = "upg-script-tools-hold";
+
+/// An AI Agent ad-hoc container (agent job type [`SCRIPT_TOOLS_AGENT`]) with
+/// one inline-FEEL script-task tool `Script` (#2906) chained to a service
+/// task `Hold` (job type [`SCRIPT_TOOLS_HOLD`]), with DI. Its instances park
+/// on the agent job; a turn that activates `Script` with a
+/// `toolCall {id, a, b}` evaluates `3 * (a + b)` into the path's scope, then
+/// parks on `Hold` with that seeded path scope live; completing `Hold` ends
+/// the path and collects `{id, content}` into `toolCallResults`.
+fn script_tools_bpmn() -> String {
+    let id = SCRIPT_TOOLS_PROCESS;
+    let agent = SCRIPT_TOOLS_AGENT;
+    let hold = SCRIPT_TOOLS_HOLD;
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" id="defs-{id}" targetNamespace="http://bpmn.io/schema/bpmn">
+  <bpmn:process id="{id}" isExecutable="true">
+    <bpmn:startEvent id="start"><bpmn:outgoing>f1</bpmn:outgoing></bpmn:startEvent>
+    <bpmn:adHocSubProcess id="AI_Agent">
+      <bpmn:extensionElements>
+        <zeebe:taskDefinition type="{agent}" />
+        <zeebe:adHoc outputCollection="toolCallResults" outputElement="={{id: toolCall.id, content: toolCallResult}}" />
+      </bpmn:extensionElements>
+      <bpmn:incoming>f1</bpmn:incoming>
+      <bpmn:outgoing>f2</bpmn:outgoing>
+      <bpmn:scriptTask id="Script">
+        <bpmn:extensionElements>
+          <zeebe:script expression="=3 * (inputA + inputB)" resultVariable="toolCallResult" />
+          <zeebe:ioMapping>
+            <zeebe:input source="=toolCall.a" target="inputA" />
+            <zeebe:input source="=toolCall.b" target="inputB" />
+          </zeebe:ioMapping>
+        </bpmn:extensionElements>
+        <bpmn:outgoing>s1</bpmn:outgoing>
+      </bpmn:scriptTask>
+      <bpmn:serviceTask id="Hold">
+        <bpmn:extensionElements><zeebe:taskDefinition type="{hold}" /></bpmn:extensionElements>
+        <bpmn:incoming>s1</bpmn:incoming>
+      </bpmn:serviceTask>
+      <bpmn:sequenceFlow id="s1" sourceRef="Script" targetRef="Hold" />
+    </bpmn:adHocSubProcess>
+    <bpmn:endEvent id="end"><bpmn:incoming>f2</bpmn:incoming></bpmn:endEvent>
+    <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="AI_Agent" />
+    <bpmn:sequenceFlow id="f2" sourceRef="AI_Agent" targetRef="end" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="d-{id}">
+    <bpmndi:BPMNPlane id="pl-{id}" bpmnElement="{id}">
+      <bpmndi:BPMNShape id="start_di" bpmnElement="start"><dc:Bounds x="100" y="182" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="AI_Agent_di" bpmnElement="AI_Agent" isExpanded="true"><dc:Bounds x="200" y="100" width="300" height="200" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Script_di" bpmnElement="Script"><dc:Bounds x="230" y="160" width="100" height="80" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Hold_di" bpmnElement="Hold"><dc:Bounds x="370" y="160" width="100" height="80" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="s1_di" bpmnElement="s1"><di:waypoint x="330" y="200" /><di:waypoint x="370" y="200" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNShape id="end_di" bpmnElement="end"><dc:Bounds x="570" y="182" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="f1_di" bpmnElement="f1"><di:waypoint x="136" y="200" /><di:waypoint x="200" y="200" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f2_di" bpmnElement="f2"><di:waypoint x="500" y="200" /><di:waypoint x="570" y="200" /></bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>"#
+    )
+}
+
+/// Activates up to 32 agent jobs of the script-tool probe through `via`
+/// (short lease, so an unanswered job is re-activatable later). Returns
+/// `(jobKey, toolCallResults)` per job; empty on a transient error.
+fn activate_agent_jobs(c: &Cluster, via: usize) -> Vec<(String, serde_json::Value)> {
+    activate_jobs(c, via, SCRIPT_TOOLS_AGENT, "toolCallResults")
+}
+
+/// Activates up to 32 `job_type` jobs through `via` (short lease, so an
+/// unanswered job is re-activatable later). Returns `(jobKey, variables[var])`
+/// per job; empty on a transient error.
+fn activate_jobs(
+    c: &Cluster,
+    via: usize,
+    job_type: &str,
+    var: &str,
+) -> Vec<(String, serde_json::Value)> {
+    let body = format!(
+        r#"{{"type":"{job_type}","worker":"upgrade-harness","timeout":3000,"maxJobsToActivate":32}}"#
+    );
+    let Some((200, resp)) = request(c.port(via), "POST", "/v2/jobs/activation", Some(&body)) else {
+        return Vec::new();
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&resp) else {
+        return Vec::new();
+    };
+    v["jobs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|j| {
+            let key = match &j["jobKey"] {
+                serde_json::Value::String(k) => k.clone(),
+                serde_json::Value::Number(n) => n.to_string(),
+                _ => return None,
+            };
+            Some((key, j["variables"][var].clone()))
+        })
+        .collect()
+}
+
+/// Whether `results` (an agent job's `toolCallResults`) holds the script
+/// tool's evaluated output for `toolCall {id: "call-1", a: 3, b: 5}`.
+fn holds_script_result(results: &serde_json::Value) -> bool {
+    results.as_array().is_some_and(|rs| {
+        rs.iter()
+            .any(|r| r["id"] == "call-1" && r["content"].as_f64() == Some(24.0))
+    })
+}
+
+/// Starts one agent turn on each of `n` parked script-tool probe instances:
+/// every first-turn agent job (empty `toolCallResults`) is completed with an
+/// ad-hoc result activating the script tool `Script`; then waits until `n`
+/// distinct `Hold` jobs are activatable carrying the script's evaluated
+/// `toolCallResult`. Proves a script tool evaluates inline on the cluster and
+/// leaves each seeded tool path live (parked on `Hold`) for the snapshot.
+///
+/// Termination keys only on the observed `Hold` jobs, never on a successful
+/// completion response: a completion that commits but whose response is lost
+/// still produces its `Hold` job.
+fn start_script_tool_turns(c: &Cluster, n: usize) {
+    let complete = r#"{"result":{"type":"adHocSubProcess","activateElements":[{"elementId":"Script","variables":{"toolCall":{"id":"call-1","a":3,"b":5},"toolCallResult":""}}]}}"#;
+    let mut held = std::collections::BTreeSet::new();
+    let mut via = 0;
+    wait_for(
+        &format!("{n} script-tool paths to evaluate and park on Hold"),
+        Duration::from_secs(180),
+        || {
+            for (key, results) in activate_agent_jobs(c, via) {
+                if results.as_array().is_some_and(Vec::is_empty) {
+                    let path = format!("/v2/jobs/{key}/completion");
+                    let _ = request(c.port(via), "POST", &path, Some(complete));
+                }
+            }
+            for (key, result) in activate_jobs(c, via, SCRIPT_TOOLS_HOLD, "toolCallResult") {
+                if result.as_f64() == Some(24.0) {
+                    held.insert(key);
+                }
+            }
+            via = (via + 1) % NODES;
+            held.len() >= n
+        },
+        c,
+    );
+}
+
+/// After recovery: completes every parked `Hold` job (whose `toolCallResult`
+/// must still be the script's output, i.e. the seeded path scope survived),
+/// then waits until `n` re-emitted agent jobs carry the collected result,
+/// which the container's `outputElement` reads from that recovered path
+/// scope. Termination keys on the evaluated agent jobs only, so a lost
+/// completion response cannot wedge the wait.
+fn finish_held_script_tools(c: &Cluster, n: usize, phase: &str) {
+    let mut evaluated = std::collections::BTreeSet::new();
+    let mut via = 0;
+    wait_for(
+        &format!("{n} held script-tool paths to finish {phase}"),
+        Duration::from_secs(180),
+        || {
+            for (key, result) in activate_jobs(c, via, SCRIPT_TOOLS_HOLD, "toolCallResult") {
+                assert_eq!(
+                    result.as_f64(),
+                    Some(24.0),
+                    "a held script-tool path lost its scope {phase} (job {key})\n{}",
+                    tail(&c.all_logs())
+                );
+                let path = format!("/v2/jobs/{key}/completion");
+                let _ = request(c.port(via), "POST", &path, Some("{}"));
+            }
+            for (key, results) in activate_agent_jobs(c, via) {
+                if holds_script_result(&results) {
+                    evaluated.insert(key);
+                }
+            }
+            via = (via + 1) % NODES;
+            evaluated.len() >= n
+        },
+        c,
+    );
+}
+
+/// #3177: ad-hoc script tools (#2906, `adhoc-script-tools-v1`) on a real
+/// 3-node, RF=3 mixed-binary cluster, rolled from a build that predates the
+/// capability onto HEAD:
+///
+/// 1. **fencing** — while any member runs the old binary, a deployment
+///    carrying a script-task ad-hoc tool is refused (it would wedge the old
+///    member's apply) and nothing diverges;
+/// 2. **replay across the upgrade** — once every member runs HEAD the
+///    deployment is accepted, the leader marks entries `adhoc_script_tools`,
+///    a script tool evaluates inline on every partition and its path parks
+///    on `Hold` with the result in its seeded scope, and the raw Raft logs
+///    order every
+///    pre-upgrade entry before the first marked one;
+/// 3. **snapshot recovery** — every member in turn is restarted from a forced
+///    journal snapshot plus a tail, holding the live seeded tool paths, and
+///    rejoins with its log matching the leader prefix and fresh digest claims
+///    on every partition; the held paths then finish from their recovered
+///    scope and the result reaches the agent's `toolCallResults`;
+/// 4. **rollback refusal** — the old binary on post-upgrade data exits
+///    instead of applying it, and an old replacement member is refused at the
+///    join handshake.
+#[test]
+#[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
+fn adhoc_script_tools_survive_a_real_rolling_upgrade() {
+    if feature() != "adhoc-script-tools-v1" {
+        eprintln!(
+            "[upgrade] skipped: NANO_UPGRADE_FEATURE={} (this scenario needs an old build \
+             lacking adhoc-script-tools-v1)",
+            feature()
+        );
+        return;
+    }
+    assert_old_binary_predates_feature();
+    let mut c = Cluster::new("script-tools");
+    for id in 0..NODES {
+        c.start(id, Bin::Old);
+    }
+    for id in 0..NODES {
+        wait_ready(&c, id);
+    }
+    wait_all_partitions_led(&c);
+    deploy_demo(&c, 0);
+    let mut keys = create_instances(&c, 0, 6);
+    assert_visible_everywhere(&mut c, &keys);
+
+    // ---- Phase 1: rolling upgrade; a script-tool deployment is fenced while
+    // an old member remains.
+    let mut barrier = vec![0u64; PARTITIONS as usize];
+    for id in 0..NODES {
+        if id + 1 == NODES {
+            drive_until_covered(
+                &mut c,
+                &mut keys,
+                "the pre-upgrade workload",
+                |d, p, applied| raft_items(d, p).iter().any(|i| i.index <= applied),
+            );
+        }
+        kill_and_await_reelection(&mut c, id);
+        if id + 1 == NODES {
+            for (p, b) in barrier.iter_mut().enumerate() {
+                *b = c
+                    .members
+                    .iter()
+                    .flat_map(|m| raft_items(&m.data, p as u64))
+                    .map(|i| i.index)
+                    .max()
+                    .unwrap_or_default();
+            }
+        }
+        c.start(id, Bin::New);
+        wait_ready(&c, id);
+        keys.extend(create_instances(&c, id, 2));
+        assert_visible_everywhere(&mut c, &keys);
+        let old_left = (0..NODES)
+            .filter(|&j| c.members[j].child.as_ref().map(|x| x.1) == Some(Bin::Old))
+            .count();
+        // Probe once exactly one old member remains: crashing that sole old
+        // member (if it leads partition 0) leaves only upgraded voters, so the
+        // re-election is guaranteed to land on an upgraded member. With two
+        // old members left, crashing the old leader can elect the other one.
+        if old_left == 1 {
+            // The capability fence runs where partition 0 accepts writes: a
+            // deployment through an upgraded member is forwarded to the
+            // partition-0 leader, and an old leader would parse (and journal)
+            // the script as a plain service-task tool instead of fencing it.
+            // Pin the probe to an upgraded partition-0 leader.
+            ensure_partition0_led_by_new(&mut c);
+            // A definite answer from the upgraded member: the script-tool
+            // deployment must be refused, naming the capability. The fence
+            // answers 503 (DEPLOY_MODEL_CAPABILITY_UNAVAILABLE), so a 5xx that
+            // names the capability is definite; other 5xx are retried.
+            let mut answer = None;
+            wait_for(
+                &format!("a definite answer to a mixed-cluster script-tool deploy via node {id}"),
+                Duration::from_secs(90),
+                || {
+                    answer = deploy_attempt(&c, id, "script-tools.bpmn", &script_tools_bpmn())
+                        .filter(|(status, raw)| {
+                            *status < 500 || raw.contains("adhoc-script-tools-v1")
+                        });
+                    answer.is_some()
+                },
+                &c,
+            );
+            let (status, raw) = answer.expect("answered");
+            assert_ne!(
+                status, 200,
+                "a script-tool deployment was accepted while an old member is present\n{raw}"
+            );
+            assert!(
+                raw.contains("adhoc-script-tools-v1"),
+                "the mixed-cluster refusal does not name adhoc-script-tools-v1 ({status})\n{raw}"
+            );
+            assert_eq!(
+                c.latch_refusals(),
+                0,
+                "latch recorded while an old member is present\n{}",
+                tail(&c.all_logs())
+            );
+            assert!(
+                !c.members
+                    .iter()
+                    .any(|m| journal_mentions(&m.data, SCRIPT_TOOLS_PROCESS)),
+                "a refused script-tool deployment reached a journal\n{}",
+                tail(&c.all_logs())
+            );
+        }
+        c.assert_no_divergence(&format!("after upgrading node {id}"));
+    }
+
+    // ---- Phase 2: fully upgraded. The deployment is accepted (retried until
+    // the leaders see every member advertise the capability), and a script
+    // tool evaluates on every partition.
+    deploy_resource(&c, 0, "script-tools.bpmn", &script_tools_bpmn());
+    let probes = create_on_every_partition(&c, 1, SCRIPT_TOOLS_PROCESS);
+    keys.extend(probes.iter().cloned());
+    assert_visible_everywhere(&mut c, &keys);
+    start_script_tool_turns(&c, probes.len());
+    drive_until_covered(
+        &mut c,
+        &mut keys,
+        "the post-upgrade workload",
+        |d, p, applied| {
+            raft_items(d, p)
+                .iter()
+                .any(|i| i.stamped && i.index <= applied)
+        },
+    );
+    c.assert_no_divergence("after the script-tool turns");
+
+    // ---- Phase 3: snapshot recovery of every member, with script-tool
+    // scope state in the snapshot.
+    for id in 0..NODES {
+        let checkpoint = force_journal_snapshot(&c, id);
+        let applied_at_checkpoint = raft_status(&c, id).expect("node answers /debug/raft");
+        grow_tail_past_checkpoint(&c, id, &checkpoint, &applied_at_checkpoint, &mut keys);
+        let before = log_heads(&c);
+        kill_and_await_reelection(&mut c, id);
+        c.start(id, Bin::New);
+        wait_ready(&c, id);
+        assert_recovered_from_checkpoint(&c, id, &checkpoint);
+        keys.extend(create_instances(&c, (id + 1) % NODES, PARTITIONS as usize));
+        assert_restarted_matches_prefix(&c, id);
+        // Every partition and member holds a fresh, locally applied digest
+        // claim, so the no-divergence check below compares restored state.
+        assert_fresh_digest_claims(&c, &before, id, &mut keys);
+        assert_visible_everywhere(&mut c, &keys);
+        c.assert_no_divergence(&format!("after snapshot recovery of node {id}"));
+    }
+    finish_held_script_tools(&c, probes.len(), "after every member's snapshot recovery");
+
+    // ---- Phase 4: rollback refusal.
+    c.kill(2);
+    c.start(2, Bin::Old);
+    await_rollback_refusal(&mut c, 2, "post-upgrade script-tool data");
+    assert_latch_ordering(&c, &barrier);
+    std::fs::remove_dir_all(&c.members[2].data).unwrap();
+    let before = c.latch_refusals();
+    c.start(2, Bin::Old);
+    wait_for(
+        "the upgraded members to refuse an old replacement member",
+        Duration::from_secs(60),
+        || c.latch_refusals() > before,
+        &c,
+    );
+    keys.extend(create_instances(&c, 0, 2));
+    c.kill(2);
+    c.assert_no_divergence("after the rollback attempts");
+}
+
+/// Old binary of the #3954 enforcement scenario: the newest release that has
+/// the replicated enforcement policy (`authz-enforcement-policy-v3`) but no
+/// operator setting to turn it on (#4083). Selected by
+/// `NANO_UPGRADE_FEATURE=engine-authorization-enforcement` with the release
+/// pinned in `.github/workflows/upgrade-harness-nightly.yml`, since the
+/// setting is not a cluster capability `scripts/upgrade-harness.sh old-ref`
+/// can derive a release from.
+const ENFORCEMENT_FEATURE: &str = "engine-authorization-enforcement";
+/// The setting's environment variable (`server/src/engine_enforcement.rs`).
+const ENFORCEMENT_ENV: &str = "NANOBPMN_ENGINE_AUTHORIZATION_ENFORCEMENT";
+/// A process the harness's caller is never granted to start: creating one is
+/// the unauthorized write.
+const ENFORCEMENT_PROBE: &str = "upg_enforcement_probe";
+
+/// One JSON `POST` through `via`; `None` when the member did not answer.
+fn post(c: &Cluster, via: usize, path: &str, body: &str) -> Option<(u16, String)> {
+    request(c.port(via), "POST", path, Some(body))
+}
+
+/// Grants the harness's caller (the gateway's built-in `loopback` principal,
+/// an engine `CLIENT`) `permissions` on `resource_type`/`resource_id`,
+/// retrying until the grant commits.
+fn grant_loopback(c: &Cluster, via: usize, resource_type: &str, resource_id: &str, perms: &[&str]) {
+    let body = serde_json::json!({
+        "ownerId": "loopback",
+        "ownerType": "CLIENT",
+        "resourceType": resource_type,
+        "resourceId": resource_id,
+        "permissionTypes": perms,
+    })
+    .to_string();
+    wait_for(
+        &format!("a {resource_type} grant to loopback through node {via}"),
+        Duration::from_secs(60),
+        || post(c, via, "/v2/authorizations", &body).is_some_and(|(s, _)| (200..300).contains(&s)),
+        c,
+    );
+}
+
+/// A definite answer to creating an instance of `process` through `via`: the
+/// status once it is not a transient 5xx / no answer.
+fn create_answer(c: &Cluster, via: usize, process: &str) -> (u16, String) {
+    let body = format!(r#"{{"processDefinitionId":"{process}"}}"#);
+    let mut answer = None;
+    wait_for(
+        &format!("a definite answer to creating {process} via node {via}"),
+        Duration::from_secs(90),
+        || {
+            answer = post(c, via, "/v2/process-instances", &body).filter(|(s, _)| *s < 500);
+            answer.is_some()
+        },
+        c,
+    );
+    answer.expect("answered")
+}
+
+/// An authorization write by the administrator (the `loopback` client holds
+/// every `AUTHORIZATION` permission on `*`) through `via`: its definite status.
+fn admin_write_answer(c: &Cluster, via: usize, n: usize) -> (u16, String) {
+    let body = serde_json::json!({
+        "ownerId": format!("upg-granted-{n}"),
+        "ownerType": "USER",
+        "resourceType": "MESSAGE",
+        "resourceId": "*",
+        "permissionTypes": ["CREATE"],
+    })
+    .to_string();
+    let mut answer = None;
+    wait_for(
+        &format!("a definite answer to an administrator write via node {via}"),
+        Duration::from_secs(90),
+        || {
+            answer = post(c, via, "/v2/authorizations", &body).filter(|(s, _)| *s < 500);
+            answer.is_some()
+        },
+        c,
+    );
+    answer.expect("answered")
+}
+
+/// Engine enforcement holds through every running member: the administrator's
+/// write and a granted create commit, an ungranted create is refused with 403.
+fn assert_enforcing_everywhere(c: &mut Cluster, phase: &str, writes: &mut usize) {
+    for id in 0..NODES {
+        if !c.running(id) {
+            continue;
+        }
+        *writes += 1;
+        let (status, body) = admin_write_answer(c, id, *writes);
+        assert!(
+            (200..300).contains(&status),
+            "{phase}: an authorized write via node {id} was refused ({status})\n{body}"
+        );
+        let (status, body) = create_answer(c, id, "demo");
+        assert_eq!(
+            status, 200,
+            "{phase}: a granted create via node {id} was refused\n{body}"
+        );
+        let (status, body) = create_answer(c, id, ENFORCEMENT_PROBE);
+        assert_eq!(
+            status, 403,
+            "{phase}: an ungranted create via node {id} was not rejected\n{body}"
+        );
+    }
+}
+
+/// #3954 case 1: the opt-in engine enforcement setting (#4083) on a rolling
+/// upgrade from a release that predates it.
+///
+/// 0. **old cluster** — every member runs the old release (enforcement off);
+///    the harness's caller is made administrator (every `AUTHORIZATION`
+///    permission on `*`) and granted to start `demo` instances and read them,
+///    and an ungranted create still commits (nothing is enforced yet);
+/// 1. **rolling upgrade** — each member restarts on HEAD with the setting on.
+///    While an old member remains, the granted workload keeps committing
+///    through every member and no replica diverges, whether or not the
+///    partition-0 reconcile has already turned the policy on;
+/// 2. **fully upgraded** — the policy is on: through every member an
+///    authorized write commits and an unauthorized one is rejected with 403;
+/// 3. **rollback refusal** — a member restarted on the old release refuses
+///    the enforcing data (it carries a committed cluster version the old
+///    release does not support), so a rollback cannot serve the partitions
+///    without the policy; the member then rejoins on HEAD and enforces.
+///
+/// Case 2 of #3954 (an enforcing cluster rolled from an old release that
+/// itself enforces) needs a release that ships the setting.
+#[test]
+#[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
+fn engine_enforcement_turns_on_across_a_real_rolling_upgrade() {
+    if feature() != ENFORCEMENT_FEATURE {
+        eprintln!(
+            "[upgrade] skipped: NANO_UPGRADE_FEATURE={} (this scenario needs \
+             NANO_UPGRADE_FEATURE={ENFORCEMENT_FEATURE})",
+            feature()
+        );
+        return;
+    }
+    let old = std::fs::read(Bin::Old.path()).expect("read the old binary");
+    assert!(
+        !binary_carries_feature(&old, ENFORCEMENT_ENV),
+        "harness precondition: the old binary already ships the {ENFORCEMENT_ENV} setting"
+    );
+    assert!(
+        binary_carries_feature(&old, "authz-enforcement-policy-v3"),
+        "harness precondition: the old binary predates the replicated enforcement policy \
+         (authz-enforcement-policy-v3); this scenario covers the release after it"
+    );
+    let mut c = Cluster::new("engine-enforcement");
+    c.env.push((ENFORCEMENT_ENV, "true"));
+    for id in 0..NODES {
+        c.start(id, Bin::Old);
+    }
+    for id in 0..NODES {
+        wait_ready(&c, id);
+    }
+    wait_all_partitions_led(&c);
+
+    // ---- Phase 0: the administrator and the grants exist before the setting.
+    deploy_demo(&c, 0);
+    deploy_resource(
+        &c,
+        0,
+        "enforcement-probe.bpmn",
+        &parked_bpmn(ENFORCEMENT_PROBE),
+    );
+    grant_loopback(
+        &c,
+        0,
+        "AUTHORIZATION",
+        "*",
+        &["CREATE", "READ", "UPDATE", "DELETE"],
+    );
+    grant_loopback(
+        &c,
+        0,
+        "PROCESS_DEFINITION",
+        "demo",
+        &["CREATE_PROCESS_INSTANCE"],
+    );
+    grant_loopback(
+        &c,
+        0,
+        "PROCESS_DEFINITION",
+        "*",
+        &["READ_PROCESS_DEFINITION", "READ_PROCESS_INSTANCE"],
+    );
+    let (status, body) = create_answer(&c, 1, ENFORCEMENT_PROBE);
+    assert_eq!(
+        status, 200,
+        "an ungranted create was refused before enforcement was turned on\n{body}"
+    );
+    let mut keys = create_instances(&c, 0, 6);
+    assert_visible_everywhere(&mut c, &keys);
+
+    // ---- Phase 1: rolling upgrade onto HEAD with the setting on.
+    for id in 0..NODES {
+        kill_and_await_reelection(&mut c, id);
+        c.start(id, Bin::New);
+        wait_ready(&c, id);
+        for via in 0..NODES {
+            keys.extend(create_instances(&c, via, 1));
+        }
+        assert_visible_everywhere(&mut c, &keys);
+        c.assert_no_divergence(&format!("after upgrading node {id}"));
+    }
+
+    // ---- Phase 2: fully upgraded; the reconcile has turned the policy on.
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let last = post(
+            &c,
+            0,
+            "/v2/process-instances",
+            &format!(r#"{{"processDefinitionId":"{ENFORCEMENT_PROBE}"}}"#),
+        );
+        if last.as_ref().is_some_and(|(s, _)| *s == 403) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "engine enforcement never rejected an ungranted create; last answer {last:?}\n{}",
+            tail(&c.all_logs())
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    let mut writes = 0;
+    assert_enforcing_everywhere(&mut c, "after the rolling upgrade", &mut writes);
+    assert_visible_everywhere(&mut c, &keys);
+    c.assert_no_divergence("after enforcement turned on");
+
+    // ---- Phase 3: rollback refusal. The old release cannot host the
+    // enforcing data; the member rejoins on HEAD and enforces. First wait
+    // for node 2 to apply every partition up to its leader, so the fencing
+    // entries are local before it is stopped (a quorum ack alone does not
+    // guarantee that).
+    //
+    // This does not isolate the enforcement-policy downgrade fence: every
+    // release that can start this test also refuses newer version stamps
+    // (e.g. `scope_teardown_stages`), so the refusal may come from an
+    // unrelated stamp. The fence-specific rollback check is case 2 of
+    // https://github.com/nanobpm/nano-bpm/issues/3954; the fence and its
+    // stamp are pinned at unit level in `nano-server-raft`.
+    assert_restarted_matches_prefix(&c, 2);
+    c.kill(2);
+    c.start(2, Bin::Old);
+    await_rollback_refusal(&mut c, 2, "enforcing post-upgrade data");
+    c.start(2, Bin::New);
+    wait_ready(&c, 2);
+    wait_all_partitions_led(&c);
+    keys.extend(create_instances(&c, 2, 2));
+    assert_visible_everywhere(&mut c, &keys);
+    assert_enforcing_everywhere(&mut c, "after node 2 rejoined on HEAD", &mut writes);
+    c.assert_no_divergence("after the rollback attempt");
+}
+
 /// #2691 defect class: the latch precondition must recognise a binary that
 /// already ships the feature. HEAD ships every supported capability, so used
 /// as the "old" binary it must be rejected; a binary without the literal (a
@@ -2226,8 +3068,86 @@ fn mixed_snapshot_catch_up(
     wait_ready(c, third);
     wait_all_partitions_led(c);
     keys.extend(create_instances(c, lagger, 3));
-    assert_visible_everywhere(c, keys);
+    if lagger_bin == Bin::Old && !old_receiver_projects_installed_snapshot() {
+        // Releases before v0.22.0 never reseed their read model from a Raft
+        // snapshot installed at runtime (fixed by #3024, first released in
+        // v0.22.0), so such an old receiver answers 404 for instances that
+        // only its snapshot carries, whichever binary sent it. That is the
+        // old binary's own behaviour, not a cross-version defect: assert what
+        // the install must deliver on the receiver instead — its Raft state
+        // caught up with the sender and its engine state agrees with the
+        // replica digests — and the full read-model visibility everywhere else.
+        assert_receiver_caught_up(c, sender, lagger);
+        assert_visible_on(
+            c,
+            keys,
+            &(0..NODES).filter(|&id| id != lagger).collect::<Vec<_>>(),
+        );
+    } else {
+        assert_visible_everywhere(c, keys);
+    }
     c.assert_no_divergence("mixed snapshot catch-up");
+}
+
+/// First release whose receiver reseeds its read model from a Raft snapshot
+/// installed at runtime (#3024).
+const RUNTIME_SNAPSHOT_RESEED_RELEASE: (u64, u64, u64) = (0, 22, 0);
+
+/// Parses a release tag `vX.Y.Z` (an optional pre-release suffix ignored).
+fn parse_release_tag(tag: &str) -> Option<(u64, u64, u64)> {
+    let core = tag.trim().strip_prefix('v')?;
+    let core = core.split(['-', '+']).next()?;
+    let mut parts = core.split('.').map(|p| p.parse::<u64>().ok());
+    let v = (parts.next()??, parts.next()??, parts.next()??);
+    parts.next().is_none().then_some(v)
+}
+
+/// Whether an old receiver at `tag` projects an installed snapshot into its
+/// read model. Fails closed: an unknown or unparseable tag keeps the full
+/// visibility assertion.
+fn release_projects_installed_snapshot(tag: Option<&str>) -> bool {
+    tag.and_then(parse_release_tag)
+        .is_none_or(|v| v >= RUNTIME_SNAPSHOT_RESEED_RELEASE)
+}
+
+fn old_receiver_projects_installed_snapshot() -> bool {
+    release_projects_installed_snapshot(std::env::var("NANO_UPGRADE_OLD_TAG").ok().as_deref())
+}
+
+#[test]
+fn snapshot_reseed_rule_relaxes_only_releases_before_the_fix() {
+    assert!(!release_projects_installed_snapshot(Some("v0.21.0")));
+    assert!(!release_projects_installed_snapshot(Some("v0.20.3-rc.1")));
+    assert!(release_projects_installed_snapshot(Some("v0.22.0")));
+    assert!(release_projects_installed_snapshot(Some("v0.27.0")));
+    assert!(release_projects_installed_snapshot(Some("v1.0.0")));
+    // Fail closed: no tag, or one that does not parse, keeps the full check.
+    assert!(release_projects_installed_snapshot(None));
+    assert!(release_projects_installed_snapshot(Some("main")));
+    assert!(release_projects_installed_snapshot(Some("v0.21")));
+    assert!(release_projects_installed_snapshot(Some("v0.21.0.1")));
+}
+
+/// The receiver's Raft state caught up with the sender's on every partition:
+/// same leader, and applied at least as far as the sender had applied when
+/// checked. Engine-state agreement is checked by the replica digests
+/// (`assert_no_divergence`).
+fn assert_receiver_caught_up(c: &Cluster, sender: usize, lagger: usize) {
+    let target = raft_status(c, sender).expect("sender answers /debug/raft");
+    wait_for(
+        &format!("node {lagger} to apply up to node {sender} on every partition"),
+        Duration::from_secs(120),
+        || {
+            raft_status(c, lagger).is_some_and(|s| {
+                s.iter()
+                    .zip(&target)
+                    .all(|(&(leader, applied), &(t_leader, t_applied))| {
+                        leader >= 0 && leader == t_leader && applied >= t_applied
+                    })
+            })
+        },
+        c,
+    );
 }
 
 /// #3675: the app-side `full_snapshot` sender (openraft 0.10, #3400) and the
@@ -2263,5 +3183,33 @@ fn snapshot_install_crosses_a_real_mixed_binary_cluster() {
     // Old sender -> new receiver.
     mixed_snapshot_catch_up(&mut c, &mut keys, 1, 2, Bin::New);
     // New sender -> old receiver.
+    mixed_snapshot_catch_up(&mut c, &mut keys, 0, 2, Bin::Old);
+}
+
+/// Control for the new -> old leg above: the same catch-up into an empty OLD
+/// receiver, with only old binaries in the cluster. Whatever the old receiver
+/// does with an installed snapshot here is the old release's own behaviour, so
+/// the relaxed receiver assertion for releases before v0.22.0 must hold (and
+/// the full one for later releases) without any new binary involved.
+#[test]
+#[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
+fn snapshot_install_between_old_binaries_control() {
+    let mut c = Cluster::new("snapshot-all-old");
+    c.extra_env = vec![
+        ("NANOBPMN_RAFT_MAX_RPC_BYTES", "65536".into()),
+        ("NANOBPMN_RAFT_SNAPSHOT_LOGS", "8".into()),
+        ("NANOBPMN_RAFT_SNAPSHOT_JITTER_PCT", "0".into()),
+        ("NANOBPMN_RAFT_KEEP_LOGS", "0".into()),
+    ];
+    for id in 0..NODES {
+        c.start(id, Bin::Old);
+    }
+    for id in 0..NODES {
+        wait_ready(&c, id);
+    }
+    wait_all_partitions_led(&c);
+    deploy_demo(&c, 0);
+    let mut keys = create_instances(&c, 0, 6);
+    assert_visible_everywhere(&mut c, &keys);
     mixed_snapshot_catch_up(&mut c, &mut keys, 0, 2, Bin::Old);
 }

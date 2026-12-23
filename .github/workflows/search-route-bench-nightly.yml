@@ -1,0 +1,51 @@
+# nwf-scale search-route benchmark (epic #3641, ADR 0073).
+#
+# Builds the deterministic nwf-scale read-model fixture (~1.5M element
+# instances, ~600k jobs with few open, ~20k agent instances of ~25 KB) and runs
+# every registered search route (server/benches/search_routes/) against its
+# latency budget, then the concurrent-load check (other routes stay in budget
+# while the heaviest search runs). Routes still marked `expected_over_budget`
+# are reported, not failed. All logic is in server/benches/search_route_bench.rs;
+# reproduce locally with `make bench-search-routes`.
+#
+# NOT a required gate (not in branch protection / .mergify.yml). No retries.
+# Bounded: a fixed iteration count and NANOBPMN_BENCH_DEADLINE_S.
+
+name: Search-route benchmark (nwf scale, nightly)
+
+on:
+  schedule:
+    - cron: '41 3 * * *'
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: search-route-bench
+  cancel-in-progress: true
+
+jobs:
+  bench:
+    name: search-route-bench (nwf scale)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build tools
+        uses: ./.github/actions/build-tools
+        with:
+          mold: 'true'
+      - name: REST codegen (Java + uv)
+        uses: ./.github/actions/rest-codegen
+      - name: Restore the cached openapi-generator JAR (#1684)
+        uses: ./.github/actions/openapi-generator-cache
+      - name: Generate codegen and stub the console
+        run: |
+          make generate
+          mkdir -p console/dist
+          [ -f console/dist/index.html ] || echo stub > console/dist/index.html
+      - name: Run the benchmark
+        env:
+          NANOBPMN_BENCH_DEADLINE_S: '2400'
+        run: make bench-search-routes

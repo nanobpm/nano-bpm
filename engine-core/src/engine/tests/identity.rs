@@ -1745,6 +1745,92 @@ mod enforcement_policy {
         .expect("an install is never rejected");
     }
 
+    fn guarded(policy: AuthorizationPolicy, claims: &[&str]) -> IdentityCommand {
+        IdentityCommand::SetEnforcementPolicyGuarded {
+            policy,
+            forwarded_claims: claims.iter().map(|c| c.to_string()).collect(),
+        }
+    }
+
+    /// Grants `owner` every permission on authorizations: an administrator.
+    fn grant_admin(engine: &mut Engine, owner_type: OwnerType, owner: &str) -> Key {
+        auth_key(&ok(
+            engine,
+            IdentityCommand::CreateAuthorization(spec(
+                owner_type,
+                owner,
+                R::Authorization,
+                ResourceMatcher::Any,
+                R::Authorization.supported(),
+            )),
+        ))
+    }
+
+    /// #4091: the start-up reconciler checks for an administrator, then
+    /// submits the policy. The last administrator's grant is revoked in
+    /// between: the guarded command, deciding on the state it applies to,
+    /// is rejected and enforcement stays off.
+    #[test]
+    fn guarded_enable_rejected_when_the_last_administrator_is_revoked_in_between() {
+        let mut engine = Engine::new();
+        let key = grant_admin(&mut engine, OwnerType::User, "admin");
+        // The check the reconciler makes before submitting.
+        assert!(crate::identity::admin_access::has_reachable_administrator(
+            &engine.state().identity,
+            |_| false
+        ));
+        // A concurrent revocation lands first.
+        ok(
+            &mut engine,
+            IdentityCommand::DeleteAuthorization {
+                authorization_key: key,
+            },
+        );
+        assert_rejected(
+            &mut engine,
+            guarded(AUTHZ, &[]),
+            ProblemKind::InvalidState,
+            "no principal could administer authorizations",
+        );
+        assert!(engine.state().identity.enforcement.is_off());
+        // The unguarded form keeps its existing behaviour.
+        ok(&mut engine, set(AUTHZ));
+        assert_eq!(engine.state().identity.enforcement, AUTHZ);
+    }
+
+    #[test]
+    fn guarded_enable_applies_with_an_administrator() {
+        let mut engine = Engine::new();
+        grant_admin(&mut engine, OwnerType::User, "admin");
+        let events = ok(&mut engine, guarded(AUTHZ, &[]));
+        assert_eq!(
+            records(&events),
+            vec![IdentityRecord::EnforcementPolicySet(AUTHZ)]
+        );
+        assert_eq!(engine.state().identity.enforcement, AUTHZ);
+        // Already enforcing: a repeat is a no-op even with no administrator
+        // left (the guard only refuses turning checks on).
+        assert!(ok(&mut engine, guarded(AUTHZ, &[])).is_empty());
+    }
+
+    /// A mapping-rule administrator counts only when the command names its
+    /// claim as forwarded; the tenant-only flag is not guarded.
+    #[test]
+    fn guarded_enable_counts_a_mapping_rule_only_with_its_claim_forwarded() {
+        let mut engine = Engine::new();
+        ok(&mut engine, rule("eng", "dept", "eng"));
+        grant_admin(&mut engine, OwnerType::MappingRule, "eng");
+        assert_rejected(
+            &mut engine,
+            guarded(AUTHZ, &["other"]),
+            ProblemKind::InvalidState,
+            "no principal could administer authorizations",
+        );
+        ok(&mut engine, guarded(TENANT, &[]));
+        ok(&mut engine, guarded(BOTH, &["dept"]));
+        assert_eq!(engine.state().identity.enforcement, BOTH);
+    }
+
     #[test]
     fn off_by_default() {
         let engine = Engine::new();
@@ -1779,24 +1865,39 @@ mod enforcement_policy {
         }
     }
 
-    /// #2827 review: the policy is a one-way snapshot fence. A state that
-    /// ever applied OR merely staged (uncommitted install unit) the policy
-    /// writes the current snapshot format, which a pre-#2827 reader refuses
-    /// instead of dropping `enforcement`; a policy-free state keeps the
-    /// earlier format, and the latch survives snapshot restore.
+    /// #2827 review / #3455 / #3597: the policy is a one-way snapshot fence
+    /// in two steps. A state that ever applied OR merely staged (uncommitted
+    /// install unit) the policy writes the pre-#3455 policy format (v8, still
+    /// read by a v0.24.1 voter during a rolling upgrade); once the downgrade
+    /// fence is recorded it writes v12, which every pre-#3455 reader (v0.21
+    /// through v0.24.1 read at most v10) refuses. A policy-free state keeps
+    /// an earlier format, and both latches survive snapshot restore.
     #[test]
     fn the_policy_fences_the_snapshot_format() {
+        use crate::{
+            PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION as FENCED,
+            PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION as UNFENCED,
+        };
         let fresh = Engine::new();
         assert!(!fresh.enforcement_policy_required());
-        assert!(fresh.state().snapshot_format_version() < crate::SNAPSHOT_FORMAT_VERSION);
+        assert!(fresh.state().snapshot_format_version() < UNFENCED);
+        // The newest format a release before #3455 reads.
+        const { assert!(crate::PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION < FENCED) };
 
         let mut applied = Engine::new();
         ok(&mut applied, set(AUTHZ));
         assert!(applied.enforcement_policy_required());
-        assert_eq!(
-            applied.state().snapshot_format_version(),
-            crate::PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION
+        // The policy command also stamps an identity revision (v9): still a
+        // format v0.24.1 reads.
+        let rolling = applied.state().snapshot_format_version();
+        assert!(
+            (UNFENCED..=crate::PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION).contains(&rolling),
+            "{rolling}"
         );
+        applied
+            .apply_command(Command::FenceEnforcementPolicy)
+            .expect("the fence is never rejected");
+        assert_eq!(applied.state().snapshot_format_version(), FENCED);
 
         let mut staged = Engine::new();
         staged
@@ -1814,19 +1915,104 @@ mod enforcement_policy {
             "not yet published"
         );
         assert!(staged.enforcement_policy_required());
-        assert_eq!(
-            staged.state().snapshot_format_version(),
-            crate::PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION
-        );
+        assert_eq!(staged.state().snapshot_format_version(), UNFENCED);
         #[cfg(feature = "serde")]
         {
             let restored = Engine::from_snapshot(staged.snapshot());
             assert!(restored.enforcement_policy_required());
-            assert_eq!(
-                restored.state().snapshot_format_version(),
-                crate::PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION
-            );
+            assert_eq!(restored.state().snapshot_format_version(), UNFENCED);
         }
+        let fence = staged
+            .apply_command(Command::FenceEnforcementPolicy)
+            .expect("the fence is never rejected");
+        assert_eq!(fence, vec![Event::EnforcementPolicyFenced { partition: 0 }]);
+        assert_eq!(staged.state().snapshot_format_version(), FENCED);
+        #[cfg(feature = "serde")]
+        {
+            let restored = Engine::from_snapshot(staged.snapshot());
+            assert!(restored.state().enforcement_policy_fenced);
+            assert_eq!(restored.state().snapshot_format_version(), FENCED);
+        }
+    }
+
+    /// #3597: the fence command is one-way and conditional. It records
+    /// nothing on a partition that does not depend on the policy (so a
+    /// cluster that never enforced stays downgradable), records the fence
+    /// exactly once on one that does, and journal replay restores it.
+    #[test]
+    fn the_fence_command_records_once_and_only_under_the_policy() {
+        let mut engine = Engine::new();
+        let none = engine
+            .apply_command(Command::FenceEnforcementPolicy)
+            .expect("the fence is never rejected");
+        assert!(none.is_empty(), "{none:?}");
+        assert!(!engine.state().enforcement_policy_fenced);
+
+        let mut journal = ok(&mut engine, set(AUTHZ));
+        assert!(
+            !engine.state().enforcement_policy_fenced,
+            "rolling: unfenced"
+        );
+        let fence = engine
+            .apply_command(Command::FenceEnforcementPolicy)
+            .expect("the fence is never rejected");
+        assert_eq!(fence, vec![Event::EnforcementPolicyFenced { partition: 0 }]);
+        assert!(engine.state().enforcement_policy_fenced);
+        journal.extend(fence);
+        let again = engine
+            .apply_command(Command::FenceEnforcementPolicy)
+            .expect("the fence is never rejected");
+        assert!(again.is_empty(), "one-way: {again:?}");
+        assert!(ok(&mut engine, set(BOTH))
+            .iter()
+            .all(|e| !matches!(e, Event::EnforcementPolicyFenced { .. })));
+
+        let mut replayed = crate::state::State::default();
+        for event in &journal {
+            crate::state::apply(&mut replayed, event);
+        }
+        assert!(replayed.enforcement_policy_fenced);
+    }
+
+    /// #3597: a single node (inline fence) journals the fence in the same
+    /// batch as the first policy record, so its journal never holds an
+    /// unfenced policy; a Raft replica (inline off) never fences on its own.
+    #[test]
+    fn the_inline_fence_rides_the_first_policy_batch() {
+        let mut raft = Engine::new();
+        let events = ok(&mut raft, set(AUTHZ));
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, Event::EnforcementPolicyFenced { .. })));
+
+        let mut single = Engine::new();
+        single.set_enforcement_policy_fence_inline(true);
+        let unrelated = single
+            .apply_command(Command::FenceEnforcementPolicy)
+            .expect("the fence is never rejected");
+        assert!(unrelated.is_empty(), "no policy, no fence: {unrelated:?}");
+        let events = ok(&mut single, set(AUTHZ));
+        let policy = events
+            .iter()
+            .position(Event::carries_enforcement_policy)
+            .expect("the policy record");
+        let fence = events
+            .iter()
+            .position(|e| matches!(e, Event::EnforcementPolicyFenced { .. }))
+            .expect("the fence rides the policy batch");
+        assert!(policy < fence, "{events:?}");
+        assert!(single.state().enforcement_policy_fenced);
+        assert!(ok(&mut single, set(BOTH))
+            .iter()
+            .all(|e| !matches!(e, Event::EnforcementPolicyFenced { .. })));
+
+        // An already-enforcing partition (upgraded from a build without the
+        // fence) is fenced by the next command once inline is on.
+        raft.set_enforcement_policy_fence_inline(true);
+        let next = raft
+            .apply_command(Command::FenceEnforcementPolicy)
+            .expect("the fence is never rejected");
+        assert_eq!(next, vec![Event::EnforcementPolicyFenced { partition: 0 }]);
     }
 
     #[test]
@@ -1912,6 +2098,12 @@ mod enforcement_policy {
             stamp_revisions: true,
         };
         assert!(set_cmd.carries_enforcement_policy());
+        let guarded_cmd = Command::Identity {
+            command: guarded(AUTHZ, &["dept"]),
+            local_users_enabled: false,
+            stamp_revisions: true,
+        };
+        assert!(guarded_cmd.carries_enforcement_policy());
         let other = Command::Identity {
             command: user("x"),
             local_users_enabled: false,
@@ -2419,4 +2611,55 @@ fn identity_revisions_fence_the_snapshot_format() {
             crate::PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION
         );
     }
+}
+
+/// #3053: an install carrying a revision-0 seed that merged incompletely
+/// (it refused a legacy entity the replica missed) reports it in its
+/// receipt, so a peer never acknowledges it as delivered. Re-installing
+/// the same events (stale-record replay) never fails, and a fresher
+/// capture of partition 0 completes the delivery.
+#[test]
+fn an_incomplete_seed_merge_is_reported_in_the_install_receipt() {
+    let mut p0 = Engine::new();
+    let mut p1 = Engine::with_partition(1);
+    let unstamped = |p0: &mut Engine, command| {
+        p0.apply_command(Command::Identity {
+            command,
+            local_users_enabled: false,
+            stamp_revisions: false,
+        })
+        .expect("accepted")
+    };
+    install_on(
+        &mut p1,
+        unstamped(&mut p0, IdentityCommand::Initialize(init_config())),
+    );
+    let _missed = unstamped(&mut p0, user("bob"));
+    // The startup seed is captured here, before the first stamped change.
+    let captured = sync_of(&p0);
+    install_on(&mut p1, ok(&mut p0, group("eng")));
+
+    let receipt = p1.install_deployment_receipt(&captured);
+    assert!(
+        receipt.identity_sync_incomplete,
+        "a seed that refused Bob must not read as delivered"
+    );
+    assert!(!p1.state().identity.users.contains_key("bob"));
+
+    // A stale stamped delta replayed again is skipped, not incomplete.
+    let stamped = ok(&mut p0, group("ops"));
+    assert!(
+        !p1.install_deployment_receipt(&stamped)
+            .identity_sync_incomplete
+    );
+    assert!(
+        !p1.install_deployment_receipt(&stamped)
+            .identity_sync_incomplete
+    );
+
+    // A refreshed capture (stamped with p0's current revision) completes it.
+    let refreshed = sync_of(&p0);
+    let receipt = p1.install_deployment_receipt(&refreshed);
+    assert!(!receipt.identity_sync_incomplete);
+    assert!(p1.state().identity.users.contains_key("bob"));
 }

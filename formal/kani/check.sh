@@ -46,6 +46,12 @@ ALL_HARNESSES=(
   definition_suspension_step_total_and_exact
   definition_suspension_revision_monotonic
   definition_suspension_seed_never_drops_state
+  exporting_phase_watermark_respects_hold
+  exporting_phase_aggregate_is_unanimous
+  exporting_phase_revision_is_monotonic
+  exporting_record_is_ordered
+  reseed_finish_never_reconciles_ahead_of_the_gate
+  exporting_record_adopts_only_legacy_pauses
   install_stage_step_total_and_exact
   install_stage_staged_total_fits_exact
   install_stage_fragment_step_never_publishes_partial
@@ -58,6 +64,7 @@ ALL_HARNESSES=(
   resource_deletion_fence_attempts_exact
   resource_deletion_release_outbox_exact
   resource_deletion_cleanup_intent_iff_committed
+  resource_deletion_deferred_cleanup_waits_for_drain
   resource_deletion_release_step_tombstone_wins
   inclusive_join_ready_iff_no_active_path
   gateway_route_exclusive_total_and_sound
@@ -71,20 +78,35 @@ ALL_HARNESSES=(
   step_budget_bounds_activations
   fanout_chunk_is_bounded_and_progresses
   fanout_byte_cap_fits_the_budget
+  signal_output_chunk_fits_and_progresses
+  recipient_teardown_never_exceeds_the_budget
+  teardown_admission_is_bounded_and_progresses
+  scope_teardown_chunk_fits_the_budget
+  announcement_stage_fits_the_budget
+  teardown_start_metadata_fits_the_budget
   fanout_capped_charge_matches_full_count
   tick_budget_is_shared_and_bounded
   message_start_instances_share_one_root
+  listener_chain_order_is_a_grouped_permutation
   event_gateway_trigger_first_wins
+  boundary_canceling_gate_decision_total_and_sound
+  boundary_canceling_last_deferred_chain_is_none_deferring
   mi_start_total_and_sound
   compensation_trigger_order_total_and_sound
   stranded_completion_total_and_sound
   message_start_next_startable_deferred_is_first_startable
+  next_count_is_total_and_inverse
   compensation_target_total_and_exact
   interrupted_tool_picks_newest_dead_member
   dead_tool_release_is_consistent
   script_result_route_follows_scope_captures
   seeded_result_scope_follows_scope_captures
+  handoff_has_outputs_is_exact
+  accept_copy_converges_to_newest
+  journal_fence_only_before_first_revisioned_record
   message_start_publish_decision_total_and_sound
+  deferred_drop_admission_is_bounded
+  live_start_admission_is_bounded
   start_message_guard_exact
   publication_decision_kernel_is_safe
   take_flow_arrival_total_and_exact
@@ -98,6 +120,7 @@ ALL_HARNESSES=(
   authorizer_decide_sound_and_complete
   engine_authz_decide_sound_and_complete
   policy_transition_rolls_forward_only
+  policy_guard_refuses_only_lockout
   identity_revision_admission_never_rewinds
   cluster_tls_select_mode_is_fail_closed
   cluster_tls_scalar_check_is_sound
@@ -107,6 +130,7 @@ ALL_HARNESSES=(
   cluster_tls_leaf_decision_bounds_signatures
   cluster_tls_handshake_bucket_is_bounded
   cluster_tls_pq_node_trusts_no_classical_ca_by_default
+  offheap_recheck_decision_fails_closed
 )
 # Harnesses outside engine-core, mapped to their crate dir (relative to the
 # repo root). Every other harness runs in engine-core. A `server/` workspace
@@ -121,6 +145,7 @@ harness_crate() {
       cluster_tls_leaf_decision_bounds_signatures | \
       cluster_tls_handshake_bucket_is_bounded | \
       cluster_tls_pq_node_trusts_no_classical_ca_by_default | cluster_channel_never_public) echo server/crates/nano-server-net ;;
+    offheap_recheck_decision_fails_closed) echo server/crates/nano-server-storage ;;
     *) echo engine-core ;;
   esac
 }
@@ -142,6 +167,8 @@ fi
 here="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=formal/kani/oom.sh
 source "$here/oom.sh"
+# shellcheck source=formal/kani/net-retry.sh
+source "$here/net-retry.sh"
 root="$(cd "$here/../.." && pwd)"
 # Linux-only by design: the hard cap needs /proc/meminfo and util-linux setsid
 # (memguard.sh). Fail closed rather than run a harness with no memory cap.
@@ -159,14 +186,21 @@ setup_failed() { # message
 command -v setsid >/dev/null || setup_failed "setsid (util-linux) not found; check.sh is Linux-only (memguard needs it)"
 cap_kb=$(( mem_total_kb * MAX_RSS_PCT / 100 ))
 if ! cargo kani --version 2>/dev/null | grep -q "$KANI_VERSION"; then
-  cargo install --locked kani-verifier --version "$KANI_VERSION" || setup_failed "cargo install kani-verifier $KANI_VERSION failed"
+  # `cargo kani --version` can itself trigger first-time setup; a failed
+  # download leaves a partial ~/.kani that the directory check below would
+  # trust. Clear it so the explicit, retried setup always runs (#2916).
+  rm -rf "$HOME/.kani"
+  net_retry 4 5 cargo install --locked kani-verifier --version "$KANI_VERSION" || setup_failed "cargo install kani-verifier $KANI_VERSION failed"
 fi
 # Kani's backing Rust toolchain lives under ~/.rustup and is only symlinked
 # from ~/.kani, so a restored ~/.kani cache can hold dangling links. Re-run
 # setup whenever the install is absent or any link in it is broken.
 if [[ ! -d "$HOME/.kani" ]] || [[ -n "$(find "$HOME/.kani" -xtype l -print -quit)" ]]; then
   rm -rf "$HOME/.kani"
-  cargo kani setup || setup_failed "cargo kani setup failed"
+  # The bundle download is a single curl; retry a transient reset (#2916),
+  # clearing any half-written install between attempts.
+  # shellcheck disable=SC2016 # expanded at retry time, by eval
+  NET_RETRY_BEFORE='rm -rf "$HOME/.kani"' net_retry 4 5 cargo kani setup || setup_failed "cargo kani setup failed"
 fi
 
 for h in "${HARNESSES[@]}"; do

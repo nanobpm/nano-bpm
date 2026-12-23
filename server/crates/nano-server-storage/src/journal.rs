@@ -26,9 +26,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use nanobpmn_engine_core::{
-    ActivatedJob, Command, Engine, EngineError, Event, Incident, IncidentState, InstanceSnapshot,
-    JobState, Key, MessageSubscriptionState, OrphanKind, ProcessInstance, ProcessInstanceState,
-    State, TimerState, UserTaskState, Value, encode_record_json,
+    ActivatedJob, Command, Engine, EngineError, Event, Incident, IncidentState, InstallReceipt,
+    InstanceSnapshot, JobState, Key, MessageSubscriptionState, OrphanKind, ProcessInstance,
+    ProcessInstanceState, State, TimerState, UserTaskState, Value, encode_record_json,
 };
 use tokio::sync::oneshot;
 
@@ -109,6 +109,14 @@ pub struct ExportBatch {
     /// its reconcile committed. `None` for an in-memory journal (nothing to
     /// recover across a restart) and on every other batch.
     pub reseed_pending: Option<std::path::PathBuf>,
+    /// #3624: the partition's cumulative journal event count at the END of
+    /// this batch (its events occupy `[position - events.len(), position)` of
+    /// the partition's demultiplexed log). Stamped only on a segmented
+    /// journal — by the shared multi-partition writer, and by `persist()` on
+    /// a single-partition one — whose log a hard-paused exporter can re-read
+    /// ([`crate::seglog::read_partition_chunk`]) instead of holding the batch
+    /// in memory. `None` on every other path and on markers.
+    pub position: Option<u64>,
 }
 
 impl ExportBatch {
@@ -121,6 +129,7 @@ impl ExportBatch {
             disable_correlation_gc: false,
             adopted_state: None,
             reseed_pending: None,
+            position: None,
         }
     }
 
@@ -133,6 +142,7 @@ impl ExportBatch {
             disable_correlation_gc: false,
             adopted_state: None,
             reseed_pending: None,
+            position: None,
         }
     }
 
@@ -150,6 +160,7 @@ impl ExportBatch {
             disable_correlation_gc: true,
             adopted_state: Some(state),
             reseed_pending,
+            position: None,
         }
     }
 }
@@ -369,6 +380,160 @@ impl Commit {
     }
 }
 
+/// The outcome of a **bounded** durability wait
+/// ([`Commit::wait_durable_within`], #3270).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DurableWait {
+    /// The writer acknowledged the write's durability point (or it was
+    /// already durable).
+    Durable,
+    /// The writer went away without acknowledging it, or it never reached the
+    /// writer: never durable.
+    NotDurable,
+    /// No answer within the limit. The write may still become durable later;
+    /// the caller must answer with a retryable error, never a success, and
+    /// never wait unboundedly (a stranded ack waiter is the #3270 class).
+    TimedOut,
+}
+
+impl Commit {
+    /// [`wait_durable`](Self::wait_durable) bounded by `limit` (#3270): an ack
+    /// waiter is never stranded behind a writer that stopped answering. The
+    /// write itself is unaffected by a timeout — it stays queued and still
+    /// becomes durable if the writer resumes — so a retried command is
+    /// answered by the idempotent settlement replay (#1181).
+    pub async fn wait_durable_within(self, limit: Duration) -> DurableWait {
+        match tokio::time::timeout(limit, self.wait_durable()).await {
+            Ok(true) => DurableWait::Durable,
+            Ok(false) => DurableWait::NotDurable,
+            Err(_) => DurableWait::TimedOut,
+        }
+    }
+}
+
+/// What the durable journal writer is doing right now (#3270): the stage it is
+/// in and for how long. A bounded ack wait that times out logs it, so a writer
+/// wedged in a syscall (write, fsync, segment seal) is visible in the log and
+/// distinguishable from an idle writer that simply received nothing.
+///
+/// Tracked per writer thread: a multi-partition journal runs one writer per
+/// partition, and a healthy writer keeps transitioning, so a single global slot
+/// would report the healthy writer's stage instead of the wedged one. The
+/// report ([`writer_stage`]) names the writer stuck longest in a non-idle stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriterStage {
+    /// Waiting for the next request (no write in progress).
+    Idle,
+    /// Appending a group-commit batch.
+    Write,
+    /// Forcing a durability barrier (`fsync`).
+    Fsync,
+    /// Acknowledging the batch's writers and forwarding to the exporter.
+    Ack,
+    /// Sealing (rotating) the active segment.
+    Seal,
+}
+
+impl WriterStage {
+    fn code(self) -> u8 {
+        match self {
+            WriterStage::Idle => 0,
+            WriterStage::Write => 1,
+            WriterStage::Fsync => 2,
+            WriterStage::Ack => 3,
+            WriterStage::Seal => 4,
+        }
+    }
+
+    fn from_code(code: u8) -> Self {
+        match code {
+            1 => WriterStage::Write,
+            2 => WriterStage::Fsync,
+            3 => WriterStage::Ack,
+            4 => WriterStage::Seal,
+            _ => WriterStage::Idle,
+        }
+    }
+}
+
+static WRITER_EPOCH: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+/// One writer thread's stage slot: `(stage code, since-ms on WRITER_EPOCH)`.
+#[derive(Default)]
+struct StageSlot {
+    stage: std::sync::atomic::AtomicU8,
+    since_ms: AtomicU64,
+}
+
+/// Every live writer's slot (weak, so an exited writer drops out).
+static WRITER_SLOTS: std::sync::LazyLock<Mutex<Vec<std::sync::Weak<StageSlot>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
+
+thread_local! {
+    static WRITER_SLOT: Arc<StageSlot> = {
+        let slot = Arc::new(StageSlot::default());
+        let mut slots = WRITER_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        slots.retain(|w| w.strong_count() > 0);
+        slots.push(Arc::downgrade(&slot));
+        slot
+    };
+}
+
+fn writer_now_ms() -> u64 {
+    u64::try_from(WRITER_EPOCH.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+fn enter_writer_stage(stage: WriterStage) {
+    let now = writer_now_ms();
+    WRITER_SLOT.with(|slot| {
+        slot.since_ms.store(now, Ordering::Relaxed);
+        slot.stage.store(stage.code(), Ordering::Relaxed);
+    });
+}
+
+/// Pure pick over `(stage, since_ms)` snapshots: the non-idle stage held the
+/// longest, else `Idle` (with the longest idle time; zero with no writers).
+fn most_stuck_stage(slots: &[(WriterStage, u64)], now_ms: u64) -> (WriterStage, Duration) {
+    let mut best: Option<(WriterStage, u64)> = None;
+    for &(stage, since) in slots {
+        let age = now_ms.saturating_sub(since);
+        let better = match best {
+            None => true,
+            Some((b, b_age)) => {
+                let busy = stage != WriterStage::Idle;
+                let b_busy = b != WriterStage::Idle;
+                (busy && !b_busy) || (busy == b_busy && age > b_age)
+            }
+        };
+        if better {
+            best = Some((stage, age));
+        }
+    }
+    let (stage, age) = best.unwrap_or((WriterStage::Idle, 0));
+    (stage, Duration::from_millis(age))
+}
+
+/// The stage of the writer stuck longest in a non-idle stage, and for how long
+/// (#3270); `Idle` when every writer is idle.
+pub fn writer_stage() -> (WriterStage, Duration) {
+    most_stuck_stage(&writer_stage_snapshots(), writer_now_ms())
+}
+
+fn writer_stage_snapshots() -> Vec<(WriterStage, u64)> {
+    {
+        let slots = WRITER_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        slots
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .map(|s| {
+                (
+                    WriterStage::from_code(s.stage.load(Ordering::Relaxed)),
+                    s.since_ms.load(Ordering::Relaxed),
+                )
+            })
+            .collect()
+    }
+}
+
 thread_local! {
     // Set inside `Commit::detaching`: pending commits dropped there are detached.
     static DETACH_SCOPE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -511,6 +676,19 @@ struct SnapshotBlockers {
     suppressed: AtomicU64,
 }
 
+/// Off-actor off-heap validation state behind
+/// [`Journal::streaming_snapshot_and_rotate`] (#3579). The capture does not peek
+/// rows on the engine actor; the off-actor streaming writer reads every row and
+/// records any key it cannot resolve in `signal`, which the next capture
+/// re-peeks (see [`crate::offheap_validation`]).
+#[derive(Default)]
+struct OffheapValidated {
+    signal: crate::offheap_validation::RevalidateSignal,
+    /// Store reads made on the engine actor by capture validation
+    /// (cost-ratchet observability).
+    reads: u64,
+}
+
 /// The engine plus its durable event log.
 pub struct Journal {
     engine: Engine,
@@ -551,6 +729,13 @@ pub struct Journal {
     /// `persist()` does not double-project. `None` for every other path (which
     /// forward from `persist()`).
     shared_exporter: Option<ExporterCell>,
+    /// #3624: the journal end position of the last batch forwarded from
+    /// `persist()`, for a single-partition segmented journal: the stamp
+    /// ([`ExportBatch::position`]) a hard-paused exporter re-reads its held
+    /// suffix by. Seeded from the log's event count when the exporter is
+    /// wired; `None` on every other path, and dropped for good once a
+    /// snapshot adoption re-bases the log.
+    export_position: Option<u64>,
     /// `true` when the journal started with no prior log, so the host knows it
     /// should seed any initial deployments.
     fresh: bool,
@@ -618,6 +803,9 @@ pub struct Journal {
     /// Pre-cutover legacy lenient-completion host flag (#1661), re-applied to
     /// every rebuilt engine (it is not in the snapshot body).
     legacy_lenient_completion: bool,
+    /// Inline enforcement-policy downgrade fence host flag (#3597), re-applied
+    /// to every rebuilt engine (it is not in the snapshot body).
+    enforcement_policy_fence_inline: bool,
     /// Divergence-recovery mode (#1608 review, #1701): set by the Raft layer
     /// while this journal belongs to a recovery-only receiver — a member
     /// booted over a crash-durable divergence marker whose local journal is
@@ -667,6 +855,9 @@ pub struct Journal {
     disk_pressure: &'static crate::disk_pressure::DiskPressure,
     /// Leader-propose reporting of orphans found under replicated apply (#1447).
     orphans: OrphanReporting,
+    /// Off-heap rows a streaming capture already proved present (#3579), so the
+    /// next capture peeks only new rows instead of the whole backlog.
+    offheap_validated: OffheapValidated,
     /// This partition's read-model shard, where a rejected caller-attributed
     /// command records its `FAIL` audit entry (#2705): a rejection journals
     /// no record, so the exported projection never sees it. `None` until
@@ -1015,6 +1206,7 @@ fn snapshot_can_cascade(command: &Command, snapshot: &InstanceSnapshot) -> bool 
         | Command::ReleaseResourceDeletionFenceThrough { .. }
         | Command::AckResourceDeletionRelease { .. }
         | Command::FinalizeResourceDeletion { .. }
+        | Command::CompleteDeferredHistoryCleanup { .. }
         | Command::FenceResourceDeletion { .. } => false,
         _ => true,
     }
@@ -1051,6 +1243,7 @@ fn forward_shared_export(
     partition: u64,
     events_arc: Option<Arc<Vec<Event>>>,
     bytes: u32,
+    position: Option<u64>,
 ) {
     let Some(events) = events_arc else { return };
     if events.is_empty() {
@@ -1069,10 +1262,33 @@ fn forward_shared_export(
         // never lags behind a queue the exporter has not yet drained; the
         // exporter subtracts the same amount once the batch is projected.
         queued.fetch_add(bytes as u64, Ordering::Relaxed);
-        let _ = tx.send(ExportBatch::events(events, bytes));
+        let mut batch = ExportBatch::events(events, bytes);
+        batch.position = position;
+        let _ = tx.send(batch);
     } else {
         debug_assert!(false, "shared write before exporter was set for partition");
     }
+}
+
+/// Each partition's cumulative journal event count at the START of a group
+/// commit whose per-partition event counts are `deltas`, read after the
+/// writer advanced the totals by them (#3624). Empty on the single-partition
+/// path, which tracks no per-partition counts.
+fn batch_start_positions(shared: &crate::seglog::SegShared, deltas: &[u64]) -> Vec<u64> {
+    shared
+        .per_partition_total
+        .iter()
+        .zip(deltas)
+        .map(|(total, delta)| total.load(Ordering::Acquire).saturating_sub(*delta))
+        .collect()
+}
+
+/// Advances `partition`'s running count by one write's `events` and returns
+/// the write's end position (#3624), `None` when the partition is untracked.
+fn next_position(positions: &mut [u64], partition: u64, events: usize) -> Option<u64> {
+    let slot = positions.get_mut(usize::try_from(partition).ok()?)?;
+    *slot = slot.saturating_add(events as u64);
+    Some(*slot)
 }
 
 /// Forwards an ordered exporter marker (a projection fence #2395, a snapshot
@@ -1126,7 +1342,9 @@ fn writer_loop(
 ) {
     loop {
         let idle_start = Instant::now();
+        enter_writer_stage(WriterStage::Idle);
         let Ok(first) = rx.recv() else { break };
+        enter_writer_stage(WriterStage::Write);
         let idle = idle_start.elapsed();
         let busy_start = Instant::now();
 
@@ -1190,7 +1408,11 @@ fn writer_loop(
             }
 
             let fsync_start = Instant::now();
-            if let Err(e) = seg.write_all(&buf, events).and_then(|()| seg.fsync()) {
+            enter_writer_stage(WriterStage::Write);
+            if let Err(e) = seg.write_all(&buf, events).and_then(|()| {
+                enter_writer_stage(WriterStage::Fsync);
+                seg.fsync()
+            }) {
                 tracing::error!(
                     "journal write failed: {e}; aborting to avoid serving non-durable state"
                 );
@@ -1206,7 +1428,10 @@ fn writer_loop(
             crate::metrics::inflight_sub(batch.len());
             crate::metrics::journal_inflight_sub(buf.len());
 
+            enter_writer_stage(WriterStage::Ack);
+            let mut positions = batch_start_positions(seg.shared(), &deltas);
             for req in batch {
+                let position = next_position(&mut positions, req.partition, req.events);
                 // The receiver is gone for fire-and-forget writes (the background
                 // tick and startup seeding never await their commit); that's fine.
                 let _ = req.ack.send(());
@@ -1216,12 +1441,19 @@ fn writer_loop(
                 // in-memory / legacy). The serialized size (`req.bytes.len()`) is
                 // the exporter-queue byte estimate for backpressure accounting.
                 let export_bytes = req.bytes.len().min(u32::MAX as usize) as u32;
-                forward_shared_export(&exporter, req.partition, req.events_arc, export_bytes);
+                forward_shared_export(
+                    &exporter,
+                    req.partition,
+                    req.events_arc,
+                    export_bytes,
+                    position,
+                );
                 forward_shared_marker(&exporter, req.partition, req.marker);
             }
 
             // Size-based segment seal (no-op in the legacy single-file path,
             // whose threshold is infinite).
+            enter_writer_stage(WriterStage::Seal);
             if let Err(e) = seg.maybe_seal() {
                 tracing::error!("journal segment seal failed: {e}; aborting");
                 std::process::abort();
@@ -1231,6 +1463,7 @@ fn writer_loop(
         // A rotate seals the active segment at the exact boundary AFTER the
         // preceding writes are durable, then reports it to the snapshot caller.
         if let Some(reply) = pending_rotate {
+            enter_writer_stage(WriterStage::Seal);
             match seg.seal() {
                 Ok(info) => {
                     let _ = reply.send(info);
@@ -1242,6 +1475,42 @@ fn writer_loop(
             }
         }
         crate::metrics::record_writer_cycle(idle, busy_start.elapsed());
+    }
+}
+
+/// A snapshot capture that holds the engine actor at least this long is logged
+/// at WARN with its per-phase breakdown (#3270): no command is served while it
+/// runs, so a long capture looks like a stalled engine from the outside.
+const SLOW_CAPTURE_WARN: Duration = Duration::from_secs(5);
+
+/// Rows between progress lines while a capture validates off-heap rows.
+const VALIDATE_PROGRESS_EVERY: usize = 50_000;
+
+/// Logs the off-heap validation progress of a snapshot capture every
+/// [`VALIDATE_PROGRESS_EVERY`] rows (#3270), at WARN once the capture has held
+/// the engine actor past [`SLOW_CAPTURE_WARN`], so a capture that is still
+/// running names itself in the log instead of leaving it silent.
+fn log_validate_progress(tier: &str, done: usize, total: usize, started: Instant) {
+    if done == 0 || !done.is_multiple_of(VALIDATE_PROGRESS_EVERY) {
+        return;
+    }
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    if started.elapsed() >= SLOW_CAPTURE_WARN {
+        tracing::warn!(
+            tier,
+            done,
+            total,
+            elapsed_ms,
+            "snapshot capture still validating off-heap rows on the engine actor"
+        );
+    } else {
+        tracing::debug!(
+            tier,
+            done,
+            total,
+            elapsed_ms,
+            "snapshot capture validating off-heap rows"
+        );
     }
 }
 
@@ -1279,6 +1548,7 @@ fn writer_loop_async(
             return;
         }
         let fsync_start = Instant::now();
+        enter_writer_stage(WriterStage::Fsync);
         if let Err(e) = seg.fsync() {
             tracing::error!(
                 "journal fsync failed: {e}; aborting to avoid serving non-durable state"
@@ -1296,6 +1566,7 @@ fn writer_loop_async(
         // bound the wait so a quiet producer can't leave it unflushed past the
         // configured interval.
         let idle_start = Instant::now();
+        enter_writer_stage(WriterStage::Idle);
         let first = if unsynced_bytes > 0 {
             let budget = flush
                 .interval
@@ -1374,6 +1645,7 @@ fn writer_loop_async(
                     deltas[req.partition as usize] += req.events as u64;
                 }
             }
+            enter_writer_stage(WriterStage::Write);
             if let Err(e) = seg.write_all(&buf, events) {
                 tracing::error!(
                     "journal write failed: {e}; aborting to avoid serving non-durable state"
@@ -1392,10 +1664,19 @@ fn writer_loop_async(
             // power-loss-durable.
             crate::metrics::inflight_sub(batch.len());
             crate::metrics::journal_inflight_sub(buf.len());
+            enter_writer_stage(WriterStage::Ack);
+            let mut positions = batch_start_positions(seg.shared(), &deltas);
             for req in batch {
                 let _ = req.ack.send(());
+                let position = next_position(&mut positions, req.partition, req.events);
                 let export_bytes = req.bytes.len().min(u32::MAX as usize) as u32;
-                forward_shared_export(&exporter, req.partition, req.events_arc, export_bytes);
+                forward_shared_export(
+                    &exporter,
+                    req.partition,
+                    req.events_arc,
+                    export_bytes,
+                    position,
+                );
                 forward_shared_marker(&exporter, req.partition, req.marker);
             }
 
@@ -1410,6 +1691,7 @@ fn writer_loop_async(
 
             // A size-based seal flushes the segment it closes (seal fsyncs), so
             // the unsynced tail is now durable; reset the window.
+            enter_writer_stage(WriterStage::Seal);
             match seg.maybe_seal() {
                 Ok(Some(_)) => {
                     unsynced_bytes = 0;
@@ -1428,6 +1710,7 @@ fn writer_loop_async(
         // fsyncs the closed segment, so the unsynced tail (now in that segment)
         // is durable; reset the window.
         if let Some(reply) = pending_rotate {
+            enter_writer_stage(WriterStage::Seal);
             match seg.seal() {
                 Ok(info) => {
                     unsynced_bytes = 0;
@@ -1696,6 +1979,16 @@ thread_local! {
     pub(crate) static FAIL_AFTER_FLOOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Arms the fan-out semantics a journal runs by default (#3558): the #3049
+/// teardown continuations, off in a bare [`Engine`]. A single-node or
+/// log-less journal applies every command locally, so it always runs them; a
+/// replicated journal overrides the flag per entry from the leader's mark.
+fn with_local_fanout_semantics(mut engine: Engine) -> Engine {
+    engine.set_fanout_teardown_continuations(true);
+    engine.set_scope_teardown_stages(true);
+    engine
+}
+
 impl Journal {
     /// A non-persistent journal: the engine runs purely in memory and nothing is
     /// written. Used for tests and ephemeral runs.
@@ -1707,7 +2000,7 @@ impl Journal {
     /// namespace (see [`nanobpmn_engine_core::partition_of`]).
     pub fn in_memory_partition(partition_id: u64) -> Self {
         Self {
-            engine: Engine::with_partition(partition_id),
+            engine: with_local_fanout_semantics(Engine::with_partition(partition_id)),
             partition_id,
             writer: None,
             writer_thread: None,
@@ -1715,6 +2008,7 @@ impl Journal {
             seg: None,
             exporter: None,
             shared_exporter: None,
+            export_position: None,
             fresh: true,
             spill: None,
             cold: None,
@@ -1728,6 +2022,7 @@ impl Journal {
             replicated_apply: false,
             disk_pressure: crate::disk_pressure::global(),
             orphans: OrphanReporting::default(),
+            offheap_validated: OffheapValidated::default(),
             audit_store: None,
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
@@ -1744,6 +2039,7 @@ impl Journal {
             spill_shed_resume: None,
             spill_last_shed: 0,
             legacy_lenient_completion: false,
+            enforcement_policy_fence_inline: false,
             divergence_recovery: false,
         }
     }
@@ -1759,7 +2055,7 @@ impl Journal {
             Engine::replay_partition(partition_id, events)
         };
         let mut journal = Self {
-            engine,
+            engine: with_local_fanout_semantics(engine),
             partition_id,
             writer: None,
             writer_thread: None,
@@ -1767,6 +2063,7 @@ impl Journal {
             seg: None,
             exporter: None,
             shared_exporter: None,
+            export_position: None,
             fresh: false,
             spill: None,
             cold: None,
@@ -1780,6 +2077,7 @@ impl Journal {
             replicated_apply: false,
             disk_pressure: crate::disk_pressure::global(),
             orphans: OrphanReporting::default(),
+            offheap_validated: OffheapValidated::default(),
             audit_store: None,
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
@@ -1796,12 +2094,26 @@ impl Journal {
             spill_shed_resume: None,
             spill_last_shed: 0,
             legacy_lenient_completion: false,
+            enforcement_policy_fence_inline: false,
             divergence_recovery: false,
         };
         // #1608: re-park any still-open superseded orphan report the replayed
         // history proves pending.
         journal.rebuild_orphan_backlog();
         journal
+    }
+
+    /// Whether an installed snapshot must carry this replica's recorded
+    /// `subscription-process-id-v1` latch (#3927 review): the latch is sticky
+    /// over the committed log, so a pre-latch (v0.27.0) leader's snapshot must
+    /// not clear it — unless the local state is known-diverged, where the
+    /// leader's snapshot is the whole truth. The single decision both the
+    /// in-memory install ([`restore_engine_from_snapshot`]) and the Raft
+    /// layer's durable snapshot pointer use, so a restart keeps the latch too.
+    ///
+    /// [`restore_engine_from_snapshot`]: Self::restore_engine_from_snapshot
+    pub fn subscription_process_id_latch_to_carry(&self) -> bool {
+        !self.divergence_recovery && self.engine.state().subscription_process_id_latched
     }
 
     /// Adopt the engine state captured by a Raft snapshot **in place**, preserving
@@ -1858,8 +2170,21 @@ impl Journal {
         // The REPLICATED lenient flag (#1661) is in the snapshot body; only the
         // pre-cutover legacy host flag is config to re-apply.
         let legacy = self.legacy_lenient_completion;
+        // #3927 review: the `subscription-process-id-v1` latch is sticky over
+        // the committed log, and an installed snapshot covers a later committed
+        // prefix than this replica's own. A pre-latch (v0.27.0) leader's
+        // snapshot can hold neither the latch nor an id-bearing subscription
+        // (the last one closed and was evicted), so carry the requirement this
+        // replica already recorded — unless its local state is known-diverged,
+        // where the leader's snapshot is the whole truth.
+        let mut snapshot = snapshot;
+        if self.subscription_process_id_latch_to_carry() {
+            snapshot.state.subscription_process_id_latched = true;
+        }
         self.engine = Engine::from_snapshot(snapshot);
         self.engine.set_legacy_lenient_completion(legacy);
+        self.engine
+            .set_enforcement_policy_fence_inline(self.enforcement_policy_fence_inline);
         self.reset_spill_window();
         // A fresh engine starts with its default envelopes; on a replicated
         // journal they are Raft-entry decisions only (#2047 review).
@@ -1990,6 +2315,7 @@ impl Journal {
         // before the adoption is counted. Boot restores the marker state and
         // skips every tail event below that fence, so a pre-adoption event can
         // never be projected over the newer snapshot rows.
+        let mut adoption_fence = None;
         let pending = match (&adopted, self.seg.clone()) {
             (Some(state), Some(seg)) => {
                 let fence = self.rotate_sealing().ok_or_else(|| {
@@ -1998,6 +2324,7 @@ impl Journal {
                          (#2589): the journal writer is gone",
                     )
                 })?;
+                adoption_fence = Some(fence);
                 Some(crate::seglog::mark_reseed_pending(
                     &seg.dir,
                     self.partition_id,
@@ -2010,6 +2337,12 @@ impl Journal {
         self.evict_completed_retaining_cold_parents();
         let marker = pending.clone();
         if let Some(state) = adopted {
+            // #3624 / #4012: the adoption does not truncate the log — events
+            // journaled after it continue at the fence (the log's event count
+            // at the adoption, read through the writer). Re-seed the stamp
+            // there so later hard pauses stay journal-backed; without a fence
+            // (no segmented log) stop stamping.
+            self.export_position = self.export_position.and(adoption_fence);
             let _ = self.enqueue_export_marker(ExportBatch::snapshot_adopted(state, pending));
         }
         // #1608: a report whose supersede is DURABLE survives the adoption —
@@ -2114,6 +2447,8 @@ impl Journal {
         self.engine = engine;
         self.engine
             .set_legacy_lenient_completion(self.legacy_lenient_completion);
+        self.engine
+            .set_enforcement_policy_fence_inline(self.enforcement_policy_fence_inline);
         self.reset_spill_window();
         // As in `restore_engine_from_snapshot` (#2047 review).
         self.disarm_capability_envelopes();
@@ -2191,7 +2526,7 @@ impl Journal {
         let writer_thread = spawn_writer(seg_active, rx, None)?;
 
         let mut journal = Self {
-            engine,
+            engine: with_local_fanout_semantics(engine),
             partition_id,
             writer: Some(tx),
             writer_thread: Some(writer_thread),
@@ -2199,6 +2534,7 @@ impl Journal {
             seg: None,
             exporter: None,
             shared_exporter: None,
+            export_position: None,
             fresh,
             spill: None,
             cold: None,
@@ -2212,6 +2548,7 @@ impl Journal {
             replicated_apply: false,
             disk_pressure: crate::disk_pressure::global(),
             orphans: OrphanReporting::default(),
+            offheap_validated: OffheapValidated::default(),
             audit_store: None,
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
@@ -2228,6 +2565,7 @@ impl Journal {
             spill_shed_resume: None,
             spill_last_shed: 0,
             legacy_lenient_completion: false,
+            enforcement_policy_fence_inline: false,
             divergence_recovery: false,
         };
         // #1608: re-park any still-open superseded orphan report the durable
@@ -2252,7 +2590,7 @@ impl Journal {
         let writer_thread = spawn_writer(seg_active, rx, None)?;
 
         let journal = Self {
-            engine,
+            engine: with_local_fanout_semantics(engine),
             partition_id: 0,
             writer: Some(tx),
             writer_thread: Some(writer_thread),
@@ -2260,6 +2598,7 @@ impl Journal {
             seg: Some(shared),
             exporter: None,
             shared_exporter: None,
+            export_position: None,
             fresh,
             spill: None,
             cold: None,
@@ -2273,6 +2612,7 @@ impl Journal {
             replicated_apply: false,
             disk_pressure: crate::disk_pressure::global(),
             orphans: OrphanReporting::default(),
+            offheap_validated: OffheapValidated::default(),
             audit_store: None,
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
@@ -2289,6 +2629,7 @@ impl Journal {
             spill_shed_resume: None,
             spill_last_shed: 0,
             legacy_lenient_completion: false,
+            enforcement_policy_fence_inline: false,
             divergence_recovery: false,
         };
         // #1608: re-park any still-open superseded orphan report the surviving
@@ -2321,7 +2662,7 @@ impl Journal {
             Self::replay_verified(partition_id, events)?
         };
         let mut journal = Self {
-            engine,
+            engine: with_local_fanout_semantics(engine),
             partition_id,
             writer: Some(shared.sender()),
             writer_thread: None,
@@ -2329,6 +2670,7 @@ impl Journal {
             seg: shared.seg.clone(),
             exporter: None,
             shared_exporter: shared.exporter.clone(),
+            export_position: None,
             fresh,
             spill: None,
             cold: None,
@@ -2342,6 +2684,7 @@ impl Journal {
             replicated_apply: false,
             disk_pressure: crate::disk_pressure::global(),
             orphans: OrphanReporting::default(),
+            offheap_validated: OffheapValidated::default(),
             audit_store: None,
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
@@ -2358,6 +2701,7 @@ impl Journal {
             spill_shed_resume: None,
             spill_last_shed: 0,
             legacy_lenient_completion: false,
+            enforcement_policy_fence_inline: false,
             divergence_recovery: false,
         };
         // #1608: re-park any still-open superseded orphan report the durable
@@ -2384,7 +2728,7 @@ impl Journal {
         shared: &SharedWriter,
     ) -> Self {
         let mut journal = Self {
-            engine,
+            engine: with_local_fanout_semantics(engine),
             partition_id,
             writer: Some(shared.sender()),
             writer_thread: None,
@@ -2392,6 +2736,7 @@ impl Journal {
             seg: shared.seg.clone(),
             exporter: None,
             shared_exporter: shared.exporter.clone(),
+            export_position: None,
             fresh,
             spill: None,
             cold: None,
@@ -2405,6 +2750,7 @@ impl Journal {
             replicated_apply: false,
             disk_pressure: crate::disk_pressure::global(),
             orphans: OrphanReporting::default(),
+            offheap_validated: OffheapValidated::default(),
             audit_store: None,
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
@@ -2421,6 +2767,7 @@ impl Journal {
             spill_shed_resume: None,
             spill_last_shed: 0,
             legacy_lenient_completion: false,
+            enforcement_policy_fence_inline: false,
             divergence_recovery: false,
         };
         // #1608: re-park any still-open superseded orphan report the surviving
@@ -2438,9 +2785,18 @@ impl Journal {
     ///
     /// Refused on a fenced journal (#2447): the partition is out of service.
     pub fn install_deployment(&mut self, events: &[Event]) -> Result<(), EngineError> {
+        self.install_deployment_receipt(events).map(|_| ())
+    }
+
+    /// [`install_deployment`](Self::install_deployment), returning the
+    /// engine's [`InstallReceipt`] (#3053) so a peer can report an identity
+    /// sync that merged incompletely instead of acknowledging it.
+    pub fn install_deployment_receipt(
+        &mut self,
+        events: &[Event],
+    ) -> Result<InstallReceipt, EngineError> {
         self.admit_write()?;
-        self.engine.install_deployment(events);
-        Ok(())
+        Ok(self.engine.install_deployment_receipt(events))
     }
 
     /// Installs a deployment seed onto a freshly rebuilt engine, keeping every
@@ -2495,14 +2851,28 @@ impl Journal {
         events: &[Event],
         operation_reference: Option<i64>,
     ) -> Result<Commit, EngineError> {
+        self.install_deployment_durable_receipt(events, operation_reference)
+            .map(|(commit, _)| commit)
+    }
+
+    /// [`install_deployment_durable_ref`](Self::install_deployment_durable_ref),
+    /// also returning the engine's [`InstallReceipt`] (#3053). The events are
+    /// journaled either way: replaying an incomplete merge is the same
+    /// idempotent merge, so recovery never fails on it.
+    pub fn install_deployment_durable_receipt(
+        &mut self,
+        events: &[Event],
+        operation_reference: Option<i64>,
+    ) -> Result<(Commit, InstallReceipt), EngineError> {
         self.admit_write()?;
-        self.engine.install_deployment(events);
+        let receipt = self.engine.install_deployment_receipt(events);
         let deployed: Vec<Event> = events
             .iter()
             .filter(|e| e.is_deployment())
             .cloned()
             .collect();
-        self.persist_with(&Arc::new(deployed), operation_reference)
+        let commit = self.persist_with(&Arc::new(deployed), operation_reference)?;
+        Ok((commit, receipt))
     }
 
     /// Wires the disk-backed variable spill. `budget` is the maximum number of
@@ -3186,6 +3556,7 @@ impl Journal {
             | Command::ReleaseResourceDeletionFenceThrough { .. }
             | Command::AckResourceDeletionRelease { .. }
             | Command::FinalizeResourceDeletion { .. }
+            | Command::CompleteDeferredHistoryCleanup { .. }
             | Command::FenceResourceDeletion { .. } => false,
             Command::CompleteJob { job_key, .. }
             | Command::FailJob { job_key, .. }
@@ -3591,20 +3962,7 @@ impl Journal {
                     .chain(retained)
                     .collect();
                 for key in starts {
-                    let mut hops = BTreeSet::new();
-                    let mut cur = Some(key);
-                    while let Some(k) = cur {
-                        if !hops.insert(k) {
-                            break;
-                        }
-                        keys.push(k);
-                        cur = self
-                            .engine
-                            .state()
-                            .instances
-                            .get(&k)
-                            .and_then(|i| i.parent_process_instance_key);
-                    }
+                    keys.extend(self.instance_and_ancestors(Some(key)));
                 }
                 keys
             }
@@ -3619,22 +3977,28 @@ impl Journal {
             Command::BroadcastSignal { .. } | Command::CorrelateMessage { .. } => {
                 let mut keys = Vec::new();
                 for key in self.resident_trigger_instances(command) {
-                    let mut hops = BTreeSet::new();
-                    let mut cur = Some(key);
-                    while let Some(k) = cur {
-                        if !hops.insert(k) {
-                            break;
-                        }
-                        keys.push(k);
-                        cur = self
-                            .engine
-                            .state()
-                            .instances
-                            .get(&k)
-                            .and_then(|i| i.parent_process_instance_key);
-                    }
+                    keys.extend(self.instance_and_ancestors(Some(key)));
                 }
                 keys
+            }
+            // #3397: completing work in a CHILD runs the completion cascade
+            // into its ancestors (call-activity output mappings, the parent's
+            // continuation — gateways, its next element's input mappings), so
+            // every spilled ancestor must be restored first. Restoring after
+            // the fact would let the cascade evaluate against (and write into)
+            // the empty spill placeholder.
+            //
+            // The owner is resolved through `resident_command_instance`, so a
+            // settled job, a terminal user task or a terminal owner (a retry
+            // that replays or rejects without cascading) restores nothing: an
+            // unreadable spill row must not turn its normal result into
+            // `InstanceUnavailable`.
+            Command::CompleteJob { .. }
+            | Command::FailJob { .. }
+            | Command::ThrowJobError { .. }
+            | Command::CompleteUserTask { .. } => {
+                let owner = self.resident_command_instance(command);
+                self.instance_and_ancestors(owner)
             }
             _ => return Ok(()),
         };
@@ -3642,6 +4006,26 @@ impl Journal {
             self.ensure_instance_variables_resident(instance_key)?;
         }
         Ok(())
+    }
+
+    /// `start` followed by its call-activity ancestor chain (cycle-guarded).
+    fn instance_and_ancestors(&self, start: Option<Key>) -> Vec<Key> {
+        let mut keys = Vec::new();
+        let mut hops = BTreeSet::new();
+        let mut cur = start;
+        while let Some(k) = cur {
+            if !hops.insert(k) {
+                break;
+            }
+            keys.push(k);
+            cur = self
+                .engine
+                .state()
+                .instances
+                .get(&k)
+                .and_then(|i| i.parent_process_instance_key);
+        }
+        keys
     }
 
     /// Parents of named children that carry a retained call-release record
@@ -4173,6 +4557,14 @@ impl Journal {
         self.engine.set_fanout_cap_ceiling_for_test(ceiling);
     }
 
+    /// Test-only: lowers every bounded fan-out byte budget this journal's
+    /// engine applies, whatever the entry's mark, so a replicated test can
+    /// split a teardown at small scale (#3558).
+    #[cfg(feature = "test-hooks")]
+    pub fn set_fanout_byte_budget_ceiling_for_test(&mut self, ceiling: u64) {
+        self.engine.set_fanout_byte_budget_ceiling_for_test(ceiling);
+    }
+
     #[cfg(feature = "test-hooks")]
     pub fn set_activation_budget_for_test(&mut self, budget: u32) {
         self.engine.set_activation_budget_for_test(budget);
@@ -4317,7 +4709,26 @@ impl Journal {
                 .insert(self.partition_id, (exporter, queued));
         } else {
             self.exporter = Some(exporter);
+            // #3624: a single-partition segmented log is re-readable by
+            // absolute position; every event it journals is forwarded here.
+            self.export_position = match (&self.seg, &self.writer) {
+                (Some(seg), Some(_)) if seg.partitions() == 0 => {
+                    Some(seg.total_events.load(Ordering::Acquire))
+                }
+                _ => None,
+            };
         }
+    }
+
+    /// The batch `persist()` forwards for `events` (#3624: stamped with its
+    /// end position on a single-partition segmented journal).
+    fn local_export_batch(&mut self, events: &Arc<Vec<Event>>) -> ExportBatch {
+        let mut batch = ExportBatch::events(Arc::clone(events), 0);
+        if let Some(position) = self.export_position.as_mut() {
+            *position = position.saturating_add(events.len() as u64);
+            batch.position = Some(*position);
+        }
+        batch
     }
 
     /// Evicts a batch of completed instances in a single pass over hot state.
@@ -4688,11 +5099,14 @@ impl Journal {
         // `set_exporter`), so `exported_position` stays a true global prefix
         // across partitions. Forwarding here too would double-project.
         let shared_backed = self.shared_exporter.is_some();
-        if !shared_backed && let Some(exporter) = self.exporter.as_ref() {
+        if !shared_backed && self.exporter.is_some() {
             // Non-shared path (in-memory / legacy single-file): forward with a
             // zero byte estimate — this path has no exporter-queue backpressure
             // gauge, so it never accounts (and never sheds) here.
-            let _ = exporter.send(ExportBatch::events(Arc::clone(events), 0));
+            let batch = self.local_export_batch(events);
+            if let Some(exporter) = self.exporter.as_ref() {
+                let _ = exporter.send(batch);
+            }
         }
 
         let Some(bytes) = framed else {
@@ -5044,8 +5458,11 @@ impl Journal {
                 events.len() as u64,
                 compress,
             )?;
-            if !shared_backed && let Some(exporter) = self.exporter.as_ref() {
-                let _ = exporter.send(ExportBatch::events(Arc::clone(&events), 0));
+            if !shared_backed && self.exporter.is_some() {
+                let batch = self.local_export_batch(&events);
+                if let Some(exporter) = self.exporter.as_ref() {
+                    let _ = exporter.send(batch);
+                }
             }
             self.send_write(frame, &events, shared_backed)
         } else {
@@ -5207,6 +5624,27 @@ impl Journal {
             }
             _ => None,
         }
+    }
+
+    /// Read-only authorization preflight of `command` for `caller` (#2703
+    /// review), audited exactly as the journaled apply audits a rejection:
+    /// a refused caller leaves the same `FAIL` entry its deciding command
+    /// would have, through the one [`audited_rejection`](Self::audited_rejection)
+    /// path. Nothing is applied or journaled.
+    pub fn preflight_authorization_audited(
+        &self,
+        command: &Command,
+        caller: Option<&nanobpmn_engine_core::CallerClaims>,
+    ) -> Result<(), EngineError> {
+        let verdict = self.engine.preflight_authorization(command, caller);
+        if verdict.is_err()
+            && let Some(rejection) = self.audited_rejection(command, caller)
+        {
+            // The host clock, as `apply_command` stamps a rejection: preflight
+            // never advances the engine clock (the last applied command's).
+            rejection.record(now_millis());
+        }
+        verdict
     }
 
     /// Applies a durable command using the engine's current clock, journaling its
@@ -6219,6 +6657,27 @@ impl Journal {
         self.engine.set_event_gateway_runtime(enabled);
     }
 
+    /// Sets, for the NEXT applied command, whether a routed message
+    /// subscription opening may carry the subscribing process id (#3927; see
+    /// [`Engine::set_subscription_process_id`](nanobpmn_engine_core::Engine::set_subscription_process_id)):
+    /// the leader's replicated decision on a Raft host, the host's own
+    /// capability decision on a non-replicated journal.
+    pub fn set_subscription_process_id(&mut self, enabled: bool) {
+        let enabled = enabled && self.capability_envelope_armable();
+        self.engine.set_subscription_process_id(enabled);
+    }
+
+    /// Sets, for the NEXT applied command, whether every cluster member
+    /// advertises `boundary-canceling-listeners-v1` (#3464; see
+    /// [`Engine::set_boundary_canceling_listeners`]): the first interrupting
+    /// timer boundary it lets defer behind `canceling` task listeners records
+    /// the replicated latch. Armed and disarmed exactly like
+    /// [`set_event_gateway_runtime`](Self::set_event_gateway_runtime).
+    pub fn set_boundary_canceling_listeners(&mut self, enabled: bool) {
+        let enabled = enabled && self.capability_envelope_armable();
+        self.engine.set_boundary_canceling_listeners(enabled);
+    }
+
     /// Sets, for the NEXT applied command, the activation-budget semantics
     /// stamped into its replicated entry (#2370; see
     /// [`Engine::set_budget_scope`]). Not a capability: every replica applies
@@ -6265,6 +6724,63 @@ impl Journal {
     /// applied as written on every replica from the entry's mark.
     pub fn set_adhoc_script_tools(&mut self, enabled: bool) {
         self.engine.set_adhoc_script_tools(enabled);
+    }
+
+    /// Sets, for the NEXT applied command, whether the #3049 fan-out
+    /// teardown continuations run (see
+    /// [`Engine::set_fanout_teardown_continuations`](nanobpmn_engine_core::Engine::set_fanout_teardown_continuations)):
+    /// applied as written on every replica from the entry's mark, so an
+    /// entry written before every member supports them tears down inline
+    /// everywhere. Reset to enabled at the entry boundary, so no local
+    /// command inherits a legacy mark.
+    pub fn set_fanout_teardown_continuations(&mut self, enabled: bool) {
+        self.engine.set_fanout_teardown_continuations(enabled);
+    }
+
+    /// Sets, for the NEXT applied command, whether a scope teardown stages
+    /// its announcements (#3698, see
+    /// [`Engine::set_scope_teardown_stages`](nanobpmn_engine_core::Engine::set_scope_teardown_stages)):
+    /// applied as written on every replica from the entry's mark. Reset to
+    /// enabled at the entry boundary.
+    pub fn set_scope_teardown_stages(&mut self, enabled: bool) {
+        self.engine.set_scope_teardown_stages(enabled);
+    }
+
+    /// Whether the next applied command stages scope-teardown announcements.
+    pub fn scope_teardown_stages(&self) -> bool {
+        self.engine.scope_teardown_stages()
+    }
+
+    /// Whether the next applied command runs the #3049 fan-out teardown
+    /// continuations.
+    pub fn fanout_teardown_continuations(&self) -> bool {
+        self.engine.fanout_teardown_continuations()
+    }
+
+    /// Sets whether the next commands name the reused definition on an
+    /// identical redeployment (#3080, see
+    /// [`Engine::set_deployment_reused_definition`](nanobpmn_engine_core::Engine::set_deployment_reused_definition)):
+    /// applied as written on every replica from the entry's mark. Reset to the
+    /// current semantics at the entry boundary.
+    pub fn set_deployment_reused_definition(&mut self, enabled: bool) {
+        self.engine.set_deployment_reused_definition(enabled);
+    }
+
+    /// Sets whether the next configuration commands run the ordered
+    /// distribution semantics (#3606, #3733; see
+    /// [`Engine::set_config_distribution`](nanobpmn_engine_core::Engine::set_config_distribution)):
+    /// applied as written on every replica from the entry's mark. Reset to the
+    /// current semantics at the entry boundary.
+    pub fn set_config_distribution(&mut self, enabled: bool) {
+        self.engine.set_config_distribution(enabled);
+    }
+
+    /// Sets whether the next commands journal `UserTaskAssigned::assigned_at`
+    /// (#3278, see
+    /// [`Engine::set_usage_assigned_at`](nanobpmn_engine_core::Engine::set_usage_assigned_at)):
+    /// applied as written on every replica from the entry's mark.
+    pub fn set_usage_assigned_at(&mut self, enabled: bool) {
+        self.engine.set_usage_assigned_at(enabled);
     }
 
     /// The keys of every pending chunked fan-out (#2578), for the standalone
@@ -6376,6 +6892,8 @@ impl Journal {
             self.engine.set_start_dispatch_ack(false);
             self.engine.set_start_admission_shed(false);
             self.engine.set_event_gateway_runtime(false);
+            self.engine.set_boundary_canceling_listeners(false);
+            self.engine.set_subscription_process_id(false);
             self.engine
                 .set_budget_scope(nanobpmn_engine_core::BudgetScope::default());
             self.engine
@@ -6386,7 +6904,16 @@ impl Journal {
                 .set_input_bounds(nanobpmn_engine_core::InputBounds::default());
             self.engine.set_adhoc_tool_boundaries(true);
             self.engine.set_adhoc_script_tools(true);
+            self.engine.set_deployment_reused_definition(true);
+            self.engine.set_config_distribution(true);
+            self.engine.set_usage_assigned_at(true);
         }
+        // #3558: a fresh engine (snapshot restore, replacement) starts with
+        // the teardown continuations off; a local command always runs them,
+        // and a replicated entry re-sets them from its mark before applying.
+        self.engine.set_fanout_teardown_continuations(true);
+        // #3698: likewise the staged scope-teardown announcements.
+        self.engine.set_scope_teardown_stages(true);
     }
 
     /// Sets the pre-cutover LEGACY lenient-completion host flag (#1661, ADR 0066
@@ -6396,6 +6923,18 @@ impl Journal {
     pub fn set_legacy_lenient_completion(&mut self, lenient: bool) {
         self.legacy_lenient_completion = lenient;
         self.engine.set_legacy_lenient_completion(lenient);
+    }
+
+    /// Sets whether this journal's engine records the enforcement-policy
+    /// downgrade fence inline (#3597; see
+    /// [`Engine::set_enforcement_policy_fence_inline`]). Host config for a
+    /// journal no other binary replicates (a single node); never armed on a
+    /// replicated journal, whose fence is a replicated Raft command. Kept
+    /// across snapshot restores / engine replacement.
+    pub fn set_enforcement_policy_fence_inline(&mut self, enabled: bool) {
+        let enabled = enabled && !self.replicated_apply;
+        self.enforcement_policy_fence_inline = enabled;
+        self.engine.set_enforcement_policy_fence_inline(enabled);
     }
 
     /// The currently-held activation leases `(job_key, deadline)` on the
@@ -7098,6 +7637,9 @@ impl Journal {
                 .varstore
                 .as_ref()
                 .map(|vs| vs.pin_view(spilled.iter().copied())),
+            // A row the writer cannot resolve requests a full revalidation on
+            // the next capture (#3579).
+            revalidate: Some(self.offheap_validated.signal.clone()),
         };
         Some((
             crate::snapstream::StreamingCapture::deferred(full),
@@ -7287,15 +7829,17 @@ impl Journal {
     /// so the whole cold/spilled set is never resident at once on the local
     /// (non-Raft) snapshot path either.
     ///
-    /// Fail-closed exactly like [`snapshot_and_rotate`](Journal::snapshot_and_rotate):
-    /// every off-heap row is validated **before** the seal, but row-at-a-time and
-    /// dropped immediately (never folded into one in-memory snapshot — that would
-    /// recreate the whole-cold-set peak this path exists to avoid, #1463 review).
-    /// A definitively-absent row is quarantined with its journaled
-    /// `VariablesLost` incident before the seal (#1384), and a proven-absent COLD
-    /// key is excluded from the returned `cold_keys` so the streaming writer does
-    /// not reject the lost row on every tick (which would block snapshots and
-    /// compaction forever).
+    /// Fail-closed like [`snapshot_and_rotate`](Journal::snapshot_and_rotate),
+    /// but without peeking every off-heap row on the engine actor (#3579): the
+    /// off-actor writer reads every row and aborts the write on a missing or
+    /// unreadable one (an incomplete snapshot is never sealed), recording the
+    /// key. The NEXT capture re-peeks that key; a definitively-absent row is
+    /// then quarantined with its journaled `VariablesLost` incident before the
+    /// seal (#1384), together with every other lost row (a full sweep), and a
+    /// proven-absent COLD key is excluded from the returned `cold_keys` so the
+    /// streaming writer does not reject the lost row on every tick (which would
+    /// block snapshots and compaction forever). Rows are peeked one at a time
+    /// and dropped (never folded into one in-memory snapshot, #1463 review).
     ///
     /// **Capture→write races (#1463 review):** the returned store handles are
     /// shared `Arc`s, so a command resuming between the capture and the off-thread
@@ -7334,36 +7878,163 @@ impl Journal {
         crate::snapstream::SpillStores,
         u64,
     )> {
-        // Validate + quarantine row-at-a-time (journaling any `VariablesLost`
-        // incident BEFORE the seal), collecting the cold keys proven ABSENT so
-        // they are excluded from the streaming write. No whole-set fold happens
-        // here — each peeked row is dropped before the next is read.
+        // Re-peek only the rows the last streaming write could not resolve
+        // (#3579), quarantining any lost row (journaling its `VariablesLost`
+        // incident BEFORE the seal) and collecting the cold keys proven ABSENT
+        // so they are excluded from the streaming write.
+        // Every phase runs ON the engine actor, so its duration is time no
+        // command is served. Log each phase so a stalled drain names the phase
+        // it is stuck in (#3270), and warn when the whole capture is slow.
+        let started = std::time::Instant::now();
+        tracing::debug!("snapshot capture: validating off-heap rows");
         let absent_cold = self.validate_offheap_for_streaming()?;
+        let validated = started.elapsed();
+        tracing::debug!(
+            elapsed_ms = validated.as_millis() as u64,
+            "snapshot capture: collecting streaming parts"
+        );
         let (capture, cold_keys, stores) = self.streaming_snapshot_parts()?;
         let cold_keys: Vec<Key> = cold_keys
             .into_iter()
             .filter(|k| !absent_cold.contains(k))
             .collect();
+        let parts = started.elapsed();
+        tracing::debug!(
+            elapsed_ms = parts.as_millis() as u64,
+            "snapshot capture: sealing the active segment"
+        );
         let covered = self.rotate_sealing()?;
+        let total = started.elapsed();
+        let fields = (
+            validated.as_millis() as u64,
+            parts.saturating_sub(validated).as_millis() as u64,
+            total.saturating_sub(parts).as_millis() as u64,
+            cold_keys.len(),
+        );
+        if total >= SLOW_CAPTURE_WARN {
+            tracing::warn!(
+                validate_ms = fields.0,
+                parts_ms = fields.1,
+                seal_ms = fields.2,
+                cold_rows = fields.3,
+                "snapshot capture held the engine actor for {} ms (no commands served meanwhile)",
+                total.as_millis()
+            );
+        } else {
+            tracing::debug!(
+                validate_ms = fields.0,
+                parts_ms = fields.1,
+                seal_ms = fields.2,
+                cold_rows = fields.3,
+                "snapshot capture finished"
+            );
+        }
         Some((capture, cold_keys, stores, covered))
     }
 
-    /// The fail-closed, row-at-a-time off-heap validation behind
+    /// The fail-closed off-heap validation behind
     /// [`streaming_snapshot_and_rotate`](Journal::streaming_snapshot_and_rotate)
-    /// (#1463 review): the streaming counterpart of
-    /// [`try_engine_snapshot_quarantining_with_incidents`](Journal::try_engine_snapshot_quarantining_with_incidents)
-    /// that never materializes the whole cold/spilled set.
-    ///
-    /// Every resident spilled instance and every indexed cold row is peeked
-    /// (read + dropped, never folded into one snapshot). An UNREADABLE row fails
-    /// closed (`None` — abort before the seal, retry next tick). A DEFINITIVELY
-    /// ABSENT row is quarantined and its `VariablesLost` incident journaled
-    /// before the seal (local policy; under replicated apply the capture is
-    /// STRICT — an orphan aborts the rotation, #1384 — but is first handed to
-    /// the leader-propose channel so the loss is reported by a replicated
-    /// incident, #1447). Returns the cold keys proven absent (to be excluded
-    /// from the streaming write).
+    /// (#1463 review, #3579). No row is peeked on the engine actor unless the
+    /// last streaming write failed on one: the writer reads every row off the
+    /// actor and records the failing key. Those keys are re-peeked here and the
+    /// pure kernel [`recheck_decision`](crate::offheap_validation::recheck_decision)
+    /// decides: an UNREADABLE row aborts (`None`, retry next tick); a
+    /// DEFINITIVELY ABSENT row runs the full
+    /// [`sweep`](Journal::sweep_offheap_for_streaming), which quarantines every
+    /// lost row before the seal; otherwise the capture proceeds. Returns the cold
+    /// keys proven absent (to be excluded from the streaming write).
     fn validate_offheap_for_streaming(&mut self) -> Option<Vec<Key>> {
+        use crate::offheap_validation::{Recheck, recheck_decision};
+
+        // Off-actor validation (#3579): the streaming writer reads every row
+        // and records any key it could not resolve. Only those keys are peeked
+        // here; a capture with no writer failure makes no store reads at all.
+        let signalled = self.offheap_validated.signal.take();
+        if signalled.is_empty() {
+            self.fold_succeeded();
+            return Some(Vec::new());
+        }
+        let started = std::time::Instant::now();
+        let mut probes = Vec::with_capacity(signalled.len());
+        let mut unreadable: Option<(Key, String)> = None;
+        for &key in &signalled {
+            let (probe, err) = self.probe_offheap(key);
+            if let (Some(err), None) = (err, unreadable.as_ref()) {
+                unreadable = Some((key, err));
+            }
+            probes.push(probe);
+        }
+        let decision = recheck_decision(&probes);
+        tracing::info!(
+            signalled = signalled.len(),
+            decision = ?decision,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "snapshot capture: re-peeked the off-heap rows the last streaming write \
+             could not resolve"
+        );
+        match decision {
+            Recheck::Proceed => {
+                self.fold_succeeded();
+                Some(Vec::new())
+            }
+            Recheck::Abort => {
+                // Keep the keys pending so the retry re-peeks them even if no
+                // writer runs in between.
+                for &key in &signalled {
+                    self.offheap_validated.signal.raise(key);
+                }
+                self.begin_fold();
+                if let Some((key, err)) = unreadable {
+                    self.note_blocker(
+                        key,
+                        Some(&err),
+                        "snapshot: an off-heap row could not be read; aborting this \
+                         snapshot (will retry)",
+                    );
+                }
+                None
+            }
+            Recheck::FullSweep => self.sweep_offheap_for_streaming(),
+        }
+    }
+
+    /// One signalled key's re-peek: whether it is still off-heap, and if so
+    /// whether its row is present, definitively absent, or unreadable (with
+    /// the error).
+    fn probe_offheap(&mut self, key: Key) -> (crate::offheap_validation::Probe, Option<String>) {
+        use crate::offheap_validation::Probe;
+        let spilled = self
+            .engine
+            .instance(key)
+            .is_some_and(|i| i.variables_spilled);
+        let cold = !spilled && self.cold.as_ref().is_some_and(|c| c.index.contains(key));
+        if !spilled && !cold {
+            return (Probe::NotOffheap, None);
+        }
+        self.offheap_validated.reads = self.offheap_validated.reads.saturating_add(1);
+        let peeked = if spilled {
+            self.peek_spilled_variables(key).map(|row| row.is_some())
+        } else {
+            self.peek_cold_instance(key).map(|row| row.is_some())
+        };
+        match peeked {
+            Ok(true) => (Probe::Present, None),
+            Ok(false) => (Probe::Absent, None),
+            Err(err) => (Probe::Unreadable, Some(err)),
+        }
+    }
+
+    /// The full off-heap sweep, run only after a signalled row proved
+    /// definitively absent (a real loss): every resident spilled instance and
+    /// every indexed cold row is peeked (read + dropped), so EVERY lost row is
+    /// quarantined in this one capture. An UNREADABLE row fails closed (`None`
+    /// — abort before the seal, retry next tick). A DEFINITIVELY ABSENT row is
+    /// quarantined and its `VariablesLost` incident journaled before the seal
+    /// (local policy; under replicated apply the capture is STRICT — an orphan
+    /// aborts the rotation, #1384 — but is first handed to the leader-propose
+    /// channel so the loss is reported by a replicated incident, #1447).
+    /// Returns the cold keys proven absent (excluded from the streaming write).
+    fn sweep_offheap_for_streaming(&mut self) -> Option<Vec<Key>> {
         use std::collections::BTreeSet;
         let strict = self.replicated_apply;
         let mut absent_cold: Vec<Key> = Vec::new();
@@ -7371,7 +8042,7 @@ impl Journal {
 
         self.begin_fold();
 
-        // Resident spilled instances: peek each payload (dropped immediately).
+        // Resident spilled instances: peek each new payload (dropped immediately).
         let spilled_keys: Vec<Key> = self
             .engine
             .state()
@@ -7380,7 +8051,11 @@ impl Journal {
             .filter(|i| i.variables_spilled)
             .map(|i| i.key)
             .collect();
-        for key in spilled_keys {
+        let validate_started = std::time::Instant::now();
+        let spilled_total = spilled_keys.len();
+        for (i, &key) in spilled_keys.iter().enumerate() {
+            log_validate_progress("spilled", i, spilled_total, validate_started);
+            self.offheap_validated.reads = self.offheap_validated.reads.saturating_add(1);
             match self.peek_spilled_variables(key) {
                 Ok(Some(_)) => {}
                 Ok(None) if !strict => {
@@ -7423,7 +8098,10 @@ impl Journal {
             .as_ref()
             .map(|c| c.index.keys().collect())
             .unwrap_or_default();
-        for key in cold_keys {
+        let cold_total = cold_keys.len();
+        for (i, &key) in cold_keys.iter().enumerate() {
+            log_validate_progress("cold", i, cold_total, validate_started);
+            self.offheap_validated.reads = self.offheap_validated.reads.saturating_add(1);
             match self.peek_cold_instance(key) {
                 Ok(Some(())) => {}
                 Ok(None) if !strict => {
@@ -7456,6 +8134,16 @@ impl Journal {
             }
         }
         self.fold_succeeded();
+        let swept = validate_started.elapsed();
+        let peeks = spilled_total.saturating_add(cold_total);
+        tracing::warn!(
+            spilled_rows = spilled_total,
+            cold_rows = cold_total,
+            lost_rows = orphans.len(),
+            elapsed_ms = swept.as_millis() as u64,
+            per_peek_us = (swept.as_micros() / (peeks.max(1) as u128)) as u64,
+            "snapshot capture: full off-heap sweep on the engine actor after a lost row"
+        );
 
         // Journal the VariablesLost incident for each orphan BEFORE the seal
         // (#1384), mirroring `try_engine_snapshot_quarantining_with_incidents`.
@@ -7473,6 +8161,14 @@ impl Journal {
             self.raise_quarantine_incident(key, "snapshot");
         }
         Some(absent_cold)
+    }
+
+    /// How many off-heap store reads streaming-capture validation has made
+    /// on the engine actor (#3579): the cost-ratchet observable — zero while no
+    /// streaming write has failed, never proportional to the backlog except in
+    /// the full sweep after a lost row.
+    pub fn offheap_validation_reads(&self) -> u64 {
+        self.offheap_validated.reads
     }
 
     /// The seal half of a snapshot rotation, shared by
@@ -7726,6 +8422,41 @@ impl Drop for Journal {
 
 #[cfg(test)]
 mod tests {
+    /// #3558: a local (single-node / log-less) journal always runs the #3049
+    /// fan-out teardown continuations, whichever way its engine was built or
+    /// replaced; a replicated entry's mark overrides them for that entry only
+    /// (an unmarked entry tears down inline, as the previous release did).
+    #[test]
+    fn local_journals_run_fanout_teardown_continuations() {
+        assert!(
+            !Engine::new().fanout_teardown_continuations(),
+            "engine default off"
+        );
+        let mut journal = Journal::in_memory();
+        assert!(journal.fanout_teardown_continuations());
+        assert!(Journal::in_memory_partition(1).fanout_teardown_continuations());
+        assert!(Journal::in_memory_from_events(0, Vec::new()).fanout_teardown_continuations());
+        journal.set_fanout_teardown_continuations(false);
+        assert!(
+            !journal.fanout_teardown_continuations(),
+            "an unmarked entry applies as before"
+        );
+        journal.replace_engine(Engine::new());
+        assert!(
+            journal.fanout_teardown_continuations(),
+            "a replaced engine is re-armed"
+        );
+        journal.set_replicated_apply(true);
+        journal.set_fanout_teardown_continuations(false);
+        journal.set_scope_teardown_stages(false);
+        journal.set_replicated_apply(true);
+        assert!(
+            journal.fanout_teardown_continuations(),
+            "reset at the entry boundary"
+        );
+        assert!(journal.scope_teardown_stages(), "#3698: reset alike");
+    }
+
     // --- #1855: drop bomb on an unwaited pending Commit ---------------------
 
     // The bomb is `cfg!(debug_assertions)`-only, so the panic tests are gated
@@ -8011,6 +8742,51 @@ mod tests {
         assert!(fail.timestamp_ms >= before, "{fail:?}");
     }
 
+    /// #3409 review: a preflight denial is stamped with the host clock, not
+    /// the engine clock (here still zero: the last applied command's time).
+    #[test]
+    fn a_preflight_denial_carries_wall_clock_time() {
+        use nanobpmn_engine_core::CallerClaims;
+        let store = Arc::new(nanobpmn_read_model::ReadStore::open(None).unwrap());
+        let mut journal = Journal::in_memory();
+        journal.set_audit_store(Arc::clone(&store));
+        journal
+            .apply_command_at(
+                Command::Identity {
+                    command: nanobpmn_engine_core::identity::IdentityCommand::SetEnforcementPolicy(
+                        nanobpmn_engine_core::identity::authz::AuthorizationPolicy {
+                            authorizations_enabled: true,
+                            multi_tenancy_checks_enabled: false,
+                        },
+                    ),
+                    local_users_enabled: false,
+                    stamp_revisions: false,
+                },
+                1,
+            )
+            .map(|_| ())
+            .unwrap();
+        let def = nanobpmn_engine_core::ProcessBuilder::new("p")
+            .start_event("s")
+            .end_event("e")
+            .connect("s", "e")
+            .build()
+            .unwrap();
+        let before = now_millis();
+        let bob = CallerClaims::user("bob");
+        assert!(
+            journal
+                .preflight_authorization_audited(&Command::DeployProcess(def), Some(&bob))
+                .is_err()
+        );
+        let fail = store
+            .audit_logs()
+            .into_iter()
+            .find(|r| r.result == "FAIL")
+            .unwrap();
+        assert!(fail.timestamp_ms >= before, "{fail:?}");
+    }
+
     /// #2815 review: a rejected command's `FAIL` entry names the definition
     /// its instance is on in the ENGINE when refused, attributed to the
     /// refusing caller, whatever the trailing read model holds: here its
@@ -8176,6 +8952,103 @@ mod tests {
             .expect("valid demo process")
     }
 
+    /// #3270: the bounded durability wait reports each outcome, and a write
+    /// the writer never answers (a wedged writer) resolves as `TimedOut`
+    /// instead of stranding the waiter.
+    #[tokio::test]
+    async fn bounded_durable_wait_never_strands_the_waiter() {
+        let limit = Duration::from_millis(50);
+        let (tx, rx) = oneshot::channel();
+        tx.send(()).unwrap();
+        assert_eq!(
+            Commit::from_ack(rx).wait_durable_within(limit).await,
+            DurableWait::Durable
+        );
+        assert_eq!(
+            Commit::ready().wait_durable_within(limit).await,
+            DurableWait::Durable
+        );
+        let (tx, rx) = oneshot::channel::<()>();
+        drop(tx);
+        assert_eq!(
+            Commit::from_ack(rx).wait_durable_within(limit).await,
+            DurableWait::NotDurable
+        );
+        assert_eq!(
+            Commit::failed().wait_durable_within(limit).await,
+            DurableWait::NotDurable
+        );
+        let (_held, rx) = oneshot::channel::<()>();
+        assert_eq!(
+            Commit::from_ack(rx).wait_durable_within(limit).await,
+            DurableWait::TimedOut
+        );
+    }
+
+    #[test]
+    fn most_stuck_stage_prefers_the_wedged_writer_over_a_fresh_idle_one() {
+        // Partition A wedged in fsync since t=100; partition B just went idle.
+        let slots = [(WriterStage::Fsync, 100), (WriterStage::Idle, 990)];
+        assert_eq!(
+            most_stuck_stage(&slots, 1000),
+            (WriterStage::Fsync, Duration::from_millis(900))
+        );
+        let rev = [(WriterStage::Idle, 990), (WriterStage::Fsync, 100)];
+        assert_eq!(most_stuck_stage(&rev, 1000).0, WriterStage::Fsync);
+        // Even an older idle writer does not mask a busy one.
+        let slots = [(WriterStage::Idle, 0), (WriterStage::Write, 900)];
+        assert_eq!(most_stuck_stage(&slots, 1000).0, WriterStage::Write);
+        assert_eq!(
+            most_stuck_stage(&[], 5),
+            (WriterStage::Idle, Duration::ZERO)
+        );
+    }
+
+    #[test]
+    fn writer_stage_reports_a_wedged_writer_while_another_keeps_transitioning() {
+        let (wedged_tx, wedged_rx) = std::sync::mpsc::channel::<()>();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+        let wedged = thread::spawn(move || {
+            enter_writer_stage(WriterStage::Fsync);
+            ready_tx.send(()).ok();
+            wedged_rx.recv().ok();
+            enter_writer_stage(WriterStage::Idle);
+        });
+        ready_rx.recv().ok();
+        thread::sleep(Duration::from_millis(5));
+        let healthy = thread::spawn(|| {
+            for _ in 0..100 {
+                enter_writer_stage(WriterStage::Write);
+                enter_writer_stage(WriterStage::Ack);
+                enter_writer_stage(WriterStage::Idle);
+            }
+        });
+        healthy.join().ok();
+        // Other tests' writers share the registry, so assert on membership:
+        // the healthy writer's transitions did not overwrite the wedged slot.
+        assert!(
+            writer_stage_snapshots()
+                .iter()
+                .any(|&(s, _)| s == WriterStage::Fsync)
+        );
+        assert_ne!(writer_stage().0, WriterStage::Idle);
+        wedged_tx.send(()).ok();
+        wedged.join().ok();
+    }
+
+    #[test]
+    fn writer_stage_round_trips_every_stage() {
+        for stage in [
+            WriterStage::Idle,
+            WriterStage::Write,
+            WriterStage::Fsync,
+            WriterStage::Ack,
+            WriterStage::Seal,
+        ] {
+            assert_eq!(WriterStage::from_code(stage.code()), stage);
+        }
+    }
+
     /// Epic #1357 failure-injection guard: a poisoned shared-exporter-cell
     /// mutex must be RECOVERED (the guard is taken from the poison), never a
     /// panic — a poisoned cell must not take down the journal write path.
@@ -8214,7 +9087,13 @@ mod tests {
 
         let events = std::sync::Arc::new(vec![Event::ProcessInstanceCompleted { instance_key: 7 }]);
         let bytes: u32 = 42;
-        forward_shared_export(&Some(cell), 0, Some(std::sync::Arc::clone(&events)), bytes);
+        forward_shared_export(
+            &Some(cell),
+            0,
+            Some(std::sync::Arc::clone(&events)),
+            bytes,
+            None,
+        );
 
         let batch = rx
             .try_recv()
@@ -11656,6 +12535,265 @@ mod tests {
         assert!(!journal.engine.is_variables_spilled(key), "rehydrated");
     }
 
+    /// #3397: a call activity's output mapping written into a SPILLED parent
+    /// root scope must be visible to the parent's next job. The spilled set is
+    /// merged with post-spill writes, the newest value winning — never the
+    /// stale spilled payload.
+    #[test]
+    fn call_activity_output_into_spilled_parent_reaches_the_next_job() {
+        use nanobpmn_engine_core::{IoMapping, Mapping, ProcessBuilder, Value};
+
+        fn child() -> nanobpmn_engine_core::ProcessDefinition {
+            ProcessBuilder::new("child")
+                .start_event("c_start")
+                .service_task("c_work", "child-work")
+                .end_event("c_end")
+                .connect("c_start", "c_work")
+                .connect("c_work", "c_end")
+                .build()
+                .expect("valid child")
+        }
+        fn parent() -> nanobpmn_engine_core::ProcessDefinition {
+            ProcessBuilder::new("parent")
+                .start_event("start")
+                .call_activity_with_propagation("implement", "child", true, false)
+                .with_io(
+                    "implement",
+                    IoMapping {
+                        inputs: Vec::new(),
+                        outputs: vec![Mapping {
+                            source: "=status".to_string(),
+                            target: "status".to_string(),
+                        }],
+                    },
+                )
+                .service_task("record", "record-work")
+                .end_event("done")
+                .connect("start", "implement")
+                .connect("implement", "record")
+                .connect("record", "done")
+                .build()
+                .expect("valid parent")
+        }
+
+        let mut journal = Journal::in_memory();
+        let store = Arc::new(crate::varspill::VarSpillStore::open(None).expect("in-memory store"));
+        journal.set_spill(Arc::clone(&store), 0);
+        let _ = journal
+            .apply_synced(Command::DeployProcess(child()))
+            .unwrap();
+        let _ = journal
+            .apply_synced(Command::DeployProcess(parent()))
+            .unwrap();
+
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert("status".to_string(), Value::Null);
+        vars.insert("data".to_string(), Value::Str("payload".to_string()));
+        let events = journal
+            .apply_synced(Command::create_instance_with("parent", vars))
+            .unwrap();
+        let parent_key = events.iter().find_map(|e| e.instance_key()).unwrap();
+
+        // Spill the parent (parked on the call activity) while the child runs.
+        // The sweep may not pick a job-less parent; shed it by hand exactly as
+        // the sweep would (the production incident had such rows on disk).
+        if !journal.engine.is_variables_spilled(parent_key) {
+            let payload = journal
+                .engine
+                .spill_variables(parent_key)
+                .expect("spillable");
+            store.put(parent_key, &payload).expect("row written");
+        }
+        assert!(
+            journal.engine.is_variables_spilled(parent_key),
+            "the call-activity-parked parent spilled its root payload"
+        );
+
+        let child_jobs = journal.activate_jobs("child-work", "w", 1, 60_000, 0);
+        assert_eq!(child_jobs.len(), 1, "the child job activates");
+        let mut out = std::collections::BTreeMap::new();
+        out.insert("status".to_string(), Value::Str("opened".to_string()));
+        let _ = journal
+            .apply_synced(Command::complete_job_with(child_jobs[0].key, out))
+            .unwrap();
+        // Re-spill whatever went resident, then activate the parent's next job.
+        journal.force_spill_scan();
+
+        let jobs = journal.activate_jobs("record-work", "w", 1, 60_000, 0);
+        assert_eq!(jobs.len(), 1, "the parent's next job activates");
+        assert_eq!(
+            jobs[0].variables.get("status"),
+            Some(&Value::Str("opened".to_string())),
+            "the child's mapped output wins over the stale spilled value"
+        );
+        assert_eq!(
+            jobs[0].variables.get("data"),
+            Some(&Value::Str("payload".to_string())),
+            "the untouched spilled variable is restored"
+        );
+    }
+
+    /// Parent `parent` calling `child` (a job `child-work`, or a user task),
+    /// propagating `status` back; after the call activity an exclusive
+    /// gateway reads the untouched root variable `data` before any job
+    /// activates, routing to `record` (job `record-work`) or `wrong`.
+    fn spilled_parent_fixture(
+        journal: &mut Journal,
+        store: &Arc<crate::varspill::VarSpillStore>,
+        child_user_task: bool,
+    ) -> Key {
+        use nanobpmn_engine_core::{IoMapping, Mapping, ProcessBuilder, Value};
+
+        let c = ProcessBuilder::new("child").start_event("c_start");
+        let c = if child_user_task {
+            c.user_task("c_work")
+        } else {
+            c.service_task("c_work", "child-work")
+        };
+        let child = c
+            .end_event("c_end")
+            .connect("c_start", "c_work")
+            .connect("c_work", "c_end")
+            .build()
+            .expect("valid child");
+        let parent = ProcessBuilder::new("parent")
+            .start_event("start")
+            .call_activity_with_propagation("implement", "child", true, false)
+            .with_io(
+                "implement",
+                IoMapping {
+                    inputs: Vec::new(),
+                    outputs: vec![Mapping {
+                        source: "=status".to_string(),
+                        target: "status".to_string(),
+                    }],
+                },
+            )
+            .exclusive_gateway("route")
+            .service_task("record", "record-work")
+            .service_task("wrong", "wrong-work")
+            .end_event("done")
+            .end_event("wrong_done")
+            .connect("start", "implement")
+            .connect("implement", "route")
+            .connect_when("route", "record", "=data = \"payload\"")
+            .connect_when("route", "wrong", "=not(data = \"payload\")")
+            .connect("record", "done")
+            .connect("wrong", "wrong_done")
+            .build()
+            .expect("valid parent");
+        let _ = journal.apply_synced(Command::DeployProcess(child)).unwrap();
+        let _ = journal
+            .apply_synced(Command::DeployProcess(parent))
+            .unwrap();
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert("status".to_string(), Value::Null);
+        vars.insert("data".to_string(), Value::Str("payload".to_string()));
+        let events = journal
+            .apply_synced(Command::create_instance_with("parent", vars))
+            .unwrap();
+        let parent_key = events.iter().find_map(|e| e.instance_key()).unwrap();
+        if !journal.engine.is_variables_spilled(parent_key) {
+            let payload = journal
+                .engine
+                .spill_variables(parent_key)
+                .expect("spillable");
+            store.put(parent_key, &payload).expect("row written");
+        }
+        assert!(journal.engine.is_variables_spilled(parent_key));
+        parent_key
+    }
+
+    /// #3397 review: the parent's continuation (a gateway reading an
+    /// untouched spilled root variable) runs inside the child's completion,
+    /// before any job activates, so the activation-time merge cannot mask a
+    /// missing eager restore: without it the gateway sees `data` absent and
+    /// routes to `wrong`.
+    #[test]
+    fn spilled_parent_gateway_reads_restored_variables_during_child_completion() {
+        use nanobpmn_engine_core::Value;
+
+        let mut journal = Journal::in_memory();
+        let store = Arc::new(crate::varspill::VarSpillStore::open(None).expect("in-memory store"));
+        journal.set_spill(Arc::clone(&store), 0);
+        let _parent = spilled_parent_fixture(&mut journal, &store, false);
+
+        let child_jobs = journal.activate_jobs("child-work", "w", 1, 60_000, 0);
+        assert_eq!(child_jobs.len(), 1);
+        let mut out = std::collections::BTreeMap::new();
+        out.insert("status".to_string(), Value::Str("opened".to_string()));
+        let _ = journal
+            .apply_synced(Command::complete_job_with(child_jobs[0].key, out))
+            .unwrap();
+        assert!(
+            journal
+                .activate_jobs("wrong-work", "w", 1, 60_000, 0)
+                .is_empty(),
+            "the gateway must not evaluate against the empty spill placeholder"
+        );
+        assert_eq!(
+            journal
+                .activate_jobs("record-work", "w", 1, 60_000, 0)
+                .len(),
+            1,
+            "the gateway read the restored `data`"
+        );
+    }
+
+    /// #3397 review: a retried settlement of an already-settled job or a
+    /// terminal user task resolves without cascading, so an unreadable spill
+    /// row on its (now re-spilled) owner's ancestor must not turn the normal
+    /// replay/terminal result into `InstanceUnavailable`.
+    #[test]
+    fn settled_retry_ignores_unreadable_spill_rows_of_its_ancestors() {
+        use nanobpmn_engine_core::Value;
+
+        for user_task in [false, true] {
+            let path = restart_store_path(if user_task {
+                "retry-ut-3397"
+            } else {
+                "retry-job-3397"
+            });
+            let mut journal = Journal::in_memory();
+            let store = Arc::new(crate::varspill::VarSpillStore::open(Some(&path)).unwrap());
+            journal.set_spill(Arc::clone(&store), 0);
+            let parent = spilled_parent_fixture(&mut journal, &store, user_task);
+
+            let mut out = std::collections::BTreeMap::new();
+            out.insert("status".to_string(), Value::Str("opened".to_string()));
+            let settle = if user_task {
+                let task_key = *journal
+                    .engine
+                    .state()
+                    .user_tasks
+                    .keys()
+                    .next()
+                    .expect("child user task");
+                Command::CompleteUserTask {
+                    user_task_key: task_key,
+                    variables: out,
+                }
+            } else {
+                let jobs = journal.activate_jobs("child-work", "w", 1, 60_000, 0);
+                Command::complete_job_with(jobs[0].key, out)
+            };
+            let _ = journal.apply_synced(settle.clone()).unwrap();
+
+            // Re-spill the parent, then make its row unreadable.
+            if !journal.engine.is_variables_spilled(parent) {
+                let payload = journal.engine.spill_variables(parent).expect("spillable");
+                store.put(parent, &payload).expect("row written");
+            }
+            corrupt_row(&path, "spill", "vars", parent);
+
+            if let Err(EngineError::InstanceUnavailable { .. }) = journal.apply_synced(settle) {
+                panic!(
+                    "a settled retry (user_task={user_task}) must not read its ancestors' spill rows"
+                );
+            }
+        }
+    }
+
     #[test]
     fn migration_of_a_spilled_instance_arms_boundaries_with_restored_variables() {
         use nanobpmn_engine_core::{Event, ProcessBuilder, Value};
@@ -12254,7 +13392,16 @@ mod tests {
         // cap. The window is also charged by resident-instance growth.
         use nanobpmn_engine_core::Value;
 
-        const CAP: usize = 8192;
+        // #3484: the loop samples the O(resident) reference scan after every
+        // create (and in a debug build each backstop scan re-derives the
+        // candidate index too), so the test is quadratic in CAP: 8192 timed
+        // out at nextest's 180 s debug limit. The smallest cap whose cap/8
+        // skip window is not below the SPILL_CHECK_INTERVAL floor keeps the
+        // property: an uncharged window of cap/8 two-candidate creates
+        // overshoots the cap/8 headroom by cap/8, far over the `+ 2` slack
+        // (verified: with the charge check disabled this fails at 2304).
+        const CAP: usize = 2048;
+        const _: () = assert!(CAP / 8 >= super::SPILL_CHECK_INTERVAL as usize);
         let child = ProcessBuilder::new("mc_child")
             .start_event("cs")
             .service_task("cwork", "child-work")
@@ -12662,6 +13809,38 @@ mod tests {
             journal.engine.resident_spillable_count(),
             1,
             "the hard-cap backstop sheds the backlog down to hard_cap"
+        );
+    }
+
+    /// #3927 review: installing a pre-latch (v0.27.0) leader's snapshot that
+    /// holds neither the `subscription-process-id-v1` latch nor any
+    /// id-bearing subscription must not clear the requirement this replica
+    /// already recorded, or a later snapshot-only restart loses it.
+    #[test]
+    fn legacy_snapshot_install_keeps_the_subscription_process_id_latch() {
+        let mut journal = Journal::in_memory_partition(0);
+        let _ = journal
+            .apply_synced(Command::DeployProcess(demo()))
+            .unwrap();
+        let mut latched = journal.engine_snapshot();
+        latched.state.subscription_process_id_latched = true;
+        journal.restore_engine_from_snapshot(latched).unwrap();
+        assert!(journal.engine().state().subscription_process_id_latched);
+
+        let mut legacy = journal.engine_snapshot();
+        legacy.state.subscription_process_id_latched = false;
+        assert!(legacy.state.message_subscriptions.is_empty());
+        journal.restore_engine_from_snapshot(legacy).unwrap();
+        assert!(
+            journal.engine().state().subscription_process_id_latched,
+            "a legacy snapshot install must keep the recorded latch"
+        );
+        // It survives into the next snapshot (what a restart restores from).
+        assert!(
+            journal
+                .engine_snapshot()
+                .state
+                .subscription_process_id_latched
         );
     }
 
@@ -13797,6 +14976,103 @@ mod tests {
             "the non-durable spill row was discarded on recovery"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #3579: capture validation reads nothing on the engine actor until a
+    /// streaming write signals a key; then it re-peeks only that key. A
+    /// signalled row that is present costs one read and quarantines nothing.
+    #[test]
+    fn capture_repeeks_only_signalled_keys() {
+        use nanobpmn_engine_core::Value;
+
+        let mut journal = Journal::in_memory();
+        let varstore = Arc::new(crate::varstore::VarStore::open(None).unwrap());
+        let spill = Arc::new(crate::varspill::VarSpillStore::open(None).unwrap());
+        journal.set_varstore(Arc::clone(&varstore));
+        journal.set_spill(spill, 0);
+        let _ = journal
+            .apply_synced(Command::DeployProcess(demo()))
+            .unwrap();
+        let mut keys = Vec::new();
+        for i in 0..3 {
+            let mut vars = std::collections::BTreeMap::new();
+            vars.insert("data".to_string(), Value::Str(format!("p-{i}")));
+            let events = journal
+                .apply_synced(Command::create_instance_with("demo", vars))
+                .unwrap();
+            keys.push(events.iter().find_map(|e| e.instance_key()).unwrap());
+        }
+        journal.force_spill_scan();
+        assert!(journal.instance(keys[0]).unwrap().variables_spilled);
+
+        let before = journal.offheap_validation_reads();
+        assert_eq!(journal.validate_offheap_for_streaming(), Some(Vec::new()));
+        assert_eq!(
+            journal.offheap_validation_reads(),
+            before,
+            "no signal, no reads"
+        );
+
+        journal.offheap_validated.signal.raise(keys[1]);
+        assert_eq!(journal.validate_offheap_for_streaming(), Some(Vec::new()));
+        assert_eq!(
+            journal.offheap_validation_reads() - before,
+            1,
+            "only the signalled key is re-peeked"
+        );
+        assert!(journal.quarantined_orphans().is_empty());
+        assert!(
+            journal.offheap_validated.signal.take().is_empty(),
+            "the signal is consumed"
+        );
+    }
+
+    /// #3579: a signalled key whose row is definitively absent triggers the
+    /// full sweep in the same capture, quarantining EVERY lost row (not one
+    /// row per tick), including lost rows the writer never reached.
+    #[test]
+    fn signalled_absent_row_sweeps_and_quarantines_every_lost_row() {
+        use nanobpmn_engine_core::Value;
+
+        let mut journal = Journal::in_memory();
+        let varstore = Arc::new(crate::varstore::VarStore::open(None).unwrap());
+        let spill = Arc::new(crate::varspill::VarSpillStore::open(None).unwrap());
+        journal.set_varstore(Arc::clone(&varstore));
+        journal.set_spill(spill, 0);
+        let _ = journal
+            .apply_synced(Command::DeployProcess(demo()))
+            .unwrap();
+        let mut keys = Vec::new();
+        for i in 0..3 {
+            let mut vars = std::collections::BTreeMap::new();
+            vars.insert("data".to_string(), Value::Str(format!("p-{i}")));
+            let events = journal
+                .apply_synced(Command::create_instance_with("demo", vars))
+                .unwrap();
+            keys.push(events.iter().find_map(|e| e.instance_key()).unwrap());
+        }
+        journal.force_spill_scan();
+        // Lose every pending spill row (none were made durable).
+        varstore.discard_pending(&[0]).unwrap();
+
+        // The writer failed on the first key only (it stops at the first).
+        journal.offheap_validated.signal.raise(keys[0]);
+        let before = journal.offheap_validation_reads();
+        assert!(
+            journal.validate_offheap_for_streaming().is_some(),
+            "a local capture quarantines, it does not abort"
+        );
+        assert!(
+            journal.offheap_validation_reads() - before > 1,
+            "the absence escalated to the full sweep"
+        );
+        for key in &keys {
+            assert!(
+                journal.quarantined_orphans().contains(key),
+                "lost row {key} quarantined in this capture"
+            );
+            assert!(!journal.instance(*key).unwrap().variables_spilled);
+        }
     }
 
     // #1331 (lean path): a cold-spilled (wholly off-heap) instance must survive a
@@ -15907,6 +17183,7 @@ mod tests {
         for i in 0..5 {
             journal
                 .apply_synced(Command::CorrelateMessage {
+                    synchronous_correlation: false,
                     message_name: format!("nobody-{i}"),
                     correlation_key: "c".into(),
                     variables: BTreeMap::new(),
@@ -16992,6 +18269,7 @@ mod tests {
             kind,
             metadata: Default::default(),
             distributed: false,
+            revision: 0,
         };
         let dir = temp_dir_1556("cluster-vars");
         let before = {
@@ -18498,5 +19776,128 @@ mod start_admission_tests {
             "fires once pressure clears: {events:?}"
         );
         assert!(!journal.has_due_timers(u64::MAX), "one-shot fired");
+    }
+}
+
+/// #3707: a running instance whose first parallel branch's embedded
+/// sub-process has ended, while a sibling sub-process polls on a timer, must
+/// stay in the engine's live set through every spill/rehydrate cycle — the
+/// read model retires any `Active` row absent from it as `Completed`.
+#[cfg(test)]
+mod issue_3707_live_set {
+    use std::{collections::BTreeMap, sync::Arc};
+
+    use nanobpmn_engine_core::{Command, Event, Key, Value};
+
+    use super::Journal;
+
+    const XML: &str = r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+        xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+      <bpmn:process id="p" isExecutable="true">
+        <bpmn:startEvent id="s" />
+        <bpmn:parallelGateway id="fork" />
+        <bpmn:subProcess id="n0">
+          <bpmn:startEvent id="n0_s" />
+          <bpmn:serviceTask id="n0_work">
+            <bpmn:extensionElements><zeebe:taskDefinition type="work" /></bpmn:extensionElements>
+          </bpmn:serviceTask>
+          <bpmn:endEvent id="n0_end" />
+          <bpmn:sequenceFlow id="n0_f1" sourceRef="n0_s" targetRef="n0_work" />
+          <bpmn:sequenceFlow id="n0_f2" sourceRef="n0_work" targetRef="n0_end" />
+        </bpmn:subProcess>
+        <bpmn:subProcess id="n9">
+          <bpmn:startEvent id="n9_s" />
+          <bpmn:subProcess id="n9_probeLoop">
+            <bpmn:startEvent id="n9_ls" />
+            <bpmn:exclusiveGateway id="n9_merge" />
+            <bpmn:serviceTask id="n9_probe">
+              <bpmn:extensionElements><zeebe:taskDefinition type="probe" /></bpmn:extensionElements>
+            </bpmn:serviceTask>
+            <bpmn:exclusiveGateway id="n9_done" default="n9_again" />
+            <bpmn:intermediateCatchEvent id="n9_waitPoll">
+              <bpmn:timerEventDefinition><bpmn:timeDuration>PT5M</bpmn:timeDuration></bpmn:timerEventDefinition>
+            </bpmn:intermediateCatchEvent>
+            <bpmn:endEvent id="n9_lend" />
+            <bpmn:sequenceFlow id="n9_l1" sourceRef="n9_ls" targetRef="n9_merge" />
+            <bpmn:sequenceFlow id="n9_l2" sourceRef="n9_merge" targetRef="n9_probe" />
+            <bpmn:sequenceFlow id="n9_l3" sourceRef="n9_probe" targetRef="n9_done" />
+            <bpmn:sequenceFlow id="n9_yes" sourceRef="n9_done" targetRef="n9_lend">
+              <bpmn:conditionExpression>=ready = true</bpmn:conditionExpression>
+            </bpmn:sequenceFlow>
+            <bpmn:sequenceFlow id="n9_again" sourceRef="n9_done" targetRef="n9_waitPoll" />
+            <bpmn:sequenceFlow id="n9_l4" sourceRef="n9_waitPoll" targetRef="n9_merge" />
+          </bpmn:subProcess>
+          <bpmn:endEvent id="n9_end" />
+          <bpmn:sequenceFlow id="n9_f1" sourceRef="n9_s" targetRef="n9_probeLoop" />
+          <bpmn:sequenceFlow id="n9_f2" sourceRef="n9_probeLoop" targetRef="n9_end" />
+        </bpmn:subProcess>
+        <bpmn:parallelGateway id="join" />
+        <bpmn:endEvent id="e" />
+        <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="fork" />
+        <bpmn:sequenceFlow id="f2" sourceRef="fork" targetRef="n0" />
+        <bpmn:sequenceFlow id="f3" sourceRef="fork" targetRef="n9" />
+        <bpmn:sequenceFlow id="f4" sourceRef="n0" targetRef="join" />
+        <bpmn:sequenceFlow id="f5" sourceRef="n9" targetRef="join" />
+        <bpmn:sequenceFlow id="f6" sourceRef="join" targetRef="e" />
+      </bpmn:process>
+    </bpmn:definitions>"#;
+
+    fn assert_live(journal: &Journal, inst: Key, at: &str) {
+        let mut live = std::collections::BTreeSet::new();
+        journal.collect_live_instance_keys(&mut live);
+        assert!(
+            live.contains(&inst),
+            "{at}: running instance missing from the live set"
+        );
+    }
+
+    #[test]
+    fn running_instance_stays_live_across_spill_cycles() {
+        let mut journal = Journal::in_memory();
+        let store = Arc::new(crate::varspill::VarSpillStore::open(None).expect("store"));
+        journal.set_cold_spill(store, 1, 0);
+        let def = nanobpmn_engine_core::bpmn::parse_bpmn(XML)
+            .unwrap()
+            .remove(0);
+        let _ = journal.apply_synced(Command::DeployProcess(def)).unwrap();
+        let events = journal.apply_synced(Command::create_instance("p")).unwrap();
+        let inst = events.iter().find_map(|e| e.instance_key()).unwrap();
+        let mut now = 0u64;
+        for round in 0..4 {
+            for ty in ["work", "probe"] {
+                journal.force_cold_spill_all();
+                assert_live(&journal, inst, &format!("round {round} before {ty}"));
+                let evs = journal
+                    .apply_synced(Command::activate_jobs(ty, "w", 10, 600_000, 1))
+                    .unwrap();
+                let keys: Vec<Key> = evs
+                    .iter()
+                    .filter_map(|e| match e {
+                        Event::JobActivated { job_key, .. } => Some(*job_key),
+                        _ => None,
+                    })
+                    .collect();
+                for k in keys {
+                    journal.force_cold_spill_all();
+                    let mut vars = BTreeMap::new();
+                    vars.insert("ready".to_string(), Value::Bool(false));
+                    let evs = journal
+                        .apply_synced(Command::complete_job_with(k, vars))
+                        .unwrap();
+                    assert!(
+                        !evs.iter()
+                            .any(|e| matches!(e, Event::ProcessInstanceCompleted { .. })),
+                        "round {round} {ty}: engine completed the instance"
+                    );
+                    assert_live(&journal, inst, &format!("round {round} after {ty}"));
+                    journal.force_cold_spill_all();
+                    assert_live(&journal, inst, &format!("round {round} after {ty} spill"));
+                }
+            }
+            now += 301_000;
+            journal.force_cold_spill_all();
+            let _ = journal.trigger_timers(now).unwrap();
+            assert_live(&journal, inst, &format!("round {round} after timer"));
+        }
     }
 }

@@ -1,0 +1,735 @@
+//! Snapshot files, the persisted snapshot pointer and the divergence marker.
+
+use super::*;
+
+/// File-backed [`SnapshotData`](RaftConfig::SnapshotData) so a partition snapshot
+/// is serialized to / streamed from disk instead of being materialized as a
+/// `Cursor<Vec<u8>>` in RAM. This keeps snapshot build, cache and transfer memory
+/// bounded (a handful of chunk buffers) rather than holding a full multi-gigabyte
+/// copy of every resident variable — *twice*, once for the returned reader and
+/// once for the cached `current_snapshot` — per partition. That eager double copy
+/// (`serde_json::to_vec` + `data.clone()`) was the "fat snapshot" the lean design
+/// removes. The `path` rides along with the tokio [`File`](tokio::fs::File) so the
+/// state machine can persist / reopen the exact file openraft hands back through
+/// [`install_snapshot`](RaftStateMachine::install_snapshot).
+///
+/// All three async traits simply delegate to the inner file, which is `Unpin`, so
+/// the wrapper is `Unpin` too and can be pin-projected with [`Pin::new`].
+pub struct SnapshotFile {
+    file: tokio::fs::File,
+    path: PathBuf,
+    /// Set on the RECEIVE path only (#1488 review): the in-flight registration
+    /// for this `incoming-*.tmp` file, taken by `install_snapshot` so the file
+    /// is registered from its creation until its promotion rename — a
+    /// concurrent build's reap can never delete it mid-receive.
+    in_flight: Option<InFlightSnapshot>,
+}
+
+impl SnapshotFile {
+    /// A snapshot body opened for reading (build/serve path): never in flight.
+    pub(crate) fn open(file: tokio::fs::File, path: PathBuf) -> Self {
+        Self {
+            file,
+            path,
+            in_flight: None,
+        }
+    }
+
+    /// A receive-path `incoming-*.tmp` body, registered in flight from its
+    /// creation until its promotion rename.
+    pub(super) fn receiving(
+        file: tokio::fs::File,
+        path: PathBuf,
+        in_flight: InFlightSnapshot,
+    ) -> Self {
+        Self {
+            file,
+            path,
+            in_flight: Some(in_flight),
+        }
+    }
+
+    /// The body's path on disk.
+    #[cfg(test)]
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Splits into `(file, path, in_flight)` by value, keeping the in-flight
+    /// registration alive in the caller until it drops it.
+    pub(super) fn into_parts(self) -> (tokio::fs::File, PathBuf, Option<InFlightSnapshot>) {
+        (self.file, self.path, self.in_flight)
+    }
+}
+
+/// The on-disk identity of an open file: `(dev, ino)` on Unix. Used to prove a
+/// path still names the file a handle was opened on (#3925 review).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct FileIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(not(unix))]
+    len: u64,
+    #[cfg(not(unix))]
+    modified: Option<std::time::SystemTime>,
+}
+
+impl FileIdentity {
+    pub(super) fn of(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                dev: meta.dev(),
+                ino: meta.ino(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            }
+        }
+    }
+}
+
+/// Refuses (fails closed) unless `path` — not following a symlink — names
+/// the same file as `handle`. A missing path is a mismatch too.
+pub(super) fn ensure_path_names_handle(path: &Path, handle: FileIdentity) -> std::io::Result<()> {
+    let at_path = std::fs::symlink_metadata(path)?;
+    if !at_path.file_type().is_file() || FileIdentity::of(&at_path) != handle {
+        return Err(std::io::Error::other(format!(
+            "refusing to promote {path:?}: the path no longer names the snapshot file that was read"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+impl SnapshotFile {
+    /// A send-side snapshot handle over `path` (raft_net transfer tests).
+    pub(crate) async fn open_for_test(path: PathBuf) -> std::io::Result<Self> {
+        Ok(Self {
+            file: tokio::fs::File::open(&path).await?,
+            path,
+            in_flight: None,
+        })
+    }
+}
+
+impl tokio::io::AsyncRead for SnapshotFile {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().file).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for SnapshotFile {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.get_mut().file).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().file).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().file).poll_shutdown(cx)
+    }
+}
+
+impl tokio::io::AsyncSeek for SnapshotFile {
+    fn start_seek(self: Pin<&mut Self>, position: std::io::SeekFrom) -> std::io::Result<()> {
+        Pin::new(&mut self.get_mut().file).start_seek(position)
+    }
+
+    fn poll_complete(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<u64>> {
+        Pin::new(&mut self.get_mut().file).poll_complete(cx)
+    }
+}
+
+/// A persisted snapshot: the metadata plus the on-disk path of the serialized
+/// [`EngineSnapshot`] that reconstructs the engine directly (state-based, not
+/// event-replay — its size tracks the live working set rather than growing with
+/// every command ever applied, so the Raft log can be compacted without unbounded
+/// memory growth). The body lives on disk (not a cached `Vec<u8>`) so holding the
+/// current snapshot for the follower catch-up path costs a path, not a full copy
+/// of the state in RAM.
+#[derive(Debug, Clone)]
+pub(super) struct StoredSnapshot {
+    meta: SnapshotMeta,
+    path: PathBuf,
+}
+
+impl StoredSnapshot {
+    /// Pairs a published snapshot's metadata with its on-disk body.
+    pub(crate) fn new(meta: SnapshotMeta, path: PathBuf) -> Self {
+        Self { meta, path }
+    }
+
+    /// The snapshot's metadata (read-only: the published pointer never
+    /// changes behind the publication lock).
+    pub(crate) fn meta(&self) -> &SnapshotMeta {
+        &self.meta
+    }
+
+    /// The snapshot body's path on disk.
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Splits into `(meta, path)` by value.
+    pub(crate) fn into_parts(self) -> (SnapshotMeta, PathBuf) {
+        (self.meta, self.path)
+    }
+}
+
+/// The durable pointer to a partition's current snapshot, persisted next to the
+/// snapshot `.bin` as `current-snapshot.json`.
+///
+/// # Why this exists (the rejoin-brick bug)
+///
+/// By the Raft model the log is the source of truth, and boot used to rebuild
+/// engine state by replaying the *full* durable log — so it unconditionally
+/// deleted every on-disk snapshot as dead. That is only sound while the log is
+/// never compacted. But openraft snapshots then **purges** the log (persisting a
+/// `last_purged` marker and dropping every covered entry). After a purge the
+/// snapshot is the ONLY source for the `[0, last_purged]` prefix; deleting it on
+/// the next boot left openraft with a `last_purged` marker but no snapshot and no
+/// entries below it, so hosting the partition failed with a degenerate
+/// `expected [0, N), got [None, None)` log read and the partition never formed
+/// its group (received zero traffic thereafter).
+///
+/// The pointer is written atomically once the `.bin` is fsync'd and **before**
+/// openraft is allowed to purge the log the snapshot subsumes, so a restart can
+/// always restore the exact state a subsequent purge relied on.
+#[derive(Serialize, Deserialize)]
+pub(super) struct PersistedSnapshotPtr {
+    /// File name (not the full path) of the current snapshot `.bin`, resolved
+    /// against the snapshot dir so the pointer survives a data-dir move.
+    pub(super) file: String,
+    pub(super) last_log_id: Option<LogId>,
+    pub(super) last_membership: StoredMembership,
+    /// Informational only since openraft 0.10 dropped `SnapshotMeta::snapshot_id`
+    /// (#3399): still written so a pointer stays readable by an older build,
+    /// never read back.
+    #[serde(default)]
+    pub(super) snapshot_id: String,
+}
+
+/// The informational snapshot id recorded in the pointer:
+/// `<term>-<node>-<index>`, or `--` for an empty snapshot (the pre-0.10 id
+/// minus its build counter).
+pub(super) fn snapshot_id_of(meta: &SnapshotMeta) -> String {
+    match &meta.last_log_id {
+        Some(last) => format!(
+            "{}-{}-{}",
+            last.leader_id.term, last.leader_id.node_id, last.index
+        ),
+        None => "--".to_string(),
+    }
+}
+
+/// Re-serializes an installed snapshot body at `path` (fsync'd, replaced
+/// atomically by the streaming writer) after this replica amended its state
+/// (#3927 review: a carried `subscription-process-id-v1` latch). The header is
+/// stamped at the format the amended state requires, exactly as a locally
+/// built Raft snapshot is, so the body this replica forwards is self-describing.
+pub(super) fn rewrite_installed_snapshot_body(
+    path: &Path,
+    covered: u64,
+    body: nanobpmn_engine_core::EngineSnapshot,
+) -> std::io::Result<std::fs::File> {
+    let header = nano_server_storage::seglog::snapshot_envelope_header_line(
+        path.parent().unwrap_or_else(|| Path::new(".")),
+        body.state.snapshot_format_version(),
+    )?;
+    let (control, instances) =
+        nano_server_storage::snapstream::StreamingCapture::deferred(body).into_parts();
+    // The returned handle was fsynced and is still open on the promoted
+    // body: the caller derives the publication identity from it (#3927).
+    nano_server_storage::snapstream::write_streaming_snapshot_retaining(
+        nano_server_storage::snapstream::StreamWrite {
+            path,
+            header_line: &header,
+            covered_events: covered,
+            base_id: None,
+            control,
+            instances,
+            cold: &[],
+            read_cold: |_key| {
+                Err(std::io::Error::other(
+                    "an installed snapshot body has no cold tier",
+                ))
+            },
+            // The installed body is self-contained: nothing is spilled.
+            resolve_spilled: |_snap| Ok(()),
+            control_only: false,
+        },
+    )
+}
+
+pub(super) fn snapshot_ptr_path(dir: &Path) -> PathBuf {
+    dir.join("current-snapshot.json")
+}
+
+/// Moves a diverged replica's snapshot aside (#1664) so a rebuild cannot
+/// restore its possibly diverged state, while keeping it for forensics: BOTH
+/// the pointer and the `.bin` body it names are renamed under a
+/// `diverged-<index>-` prefix. Every reclamation path (the constructor sweep,
+/// [`reap_superseded_snapshots`], the `incoming-*` sweep) only touches
+/// `snap-*` / `incoming-*` / the live pointer, so quarantined artifacts are
+/// never reclaimed in a durable snapshot dir. (A VOLATILE member's whole dir is
+/// throwaway by definition and is removed on retirement; forensics retention
+/// is a durable-dir guarantee.)
+pub(super) fn quarantine_snapshot_ptr(dir: &Path, index: u64) {
+    let ptr = snapshot_ptr_path(dir);
+    if !ptr.is_file() {
+        return;
+    }
+    // Body first: once the pointer is gone a sweep may treat the body as an
+    // unreferenced `snap-*` file.
+    if let Some(stored) = read_snapshot_ptr(dir)
+        && let Some(name) = stored.path.file_name().and_then(|n| n.to_str())
+    {
+        let aside = dir.join(quarantined_name(index, name));
+        if let Err(e) = std::fs::rename(&stored.path, &aside) {
+            tracing::error!(target: super::LOG_TARGET, path = ?stored.path, error = %e, "could not quarantine a diverged snapshot body");
+        }
+    }
+    let aside = dir.join(quarantined_name(index, "current-snapshot.json"));
+    if let Err(e) = std::fs::rename(&ptr, &aside) {
+        tracing::error!(target: super::LOG_TARGET, ?ptr, error = %e, "could not quarantine a diverged snapshot pointer");
+    }
+}
+
+/// The ONE canonical location of a partition's crash-durable divergence
+/// marker (#1691). Every bootstrap constructor resolves it through this
+/// function, so a fresh receiver, a durable member and a single-voter durable
+/// boot of the same partition all publish, look up and clear the SAME file:
+///
+/// - anchored at the engine journal's durable segmented-log directory
+///   (`journal_durable_dir`) when it has one — stable per partition across
+///   boots regardless of whether this boot's RAFT log is durable — else at
+///   the member's snapshot directory (a volatile journal has no durable state
+///   to fence);
+/// - namespaced by `partition_id`, because owned journals opened from one
+///   `SharedWriter` share a single directory: an un-namespaced marker would
+///   let one partition's resync clear a sibling's fence, or a sibling's
+///   divergence refuse a healthy partition's boot.
+///
+/// Its name matches no reclamation sweep (`snap-*` / `incoming-*` / the live
+/// pointer), so it survives every reap until an authoritative leader resync
+/// is durably installed.
+pub(super) fn divergence_marker_path(
+    journal_durable_dir: Option<&Path>,
+    snapshot_dir: &Path,
+    partition_id: u64,
+) -> PathBuf {
+    journal_durable_dir
+        .unwrap_or(snapshot_dir)
+        .join(format!("divergence-marker-p{partition_id}.json"))
+}
+
+/// The marker's directory (for creation and the dir fsync that makes a
+/// rename/unlink durable).
+pub(super) fn marker_parent(marker: &Path) -> std::io::Result<&Path> {
+    marker.parent().ok_or_else(|| {
+        std::io::Error::other(format!("divergence marker {marker:?} has no parent dir"))
+    })
+}
+
+/// Durably records `d` at `marker` (#1691): tmp write + fsync + rename + dir
+/// fsync, so a crash after the fail-stop can never resume the diverged
+/// journal. The staging file is derived from the (partition-namespaced)
+/// marker name, so sibling partitions sharing a directory never collide.
+pub(super) fn write_divergence_marker(marker: &Path, d: &Divergence) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec(d)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let dir = marker_parent(marker)?;
+    std::fs::create_dir_all(dir)?;
+    let tmp = divergence_marker_staging_path(marker);
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, marker)?;
+    sync_dir(dir)
+}
+
+/// The staging file a marker publication writes before its atomic rename:
+/// derived from the partition-namespaced marker path (plus the process id).
+pub(super) fn divergence_marker_staging_path(marker: &Path) -> PathBuf {
+    let mut name = marker.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".tmp-{}", std::process::id()));
+    marker.with_file_name(name)
+}
+
+/// Fsyncs `dir` so a rename/unlink in it is durable; failures propagate (a
+/// swallowed directory fsync would report a non-durable fence as durable).
+///
+/// Unix only: a directory handle can be fsynced there. Windows cannot open a
+/// directory through `std::fs::File` (it needs `FILE_FLAG_BACKUP_SEMANTICS`),
+/// so the non-Unix variant is a documented no-op (see its limitation note)
+/// rather than a barrier that fails every publication.
+#[cfg(unix)]
+pub(super) fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::File::open(dir)?.sync_all()
+}
+
+/// Known limitation: on non-Unix targets this is NOT a durability barrier.
+/// It returns `Ok(())` without syncing, so callers must not read success as a
+/// guarantee that a snapshot rename or unlink survives power loss there.
+/// Tracked in https://github.com/nanobpm/nano-bpm/issues/4059.
+#[cfg(not(unix))]
+pub(super) fn sync_dir(_dir: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Establishes the boot-time divergence fence (#1691), failing closed: when
+/// the detailed marker cannot be published (e.g. a full disk), it falls back
+/// to an EMPTY marker file at the marker path — a create needs no data
+/// blocks — which [`read_divergence_marker`] reads as an undecodable marker
+/// and therefore still refuses the boot.
+pub(super) fn persist_divergence_fence(marker: &Path, d: &Divergence) -> std::io::Result<()> {
+    let Err(detailed) = write_divergence_marker(marker, d) else {
+        return Ok(());
+    };
+    let fallback = (|| {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(marker)?
+            .sync_all()?;
+        sync_dir(marker_parent(marker)?)
+    })();
+    match fallback {
+        Ok(()) => Err(std::io::Error::other(format!(
+            "detailed divergence marker failed ({detailed}); an empty fail-closed marker was \
+             published instead"
+        ))),
+        Err(e) => Err(std::io::Error::other(format!(
+            "divergence marker failed ({detailed}) and so did the fallback fence ({e})"
+        ))),
+    }
+}
+
+/// Reads the durable divergence marker (#1691). An unreadable/undecodable
+/// marker still means "diverged": it fails closed as a marker of unknown
+/// detail rather than being ignored.
+pub(super) fn read_divergence_marker(marker: &Path) -> Option<Result<Divergence, String>> {
+    // `symlink_metadata`, not `exists()`: a lookup error other than NotFound
+    // must fail closed rather than read as "no marker".
+    match std::fs::symlink_metadata(marker) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => return Some(Err(format!("marker lookup failed: {e}"))),
+        Ok(_) => {}
+    }
+    Some(
+        std::fs::read(marker)
+            .map_err(|e| e.to_string())
+            .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string())),
+    )
+}
+
+/// Clears the divergence marker (#1691) once an authoritative leader snapshot
+/// is durably installed, fsyncing the directory so the unlink is durable.
+pub(super) fn clear_divergence_marker(marker: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(marker) {
+        Ok(()) => {}
+        // Still sync below: a retry must complete an earlier failed barrier.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    sync_dir(marker_parent(marker)?)
+}
+
+/// A boot REFUSED because the partition's crash-durable divergence marker
+/// (#1691) is present: its local journal/snapshot is known to have diverged
+/// from the replicated history, so the replica must not start as a voter or
+/// state machine over it. Typed (downcast it from the bootstrap's
+/// `anyhow::Error`) and operator-actionable: [`Display`](std::fmt::Display)
+/// names the partition, the marker and the remedy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DivergedBootRefused {
+    /// The refused partition.
+    pub partition_id: u64,
+    /// The canonical marker file that refused the boot.
+    pub marker: PathBuf,
+    /// The recorded divergence, or why the marker could not be decoded (an
+    /// undecodable marker still refuses — it fails closed).
+    pub divergence: Result<Divergence, String>,
+}
+
+impl std::fmt::Display for DivergedBootRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "partition {}: refusing to boot from known-diverged local state (",
+            self.partition_id
+        )?;
+        match &self.divergence {
+            Ok(d) => write!(f, "{d}")?,
+            Err(e) => write!(f, "unreadable divergence marker: {e}")?,
+        }
+        write!(
+            f,
+            "; marker {:?}). Remedy: wipe this partition's local data (journal and Raft \
+             state) and rejoin the group, or resync it from the leader's snapshot; the \
+             marker is cleared only by an authoritative resync (#1691)",
+            self.marker
+        )
+    }
+}
+
+impl std::error::Error for DivergedBootRefused {}
+
+/// The engine journal's durable dir every bootstrap constructor feeds to
+/// [`divergence_marker_path`] (#1691): the single input that makes all of
+/// them resolve the same marker for a partition.
+pub(super) async fn journal_durable_dir(engine: &DeepthiHandle) -> Option<PathBuf> {
+    engine
+        .with(|j| j.durable_dir().map(Path::to_path_buf))
+        .await
+}
+
+/// The boot-time divergence gate (#1691), run by EVERY bootstrap constructor
+/// BEFORE any fallible setup (snapshot-dir creation, log-store open): a setup
+/// failure must never abort construction before a known-diverged journal is
+/// fenced. Resolves the partition's canonical marker
+/// ([`divergence_marker_path`]) and, when it is present, fences the engine
+/// (`abort_raft_entry`) and fails closed with a typed [`DivergedBootRefused`]
+/// — a refused member is never hosted, and with no Raft member registered the
+/// server's direct (non-Raft) write paths would otherwise append to the very
+/// known-diverged journal this refusal protects. The journal's fence fails
+/// every command closed until the operator remedy (wipe + rejoin, or a leader
+/// resync). No marker → `Ok(())` and construction proceeds.
+///
+/// This is the pre-construction half of the gate; [`PartitionStateMachine`]'s
+/// own `refuse_diverged_boot` re-checks the same marker at boot-state restore
+/// (a no-op by then), so the gate also holds for any construction path that
+/// does not call here first.
+pub(super) async fn refuse_diverged_boot_before_setup(
+    engine: &DeepthiHandle,
+    journal_durable_dir: Option<&Path>,
+    snapshot_dir: &Path,
+    partition_id: u64,
+) -> anyhow::Result<()> {
+    let marker = divergence_marker_path(journal_durable_dir, snapshot_dir, partition_id);
+    if let Some(divergence) = read_divergence_marker(&marker) {
+        engine.with(|journal| journal.abort_raft_entry()).await;
+        return Err(DivergedBootRefused {
+            partition_id,
+            marker,
+            divergence,
+        }
+        .into());
+    }
+    Ok(())
+}
+
+/// The name a diverged snapshot artifact is quarantined under (#1664): a
+/// prefix no reclamation sweep matches.
+pub(super) fn quarantined_name(index: u64, original: &str) -> String {
+    format!("diverged-{index}-{original}")
+}
+
+/// The generation a snapshot file name belongs to (#1473): the `g<N>` infix a
+/// member stamps into every artifact it publishes (`snap-g<N>-<idx>.bin` /
+/// `snap-installed-g<N>-<idx>.bin`). A member reopening a durable snapshot dir
+/// continues in generation `N+1`, so two generations of one partition never
+/// target the same file name on the shared dir. A pre-#1473 (un-tagged) name
+/// parses as generation 0, so the first post-upgrade member continues at 1.
+pub(super) fn snapshot_generation_of(file_name: &str) -> u64 {
+    let body = file_name
+        .strip_prefix("snap-installed-")
+        .or_else(|| file_name.strip_prefix("snap-"))
+        .unwrap_or(file_name);
+    body.strip_prefix('g')
+        .and_then(|rest| rest.split('-').next())
+        .and_then(|n| n.parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+/// Atomically persist the current-snapshot pointer (temp write + fsync + rename +
+/// directory fsync) so it is crash-durable before the caller returns.
+pub(super) fn write_snapshot_ptr(dir: &Path, stored: &StoredSnapshot) -> std::io::Result<()> {
+    let file = stored
+        .path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "snapshot path has no file name",
+            )
+        })?
+        .to_string();
+    let ptr = PersistedSnapshotPtr {
+        file,
+        last_log_id: stored.meta.last_log_id,
+        last_membership: stored.meta.last_membership.clone(),
+        snapshot_id: snapshot_id_of(&stored.meta),
+    };
+    let bytes = serde_json::to_vec(&ptr)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let tmp = dir.join(format!("current-snapshot.json.tmp-{}", std::process::id()));
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, snapshot_ptr_path(dir))?;
+    // fsync the directory so the rename is durable. Failures propagate: the
+    // caller reaps the superseded snapshot body only after this returns Ok, so
+    // a swallowed error could leave a recovered pointer naming a reaped file.
+    sync_dir(dir)
+}
+
+/// Read the durable current-snapshot pointer, returning the [`StoredSnapshot`] it
+/// names iff the referenced `.bin` is physically present.
+pub(super) fn read_snapshot_ptr(dir: &Path) -> Option<StoredSnapshot> {
+    let bytes = std::fs::read(snapshot_ptr_path(dir)).ok()?;
+    let ptr: PersistedSnapshotPtr = serde_json::from_slice(&bytes).ok()?;
+    let path = dir.join(&ptr.file);
+    if !path.is_file() {
+        return None;
+    }
+    Some(StoredSnapshot {
+        meta: SnapshotMeta {
+            last_log_id: ptr.last_log_id,
+            last_membership: ptr.last_membership,
+        },
+        path,
+    })
+}
+
+/// The single source of truth for where a durable partition keeps its
+/// snapshots relative to its log dir (#2241: a probe that guessed the layout
+/// read the wrong directory).
+pub(super) fn snapshot_dir_of(log_dir: &Path) -> std::path::PathBuf {
+    log_dir.join("snapshots")
+}
+
+/// The log index the durable snapshot of the partition whose LOG dir is
+/// `log_dir` covers (read from its `snapshots/` subdirectory, the layout
+/// `bootstrap_member` uses), iff its pointer parses AND the `.bin` body it
+/// names is physically present (`None` otherwise). Used by the #2241 upgrade
+/// repair to verify a legacy owner's compaction really left a snapshot behind
+/// before stamping the partition-0 marker.
+pub fn durable_snapshot_index(log_dir: &Path) -> Option<u64> {
+    read_snapshot_ptr(&snapshot_dir_of(log_dir)).and_then(|s| s.meta.last_log_id.map(|id| id.index))
+}
+
+/// Whether hosting `log_dir`'s durable on-disk log would hit a **purge-hole** —
+/// the case where a node that was down longer than the leader's log-retention
+/// window rejoins with a committed index beyond what its local snapshot covers,
+/// while the log entries needed to replay that gap have already been purged.
+///
+/// # Why this exists (purge-hole → snapshot fallback, issue #111)
+///
+/// On boot openraft's `get_initial_state` replays `(last_applied, committed]` from
+/// the log to rebuild the state machine up to the durable commit point. `apply`'s
+/// snapshot restores `last_applied`; the durable store filters every entry at or
+/// below `last_purged` on open. So when `last_purged >= last_applied.next_index()`
+/// **and** `committed > last_applied`, the very first entry the reapply needs is
+/// physically gone: openraft raises a defensive `LogIndexNotFound (want:N …)` and
+/// the partition **fails to host** (a rejoining node then silently runs its owned
+/// groups only, dropping its replica groups — degraded RF + a peer AppendEntries
+/// storm). The Raft-correct recovery is to discard the unusable local log and
+/// **install a fresh snapshot from the current leader**, so the caller hosts the
+/// member as an empty receiver (`log_dir = None`) instead of resuming on-disk.
+///
+/// This is a server-side detection that maps cleanly onto openraft 0.10's
+/// `loosen-follower-log-revert` + app-side snapshot transport (issue #111): once
+/// migrated, the follower may revert to an empty log without panicking the leader,
+/// and this helper becomes deletable.
+///
+/// Returns `false` (host on-disk normally) when there is no committed marker, when
+/// the snapshot already covers the committed point (no gap to replay), or when the
+/// retained log tail still holds the reapply range (the common brief-restart case).
+pub fn durable_log_has_purge_hole(log_dir: &Path) -> bool {
+    let (committed, last_purged) = crate::raft_logstore::peek_committed_and_purged(log_dir);
+    // A fresh/empty durable dir (nothing committed) hosts normally.
+    let Some(committed) = committed else {
+        return false;
+    };
+    // The snapshot `apply` will restore covers `[.., last_applied]`.
+    let last_applied =
+        read_snapshot_ptr(&snapshot_dir_of(log_dir)).and_then(|s| s.meta.last_log_id);
+    // Snapshot already at/after the commit point ⇒ boot reapply is a no-op ⇒ no hole.
+    if last_applied
+        .map(|a| a.index >= committed.index)
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    // The reapply needs `[last_applied.next_index() .. committed]`; its first entry
+    // is `last_applied.index + 1` (or `0` when there is no snapshot). Those entries
+    // are physically absent iff the durable purge marker has advanced to or past
+    // that first index (the store drops everything `<= last_purged` on open).
+    let needed_first = last_applied.map(|a| a.index + 1).unwrap_or(0);
+    last_purged
+        .map(|p| p.index >= needed_first)
+        .unwrap_or(false)
+}
+
+/// The replication state journaled in each [`Event::RaftEntryApplied`] record
+/// (#1405): the applied log id and the membership in effect after it. Opaque to
+/// engine-core (carried as a JSON string), decoded only here.
+///
+/// `digest` (ADR 0066 slice 5, #1664) is this replica's chain digest AFTER the
+/// entry. Additive on the wire: a pre-#1664 record decodes with `None` (the
+/// chain re-bases at the next entry), and a pre-#1664 reader ignores it.
+#[derive(Serialize, Deserialize)]
+pub(super) struct JournaledRaftState {
+    log_id: LogId,
+    membership: StoredMembership,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    digest: Option<EntryDigest>,
+}
+
+impl JournaledRaftState {
+    /// The last applied entry this record seeds.
+    pub(crate) fn log_id(&self) -> LogId {
+        self.log_id
+    }
+
+    /// The membership as of that entry, by value.
+    pub(crate) fn into_membership(self) -> StoredMembership {
+        self.membership
+    }
+
+    /// This replica's chain digest after the entry, if recorded.
+    #[cfg(test)]
+    pub(crate) fn digest(&self) -> Option<EntryDigest> {
+        self.digest
+    }
+}
+
+/// Serializes the [`JournaledRaftState`] for `log_id` + `membership` (+ the
+/// entry's chain digest, when the replica computed one).
+pub(super) fn journaled_raft_state(
+    log_id: LogId,
+    membership: &StoredMembership,
+    digest: Option<EntryDigest>,
+) -> std::io::Result<String> {
+    serde_json::to_string(&JournaledRaftState {
+        log_id,
+        membership: membership.clone(),
+        digest,
+    })
+    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}

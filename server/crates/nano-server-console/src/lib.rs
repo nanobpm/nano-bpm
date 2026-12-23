@@ -44,11 +44,13 @@ use tokio::sync::broadcast;
 
 pub mod agent_brief;
 pub mod app_log;
+pub mod cache_policy;
 pub mod config;
 pub mod connectors;
 use nano_data_envelope as envelope_scan;
 pub mod extensions;
 mod history;
+pub mod log_tail;
 use history::{
     ArchiveCompletenessDto, ArchiveLocationDto, archived_instance_detail, ms_to_rfc3339,
 };
@@ -228,6 +230,12 @@ pub trait ConsoleServer: Send + Sync + 'static {
     /// group (the caller then falls back to the static topology leader).
     fn raft_partition_metrics(&self, partition: u64) -> Option<(Option<u32>, u64)>;
 
+    /// Replication lag (Raft log entries behind the leader) of observer `node`
+    /// on `partition` (ADR 0072, #3591). Known only on the partition's leader,
+    /// so `None` when this node does not lead it or has no replication record
+    /// for the observer yet.
+    fn observer_replication_lag(&self, partition: u64, node: u32) -> Option<u64>;
+
     /// Overlay the live engine `Activated` lease state onto a set of job keys for
     /// the instance-detail view. Returns an empty map when this node does not
     /// host the partition (non-leader) — the caller then leaves the read-model
@@ -381,10 +389,21 @@ async fn spa_asset(
     let enc = accepted_encodings(&headers);
     if Assets::get(path).is_some() {
         serve_embedded(path, enc)
+    } else if is_auth_route(path) {
+        // `/console/auth/*` is the login router's namespace. When no login is
+        // mounted it answers a definitive 404 (never the SPA shell), so the
+        // console can tell "no console login" from an HTML error page served
+        // by a proxy in front of the gateway (#2854).
+        StatusCode::NOT_FOUND.into_response()
     } else {
         // SPA fallback: let the client router resolve the route.
         serve_embedded("index.html", enc)
     }
+}
+
+/// Whether `path` (below `/console/`) is in the login router's namespace.
+fn is_auth_route(path: &str) -> bool {
+    path == "auth" || path.starts_with("auth/")
 }
 
 /// Looks an asset up in the embedded bundle and returns it with a guessed
@@ -559,6 +578,24 @@ async fn stack() -> Response {
         STACK_PAGE.as_str(),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod spa_auth_namespace_tests {
+    use super::*;
+
+    /// #2854: with no login router mounted, `/console/auth/*` is a definitive
+    /// 404 rather than the SPA shell, so the console can tell "no login" from
+    /// a proxy's HTML error page.
+    #[tokio::test]
+    async fn auth_paths_never_fall_back_to_the_spa_shell() {
+        for p in ["auth", "auth/config", "auth/login"] {
+            let r = spa_asset(axum::extract::Path(p.to_string()), HeaderMap::new()).await;
+            assert_eq!(r.status(), StatusCode::NOT_FOUND, "{p}");
+        }
+        assert!(!is_auth_route("authors"));
+        assert!(!is_auth_route("apps/auth"));
+    }
 }
 
 #[cfg(test)]
@@ -880,6 +917,18 @@ struct NodeDto {
     /// `http://host:port` base URL (empty for self in a single-node cluster).
     address: String,
     is_self: bool,
+    /// A non-voting observer node (ADR 0072): it replicates every partition as
+    /// a Raft learner and never owns, leads or votes.
+    is_observer: bool,
+}
+
+/// One observer's replica of a partition (ADR 0072, #3591).
+#[derive(Serialize)]
+struct ObserverReplicaDto {
+    node_id: u32,
+    /// Raft log entries behind the leader. Only the partition's leader knows
+    /// it, so `None` when the answering gateway does not lead the partition.
+    replication_lag: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -901,6 +950,9 @@ struct PartitionDto {
     /// meaningful for partitions this node hosts a Raft group for; `false`
     /// otherwise (this node can't observe their live leader).
     recovering: bool,
+    /// The observer nodes replicating this partition as learners (ADR 0072),
+    /// with their lag. Observers are never in `replicas`.
+    observers: Vec<ObserverReplicaDto>,
 }
 
 /// `GET /console/api/topology` — the cluster/topology view's data source.
@@ -915,6 +967,7 @@ pub fn topology(server: &dyn ConsoleServer) -> TopologyDto {
             node_id: node,
             address: topology.peer_addr(node).unwrap_or("").to_string(),
             is_self: node == topology.node_id,
+            is_observer: topology.is_observer(node),
         })
         .collect();
 
@@ -938,6 +991,14 @@ pub fn topology(server: &dyn ConsoleServer) -> TopologyDto {
                 leader,
                 raft_term: term,
                 recovering,
+                observers: topology
+                    .observers
+                    .iter()
+                    .map(|&node_id| ObserverReplicaDto {
+                        node_id,
+                        replication_lag: server.observer_replication_lag(p, node_id),
+                    })
+                    .collect(),
             }
         })
         .collect();
@@ -1394,7 +1455,12 @@ fn app_view_public_prefix(name: &str) -> String {
 /// `content-security-policy*`) that would otherwise stop the console from
 /// embedding the app, and `service-worker-allowed` (a framed app must not be
 /// able to widen a service-worker scope beyond its own proxy path onto the
-/// console origin). CSP is dropped wholesale rather than surgically edited: an
+/// console origin), and `clear-site-data` (its `"cookies"` directive clears
+/// cookies for the whole registered domain, so an app could wipe the
+/// console's session cookie despite `set-cookie` filtering), and
+/// `x-accel-*` (a reverse proxy such as NGINX in front of the gateway treats
+/// `X-Accel-Redirect` and its siblings as internal routing instructions, so an
+/// app could route outside the app-view proxy boundary). CSP is dropped wholesale rather than surgically edited: an
 /// app's own CSP has no authority over the console origin that now frames it,
 /// and partial rewriting is error-prone. `content-encoding` is deliberately
 /// NOT stripped — reqwest doesn't decode it, so the relayed bytes still match.
@@ -1413,7 +1479,8 @@ fn app_view_strip_response_header(name: &str) -> bool {
             | "content-security-policy"
             | "content-security-policy-report-only"
             | "service-worker-allowed"
-    )
+            | "clear-site-data"
+    ) || name.starts_with("x-accel-")
 }
 
 /// Rewrite an upstream `Location` (redirect) header so the browser stays inside
@@ -1719,6 +1786,13 @@ async fn app_view_proxy_inner(
         if app_view_strip_response_header(key) {
             continue;
         }
+        // #2854: an app response must not set, overwrite or clear the
+        // gateway's own cookies (session fixation / forced logout).
+        if key == "set-cookie"
+            && nano_server_net::security::console_login::sets_gateway_cookie(v.as_bytes())
+        {
+            continue;
+        }
         if key == "location" {
             if let Ok(loc) = v.to_str() {
                 let rewritten = app_view_rewrite_location(loc, &name, port);
@@ -1732,7 +1806,30 @@ async fn app_view_proxy_inner(
         // `set-cookie` — survive intact.
         out_headers.append(k.clone(), v.clone());
     }
+    if app_view_sse_unbuffered(&up_headers) {
+        out_headers.insert(
+            "x-accel-buffering",
+            axum::http::HeaderValue::from_static("no"),
+        );
+    }
     out
+}
+
+/// Whether the gateway should write its own fixed `X-Accel-Buffering: no`
+/// (review #3371): the app's `x-accel-*` headers are stripped, but a
+/// `text/event-stream` response that opted out of proxy buffering must not
+/// be delayed by a buffering reverse proxy. Only that one fixed value is
+/// ever emitted; every other `X-Accel-*` directive stays stripped.
+fn app_view_sse_unbuffered(up: &axum::http::HeaderMap) -> bool {
+    let sse = up
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|m| m.trim().eq_ignore_ascii_case("text/event-stream"));
+    sse && up.get_all("x-accel-buffering").iter().any(|v| {
+        v.to_str()
+            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("no"))
+    })
 }
 
 /// Ask the running app for its effective agentic mode on its loopback-only
@@ -2800,27 +2897,67 @@ async fn peer_http_get_as(
     path: &str,
     credential: Option<(&'static str, String)>,
 ) -> Result<(hyper::StatusCode, hyper::body::Bytes), String> {
-    use http_body_util::BodyExt;
-    use hyper_util::client::legacy::Client;
-    use hyper_util::rt::TokioExecutor;
-
     // `https://` peers (cluster TLS, #2302) are probed with the same trust and
     // client identity as the `/cluster` uplink; `http://` stays plain only when
     // cluster TLS is not configured, so the cluster secret never leaves in the clear.
     // In auto mode (#2575) an `http://` peer is probed over the cluster's mutual
     // TLS on the same port, as the `/cluster` uplink dials it.
     let transport = nano_server_net::cluster_tls::ClusterTls::effective();
-    let base = probe_base_url(
+    let first = match probe_base_url(
         base_url,
         transport.upgrades_plaintext_urls(),
         transport.is_enabled(),
-    )
-    .ok_or_else(|| {
-        format!(
+    ) {
+        Some(base) => {
+            peer_http_get_at(base, path, credential.clone(), transport.is_enabled()).await
+        }
+        None => Err(format!(
             "peer {}: cannot derive its internal cluster port",
             nano_server_runtime::secret_env::redact_value(base_url)
-        )
-    })?;
+        )),
+    };
+    match (
+        first,
+        plaintext_probe_fallback(base_url, transport.accepts_plaintext_peers()),
+    ) {
+        // Enabled but not enforced (#3045): a peer that has not enabled
+        // cluster TLS yet serves no TLS internal listener, so probe it on its
+        // URL as given, exactly as the `/cluster` uplink falls back to a
+        // plaintext link (`PeerLink::connect_requiring`).
+        (Err(e), Some(base)) => {
+            tracing::warn!(
+                peer = %nano_server_runtime::secret_env::redact_value(base_url),
+                "cluster TLS not enforced: TLS probe failed ({e}); falling back to a PLAINTEXT probe"
+            );
+            peer_http_get_at(base, path, credential, false).await
+        }
+        (first, _) => first,
+    }
+}
+
+/// The plaintext probe target an unenforced auto-mode node (#3045) falls back
+/// to after a failed TLS probe: the peer URL as given (the legacy probe
+/// endpoint of a node without cluster TLS). `None` when cluster TLS is
+/// enforced or off, so no fallback ever happens outside the rollout stage.
+fn plaintext_probe_fallback(base_url: &str, accepts_plaintext_peers: bool) -> Option<ProbeBase> {
+    accepts_plaintext_peers.then(|| ProbeBase {
+        url: base_url.to_string(),
+        auto_tls: false,
+    })
+}
+
+/// One probe of `{base.url}{path}`; `refuse_plaintext` refuses an `http://`
+/// target (cluster TLS configured and enforced).
+async fn peer_http_get_at(
+    base: ProbeBase,
+    path: &str,
+    credential: Option<(&'static str, String)>,
+    refuse_plaintext: bool,
+) -> Result<(hyper::StatusCode, hyper::body::Bytes), String> {
+    use http_body_util::BodyExt;
+    use hyper_util::client::legacy::Client;
+    use hyper_util::rt::TokioExecutor;
+
     let uri: hyper::Uri = format!("{}{}", base.url.trim_end_matches('/'), path)
         .parse()
         .map_err(|e| format!("bad peer url: {e}"))?;
@@ -2828,7 +2965,7 @@ async fn peer_http_get_as(
     let tls_config = if base.auto_tls {
         auto_probe_tls()?
     } else {
-        nano_server_net::cluster_tls::refuse_plaintext_peer(secure, transport.is_enabled())?;
+        nano_server_net::cluster_tls::refuse_plaintext_peer(secure, refuse_plaintext)?;
         peer_probe_tls()?
     };
     let connector = hyper_rustls::HttpsConnectorBuilder::new()
@@ -3203,6 +3340,7 @@ mod instance_dto_parent_linkage_tests {
             parent_process_instance_key: parent_pi,
             parent_element_instance_key: parent_ei,
             suspended_date_ms: None,
+            end_date_ms: None,
         }
     }
 
@@ -3906,6 +4044,7 @@ mod called_instances_tests {
             parent_process_instance_key: Some(parent_pi),
             parent_element_instance_key: parent_ei,
             suspended_date_ms: None,
+            end_date_ms: None,
         }
     }
 
@@ -4686,7 +4825,6 @@ async fn workers_export(Json(body): Json<ExportWorkersBody>) -> Response {
                     header::CONTENT_DISPOSITION,
                     format!("attachment; filename=\"{}\"", worker_export::zip_filename()),
                 ),
-                (header::CACHE_CONTROL, "no-store".to_string()),
             ],
             zip,
         )
@@ -4920,7 +5058,8 @@ enum LogStreamState {
 async fn worker_logs(
     Path(name): Path<String>,
     session: Option<axum::Extension<nano_server_net::security::session::SessionHandle>>,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, log_tail::TooManyLogTails> {
+    let permit = log_tail::admit()?;
     let sup = workers::supervisor();
     let history = sup.log_history(&name).await;
     let rx = sup.subscribe(&name).await;
@@ -4937,7 +5076,8 @@ async fn worker_logs(
             }
         },
     );
-    Sse::new(session_bound(stream, session)).keep_alive(KeepAlive::default())
+    let stream = log_tail::bound(stream, permit, log_tail::MAX_LIFETIME);
+    Ok(Sse::new(session_bound(stream, session)).keep_alive(KeepAlive::default()))
 }
 
 fn log_event(line: &workers::LogLine) -> Event {
@@ -5681,31 +5821,14 @@ pub fn request_is_loopback(peer: &nano_server_net::PeerAddr, headers: &HeaderMap
     request_is_loopback_with(peer, headers, trusted_proxies())
 }
 
-/// Env var: comma-separated IP addresses of reverse proxies whose forwarding
-/// headers the console trusts (issue #2299 review). Unset (the default) means
-/// **no** proxy is trusted, so a request carrying any forwarding header is
-/// never local. Unparseable entries are ignored (they trust nothing).
-pub const TRUSTED_PROXIES_ENV: &str = "NANOBPM_TRUSTED_PROXIES";
-
 /// Headers a reverse proxy uses to speak for the original client (the one
 /// shared definition, issue #2299).
 pub use nano_server_net::remote_auth::FORWARDING_HEADERS;
-
-/// Parses [`TRUSTED_PROXIES_ENV`] (canonicalized, so an IPv4-mapped entry
-/// matches the IPv4 peer).
-pub fn parse_trusted_proxies(raw: &str) -> Vec<std::net::IpAddr> {
-    raw.split(',')
-        .filter_map(|s| s.trim().parse::<std::net::IpAddr>().ok())
-        .map(|ip| ip.to_canonical())
-        .collect()
-}
-
-fn trusted_proxies() -> &'static [std::net::IpAddr] {
-    static TRUSTED: std::sync::OnceLock<Vec<std::net::IpAddr>> = std::sync::OnceLock::new();
-    TRUSTED.get_or_init(|| {
-        parse_trusted_proxies(&std::env::var(TRUSTED_PROXIES_ENV).unwrap_or_default())
-    })
-}
+/// Env var naming the reverse proxies whose forwarding headers are trusted
+/// (issue #2299). Defined once in `nano_server_net::remote_auth`.
+pub use nano_server_net::remote_auth::TRUSTED_PROXIES_ENV;
+pub use nano_server_net::remote_auth::parse_trusted_proxies;
+use nano_server_net::remote_auth::trusted_proxies;
 
 /// The client a trusted proxy reports: the right-most `X-Forwarded-For` hop
 /// (the one the trusted proxy itself appended; anything left of it is
@@ -5957,7 +6080,8 @@ mod loopback_gate_tests {
 #[cfg(test)]
 mod app_view_proxy_tests {
     use super::{
-        app_view_rewrite_location, app_view_strip_request_header, app_view_strip_response_header,
+        app_view_rewrite_location, app_view_sse_unbuffered, app_view_strip_request_header,
+        app_view_strip_response_header,
     };
 
     #[test]
@@ -6014,12 +6138,45 @@ mod app_view_proxy_tests {
     }
 
     #[test]
+    fn sse_buffering_opt_out_is_rewritten_as_a_fixed_value() {
+        use axum::http::{HeaderMap, HeaderValue, header};
+        let mk = |ct: &str, xab: Option<&str>| {
+            let mut h = HeaderMap::new();
+            h.insert(header::CONTENT_TYPE, HeaderValue::from_str(ct).unwrap());
+            if let Some(v) = xab {
+                h.insert("x-accel-buffering", HeaderValue::from_str(v).unwrap());
+            }
+            h
+        };
+        assert!(app_view_sse_unbuffered(&mk(
+            "text/event-stream",
+            Some("no")
+        )));
+        assert!(app_view_sse_unbuffered(&mk(
+            "Text/Event-Stream; charset=utf-8",
+            Some(" NO ")
+        )));
+        assert!(!app_view_sse_unbuffered(&mk("text/event-stream", None)));
+        assert!(!app_view_sse_unbuffered(&mk(
+            "text/event-stream",
+            Some("yes")
+        )));
+        assert!(!app_view_sse_unbuffered(&mk("text/html", Some("no"))));
+    }
+
+    #[test]
     fn strips_framing_guards_and_length_from_responses() {
         for h in [
             "x-frame-options",
             "content-security-policy",
             "content-security-policy-report-only",
             "service-worker-allowed",
+            "clear-site-data",
+            "x-accel-redirect",
+            "x-accel-buffering",
+            "x-accel-expires",
+            "x-accel-limit-rate",
+            "x-accel-charset",
             "content-length",
             "connection",
         ] {
@@ -8453,7 +8610,6 @@ async fn project_export(Path(name): Path<String>, Query(q): Query<ExportQuery>) 
                         projects::export_filename(&name)
                     ),
                 ),
-                (header::CACHE_CONTROL, "no-store".to_string()),
             ],
             zip,
         )
@@ -8476,7 +8632,8 @@ enum ProjLogState {
 async fn project_logs(
     Path(name): Path<String>,
     session: Option<axum::Extension<nano_server_net::security::session::SessionHandle>>,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, log_tail::TooManyLogTails> {
+    let permit = log_tail::admit()?;
     let sup = projects::supervisor();
     let history = sup.log_history(&name).await;
     let rx = sup.subscribe(&name).await;
@@ -8492,7 +8649,8 @@ async fn project_logs(
             }
         },
     );
-    Sse::new(session_bound(stream, session)).keep_alive(KeepAlive::default())
+    let stream = log_tail::bound(stream, permit, log_tail::MAX_LIFETIME);
+    Ok(Sse::new(session_bound(stream, session)).keep_alive(KeepAlive::default()))
 }
 
 fn proj_log_event(line: &projects::LogLine) -> Event {
@@ -9115,6 +9273,24 @@ mod peer_probe_credential_tests {
     /// public port; an `https://` peer in auto mode presents the same
     /// secret-derived listener, so it gets the auto client identity too.
     #[test]
+    fn unenforced_auto_mode_falls_back_to_the_plaintext_probe() {
+        // #3045: an `off` peer serves no TLS internal listener, so an
+        // unenforced auto-mode node probes it on its URL as given.
+        assert_eq!(
+            super::plaintext_probe_fallback("http://h:8080", true),
+            Some(super::ProbeBase {
+                url: "http://h:8080".to_string(),
+                auto_tls: false,
+            })
+        );
+        // Enforced (or off/explicit TLS): never fall back to plaintext.
+        assert_eq!(
+            super::plaintext_probe_fallback("http://h:8080", false),
+            None
+        );
+    }
+
+    #[test]
     fn cluster_tls_probes_the_internal_listener() {
         for (url, auto, tls, want_url, want_auto) in [
             (
@@ -9275,10 +9451,12 @@ mod session_bound_sse_tests {
             ("lib.rs", include_str!("lib.rs")),
             ("agent_brief.rs", include_str!("agent_brief.rs")),
             ("app_log.rs", include_str!("app_log.rs")),
+            ("cache_policy.rs", include_str!("cache_policy.rs")),
             ("config.rs", include_str!("config.rs")),
             ("connectors.rs", include_str!("connectors.rs")),
             ("extensions.rs", include_str!("extensions.rs")),
             ("history.rs", include_str!("history.rs")),
+            ("log_tail.rs", include_str!("log_tail.rs")),
             ("local_operator.rs", include_str!("local_operator.rs")),
             ("projects.rs", include_str!("projects.rs")),
             ("pty.rs", include_str!("pty.rs")),
@@ -9315,6 +9493,27 @@ mod session_bound_sse_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod log_tail_guard_tests {
+    /// #3822: every log-tail SSE route admits through `log_tail::admit` and is
+    /// bounded by `log_tail::bound`, so a new `/logs` route cannot ship unbounded.
+    #[test]
+    fn every_log_route_is_bounded() {
+        let src = include_str!("lib.rs");
+        let needle = concat!("/logs\"", ", get(");
+        let routes = src.matches(needle).count();
+        assert!(routes >= 2, "expected the worker and project log routes");
+        assert_eq!(
+            src.matches(concat!("log_tail::", "admit()?")).count(),
+            routes
+        );
+        assert_eq!(
+            src.matches(concat!("log_tail::", "bound(stream")).count(),
+            routes
+        );
     }
 }
 

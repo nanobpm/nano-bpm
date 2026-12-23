@@ -129,10 +129,142 @@ export function publishMarketplace(
   qc.setQueryData(MARKETPLACE_QUERY_KEY, data);
 }
 
-/** Mark the listing stale and refetch it, without overlapping a fetch. */
+/**
+ * Mark the listing stale and refetch it after a state-changing action, without
+ * overlapping a GET on the wire (#1330, #3261).
+ *
+ * A poll already in flight may have captured PRE-action state, so reusing it
+ * (`cancelRefetch: false`) would leave the badge stale until the next poll.
+ * It is cancelled explicitly first — `invalidateQueries({ cancelRefetch: true })`
+ * would still reuse a pending first fetch of a query with no data — so its
+ * result is discarded, and the one final refetch waits behind
+ * `serialisedFetch`'s wire gate, so the HTTP requests never overlap.
+ */
 export function invalidateMarketplace(qc: QueryClient): Promise<void> {
-  return qc.invalidateQueries(
-    { queryKey: MARKETPLACE_QUERY_KEY },
-    { cancelRefetch: false },
-  );
+  invalidationGen += 1;
+  const run = (async () => {
+    await qc.cancelQueries({ queryKey: MARKETPLACE_QUERY_KEY });
+    await qc.invalidateQueries({ queryKey: MARKETPLACE_QUERY_KEY });
+  })();
+  latestInvalidation = run.catch(() => undefined);
+  return run;
+}
+
+let latestInvalidation: Promise<void> = Promise.resolve();
+
+/**
+ * Wait for the post-action refetch that superseded a view listing (#3261),
+ * including any invalidation issued while waiting, and return the shared
+ * listing it settled on. A post-mutation reload must not resolve before the
+ * replacement lands: its caller re-enables Install/Update on resolve, and the
+ * view would still hold the pre-action listing, permitting a duplicate action.
+ * Resolves `undefined` when no successful post-action refresh landed.
+ */
+export async function awaitSupersedingListing(
+  qc: QueryClient,
+): Promise<GetMarketplaceResponse | undefined> {
+  let gen: number;
+  do {
+    gen = invalidationGen;
+    await latestInvalidation;
+  } while (gen !== invalidationGen);
+  // Only a SUCCESSFUL refetch clears `isInvalidated`. A failed refetch, or one
+  // skipped because the badge query is disabled (hidden tab, non-studio),
+  // leaves the pre-action listing marked invalidated: never hand that back as
+  // the replacement, or the caller re-enables actions against stale data.
+  const state = qc.getQueryState<GetMarketplaceResponse>(MARKETPLACE_QUERY_KEY);
+  if (!state || state.isInvalidated || state.data === undefined)
+    return undefined;
+  return state.data;
+}
+
+/**
+ * Shared invalidation generation (#3261). Bumped synchronously by every
+ * `invalidateMarketplace`. A view listing whose request started under an
+ * older generation may predate the action that invalidated, so it must not be
+ * published: publishing would cancel the final post-action refetch and write
+ * the pre-action listing over it.
+ */
+let invalidationGen = 0;
+
+/** Capture when a view's listing request starts; pass to `settleMarketListing`. */
+export function marketplaceGeneration(): number {
+  return invalidationGen;
+}
+
+/**
+ * Liveness of a mounted view (#3261): a listing fetched by a view that has
+ * since unmounted is ignored rather than published, since it may predate a
+ * state-changing action taken after the unmount and would otherwise overwrite
+ * the badge's fresher listing.
+ */
+export interface MountGuard {
+  readonly live: boolean;
+  unmount(): void;
+}
+
+export function createMountGuard(): MountGuard {
+  let live = true;
+  return {
+    get live() {
+      return live;
+    },
+    unmount() {
+      live = false;
+    },
+  };
+}
+
+/**
+ * Hand a listing the Extensions view fetched to the shared query (#3261).
+ * While the view is mounted it is published directly. After unmount it is
+ * never published (it may predate a later action), but a POST-MUTATION reload
+ * still owes the badge a refresh: the successful install/update/removal
+ * changed server state, so the shared query is invalidated instead,
+ * independently of the view's lifetime.
+ */
+export function settleMarketListing(
+  qc: QueryClient,
+  guard: MountGuard,
+  listing: GetMarketplaceResponse,
+  mutation: boolean,
+  startGen: number = invalidationGen,
+): "published" | "superseded" | "invalidated" | "ignored" {
+  if (guard.live && startGen !== invalidationGen) {
+    // Superseded by an invalidation issued after this request started: leave
+    // the shared query (and its pending final refetch) alone.
+    return "superseded";
+  }
+  if (guard.live) {
+    publishMarketplace(qc, listing);
+    return "published";
+  }
+  if (mutation) {
+    void invalidateMarketplace(qc);
+    return "invalidated";
+  }
+  return "ignored";
+}
+
+/**
+ * Follow the shared listing from the Extensions view (#3261). A view listing
+ * `settleMarketListing` reports as "superseded" predates an invalidating
+ * action, so the view must not render it; instead it renders whatever the
+ * shared query settles on next — the badge's post-action refetch — so the
+ * list and the badge never disagree. Observes the cache only: never fetches.
+ * Returns the unsubscribe function.
+ */
+export function watchMarketplaceListing(
+  qc: QueryClient,
+  onListing: (data: GetMarketplaceResponse) => void,
+): () => void {
+  return qc.getQueryCache().subscribe((ev) => {
+    if (
+      ev.type === "updated" &&
+      ev.action.type === "success" &&
+      ev.query.queryKey[0] === MARKETPLACE_QUERY_KEY[0]
+    ) {
+      onListing(ev.action.data as GetMarketplaceResponse);
+    }
+  });
 }

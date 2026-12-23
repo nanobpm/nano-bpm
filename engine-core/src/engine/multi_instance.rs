@@ -1843,7 +1843,7 @@ impl Engine {
             element_id,
             crate::model::TaskListenerEventType::Canceling,
         );
-        let first = listeners.first()?.clone();
+        let first = listeners.first().cloned();
         let mut in_flight = false;
         let mut starts: Vec<(Key, Key)> = Vec::new();
         for task in self.state.user_tasks.values() {
@@ -1859,6 +1859,12 @@ impl Engine {
                 None => starts.push((task.key, task.element_instance_key)),
             }
         }
+        // A pinned canceling chain already in flight must hold the body even
+        // when the live registry has since emptied (e.g. the sole global
+        // canceling listener was deleted): check it before bailing out.
+        let Some(first) = first else {
+            return in_flight.then(Vec::new);
+        };
         if starts.is_empty() {
             return in_flight.then(Vec::new);
         }
@@ -1870,6 +1876,8 @@ impl Engine {
                 update: None,
                 variables: BTreeMap::new(),
                 corrections: crate::model::UserTaskCorrections::default(),
+                chain: Vec::new(),
+                interrupting_boundary: None,
             };
             events.extend(self.start_task_listener_chain(
                 user_task_key,
@@ -1989,15 +1997,22 @@ impl Engine {
                 #[cfg(test)]
                 self.user_task_scan_count
                     .set(self.user_task_scan_count.get() + 1);
-                self.state
+                // Count the entries the `find` actually consumes (it stops at
+                // the first match), not the whole map (#3010 review).
+                let mut examined = 0usize;
+                let found = self
+                    .state
                     .user_tasks
                     .values()
+                    .inspect(|_| examined = examined.saturating_add(1))
                     .find(|t| {
                         t.instance_key == instance_key
                             && t.element_instance_key == child_eik
                             && t.state == state::UserTaskState::Created
                     })
-                    .map(|t| t.key)
+                    .map(|t| t.key);
+                self.count_entries_examined(examined);
+                found
             }
         };
         if let Some(user_task_key) = parked {

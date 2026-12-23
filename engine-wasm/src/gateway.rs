@@ -35,6 +35,9 @@ use serde::Serialize;
 
 use super::{json_to_value, TestEngine};
 
+mod documents;
+use documents::DocumentOp;
+
 /// One served operation. The variant is the dispatch key; the spec identity
 /// (method, path, operationId, success status) lives in [`ROUTES`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,6 +68,9 @@ pub(crate) enum Op {
     SearchAgentInstanceHistory,
     /// An identity operation (#2702), served by [`TestEngine::identity_op`].
     Identity(IdentityOp),
+    /// A `/documents` operation (#3200), served by `TestEngine::document_op`
+    /// (it answers its own status and media type).
+    Document(DocumentOp),
 }
 
 /// The identity operations the in-browser engine serves (#2702): the
@@ -385,6 +391,46 @@ pub(crate) const ROUTES: &[Route] = &[
     ),
     route(
         "POST",
+        "/documents",
+        "createDocument",
+        201,
+        BodyKind::Multipart,
+        Op::Document(DocumentOp::Create),
+    ),
+    route(
+        "POST",
+        "/documents/batch",
+        "createDocuments",
+        201,
+        BodyKind::Multipart,
+        Op::Document(DocumentOp::CreateBatch),
+    ),
+    route(
+        "GET",
+        "/documents/{documentId}",
+        "getDocument",
+        200,
+        BodyKind::None,
+        Op::Document(DocumentOp::Get),
+    ),
+    route(
+        "DELETE",
+        "/documents/{documentId}",
+        "deleteDocument",
+        204,
+        BodyKind::None,
+        Op::Document(DocumentOp::Delete),
+    ),
+    route(
+        "POST",
+        "/documents/{documentId}/links",
+        "createDocumentLink",
+        201,
+        BodyKind::RequiredJson,
+        Op::Document(DocumentOp::CreateLink),
+    ),
+    route(
+        "POST",
         "/deployments",
         "createDeployment",
         200,
@@ -583,6 +629,41 @@ pub(crate) struct HttpResponse {
     pub status: u16,
     pub headers: BTreeMap<String, String>,
     pub body: String,
+}
+
+/// A successful answer: status, media type (`None`: no body) and body.
+pub(crate) struct Reply {
+    status: u16,
+    /// A download's `Content-Disposition` (the native `content_response`).
+    content_disposition: Option<String>,
+    content_type: Option<String>,
+    body: String,
+}
+
+impl Reply {
+    fn into_response(self) -> HttpResponse {
+        let mut headers = BTreeMap::new();
+        if let Some(ct) = self.content_type {
+            headers.insert("content-type".to_string(), ct);
+        }
+        if let Some(cd) = self.content_disposition {
+            headers.insert("content-disposition".to_string(), cd);
+        }
+        HttpResponse {
+            status: self.status,
+            headers,
+            body: self.body,
+        }
+    }
+
+    fn json(status: u16, body: String) -> Self {
+        Reply {
+            status,
+            content_disposition: None,
+            content_type: Some("application/json".to_string()),
+            body,
+        }
+    }
 }
 
 /// A rejection, rendered as an RFC 9457 ProblemDetail.
@@ -1043,6 +1124,15 @@ fn source_failure(e: impl std::fmt::Display) -> Problem {
     Problem::of(ProblemKind::Unavailable, e.to_string())
 }
 
+/// A two-phase search's failure: an invalid page cursor is the client's 400;
+/// anything else is the read source failing.
+fn search_failure<E: std::fmt::Display>(e: nanobpmn_search::SearchError<E>) -> Problem {
+    match e {
+        nanobpmn_search::SearchError::InvalidCursor(c) => Problem::bad_request(c.detail()),
+        other => source_failure(other),
+    }
+}
+
 impl TestEngine {
     /// The JS-free body of `handle()` (host-testable). `headers_json` is a JSON
     /// object of header name → value (empty ⇒ none). Never fails: every
@@ -1054,6 +1144,15 @@ impl TestEngine {
         headers_json: &str,
         body: &str,
     ) -> HttpResponse {
+        // A signed document link (#3200) lives outside the `/v2` API, as on
+        // the native gateway, and carries its own credential.
+        if method.eq_ignore_ascii_case("GET") {
+            let path = target.split_once('?').map_or(target, |(p, _)| p);
+            if let Some(token) = path.strip_prefix(nanobpmn_document_store::LINK_PREFIX) {
+                // Decoded as the native `Path<String>` capture decodes it.
+                return self.document_link(&percent_decode(token)).into_response();
+            }
+        }
         let t = split_target(target);
         let instance = format!("/v2{}", t.path);
         // First of all, as the native gateway's error-parity guard: Camunda's
@@ -1097,25 +1196,25 @@ impl TestEngine {
             // Before ANY dispatch: a mutation with an unsupported media type
             // must not execute (native answers 415 from its body extractor).
             media_type(route.body, &headers, body)?;
-            self.dispatch(route.op, &params, &query, &headers, body)
-                .map(|b| (route.status, b))
-                .map_err(|p| one_of_required(p, method, t.path, body))
+            match route.op {
+                Op::Document(op) => self.document_op(op, &params, &query, &headers, body),
+                op => self
+                    .dispatch(op, &params, &query, &headers, body)
+                    .map(|b| match b {
+                        Some(b) => Reply::json(route.status, b),
+                        None => Reply {
+                            status: route.status,
+                            content_disposition: None,
+                            content_type: None,
+                            body: String::new(),
+                        },
+                    }),
+            }
+            .map_err(|p| one_of_required(p, method, t.path, body))
         });
         let mut headers = BTreeMap::new();
         match outcome {
-            Ok((status, Some(b))) => {
-                headers.insert("content-type".to_string(), "application/json".to_string());
-                HttpResponse {
-                    status,
-                    headers,
-                    body: b,
-                }
-            }
-            Ok((status, None)) => HttpResponse {
-                status,
-                headers,
-                body: String::new(),
-            },
+            Ok(reply) => reply.into_response(),
             Err(p) => {
                 headers.insert(
                     "content-type".to_string(),
@@ -1423,10 +1522,10 @@ impl TestEngine {
             ),
             Op::SearchUserTasks => {
                 let q = search::<models::UserTaskSearchQuery>(raw)?;
-                ok_json(&nanobpmn_search::user_task::search_user_tasks(
-                    &self.read_model,
-                    q.as_ref(),
-                ))
+                ok_json(
+                    &nanobpmn_search::user_task::search_user_tasks(&self.read_model, q.as_ref())
+                        .map_err(|e| Problem::bad_request(e.detail()))?,
+                )
             }
             Op::SearchProcessInstances => {
                 let q = search::<models::ProcessInstanceSearchQuery>(raw)?;
@@ -1434,7 +1533,8 @@ impl TestEngine {
                     &nanobpmn_search::process_instance::search_process_instances(
                         &self.read_model,
                         q.as_ref(),
-                    ),
+                    )
+                    .map_err(|e| Problem::bad_request(e.detail()))?,
                 )
             }
             Op::SearchVariables => {
@@ -1448,26 +1548,37 @@ impl TestEngine {
                     }
                 };
                 let q = search::<models::VariableSearchQuery>(raw)?;
-                ok_json(&nanobpmn_search::variable::search_variables(
-                    &self.read_model,
-                    truncate,
-                    q.as_ref(),
-                ))
+                ok_json(
+                    &nanobpmn_search::variable::search_variables(
+                        &self.read_model,
+                        truncate,
+                        q.as_ref(),
+                    )
+                    .map_err(|e| Problem::bad_request(e.detail()))?,
+                )
             }
             Op::SearchIncidents => {
                 let q = search::<models::IncidentSearchQuery>(raw)?;
-                ok_json(&nanobpmn_search::incident::search_incidents(
-                    &self.read_model,
-                    q.as_ref(),
-                ))
+                ok_json(
+                    &nanobpmn_search::incident::search_incidents(&self.read_model, q.as_ref())
+                        .map_err(|e| Problem::bad_request(e.detail()))?,
+                )
             }
             Op::SearchAgentInstances => {
                 let q = search::<models::AgentInstanceSearchQuery>(raw)?;
-                let result = nanobpmn_search::agent::search_agent_instances(q.as_ref(), || {
-                    self.read_model.try_agent_instances()
-                })
-                .map_err(source_failure)?;
-                ok_json(&result)
+                let result = self
+                    .read_model
+                    .with_agent_search_snapshot(|snapshot| {
+                        Ok(nanobpmn_search::agent::search_agent_instance_page(
+                            q.as_ref(),
+                            |pushdown| snapshot.summaries(pushdown),
+                            |keys| snapshot.by_keys(keys),
+                        ))
+                    })
+                    .map_err(source_failure)?
+                    .map_err(search_failure)?;
+                // Project after the snapshot is released (#3657).
+                ok_json(&result.into_result().map_err(source_failure)?)
             }
             Op::SearchAgentInstanceHistory => {
                 let key = path_key("agentInstanceKey", param(0))?;
@@ -1477,10 +1588,15 @@ impl TestEngine {
                     q.as_ref(),
                     |agent, statuses| self.read_model.try_agent_history_of(agent, statuses),
                 )
-                .map_err(source_failure)?;
+                .map_err(search_failure)?;
                 ok_json(&result)
             }
             Op::Identity(op) => self.identity_op(op, params, raw),
+            // Answered by `document_op` in `handle_request`, which owns the
+            // status and media type; never routed here.
+            Op::Document(_) => Err(Problem::internal(
+                "documents operations are answered by document_op",
+            )),
         }
     }
 
@@ -1521,7 +1637,7 @@ impl TestEngine {
             I::DeleteUser => self.identity_unit(commands::delete_user(param(0))),
             I::SearchUsers => {
                 let q = search::<models::UserSearchQueryRequest>(raw)?;
-                ok_json(&find::search_users(state(), q.as_ref()))
+                ok_json(&find::search_users(state(), q.as_ref()).map_err(shared)?)
             }
             I::CreateGroup => {
                 let req = required_body::<models::GroupCreateRequest>(raw)?;
@@ -1535,7 +1651,7 @@ impl TestEngine {
             I::GetGroup => ok_json(&results::get_group(state(), param(0)).map_err(shared)?),
             I::SearchGroups => {
                 let q = search::<models::GroupSearchQueryRequest>(raw)?;
-                ok_json(&find::search_groups(state(), q.as_ref()))
+                ok_json(&find::search_groups(state(), q.as_ref()).map_err(shared)?)
             }
             I::AssignUserToGroup | I::UnassignUserFromGroup => {
                 self.identity_unit(commands::membership(
@@ -1571,7 +1687,7 @@ impl TestEngine {
             I::DeleteRole => self.identity_unit(commands::delete_role(param(0))),
             I::SearchRoles => {
                 let q = search::<models::RoleSearchQueryRequest>(raw)?;
-                ok_json(&find::search_roles(state(), q.as_ref()))
+                ok_json(&find::search_roles(state(), q.as_ref()).map_err(shared)?)
             }
             I::AssignRoleToGroup => self.identity_unit(commands::membership(
                 true,
@@ -1592,7 +1708,7 @@ impl TestEngine {
             I::GetTenant => ok_json(&results::get_tenant(state(), param(0)).map_err(shared)?),
             I::SearchTenants => {
                 let q = search::<models::TenantSearchQueryRequest>(raw)?;
-                ok_json(&find::search_tenants(state(), q.as_ref()))
+                ok_json(&find::search_tenants(state(), q.as_ref()).map_err(shared)?)
             }
             I::AssignUserToTenant => self.identity_unit(commands::membership(
                 true,
@@ -1615,7 +1731,7 @@ impl TestEngine {
             }
             I::SearchMappingRule => {
                 let q = search::<models::MappingRuleSearchQueryRequest>(raw)?;
-                ok_json(&find::search_mapping_rules(state(), q.as_ref()))
+                ok_json(&find::search_mapping_rules(state(), q.as_ref()).map_err(shared)?)
             }
             I::CreateAuthorization => {
                 let req = required_body::<models::AuthorizationRequest>(raw)?;
@@ -1632,7 +1748,7 @@ impl TestEngine {
             }
             I::SearchAuthorizations => {
                 let q = search::<models::AuthorizationSearchQuery>(raw)?;
-                ok_json(&find::search_authorizations(state(), q.as_ref()))
+                ok_json(&find::search_authorizations(state(), q.as_ref()).map_err(shared)?)
             }
         }
     }
@@ -2063,7 +2179,7 @@ impl TestEngine {
         let deployment_key = events
             .iter()
             .find_map(|e| match e {
-                Event::DeploymentCreated { deployment_key } => Some(*deployment_key),
+                Event::DeploymentCreated { deployment_key, .. } => Some(*deployment_key),
                 _ => None,
             })
             .ok_or_else(|| Problem::internal("createDeployment: no deployment was recorded"))?;

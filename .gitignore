@@ -30,12 +30,6 @@ server/src/response_contract_schema.json
 # Runtime data directory (NANOBPMN_DATA_DIR: read-model DB + journal).
 .data/
 
-# processos runtime data directory (read-model DB + journal + authored models).
-.processos-data/
-
-# processos Python venv for the optional run_python analysis tool (machine-local).
-processos/.venv/
-
 # uv-managed Python environment for the build-time codegen helpers (see
 # pyproject.toml). The lockfile (uv.lock) IS committed for reproducibility.
 .venv/
@@ -44,7 +38,6 @@ processos/.venv/
 # models + worker code). User content, not committed.
 nanobpm-workspace/
 
-.processos-nano-data/
 nohup.out
 
 # Generated nanobpm.io Pages site (built by website/build.mjs)

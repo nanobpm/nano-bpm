@@ -3,6 +3,7 @@
 //! output mappings.
 use super::*;
 use crate::model::MultiInstance;
+use crate::state::element_index::LiveOwned;
 
 fn mi(sequential: bool) -> MultiInstance {
     MultiInstance {
@@ -387,4 +388,214 @@ fn completion_condition_cancellation_runs_canceling_task_listeners() {
     assert!(engine.instance(inst).unwrap().multi_instances.is_empty());
     complete_one(&mut engine, "sink-work");
     assert!(engine.is_completed(inst));
+}
+
+/// #3363 review: a pinned canceling chain still in flight holds an early
+/// multi-instance body completion even after the sole (global) canceling
+/// listener is deleted from the live registry before ANOTHER child's
+/// completing listener re-drives the body completion.
+#[test]
+fn pinned_canceling_chain_holds_body_after_its_global_listener_is_deleted() {
+    use crate::global_listeners::{
+        GlobalListenerSource, GlobalTaskListener, GlobalTaskListenerEventType,
+    };
+    let def = ProcessBuilder::new("mi-gcancel")
+        .start_event("start")
+        .user_task("review")
+        .with_multi_instance(
+            "review",
+            MultiInstance {
+                completion_condition: Some("=true".to_string()),
+                ..mi(false)
+            },
+        )
+        .service_task("sink", "sink-work")
+        .end_event("end")
+        .connect("start", "review")
+        .connect("review", "sink")
+        .connect("sink", "end")
+        .build()
+        .unwrap();
+    let (mut engine, inst, created) = start(
+        def,
+        "mi-gcancel",
+        vars(&[(
+            "items",
+            Value::List(vec![Value::Int(1), Value::Int(2), Value::Int(3)]),
+        )]),
+    );
+    engine
+        .apply_command(Command::CreateGlobalTaskListener {
+            listener: GlobalTaskListener {
+                id: "gc".to_string(),
+                job_type: "on-cancel".to_string(),
+                event_types: vec![
+                    GlobalTaskListenerEventType::Completing,
+                    GlobalTaskListenerEventType::Canceling,
+                ],
+                retries: 3,
+                after_non_global: false,
+                priority: 0,
+                source: GlobalListenerSource::Api,
+            },
+            distributed: false,
+            revision: 0,
+        })
+        .unwrap();
+    let tasks: Vec<Key> = created
+        .iter()
+        .filter_map(|e| match e {
+            Event::UserTaskCreated { user_task_key, .. } => Some(*user_task_key),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tasks.len(), 3);
+    let sink_created = |engine: &Engine| {
+        engine
+            .state()
+            .jobs
+            .values()
+            .any(|j| j.job_type == "sink-work")
+    };
+    // Two children start their (pinned) completing chains.
+    engine
+        .apply_command(Command::complete_user_task(tasks[0]))
+        .unwrap();
+    engine
+        .apply_command(Command::complete_user_task(tasks[1]))
+        .unwrap();
+    let completing = engine.activate_jobs("on-cancel", "W", 10, 1_000, 0);
+    assert_eq!(
+        completing.len(),
+        2,
+        "one completing job per completed child"
+    );
+    // Child 0 completes: the early body completion starts the third child's
+    // canceling chain and waits; child 1 keeps its completing chain.
+    engine
+        .apply_command(Command::complete_job(completing[0].key))
+        .unwrap();
+    let canceling = engine.activate_jobs("on-cancel", "W", 10, 1_000, 0);
+    assert_eq!(canceling.len(), 1, "the third child's canceling job");
+    assert!(!sink_created(&engine));
+    engine
+        .apply_command(Command::DeleteGlobalTaskListener {
+            id: "gc".to_string(),
+            distributed: false,
+            revision: 0,
+        })
+        .unwrap();
+
+    // Child 1's completing listener re-drives the body completion.
+    engine
+        .apply_command(Command::complete_job(completing[1].key))
+        .unwrap();
+    assert!(
+        !sink_created(&engine),
+        "the body still waits on the pinned canceling chain"
+    );
+    assert!(
+        engine.state().jobs.contains_key(&canceling[0].key),
+        "the pinned canceling job is not torn down"
+    );
+    engine
+        .apply_command(Command::complete_job(canceling[0].key))
+        .unwrap();
+    assert!(
+        sink_created(&engine),
+        "the body completes after the last chain"
+    );
+    complete_one(&mut engine, "sink-work");
+    assert!(engine.is_completed(inst));
+}
+
+/// #3583 review: an at-once (below-cap) cancel of an instance whose user
+/// tasks are already running `canceling` chains (started by a multi-instance
+/// completion condition) cancels those tasks and their listener jobs
+/// outright: none may survive the terminated instance with a pending
+/// transition. Only a chunked cancel retains chains it started itself.
+#[test]
+fn at_once_cancel_cancels_tasks_running_canceling_chains() {
+    let def = ProcessBuilder::new("mi-cancel")
+        .start_event("start")
+        .user_task("review")
+        .with_multi_instance(
+            "review",
+            MultiInstance {
+                completion_condition: Some("=true".to_string()),
+                ..mi(false)
+            },
+        )
+        .with_task_listeners(
+            "review",
+            vec![crate::model::TaskListener {
+                event_type: crate::model::TaskListenerEventType::Canceling,
+                job_type: "on-cancel".to_string(),
+                retries: None,
+            }],
+        )
+        .end_event("end")
+        .connect("start", "review")
+        .connect("review", "end")
+        .build()
+        .unwrap();
+    let (mut engine, inst, created) = start(
+        def,
+        "mi-cancel",
+        vars(&[(
+            "items",
+            Value::List(vec![Value::Int(1), Value::Int(2), Value::Int(3)]),
+        )]),
+    );
+    let tasks: Vec<Key> = created
+        .iter()
+        .filter_map(|e| match e {
+            Event::UserTaskCreated { user_task_key, .. } => Some(*user_task_key),
+            _ => None,
+        })
+        .collect();
+    engine
+        .apply_command(Command::complete_user_task(tasks[0]))
+        .unwrap();
+    let listener_jobs: Vec<Key> = engine
+        .state()
+        .jobs
+        .values()
+        .filter(|j| j.job_type == "on-cancel" && j.is_live())
+        .map(|j| j.key)
+        .collect();
+    assert_eq!(listener_jobs.len(), 2, "both chains are running");
+
+    let events = engine
+        .apply_command(Command::cancel_instance(inst))
+        .unwrap();
+    let mut canceled_tasks: Vec<Key> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::UserTaskCanceled { user_task_key, .. } => Some(*user_task_key),
+            _ => None,
+        })
+        .collect();
+    canceled_tasks.sort();
+    assert_eq!(canceled_tasks, vec![tasks[1], tasks[2]]);
+    let mut canceled_jobs: Vec<Key> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::JobCanceled { job_key, .. } => Some(*job_key),
+            _ => None,
+        })
+        .collect();
+    canceled_jobs.sort();
+    let mut expected = listener_jobs.clone();
+    expected.sort();
+    assert_eq!(canceled_jobs, expected);
+    assert!(events.iter().any(
+        |e| matches!(e, Event::ProcessInstanceTerminated { instance_key } if *instance_key == inst)
+    ));
+    assert!(engine
+        .state()
+        .user_tasks
+        .values()
+        .filter(|t| t.instance_key == inst)
+        .all(|t| t.pending.is_none() || !t.is_live()));
 }

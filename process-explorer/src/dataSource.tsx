@@ -87,6 +87,15 @@ export interface ExplorerDataSource {
     deleteVersion?(
       processDefinitionKey: string,
     ): Promise<DefinitionDeletionResult>;
+    /**
+     * Resolve once the batch operation a `deleteVersion` started has finished
+     * (its history is deleted asynchronously). When provided, the Explorer
+     * refreshes its caches again on completion, so a source without
+     * `subscribe` never keeps a detail fetched before the batch removed it.
+     * Leave it out when the host has no batch status (or relies on
+     * `subscribe`).
+     */
+    awaitBatchOperation?(batchOperationKey: string): Promise<unknown>;
     /** Link to a batch operation's view, when the host has one. */
     batchOperationHref?(batchOperationKey: string): string | undefined;
   };
@@ -232,27 +241,71 @@ export function invalidateOnLiveEdge(
   }
 }
 
-const pendingAfterSettle = new WeakSet<Query>();
-
-function refetchAfterSettle(queryClient: QueryClient, query: Query): void {
-  if (pendingAfterSettle.has(query)) return;
-  pendingAfterSettle.add(query);
+/**
+ * Invalidates every cached query under the given key prefixes and resolves once
+ * each has been refetched with post-change data. Like `invalidateOnLiveEdge`, a
+ * query whose fetch is already in flight is not reused (it may have read the
+ * server before the change): it is refetched once that fetch settles, and the
+ * returned promise waits for that refetch too (nano-bpm#2897).
+ */
+export async function invalidateAfterChange(
+  queryClient: QueryClient,
+  queryKeys: readonly string[],
+): Promise<void> {
   const cache = queryClient.getQueryCache();
-  const unsubscribe = cache.subscribe((event) => {
-    if (event.query !== query) return;
-    if (event.type === "removed") {
+  const waits: Promise<unknown>[] = [];
+  for (const key of queryKeys) {
+    for (const q of cache.findAll({ queryKey: [key] })) {
+      if (q.state.fetchStatus === "fetching") {
+        waits.push(refetchAfterSettle(queryClient, q));
+      }
+    }
+    waits.push(
+      queryClient.invalidateQueries(
+        {
+          queryKey: [key],
+          predicate: (q) => q.state.fetchStatus !== "fetching",
+        },
+        { cancelRefetch: false },
+      ),
+    );
+  }
+  await Promise.all(waits);
+}
+
+const pendingAfterSettle = new WeakMap<Query, Promise<void>>();
+
+/** Refetches `query` once its in-flight fetch settles (coalesced per query);
+ *  resolves when that refetch has completed (errors swallowed). */
+function refetchAfterSettle(
+  queryClient: QueryClient,
+  query: Query,
+): Promise<void> {
+  const pending = pendingAfterSettle.get(query);
+  if (pending) return pending;
+  const cache = queryClient.getQueryCache();
+  const done = new Promise<void>((resolve) => {
+    const unsubscribe = cache.subscribe((event) => {
+      if (event.query !== query) return;
+      if (event.type === "removed") {
+        pendingAfterSettle.delete(query);
+        unsubscribe();
+        resolve();
+        return;
+      }
+      if (query.state.fetchStatus !== "idle") return;
       pendingAfterSettle.delete(query);
       unsubscribe();
-      return;
-    }
-    if (query.state.fetchStatus !== "idle") return;
-    pendingAfterSettle.delete(query);
-    unsubscribe();
-    void queryClient.invalidateQueries(
-      { queryKey: query.queryKey, exact: true },
-      { cancelRefetch: false },
-    );
+      queryClient
+        .invalidateQueries(
+          { queryKey: query.queryKey, exact: true },
+          { cancelRefetch: false },
+        )
+        .then(resolve, () => resolve());
+    });
   });
+  pendingAfterSettle.set(query, done);
+  return done;
 }
 
 /**

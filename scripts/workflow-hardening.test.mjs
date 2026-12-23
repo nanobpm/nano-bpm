@@ -625,13 +625,40 @@ export const PR_QUEUE_EXEMPT = new Set([
   '.github/workflows/zeebe-conformance-nightly.yml',
   '.github/workflows/zeebe-fuzz-nightly.yml',
 ]);
+/** True when a parsed `on:` value (string, list or map form) includes `pull_request`. */
+export function triggersOnPullRequest(on) {
+  if (typeof on === 'string') return on === 'pull_request';
+  if (Array.isArray(on)) return on.includes('pull_request');
+  if (on && typeof on === 'object') return Object.prototype.hasOwnProperty.call(on, 'pull_request');
+  return false;
+}
+
+// Parsed with a YAML parser (#2959), not text patterns, so flow vs block style,
+// string vs object `concurrency`, anchors/aliases/merge keys and list vs map
+// `on` are all seen the way GitHub sees them.
 export function prConcurrencyViolations(name, text, exempt = PR_QUEUE_EXEMPT) {
-  if (!/^on:[\s\S]*?^\s+pull_request:/m.test(text)) return [];
-  const m = text.match(/^concurrency:\n((?:[ \t]+.*\n|[ \t]*\n)*)/m);
-  if (!m) return [];
-  const block = m[1];
-  const cancel = ((block.match(/^\s+cancel-in-progress:\s*(.+)$/m) || [])[1] || 'false').trim();
-  const group = ((block.match(/^\s+group:\s*(.+)$/m) || [])[1] || '').trim();
+  let doc;
+  try {
+    doc = parseYaml(text, { merge: true, maxAliasCount: -1 });
+  } catch (e) {
+    return [`${name}: unparseable workflow YAML (${e.message})`];
+  }
+  if (!doc || typeof doc !== 'object' || !triggersOnPullRequest(doc.on)) return [];
+  const conc = doc.concurrency;
+  if (conc === undefined || conc === null) return [];
+  let group;
+  let cancelRaw;
+  if (typeof conc === 'string') {
+    group = conc;
+    cancelRaw = false;
+  } else if (typeof conc === 'object' && !Array.isArray(conc)) {
+    group = conc.group;
+    cancelRaw = conc['cancel-in-progress'] ?? false;
+  } else {
+    return [`${name}: concurrency has an unrecognised form (${JSON.stringify(conc)})`];
+  }
+  group = typeof group === 'string' ? group.trim() : String(group ?? '');
+  const cancel = typeof cancelRaw === 'string' ? cancelRaw.trim() : String(cancelRaw);
   const bad = [];
   if (!SAFE_CANCEL.has(cancel)) bad.push(`${name}: cancel-in-progress (${cancel}) can cancel pull_request runs`);
   // For `event_name == 'pull_request' && A || B`, run_id must be in the PR branch A:
@@ -694,6 +721,57 @@ test('the PR-concurrency guard flags PR-cancelling concurrency and accepts non-c
   const names = new Set(yamlFiles().filter((f) => f.workflow).map((f) => f.name));
   for (const n of PR_QUEUE_EXEMPT) assert.ok(names.has(n), `stale PR_QUEUE_EXEMPT entry ${n}`);
   assert.deepEqual(prConcurrencyViolations('d', `on:\n  push:\nconcurrency:\n  group: x\n  cancel-in-progress: true\n`), []);
+});
+
+// #2959: one fixture per YAML form that a text-pattern guard could miss.
+test('the PR-concurrency guard sees every YAML trigger and concurrency form (#2959)', () => {
+  const okConc = 'concurrency:\n  group: x-${{ github.run_id }}\n  cancel-in-progress: false\n';
+  const badConc = 'concurrency:\n  group: x-${{ github.run_id }}\n  cancel-in-progress: true\n';
+  // `on` forms: scalar string, block list, flow list, flow map, block map, quoted key.
+  for (const on of [
+    'on: pull_request\n',
+    'on:\n  - push\n  - pull_request\n',
+    'on: [push, pull_request]\n',
+    'on: {pull_request: {types: [opened]}}\n',
+    'on:\n  push:\n  pull_request:\n',
+    '"on":\n  pull_request:\n',
+  ]) {
+    assert.equal(prConcurrencyViolations('t', on + badConc).length, 1, `missed on-form ${JSON.stringify(on)}`);
+    assert.deepEqual(prConcurrencyViolations('t', on + okConc), [], `false positive on-form ${JSON.stringify(on)}`);
+  }
+  // Non-PR triggers in every form are ignored.
+  for (const on of ['on: push\n', 'on: [push, schedule]\n', 'on: {push: {}}\n']) {
+    assert.deepEqual(prConcurrencyViolations('t', on + badConc), []);
+  }
+  const on = 'on: [pull_request]\n';
+  // String concurrency: the string is the group, cancel defaults to false.
+  assert.equal(prConcurrencyViolations('s', `${on}concurrency: ci-\${{ github.ref }}\n`).length, 1);
+  assert.deepEqual(prConcurrencyViolations('s', `${on}concurrency: ci-\${{ github.run_id }}\n`), []);
+  // Flow-style concurrency map.
+  assert.equal(prConcurrencyViolations('f', `${on}concurrency: {group: "x-\${{ github.run_id }}", cancel-in-progress: true}\n`).length, 1);
+  assert.deepEqual(prConcurrencyViolations('f', `${on}concurrency: {group: "x-\${{ github.run_id }}", cancel-in-progress: false}\n`), []);
+  // Keys in any order, comments, quoted values.
+  assert.equal(
+    prConcurrencyViolations('o', `${on}concurrency: # c\n  cancel-in-progress: 'true'\n  group: "x-\${{ github.run_id }}"\n`).length,
+    1,
+  );
+  // Concurrency not at the top of the document / `on` after it.
+  assert.equal(prConcurrencyViolations('r', `${badConc}name: r\non: pull_request\n`).length, 1);
+  // Anchors, aliases and merge keys.
+  assert.equal(
+    prConcurrencyViolations('a', `x-c: &c\n  group: x-\${{ github.run_id }}\n  cancel-in-progress: true\n${on}concurrency: *c\n`).length,
+    1,
+  );
+  assert.equal(
+    prConcurrencyViolations('m', `x-c: &c\n  group: x-\${{ github.ref }}\n${on}concurrency:\n  <<: *c\n  cancel-in-progress: false\n`).length,
+    1,
+  );
+  assert.equal(prConcurrencyViolations('p', `x-t: &t pull_request\non: [*t]\n${badConc}`).length, 1);
+  // Block scalar group.
+  assert.equal(prConcurrencyViolations('b', `${on}concurrency:\n  group: >-\n    ci-\${{ github.ref }}\n`).length, 1);
+  // Unrecognised forms and invalid YAML fail closed.
+  assert.equal(prConcurrencyViolations('l', `${on}concurrency: [a, b]\n`).length, 1);
+  assert.equal(prConcurrencyViolations('y', `${on}concurrency: {group: [\n`).length, 1);
 });
 
 // Scheduled-suite PR trigger lint (#3068). A nightly/daily suite that also runs

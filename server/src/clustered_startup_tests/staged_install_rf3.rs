@@ -146,7 +146,7 @@ async fn unit_view(node: &ServerImpl) -> (Vec<Event>, u64, bool, bool) {
             let s = j.state();
             let has = |id: &str| s.process_versions.values().any(|d| d.definition.id == id);
             (
-                s.staged_deployment_install.clone(),
+                s.staged_deployment_install.iter().cloned().collect(),
                 s.staged_deployment_install_unit,
                 has(CALLER),
                 has(CALLEE),
@@ -607,6 +607,7 @@ async fn rf3_partition_zero_only_restart_keeps_the_staging_latch() {
         ],
         num_partitions: 1,
         replication_factor: 2,
+        observers: Vec::new(),
     };
     let mut journal = Journal::in_memory_partition(0);
     journal

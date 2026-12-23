@@ -7,6 +7,8 @@ fn cv_created(name: &str) -> Event {
         value: Value::Int(1),
         kind: nanobpmn_engine_core::ClusterVariableKind::Json,
         metadata: Default::default(),
+        distributed: false,
+        revision: 0,
     }
 }
 

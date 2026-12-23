@@ -1,0 +1,16 @@
+---
+import Site from '../layouts/Site.astro';
+import { repo, intro, actions, sequence } from '../../factory.mjs';
+
+---
+<Site title="Nano Studio — Run process applications" factory>
+<section><Fragment set:html={intro('Nano Studio','A desktop for process applications.',
+    'Install an application, open its project and run it alongside your other processes. Start with the same Workforce application we use to deliver Nano.',
+    actions('https://github.com/nanobpm/nano-ide/releases','Get Studio',`${repo}#install--run-in-nano-studio-recommended`,'Workforce setup'))} /></section>
+  <section><h2>Your first project</h2><Fragment set:html={sequence([
+    ['Install','Find Nano Workforce in Extensions. Studio makes the application template available locally.'],
+    ['Create','Create a Workforce project and configure the repository and workers you want it to use.'],
+    ['Operate','Run the project, open the app and follow an issue through review. Inspect the underlying process when a step waits.'],
+  ])} /><a href="/workforce/">How the review loop works →</a></section>
+
+</Site>

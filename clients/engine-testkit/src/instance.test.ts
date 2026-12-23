@@ -53,6 +53,20 @@ test("Terminating projects to TERMINATED (parity with the engine REST projection
   assertThatInstance(engine, "pi-1").isTerminated();
 });
 
+test("Suspended projects to SUSPENDED and isSuspended matches only it", () => {
+  const engine = fakeEngine({
+    snapshot: {
+      instances: [
+        { key: "pi-1", state: "Suspended" },
+        { key: "pi-2", state: "Active" },
+      ],
+    },
+  });
+  assertThatInstance(engine, "pi-1").isSuspended();
+  expectFailure(() => assertThatInstance(engine, "pi-1").isActive(), ["pi-1", "ACTIVE", "SUSPENDED"]);
+  expectFailure(() => assertThatInstance(engine, "pi-2").isSuspended(), ["pi-2", "SUSPENDED", "ACTIVE"]);
+});
+
 test("state matchers chain and return the same asserter", () => {
   const engine = fakeEngine({ snapshot: { instances: [{ key: "pi-1", state: "Active" }] } });
   const a = assertThatInstance(engine, "pi-1");
@@ -199,4 +213,10 @@ test("a vanished instance is reported, not silently passed", () => {
     "pi-1",
     "no longer present",
   ]);
+});
+
+test("wasmStateToProcessInstanceState maps Suspended (any case) to SUSPENDED", async () => {
+  const { wasmStateToProcessInstanceState } = await import("./state.ts");
+  assert.equal(wasmStateToProcessInstanceState("Suspended"), "SUSPENDED");
+  assert.equal(wasmStateToProcessInstanceState("SUSPENDED"), "SUSPENDED");
 });

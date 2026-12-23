@@ -412,6 +412,57 @@ pub const fn records_cleanup_intent(kind: DeletedResourceKind, delete_history: b
     delete_history && kind.has_deletable_history()
 }
 
+/// Whether the deciding `DeleteResource` of a drain-stamped (#3209)
+/// `deleteHistory` deletion defers its history cleanup (#3273): a process
+/// definition's instances may still be running on some partition, and a
+/// history batch minted now would cover only the instances already ended.
+/// The deployment partition records the deferral
+/// ([`crate::event::Event::HistoryCleanupDeferral`]) with the decision, and
+/// the host schedules the batch once [`deferred_cleanup_step`] says every
+/// partition has finalized the drain (Zeebe: the history deletion runs once
+/// the definition is fully deleted). Unstamped deletions never defer: the
+/// version that wrote them refused live instances instead.
+pub const fn defers_history_cleanup(
+    kind: DeletedResourceKind,
+    delete_history: bool,
+    drain: bool,
+) -> bool {
+    drain && delete_history && matches!(kind, DeletedResourceKind::Process)
+}
+
+/// What a `CompleteDeferredHistoryCleanup` command does on the deployment
+/// partition (#3273).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DeferredCleanupStep {
+    /// No history cleanup is deferred for the resource: emit nothing.
+    NotDeferred,
+    /// The drain has not finished everywhere (the deployment partition has
+    /// not finalized it, or another partition's finalize is still owed in
+    /// the release outbox): emit nothing, a later pass re-checks.
+    Wait,
+    /// Every partition has finalized the drain: the host has scheduled the
+    /// history batch; emit the deferral's completion.
+    Complete,
+}
+
+/// The single decision of a deferred history cleanup (#3273). `tombstoned`:
+/// the deployment partition holds the resource's tombstone (its own drain
+/// finalized); `copy_owed`: some other partition's deletion copy (its
+/// finalize) is still owed in the release outbox (#2447, #3209).
+pub fn deferred_cleanup_step(
+    deferred: bool,
+    tombstoned: bool,
+    copy_owed: bool,
+) -> DeferredCleanupStep {
+    if !deferred {
+        DeferredCleanupStep::NotDeferred
+    } else if tombstoned && !copy_owed {
+        DeferredCleanupStep::Complete
+    } else {
+        DeferredCleanupStep::Wait
+    }
+}
+
 /// Whether a `DeleteResource` command (deciding copy) ends with the durable
 /// cleanup intent recorded: the deletion is committed ([`deletion_step`] is
 /// `Delete`, so the `ResourceDeleted` record is emitted, or `Drain`, whose

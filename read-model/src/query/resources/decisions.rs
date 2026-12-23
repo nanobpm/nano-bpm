@@ -1,0 +1,799 @@
+//! `decisions` family declarations (ADR 0073, seam (b)).
+//!
+//! Declares the searchable decision resources (fields, operators,
+//! sortability) and, next to them, the indexes that serve every declared
+//! filter, so a filter is an index seek and never a table scan.
+//!
+//! `decision_definitions` and `decision_requirements` have a unique integer
+//! key (`decision_key`, `drg_key`) and are declared here. `decision_instances`
+//! is not yet: its rows are unique only by the composite
+//! `(decision_evaluation_key, idx)` (the TEXT `eval_instance_key`), while the
+//! layer's keyset tie-breaker is a single unique INTEGER column.
+
+use crate::query::testing::QueryShape;
+use crate::query::{ColumnType, FieldDecl, IndexDecl, Op, ResourceDecl};
+
+/// Equality-family operators of a key column.
+const EQ_OPS: &[Op] = &[Op::Eq, Op::Neq, Op::In, Op::NotIn];
+/// Equality plus range operators (ordered integer columns).
+const ORD_OPS: &[Op] = &[
+    Op::Eq,
+    Op::Neq,
+    Op::In,
+    Op::NotIn,
+    Op::Gt,
+    Op::Gte,
+    Op::Lt,
+    Op::Lte,
+];
+/// Text columns additionally accept wildcard `$like`, which the layer
+/// evaluates as a residual over index-narrowed candidates.
+const TEXT_OPS: &[Op] = &[Op::Eq, Op::Neq, Op::In, Op::NotIn, Op::Like];
+
+const fn field(
+    name: &'static str,
+    column: &'static str,
+    ty: ColumnType,
+    ops: &'static [Op],
+) -> FieldDecl {
+    FieldDecl {
+        name,
+        column,
+        ty,
+        ops,
+        sortable: true,
+    }
+}
+
+/// `POST /decision-definitions/search`: one row per decision id (the latest
+/// version), keyed by `decision_key`.
+pub const DECISION_DEFINITIONS: ResourceDecl = ResourceDecl {
+    name: "decision_definitions",
+    table: "decision_definitions",
+    key_column: "decision_key",
+    fields: &[
+        field(
+            "decisionDefinitionKey",
+            "decision_key",
+            ColumnType::Key,
+            EQ_OPS,
+        ),
+        field(
+            "decisionDefinitionId",
+            "decision_id",
+            ColumnType::Text,
+            TEXT_OPS,
+        ),
+        field("name", "name", ColumnType::Text, TEXT_OPS),
+        field("version", "version", ColumnType::Integer, ORD_OPS),
+        field(
+            "decisionRequirementsKey",
+            "decision_requirements_key",
+            ColumnType::Key,
+            EQ_OPS,
+        ),
+        field(
+            "decisionRequirementsId",
+            "decision_requirements_id",
+            ColumnType::Text,
+            TEXT_OPS,
+        ),
+        field(
+            "decisionRequirementsName",
+            "decision_requirements_name",
+            ColumnType::Text,
+            TEXT_OPS,
+        ),
+        field(
+            "decisionRequirementsVersion",
+            "decision_requirements_version",
+            ColumnType::Integer,
+            ORD_OPS,
+        ),
+    ],
+    guards: &[],
+};
+
+/// `POST /decision-requirements/search`: one row per DRG id (the latest
+/// version), keyed by `drg_key`.
+pub const DECISION_REQUIREMENTS: ResourceDecl = ResourceDecl {
+    name: "decision_requirements",
+    table: "decision_requirements",
+    key_column: "drg_key",
+    fields: &[
+        field(
+            "decisionRequirementsKey",
+            "drg_key",
+            ColumnType::Key,
+            EQ_OPS,
+        ),
+        field(
+            "decisionRequirementsId",
+            "drg_id",
+            ColumnType::Text,
+            TEXT_OPS,
+        ),
+        field(
+            "decisionRequirementsName",
+            "name",
+            ColumnType::Text,
+            TEXT_OPS,
+        ),
+        field("version", "version", ColumnType::Integer, ORD_OPS),
+        field("resourceName", "resource_name", ColumnType::Text, TEXT_OPS),
+    ],
+    guards: &[],
+};
+
+/// The family's searchable resources.
+pub const RESOURCES: &[ResourceDecl] = &[DECISION_DEFINITIONS, DECISION_REQUIREMENTS];
+
+/// A shape admitted for decision definitions (#3997) and requirements (#3998): `filter` `$eq`, sorted
+/// by `sort` in one direction.
+const fn admit(filter: Option<&'static str>, sort: &'static str, descending: bool) -> QueryShape {
+    QueryShape {
+        filter,
+        sort: Some(sort),
+        descending,
+    }
+}
+
+/// The filter × sort shapes decision definitions admit (#3997): every
+/// sortable field in both directions with no filter, and `name` /
+/// `decisionDefinitionId` in both directions under a `$eq` on a
+/// low-cardinality filter (`version`, `decisionRequirementsVersion`), where
+/// one value can match most rows. Each is served by an index in [`INDEXES`]
+/// with no temp sort; the plan guard in `resources/mod.rs` pins it. Shapes
+/// on high-cardinality filters (a key, id or name) match few rows and stay
+/// in the guard's ratchet.
+pub const DEFINITION_ADMITTED_SHAPES: &[QueryShape] = &[
+    admit(None, "decisionDefinitionKey", false),
+    admit(None, "decisionDefinitionKey", true),
+    admit(None, "decisionDefinitionId", false),
+    admit(None, "decisionDefinitionId", true),
+    admit(None, "name", false),
+    admit(None, "name", true),
+    admit(None, "version", false),
+    admit(None, "version", true),
+    admit(None, "decisionRequirementsKey", false),
+    admit(None, "decisionRequirementsKey", true),
+    admit(None, "decisionRequirementsId", false),
+    admit(None, "decisionRequirementsId", true),
+    admit(None, "decisionRequirementsName", false),
+    admit(None, "decisionRequirementsName", true),
+    admit(None, "decisionRequirementsVersion", false),
+    admit(None, "decisionRequirementsVersion", true),
+    admit(Some("version"), "name", false),
+    admit(Some("version"), "name", true),
+    admit(Some("version"), "decisionDefinitionId", false),
+    admit(Some("version"), "decisionDefinitionId", true),
+    admit(Some("decisionRequirementsVersion"), "name", false),
+    admit(Some("decisionRequirementsVersion"), "name", true),
+    admit(
+        Some("decisionRequirementsVersion"),
+        "decisionDefinitionId",
+        false,
+    ),
+    admit(
+        Some("decisionRequirementsVersion"),
+        "decisionDefinitionId",
+        true,
+    ),
+];
+
+const fn idx(
+    name: &'static str,
+    table: &'static str,
+    columns: &'static [&'static str],
+) -> IndexDecl {
+    IndexDecl {
+        name,
+        table,
+        columns,
+        where_clause: None,
+    }
+}
+
+const DD: &str = "decision_definitions";
+const DR: &str = "decision_requirements";
+
+/// The filter × sort shapes decision requirements admit beyond the ones the
+/// single-column indexes already serve (#3998): the unfiltered id sort in
+/// both directions and the unfiltered DESC sorts, plus each sort in both
+/// directions under a `$eq` on a low-cardinality filter (`version`,
+/// `resourceName`), where one value can match most rows. Each is served by
+/// an index in `INDEXES` with no temp sort; the plan guard in
+/// `resources/mod.rs` pins it. Key filters match at most one row, name
+/// filters few, and a sort by the key itself repeats the key-order
+/// tie-breaker (which no index can serve without a temp sort): those
+/// shapes stay in the guard's ratchet.
+pub const REQUIREMENTS_ADMITTED_SHAPES: &[QueryShape] = &[
+    admit(None, "decisionRequirementsId", false),
+    admit(None, "decisionRequirementsId", true),
+    admit(None, "decisionRequirementsName", true),
+    admit(None, "version", true),
+    admit(None, "resourceName", true),
+    admit(Some("version"), "decisionRequirementsId", false),
+    admit(Some("version"), "decisionRequirementsId", true),
+    admit(Some("version"), "decisionRequirementsName", false),
+    admit(Some("version"), "decisionRequirementsName", true),
+    admit(Some("version"), "resourceName", false),
+    admit(Some("version"), "resourceName", true),
+    admit(Some("resourceName"), "decisionRequirementsId", false),
+    admit(Some("resourceName"), "decisionRequirementsId", true),
+    admit(Some("resourceName"), "decisionRequirementsName", false),
+    admit(Some("resourceName"), "decisionRequirementsName", true),
+    admit(Some("resourceName"), "version", false),
+    admit(Some("resourceName"), "version", true),
+];
+
+/// A decision-requirements index on the `lead` columns followed by the
+/// ascending unsigned key the compiler breaks ties by (the `row_order`
+/// contract). A `DESC` lead lets a DESC page walk the index forwards and a
+/// DESC `searchBefore` walk it backwards, both without a temp sort (#3998).
+macro_rules! drg_index {
+    ($name:literal, $($lead:literal),+) => {
+        idx($name, DR, &[$($lead,)+ "(drg_key < 0)", "drg_key"])
+    };
+}
+
+/// Indexes the family's fields need; applied idempotently at store open.
+/// Each ends in the compiler's unsigned key order `((key < 0), key)`, so a
+/// filtered or unfiltered default page is one index range walk with no
+/// temporary sort; the plain key indexes serve point reads. The id columns are the tables' TEXT primary keys, already
+/// served by SQLite's unique autoindex.
+///
+/// The `decision_definitions` sort indexes serve [`DEFINITION_ADMITTED_SHAPES`] (#3997):
+/// a DESC sort column is followed by the ascending unsigned key the compiler
+/// breaks ties by (the `row_order` contract), so a page walks the index
+/// forwards and a `searchBefore` walks it backwards, both without a temp sort.
+/// A sort on the key itself repeats the key order because the compiler's
+/// `ORDER BY` names it twice (sort, then tie-breaker).
+pub const INDEXES: &[IndexDecl] = &[
+    idx("qx_decision_definitions_key", DD, &["decision_key"]),
+    idx(
+        "qx_decision_definitions_key_order",
+        DD,
+        &["(decision_key < 0)", "decision_key"],
+    ),
+    idx(
+        "qx_decision_definitions_name",
+        DD,
+        &["name", "(decision_key < 0)", "decision_key"],
+    ),
+    idx(
+        "qx_decision_definitions_version",
+        DD,
+        &["version", "(decision_key < 0)", "decision_key"],
+    ),
+    idx(
+        "qx_decision_definitions_drg_key",
+        DD,
+        &[
+            "decision_requirements_key",
+            "(decision_key < 0)",
+            "decision_key",
+        ],
+    ),
+    idx(
+        "qx_decision_definitions_drg_id",
+        DD,
+        &[
+            "decision_requirements_id",
+            "(decision_key < 0)",
+            "decision_key",
+        ],
+    ),
+    idx(
+        "qx_decision_definitions_drg_name",
+        DD,
+        &[
+            "decision_requirements_name",
+            "(decision_key < 0)",
+            "decision_key",
+        ],
+    ),
+    idx(
+        "qx_decision_definitions_drg_version",
+        DD,
+        &[
+            "decision_requirements_version",
+            "(decision_key < 0)",
+            "decision_key",
+        ],
+    ),
+    idx(
+        "qx_decision_definitions_id_sort",
+        DD,
+        &["decision_id", "(decision_key < 0)", "decision_key"],
+    ),
+    idx(
+        "qx_decision_definitions_id_desc",
+        DD,
+        &["decision_id DESC", "(decision_key < 0)", "decision_key"],
+    ),
+    idx(
+        "qx_decision_definitions_key_sort",
+        DD,
+        &[
+            "(decision_key < 0)",
+            "decision_key",
+            "(decision_key < 0)",
+            "decision_key",
+        ],
+    ),
+    idx(
+        "qx_decision_definitions_key_desc",
+        DD,
+        &[
+            "(decision_key < 0) DESC",
+            "decision_key DESC",
+            "(decision_key < 0)",
+            "decision_key",
+        ],
+    ),
+    idx(
+        "qx_decision_definitions_drg_key_sort",
+        DD,
+        &[
+            "(decision_requirements_key < 0)",
+            "decision_requirements_key",
+            "(decision_key < 0)",
+            "decision_key",
+        ],
+    ),
+    idx(
+        "qx_decision_definitions_drg_key_desc",
+        DD,
+        &[
+            "(decision_requirements_key < 0) DESC",
+            "decision_requirements_key DESC",
+            "(decision_key < 0)",
+            "decision_key",
+        ],
+    ),
+    idx(
+        "qx_decision_definitions_name_desc",
+        DD,
+        &["name DESC", "(decision_key < 0)", "decision_key"],
+    ),
+    idx(
+        "qx_decision_definitions_version_desc",
+        DD,
+        &["version DESC", "(decision_key < 0)", "decision_key"],
+    ),
+    idx(
+        "qx_decision_definitions_drg_id_desc",
+        DD,
+        &[
+            "decision_requirements_id DESC",
+            "(decision_key < 0)",
+            "decision_key",
+        ],
+    ),
+    idx(
+        "qx_decision_definitions_drg_name_desc",
+        DD,
+        &[
+            "decision_requirements_name DESC",
+            "(decision_key < 0)",
+            "decision_key",
+        ],
+    ),
+    idx(
+        "qx_decision_definitions_drg_version_desc",
+        DD,
+        &[
+            "decision_requirements_version DESC",
+            "(decision_key < 0)",
+            "decision_key",
+        ],
+    ),
+    idx(
+        "qx_decision_definitions_version_name",
+        DD,
+        &["version", "name", "(decision_key < 0)", "decision_key"],
+    ),
+    idx(
+        "qx_decision_definitions_version_name_desc",
+        DD,
+        &["version", "name DESC", "(decision_key < 0)", "decision_key"],
+    ),
+    idx(
+        "qx_decision_definitions_version_id",
+        DD,
+        &[
+            "version",
+            "decision_id",
+            "(decision_key < 0)",
+            "decision_key",
+        ],
+    ),
+    idx(
+        "qx_decision_definitions_version_id_desc",
+        DD,
+        &[
+            "version",
+            "decision_id DESC",
+            "(decision_key < 0)",
+            "decision_key",
+        ],
+    ),
+    idx(
+        "qx_decision_definitions_drg_version_name",
+        DD,
+        &[
+            "decision_requirements_version",
+            "name",
+            "(decision_key < 0)",
+            "decision_key",
+        ],
+    ),
+    idx(
+        "qx_decision_definitions_drg_version_name_desc",
+        DD,
+        &[
+            "decision_requirements_version",
+            "name DESC",
+            "(decision_key < 0)",
+            "decision_key",
+        ],
+    ),
+    idx(
+        "qx_decision_definitions_drg_version_id",
+        DD,
+        &[
+            "decision_requirements_version",
+            "decision_id",
+            "(decision_key < 0)",
+            "decision_key",
+        ],
+    ),
+    idx(
+        "qx_decision_definitions_drg_version_id_desc",
+        DD,
+        &[
+            "decision_requirements_version",
+            "decision_id DESC",
+            "(decision_key < 0)",
+            "decision_key",
+        ],
+    ),
+    idx("qx_decision_requirements_key", DR, &["drg_key"]),
+    idx(
+        "qx_decision_requirements_key_order",
+        DR,
+        &["(drg_key < 0)", "drg_key"],
+    ),
+    idx(
+        "qx_decision_requirements_name",
+        DR,
+        &["name", "(drg_key < 0)", "drg_key"],
+    ),
+    idx(
+        "qx_decision_requirements_version",
+        DR,
+        &["version", "(drg_key < 0)", "drg_key"],
+    ),
+    idx(
+        "qx_decision_requirements_resource",
+        DR,
+        &["resource_name", "(drg_key < 0)", "drg_key"],
+    ),
+    // `REQUIREMENTS_ADMITTED_SHAPES` (#3998).
+    drg_index!("qx_decision_requirements_id", "drg_id"),
+    drg_index!("qx_decision_requirements_id_desc", "drg_id DESC"),
+    drg_index!("qx_decision_requirements_name_desc", "name DESC"),
+    drg_index!("qx_decision_requirements_version_desc", "version DESC"),
+    drg_index!(
+        "qx_decision_requirements_resource_desc",
+        "resource_name DESC"
+    ),
+    drg_index!("qx_decision_requirements_version_id", "version", "drg_id"),
+    drg_index!(
+        "qx_decision_requirements_version_id_desc",
+        "version",
+        "drg_id DESC"
+    ),
+    drg_index!("qx_decision_requirements_version_name", "version", "name"),
+    drg_index!(
+        "qx_decision_requirements_version_name_desc",
+        "version",
+        "name DESC"
+    ),
+    drg_index!(
+        "qx_decision_requirements_version_resource",
+        "version",
+        "resource_name"
+    ),
+    drg_index!(
+        "qx_decision_requirements_version_resource_desc",
+        "version",
+        "resource_name DESC"
+    ),
+    drg_index!(
+        "qx_decision_requirements_resource_id",
+        "resource_name",
+        "drg_id"
+    ),
+    drg_index!(
+        "qx_decision_requirements_resource_id_desc",
+        "resource_name",
+        "drg_id DESC"
+    ),
+    drg_index!(
+        "qx_decision_requirements_resource_name",
+        "resource_name",
+        "name"
+    ),
+    drg_index!(
+        "qx_decision_requirements_resource_name_desc",
+        "resource_name",
+        "name DESC"
+    ),
+    drg_index!(
+        "qx_decision_requirements_resource_version",
+        "resource_name",
+        "version"
+    ),
+    drg_index!(
+        "qx_decision_requirements_resource_version_desc",
+        "resource_name",
+        "version DESC"
+    ),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ReadStore;
+    use crate::query::testing::{differential_walk, spec_matches};
+    use crate::query::testing::{explain_spec, plan_scans, plan_uses_index};
+    use crate::query::{Predicate, QuerySpec, Sort, Value};
+
+    fn sample(ty: ColumnType) -> Value {
+        match ty {
+            ColumnType::Text => Value::Text("x".into()),
+            _ => Value::Int(1),
+        }
+    }
+
+    /// Every declared filter of every resource is served by one of the
+    /// family's indexes, never a full scan of the table.
+    #[test]
+    fn every_declared_filter_seeks_its_index() {
+        let store = ReadStore::open(None).unwrap();
+        for res in RESOURCES {
+            for f in res.fields {
+                let spec = QuerySpec {
+                    predicates: vec![Predicate::new(f.name, Op::Eq, vec![sample(f.ty)])],
+                    limit: 20,
+                    ..QuerySpec::default()
+                };
+                let plan = store
+                    .with_read_conn(|c| explain_spec(c, res, &spec))
+                    .unwrap();
+                // A unique column (the key, the id primary key) selects at
+                // most one row, so its sort is trivial.
+                let unique =
+                    f.column == res.key_column || matches!(f.column, "decision_id" | "drg_id");
+                assert!(
+                    unique || !plan.iter().any(|l| l.contains("TEMP B-TREE")),
+                    "{} {}: default page must not sort: {plan:?}",
+                    res.name,
+                    f.name
+                );
+                assert!(
+                    !plan_scans(&plan, res.table),
+                    "{} {}: {plan:?}",
+                    res.name,
+                    f.name
+                );
+                let autoindex = format!("sqlite_autoindex_{}_1", res.table);
+                assert!(
+                    plan_uses_index(&plan, &autoindex)
+                        || INDEXES
+                            .iter()
+                            .filter(|i| i.table == res.table)
+                            .any(|i| plan_uses_index(&plan, i.name)),
+                    "{} {}: {plan:?}",
+                    res.name,
+                    f.name
+                );
+            }
+        }
+    }
+
+    /// An unfiltered default page walks the unsigned key-order index: no
+    /// temporary sort of every candidate before the LIMIT.
+    #[test]
+    fn unfiltered_default_page_needs_no_sort() {
+        let store = ReadStore::open(None).unwrap();
+        for res in RESOURCES {
+            let spec = QuerySpec {
+                limit: 20,
+                ..QuerySpec::default()
+            };
+            let plan = store
+                .with_read_conn(|c| explain_spec(c, res, &spec))
+                .unwrap();
+            assert!(
+                !plan.iter().any(|l| l.contains("TEMP B-TREE")),
+                "{}: {plan:?}",
+                res.name
+            );
+        }
+    }
+
+    /// A seeded row of either resource: `(key, field values by name)`.
+    struct Row {
+        key: i64,
+        vals: Vec<(&'static str, Value)>,
+    }
+
+    fn value_of(row: &Row, field: &str) -> Value {
+        row.vals
+            .iter()
+            .find(|(n, _)| *n == field)
+            .map(|(_, v)| v.clone())
+            .unwrap_or(Value::Null)
+    }
+
+    /// Seeds both tables with rows whose values repeat (so equality,
+    /// ranges and `$in` select several rows and sort ties exercise the key
+    /// tie-break) and returns them in insertion order.
+    fn seed(store: &ReadStore) -> (Vec<Row>, Vec<Row>) {
+        let conn = store.conn.lock().unwrap();
+        let mut defs = Vec::new();
+        let mut drgs = Vec::new();
+        for i in 0..23i64 {
+            // Keys deliberately not in id order.
+            let key = 1_000 + (i * 7) % 23;
+            let drg_key = 500 + i % 4;
+            let name = format!("name-{}", i % 5);
+            let drg_id = format!("drg-{}", i % 4);
+            let drg_name = format!("drg name {}", i % 3);
+            conn.execute(
+                "INSERT INTO decision_definitions (decision_id, decision_key, name, version, \
+                 decision_requirements_key, decision_requirements_id, \
+                 decision_requirements_name, decision_requirements_version) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                rusqlite::params![
+                    format!("dec-{i:02}"),
+                    key,
+                    name,
+                    i % 3 + 1,
+                    drg_key,
+                    drg_id,
+                    drg_name,
+                    i % 2 + 1
+                ],
+            )
+            .unwrap();
+            defs.push(Row {
+                key,
+                vals: vec![
+                    ("decisionDefinitionKey", Value::Int(key)),
+                    ("decisionDefinitionId", Value::Text(format!("dec-{i:02}"))),
+                    ("name", Value::Text(name)),
+                    ("version", Value::Int(i % 3 + 1)),
+                    ("decisionRequirementsKey", Value::Int(drg_key)),
+                    ("decisionRequirementsId", Value::Text(drg_id)),
+                    ("decisionRequirementsName", Value::Text(drg_name)),
+                    ("decisionRequirementsVersion", Value::Int(i % 2 + 1)),
+                ],
+            });
+        }
+        for i in 0..17i64 {
+            let key = 2_000 + (i * 5) % 17;
+            let name = format!("drg name {}", i % 3);
+            let resource = format!("r{}.dmn", i % 4);
+            conn.execute(
+                "INSERT INTO decision_requirements (drg_id, drg_key, name, version, resource_name) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![format!("drg-{i:02}"), key, name, i % 3 + 1, resource],
+            )
+            .unwrap();
+            drgs.push(Row {
+                key,
+                vals: vec![
+                    ("decisionRequirementsKey", Value::Int(key)),
+                    ("decisionRequirementsId", Value::Text(format!("drg-{i:02}"))),
+                    ("decisionRequirementsName", Value::Text(name)),
+                    ("version", Value::Int(i % 3 + 1)),
+                    ("resourceName", Value::Text(resource)),
+                ],
+            });
+        }
+        (defs, drgs)
+    }
+
+    /// Operand(s) for `op` on `field`, taken from the seeded rows so every
+    /// operator selects a non-trivial subset.
+    fn operands(rows: &[Row], field: &str, op: Op) -> Vec<Value> {
+        let a = value_of(&rows[1], field);
+        let b = value_of(&rows[2], field);
+        match op {
+            Op::In | Op::NotIn => vec![a, b],
+            Op::Like => match a {
+                Value::Text(t) => vec![Value::Text(format!("{}*", &t[..t.len() - 1]))],
+                other => vec![other],
+            },
+            _ => vec![a],
+        }
+    }
+
+    /// Differential (ADR 0073): for every declared field, every declared
+    /// operator, and the default order plus an ascending and a descending
+    /// sort on each field, every page walked forwards and backwards through
+    /// the layer equals the in-memory reference (results, order, has_more).
+    #[test]
+    fn layer_matches_in_memory_reference_for_every_operator_sort_and_page() {
+        let store = ReadStore::open(None).unwrap();
+        let (defs, drgs) = seed(&store);
+        for (res, rows) in [
+            (&DECISION_DEFINITIONS, &defs),
+            (&DECISION_REQUIREMENTS, &drgs),
+        ] {
+            let mut sorts: Vec<Option<Sort>> = vec![None];
+            for f in res.fields.iter().filter(|f| f.sortable) {
+                for descending in [false, true] {
+                    sorts.push(Some(Sort {
+                        field: f.name.to_string(),
+                        descending,
+                    }));
+                }
+            }
+            let mut filters: Vec<Vec<Predicate>> = vec![Vec::new()];
+            for f in res.fields {
+                for op in f.ops {
+                    filters.push(vec![Predicate::new(
+                        f.name,
+                        *op,
+                        operands(rows, f.name, *op),
+                    )]);
+                }
+            }
+            for preds in &filters {
+                for sort in &sorts {
+                    for limit in [1, 4, 50] {
+                        let spec = QuerySpec {
+                            predicates: preds.clone(),
+                            sort: sort.clone(),
+                            limit,
+                            ..QuerySpec::default()
+                        };
+                        let sort_field = sort.as_ref().map(|s| s.field.clone());
+                        let outcome = store
+                            .with_read_conn(|c| {
+                                Ok(differential_walk(
+                                    c,
+                                    res,
+                                    &spec,
+                                    rows,
+                                    |r| r.key,
+                                    |r| {
+                                        sort_field
+                                            .as_deref()
+                                            .map_or(Value::Int(r.key), |f| value_of(r, f))
+                                    },
+                                    |r| spec_matches(res, r, preds, value_of),
+                                    // `$like` is residual (ADR 0073): the
+                                    // matcher decides it for the candidate.
+                                    |_, key, residual| {
+                                        Ok(rows.iter().any(|r| {
+                                            r.key == key && spec_matches(res, r, residual, value_of)
+                                        }))
+                                    },
+                                ))
+                            })
+                            .unwrap();
+                        if let Err(e) = outcome {
+                            panic!("{} {preds:?} {sort:?} limit {limit}: {e}", res.name);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

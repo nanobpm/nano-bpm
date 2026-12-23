@@ -8,6 +8,19 @@ export type NodeInfo = {
     node_id: number;
     address: string;
     is_self: boolean;
+    /**
+     * A non-voting observer node (ADR 0072); it never owns, leads or votes.
+     */
+    is_observer: boolean;
+};
+
+export type ObserverReplica = {
+    node_id: number;
+    /**
+     * Raft log entries the observer is behind the partition leader. Only the leader knows it, so null when the answering gateway does not lead the partition.
+     *
+     */
+    replication_lag: number | null;
 };
 
 export type PartitionInfo = {
@@ -17,6 +30,10 @@ export type PartitionInfo = {
     leader: number | null;
     raft_term: number | null;
     recovering: boolean;
+    /**
+     * Observer nodes replicating this partition as learners (never in `replicas`).
+     */
+    observers: Array<ObserverReplica>;
 };
 
 export type Topology = {
@@ -1908,6 +1925,10 @@ export type ResolveIncidentData = {
 
 export type ResolveIncidentErrors = {
     /**
+     * Forbidden (e.g. the project config file via the file API)
+     */
+    403: string;
+    /**
      * Not found
      */
     404: string;
@@ -1947,6 +1968,10 @@ export type CancelInstanceData = {
 };
 
 export type CancelInstanceErrors = {
+    /**
+     * Forbidden (e.g. the project config file via the file API)
+     */
+    403: string;
     /**
      * Not found
      */
@@ -1988,6 +2013,10 @@ export type SuspendInstanceErrors = {
      */
     400: string;
     /**
+     * Forbidden (e.g. the project config file via the file API)
+     */
+    403: string;
+    /**
      * Not found
      */
     404: string;
@@ -2028,6 +2057,10 @@ export type ResumeInstanceErrors = {
      */
     400: string;
     /**
+     * Forbidden (e.g. the project config file via the file API)
+     */
+    403: string;
+    /**
      * Not found
      */
     404: string;
@@ -2067,6 +2100,10 @@ export type SetInstanceVariablesErrors = {
      * Invalid request
      */
     400: string;
+    /**
+     * Forbidden (e.g. the project config file via the file API)
+     */
+    403: string;
     /**
      * Not found
      */

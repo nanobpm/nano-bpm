@@ -1,6 +1,6 @@
 [package]
 name = "nanobpm-gateway-rest-server"
-version = "0.23.0"
+version = "0.27.0"
 edition = "2024"
 publish = false
 description = "NanoBPM gateway: stub server for the generated Camunda 8 Orchestration Cluster v2 REST layer, wired to the embedded nanobpmn engine."
@@ -40,6 +40,7 @@ nano-server-storage = { path = "crates/nano-server-storage" }
 # pagination, generated result models).
 nanobpmn-search = { path = "crates/nano-search" }
 nanobpmn-agent-command = { path = "crates/nano-agent-command" }
+nanobpmn-document-store = { path = "crates/nano-document-store" }
 nanobpmn-request-diagnostics = { path = "crates/nano-request-diagnostics" }
 # Falcon protocol wire types (ADR 0064 Phase 2). The falcon handlers/dispatcher
 # stay in this binary (`src/falcon.rs`), which re-exports the frames at that
@@ -72,15 +73,15 @@ nano-server-console = { path = "crates/nano-server-console", optional = true }
 # for the per-job-type starved / under-provisioned / server-bound classification
 # and Little's-Law worker sizing. Consumed by the console `/console/api/provisioning`
 # endpoint via `src/provisioning.rs`, so it is console-only and optional. The same
-# leaf crate is re-exported by ProcessOS's cockpit advisor — the shared logic lives
-# on the Nano side because Nano never links ProcessOS.
+# leaf crate is re-exported by the optimization plane's cockpit advisor — the shared
+# logic lives on the Nano side because Nano never links the optimization plane.
 nano-provisioning-advisor = { path = "crates/nano-provisioning-advisor", optional = true }
 async-trait = "0.1"
 axum = { version = "0.8", features = ["multipart", "ws"] }
 axum-extra = { version = "0.12", features = ["cookie", "query", "typed-header"] }
 bytes = "1"
 chrono = "0.4"
-futures-util = { version = "0.3", default-features = false, features = ["sink", "alloc"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "alloc", "std"] }
 headers = "0.4"
 http = "1"
 # `Body::size_hint` on the response body, used by the response-contract guard to
@@ -157,6 +158,13 @@ tempfile = "3"
 # #2715: downgrade a read-model file to its v31 shape for the upgrade regression.
 rusqlite = "0.41"
 
+# nwf-scale search-route benchmark (epic #3641): per-route latency budgets over
+# the registry in `benches/search_routes/` plus the concurrent-load check.
+# `harness = false`: a plain `main` with a pass/fail exit code, no retries.
+[[bench]]
+name = "search_route_bench"
+harness = false
+
 # The self-contained single-node distribution: bundle the web console (cluster
 # console, BPMN modeler, process-instance explorer, embedded workers) into the
 # gateway binary. Off by default — the production gateway build is unaffected and
@@ -210,7 +218,9 @@ debug = "line-tables-only"
 # by the panic strategy. (The unwinding tables cost a little binary size; node
 # availability during a single-partition fault is worth it.)
 [profile.release]
-strip = true
+# Keep the symbol table (function names) but drop DWARF debuginfo, so stack
+# dumps of a stuck production binary name their frames (#3270).
+strip = "debuginfo"
 lto = true
 codegen-units = 1
 panic = "unwind"

@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 import { getClusterHealth, getTopology, type NodeHealth } from "../gen";
+import { observerLabel } from "../lib/observerLabel";
 import { nodeConsoleUrl } from "../lib/api";
 import {
   Badge,
@@ -135,6 +136,7 @@ export default function Topology() {
                       />
                       <span className="font-medium">node {n.node_id}</span>
                       {n.is_self && <Badge tone="ok">this</Badge>}
+                      {n.is_observer && <Badge tone="info">observer</Badge>}
                       {recovering && <Badge tone="warn">catching up</Badge>}
                       {href && (
                         <span className="ml-auto text-xs text-info" aria-hidden>
@@ -206,6 +208,7 @@ export default function Topology() {
                   <th className="py-2 pr-4 font-medium">Leader</th>
                   <th className="py-2 pr-4 font-medium">Replicas</th>
                   <th className="py-2 pr-4 font-medium">Raft term</th>
+                  <th className="py-2 pr-4 font-medium">Observers (lag)</th>
                 </tr>
               </thead>
               <tbody>
@@ -232,6 +235,11 @@ export default function Topology() {
                     </td>
                     <td className="py-2 pr-4 text-fg-muted">
                       {p.raft_term ?? "—"}
+                    </td>
+                    <td className="py-2 pr-4 text-fg-muted">
+                      {p.observers.length === 0
+                        ? "—"
+                        : p.observers.map(observerLabel).join(", ")}
                     </td>
                   </tr>
                 ))}

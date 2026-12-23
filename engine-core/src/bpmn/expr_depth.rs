@@ -295,6 +295,7 @@ impl Check {
             to,
             condition,
             is_default: _,
+            id: _,
         } in outgoing
         {
             self.condition(id, to, condition);
@@ -346,6 +347,7 @@ impl Check {
             from,
             to,
             condition,
+            id: _,
         } in inner_flows
         {
             self.condition(from, to, condition);

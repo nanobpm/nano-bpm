@@ -274,14 +274,18 @@ export default function ProjectWorkspace() {
   // Stream run/compile logs for the life of the workspace.
   useEffect(() => {
     if (!name) return;
-    const src = projectLogs(name, (line) => {
-      setLogs((prev) => {
-        const next =
-          prev.length > 2000 ? prev.slice(prev.length - 2000) : prev.slice();
-        next.push(line);
-        return next;
-      });
-    });
+    const src = projectLogs(
+      name,
+      (line) => {
+        setLogs((prev) => {
+          const next =
+            prev.length > 2000 ? prev.slice(prev.length - 2000) : prev.slice();
+          next.push(line);
+          return next;
+        });
+      },
+      { onReset: () => setLogs([]) },
+    );
     return () => src.close();
   }, [name]);
 

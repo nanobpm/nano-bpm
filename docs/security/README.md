@@ -11,7 +11,7 @@ All inbound traffic passes through one choke point, `server/src/security_gate.rs
 - REST requests.
 - The Falcon WebSocket upgrade (`/falcon`). The principal admitted at the upgrade is kept for the session, and each frame is authorized against it.
 - `/metrics`, which can be made exempt.
-- The console, which is merged into the same router. People sign in to it with a login form or OIDC, and their session carries their principal: see [console-login.md](console-login.md).
+- The console, which is merged into the same router. People sign in to it with a login form or OIDC, and their session carries their principal: see [console-login.md](console-login.md). Embedded app UIs can be served from a separate origin so they never run with that session: see [app-ui-isolation.md](app-ui-isolation.md).
 
 The gate does two things:
 
@@ -83,6 +83,9 @@ additional-jwks-uris = []
 [security.basic]
 file = "/etc/nanobpm/users.toml"
 
+[security.client-cert]                     # #2630: list "client-cert" in providers
+identity = "san-uri"                       # san-uri (default) | san-dns | cn
+
 [security.authorizations]
 enabled = false
 multi-tenancy-checks-enabled = false
@@ -114,6 +117,14 @@ cert = "/etc/nanobpm/node.pem"
 key = "/etc/nanobpm/node.key"
 ca = "/etc/nanobpm/ca.pem"
 ```
+
+### Client certificates (#2630)
+
+With `[server.tls] client-ca` set, the public listener verifies client certificates at the handshake. Listing `client-cert` in `providers` maps the verified leaf certificate to a principal: its id is the leaf's URI SAN (`identity = "san-uri"`, the default, e.g. a SPIFFE id), DNS SAN (`san-dns`) or subject CN (`cn`), in the `cert` namespace. Grant it with `owner-type = "principal"`, `owner-id = "cert:<identity>"`; authorization (REST per request, Falcon per frame) applies unchanged.
+
+- No certificate (loopback plaintext, or none presented under `client-auth = "optional"`): the provider abstains and the next one decides.
+- A certificate whose chosen field is absent, or carries more than one distinct value: rejected (`invalid_credential`), never passed on to a later provider.
+- `client-cert` listed without a client CA (file or `NANOBPMN_TLS_CLIENT_CA`): startup fails.
 
 `security/config.rs` only checks that the file is well formed. If a section is present but its feature is not implemented yet, startup fails with `not yet supported: <key>`. That error comes from the module's own `from_config`, not from the schema.
 
@@ -149,6 +160,7 @@ pub fn from_config(section: &<ItsSection>, files: &WatchedFileFactory)
 | `security::static_tokens` | `StaticTokensSection` | the provider registry |
 | `security::oidc` | `[OidcIssuerSection]` | the provider registry |
 | `security::basic` | `BasicSection` | the provider registry |
+| `security::client_cert` | `ClientCertSection` | the provider registry (always `Some`; the chain only includes it when listed) |
 | `security::authorizer` | `AuthorizationsSection` | `security_gate::build_authorizer`, only when `enabled` is true |
 | `secret::ClusterSecretSet` | `ClusterSecretSection` | `config_file::build_cluster` |
 | `cluster_tls` | `ClusterMtlsSection` | `config_file::build_cluster` |
@@ -157,6 +169,17 @@ pub fn from_config(section: &<ItsSection>, files: &WatchedFileFactory)
 If a module's section is absent from the file, `from_config` returns `Ok(None)`. The exceptions are static-tokens and the cluster secret, which fall back to their environment variables instead. To enable a feature, a slice fills in its module's constructor; the call sites stay the same.
 
 `WatchedFileFactory::watch(path, parse)` loads a file and re-reads it on a fixed poll period. The period defaults to 2 s and is clamped between 10 ms and 60 s. If a reload finds the file malformed or unreadable, the last good value is kept and the error is logged without the file's contents. Readers get an `Arc` snapshot of the current value.
+
+## Known limitation: gateway tenant checks (#3040)
+
+The gateway authorizer does not check tenants. `[security.authorizations] multi-tenancy-checks-enabled = true` is **refused at startup** with `not yet supported: security.authorizations.multi-tenancy-checks-enabled`, because:
+
+- the REST route / Falcon frame mapping (`server/src/security_mapping.rs`) does not resolve a request's target tenant, so every resource reaches the authorizer tenant-less and the check would pass every request (fail open);
+- the identity mapping carries no tenant from OIDC (`[[security.oidc]]` sets no tenants); only basic users (users file) and static tokens carry tenants.
+
+Refusing the option keeps the gateway fail-closed instead of advertising a check it cannot enforce. The refusal is pinned by `tenant_checks_refuse_startup_until_mapping_carries_tenants` (`security/authorizer.rs`).
+
+No tenant isolation is enforced today, by the gateway or the engine. The engine's replicated enforcement policy (`IdentityCommand::SetEnforcementPolicy`, see [authorizations.md](authorizations.md#replicated-enforcement-policy-adr-0071-rule-4-2827)) has a tenant-check flag (`multi_tenancy_checks_enabled`), and the authorization kernel implements Camunda's `CslTenantCheck`, but command authorization (`engine-core/src/engine/command_authz.rs`) does not yet supply a target tenant, so the kernel skips the membership check even when the flag is on. Both the engine policy and the gateway option await target-tenant integration. The gateway option is lifted only once the mapping resolves target tenants.
 
 ## CLI
 

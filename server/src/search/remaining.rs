@@ -1,0 +1,1222 @@
+//! `remaining` search family handlers (ADR 0073, epic #3641).
+//!
+//! Moved verbatim out of `main.rs`; `main.rs` (and the generated API trait
+//! impl in `stub_impls.rs`) only dispatch here. A family migration onto the
+//! read-model query layer edits this file, never `main.rs`.
+
+#[allow(
+    unused_imports,
+    reason = "handlers moved verbatim from main.rs share its imports"
+)]
+use crate::*;
+
+impl ServerImpl {
+    /// POST /v2/cluster-variables/search — search cluster variables across all
+    /// scopes, applying the name/value/tenantId/scope/isTruncated filters,
+    /// multi-field sort, and cursor/offset pagination. `truncateValues` (query
+    /// param, default true) governs value truncation of the returned items only;
+    /// the `isTruncated` *filter* is a storage characteristic independent of it
+    /// (see [`CLUSTER_VARIABLE_STORED_TRUNCATED`]).
+    pub(crate) async fn search_cluster_variables_impl(
+        &self,
+        query_params: &models::SearchClusterVariablesQueryParams,
+        body: &Option<models::ClusterVariableSearchQueryRequest>,
+    ) -> Result<apis::cluster_variable::SearchClusterVariablesResponse, ()> {
+        use apis::cluster_variable::SearchClusterVariablesResponse as Resp;
+
+        let truncate = query_params.truncate_values.unwrap_or(true);
+        let filter = body.as_ref().and_then(|q| q.filter.as_ref());
+
+        let mut matched: Vec<StoredClusterVariable> = self
+            .cluster_variable_all()
+            .await
+            .into_iter()
+            .filter(|v| match filter {
+                None => true,
+                Some(f) => {
+                    let value_str = cluster_variable_value_string(&v.value);
+                    let (scope_enum, _) = cluster_variable_scope(&v.tenant_id);
+                    query::match_string(&f.name, &v.name)
+                        && query::match_string(&f.value, &value_str)
+                        && query::match_string_opt(&f.tenant_id, v.tenant_id.as_deref())
+                        && query::match_cluster_variable_scope(&f.scope, &scope_enum.to_string())
+                        && f.is_truncated
+                            .is_none_or(|want| want == CLUSTER_VARIABLE_STORED_TRUNCATED)
+                        && query::match_cluster_variable_kind(
+                            &f.kind,
+                            &cluster_variable_kind(v).to_string(),
+                        )
+                        && query::match_cluster_variable_metadata(&f.metadata, &v.metadata)
+                }
+            })
+            .collect();
+
+        let sort = query::sort_keys(
+            body.as_ref().and_then(|q| q.sort.as_ref()),
+            |r: &models::ClusterVariableSearchQuerySortRequest| (r.field.clone(), r.order),
+        );
+        query::sort_items(
+            &mut matched,
+            &sort,
+            |v, field| match field {
+                "name" => query::SortVal::Str(v.name.clone()),
+                "value" => query::SortVal::Str(cluster_variable_value_string(&v.value)),
+                "tenantId" => query::opt_str_sort_val(v.tenant_id.as_deref()),
+                "scope" => {
+                    let (scope_enum, _) = cluster_variable_scope(&v.tenant_id);
+                    query::SortVal::Str(scope_enum.to_string())
+                }
+                _ => query::SortVal::Num(v.id as i128),
+            },
+            |v| v.id,
+        );
+
+        let sorted: Vec<(u64, StoredClusterVariable)> =
+            matched.into_iter().map(|v| (v.id, v)).collect();
+        let page = page_or_400!(
+            query::paginate(sorted, body.as_ref().and_then(|q| q.page.as_ref())),
+            Resp
+        );
+        let items: Vec<models::ClusterVariableSearchResult> = page
+            .items
+            .iter()
+            .map(|v| cluster_variable_search_result(v, truncate))
+            .collect();
+
+        Ok(Resp::Status200_TheClusterVariableSearchResult(
+            models::ClusterVariableSearchQueryResult::new(page.response, items),
+        ))
+    }
+
+    /// `POST /v2/audit-logs/search` (#2705).
+    pub(crate) async fn search_audit_logs_impl(
+        &self,
+        body: &Option<models::AuditLogSearchQueryRequest>,
+    ) -> Result<apis::audit_log::SearchAuditLogsResponse, ()> {
+        use apis::audit_log::SearchAuditLogsResponse as Resp;
+        let rows = self.store.audit_logs();
+        Ok(Resp::Status200_TheAuditLogsSearchResult(page_or_400!(
+            nanobpmn_search::audit_log::search_audit_logs(&rows, body.as_ref()),
+            Resp
+        )))
+    }
+
+    /// `POST /v2/user-tasks/{userTaskKey}/audit-logs/search` (#2705): the
+    /// audit entries of one user task.
+    pub(crate) async fn search_user_task_audit_logs_impl(
+        &self,
+        path_params: &models::SearchUserTaskAuditLogsPathParams,
+        body: &Option<models::UserTaskAuditLogSearchQueryRequest>,
+    ) -> Result<apis::user_task::SearchUserTaskAuditLogsResponse, ()> {
+        use apis::user_task::SearchUserTaskAuditLogsResponse as Resp;
+        let raw = &path_params.user_task_key;
+        let Ok(key) = raw.parse::<u64>() else {
+            return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                ProblemKind::InvalidArgument,
+                format!("User task key '{raw}' is not a valid key."),
+            )));
+        };
+        let rows = self.store.audit_logs_for_user_task(key);
+        Ok(Resp::Status200_TheUserTaskAuditLogSearchResult(
+            page_or_400!(
+                nanobpmn_search::audit_log::search_user_task_audit_logs(&rows, body.as_ref()),
+                Resp
+            ),
+        ))
+    }
+
+    pub(crate) async fn search_incidents_impl(
+        &self,
+        body: &Option<models::IncidentSearchQuery>,
+    ) -> Result<apis::incident::SearchIncidentsResponse, ()> {
+        use apis::incident::SearchIncidentsResponse as Resp;
+
+        let started = std::time::Instant::now();
+        match incidents_layer::search(&self.read_source(), body.as_ref()) {
+            Ok(Some((result, stats))) => {
+                super::observe_query("searchIncidents", &stats, started.elapsed());
+                Ok(Resp::Status200_TheIncidentSearchResult(result))
+            }
+            Ok(None) => Ok(Resp::Status200_TheIncidentSearchResult(page_or_400!(
+                nanobpmn_search::incident::search_incidents(&self.read_source(), body.as_ref()),
+                Resp
+            ))),
+            Err(incidents_layer::LayerError::Cursor(e)) => Ok(
+                Resp::Status400_TheProvidedDataIsNotValid(crate::invalid_cursor_problem(&e)),
+            ),
+            Err(incidents_layer::LayerError::Read(e)) => {
+                tracing::error!(route = "searchIncidents", "incident search failed: {e}");
+                Err(())
+            }
+        }
+    }
+
+    pub(crate) async fn search_resources_impl(
+        &self,
+        body: &Option<models::ResourceSearchQuery>,
+    ) -> Result<apis::resource::SearchResourcesResponse, ()> {
+        use apis::resource::SearchResourcesResponse as Resp;
+
+        let filter = body.as_ref().and_then(|q| q.filter.as_ref());
+        let rows = self.store.resources_meta();
+
+        let mut matched: Vec<&readstore::ResourceMetaRow> = rows
+            .iter()
+            .filter(|row| match filter {
+                None => true,
+                Some(f) => {
+                    query::match_resource_key(&f.resource_key, &row.resource_key.to_string())
+                        && query::match_string(&f.resource_name, &row.resource_name)
+                        && query::match_string(&f.resource_id, &row.resource_id)
+                        && query::match_integer(&f.version, Some(row.version as i64))
+                        && query::match_string_opt(&f.version_tag, row.version_tag.as_deref())
+                        && f.tenant_id
+                            .as_ref()
+                            .is_none_or(|want| want == &row.tenant_id)
+                }
+            })
+            .collect();
+
+        let sort = query::sort_keys(
+            body.as_ref().and_then(|q| q.sort.as_ref()),
+            |r: &models::ResourceSearchQuerySortRequest| (r.field.clone(), r.order),
+        );
+        query::sort_items(
+            &mut matched,
+            &sort,
+            |row, field| resource_sort_val(row, field),
+            |row| row.resource_key,
+        );
+
+        let sorted: Vec<(u64, &readstore::ResourceMetaRow)> = matched
+            .into_iter()
+            .map(|row| (row.resource_key, row))
+            .collect();
+        let page = page_or_400!(
+            query::paginate(sorted, body.as_ref().and_then(|q| q.page.as_ref())),
+            Resp
+        );
+        let items: Vec<models::ResourceResult> =
+            page.items.into_iter().map(resource_result).collect();
+
+        Ok(Resp::Status200_TheResourceSearchResult(
+            models::ResourceSearchQueryResult::new(page.response, items),
+        ))
+    }
+
+    /// `POST /v2/agent-instances/{agentInstanceKey}/history/search` — search an
+    /// agent instance's conversation history from the S4 read model through the
+    /// shared search layer (COMMITTED-only by default).
+    pub(crate) async fn search_agent_instance_history_impl(
+        &self,
+        path_params: &models::SearchAgentInstanceHistoryPathParams,
+        body: &Option<models::AgentInstanceHistorySearchQuery>,
+    ) -> Result<apis::agent_instance::SearchAgentInstanceHistoryResponse, ()> {
+        use apis::agent_instance::SearchAgentInstanceHistoryResponse as Resp;
+
+        let key: Key = match path_params.agent_instance_key.parse() {
+            Ok(k) if k > 0 => k,
+            _ => {
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(problem(
+                    "Invalid agent instance key",
+                    400,
+                    format!(
+                        "Agent instance key '{}' is not a valid key.",
+                        path_params.agent_instance_key
+                    ),
+                )));
+            }
+        };
+
+        let result = match nanobpmn_search::agent::search_agent_instance_history(
+            key,
+            body.as_ref(),
+            |agent, statuses| self.store.try_agent_history_of(agent, statuses),
+        ) {
+            Ok(result) => result,
+            Err(nanobpmn_search::SearchError::InvalidCursor(e)) => {
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(
+                    crate::invalid_cursor_problem(&e),
+                ));
+            }
+            Err(_) => return Err(()),
+        };
+        Ok(Resp::Status200_TheAgentInstanceHistorySearchResult(result))
+    }
+
+    pub(crate) async fn search_user_tasks_impl(
+        &self,
+        body: &Option<models::UserTaskSearchQuery>,
+    ) -> Result<apis::user_task::SearchUserTasksResponse, ()> {
+        use apis::user_task::SearchUserTasksResponse as Resp;
+        Ok(Resp::Status200_TheUserTaskSearchResult(page_or_400!(
+            nanobpmn_search::user_task::search_user_tasks(&self.read_source(), body.as_ref()),
+            Resp
+        )))
+    }
+
+    /// Searches variables in the read model. Each variable is reported under the
+    /// `scopeKey` of the scope that holds it — the process instance for root-scope
+    /// variables, or a sub-process / multi-instance body / child element instance
+    /// for a nested scope (Part C hierarchical scoping).
+    pub(crate) async fn search_variables_impl(
+        &self,
+        query_params: &models::SearchVariablesQueryParams,
+        body: &Option<models::VariableSearchQuery>,
+    ) -> Result<apis::variable::SearchVariablesResponse, ()> {
+        use apis::variable::SearchVariablesResponse as Resp;
+        // `truncateValues` defaults to true: long values are truncated and the
+        // result flags `isTruncated`.
+        let truncate = query_params.truncate_values.unwrap_or(true);
+        Ok(Resp::Status200_TheVariableSearchResult(page_or_400!(
+            nanobpmn_search::variable::search_variables(
+                &self.read_source(),
+                truncate,
+                body.as_ref(),
+            ),
+            Resp
+        )))
+    }
+
+    /// `POST /v2/batch-operations/search`.
+    pub(crate) async fn search_batch_operations_impl(
+        &self,
+        body: &Option<models::BatchOperationSearchQuery>,
+    ) -> Result<apis::batch_operation::SearchBatchOperationsResponse, ()> {
+        use apis::batch_operation::SearchBatchOperationsResponse as Resp;
+        let filter = body.as_ref().and_then(|q| q.filter.as_ref());
+        let mut matched: Vec<BatchOperationRecord> = self
+            .batch_operations
+            .all()
+            .into_iter()
+            .filter(|rec| match filter {
+                None => true,
+                Some(f) => {
+                    query::match_basic_string(&f.batch_operation_key, &rec.key.to_string())
+                        && query::match_batch_operation_type(
+                            &f.operation_type,
+                            &rec.op_type.to_string(),
+                        )
+                        && query::match_batch_operation_state(&f.state, &rec.state.to_string())
+                        // Nano does not track a batch-operation actor, so an
+                        // `actorType`/`actorId` equality filter excludes every
+                        // row (honest, not silently ignored).
+                        && f.actor_type.is_none()
+                        && query::match_string_opt(&f.actor_id, None)
+                }
+            })
+            .collect();
+
+        let sort = query::sort_keys(
+            body.as_ref().and_then(|q| q.sort.as_ref()),
+            |r: &models::BatchOperationSearchQuerySortRequest| (r.field.clone(), r.order),
+        );
+        query::sort_items(
+            &mut matched,
+            &sort,
+            |rec, field| match field {
+                "state" => query::SortVal::Str(rec.state.to_string()),
+                "operationType" => query::SortVal::Str(rec.op_type.to_string()),
+                "startDate" => query::SortVal::Num(rec.start_date_ms as i128),
+                "endDate" => query::opt_num_sort_val(rec.end_date_ms.map(|v| v as i128)),
+                // Constant in Nano: `batch_operation_response` always projects
+                // `actorId` / `actorType` as null (no identity layer), so every
+                // row ties and the batch-key tiebreak orders them.
+                "actorId" | "actorType" => query::SortVal::Num(0),
+                "batchOperationKey" => query::SortVal::Num(rec.key as i128),
+                _ => query::SortVal::Num(rec.key as i128),
+            },
+            |rec| rec.key,
+        );
+
+        let sorted: Vec<(u64, BatchOperationRecord)> =
+            matched.into_iter().map(|rec| (rec.key, rec)).collect();
+        let page = page_or_400!(
+            query::paginate(sorted, body.as_ref().and_then(|q| q.page.as_ref())),
+            Resp
+        );
+        let items: Vec<models::BatchOperationResponse> =
+            page.items.iter().map(batch_operation_response).collect();
+
+        Ok(Resp::Status200_TheBatchOperationSearchResult(
+            models::BatchOperationSearchQueryResult::new(page.response, items),
+        ))
+    }
+
+    /// `POST /v2/batch-operation-items/search`.
+    pub(crate) async fn search_batch_operation_items_impl(
+        &self,
+        body: &Option<models::BatchOperationItemSearchQuery>,
+    ) -> Result<apis::batch_operation::SearchBatchOperationItemsResponse, ()> {
+        use apis::batch_operation::SearchBatchOperationItemsResponse as Resp;
+        let filter = body.as_ref().and_then(|q| q.filter.as_ref());
+
+        // Flatten every item across all batch operations, carrying each item's
+        // owning batch key + operation type for the response projection.
+        let mut matched: Vec<(
+            u64,
+            models::BatchOperationTypeEnum,
+            BatchOperationItemRecord,
+        )> = self
+            .batch_operations
+            .all()
+            .into_iter()
+            .flat_map(|rec| {
+                rec.items
+                    .into_iter()
+                    .map(move |item| (rec.key, rec.op_type, item))
+            })
+            .filter(|(batch_key, op_type, item)| match filter {
+                None => true,
+                Some(f) => {
+                    let pik = item
+                        .process_instance_key
+                        .map(|k| k.to_string())
+                        .unwrap_or_default();
+                    query::match_basic_string(&f.batch_operation_key, &batch_key.to_string())
+                        && query::match_basic_string(&f.item_key, &item.item_key.to_string())
+                        && query::match_process_instance_key(&f.process_instance_key, &pik)
+                        && query::match_batch_operation_item_state(
+                            &f.state,
+                            &item.state.to_string(),
+                        )
+                        && query::match_batch_operation_type(
+                            &f.operation_type,
+                            &op_type.to_string(),
+                        )
+                }
+            })
+            .collect();
+
+        let sort = query::sort_keys(
+            body.as_ref().and_then(|q| q.sort.as_ref()),
+            |r: &models::BatchOperationItemSearchQuerySortRequest| (r.field.clone(), r.order),
+        );
+        query::sort_items(
+            &mut matched,
+            &sort,
+            |(batch_key, op_type, item), field| match field {
+                "state" => query::SortVal::Str(item.state.to_string()),
+                "batchOperationKey" => query::SortVal::Num(*batch_key as i128),
+                "processedDate" => {
+                    query::opt_num_sort_val(item.processed_date_ms.map(|ms| ms as i128))
+                }
+                "operationType" => query::SortVal::Str(op_type.to_string()),
+                "processInstanceKey" => {
+                    query::opt_num_sort_val(item.process_instance_key.map(|v| v as i128))
+                }
+                "itemKey" => query::SortVal::Num(item.item_key as i128),
+                _ => query::SortVal::Num(item.item_key as i128),
+            },
+            // No single column is unique (the same instance can appear in two
+            // batches), so the cursor key is the composite (batchKey, itemKey).
+            |(batch_key, _, item)| (*batch_key, item.item_key),
+        );
+
+        let sorted: Vec<((u64, u64), models::BatchOperationItemResponse)> = matched
+            .into_iter()
+            .map(|(batch_key, op_type, item)| {
+                (
+                    (batch_key, item.item_key),
+                    batch_operation_item_response(batch_key, op_type, &item),
+                )
+            })
+            .collect();
+        let page = page_or_400!(
+            query::paginate(sorted, body.as_ref().and_then(|q| q.page.as_ref())),
+            Resp
+        );
+
+        Ok(Resp::Status200_TheBatchOperationSearchResult(
+            models::BatchOperationItemSearchQueryResult::new(page.response, page.items),
+        ))
+    }
+}
+
+/// `searchIncidents` on the read-model query layer (epic #3641): the filter is
+/// compiled to SQL (`WHERE` / `ORDER BY` / keyset `LIMIT n+1`) over the
+/// declared [`INCIDENTS`](nanobpmn_read_model::query::resources::remaining::INCIDENTS)
+/// fields, keys are narrowed first and only the returned page's rows are
+/// fetched. A request the layer cannot answer exactly (a filter operator or
+/// sort it does not declare, an offset past the first page) yields `None`, and
+/// the handler keeps the in-memory pipeline for it, so every response matches
+/// that pipeline (pinned by the differential tests below).
+pub(crate) mod incidents_layer {
+    use nanobpmn_read_model::query::resources::remaining::{
+        INCIDENT_STATE_ACTIVE, INCIDENT_STATE_RESOLVED, INCIDENTS,
+    };
+    use nanobpmn_read_model::query::{
+        Cursor, Op, PageDirection, Predicate, QuerySpec, QueryStats, ReadModelError, ReadOptions,
+        RowBudget, Sort, Value,
+    };
+    use nanobpmn_read_model::{IncidentRow, RowPushdown};
+    use nanobpmn_search::source::ReadSource;
+    use nanobpmn_search::{incident, models, query};
+
+    /// `totalItems` is counted exactly up to this many matches; past it the
+    /// response reports the cap with `hasMoreTotalItems` (Camunda's semantics
+    /// for a capped total), so a count never scans the whole table.
+    pub(crate) const TOTAL_CAP: usize = 10_000;
+
+    /// Most keys fetched per statement (inside the pushdown `$in` limit).
+    const FETCH_CHUNK: usize = 500;
+    /// Upper bound on page-selection reads per search (the first plus
+    /// refills after revalidation drops rows), so a stream of concurrent
+    /// resolutions cannot make one request loop unboundedly.
+    pub(crate) const MAX_REFILLS: usize = 4;
+    /// Hard, request-wide bound on page-selection reads, including the
+    /// refills an *empty* page may take past [`MAX_REFILLS`]. When it expires
+    /// with the page still empty while the selection reports more rows, the
+    /// search fails with a read-budget error instead of looping (a stream of
+    /// new-then-resolved incidents could otherwise keep it going forever) or
+    /// ending with a null cursor that silently stops the client's paging.
+    pub(crate) const MAX_SELECTIONS: usize = 16;
+
+    #[derive(Debug)]
+    pub(crate) enum LayerError {
+        Cursor(query::InvalidCursor),
+        Read(ReadModelError),
+    }
+
+    impl From<ReadModelError> for LayerError {
+        fn from(e: ReadModelError) -> Self {
+            Self::Read(e)
+        }
+    }
+
+    /// The canonical decimal key a string names, if any. A non-canonical
+    /// spelling can never equal a projected key, so it is left to the matcher.
+    fn canonical_key(s: &str) -> Option<i64> {
+        let k: u64 = s.parse().ok()?;
+        (k.to_string() == s).then_some(k as i64)
+    }
+
+    fn eq(field: &str, v: i64) -> Predicate {
+        Predicate::new(field, Op::Eq, vec![Value::Int(v)])
+    }
+
+    /// The filter as layer predicates, or `None` when some part of it is not
+    /// exactly expressible (the in-memory matcher then answers the request).
+    /// Destructured without `..`: a new filter field must be classified here.
+    pub(crate) fn predicates(f: &models::IncidentFilter) -> Option<Vec<Predicate>> {
+        let models::IncidentFilter {
+            process_definition_id,
+            error_type,
+            error_message,
+            element_id,
+            creation_time,
+            state,
+            tenant_id,
+            incident_key,
+            process_definition_key,
+            process_instance_key,
+            element_instance_key,
+            job_key,
+        } = f;
+        if process_definition_id.is_some()
+            || error_type.is_some()
+            || error_message.is_some()
+            || element_id.is_some()
+            || creation_time.is_some()
+            || process_definition_key.is_some()
+            || job_key.is_some()
+        {
+            return None;
+        }
+        let mut preds = Vec::new();
+        match tenant_id {
+            None => {}
+            Some(models::StringFilterProperty::String(t)) if t == "<default>" => {}
+            Some(_) => return None,
+        }
+        match incident_key {
+            None => {}
+            Some(models::BasicStringFilterProperty::String(s)) => {
+                preds.push(eq("incidentKey", canonical_key(s)?))
+            }
+            Some(_) => return None,
+        }
+        match process_instance_key {
+            None => {}
+            Some(models::ProcessInstanceKeyFilterProperty::ProcessInstanceKey(k)) => {
+                preds.push(eq("processInstanceKey", canonical_key(&k.0)?))
+            }
+            Some(_) => return None,
+        }
+        match element_instance_key {
+            None => {}
+            Some(models::ElementInstanceKeyFilterProperty::ElementInstanceKey(k)) => {
+                preds.push(eq("elementInstanceKey", canonical_key(&k.0)?))
+            }
+            Some(_) => return None,
+        }
+        match state {
+            None => {}
+            Some(models::IncidentStateFilterProperty::IncidentStateEnum(e)) => {
+                let code = match e {
+                    models::IncidentStateEnum::Active => INCIDENT_STATE_ACTIVE,
+                    models::IncidentStateEnum::Resolved => INCIDENT_STATE_RESOLVED,
+                    _ => return None,
+                };
+                preds.push(eq("state", code));
+            }
+            Some(_) => return None,
+        }
+        Some(preds)
+    }
+
+    /// The single sort, if the layer serves it exactly. No sort (and
+    /// `incidentKey` ascending) is key order.
+    fn sort(body: Option<&models::IncidentSearchQuery>) -> Option<Option<Sort>> {
+        let keys = query::sort_keys(
+            body.and_then(|q| q.sort.as_ref()),
+            |r: &models::IncidentSearchQuerySortRequest| (r.field.clone(), r.order),
+        );
+        match keys.as_slice() {
+            [] => Some(None),
+            [k] => match k.field.as_str() {
+                "incidentKey" if !k.descending => Some(None),
+                "incidentKey" | "processInstanceKey" | "elementInstanceKey" | "creationTime" => {
+                    Some(Some(Sort {
+                        field: k.field.clone(),
+                        descending: k.descending,
+                    }))
+                }
+                // Honoured by the in-memory pipeline (`incident_sort_val`),
+                // which `None` routes the search to.
+                "state"
+                | "errorType"
+                | "elementId"
+                | "jobKey"
+                | "processDefinitionId"
+                | "processDefinitionKey"
+                | "tenantId" => None,
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn sort_value(row: &IncidentRow, sort: &Option<Sort>) -> Value {
+        let v = match sort.as_ref().map(|s| s.field.as_str()) {
+            Some("processInstanceKey") => row.instance_key,
+            Some("elementInstanceKey") => row.element_instance_key,
+            Some("creationTime") => row.created_at_ms,
+            _ => row.key,
+        };
+        Value::Int(v as i64)
+    }
+
+    /// The rows of `keys`, in `keys` order (a key whose row vanished since
+    /// the narrow phase is skipped).
+    fn fetch<S: ReadSource + ?Sized>(store: &S, keys: &[u64]) -> Vec<IncidentRow> {
+        let mut out = Vec::with_capacity(keys.len());
+        for chunk in keys.chunks(FETCH_CHUNK) {
+            let mut rows: std::collections::HashMap<u64, IncidentRow> = store
+                .incidents_matching(&RowPushdown {
+                    keys: Some(chunk.to_vec()),
+                    ..RowPushdown::default()
+                })
+                .into_iter()
+                .map(|r| (r.key, r))
+                .collect();
+            out.extend(chunk.iter().filter_map(|k| rows.remove(k)));
+        }
+        out
+    }
+
+    fn no_residual(
+        _: &nanobpmn_read_model::query::rusqlite::Connection,
+        _: i64,
+        _: &[Predicate],
+    ) -> Result<bool, ReadModelError> {
+        // Every predicate built by `predicates` is declared, so the compiler
+        // pushes all of them to SQL and never asks for a residual check.
+        Ok(true)
+    }
+
+    /// Runs the search on the layer, or `None` for the in-memory pipeline.
+    pub(crate) fn search<S: ReadSource + ?Sized>(
+        store: &S,
+        body: Option<&models::IncidentSearchQuery>,
+    ) -> Result<Option<(models::IncidentSearchQueryResult, QueryStats)>, LayerError> {
+        let filter = body.and_then(|q| q.filter.as_ref());
+        let Some(predicates) = filter.map_or(Some(Vec::new()), predicates) else {
+            return Ok(None);
+        };
+        let Some(sort) = sort(body) else {
+            return Ok(None);
+        };
+        // Forward keyset paging (and the first positional page); backward or
+        // offset paging stays on the in-memory pipeline.
+        let Some((after, limit)) = query::keyset_window::<u64>(body.and_then(|q| q.page.as_ref()))
+            .map_err(LayerError::Cursor)?
+        else {
+            return Ok(None);
+        };
+        let cursor_key = after.map(|k| (k, "after"));
+        let direction = PageDirection::After;
+
+        // A cursor resumes from its row's sort position; a cursor whose row is
+        // gone, or outside the filter, is rejected (as the in-memory paging).
+        let cursor = match cursor_key {
+            None => None,
+            Some((k, field)) => {
+                let row = fetch(store, &[k])
+                    .pop()
+                    .filter(|r| filter.is_none_or(|f| incident::match_incident_filter(r, f)));
+                let Some(row) = row else {
+                    return Err(LayerError::Cursor(query::InvalidCursor { field }));
+                };
+                Some(Cursor {
+                    sort_value: sort_value(&row, &sort),
+                    key: row.key as i64,
+                })
+            }
+        };
+
+        // Count: key-only, capped.
+        let count_spec = QuerySpec {
+            predicates: predicates.clone(),
+            limit: TOTAL_CAP,
+            ..QuerySpec::default()
+        };
+        let (counted, mut stats) = store.select_keys(
+            &INCIDENTS,
+            &count_spec,
+            ReadOptions {
+                budget: RowBudget(TOTAL_CAP + 2),
+                explain: false,
+            },
+            &mut no_residual,
+        )?;
+
+        // Narrow: the page's keys, then fetch only their rows. Key selection
+        // and the fetch are separate reads, so a row can change in between (an
+        // `ACTIVE` incident resolved meanwhile). Every fetched row is
+        // re-checked against the request's filter and a row that no longer
+        // matches is dropped, never served in a state the filter excludes.
+        // When that leaves the page short while the selection had more rows,
+        // selection resumes after the last selected row (bounded refill reads),
+        // so a revalidation drop never ends paging early with a null cursor.
+        let mut rows: Vec<IncidentRow> = Vec::new();
+        let mut cursor = cursor;
+        let mut refills = 0usize;
+        // The refill cap bounds reads for a short page, but never applies to
+        // an empty one: a page that ends empty has no row to carry the end
+        // cursor (a cursor must name a live matching row), so the client
+        // would stop paging while matching rows remain. Each refill resumes
+        // strictly after the previous selection, so this always terminates.
+        let mut exhausted = false;
+        while limit > 0 && rows.len() < limit && (refills < MAX_REFILLS || rows.is_empty()) {
+            if refills >= MAX_SELECTIONS {
+                exhausted = true;
+                break;
+            }
+            refills += 1;
+            let want = limit - rows.len();
+            let spec = QuerySpec {
+                predicates: predicates.clone(),
+                sort: sort.clone(),
+                cursor: cursor.clone(),
+                direction,
+                limit: want,
+            };
+            let (page, page_stats) = store.select_keys(
+                &INCIDENTS,
+                &spec,
+                ReadOptions {
+                    budget: RowBudget(want + 2),
+                    explain: false,
+                },
+                &mut no_residual,
+            )?;
+            stats.rows_scanned += page_stats.rows_scanned;
+            stats.statements += page_stats.statements;
+            let keys: Vec<u64> = page.items.into_iter().map(|k| k as u64).collect();
+            let fetched = fetch(store, &keys);
+            // Resume from the selection's own retained cursor (its last
+            // selected position), which survives rows resolved or deleted
+            // between selection and fetch: paging never ends early while
+            // the selection reports more rows.
+            let next = page.last.clone();
+            stats.rows_scanned += fetched.len() as u64;
+            rows.extend(
+                fetched
+                    .into_iter()
+                    .filter(|r| filter.is_none_or(|f| incident::match_incident_filter(r, f))),
+            );
+            if !page.has_more || next.is_none() {
+                break;
+            }
+            cursor = next;
+        }
+        if exhausted && rows.is_empty() {
+            return Err(LayerError::Read(ReadModelError::RowBudgetExceeded {
+                budget: MAX_SELECTIONS,
+            }));
+        }
+        stats.rows_returned = rows.len() as u64;
+
+        let mut response = query::page_response(
+            counted.items.len() as i64,
+            rows.first().map(|r| r.key),
+            rows.last().map(|r| r.key),
+        );
+        response.has_more_total_items = counted.has_more;
+        let items = rows.iter().map(incident::incident_result).collect();
+        Ok(Some((
+            models::IncidentSearchQueryResult::new(response, items),
+            stats,
+        )))
+    }
+}
+
+#[cfg(test)]
+mod incidents_layer_tests {
+    use nanobpmn_engine_core::{Event, IncidentKind};
+    use nanobpmn_read_model::ReadStore;
+    use nanobpmn_read_model::query::ReadModelError;
+    use nanobpmn_search::models;
+    use serde_json::{Value, json};
+
+    use super::incidents_layer;
+
+    fn store() -> ReadStore {
+        let s = ReadStore::open(None).unwrap();
+        for k in 1..=30u64 {
+            s.export(&[&Event::IncidentRaised {
+                incident_key: k,
+                instance_key: 100 + k % 4,
+                element_instance_key: 1000 + k % 7,
+                element_id: "t".into(),
+                kind: IncidentKind::JobNoRetries,
+                redrive: None,
+                reason: "boom".into(),
+                job_key: None,
+                created_at: 1_000 * (k / 3),
+            }])
+            .unwrap();
+        }
+        for k in [3u64, 8, 9, 21] {
+            s.export(&[&Event::IncidentResolved {
+                incident_key: k,
+                instance_key: 100 + k % 4,
+                job_key: None,
+                resolved_at: 99_999,
+                operation_reference: None,
+            }])
+            .unwrap();
+        }
+        s
+    }
+
+    fn body(filter: &Value, sort: &Value, page: Value) -> models::IncidentSearchQuery {
+        let mut q = json!({ "page": page });
+        if !filter.is_null() {
+            q["filter"] = filter.clone();
+        }
+        if !sort.is_null() {
+            q["sort"] = sort.clone();
+        }
+        serde_json::from_value(q).unwrap()
+    }
+
+    /// Layer answer and in-memory answer as JSON, or `None` when the layer
+    /// defers to the in-memory pipeline.
+    fn both(s: &ReadStore, q: &models::IncidentSearchQuery) -> Option<(Value, Value)> {
+        let legacy = nanobpmn_search::incident::search_incidents(s, Some(q));
+        let layer = incidents_layer::search(s, Some(q));
+        match (layer, legacy) {
+            (Ok(None), _) => None,
+            (Ok(Some((l, _))), Ok(r)) => Some((
+                serde_json::to_value(l).unwrap(),
+                serde_json::to_value(r).unwrap(),
+            )),
+            (Err(incidents_layer::LayerError::Cursor(a)), Err(b)) => {
+                assert_eq!(a.field, b.field);
+                Some((Value::Null, Value::Null))
+            }
+            (l, r) => panic!("layer {l:?} vs in-memory {:?}", r.map(|_| ())),
+        }
+    }
+
+    fn filters() -> Vec<Value> {
+        vec![
+            Value::Null,
+            json!({}),
+            json!({ "incidentKey": "5" }),
+            json!({ "incidentKey": "999" }),
+            json!({ "processInstanceKey": "101" }),
+            json!({ "elementInstanceKey": "1003" }),
+            json!({ "state": "ACTIVE" }),
+            json!({ "state": "RESOLVED" }),
+            json!({ "tenantId": "<default>" }),
+            json!({ "state": "ACTIVE", "processInstanceKey": "102" }),
+            json!({ "state": "RESOLVED", "elementInstanceKey": "1001", "tenantId": "<default>" }),
+        ]
+    }
+
+    fn sorts() -> Vec<Value> {
+        let mut out = vec![Value::Null];
+        for f in [
+            "incidentKey",
+            "processInstanceKey",
+            "elementInstanceKey",
+            "creationTime",
+        ] {
+            for o in ["ASC", "DESC"] {
+                out.push(json!([{ "field": f, "order": o }]));
+            }
+        }
+        out
+    }
+
+    /// Every declared operator, sort and page size: identical results, order
+    /// and pagination (cursors, totals) to the in-memory pipeline.
+    #[test]
+    fn layer_matches_the_in_memory_pipeline() {
+        let s = store();
+        for filter in filters() {
+            for sort in sorts() {
+                for limit in [1u64, 4, 7, 100] {
+                    let first = body(&filter, &sort, json!({ "limit": limit }));
+                    let (l, r) = both(&s, &first)
+                        .unwrap_or_else(|| panic!("layer deferred {filter} {sort}"));
+                    assert_eq!(l, r, "{filter} {sort} limit {limit}");
+                    let mut end = l["page"]["endCursor"].clone();
+                    let mut pages = 0;
+                    while let Some(after) = end.as_str().map(str::to_owned) {
+                        let q = body(&filter, &sort, json!({ "limit": limit, "after": after }));
+                        let (l, r) = both(&s, &q).expect("cursor page deferred");
+                        assert_eq!(l, r, "{filter} {sort} limit {limit} after {after}");
+                        end = l["page"]["endCursor"].clone();
+                        pages += 1;
+                        assert!(pages <= 31, "paging does not terminate");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_cursor_outside_the_result_is_rejected_like_the_in_memory_pipeline() {
+        let s = store();
+        // Key 999 does not exist; key 3 is resolved, outside an ACTIVE filter.
+        for (filter, key) in [(json!({}), 999u64), (json!({ "state": "ACTIVE" }), 3)] {
+            let after = nanobpmn_search::query::encode_cursor(key);
+            let q = body(&filter, &Value::Null, json!({ "limit": 2, "after": after }));
+            assert_eq!(both(&s, &q), Some((Value::Null, Value::Null)));
+        }
+    }
+
+    /// What the layer cannot express exactly defers to the in-memory pipeline.
+    #[test]
+    fn inexpressible_requests_defer() {
+        let s = store();
+        for q in [
+            body(
+                &json!({ "incidentKey": "05" }),
+                &Value::Null,
+                json!({ "limit": 2 }),
+            ),
+            body(
+                &json!({ "state": "PENDING" }),
+                &Value::Null,
+                json!({ "limit": 2 }),
+            ),
+            body(
+                &json!({ "errorType": "JOB_NO_RETRIES" }),
+                &Value::Null,
+                json!({ "limit": 2 }),
+            ),
+            body(
+                &json!({ "tenantId": "other" }),
+                &Value::Null,
+                json!({ "limit": 2 }),
+            ),
+            body(
+                &Value::Null,
+                &json!([{ "field": "state" }]),
+                json!({ "limit": 2 }),
+            ),
+            body(&Value::Null, &Value::Null, json!({ "from": 2, "limit": 2 })),
+        ] {
+            assert!(matches!(incidents_layer::search(&s, Some(&q)), Ok(None)));
+        }
+    }
+
+    #[test]
+    fn total_is_capped_with_has_more_total_items() {
+        let s = ReadStore::open(None).unwrap();
+        let n = incidents_layer::TOTAL_CAP as u64 + 3;
+        for k in 1..=n {
+            s.export(&[&Event::IncidentRaised {
+                incident_key: k,
+                instance_key: 7,
+                element_instance_key: k,
+                element_id: "t".into(),
+                kind: IncidentKind::JobNoRetries,
+                redrive: None,
+                reason: "boom".into(),
+                job_key: None,
+                created_at: k,
+            }])
+            .unwrap();
+        }
+        let q = body(&Value::Null, &Value::Null, json!({ "limit": 1 }));
+        let (r, stats) = incidents_layer::search(&s, Some(&q)).unwrap().unwrap();
+        assert_eq!(r.page.total_items, incidents_layer::TOTAL_CAP as i64);
+        assert!(r.page.has_more_total_items);
+        assert_eq!(stats.rows_returned, 1);
+    }
+
+    /// A store that resolves `incident` right after the page's key selection
+    /// (the second `select_keys`, after the count), i.e. between selection
+    /// and the row fetch.
+    struct ResolveAfterSelect {
+        store: ReadStore,
+        incident: u64,
+        /// An instance whose history (incidents included) is deleted at the
+        /// same moment, so its selected rows vanish before the fetch.
+        delete_instance: Option<u64>,
+        calls: std::cell::Cell<usize>,
+        /// Page selections (after the count) whose every selected incident
+        /// is resolved before the fetch.
+        resolve_selected: usize,
+    }
+
+    /// The view the `ReadSource` impl delegates to: every read goes to the
+    /// store (through `Deref`) except `select_keys`, which is hooked. It is a
+    /// separate type so the delegation never resolves back to the trait impl.
+    struct Hooked<'a>(&'a ResolveAfterSelect);
+
+    impl std::ops::Deref for Hooked<'_> {
+        type Target = ReadStore;
+        fn deref(&self) -> &ReadStore {
+            &self.0.store
+        }
+    }
+
+    impl Hooked<'_> {
+        fn select_keys(
+            &self,
+            resource: &nanobpmn_read_model::query::ResourceDecl,
+            spec: &nanobpmn_read_model::query::QuerySpec,
+            opts: nanobpmn_read_model::query::ReadOptions,
+            residual: &mut nanobpmn_read_model::query::conn::ResidualFn<'_>,
+        ) -> Result<
+            (
+                nanobpmn_read_model::query::Page<i64>,
+                nanobpmn_read_model::query::QueryStats,
+            ),
+            nanobpmn_read_model::query::ReadModelError,
+        > {
+            let this = self.0;
+            let out = this.store.select_keys(resource, spec, opts, residual);
+            this.calls.set(this.calls.get() + 1);
+            if this.calls.get() >= 2
+                && this.calls.get() < 2 + this.resolve_selected
+                && let Ok((page, _)) = &out
+            {
+                for &k in &page.items {
+                    let k = k as u64;
+                    this.store
+                        .export(&[&Event::IncidentResolved {
+                            incident_key: k,
+                            instance_key: 100 + k % 4,
+                            job_key: None,
+                            resolved_at: 99_999,
+                            operation_reference: None,
+                        }])
+                        .unwrap();
+                }
+            }
+            if this.calls.get() == 2 {
+                this.store
+                    .export(&[&Event::IncidentResolved {
+                        incident_key: this.incident,
+                        instance_key: 100 + this.incident % 4,
+                        job_key: None,
+                        resolved_at: 99_999,
+                        operation_reference: None,
+                    }])
+                    .unwrap();
+                if let Some(instance_key) = this.delete_instance {
+                    this.store
+                        .export(&[&Event::ProcessInstanceHistoryDeleted { instance_key }])
+                        .unwrap();
+                }
+            }
+            out
+        }
+    }
+
+    nanobpmn_search::impl_read_source!(ResolveAfterSelect, |s| Hooked(s));
+
+    /// An incident resolved between key selection and the row fetch is never
+    /// served by an `ACTIVE` search as `RESOLVED`.
+    #[test]
+    fn active_search_never_serves_a_row_resolved_after_selection() {
+        let racy = ResolveAfterSelect {
+            store: store(),
+            incident: 1,
+            delete_instance: None,
+            calls: std::cell::Cell::new(0),
+            resolve_selected: 0,
+        };
+        let q = body(
+            &json!({ "state": "ACTIVE" }),
+            &Value::Null,
+            json!({ "limit": 5 }),
+        );
+        let (res, _) = incidents_layer::search(&racy, Some(&q)).unwrap().unwrap();
+        assert!(racy.calls.get() >= 2, "count + page selection (+ refill)");
+        let v = serde_json::to_value(res).unwrap();
+        let items = v["items"].as_array().unwrap();
+        assert!(!items.is_empty());
+        for it in items {
+            assert_eq!(it["state"], "ACTIVE", "{it}");
+            assert_ne!(it["incidentKey"], "1", "{it}");
+        }
+    }
+
+    /// With `limit: 1`, resolving the only selected row must not end paging:
+    /// the page refills from the next ACTIVE incident and keeps a cursor.
+    #[test]
+    fn active_one_row_page_refills_when_its_only_row_is_resolved() {
+        let racy = ResolveAfterSelect {
+            store: store(),
+            incident: 1,
+            delete_instance: None,
+            calls: std::cell::Cell::new(0),
+            resolve_selected: 0,
+        };
+        let q = body(
+            &json!({ "state": "ACTIVE" }),
+            &Value::Null,
+            json!({ "limit": 1 }),
+        );
+        let (res, _) = incidents_layer::search(&racy, Some(&q)).unwrap().unwrap();
+        let v = serde_json::to_value(res).unwrap();
+        let items = v["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1, "{v}");
+        assert_eq!(items[0]["state"], "ACTIVE");
+        assert_ne!(items[0]["incidentKey"], "1");
+        assert!(!v["page"]["endCursor"].is_null(), "{v}");
+    }
+
+    /// A page whose first selected row is resolved and whose last selected
+    /// row is deleted between selection and fetch still resumes from the
+    /// last *fetched* selected row: paging never ends while ACTIVE rows remain.
+    #[test]
+    fn active_page_refills_when_its_last_selected_row_is_deleted() {
+        // Incident 2 belongs to instance 102 (with 6, 10, 14, ...).
+        let racy = ResolveAfterSelect {
+            store: store(),
+            incident: 1,
+            delete_instance: Some(102),
+            calls: std::cell::Cell::new(0),
+            resolve_selected: 0,
+        };
+        let q = body(
+            &json!({ "state": "ACTIVE" }),
+            &Value::Null,
+            json!({ "limit": 2 }),
+        );
+        let (res, _) = incidents_layer::search(&racy, Some(&q)).unwrap().unwrap();
+        let v = serde_json::to_value(res).unwrap();
+        let items = v["items"].as_array().unwrap();
+        assert!(!items.is_empty(), "{v}");
+        assert_eq!(items[0]["incidentKey"], "4", "{v}");
+        for it in items {
+            assert_eq!(it["state"], "ACTIVE", "{it}");
+        }
+        assert!(!v["page"]["endCursor"].is_null(), "{v}");
+    }
+
+    /// Every selected row deleted before the fetch (limit 1) still resumes
+    /// from the selection's cursor instead of ending the page empty.
+    #[test]
+    fn active_page_refills_when_every_selected_row_is_deleted() {
+        // Incident 1 belongs to instance 101 (with 5, 9, ...).
+        let racy = ResolveAfterSelect {
+            store: store(),
+            incident: 3,
+            delete_instance: Some(101),
+            calls: std::cell::Cell::new(0),
+            resolve_selected: 0,
+        };
+        let q = body(
+            &json!({ "state": "ACTIVE" }),
+            &Value::Null,
+            json!({ "limit": 1 }),
+        );
+        let (res, _) = incidents_layer::search(&racy, Some(&q)).unwrap().unwrap();
+        let v = serde_json::to_value(res).unwrap();
+        let items = v["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1, "{v}");
+        assert_eq!(items[0]["state"], "ACTIVE", "{v}");
+        assert_ne!(items[0]["incidentKey"], "1", "{v}");
+        assert!(!v["page"]["endCursor"].is_null(), "{v}");
+    }
+
+    /// Every selection of more refills than the cap is resolved before the
+    /// fetch: the page still never ends empty with a null cursor while
+    /// ACTIVE incidents remain.
+    #[test]
+    fn active_page_never_ends_empty_when_every_refill_is_dropped() {
+        let racy = ResolveAfterSelect {
+            store: store(),
+            incident: 0,
+            delete_instance: None,
+            calls: std::cell::Cell::new(0),
+            resolve_selected: incidents_layer::MAX_REFILLS + 1,
+        };
+        let q = body(
+            &json!({ "state": "ACTIVE" }),
+            &Value::Null,
+            json!({ "limit": 1 }),
+        );
+        let (res, _) = incidents_layer::search(&racy, Some(&q)).unwrap().unwrap();
+        let v = serde_json::to_value(res).unwrap();
+        let items = v["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1, "{v}");
+        assert_eq!(items[0]["state"], "ACTIVE", "{v}");
+        assert!(!v["page"]["endCursor"].is_null(), "{v}");
+    }
+
+    /// A request whose every selection is dropped before the fetch stops at
+    /// the request-wide selection budget with a read-budget error: it never
+    /// loops unboundedly and never ends empty with a null cursor.
+    #[test]
+    fn active_page_fails_closed_when_the_selection_budget_expires() {
+        let racy = ResolveAfterSelect {
+            store: store(),
+            incident: 0,
+            delete_instance: None,
+            calls: std::cell::Cell::new(0),
+            resolve_selected: usize::MAX / 2,
+        };
+        let q = body(
+            &json!({ "state": "ACTIVE" }),
+            &Value::Null,
+            json!({ "limit": 1 }),
+        );
+        let err = incidents_layer::search(&racy, Some(&q)).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                incidents_layer::LayerError::Read(ReadModelError::RowBudgetExceeded {
+                    budget: incidents_layer::MAX_SELECTIONS
+                })
+            ),
+            "{err:?}"
+        );
+        assert!(
+            racy.calls.get() <= incidents_layer::MAX_SELECTIONS + 2,
+            "{}",
+            racy.calls.get()
+        );
+    }
+}

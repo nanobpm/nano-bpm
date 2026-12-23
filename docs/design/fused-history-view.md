@@ -143,17 +143,36 @@ without tombstones, and the engine state does not keep them, so they cannot
 be backfilled (https://github.com/nanobpm/nano-bpm/issues/2715). The upgrade
 records its instant in `meta` (`instance_history_deletion_coverage_from_ms`,
 carried across every schema rebuild). A cold read of a record archived before
-that instant cannot prove the instance was not deleted, so it reports the
+the upgrade cannot prove the instance was not deleted, so it reports the
 record as unavailable: get-by-key answers 503, and `include=archive` hides it
 and marks the page incomplete. Records archived after the upgrade are served
 normally, and the pre-upgrade ones age out with archive retention.
+
+"Before the upgrade" is decided by append order, not by the wall clock
+(https://github.com/nanobpm/nano-bpm/issues/3046): a clock that jumped
+backward across the upgrade would otherwise date a pre-upgrade record after
+it. The upgrade also records a durable boundary in `meta`
+(`instance_history_deletion_coverage_from_seq`): the number of entries the
+shard's archive manifest held, which never rotates. Each cold-read record
+carries the manifest position of the entry that acknowledged its batch, and
+is covered only past the boundary. The boundary starts pending (`-1`, nothing
+covered) and is set once: by the pruner of a directory archive, which holds
+the writer lock and counts the manifest before its first append, or else by
+the first cold read that reads the shard's manifest to its end. Any count
+taken after the upgrade bounds every earlier entry, so the later count is
+still sound, only more conservative. A store whose coverage was started by
+an older build (an instant, no boundary) is given a pending boundary on
+open, so it too is bounded by manifest position, never by the clock. A
+record read from a segment that was not read completely and consistently
+(torn tail, record-count mismatch, budget stop) carries position `0` and is
+never covered.
 
 ## Follow-ups
 
 - Console badge and completeness notice: https://github.com/nanobpm/nano-bpm/issues/2675
 - ProcessOS over archived history: https://github.com/nanobpm/nano-bpm/issues/2676 (done, see above)
 - Sealed SQLite/Parquet segment format: https://github.com/nanobpm/nano-bpm/issues/2677 (done: SQLite sidecars, see above)
-- Cold reads for exporter-backed archives: https://github.com/nanobpm/nano-bpm/issues/2678
+- Cold reads for exporter-backed archives: https://github.com/nanobpm/nano-bpm/issues/2678 (done: nano-exporter keeps a readable directory archive, `NANO_EXPORTER_ARCHIVE_DIR`, and serves its manifests and segments; the node reads them with the same reader and `ColdBudget`, see `history_cold_remote.rs`)
 - Keep tombstones until in-flight archive appends finish: https://github.com/nanobpm/nano-bpm/issues/2716
 - Restrict cold reads to owned partitions: https://github.com/nanobpm/nano-bpm/issues/2717
 - Hot/cold merge-order tests and a cold-read concurrency limit: https://github.com/nanobpm/nano-bpm/issues/2734

@@ -1,0 +1,41 @@
+//! The declarative read-model query layer (ADR 0073, epic #3641).
+//!
+//! One compiler for every search resource: a family declares its fields
+//! ([`FieldDecl`]) and the indexes that serve them ([`IndexDecl`]) in
+//! `query::resources::<family>`; a search is a [`QuerySpec`] that
+//! [`compile`] turns into SQL `WHERE` / `ORDER BY` / keyset pagination, and
+//! [`select_page`] runs in two phases (narrow to the page's keys under an
+//! explicit [`RowBudget`], then fetch only those rows), evaluating whatever
+//! SQL cannot express in memory over the pushed-down candidates and returning
+//! [`QueryStats`] for per-route metrics.
+//!
+//! Everything executes through [`ReadStore::with_read_conn`](crate::ReadStore::with_read_conn)
+//! (`conn.rs`), on both backends: the gateway's file-backed SQLite and
+//! engine-wasm's in-memory one are the same [`ReadStore`](crate::ReadStore).
+
+pub mod compiler;
+pub mod conn;
+pub mod error;
+pub mod field;
+pub mod read;
+pub mod resources;
+pub mod testing;
+
+pub use compiler::{
+    CompiledQuery, Cursor, PageDirection, Predicate, QuerySpec, Sort, WhereClauses, compile,
+    eval_predicate, like_matches, predicate_clauses, validate, value_cmp,
+};
+pub use error::ReadModelError;
+pub use field::{
+    ALL_OPS, ColumnType, FieldDecl, INDEX_PREFIX, IndexDecl, LiteralGuard, Op, ResourceDecl, Value,
+};
+pub use read::{
+    Page, QueryStats, RESIDUAL_CHUNK, ReadOptions, RowBudget, count_matching, cursor_sort_value,
+    explain, merge_key_pages, select_page,
+};
+/// The SQL driver the layer speaks, re-exported so family code and tests in
+/// downstream crates use the same `rusqlite` the store links.
+pub use rusqlite;
+
+#[cfg(test)]
+mod tests;

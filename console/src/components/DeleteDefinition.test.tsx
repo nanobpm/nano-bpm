@@ -253,13 +253,18 @@ test("a successful deletion refreshes the lists; a 409 is returned and does not"
     error: "Insufficient permissions",
   });
   // The refresh covers the instance list, both definition lists and the
-  // running counts, plus the resolved selected-version identity.
+  // running counts, the resolved selected-version identity, and everything
+  // cached per definition or instance (nano-bpm#2897).
   assert.deepEqual([...DELETION_REFRESH_KEYS].sort(), [
+    "ancestor-chain",
     "definition-running-count",
+    "instance",
     "instances",
     "process-definition-selected-version",
     "process-definition-versions",
     "process-definitions",
+    "process-xml",
+    "trace",
   ]);
   assert.equal(RUNNING_COUNT_QUERY_KEY, "definition-running-count");
 });

@@ -1,0 +1,11 @@
+{
+  "name": "nano-security-basic-e2e",
+  "private": true,
+  "description": "Live-browser + TLS-proxy validation of the basic security provider (#2572)",
+  "scripts": {
+    "test": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.66.0"
+  }
+}

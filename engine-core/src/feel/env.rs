@@ -79,6 +79,14 @@ pub fn with_env<R>(env: &mut EvalEnv, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// The environment installed on this thread, if any, as it stands now (its
+/// RNG at the current draw). Lets a caller evaluate under a COPY of the
+/// replicated environment — a sizing pass that must not consume the
+/// command's random stream, or a pinned evaluation replayed later (#3611).
+pub fn current_env() -> Option<EvalEnv> {
+    ENV.with(Cell::get)
+}
+
 /// Runs `f` with an environment drawn from the **host** wall clock and fresh
 /// per-call entropy installed — the one explicit opt-in for evaluation that is
 /// off the replicated apply path (an ad-hoc `POST /expression/evaluation`, a

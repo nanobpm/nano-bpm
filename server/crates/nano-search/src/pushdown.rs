@@ -9,7 +9,7 @@
 //! the result and is left entirely to the matcher.
 
 use nanobpmn_engine_core::ProcessInstanceState;
-use nanobpmn_read_model::RowPushdown;
+use nanobpmn_read_model::{AgentInstancePushdown, RowPushdown};
 
 use crate::{models, process_instance::process_instance_state_enum, query};
 
@@ -52,31 +52,6 @@ fn process_instance_state_pushdown(
     )
 }
 
-/// `searchElementInstances`: `elementInstanceKey` and `processInstanceKey`
-/// (top-level fields only; the `$or` clauses are left to the matcher).
-pub fn element_instance_pushdown(f: &models::ElementInstanceFilter) -> RowPushdown {
-    RowPushdown {
-        keys: query::key_candidates(f.element_instance_key.as_ref().map(|k| vec![k.0.clone()])),
-        instance_keys: query::key_candidates(
-            f.process_instance_key.as_ref().map(|k| vec![k.0.clone()]),
-        ),
-        definition_keys: f.process_definition_key.as_ref().map(|k| vec![k.0.clone()]),
-        states: None,
-    }
-}
-
-/// `searchJobs`: `jobKey` and `processInstanceKey`.
-pub fn job_pushdown(f: &models::JobFilter) -> RowPushdown {
-    RowPushdown {
-        keys: query::key_candidates(query::job_key_candidates(&f.job_key)),
-        instance_keys: query::key_candidates(query::process_instance_key_candidates(
-            &f.process_instance_key,
-        )),
-        definition_keys: query::process_definition_key_candidates(&f.process_definition_key),
-        states: None,
-    }
-}
-
 /// `searchIncidents`: `incidentKey` and `processInstanceKey`.
 pub fn incident_pushdown(f: &models::IncidentFilter) -> RowPushdown {
     RowPushdown {
@@ -86,6 +61,37 @@ pub fn incident_pushdown(f: &models::IncidentFilter) -> RowPushdown {
         )),
         definition_keys: query::process_definition_key_candidates(&f.process_definition_key),
         states: None,
+    }
+}
+
+/// `searchAgentInstances` (#3398): every key, status and exact-string field
+/// the filter pins to a finite value set. `elementInstanceKeys` is not pushed:
+/// it matches any ASSOCIATED element instance (a JSON array), not the owning
+/// `element_instance_key` column, so narrowing on that column would drop rows.
+pub fn agent_instance_pushdown(f: &models::AgentInstanceFilter) -> AgentInstancePushdown {
+    AgentInstancePushdown {
+        keys: query::key_candidates(query::agent_instance_key_candidates(&f.agent_instance_key)),
+        agent_definition_keys: query::key_candidates(query::agent_definition_key_candidates(
+            &f.agent_definition_key,
+        )),
+        process_instance_keys: query::key_candidates(query::process_instance_key_candidates(
+            &f.process_instance_key,
+        )),
+        root_process_instance_keys: query::key_candidates(query::process_instance_key_candidates(
+            &f.root_process_instance_key,
+        )),
+        process_definition_keys: query::key_candidates(query::process_definition_key_candidates(
+            &f.process_definition_key,
+        )),
+        statuses: query::agent_instance_status_candidates(&f.status)
+            // The store decodes an unrecognised label as INITIALIZING, so a
+            // stored-label predicate cannot admit exactly that status.
+            .filter(|s| !s.iter().any(|s| s == "INITIALIZING")),
+        process_definition_ids: query::string_candidates(&f.process_definition_id),
+        tenant_ids: query::string_candidates(&f.tenant_id),
+        // Not a predicate (see above): only a search that matches on the
+        // associated keys reads them, off the covering indexes (#3674).
+        element_instance_keys: f.element_instance_keys.is_some(),
     }
 }
 
@@ -146,22 +152,26 @@ mod tests {
     }
 
     #[test]
-    fn element_instance_pushes_top_level_fields_only() {
-        let p = element_instance_pushdown(&de(serde_json::json!({
-            "processInstanceKey": "5",
-            "$or": [{"elementInstanceKey": "9"}],
-        })));
-        assert_eq!(p.keys, None, "an $or clause must not narrow the scan");
-        assert_eq!(p.instance_keys, Some(vec![5]));
+    fn agent_status_with_initializing_leaves_the_sql_filter_unset() {
+        for status in [
+            serde_json::json!("INITIALIZING"),
+            serde_json::json!({"$eq": "INITIALIZING"}),
+            serde_json::json!({"$in": ["INITIALIZING"]}),
+            serde_json::json!({"$in": ["IDLE", "INITIALIZING"]}),
+        ] {
+            let p = agent_instance_pushdown(&de(serde_json::json!({"status": status.clone()})));
+            assert_eq!(
+                p.statuses, None,
+                "status filter {status} must not be pushed down"
+            );
+        }
     }
 
     #[test]
-    fn job_and_incident_push_keys() {
-        let p = job_pushdown(&de(serde_json::json!({
-            "jobKey": {"$eq": "3", "$in": ["3", "4"]},
+    fn incident_pushes_keys() {
+        let p = incident_pushdown(&de(serde_json::json!({
             "processInstanceKey": {"$in": ["1", "not-a-key"]},
         })));
-        assert_eq!(p.keys, Some(vec![3]));
         // A non-numeric candidate can match no row and is dropped.
         assert_eq!(p.instance_keys, Some(vec![1]));
         let p = incident_pushdown(&de(serde_json::json!({

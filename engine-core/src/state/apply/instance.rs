@@ -38,24 +38,28 @@ fn non_terminal_process_id(state: &State, instance_key: &Key) -> Option<String> 
 /// parallel task's own input mappings) cannot reach the job and keeps its
 /// trust. Jobs without provenance are skipped before any scope walk.
 fn revoke_secret_provenance(state: &mut State, instance_key: &Key, scope_key: Option<Key>) {
-    let Some(keys) = state.jobs_by_instance.get(instance_key) else {
+    // Only the jobs that hold provenance (#3562): usually none, so this stays
+    // `O(log n)` per write rather than `O(jobs of the instance)`.
+    let keys: Vec<Key> = state.provenance_jobs_of(*instance_key).collect();
+    if keys.is_empty() {
         return;
-    };
+    }
     let scope = scope_key.filter(|s| *s != 0 && s != instance_key);
-    let scopes = state.instances.get(instance_key).map(|i| &i.scopes);
     for key in keys {
-        let Some(job) = state.jobs.get_mut(key) else {
-            continue;
-        };
-        if job.secret_provenance.is_empty() {
-            continue;
-        }
-        let visible = match scope {
-            None => true,
-            Some(target) => sees_scope(scopes, job.element_instance_key, target),
+        let visible = match (scope, state.jobs.get(&key)) {
+            (_, None) => continue,
+            (None, Some(_)) => true,
+            (Some(target), Some(job)) => sees_scope(
+                state.instances.get(instance_key).map(|i| &i.scopes),
+                job.element_instance_key,
+                target,
+            ),
         };
         if visible {
-            job.secret_provenance.clear();
+            if let Some(job) = state.jobs.get_mut(&key) {
+                job.secret_provenance.clear();
+            }
+            state.resync_provenance_job(key);
         }
     }
 }
@@ -108,6 +112,15 @@ pub(super) fn apply_instance(state: &mut State, event: &Event) {
             parent_element_instance_key,
             ..
         } => {
+            // #3278: a ROOT instance is billable usage (Zeebe's RPI); a
+            // call-activity child is part of its root's usage.
+            if parent_process_instance_key.is_none() {
+                state.usage.record(
+                    Some(*created_at),
+                    crate::cluster_vars::DEFAULT_TENANT,
+                    crate::state::usage::UsageRecord::ProcessInstance,
+                );
+            }
             *state
                 .inflight_by_process
                 .entry(process_id.clone())
@@ -161,6 +174,7 @@ pub(super) fn apply_instance(state: &mut State, event: &Event) {
                 compensation_waits: BTreeMap::new(),
                 agent_instances: BTreeMap::new(),
                 agent_history: BTreeMap::new(),
+                migrations: Vec::new(),
             });
         }
 
@@ -568,7 +582,64 @@ pub(super) fn apply_instance(state: &mut State, event: &Event) {
             } else {
                 Vec::new()
             };
+            // #3391: migration provenance — the rows this migration re-homes,
+            // with their mapped element ids, exactly as the event projection
+            // re-homes them: active element instances, and every job, user
+            // task and incident of the instance (any state) on a mapped
+            // element. Gathered before the remap and the mutable borrow.
+            let mapped = |id: &str| remap.get(id).map(|t| (*t).to_string());
+            type Rows = Vec<(Key, ElementId)>;
+            let (carried, kept): (Rows, Rows) = state
+                .instances
+                .get(instance_key)
+                .map(|i| {
+                    let mut rows: Vec<(Key, ElementId)> = i
+                        .active
+                        .iter()
+                        .map(|(k, id)| (*k, mapped(id).unwrap_or_else(|| id.clone())))
+                        .collect();
+                    // A job / task / incident on an UNMAPPED element stays on
+                    // the source identity under replay: log it as kept.
+                    let mut kept: Vec<(Key, ElementId)> = Vec::new();
+                    let mut sort = |k: Key, ik: Key, id: &str| {
+                        if ik != *instance_key {
+                            return;
+                        }
+                        match mapped(id) {
+                            Some(t) => rows.push((k, t)),
+                            None => kept.push((k, id.to_string())),
+                        }
+                    };
+                    for j in state.jobs.values() {
+                        sort(j.key, j.instance_key, &j.element_id);
+                    }
+                    for t in state.user_tasks.values() {
+                        sort(t.key, t.instance_key, &t.element_id);
+                    }
+                    for inc in state.incidents.values() {
+                        sort(inc.key, inc.instance_key, &inc.element_id);
+                    }
+                    (rows, kept)
+                })
+                .unwrap_or_default();
+            // The source definition resolved before the identity changes,
+            // as the migration planner does: a legacy unpinned instance
+            // (`process_definition_key == 0`) resolves by process id.
+            // A pinned instance keeps its pinned key even when that
+            // definition was deleted: falling back to the latest version by
+            // process id would log the wrong source identity.
+            let source_key = state
+                .instances
+                .get(instance_key)
+                .map_or(0, |i| state.migration_source_key(i));
             if let Some(instance) = state.instances.get_mut(instance_key) {
+                instance.record_migration(
+                    target_process_id,
+                    *target_process_definition_key,
+                    source_key,
+                    carried,
+                    kept,
+                );
                 instance.latched_activations.extend(newly_latched);
                 for mi in instance.multi_instances.values_mut() {
                     remap_id(&mut mi.element_id);
@@ -759,18 +830,34 @@ pub(super) fn apply_instance(state: &mut State, event: &Event) {
             // Re-point every element instance's attached runtime. Active jobs keep
             // their type (a worker already holds the lease) — only the element id
             // moves, mirroring Zeebe.
-            for job in state.jobs.values_mut() {
-                if job.instance_key == *instance_key {
+            state.jobs.update_where(
+                |_, job| job.instance_key == *instance_key,
+                |_, job| {
                     remap_id(&mut job.element_id);
-                }
-            }
-            for user_task in state.user_tasks.values_mut() {
-                if user_task.instance_key == *instance_key {
+                },
+            );
+            state.user_tasks.update_where(
+                |_, user_task| user_task.instance_key == *instance_key,
+                |_, user_task| {
                     remap_id(&mut user_task.element_id);
-                }
-            }
-            for timer in state.timers.values_mut() {
-                if timer.instance_key == *instance_key {
+                    // #3464: a deferred interrupting timer boundary resumes
+                    // by id on the target definition.
+                    if let Some(deferral) = user_task
+                        .pending
+                        .as_mut()
+                        .and_then(|p| p.interrupting_boundary.as_mut())
+                    {
+                        remap_id(&mut deferral.element_id);
+                        remap_id(&mut deferral.boundary_element_id);
+                    }
+                },
+            );
+            // The tasks now rest on the target definition's elements: re-read
+            // which cancel slot each sits in (#3583).
+            state.resync_cancel_slots_of(*instance_key);
+            state.timers.update_where(
+                |_, timer| timer.instance_key == *instance_key,
+                |_, timer| {
                     remap_id(&mut timer.element_id);
                     match &mut timer.kind {
                         TimerKind::InterruptingBoundary {
@@ -784,28 +871,32 @@ pub(super) fn apply_instance(state: &mut State, event: &Event) {
                         }
                         TimerKind::IntermediateCatch => {}
                     }
-                }
-            }
-            for sub in state.message_subscriptions.values_mut() {
-                if sub.instance_key == *instance_key {
+                },
+            );
+            state.message_subscriptions.update_where(
+                |_, sub| sub.instance_key == *instance_key,
+                |_, sub| {
                     remap_id(&mut sub.element_id);
                     remap_subscription_kind(&mut sub.kind);
-                }
-            }
-            for sub in state.signal_subscriptions.values_mut() {
-                if sub.instance_key == *instance_key {
+                },
+            );
+            state.signal_subscriptions.update_where(
+                |_, sub| sub.instance_key == *instance_key,
+                |_, sub| {
                     remap_id(&mut sub.element_id);
                     remap_subscription_kind(&mut sub.kind);
-                }
-            }
-            for sub in state.conditional_subscriptions.values_mut() {
-                if sub.instance_key == *instance_key {
+                },
+            );
+            state.conditional_subscriptions.update_where(
+                |_, sub| sub.instance_key == *instance_key,
+                |_, sub| {
                     remap_id(&mut sub.element_id);
                     remap_subscription_kind(&mut sub.kind);
-                }
-            }
-            for incident in state.incidents.values_mut() {
-                if incident.instance_key == *instance_key {
+                },
+            );
+            state.incidents.update_where(
+                |_, incident| incident.instance_key == *instance_key,
+                |_, incident| {
                     remap_id(&mut incident.element_id);
                     // A pending ad-hoc tool retry names the tool inside its
                     // redrive descriptor (#1630 review): re-point it with the
@@ -843,8 +934,8 @@ pub(super) fn apply_instance(state: &mut State, event: &Event) {
                             TimerKind::IntermediateCatch => {}
                         }
                     }
-                }
-            }
+                },
+            );
             // The scope tree (`scopes` / `scope_parents` / `scope_variables`)
             // is keyed by element-instance keys, which migration preserves, so
             // it needs no remapping: a migrated sub-process keeps its scope
@@ -870,6 +961,7 @@ pub(super) fn apply_instance(state: &mut State, event: &Event) {
                     if let Some(incident) = state.incidents.get_mut(&incident_key) {
                         incident.state = IncidentState::Resolved;
                     }
+                    state.resync_live_incident(incident_key);
                 }
             }
             if let Some(instance) = state.instances.get_mut(instance_key) {

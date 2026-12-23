@@ -103,9 +103,24 @@ impl SecurityGate {
         )?;
         let exempt = inputs.exempt;
         let login = built.console_login.is_some();
+        // A verified client certificate is a gateway credential only when the
+        // `client-cert` identity provider is in the chain (#2630). With
+        // transport-only mTLS the certificate authenticates nothing here, so
+        // it must not suppress a self-authenticating exemption (an agentic
+        // upgrade the app checks itself would otherwise become a 401).
+        let cert_identity = file
+            .security
+            .provider_order()
+            .contains(&nano_server_net::security::config::ProviderName::ClientCert);
         let mut providers: Vec<Arc<dyn AuthProvider>> = vec![Arc::new(ExemptPaths {
             exempt: Box::new(move |req: &RequestParts<'_>| {
-                exempt(req) || (login && console_login::is_auth_path(req.path))
+                let mut seen = *req;
+                if !cert_identity {
+                    seen.client_cert = None;
+                }
+                exempt(&seen)
+                    || (login && console_login::is_auth_path(req.path))
+                    || (!login && is_login_off_config_read(req))
             }),
         })];
         if let Some(secrets) = inputs.cluster_secrets {
@@ -142,6 +157,15 @@ impl SecurityGate {
             ))
         }
     }
+}
+
+/// With console login OFF, the console reads `GET /console/auth/config`
+/// (answered `{"loginEnabled":false}` by the disabled router) before it holds
+/// a gateway credential (#2854). Exactly that read is exempt: any other method
+/// (or an unknown one, failing closed) and any other `/console/auth/` path
+/// stays gated.
+fn is_login_off_config_read(req: &RequestParts<'_>) -> bool {
+    req.method == Some(&Method::GET) && req.path == "/console/auth/config"
 }
 
 impl SecurityGate {
@@ -334,6 +358,21 @@ pub fn install_token_claims(names: Vec<String>) -> bool {
         .is_ok()
 }
 
+/// Whether the token claim `name` is forwarded to the engine
+/// (`[security.caller-claims] token-claims`; none before installation).
+/// The token claims forwarded to the engine, carried by the guarded
+/// enforcement-policy command (#4091) so every replica decides alike.
+pub fn forwarded_token_claims() -> Vec<String> {
+    TOKEN_CLAIMS
+        .get()
+        .map(|a| a.names().to_vec())
+        .unwrap_or_default()
+}
+
+pub fn token_claim_forwarded(name: &str) -> bool {
+    TOKEN_CLAIMS.get().is_some_and(|a| a.forwards(name))
+}
+
 /// The engine caller claims of an admitted principal (#2700, ADR 0071).
 pub fn caller_of(principal: &Principal) -> Option<nanobpmn_engine_core::CallerClaims> {
     let empty = nano_server_raft::caller::TokenClaimAllowList::default();
@@ -343,13 +382,15 @@ pub fn caller_of(principal: &Principal) -> Option<nanobpmn_engine_core::CallerCl
 /// REST middleware, inside the security gate: runs the rest of the request as
 /// the principal the gate admitted, so every command it reaches records that
 /// caller (#2700). A request without an admitted principal (no gate
-/// installed) runs with no caller, exactly as before.
+/// installed) runs with no caller, exactly as before. The request is a
+/// client's inbound command, so every queue in front of the engine bounds its
+/// wait (#4020, `command_admission`).
 pub async fn scope_rest_caller(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     let caller = req.extensions().get::<Principal>().and_then(caller_of);
-    nano_server_raft::caller::scope(caller, next.run(req)).await
+    nano_server_raft::caller::ingress(caller, next.run(req)).await
 }
 
 /// Authorizes one Falcon frame for the session's principal. With no installed
@@ -464,6 +505,52 @@ mod tests {
         assert_eq!(body(app().oneshot(req).await.unwrap()).await, "None");
     }
 
+    /// #2854 review: with console login OFF the console still reads
+    /// `GET /console/auth/config` (answered `{"loginEnabled":false}`) before
+    /// it holds any gateway credential. The gate must admit exactly that
+    /// request without one, or the app view reads a `401` as an outage and
+    /// retries forever. Every other `/console/auth/` path and method stays
+    /// gated.
+    #[test]
+    fn login_off_admits_only_the_auth_config_read_without_a_credential() {
+        use axum::http::HeaderMap;
+        let headers = HeaderMap::new();
+        let remote: IpAddr = [203, 0, 113, 7].into();
+        let gate = SecurityGate::build(
+            &parse("[security]\nproviders = [\"static-tokens\"]\n"),
+            &WatchedFileFactory::default(),
+            inputs(Some(TOKEN)),
+        )
+        .unwrap();
+        let verdict = |method: &Method, path: &str| {
+            let req = RequestParts::new(&headers, Some(remote), path, None).with_method(method);
+            gate.check(method, &req)
+        };
+        assert!(matches!(
+            verdict(&Method::GET, "/console/auth/config"),
+            GateVerdict::Allow(_)
+        ));
+        for (m, p) in [
+            (Method::POST, "/console/auth/config"),
+            (Method::HEAD, "/console/auth/config"),
+            (Method::GET, "/console/auth/config/x"),
+            (Method::GET, "/console/auth/session"),
+            (Method::POST, "/console/auth/logout"),
+            (Method::GET, "/console/api/x"),
+        ] {
+            assert!(
+                matches!(verdict(&m, p), GateVerdict::Unauthorized(_)),
+                "{m} {p} must stay gated"
+            );
+        }
+        // A request with no known method fails closed.
+        let req = RequestParts::new(&headers, Some(remote), "/console/auth/config", None);
+        assert!(matches!(
+            gate.check(&Method::GET, &req),
+            GateVerdict::Unauthorized(_)
+        ));
+    }
+
     const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 
     fn inputs(token: Option<&str>) -> GateInputs {
@@ -492,6 +579,37 @@ mod tests {
 
     const SYSTEM_READ: &str = "[[security.authorizations.grants]]\nowner-type = \"principal\"\nowner-id = \"static:default\"\nresource-type = \"SYSTEM\"\nresource-ids = [\"*\"]\npermissions = [\"READ\"]\n";
     const JOB_WORK: &str = "[[security.authorizations.grants]]\nowner-type = \"principal\"\nowner-id = \"static:default\"\nresource-type = \"JOB\"\nresource-ids = [\"*\"]\npermissions = [\"WORK\"]\n";
+
+    /// #2630 review: with transport-only mTLS (`client-cert` not in
+    /// `security.providers`) a presented certificate is no gateway credential,
+    /// so an app's agentic upgrade stays exempt (the SECURE-mode app checks its
+    /// own token) instead of a 401. With the `client-cert` provider enabled the
+    /// certificate is verified by the chain instead (pinned by
+    /// `local_operator::tests::certificate_only_agentic_upgrade_is_not_exempt`).
+    #[cfg(feature = "console")]
+    #[test]
+    fn transport_only_mtls_keeps_agentic_upgrade_exempt() {
+        use axum::http::{HeaderMap, header};
+        let mut headers = HeaderMap::new();
+        headers.insert(header::UPGRADE, "websocket".parse().unwrap());
+        headers.insert(header::CONNECTION, "Upgrade".parse().unwrap());
+        let remote: IpAddr = [203, 0, 113, 7].into();
+        let der = [0u8; 4];
+        let path = "/console/app-view/acme/agentic";
+        let gate = SecurityGate::build(
+            &parse("[security]\nproviders = [\"static-tokens\"]\n"),
+            &WatchedFileFactory::default(),
+            inputs(Some(TOKEN)),
+        )
+        .unwrap();
+        let req = RequestParts::new(&headers, Some(remote), path, None)
+            .with_method(&Method::GET)
+            .with_client_cert(&der);
+        assert!(matches!(
+            gate.check(&Method::GET, &req),
+            GateVerdict::Allow(_)
+        ));
+    }
 
     #[test]
     fn public_status_and_license_are_neither_authenticated_nor_authorized() {

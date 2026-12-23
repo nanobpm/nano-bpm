@@ -2,12 +2,17 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import {
+  createMountGuard,
+  settleMarketListing,
   invalidateMarketplace,
+  marketplaceGeneration,
   marketplaceBadgeEnabled,
   MARKETPLACE_QUERY_KEY,
   marketplaceBadgeQueryOptions,
   publishMarketplace,
   serialisedFetch,
+  watchMarketplaceListing,
+  awaitSupersedingListing,
 } from "./marketplaceQuery.ts";
 import { MARKETPLACE_POLL_MS } from "./marketplace.ts";
 
@@ -51,21 +56,30 @@ test("invalidation (project template update) refetches without waiting for the p
 });
 
 test("invalidation never overlaps an in-flight fetch (#1330)", async () => {
-  let calls = 0;
-  let release: () => void = () => {};
+  let live = 0;
+  let maxLive = 0;
+  const pending: Array<() => void> = [];
   let gated = false;
   const { qc, unsub } = await badge(() => {
     if (!gated) return Promise.resolve(listing(0));
-    calls++;
-    return new Promise((r) => (release = () => r(listing(0))));
+    live++;
+    maxLive = Math.max(maxLive, live);
+    return new Promise((r) =>
+      pending.push(() => {
+        live--;
+        r(listing(0));
+      }),
+    );
   });
   gated = true;
   const first = qc.refetchQueries({ queryKey: MARKETPLACE_QUERY_KEY });
   const second = invalidateMarketplace(qc);
-  await new Promise((r) => setTimeout(r, 0));
-  release();
+  for (let i = 0; i < 20; i++) {
+    await new Promise((r) => setTimeout(r, 0));
+    pending.shift()?.();
+  }
   await Promise.all([first, second]);
-  assert.ok(calls <= 1, `expected no overlapping fetch, got ${calls}`);
+  assert.equal(maxLive, 1, `expected no overlapping fetch, got ${maxLive}`);
   unsub();
   qc.clear();
 });
@@ -165,4 +179,210 @@ test("a queued GET never starts once the tab is hidden while it waits (#3257)", 
   await q.first;
   await assert.rejects(q.queued, { name: "AbortError" });
   assert.equal(q.started(), 0);
+});
+
+test("post-action invalidation replaces a pre-action poll still in flight (#3261)", async () => {
+  let n = 1;
+  let release: () => void = () => {};
+  let gated = false;
+  const { qc, obs, unsub } = await badge(() => {
+    if (!gated) return Promise.resolve(listing(n));
+    gated = false;
+    // The poll captured pre-action state (1 update) but settles late.
+    return new Promise((r) => (release = () => r(listing(1))));
+  });
+  gated = true;
+  void qc.refetchQueries({ queryKey: MARKETPLACE_QUERY_KEY });
+  await new Promise((r) => setTimeout(r, 0));
+  n = 0; // the action applied the update
+  const done = invalidateMarketplace(qc);
+  await new Promise((r) => setTimeout(r, 0));
+  release();
+  await done;
+  assert.equal(obs.getCurrentResult().data, 0);
+  unsub();
+  qc.clear();
+});
+
+test("a mount guard reports the view unmounted (#3261)", () => {
+  const g = createMountGuard();
+  assert.equal(g.live, true);
+  g.unmount();
+  assert.equal(g.live, false);
+});
+
+test("settleMarketListing: publishes while mounted; after unmount a post-mutation reload still refreshes the badge (#3261)", async () => {
+  const listing = {
+    entries: [{ updateAvailable: true }],
+  } as unknown as Parameters<typeof settleMarketListing>[2];
+  const fresh = {
+    entries: [],
+  } as unknown as Parameters<typeof settleMarketListing>[2];
+  // Mounted: published directly.
+  {
+    const qc = new QueryClient();
+    const g = createMountGuard();
+    assert.equal(settleMarketListing(qc, g, listing, false), "published");
+    assert.deepEqual(qc.getQueryData(["marketplace"]), listing);
+    qc.clear();
+  }
+  // Unmounted background poll: ignored, never published.
+  {
+    const qc = new QueryClient();
+    const g = createMountGuard();
+    g.unmount();
+    assert.equal(settleMarketListing(qc, g, listing, false), "ignored");
+    assert.equal(qc.getQueryData(["marketplace"]), undefined);
+    qc.clear();
+  }
+  // Unmounted (navigated away during the mutation or its reload): the badge
+  // query is invalidated and refetches the post-mutation listing.
+  {
+    const qc = new QueryClient();
+    let calls = 0;
+    const obs = new QueryObserver(qc, {
+      queryKey: ["marketplace"],
+      queryFn: async () => {
+        calls += 1;
+        return calls === 1 ? listing : fresh;
+      },
+      retry: false,
+    });
+    const unsub = obs.subscribe(() => {});
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(calls, 1);
+    const g = createMountGuard();
+    g.unmount();
+    assert.equal(settleMarketListing(qc, g, listing, true), "invalidated");
+    for (let i = 0; i < 5 && calls < 2; i++) {
+      await new Promise((r) => setTimeout(r, 0));
+    }
+    assert.equal(calls, 2);
+    assert.deepEqual(qc.getQueryData(["marketplace"]), fresh);
+    unsub();
+    qc.clear();
+  }
+});
+
+test("a post-unmount invalidation never overlaps the view's queued reload GET (#3261)", async () => {
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const releases: Array<() => void> = [];
+  let gated = false;
+  const get = () => {
+    if (!gated) return Promise.resolve(listing(1));
+    inFlight++;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    return new Promise<never>((r) =>
+      releases.push(() => {
+        inFlight--;
+        r(listing(0));
+      }),
+    );
+  };
+  const { qc, unsub } = await badge(get);
+  gated = true;
+  const guard = createMountGuard();
+  guard.unmount();
+  // The finished post-mutation reload invalidates the badge after unmount ...
+  assert.equal(settleMarketListing(qc, guard, listing(0), true), "invalidated");
+  // ... while the view drains its queued reload through the same wire gate.
+  const viewGet = serialisedFetch(get);
+  for (let i = 0; i < 4; i++) {
+    await new Promise((r) => setTimeout(r, 0));
+    releases.splice(0).forEach((r) => r());
+  }
+  await viewGet;
+  assert.equal(maxInFlight, 1);
+  unsub();
+  qc.clear();
+});
+
+test("a view listing started before an invalidation never cancels the badge's post-action refetch (#3261)", async () => {
+  let serverUpdates = 1;
+  const releases: Array<() => void> = [];
+  let gated = false;
+  const get = (): Promise<never> => {
+    const snapshot = serverUpdates;
+    if (!gated) return Promise.resolve(listing(snapshot));
+    return new Promise<never>((r) => releases.push(() => r(listing(snapshot))));
+  };
+  const { qc, obs, unsub } = await badge(get);
+  assert.equal(obs.getCurrentResult().data, 1);
+  let viewShown: unknown = null;
+  const unwatch = watchMarketplaceListing(qc, (d) => (viewShown = d));
+  gated = true;
+  const guard = createMountGuard();
+  // The mounted view starts a listing (pre-update state) ...
+  const startGen = marketplaceGeneration();
+  const viewGet = serialisedFetch(get);
+  // ... then a template update lands and invalidates the badge.
+  serverUpdates = 0;
+  const inv = invalidateMarketplace(qc);
+  await new Promise((r) => setTimeout(r, 0));
+  releases.splice(0).forEach((r) => r());
+  const stale = await viewGet;
+  assert.equal(
+    settleMarketListing(qc, guard, stale, false, startGen),
+    "superseded",
+  );
+  for (let i = 0; i < 4; i++) {
+    await new Promise((r) => setTimeout(r, 0));
+    releases.splice(0).forEach((r) => r());
+  }
+  await inv;
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(obs.getCurrentResult().data, 0);
+  // The view ends on the post-action listing, not the superseded one.
+  assert.deepEqual(viewShown, listing(0));
+  unwatch();
+  unsub();
+  qc.clear();
+});
+
+test("a superseded post-mutation reload awaits the pending replacement listing (#3261)", async () => {
+  let serverUpdates = 1;
+  const releases: Array<() => void> = [];
+  let gated = false;
+  const get = (): Promise<never> => {
+    const snapshot = serverUpdates;
+    if (!gated) return Promise.resolve(listing(snapshot));
+    return new Promise<never>((r) => releases.push(() => r(listing(snapshot))));
+  };
+  const { qc, unsub } = await badge(get);
+  gated = true;
+  serverUpdates = 0;
+  void invalidateMarketplace(qc);
+  let settled: unknown = "pending";
+  const wait = awaitSupersedingListing(qc).then((d) => (settled = d));
+  for (let i = 0; i < 3; i++) await new Promise((r) => setTimeout(r, 0));
+  // The replacement fetch is held pending: the reload must not resolve yet.
+  assert.equal(settled, "pending");
+  for (let i = 0; i < 4; i++) {
+    await new Promise((r) => setTimeout(r, 0));
+    releases.splice(0).forEach((r) => r());
+  }
+  await wait;
+  assert.deepEqual(settled, listing(0));
+  unsub();
+  qc.clear();
+});
+
+test("a superseded post-mutation reload never returns stale data when the replacement fails or is skipped (#3261)", async () => {
+  // Failed replacement.
+  let fail = false;
+  const get = (): Promise<never> =>
+    fail ? Promise.reject(new Error("boom")) : Promise.resolve(listing(1));
+  const { qc, unsub } = await badge(get);
+  fail = true;
+  void invalidateMarketplace(qc);
+  assert.equal(await awaitSupersedingListing(qc), undefined);
+  unsub();
+  qc.clear();
+  // Skipped replacement: no active (enabled) observer refetches.
+  const qc2 = new QueryClient();
+  qc2.setQueryData(MARKETPLACE_QUERY_KEY, listing(1));
+  void invalidateMarketplace(qc2);
+  assert.equal(await awaitSupersedingListing(qc2), undefined);
+  qc2.clear();
 });

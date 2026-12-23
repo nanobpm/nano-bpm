@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::{Engine, MAX_CALL_ACTIVITY_DEPTH};
 use crate::command::Command;
-use crate::event::Event;
+use crate::event::{DistributionTarget, Event};
 use crate::state::{self, Key, State};
 
 impl Engine {
@@ -20,7 +20,7 @@ impl Engine {
     /// Creates an empty engine with an unbounded per-command fan-out
     /// (#2578), for in-process drivers that apply commands directly and run
     /// no tick loop to drain `ContinueFanout` continuations (the wasm
-    /// `TestEngine`, the processos simulators and replay harness). With the
+    /// `TestEngine`, simulators and replay harnesses). With the
     /// default bounded cap such a driver would silently stop a fan-out after
     /// its first chunk.
     pub fn new_unbounded_fanout() -> Self {
@@ -78,6 +78,10 @@ impl Engine {
             #[cfg(test)]
             resource_scan_count: std::cell::Cell::new(0),
             #[cfg(test)]
+            entries_examined: std::cell::Cell::new(0),
+            #[cfg(test)]
+            inject_backlog_scan: std::cell::Cell::new(false),
+            #[cfg(test)]
             cascade_scan_count: std::cell::Cell::new(0),
             #[cfg(test)]
             buffer_scan_count: std::cell::Cell::new(0),
@@ -88,13 +92,18 @@ impl Engine {
             torn_down_scopes: BTreeSet::new(),
             esp_start_payloads: BTreeMap::new(),
             boundary_payloads: BTreeMap::new(),
+            preapplied_signal_outputs: std::collections::BTreeSet::new(),
+            committed_signal_outputs: BTreeMap::new(),
             gateway_trigger_payloads: BTreeMap::new(),
             pending_timer_fires: VecDeque::new(),
             pending_signal_delivery: None,
+            announced_terminating: BTreeSet::new(),
             conditional_index: None,
             timer_holds: BTreeSet::new(),
             buffer_scan_from: 0,
             pending_lock_releases: Vec::new(),
+            deferred_drain_memo: (0, 0),
+            deferred_drain_drops: 0,
             buffer_requeue: VecDeque::new(),
             pending_correlation_ack: None,
             remote_buffered_delivery: true,
@@ -103,6 +112,7 @@ impl Engine {
             inline_drain_finalize: true,
             remote_buffered_delivery_envelope: false,
             event_gateway_runtime_envelope: true,
+            boundary_canceling_listeners_envelope: true,
             activations_this_run: BTreeMap::new(),
             budget_roots: BTreeMap::new(),
             message_start_budget_root: None,
@@ -110,11 +120,19 @@ impl Engine {
             input_bounds: crate::model::InputBounds::SharedEvalBudget,
             fanout_cap: super::fanout_budget::MAX_FANOUT_PER_COMMAND,
             fanout_cap_ceiling: usize::MAX,
+            fanout_byte_budget_ceiling: u64::MAX,
             fanout_byte_budget: super::fanout::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND,
+            fanout_teardown_continuations: false,
+            scope_teardown_stages: true,
             adhoc_tool_boundaries: true,
             adhoc_script_tools: true,
+            deployment_reused_definition: true,
+            legacy_config_distribution: false,
+            usage_assigned_at: true,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
+            subscription_process_id_envelope: false,
+            enforcement_policy_fence_inline: false,
             start_dispatch_ack_envelope: false,
             start_admission_shed: false,
             buffer_candidates: BTreeMap::new(),
@@ -341,7 +359,66 @@ impl Engine {
     /// leader wrote replays unbounded (`u64::MAX`) everywhere; tests lower it
     /// to exercise byte-bounded chunking at small scale.
     pub fn set_fanout_byte_budget(&mut self, budget: u64) {
-        self.fanout_byte_budget = budget;
+        // The legacy marker keeps its meaning; only a bounded budget is
+        // lowered by the test ceiling.
+        self.fanout_byte_budget = if budget == super::fanout::LEGACY_FANOUT_BYTE_BUDGET {
+            budget
+        } else {
+            budget.min(self.fanout_byte_budget_ceiling)
+        };
+    }
+
+    /// Test-only: lowers every bounded fan-out byte budget this engine is
+    /// later given (including the Raft apply loop's per-entry budget; the
+    /// legacy unbounded marker stays), so a replicated test can split a
+    /// teardown with a small model (#3558). Production never sets it.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn set_fanout_byte_budget_ceiling_for_test(&mut self, ceiling: u64) {
+        self.fanout_byte_budget_ceiling = ceiling;
+        self.set_fanout_byte_budget(self.fanout_byte_budget);
+    }
+
+    /// Enables (#3049) splitting an interrupting signal recipient's
+    /// call-activity descendant teardown that alone exceeds the fan-out byte
+    /// budget into chunked-cancel continuations, so no single command has to
+    /// carry it — and (#3645) draining a released message-start lock's dead
+    /// deferred-start prefix through `DeferredStartDrain` continuations, a
+    /// budgeted slice per command. Off by default: it changes what a `BroadcastSignal` chunk
+    /// emits, so a replicated host may enable it only for entries every
+    /// replica applies the same way.
+    pub fn set_fanout_teardown_continuations(&mut self, enabled: bool) {
+        self.fanout_teardown_continuations = enabled;
+    }
+
+    /// Sets whether a same-instance scope teardown stages its containers'
+    /// announcements within the byte budget (#3698). On by default; a
+    /// replicated host sets it per command from the entry's mark, decided
+    /// once by the leader, so every replica emits alike. Off, the starting
+    /// command journals every container's `ElementTerminating` at once and
+    /// call registrations re-record the teardown, as the previous release.
+    pub fn set_scope_teardown_stages(&mut self, enabled: bool) {
+        self.scope_teardown_stages = enabled;
+    }
+
+    /// Whether the next command stages scope-teardown announcements (see
+    /// [`Self::set_scope_teardown_stages`]).
+    pub fn scope_teardown_stages(&self) -> bool {
+        self.scope_teardown_stages
+    }
+
+    /// Whether this partition's retained log/snapshot depends on
+    /// `scope-teardown-stages-v1` (#3698): a scope teardown was recorded
+    /// under the staged semantics here, so pending continuations may hold
+    /// announcement stages a pre-#3698 peer would misread. One-way.
+    pub fn scope_teardown_stages_required(&self) -> bool {
+        self.state.scope_teardown_staged
+    }
+
+    /// Whether the next command runs the #3049 fan-out teardown
+    /// continuations (see [`Self::set_fanout_teardown_continuations`]).
+    pub fn fanout_teardown_continuations(&self) -> bool {
+        self.fanout_teardown_continuations
     }
 
     /// Test-only: lowers every bounded fan-out cap this engine is later given
@@ -405,12 +482,79 @@ impl Engine {
         self.adhoc_script_tools
     }
 
+    /// Sets whether the NEXT commands name the reused definition on an
+    /// all-duplicate deployment's `DeploymentCreated` (#3080,
+    /// `CLUSTER_VERSION` 13). The Raft apply loop sets it from each
+    /// replicated entry's mark, so an entry written before every member
+    /// supports it journals exactly as the previous release did on every
+    /// replica. Defaults to `true` (the current semantics).
+    pub fn set_deployment_reused_definition(&mut self, enabled: bool) {
+        self.deployment_reused_definition = enabled;
+    }
+
+    /// Whether commands currently name the reused definition (see
+    /// [`Self::set_deployment_reused_definition`]).
+    pub fn deployment_reused_definition(&self) -> bool {
+        self.deployment_reused_definition
+    }
+
+    /// Sets whether the NEXT cluster-variable / global-task-listener
+    /// commands run the ordered configuration-distribution semantics (#3606,
+    /// #3733): an authoritative write is stamped with a revision and records
+    /// a pending distribution, and a distributed copy is applied only when
+    /// newer. `false` runs the previous release's semantics bit-for-bit
+    /// (revision `0`, no pending distribution, last-writer-wins copies), so
+    /// an entry an older leader wrote — or a retained legacy entry replayed
+    /// from the Raft log — journals identically on every replica. The Raft
+    /// apply loop sets it from each replicated entry's mark. Defaults to
+    /// `true` (the current semantics).
+    pub fn set_config_distribution(&mut self, enabled: bool) {
+        self.legacy_config_distribution = !enabled;
+    }
+
+    /// Whether configuration commands currently run the ordered
+    /// distribution semantics (see [`Self::set_config_distribution`]).
+    pub fn config_distribution(&self) -> bool {
+        !self.legacy_config_distribution
+    }
+
+    /// Sets whether the NEXT commands stamp `UserTaskAssigned::assigned_at`
+    /// (#3278). The Raft apply loop sets it from each replicated entry's
+    /// `usage_assigned_at` mark, which the leader sets only once every member
+    /// advertises the capability, so a mixed-version group journals the
+    /// legacy (timestamp-free) assignment bytes on every replica. Defaults to
+    /// `true`.
+    pub fn set_usage_assigned_at(&mut self, enabled: bool) {
+        self.usage_assigned_at = enabled;
+    }
+
+    /// The `assigned_at` a `UserTaskAssigned` emitted now carries (#3278):
+    /// the command's clock reading, or `0` ("unknown", the legacy encoding)
+    /// while [`Self::set_usage_assigned_at`] is off. A gated stamp is never
+    /// `0`: at engine clock 0 it reads `1`, so it cannot collide with the
+    /// legacy "untimed" sentinel. 1 ms stays in the same usage bucket as 0.
+    pub(crate) fn assignment_instant(&self) -> u64 {
+        if self.usage_assigned_at {
+            self.now.max(1)
+        } else {
+            0
+        }
+    }
+
     /// Whether this partition's retained log/snapshot depends on
     /// `adhoc-script-tools-v1` (#2906): a script-task ad-hoc tool definition
     /// was ever deployed or staged here, so a snapshot carries a tool kind a
     /// pre-#2906 peer cannot decode. One-way.
     pub fn adhoc_script_tools_required(&self) -> bool {
         self.state.adhoc_script_tools_latched
+    }
+
+    /// Whether this partition's retained log/snapshot depends on
+    /// `fanout-teardown-continuations-v1` (#3558): a forced teardown
+    /// continuation was ever recorded here, so a snapshot carries a
+    /// `forced` flag a pre-#3049 peer would silently drop. One-way.
+    pub fn fanout_teardown_continuations_required(&self) -> bool {
+        self.state.fanout_teardown_latched
     }
 
     /// Sets the replicated envelope's `event-gateway-runtime-v1` bit (#2004).
@@ -422,6 +566,25 @@ impl Engine {
     /// a later `false` is ignored — the durable latch decides the runtime.
     pub fn set_event_gateway_runtime(&mut self, enabled: bool) {
         self.event_gateway_runtime_envelope = enabled;
+    }
+
+    /// Sets the replicated envelope's `boundary-canceling-listeners-v1` bit
+    /// (#3464). A replicated host MUST set this from the replicated command
+    /// envelope before every apply (decided once by the proposing leader:
+    /// `true` only while every member advertises the capability), never from
+    /// local knowledge, so all replicas agree. It only ENABLES recording the
+    /// one-way latch ([`Event::BoundaryCancelingListenersActivated`]); once
+    /// latched, a later `false` is ignored.
+    pub fn set_boundary_canceling_listeners(&mut self, enabled: bool) {
+        self.boundary_canceling_listeners_envelope = enabled;
+    }
+
+    /// Whether the `boundary-canceling-listeners-v1` latch (#3464) is
+    /// recorded on this partition: interrupting timer boundaries run the
+    /// `canceling` listeners of the resting user tasks they interrupt, and
+    /// the retained log/snapshot depends on the capability. One-way.
+    pub fn boundary_canceling_listeners_required(&self) -> bool {
+        self.state.boundary_canceling_listeners_latched
     }
 
     /// Whether the `event-gateway-runtime-v1` latch (#2004) is recorded on
@@ -498,6 +661,43 @@ impl Engine {
     /// journals and the wasm `TestEngine` keep working.
     pub fn set_message_correlation_ack_v2(&mut self, enabled: bool) {
         self.message_correlation_ack_v2_envelope = enabled;
+    }
+
+    /// Sets whether routed openings may carry the subscribing process id
+    /// (#3927). A replicated host MUST set it from the replicated command
+    /// envelope before every apply (the leader's `subscription_process_id`
+    /// bit, which it writes only once every member advertises
+    /// `subscription-process-id-envelope-v1`), never from local knowledge, so
+    /// every replica journals the same [`Event::MessageSubscriptionOpening`]
+    /// bytes.
+    ///
+    /// One-way: the first id-bearing subscription applied records the durable
+    /// latch itself (its `process_id`), and from then on every routed opening
+    /// carries the subscribing process id; a later `false` is ignored. Before
+    /// that a disabled opening omits it (the message partition then fails
+    /// closed to a wildcard grant), exactly as a pre-#3595 replica journals it.
+    pub fn set_subscription_process_id(&mut self, enabled: bool) {
+        self.subscription_process_id_envelope = enabled;
+    }
+
+    /// Whether this engine fences the enforcement policy inline (#3597):
+    /// records [`Event::EnforcementPolicyFenced`] at the end of any command
+    /// once the partition depends on the policy. Only a host whose every
+    /// replica is this binary may set it (a single node): a Raft group
+    /// fences through a replicated [`crate::Command::FenceEnforcementPolicy`]
+    /// instead, once every voter reads the #3455 format. Not replicated
+    /// state; defaults to `false`.
+    pub fn set_enforcement_policy_fence_inline(&mut self, enabled: bool) {
+        self.enforcement_policy_fence_inline = enabled;
+    }
+
+    /// Records the one-time enforcement-policy downgrade fence (#3597) when
+    /// the partition depends on the policy and is not fenced yet.
+    pub(super) fn emit_enforcement_policy_fence(&mut self, log: &mut Vec<Event>) {
+        if !self.state.enforcement_policy_fenced && self.state.enforcement_policy_required() {
+            let partition = self.partition_id;
+            self.emit(log, Event::EnforcementPolicyFenced { partition });
+        }
     }
 
     /// Records the one-time v2 activation latch (#2037).
@@ -587,6 +787,13 @@ impl Engine {
         self.state.enforcement_policy_required()
     }
 
+    /// `authz-enforcement-policy-v3` (#3597): the enforcement-policy
+    /// downgrade fence was recorded here, so a snapshot is written at format
+    /// 12 and the journal holds a record only a #3455 peer reads. One-way.
+    pub fn enforcement_policy_fenced(&self) -> bool {
+        self.state.enforcement_policy_fenced
+    }
+
     /// `identity-revision-v1` (#2803): identity revisions were ever applied
     /// or staged here, so a snapshot carries them and a pre-#2803 peer
     /// would drop them. One-way.
@@ -603,6 +810,37 @@ impl Engine {
     }
 
     /// Whether this partition's retained log/snapshot depends on
+    /// `exporting-control-v1` (#3429): an exporting-phase change was ever
+    /// applied here, so a peer without the feature would install a paused
+    /// snapshot and ignore its phase. One-way (kept after a resume).
+    pub fn exporting_control_required(&self) -> bool {
+        self.state.exporting_control_required()
+    }
+
+    /// Whether this partition's retained log/snapshot depends on
+    /// `exporting-revision-v1` (#3427): a revisioned phase request was
+    /// applied. One-way (the revision never decreases).
+    pub fn exporting_revision_required(&self) -> bool {
+        self.state.exporting_revision_required()
+    }
+
+    /// Whether this partition's retained log/snapshot depends on
+    /// `exporting-soft-pause-v1` (#3430): a soft pause was ever applied, so
+    /// an older peer would install a soft-paused snapshot without its hold
+    /// and phase-restore guarantees. One-way (kept after a resume).
+    pub fn exporting_soft_pause_required(&self) -> bool {
+        self.state.exporting_soft_pause_required()
+    }
+
+    /// Whether this partition's retained log/snapshot depends on
+    /// `subscription-process-id-v1` (#3927): the latch is recorded, or a held
+    /// subscription carries a process id. One-way (kept after the
+    /// subscription closes), so a snapshot-only recovery still requires it.
+    pub fn subscription_process_id_required(&self) -> bool {
+        self.state.subscription_process_id_required()
+    }
+
+    /// Whether this partition's retained log/snapshot depends on
     /// `message-correlation-ack-v2` (#2037): the v2 latch is recorded. One-way.
     pub fn message_correlation_ack_v2_required(&self) -> bool {
         self.state.message_correlation_ack_v2_latched
@@ -614,6 +852,16 @@ impl Engine {
     /// [`Self::set_legacy_lenient_completion`]).
     pub fn lenient_completion(&self) -> bool {
         self.state.lenient_completion || self.legacy_lenient_completion
+    }
+
+    /// The partition's replicated exporting phase (#3276).
+    pub fn exporting_phase(&self) -> crate::ExportingPhase {
+        self.state.exporting_phase
+    }
+
+    /// The revision of the last applied exporting-phase change (#3427).
+    pub fn exporting_revision(&self) -> u64 {
+        self.state.exporting_revision
     }
 
     /// Whether the REPLICATED lenient-completion flag has been committed (#1661).
@@ -643,6 +891,116 @@ impl Engine {
     /// retained log/snapshot still depends on `cluster-variables-v1`.
     pub fn cluster_variables_ever_used(&self) -> bool {
         !self.state.cluster_variables.is_unused()
+    }
+
+    /// The replicated global user-task listeners (#3277).
+    pub fn global_task_listeners(&self) -> &crate::global_listeners::GlobalTaskListenerState {
+        &self.state.global_task_listeners
+    }
+
+    /// Whether this partition has EVER applied a global task-listener create
+    /// (#3277). Sticky across delete and snapshot recovery, so the retained
+    /// log/snapshot keeps requiring `global-task-listeners-v1`.
+    pub fn global_task_listeners_ever_used(&self) -> bool {
+        !self.state.global_task_listeners.is_unused()
+    }
+
+    /// Whether this partition has EVER applied a revisioned configuration
+    /// write or copy (#3606). One-way: the revision counters never decrease,
+    /// so this stays `true` across delete, acknowledgement and snapshot
+    /// recovery — the retained log/snapshot keeps requiring
+    /// `config-distribution-v1` from a peer.
+    pub fn config_distribution_ever_used(&self) -> bool {
+        self.state.config_distribution_required()
+    }
+
+    /// Partition 0's pending distributions (#3606), each as the copy to fan
+    /// out to every other partition and the acknowledgement to commit back
+    /// on partition 0 once they all hold it. The copy is built from the
+    /// record's CURRENT state and revision (a tombstone becomes a delete
+    /// copy), so redelivering it is idempotent and a resumed distribution
+    /// never sends an older value than the one partition 0 holds. Empty on
+    /// every partition but 0 (only authoritative writes record pending
+    /// distributions).
+    pub fn pending_distributions(&self) -> Vec<PendingDistribution> {
+        self.pending_distributions_page(usize::MAX)
+    }
+
+    /// At most `limit` of [`Self::pending_distributions`], in the same
+    /// canonical order (cluster variables first, then listeners). The
+    /// distributor runs this inside the partition-0 actor, so it reads a
+    /// bounded page: a backlog that piled up behind an unavailable recipient
+    /// is never copied whole in one synchronous actor turn (PR #3702
+    /// review). Records stop being collected — and their payloads cloned —
+    /// once the page is full.
+    pub fn pending_distributions_page(&self, limit: usize) -> Vec<PendingDistribution> {
+        let mut out = Vec::new();
+        if limit == 0 {
+            return out;
+        }
+        let vars = &self.state.cluster_variables;
+        let scoped = vars.pending.global.keys().map(|name| (None, name)).chain(
+            vars.pending.tenants.iter().flat_map(|(tenant, names)| {
+                names.keys().map(move |name| (Some(tenant.as_str()), name))
+            }),
+        );
+        for (tenant, name) in scoped {
+            if out.len() >= limit {
+                return out;
+            }
+            let revision = vars.revisions.get(tenant, name);
+            let tenant_id = tenant.map(str::to_string);
+            let copy = match vars.get(tenant, name) {
+                Some(v) => Command::CreateClusterVariable {
+                    tenant_id: tenant_id.clone(),
+                    name: name.clone(),
+                    value: v.value.clone(),
+                    kind: v.kind,
+                    metadata: v.metadata.clone(),
+                    distributed: true,
+                    revision,
+                },
+                None => Command::DeleteClusterVariable {
+                    tenant_id: tenant_id.clone(),
+                    name: name.clone(),
+                    distributed: true,
+                    revision,
+                },
+            };
+            out.push(PendingDistribution {
+                target: DistributionTarget::ClusterVariable {
+                    tenant_id,
+                    name: name.clone(),
+                },
+                revision,
+                copy,
+            });
+        }
+        let listeners = &self.state.global_task_listeners;
+        for id in listeners.pending.keys() {
+            if out.len() >= limit {
+                return out;
+            }
+            let revision = listeners.revision_of(id);
+            let copy = match listeners.get(id) {
+                Some(l) => Command::CreateGlobalTaskListener {
+                    listener: l.clone(),
+                    distributed: true,
+                    revision,
+                },
+                None => Command::DeleteGlobalTaskListener {
+                    id: id.clone(),
+                    distributed: true,
+                    revision,
+                },
+            };
+            out.push(PendingDistribution {
+                target: DistributionTarget::GlobalTaskListener { id: id.clone() },
+                revision,
+                copy,
+            });
+        }
+        out
     }
 
     /// Whether this partition holds a staged, not-yet-committed deployment
@@ -736,6 +1094,15 @@ impl Engine {
     /// peer requirement after a restart.
     pub fn resource_deletion_drain_ever_used(&self) -> bool {
         self.state.resource_deletion_drain_used
+    }
+
+    /// Whether this partition has EVER deferred a `deleteHistory` cleanup
+    /// until a drain finalizes (#3273). One-way and survives snapshot
+    /// recovery, so the server re-derives the
+    /// `resource-deletion-deferred-history-v1` peer requirement after a
+    /// restart.
+    pub fn resource_deletion_deferred_history_ever_used(&self) -> bool {
+        self.state.resource_deletion_deferred_history_used
     }
 
     /// Whether this partition has EVER recorded a `deleteHistory` cleanup
@@ -838,6 +1205,10 @@ impl Engine {
             #[cfg(test)]
             resource_scan_count: std::cell::Cell::new(0),
             #[cfg(test)]
+            entries_examined: std::cell::Cell::new(0),
+            #[cfg(test)]
+            inject_backlog_scan: std::cell::Cell::new(false),
+            #[cfg(test)]
             cascade_scan_count: std::cell::Cell::new(0),
             #[cfg(test)]
             buffer_scan_count: std::cell::Cell::new(0),
@@ -848,13 +1219,18 @@ impl Engine {
             torn_down_scopes: BTreeSet::new(),
             esp_start_payloads: BTreeMap::new(),
             boundary_payloads: BTreeMap::new(),
+            preapplied_signal_outputs: std::collections::BTreeSet::new(),
+            committed_signal_outputs: BTreeMap::new(),
             gateway_trigger_payloads: BTreeMap::new(),
             pending_timer_fires: VecDeque::new(),
             pending_signal_delivery: None,
+            announced_terminating: BTreeSet::new(),
             conditional_index: None,
             timer_holds: BTreeSet::new(),
             buffer_scan_from: 0,
             pending_lock_releases: Vec::new(),
+            deferred_drain_memo: (0, 0),
+            deferred_drain_drops: 0,
             buffer_requeue: VecDeque::new(),
             pending_correlation_ack: None,
             remote_buffered_delivery: true,
@@ -863,6 +1239,7 @@ impl Engine {
             inline_drain_finalize: true,
             remote_buffered_delivery_envelope: false,
             event_gateway_runtime_envelope: true,
+            boundary_canceling_listeners_envelope: true,
             activations_this_run: BTreeMap::new(),
             budget_roots: BTreeMap::new(),
             message_start_budget_root: None,
@@ -870,11 +1247,19 @@ impl Engine {
             input_bounds: crate::model::InputBounds::SharedEvalBudget,
             fanout_cap: super::fanout_budget::MAX_FANOUT_PER_COMMAND,
             fanout_cap_ceiling: usize::MAX,
+            fanout_byte_budget_ceiling: u64::MAX,
             fanout_byte_budget: super::fanout::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND,
+            fanout_teardown_continuations: false,
+            scope_teardown_stages: true,
             adhoc_tool_boundaries: true,
             adhoc_script_tools: true,
+            deployment_reused_definition: true,
+            legacy_config_distribution: false,
+            usage_assigned_at: true,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
+            subscription_process_id_envelope: false,
+            enforcement_policy_fence_inline: false,
             start_dispatch_ack_envelope: false,
             start_admission_shed: false,
             buffer_candidates: BTreeMap::new(),
@@ -947,5 +1332,28 @@ impl Engine {
             }
         }
         current
+    }
+}
+
+/// One pending cross-partition distribution (#3606), from
+/// [`Engine::pending_distributions`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingDistribution {
+    /// The record being distributed.
+    pub target: DistributionTarget,
+    /// The revision the copy carries; acknowledge with it.
+    pub revision: u64,
+    /// The distributed copy to apply on every other partition.
+    pub copy: Command,
+}
+
+impl PendingDistribution {
+    /// The command that clears this distribution on partition 0 once every
+    /// other partition holds the copy.
+    pub fn acknowledgement(&self) -> Command {
+        Command::AcknowledgeDistribution {
+            target: self.target.clone(),
+            revision: self.revision,
+        }
     }
 }

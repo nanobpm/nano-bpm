@@ -8,8 +8,26 @@ use std::collections::BTreeSet;
 
 use super::{Engine, EngineError};
 use crate::event::Event;
+use crate::identity::IdentityApply;
 use crate::model::{ElementId, ElementKind, ProcessDefinition};
 use crate::state::{self, Key};
+
+/// The outcome of installing a replicated deployment seed (#3053).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[must_use]
+pub struct InstallReceipt {
+    /// A carried identity whole-state sync merged but refused an entity
+    /// this state could not prove deleted: the install is not a complete
+    /// delivery, and the deliverer must retry with a fresher capture.
+    pub identity_sync_incomplete: bool,
+}
+
+impl InstallReceipt {
+    /// Folds another partition's receipt into this one.
+    pub fn merge(&mut self, other: InstallReceipt) {
+        self.identity_sync_incomplete |= other.identity_sync_incomplete;
+    }
+}
 
 impl Engine {
     ///
@@ -19,6 +37,15 @@ impl Engine {
     /// timer-start would fire once per partition). Used by a multi-partition host
     /// to replicate partition 0's deployments to the others.
     pub fn install_deployment(&mut self, events: &[Event]) {
+        let _ = self.install_deployment_receipt(events);
+    }
+
+    /// [`install_deployment`](Self::install_deployment), returning its
+    /// [`InstallReceipt`] (#3053): whether a carried identity sync merged
+    /// incompletely, which a peer must report to its deliverer rather than
+    /// acknowledge as a successful install.
+    pub fn install_deployment_receipt(&mut self, events: &[Event]) -> InstallReceipt {
+        let mut receipt = InstallReceipt::default();
         for event in events {
             // Advance the local key generator past any installed key that belongs
             // to THIS partition, exactly as `replay_partition` does. This matters
@@ -31,11 +58,13 @@ impl Engine {
             // non-owning partitions is unchanged.
             event.advance_allocator(self.partition_id, &mut self.next_local);
             if event.is_deployment() {
-                state::apply(&mut self.state, event);
+                let outcome = state::apply_reporting(&mut self.state, event);
+                receipt.identity_sync_incomplete |= outcome == IdentityApply::Incomplete;
                 self.spill_index
                     .note_event(event, self.state.instances.len());
             }
         }
+        receipt
     }
 
     /// Like [`install_deployment`](Self::install_deployment) but applies each
@@ -308,7 +337,9 @@ impl Engine {
         self.state
             .processes
             .get(&process.id)
-            .is_some_and(|existing| existing.definition == *process)
+            .is_some_and(|existing| {
+                definitions_equal_modulo_legacy_flow_ids(&existing.definition, process)
+            })
     }
 
     pub(super) fn is_duplicate_drg(&self, drg: &crate::dmn::DecisionRequirementsGraph) -> bool {
@@ -519,7 +550,29 @@ impl Engine {
         // shared deployment_key is minted here and stamped onto every
         // ProcessDeployed that follows in the same call (issue #47).
         let deployment_key = self.mint_key();
-        self.emit(log, Event::DeploymentCreated { deployment_key });
+        // An all-duplicate deployment returns the existing definitions and
+        // emits no `ProcessDeployed`: name the first reused one (#3080).
+        // Only under an entry marked `deployment-reused-definition-v1`: an
+        // unmarked one journals the previous release's record on every
+        // replica, so a mixed-version group never diverges.
+        let reused_process_definition_key = if !self.deployment_reused_definition
+            || force
+            || !processes.iter().all(|p| self.is_duplicate_process(p))
+        {
+            0
+        } else {
+            processes
+                .first()
+                .and_then(|p| self.state.processes.get(&p.id))
+                .map_or(0, |existing| existing.key)
+        };
+        self.emit(
+            log,
+            Event::DeploymentCreated {
+                deployment_key,
+                reused_process_definition_key,
+            },
+        );
 
         for (process, resolved_starts) in processes.into_iter().zip(preflight) {
             if !force && self.is_duplicate_process(&process) {
@@ -824,4 +877,41 @@ pub(super) enum ResolvedStart {
 fn next_version_above(latest: Option<i32>, deleted: impl Iterator<Item = i32>) -> i32 {
     let high = deleted.fold(latest.unwrap_or(0), i32::max);
     high.saturating_add(1)
+}
+
+/// Definition equality for the idempotent-redeploy check, tolerating a
+/// definition persisted before sequence-flow ids were recorded (#3241): where
+/// the EXISTING flow carries no id (`None`, the serde default for a legacy
+/// journal/snapshot), the submitted flow's id is ignored. Every other field —
+/// and any id the existing definition does carry — must still match, so a
+/// genuine model change is never masked.
+pub(super) fn definitions_equal_modulo_legacy_flow_ids(
+    existing: &crate::model::ProcessDefinition,
+    submitted: &crate::model::ProcessDefinition,
+) -> bool {
+    if existing == submitted {
+        return true;
+    }
+    let mut normalized = submitted.clone();
+    for (id, el) in normalized.elements.iter_mut() {
+        let Some(old) = existing.elements.get(id) else {
+            return false;
+        };
+        for (i, flow) in el.outgoing.iter_mut().enumerate() {
+            if old.outgoing.get(i).is_some_and(|f| f.id.is_none()) {
+                flow.id = None;
+            }
+        }
+    }
+    for (i, def) in normalized.adhoc.iter_mut().enumerate() {
+        let Some(old) = existing.adhoc.get(i) else {
+            return false;
+        };
+        for (j, flow) in def.inner_flows.iter_mut().enumerate() {
+            if old.inner_flows.get(j).is_some_and(|f| f.id.is_none()) {
+                flow.id = None;
+            }
+        }
+    }
+    *existing == normalized
 }

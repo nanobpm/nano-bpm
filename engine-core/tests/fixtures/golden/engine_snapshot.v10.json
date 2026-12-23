@@ -67,6 +67,21 @@
     "activated_jobs": [],
     "cluster_variables": {
       "next_id": 1,
+      "pending": {
+        "tenants": {
+          "<default>": {
+            "apiCfg": 1
+          }
+        }
+      },
+      "revision": 1,
+      "revisions": {
+        "tenants": {
+          "<default>": {
+            "apiCfg": 1
+          }
+        }
+      },
       "tenants": {
         "<default>": {
           "apiCfg": {
@@ -1527,6 +1542,24 @@
         "join_flow_arrivals": [],
         "join_instances": [],
         "key": 90,
+        "migrations": [
+          {
+            "carried": [
+              {
+                "element_id": "charge2",
+                "key": 92
+              },
+              {
+                "element_id": "charge2",
+                "key": 93
+              }
+            ],
+            "source_process_definition_key": 2,
+            "source_process_id": "order",
+            "target_process_definition_key": 95,
+            "target_process_id": "order-v2"
+          }
+        ],
         "multi_instances": {},
         "parent_element_instance_key": null,
         "parent_process_instance_key": null,
@@ -2311,6 +2344,7 @@
               "outgoing": [
                 {
                   "condition": null,
+                  "flow_id": "ef1",
                   "is_default": false,
                   "to": "esp_end"
                 }
@@ -2335,6 +2369,7 @@
               "outgoing": [
                 {
                   "condition": null,
+                  "flow_id": "f1",
                   "is_default": false,
                   "to": "work"
                 }
@@ -2363,6 +2398,7 @@
               "outgoing": [
                 {
                   "condition": null,
+                  "flow_id": "f2",
                   "is_default": false,
                   "to": "e"
                 }
@@ -5231,6 +5267,7 @@
               "outgoing": [
                 {
                   "condition": null,
+                  "flow_id": "ef1",
                   "is_default": false,
                   "to": "esp_end"
                 }
@@ -5255,6 +5292,7 @@
               "outgoing": [
                 {
                   "condition": null,
+                  "flow_id": "f1",
                   "is_default": false,
                   "to": "work"
                 }
@@ -5283,6 +5321,7 @@
               "outgoing": [
                 {
                   "condition": null,
+                  "flow_id": "f2",
                   "is_default": false,
                   "to": "e"
                 }
@@ -6866,6 +6905,19 @@
         "repetitions": null,
         "state": "Created"
       }
+    },
+    "usage": {
+      "buckets": {
+        "1699999980000": {
+          "<default>": {
+            "assignees": [],
+            "decision_instances": 4,
+            "process_instances": 21
+          }
+        }
+      },
+      "coverage_starts_at": 0,
+      "untimed_gap": false
     },
     "user_tasks": {
       "125": {
