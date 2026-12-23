@@ -3013,6 +3013,16 @@ pub enum Event {
     /// journal so replay restores it: the rolling-upgrade boundary of the
     /// protocol. Partition-level; names no instance.
     StartDispatchAckActivated { partition: u64 },
+    /// A replicated envelope enabled `adhoc-container-outputs-v1` on this
+    /// partition for the first time (#4222, `CLUSTER_VERSION` 22): every
+    /// cluster member applies an ad-hoc sub-process's own `zeebe:output`
+    /// mappings, so from here on every completing container applies them,
+    /// whatever a later entry's envelope says (a member that restarts or
+    /// becomes unreachable must not switch the semantics back). One-way
+    /// latch, recorded in the journal so replay restores it; the snapshot
+    /// carries it as `State::adhoc_container_outputs_latched`.
+    /// Partition-level; names no instance.
+    AdhocContainerOutputsActivated { partition: u64 },
     /// A process-level message start subscription was opened at deploy time: a
     /// later [`Event::MessagePublished`] with a matching `message_name` creates a
     /// new instance of `process_id`. Carried on the log so replay reconstructs
@@ -3654,6 +3664,7 @@ impl Event {
             | Event::BoundaryCancelingListenersActivated { .. }
             | Event::MessageCorrelationAckV2Activated { .. }
             | Event::StartDispatchAckActivated { .. }
+            | Event::AdhocContainerOutputsActivated { .. }
             | Event::SignalBroadcast { .. }
             | Event::MessageStartSubscriptionCreated { .. }
             | Event::ProcessStartTimerArmed { .. }
@@ -3916,6 +3927,7 @@ impl Event {
             | Event::MessageCorrelationAckV2Activated { partition }
             | Event::DeploymentInstallStagingActivated { partition }
             | Event::StartDispatchAckActivated { partition }
+            | Event::AdhocContainerOutputsActivated { partition }
             | Event::ConfigDistributionActivated { partition }
             // #2279: names a FOREIGN (deployment-partition) resource key.
             | Event::ResourceDeletionFenceChanged { partition, .. }

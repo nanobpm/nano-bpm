@@ -964,7 +964,7 @@ pub fn required_features_for_with(
     capability_of: nanobpmn_engine_core::model_capability::CapabilityOf,
 ) -> Vec<&'static str> {
     use nano_falcon_protocol::cluster_join::{
-        FEATURE_ADHOC_SCRIPT_TOOLS, FEATURE_ADHOC_TOOL_BOUNDARIES,
+        FEATURE_ADHOC_CONTAINER_OUTPUTS, FEATURE_ADHOC_SCRIPT_TOOLS, FEATURE_ADHOC_TOOL_BOUNDARIES,
         FEATURE_AUTHZ_ENFORCEMENT_POLICY, FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE,
         FEATURE_AUTHZ_ENFORCEMENT_POLICY_FENCE, FEATURE_AUTHZ_ENFORCEMENT_POLICY_GUARD,
         FEATURE_BOUNDARY_CANCELING_LISTENERS, FEATURE_CALLER_ATTRIBUTION,
@@ -1155,6 +1155,13 @@ pub fn required_features_for_with(
                 && !required.contains(&FEATURE_DEPLOYMENT_REUSED_DEFINITION)
             {
                 required.push(FEATURE_DEPLOYMENT_REUSED_DEFINITION);
+            }
+            // #4222: an entry marked for the ad-hoc container output mappings
+            // would complete the container without them on a peer without
+            // the capability.
+            if item.adhoc_container_outputs && !required.contains(&FEATURE_ADHOC_CONTAINER_OUTPUTS)
+            {
+                required.push(FEATURE_ADHOC_CONTAINER_OUTPUTS);
             }
             // #3278 (#3357 review): an entry marked `usage_assigned_at` is
             // cluster version 14, undecodable on a peer without usage
@@ -1905,6 +1912,35 @@ mod codec_tests {
         assert!(required_features_for(&req(false)).is_empty());
     }
 
+    /// #4222: an entry marked for the ad-hoc container output mappings never
+    /// ships to a peer without `adhoc-container-outputs-v1` (it would
+    /// complete the container without them and diverge); an unmarked one
+    /// requires nothing.
+    #[test]
+    fn an_adhoc_container_outputs_marked_entry_requires_the_capability() {
+        use nanobpmn_engine_core::Command;
+        use openraft::{Entry, EntryPayload, LogId, Vote};
+        let req = |marked| {
+            let mut item =
+                crate::raft::ReplicatedCommand::new(Command::TriggerTimers { now: 1 }, 0);
+            item.adhoc_container_outputs = marked;
+            RaftRpcRequest::AppendEntries(AppendEntriesRequest {
+                vote: Vote::new_committed(1, 0),
+                prev_log_id: None,
+                entries: vec![Entry::<RaftConfig> {
+                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                    payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![item])),
+                }],
+                leader_commit: None,
+            })
+        };
+        assert_eq!(
+            required_features_for(&req(true)),
+            vec![nano_falcon_protocol::cluster_join::FEATURE_ADHOC_CONTAINER_OUTPUTS]
+        );
+        assert!(required_features_for(&req(false)).is_empty());
+    }
+
     /// #3733: a configuration entry marked for the ordered distribution
     /// semantics never ships to a peer without `config-distribution-v1` (it
     /// would journal the previous release's records and diverge); the same
@@ -2296,6 +2332,7 @@ mod codec_tests {
                     usage_assigned_at: false,
                     scope_teardown_stages: false,
                     signal_output_staging: false,
+                    adhoc_container_outputs: false,
                     subscription_process_id: false,
                     enforcement_policy_fenced: false,
                     budget_semantics: crate::raft::BUDGET_SEMANTICS_CURRENT,
@@ -3318,6 +3355,7 @@ mod codec_tests {
                         usage_assigned_at: false,
                         scope_teardown_stages: false,
                         signal_output_staging: false,
+                        adhoc_container_outputs: false,
                         subscription_process_id: false,
                         enforcement_policy_fenced: false,
                         budget_semantics: crate::raft::BUDGET_SEMANTICS_CURRENT,

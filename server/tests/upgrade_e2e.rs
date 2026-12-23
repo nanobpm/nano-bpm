@@ -41,6 +41,13 @@
 //! recipient staged after the upgrade, restart replay, a snapshot install on a
 //! member behind the purge point, and refusal by the old binary.
 //!
+//! `adhoc_container_outputs_survive_a_real_rolling_upgrade` (#4222, RELEASE.md
+//! section 1e2) runs them for `adhoc-container-outputs-v1` (cluster version
+//! 22): an ad-hoc sub-process completes without its output mappings while an
+//! old member is present (no version-22 entry), with them once every member
+//! is upgraded, the result survives snapshot recovery, and the old binary
+//! refuses the upgraded data.
+//!
 //! Ignored by default: it needs the old binary. Run it through
 //! `scripts/upgrade-harness.sh run <outdir>` (nightly workflow
 //! `upgrade-harness-nightly.yml`).
@@ -89,6 +96,7 @@ fn envelope_field() -> &'static str {
         "adhoc-script-tools-v1" => "adhoc_script_tools",
         SCOPE_TEARDOWN_FEATURE => "scope_teardown_stages",
         "signal-output-staging-v1" => "signal_output_staging",
+        "adhoc-container-outputs-v1" => "adhoc_container_outputs",
         other => panic!("unsupported NANO_UPGRADE_FEATURE {other:?}"),
     }
 }
@@ -830,8 +838,19 @@ enum RollbackRefusal {
 /// and keeps running) but hosts none of its partitions. Every rollback phase
 /// shares this one definition, so no scenario can again assume "refusal means
 /// exit" and time out on the still-running-but-refusing path.
-fn classify_rollback(exited_ok: Option<bool>, log: &str) -> RollbackRefusal {
-    let fail_closed = log.contains("cannot replay") && log.contains("fail-closed");
+///
+/// `newer_snapshot`: the data directory holds a snapshot at a format the old
+/// binary predates (#4222). It cannot read that snapshot, so when the snapshot
+/// is also an adopted Raft base (the member caught up by snapshot install) it
+/// exits because "no readable journal snapshot holds that base". The same
+/// message with no newer snapshot on disk means the snapshot is missing or
+/// corrupt, which is not downgrade protection.
+fn classify_rollback(exited_ok: Option<bool>, log: &str, newer_snapshot: bool) -> RollbackRefusal {
+    let unreadable_base = newer_snapshot
+        && log.contains("no readable journal snapshot holds that base")
+        && log.contains("refusing to recover");
+    let fail_closed =
+        (log.contains("cannot replay") && log.contains("fail-closed")) || unreadable_base;
     // Every partition is refused (it hosts nothing, so applies nothing), and
     // at least one refusal is the committed-cluster-version check. A partition
     // whose installed snapshot the old binary cannot even decode (#4103: a
@@ -888,14 +907,35 @@ fn is_snapshot_decode_refusal(reason: &str) -> bool {
         && reason.contains(" column ")
 }
 
+/// Whether `data` holds a journal snapshot at a format every pre-#4222 release
+/// refuses.
+fn holds_newer_format_snapshot(data: &Path) -> bool {
+    std::fs::read_dir(data)
+        .expect("read the data directory")
+        .map(|e| e.expect("read a directory entry").path())
+        .filter(|p| {
+            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                n == "msnapshot.bin" || (n.starts_with("snapshot.") && n.ends_with(".bin"))
+            })
+        })
+        .any(|p| {
+            nano_server_storage::seglog::peek_snapshot_format_version(&p)
+                .expect("read a snapshot header")
+                .is_some_and(|v| {
+                    v > nanobpmn_engine_core::PRE_ADHOC_CONTAINER_OUTPUTS_SNAPSHOT_FORMAT_VERSION
+                })
+        })
+}
+
 /// Wait (bounded) for the old binary on member `id` to refuse `what`, then
 /// make sure it is stopped.
 fn await_rollback_refusal(c: &mut Cluster, id: usize, what: &str) {
+    let newer_snapshot = holds_newer_format_snapshot(&c.members[id].data);
     let deadline = Instant::now() + Duration::from_secs(90);
     loop {
         let exited_ok = c.exited(id).map(|s| s.success());
         let log = c.log_of_boot(id, c.last_boot(id));
-        match classify_rollback(exited_ok, &log) {
+        match classify_rollback(exited_ok, &log, newer_snapshot) {
             RollbackRefusal::Refused => break,
             RollbackRefusal::Wrong(why) => {
                 panic!("the old binary {why} on {what}\n{}", tail(&log))
@@ -929,14 +969,20 @@ fn rollback_classifier_accepts_a_running_binary_that_refused_every_partition() {
     };
     let all: String = (0..PARTITIONS).map(refuse).collect::<String>()
         + "INFO raft settle: forming best-effort\nINFO post-recovery GC skipped\n";
-    assert_eq!(classify_rollback(None, &all), RollbackRefusal::Refused);
     assert_eq!(
-        classify_rollback(Some(false), &all),
+        classify_rollback(None, &all, false),
+        RollbackRefusal::Refused
+    );
+    assert_eq!(
+        classify_rollback(Some(false), &all, false),
         RollbackRefusal::Refused
     );
     // Only some partitions refused yet: keep waiting.
     let some: String = (0..PARTITIONS - 1).map(refuse).collect();
-    assert_eq!(classify_rollback(None, &some), RollbackRefusal::Pending);
+    assert_eq!(
+        classify_rollback(None, &some, false),
+        RollbackRefusal::Pending
+    );
     // #4103: a partition whose installed snapshot the old binary cannot
     // decode is refused with the decode error; the others by version.
     let undecodable = "ERROR raft: failed to host partition 0: missing field `control` at line 1 \
@@ -944,7 +990,7 @@ fn rollback_classifier_accepts_a_running_binary_that_refused_every_partition() {
         .to_string()
         + &(1..PARTITIONS).map(refuse).collect::<String>();
     assert_eq!(
-        classify_rollback(None, &undecodable),
+        classify_rollback(None, &undecodable, false),
         RollbackRefusal::Refused
     );
     // A decode failure alone, with no version refusal anywhere, is not enough.
@@ -956,7 +1002,7 @@ fn rollback_classifier_accepts_a_running_binary_that_refused_every_partition() {
         })
         .collect();
     assert_eq!(
-        classify_rollback(None, &decode_only),
+        classify_rollback(None, &decode_only, false),
         RollbackRefusal::Pending
     );
     // A version refusal plus unrelated hosting errors (missing file,
@@ -969,7 +1015,10 @@ fn rollback_classifier_accepts_a_running_binary_that_refused_every_partition() {
             + &(1..PARTITIONS).map(refuse).collect::<String>();
         for exited in [None, Some(false)] {
             assert!(
-                matches!(classify_rollback(exited, &mixed), RollbackRefusal::Wrong(_)),
+                matches!(
+                    classify_rollback(exited, &mixed, false),
+                    RollbackRefusal::Wrong(_)
+                ),
                 "{unrelated} ({exited:?}) must not count as a refusal"
             );
         }
@@ -977,16 +1026,36 @@ fn rollback_classifier_accepts_a_running_binary_that_refused_every_partition() {
     // Fail-closed replay exit.
     let replay = "cannot replay journal record; fail-closed\n";
     assert_eq!(
-        classify_rollback(Some(false), replay),
+        classify_rollback(Some(false), replay, false),
         RollbackRefusal::Refused
     );
-    assert_eq!(classify_rollback(None, replay), RollbackRefusal::Pending);
+    assert_eq!(
+        classify_rollback(None, replay, false),
+        RollbackRefusal::Pending
+    );
     assert!(matches!(
-        classify_rollback(Some(true), replay),
+        classify_rollback(Some(true), replay, false),
         RollbackRefusal::Wrong(_)
     ));
     assert!(matches!(
-        classify_rollback(Some(false), "boot\n"),
+        classify_rollback(Some(false), "boot\n", false),
+        RollbackRefusal::Wrong(_)
+    ));
+    // #4222: an adopted base the old binary cannot read is a refusal only when
+    // a newer-format snapshot is really on disk.
+    let base = "journal partition 2 was rebased onto an adopted Raft snapshot at 1261 but no \
+                readable journal snapshot holds that base (found None); the journal's own \
+                history lacks the adopted state, so refusing to recover\n";
+    assert_eq!(
+        classify_rollback(Some(false), base, true),
+        RollbackRefusal::Refused
+    );
+    assert_eq!(
+        classify_rollback(None, base, true),
+        RollbackRefusal::Pending
+    );
+    assert!(matches!(
+        classify_rollback(Some(false), base, false),
         RollbackRefusal::Wrong(_)
     ));
 }
@@ -2849,6 +2918,295 @@ fn adhoc_script_tools_survive_a_real_rolling_upgrade() {
     c.assert_no_divergence("after the rollback attempts");
 }
 
+/// Capability of the #4222 scenario: ad-hoc sub-process output mappings
+/// (`CLUSTER_VERSION` 22).
+const CONTAINER_OUTPUTS_FEATURE: &str = "adhoc-container-outputs-v1";
+/// Process id of the #4222 probe.
+const CONTAINER_OUTPUTS_PROCESS: &str = "upg_adhoc_outputs";
+/// Job type of the probe's AI Agent container (the agent job).
+const CONTAINER_OUTPUTS_AGENT: &str = "upg-adhoc-outputs-agent";
+/// Job type of the service task after the container, which reads the mapped
+/// answer.
+const CONTAINER_OUTPUTS_AFTER: &str = "upg-adhoc-outputs-after";
+/// The leader's mark and the cluster version it implies, as serialized in a
+/// Raft log item.
+const CONTAINER_OUTPUTS_MARK: &str = "\"adhoc_container_outputs\":true";
+const VERSION_22_STAMP: &str = "\"cluster_version\":22";
+
+/// `start -> AI Agent ad-hoc container (output agent.responseText ->
+/// answerText) -> After (service task) -> end`, with DI. The container's
+/// single tool is never activated: an agent turn that activates nothing
+/// completes the container, whose output mapping then writes `answerText`
+/// (#4222). The previous release drops the mapping.
+fn container_outputs_bpmn() -> String {
+    let id = CONTAINER_OUTPUTS_PROCESS;
+    let agent = CONTAINER_OUTPUTS_AGENT;
+    let after = CONTAINER_OUTPUTS_AFTER;
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" id="defs-{id}" targetNamespace="http://bpmn.io/schema/bpmn">
+  <bpmn:process id="{id}" isExecutable="true">
+    <bpmn:startEvent id="start"><bpmn:outgoing>f1</bpmn:outgoing></bpmn:startEvent>
+    <bpmn:adHocSubProcess id="AI_Agent">
+      <bpmn:extensionElements>
+        <zeebe:taskDefinition type="{agent}" />
+        <zeebe:adHoc />
+        <zeebe:ioMapping>
+          <zeebe:output source="=agent.responseText" target="answerText" />
+        </zeebe:ioMapping>
+      </bpmn:extensionElements>
+      <bpmn:incoming>f1</bpmn:incoming>
+      <bpmn:outgoing>f2</bpmn:outgoing>
+      <bpmn:serviceTask id="Tool">
+        <bpmn:extensionElements><zeebe:taskDefinition type="{agent}-tool" /></bpmn:extensionElements>
+      </bpmn:serviceTask>
+    </bpmn:adHocSubProcess>
+    <bpmn:serviceTask id="After">
+      <bpmn:extensionElements><zeebe:taskDefinition type="{after}" /></bpmn:extensionElements>
+      <bpmn:incoming>f2</bpmn:incoming>
+      <bpmn:outgoing>f3</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:endEvent id="end"><bpmn:incoming>f3</bpmn:incoming></bpmn:endEvent>
+    <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="AI_Agent" />
+    <bpmn:sequenceFlow id="f2" sourceRef="AI_Agent" targetRef="After" />
+    <bpmn:sequenceFlow id="f3" sourceRef="After" targetRef="end" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="d-{id}">
+    <bpmndi:BPMNPlane id="pl-{id}" bpmnElement="{id}">
+      <bpmndi:BPMNShape id="start_di" bpmnElement="start"><dc:Bounds x="100" y="182" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="AI_Agent_di" bpmnElement="AI_Agent" isExpanded="true"><dc:Bounds x="200" y="100" width="200" height="200" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Tool_di" bpmnElement="Tool"><dc:Bounds x="250" y="160" width="100" height="80" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="After_di" bpmnElement="After"><dc:Bounds x="460" y="160" width="100" height="80" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="end_di" bpmnElement="end"><dc:Bounds x="620" y="182" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="f1_di" bpmnElement="f1"><di:waypoint x="136" y="200" /><di:waypoint x="200" y="200" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f2_di" bpmnElement="f2"><di:waypoint x="400" y="200" /><di:waypoint x="460" y="200" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f3_di" bpmnElement="f3"><di:waypoint x="560" y="200" /><di:waypoint x="620" y="200" /></bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>"#
+    )
+}
+
+/// Runs one agent turn on every parked probe instance (completing each agent
+/// job with an answer and no activation, so the container completes) and
+/// waits until `n` distinct `After` jobs are activatable. Returns each
+/// `After` job's `answerText` (JSON `null` when the container's output
+/// mapping was not applied). Termination keys only on observed `After` jobs,
+/// so a completion whose response is lost cannot wedge the wait. `After` jobs
+/// are completed once observed, so the instances end.
+fn container_output_turns(c: &Cluster, n: usize, phase: &str) -> Vec<serde_json::Value> {
+    let complete = r#"{"variables":{"agent":{"responseText":"the answer"}},"result":{"type":"adHocSubProcess","activateElements":[]}}"#;
+    let mut seen = std::collections::BTreeMap::new();
+    let mut via = 0;
+    wait_for(
+        &format!("{n} ad-hoc containers to complete {phase}"),
+        Duration::from_secs(180),
+        || {
+            for (key, _) in activate_jobs(c, via, CONTAINER_OUTPUTS_AGENT, "agent") {
+                let path = format!("/v2/jobs/{key}/completion");
+                let _ = request(c.port(via), "POST", &path, Some(complete));
+            }
+            for (key, answer) in activate_jobs(c, via, CONTAINER_OUTPUTS_AFTER, "answerText") {
+                let path = format!("/v2/jobs/{key}/completion");
+                let _ = request(c.port(via), "POST", &path, Some("{}"));
+                seen.insert(key, answer);
+            }
+            via = (via + 1) % NODES;
+            seen.len() >= n
+        },
+        c,
+    );
+    seen.into_values().collect()
+}
+
+/// Asserts no member logged a version-22 (marked) entry on any partition.
+fn assert_no_version_22_entry(c: &Cluster, phase: &str) {
+    for m in &c.members {
+        for p in 0..PARTITIONS {
+            for item in raft_items(&m.data, p) {
+                assert!(
+                    !item.payload.contains(CONTAINER_OUTPUTS_MARK)
+                        && !item.payload.contains(VERSION_22_STAMP),
+                    "{phase}: node {} partition {p} logged a version-22 entry while an old member \
+                     is present: {item:?}",
+                    m.id
+                );
+            }
+        }
+    }
+}
+
+/// #4222 (RELEASE.md section 1e2): ad-hoc sub-process output mappings
+/// (`adhoc-container-outputs-v1`, cluster version 22) on a real 3-node, RF=3
+/// cluster rolled from the previous release (which predates it) onto HEAD:
+///
+/// 1. **mixed cluster** — with one old member and two upgraded ones, an
+///    ad-hoc container completes on every partition WITHOUT applying its
+///    output mapping (as the old member does), no member logs a version-22
+///    entry, and nothing diverges;
+/// 2. **fully upgraded** — the leaders mark entries `adhoc_container_outputs`
+///    (version 22), and a completing container applies its output mapping
+///    (the next task sees `answerText`) on every partition, with every member
+///    agreeing;
+/// 3. **snapshot recovery** — every member in turn is restarted from a forced
+///    journal snapshot plus a tail, matches the leader's log prefix and holds
+///    fresh agreeing digest claims;
+/// 4. **rollback refusal** — the previous release's binary started on
+///    upgraded data refuses it, and an old replacement member is refused at
+///    the join handshake.
+#[test]
+#[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
+fn adhoc_container_outputs_survive_a_real_rolling_upgrade() {
+    if feature() != CONTAINER_OUTPUTS_FEATURE {
+        eprintln!(
+            "[upgrade] skipped: NANO_UPGRADE_FEATURE={} (this scenario needs an old build \
+             lacking {CONTAINER_OUTPUTS_FEATURE})",
+            feature()
+        );
+        return;
+    }
+    assert_old_binary_predates_feature();
+    let mut c = Cluster::new("adhoc-outputs");
+    for id in 0..NODES {
+        c.start(id, Bin::Old);
+    }
+    for id in 0..NODES {
+        wait_ready(&c, id);
+    }
+    wait_all_partitions_led(&c);
+    deploy_demo(&c, 0);
+    // The previous release parses the container's output mapping (it only
+    // never applies it), so the probe deploys on the all-old cluster.
+    deploy_resource(&c, 0, "adhoc-outputs.bpmn", &container_outputs_bpmn());
+    let mut keys = create_instances(&c, 0, 6);
+    assert_visible_everywhere(&mut c, &keys);
+
+    // ---- Phase 1: rolling upgrade. With one old member left, a completing
+    // container applies no output mapping anywhere.
+    let mut barrier = vec![0u64; PARTITIONS as usize];
+    for id in 0..NODES {
+        if id + 1 == NODES {
+            drive_until_covered(
+                &mut c,
+                &mut keys,
+                "the pre-upgrade workload",
+                |d, p, applied| raft_items(d, p).iter().any(|i| i.index <= applied),
+            );
+        }
+        kill_and_await_reelection(&mut c, id);
+        if id + 1 == NODES {
+            for (p, b) in barrier.iter_mut().enumerate() {
+                *b = c
+                    .members
+                    .iter()
+                    .flat_map(|m| raft_items(&m.data, p as u64))
+                    .map(|i| i.index)
+                    .max()
+                    .unwrap_or_default();
+            }
+        }
+        c.start(id, Bin::New);
+        wait_ready(&c, id);
+        keys.extend(create_instances(&c, id, 2));
+        assert_visible_everywhere(&mut c, &keys);
+        let old_left = (0..NODES)
+            .filter(|&j| c.members[j].child.as_ref().map(|x| x.1) == Some(Bin::Old))
+            .count();
+        if old_left == 1 {
+            let probes = create_on_every_partition(&c, id, CONTAINER_OUTPUTS_PROCESS);
+            let answers = container_output_turns(&c, probes.len(), "in the mixed cluster");
+            assert!(
+                answers.iter().all(serde_json::Value::is_null),
+                "a container applied its output mapping while an old member is present: \
+                 {answers:?}\n{}",
+                tail(&c.all_logs())
+            );
+            assert_no_version_22_entry(&c, "mixed cluster");
+            assert_eq!(
+                c.latch_refusals(),
+                0,
+                "latch recorded while an old member is present\n{}",
+                tail(&c.all_logs())
+            );
+        }
+        c.assert_no_divergence(&format!("after upgrading node {id}"));
+    }
+
+    // ---- Phase 2: fully upgraded. Once the leaders see every member
+    // advertise the capability they mark entries, and a completing container
+    // applies its output mapping. Retried: the first rounds may still be
+    // proposed before the leaders refresh the peers' capabilities.
+    let mut applied = false;
+    for round in 0..10 {
+        let probes = create_on_every_partition(&c, round % NODES, CONTAINER_OUTPUTS_PROCESS);
+        let answers = container_output_turns(&c, probes.len(), "after the upgrade");
+        if answers.iter().all(|a| a == "the answer") {
+            applied = true;
+            break;
+        }
+    }
+    assert!(
+        applied,
+        "a fully upgraded cluster never applied the container's output mapping on every \
+         partition\n{}",
+        tail(&c.all_logs())
+    );
+    drive_until_covered(
+        &mut c,
+        &mut keys,
+        "the post-upgrade workload",
+        |d, p, applied| {
+            raft_items(d, p)
+                .iter()
+                .any(|i| i.stamped && i.index <= applied)
+        },
+    );
+    c.assert_no_divergence("after the container completions");
+
+    // ---- Phase 3: snapshot recovery of every member.
+    for id in 0..NODES {
+        let checkpoint = force_journal_snapshot(&c, id);
+        let applied_at_checkpoint = raft_status(&c, id).expect("node answers /debug/raft");
+        grow_tail_past_checkpoint(&c, id, &checkpoint, &applied_at_checkpoint, &mut keys);
+        let before = log_heads(&c);
+        kill_and_await_reelection(&mut c, id);
+        c.start(id, Bin::New);
+        wait_ready(&c, id);
+        assert_recovered_from_checkpoint(&c, id, &checkpoint);
+        keys.extend(create_instances(&c, (id + 1) % NODES, PARTITIONS as usize));
+        assert_restarted_matches_prefix(&c, id);
+        assert_fresh_digest_claims(&c, &before, id, &mut keys);
+        assert_visible_everywhere(&mut c, &keys);
+        c.assert_no_divergence(&format!("after snapshot recovery of node {id}"));
+    }
+    // Completion probes stay out of `keys`: `assert_visible_everywhere`
+    // requires every listed instance to be ACTIVE.
+    let probes = create_on_every_partition(&c, 0, CONTAINER_OUTPUTS_PROCESS);
+    let answers = container_output_turns(&c, probes.len(), "after snapshot recovery");
+    assert!(
+        answers.iter().all(|a| a == "the answer"),
+        "a recovered cluster dropped the container's output mapping: {answers:?}"
+    );
+
+    // ---- Phase 4: rollback refusal.
+    c.kill(2);
+    c.start(2, Bin::Old);
+    await_rollback_refusal(&mut c, 2, "post-upgrade ad-hoc output data");
+    assert_latch_ordering(&c, &barrier);
+    std::fs::remove_dir_all(&c.members[2].data).unwrap();
+    let before = c.latch_refusals();
+    c.start(2, Bin::Old);
+    wait_for(
+        "the upgraded members to refuse an old replacement member",
+        Duration::from_secs(60),
+        || c.latch_refusals() > before,
+        &c,
+    );
+    keys.extend(create_instances(&c, 0, 2));
+    c.kill(2);
+    c.assert_no_divergence("after the rollback attempts");
+}
+
 /// The capability of cluster version 20 (#3698, #4063): staged scope-teardown
 /// announcements. The propose batcher marks every entry of a batch
 /// (`scope_teardown_stages`) once every member advertises it, so the generic
@@ -4111,7 +4469,7 @@ fn signal_output_staging_survives_a_real_rolling_upgrade() {
             let after = barrier[p as usize];
             raft_items(d, p)
                 .iter()
-                .any(|i| i.stamped && i.index <= applied && i.payload.contains(VERSION_21_STAMP))
+                .any(|i| i.stamped && i.index <= applied && i.payload.contains(STAGING_MARK))
                 && raft_batches(d, p)
                     .iter()
                     .any(|(i, b)| *i > after && *i <= applied && !b["digest"].is_null())
