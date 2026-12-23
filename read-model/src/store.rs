@@ -4484,6 +4484,7 @@ pub struct EventWaitRow {
 /// correlation key from the open subscription row before it is dropped). Feeds
 /// the `searchCorrelatedMessageSubscriptions` API. Unlike open subscriptions,
 /// these rows are retained after the subscription settles.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CorrelatedMessageSubscriptionRow {
     pub message_key: Key,
     pub subscription_key: Key,
