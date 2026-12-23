@@ -704,6 +704,12 @@ fn walk_with_change(store: &ReadStore, spec: &QuerySpec, between: impl FnOnce())
 /// other instance is still returned exactly once, and the toggled one at
 /// most twice (keyset pagination follows the row to its new position — it
 /// is never duplicated by, nor hides, its neighbours).
+///
+/// Scope: this pins the read-model keyset walk, whose cursor carries the
+/// boundary row's sort value as read. The REST cursor is key-only and the
+/// handler re-reads the boundary row's current sort value, so a toggle of
+/// the boundary row itself is not covered by this guarantee at the REST
+/// layer (#4235).
 fn incident_toggled_between_pages_never_repeats_or_skips_other_rows() {
     let rows = instances();
     let mut orders = vec![None];
