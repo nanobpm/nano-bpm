@@ -1216,11 +1216,34 @@ pub fn settled_correlations_in_order(
 /// The latest (last projected, highest `rowid`) instance-scoped correlation
 /// of `subscription_key` matching `predicates` on this shard, by an index
 /// seek: the row the settled-history derivation keeps for the subscription.
+/// One key of [`latest_settled_correlations`].
 pub fn latest_settled_correlation(
     conn: &Connection,
     predicates: &[Predicate],
     subscription_key: u64,
 ) -> Result<Option<CorrelatedMessageSubscriptionRow>, ReadModelError> {
+    Ok(
+        latest_settled_correlations(conn, predicates, &[subscription_key])?
+            .into_iter()
+            .next(),
+    )
+}
+
+/// The latest (last projected, highest `rowid`) instance-scoped correlation
+/// matching `predicates` of each of `subscription_keys` on this shard, in one
+/// statement (#4142 review: one query per chunk, not per subscription). A key
+/// with no matching correlation yields no row; the rows come in no
+/// particular order. Fails with [`TOO_MANY_VALUES`] when the predicates and
+/// keys bind more than [`MAX_CANDIDATE_PARAMS`] parameters: callers bound
+/// their key batches.
+pub fn latest_settled_correlations(
+    conn: &Connection,
+    predicates: &[Predicate],
+    subscription_keys: &[u64],
+) -> Result<Vec<CorrelatedMessageSubscriptionRow>, ReadModelError> {
+    if subscription_keys.is_empty() {
+        return Ok(Vec::new());
+    }
     let where_ = crate::query::predicate_clauses(&CORRELATED_MESSAGE_SUBSCRIPTIONS, predicates)?;
     if let Some(p) = where_.residual.first() {
         return Err(ReadModelError::InvalidValue {
@@ -1230,9 +1253,12 @@ pub fn latest_settled_correlation(
     }
     let mut clauses = where_.clauses;
     clauses.push(INSTANCE_SCOPED.to_owned());
-    clauses.push("subscription_key = ?".to_owned());
+    clauses.push(format!(
+        "subscription_key IN ({})",
+        vec!["?"; subscription_keys.len()].join(", ")
+    ));
     let mut params = where_.params;
-    params.push(Value::Int(subscription_key as i64));
+    params.extend(subscription_keys.iter().map(|k| Value::Int(*k as i64)));
     if params.len() > MAX_CANDIDATE_PARAMS {
         return Err(ReadModelError::InvalidValue {
             field: "subscriptionKey".to_owned(),
@@ -1240,15 +1266,15 @@ pub fn latest_settled_correlation(
         });
     }
     let mut stmt = conn.prepare_cached(&format!(
-        "SELECT {CORRELATED_MESSAGE_SUBSCRIPTION_COLS} FROM {HIST} WHERE {} \
-         ORDER BY rowid DESC LIMIT 1",
+        "SELECT {CORRELATED_MESSAGE_SUBSCRIPTION_COLS} FROM {HIST} WHERE rowid IN \
+         (SELECT MAX(rowid) FROM {HIST} WHERE {} GROUP BY subscription_key)",
         clauses.join(" AND ")
     ))?;
-    let mut rows = stmt.query_map(
+    let rows = stmt.query_map(
         rusqlite::params_from_iter(params.iter()),
         map_correlated_message_subscription,
     )?;
-    Ok(rows.next().transpose()?)
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
 /// The open subscription `subscription_key` on this shard, by primary key

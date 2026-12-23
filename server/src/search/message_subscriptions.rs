@@ -1683,6 +1683,11 @@ enum SubSource {
     Settled,
 }
 
+/// Subscription keys per batched latest-correlation read of a settled chunk
+/// (#4142 review), kept under the statement's parameter limit together with
+/// the pushed predicates' own values.
+const SETTLED_KEY_BATCH: usize = 500;
+
 /// One ordered walk over one source of one shard.
 struct SubWalk<'a> {
     filter: Option<&'a models::MessageSubscriptionFilter>,
@@ -1793,18 +1798,24 @@ impl ServerImpl {
                     }
                 }
                 let open = open_subscription_keys(&self.store, &keys)?;
-                let mut latest = Vec::with_capacity(keys.len());
-                for key in keys {
-                    if open.contains(&key) {
-                        continue;
-                    }
-                    let row = shard
+                keys.retain(|k| !open.contains(k));
+                // One latest-correlation read per bounded key batch (the
+                // predicates' own parameters share the statement's limit),
+                // then restored to walk order.
+                let bound: usize = walk.predicates.iter().map(|p| p.values.len()).sum();
+                let batch = SETTLED_KEY_BATCH
+                    .min(layer::MAX_CANDIDATE_PARAMS.saturating_sub(bound))
+                    .max(1);
+                let mut by_key = std::collections::HashMap::with_capacity(keys.len());
+                for part in keys.chunks(batch) {
+                    let got = shard
                         .with_read_conn(|c| {
-                            layer::latest_settled_correlation(c, walk.predicates, key)
+                            layer::latest_settled_correlations(c, walk.predicates, part)
                         })
                         .map_err(narrow)?;
-                    latest.extend(row);
+                    by_key.extend(got.into_iter().map(|r| (r.subscription_key, r)));
                 }
+                let latest: Vec<_> = keys.iter().filter_map(|k| by_key.remove(k)).collect();
                 Ok(SubChunk {
                     read: returned,
                     kept_rows: rows.len(),
@@ -1821,13 +1832,18 @@ impl ServerImpl {
     /// (at least `keep`). Reads at most `walk.budget` rows plus one probe;
     /// running out before `keep` matches is the caller's 400 (narrow the
     /// filter), after it only bounds the count.
+    ///
+    /// `seen` carries the open subscriptions this search already counted
+    /// across its walks: an open walk records every match it counts, and a
+    /// settled walk skips them, so a subscription correlated between the two
+    /// reads is never returned or counted twice (#4142 review).
     fn walk_subscriptions(
         &self,
         shard: &ReadStore,
         walk: &SubWalk<'_>,
         from: Option<layer::SubscriptionPos>,
-        keep: usize,
-        count_upto: usize,
+        (keep, count_upto): (usize, usize),
+        seen: &mut std::collections::HashSet<u64>,
     ) -> Result<WalkOut<MsgSubEntry>, NarrowFilter> {
         let mut pos = from;
         let mut out = WalkOut {
@@ -1851,6 +1867,16 @@ impl ServerImpl {
             for e in got.entries {
                 if !msg_sub_matches(walk.filter, &e) {
                     continue;
+                }
+                match walk.source {
+                    SubSource::Open => {
+                        seen.insert(e.subscription_key);
+                    }
+                    SubSource::Settled => {
+                        if seen.contains(&e.subscription_key) {
+                            continue;
+                        }
+                    }
                 }
                 out.counted += 1;
                 if out.kept.len() < keep {
@@ -2016,6 +2042,7 @@ impl ServerImpl {
         let mut found = Vec::new();
         let mut total = starts.len();
         let mut capped = false;
+        let mut seen = std::collections::HashSet::new();
         for &(source, predicates) in &sources {
             for shard in &shards {
                 let Some(from) = &from else {
@@ -2038,8 +2065,8 @@ impl ServerImpl {
                         budget,
                     },
                     from.clone(),
-                    keep,
-                    count_upto,
+                    (keep, count_upto),
+                    &mut seen,
                 )?;
                 if counts {
                     total = total.saturating_add(out.counted);
@@ -2049,6 +2076,7 @@ impl ServerImpl {
             }
         }
         if !counts {
+            let mut seen = std::collections::HashSet::new();
             for &(source, predicates) in &sources {
                 for shard in &shards {
                     let out = self.walk_subscriptions(
@@ -2063,8 +2091,8 @@ impl ServerImpl {
                             budget,
                         },
                         None,
-                        0,
-                        budget.saturating_add(1),
+                        (0, budget.saturating_add(1)),
+                        &mut seen,
                     )?;
                     total = total.saturating_add(out.counted);
                     capped |= out.budget_stopped;
@@ -2712,6 +2740,115 @@ mod tests {
                 Ok(())
             })
             .expect("seed");
+    }
+
+    /// #4142 review: a subscription an open walk already counted is skipped
+    /// by the settled walk of the same search, so one correlated between the
+    /// two reads (open row seen, then a settled row) is never paged or
+    /// counted twice. Simulated by handing the settled walk the keys a prior
+    /// open walk recorded, including ones that have only settled rows now.
+    #[tokio::test]
+    async fn settled_walk_skips_subscriptions_the_open_walk_counted() {
+        let server = ServerImpl::default();
+        seed_subscriptions(&server, 30, 90);
+        let pushed = Pushed::open(None);
+        let shards = server.store.shards();
+        let (_, shard) = shards.first().expect("a shard");
+        let walk = |source, predicates: &[Predicate], seen: &mut std::collections::HashSet<u64>| {
+            server
+                .walk_subscriptions(
+                    shard,
+                    &SubWalk {
+                        filter: None,
+                        source,
+                        predicates,
+                        order: layer::SubscriptionOrder::SubscriptionKey,
+                        descending: false,
+                        backwards: false,
+                        budget: CANDIDATE_BUDGET,
+                    },
+                    None,
+                    (usize::MAX, usize::MAX),
+                    seen,
+                )
+                .unwrap_or_else(|_| panic!("walk"))
+        };
+        let open_preds = pushed
+            .predicates("messageSubscriptionKey", false)
+            .expect("open predicates");
+        let settled_preds = pushed
+            .predicates("subscriptionKey", false)
+            .expect("settled predicates");
+        let mut seen = std::collections::HashSet::new();
+        let open = walk(SubSource::Open, &open_preds, &mut seen);
+        assert!(open.counted > 0);
+        assert_eq!(
+            seen.len(),
+            open.counted,
+            "the open walk records what it counts"
+        );
+        let all_settled = walk(SubSource::Settled, &settled_preds, &mut Default::default());
+        let raced: Vec<u64> = all_settled
+            .kept
+            .iter()
+            .take(3)
+            .map(|e| e.subscription_key)
+            .collect();
+        assert_eq!(raced.len(), 3);
+        // The raced subscriptions were open when the open walk read them.
+        seen.extend(raced.iter().copied());
+        let settled = walk(SubSource::Settled, &settled_preds, &mut seen);
+        assert_eq!(settled.counted, all_settled.counted - 3);
+        assert!(
+            settled
+                .kept
+                .iter()
+                .all(|e| !raced.contains(&e.subscription_key))
+        );
+    }
+
+    /// #4142 review: the batched latest-correlation read returns, per key,
+    /// exactly the row the single-key seek returns, across batches with keys
+    /// that have no matching correlation.
+    #[tokio::test]
+    async fn batched_latest_correlations_equal_the_per_key_seek() {
+        let server = ServerImpl::default();
+        seed_subscriptions(&server, 30, 900);
+        let shards = server.store.shards();
+        let (_, shard) = shards.first().expect("a shard");
+        let filter: models::MessageSubscriptionFilter =
+            serde_json::from_value(serde_json::json!({ "messageName": "msg1" })).unwrap();
+        for f in [None, Some(&filter)] {
+            let preds = Pushed::open(f)
+                .predicates("subscriptionKey", false)
+                .expect("settled predicates");
+            let keys: Vec<u64> = shard
+                .with_read_conn(|c| {
+                    let mut st = c.prepare(
+                        "SELECT DISTINCT subscription_key FROM correlated_message_subscriptions",
+                    )?;
+                    let rows = st.query_map([], |r| r.get::<_, i64>(0))?;
+                    rows.map(|r| r.map(|k| k as u64))
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(Into::into)
+                })
+                .expect("keys");
+            let mut keys = keys;
+            keys.push(42); // no correlation at all
+            let batched: std::collections::HashMap<u64, (u64, u64)> = shard
+                .with_read_conn(|c| layer::latest_settled_correlations(c, &preds, &keys))
+                .expect("batched")
+                .into_iter()
+                .map(|r| (r.subscription_key, (r.message_key, r.subscription_key)))
+                .collect();
+            for k in &keys {
+                let one = shard
+                    .with_read_conn(|c| layer::latest_settled_correlation(c, &preds, *k))
+                    .expect("single")
+                    .map(|r| (r.message_key, r.subscription_key));
+                assert_eq!(batched.get(k).copied(), one, "{k}");
+            }
+        }
     }
 
     fn sub_keys(p: &MsgSubPage) -> Vec<u64> {
