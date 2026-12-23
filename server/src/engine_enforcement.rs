@@ -102,6 +102,35 @@ pub fn all_enforce(policies: &[Option<bool>]) -> bool {
     !policies.is_empty() && policies.iter().all(|p| *p == Some(true))
 }
 
+/// Whether every partition of the cluster enforces, read on this node:
+/// `cluster` holds one entry per partition `0..partition_count`, `None` when
+/// this node could not read it (no local replica, or no answer). Any unknown
+/// partition, or an empty cluster, means not in force (#3519, fail closed).
+pub fn all_partitions_enforce(cluster: &[Option<bool>]) -> bool {
+    all_enforce(cluster)
+}
+
+/// The ONE decision, shared by REST and Falcon (#3519), of whether the gateway
+/// may leave a client command's authorization to the engine instead of
+/// checking its `[security.authorizations]` grants:
+///
+/// - `engine_checked`: the request is a command the engine authorizes
+///   (`security_mapping::rest_engine_checked` / `falcon_engine_checked`);
+/// - `has_engine_caller`: the command carries caller claims, which the engine
+///   checks (a claim-less command is engine work and is never checked);
+/// - `commands_effective`: enforcement is in force on every partition
+///   ([`Status::commands_effective`]), not merely requested.
+///
+/// Any of them false keeps the gateway check, so there is no moment where
+/// neither layer checks.
+pub fn engine_decides_command(
+    engine_checked: bool,
+    has_engine_caller: bool,
+    commands_effective: bool,
+) -> bool {
+    engine_checked && has_engine_caller && commands_effective
+}
+
 /// The entry [`all_enforce`] gets for a partition with no engine actor on
 /// this node: `Some(None)` (unknown, so not in force) when this node is
 /// configured to host it — its actor is still being registered — and `None`
@@ -118,6 +147,12 @@ pub struct Status {
     requested: AtomicU8,
     strict: AtomicBool,
     effective: AtomicBool,
+    /// Whether enforcement is in force on EVERY partition of the cluster, each
+    /// read from this node's own applied replica (#3519). Only then may the
+    /// gateway leave a command's authorization to the engine: a command can be
+    /// forwarded to any partition, so a partition this node cannot read is
+    /// unknown and keeps the gateway check.
+    commands_effective: AtomicBool,
 }
 
 impl Status {
@@ -157,6 +192,21 @@ impl Status {
             self.effective.store(true, Ordering::Release);
         }
         self.effective()
+    }
+
+    /// Whether enforcement is in force on every partition of the cluster, as
+    /// last observed by this node (see [`all_partitions_enforce`]).
+    pub fn commands_effective(&self) -> bool {
+        self.commands_effective.load(Ordering::Acquire)
+    }
+
+    /// Latches `commands_effective` on when `now` is true; returns the
+    /// latched value. The policy only rolls forward, so it never unlatches.
+    pub fn observe_commands(&self, now: bool) -> bool {
+        if now {
+            self.commands_effective.store(true, Ordering::Release);
+        }
+        self.commands_effective()
     }
 
     /// [`admits`] against this status.
@@ -369,6 +419,29 @@ mod tests {
         assert!(text.contains("nanobpm_engine_enforcement_requested 1\n"));
         assert!(text.contains("nanobpm_engine_enforcement_effective 1\n"));
         assert!(text.contains("nanobpm_engine_enforcement_strict 1\n"));
+    }
+
+    /// #3519: the gateway leaves a command to the engine only when all three
+    /// hold; every other combination keeps the gateway check.
+    #[test]
+    fn engine_decides_only_when_checked_claimed_and_effective() {
+        for checked in [false, true] {
+            for caller in [false, true] {
+                for effective in [false, true] {
+                    assert_eq!(
+                        engine_decides_command(checked, caller, effective),
+                        checked && caller && effective
+                    );
+                }
+            }
+        }
+        assert!(!all_partitions_enforce(&[]));
+        assert!(!all_partitions_enforce(&[Some(true), None]));
+        assert!(all_partitions_enforce(&[Some(true), Some(true)]));
+        let status = Status::default();
+        assert!(!status.commands_effective());
+        assert!(status.observe_commands(true));
+        assert!(status.observe_commands(false), "latched");
     }
 
     #[test]

@@ -22564,10 +22564,14 @@ impl ServerImpl {
     /// latched value. A partition that does not answer, or that this node is
     /// configured to host but has not registered yet, counts as not in force.
     pub(crate) async fn refresh_engine_enforcement_effective(&self) -> bool {
-        if self.engine_enforcement.effective() {
+        if self.engine_enforcement.effective() && self.engine_enforcement.commands_effective() {
             return true;
         }
         let mut policies = Vec::new();
+        // #3519: every partition of the cluster, `None` where this node has no
+        // replica to read; only all `Some(true)` lets the gateway leave
+        // commands to the engine.
+        let mut cluster = Vec::new();
         // Without Raft, `spawn_raft_bootstrap` builds no follower actors, so
         // only partitions that already have an actor are expected; with Raft a
         // hosted replica whose actor has not registered yet is still pending.
@@ -22585,6 +22589,7 @@ impl ServerImpl {
                 {
                     policies.push(missing);
                 }
+                cluster.push(None);
                 continue;
             };
             let on = tokio::time::timeout(
@@ -22602,25 +22607,37 @@ impl ServerImpl {
             .ok()
             .flatten();
             policies.push(on);
+            cluster.push(on);
         }
+        self.engine_enforcement
+            .observe_commands(engine_enforcement::all_partitions_enforce(&cluster));
         self.engine_enforcement
             .observe(engine_enforcement::all_enforce(&policies))
     }
 
-    /// Strict mode (#4092): re-checks every second until enforcement is in
-    /// force on every hosted partition, so held client writes resume.
+    /// Re-checks until enforcement is in force on every hosted partition
+    /// (strict mode, #4092: held client writes resume) and then on every
+    /// partition of the cluster (#3519: the gateway leaves engine-checked
+    /// commands to the engine).
     fn spawn_engine_enforcement_watch(&self) {
         let server = self.clone();
         tokio::spawn(async move {
+            let mut announced = false;
             loop {
-                if server.refresh_engine_enforcement_effective().await {
+                let node = server.refresh_engine_enforcement_effective().await;
+                if node && !announced {
+                    announced = true;
+                    tracing::info!("engine authorization enforcement in force on this node");
+                }
+                if node && server.engine_enforcement.commands_effective() {
                     tracing::info!(
-                        "engine authorization enforcement in force on this node; \
-                         strict mode admits client writes"
+                        "engine authorization enforcement in force on every partition; \
+                         the gateway leaves engine-checked commands to the engine"
                     );
                     return;
                 }
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                let pause = if node { 5 } else { 1 };
+                tokio::time::sleep(std::time::Duration::from_secs(pause)).await;
             }
         });
     }
@@ -43757,8 +43774,11 @@ async fn main() {
                     "engine authorization enforcement strict mode: client writes are \
                      refused until the policy is in force on this node"
                 );
-                server.spawn_engine_enforcement_watch();
             }
+            // #3519: always watch, strict or not and whichever node set the
+            // policy: the gateway keeps its command checks until this watch
+            // sees enforcement in force on every partition.
+            server.spawn_engine_enforcement_watch();
         }
         Err(e) => {
             // A malformed opt-in is a configuration error: refuse to start
@@ -44183,6 +44203,7 @@ async fn main() {
     let listen_ip = listen_ip_or_exit();
     let console_login = {
         let gate = build_security_gate_or_exit(&security_config, listen_ip);
+        gate.attach_engine_enforcement(std::sync::Arc::clone(&engine_enforcement_status));
         crate::security_gate::install(gate.clone());
         // Console login (#2706): the sign-in routes (exempt in the gate) and,
         // outermost, the signed-out-browser redirect to the login page.
@@ -47114,6 +47135,9 @@ mod message_correlation_authz_tests;
 #[cfg(test)]
 #[path = "rest_parity_3206_tests.rs"]
 mod rest_parity_3206_tests;
+#[cfg(test)]
+#[path = "security_parity.rs"]
+mod security_parity;
 
 /// Upper bound on a call-hierarchy walk (#3206): a corrupt parent cycle
 /// cannot loop forever.
