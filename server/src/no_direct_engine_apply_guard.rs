@@ -261,7 +261,10 @@ pub(super) fn offending_sites(
 fn no_direct_engine_apply_in_durable_mutation_handlers() {
     let offenders = {
         let mut offenders = offending_sites(include_str!("main.rs"), is_direct_apply_call, ALLOWED);
-        for (_, src) in crate::search::FAMILY_SOURCES {
+        for (_, src) in crate::search::FAMILY_SOURCES
+            .iter()
+            .chain(crate::rest::AREA_SOURCES)
+        {
             offenders.extend(offending_sites(src, is_direct_apply_call, ALLOWED));
         }
         offenders
