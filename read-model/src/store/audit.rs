@@ -814,6 +814,31 @@ impl ReadStore {
             .next()
     }
 
+    /// The audit entries of `keys` (shard-local), in no particular order; a
+    /// key without an entry is skipped. The query layer's fetch phase
+    /// (#4138): only the page's rows are read.
+    pub fn audit_logs_by_keys(&self, keys: &[u64]) -> Vec<AuditLogRow> {
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::with_capacity(keys.len());
+        // Chunked under SQLite's bound-parameter limit.
+        for chunk in keys.chunks(500) {
+            let marks = vec!["?"; chunk.len()].join(", ");
+            let sql = format!("SELECT {AUDIT_COLS} FROM audit_logs WHERE key IN ({marks})");
+            let mut stmt = conn.prepare(&sql).or_corrupt("prepare audit_logs");
+            let rows = stmt
+                .query_map(
+                    rusqlite::params_from_iter(chunk.iter().map(|k| *k as i64)),
+                    map_audit,
+                )
+                .or_corrupt("query audit_logs");
+            out.extend(rows.map(|r| r.or_corrupt("decode row")));
+        }
+        out
+    }
+
     fn query_audit(&self, filter: &str, arg: Option<i64>) -> Vec<AuditLogRow> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let sql = format!("SELECT {AUDIT_COLS} FROM audit_logs {filter}");
