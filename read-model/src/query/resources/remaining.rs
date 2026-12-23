@@ -877,20 +877,24 @@ mod tests {
 
     /// Every declared `qx_incidents_*` index exists on `s`.
     fn assert_indexes_present(s: &ReadStore, when: &str) {
-        let present: Vec<String> = s
+        // Every declared query-layer index, checked against its own table, so
+        // an index on another table (e.g. `user_tasks`) is not reported missing.
+        let present: Vec<(String, String)> = s
             .with_read_conn(|c| {
-                let mut st = c.prepare(
-                    "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'incidents'",
-                )?;
-                let rows = st.query_map([], |r| r.get(0))?;
+                let mut st =
+                    c.prepare("SELECT name, tbl_name FROM sqlite_master WHERE type = 'index'")?;
+                let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
                 Ok(rows.collect::<Result<_, _>>()?)
             })
             .unwrap();
         for decl in INDEXES {
             assert!(
-                present.iter().any(|n| n == decl.name),
-                "{when}: index {} missing; present: {present:?}",
-                decl.name
+                present
+                    .iter()
+                    .any(|(n, t)| n == decl.name && t == decl.table),
+                "{when}: index {} on {} missing; present: {present:?}",
+                decl.name,
+                decl.table
             );
         }
     }
