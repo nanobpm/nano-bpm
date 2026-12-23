@@ -526,7 +526,7 @@ mod tests {
     use super::*;
     use crate::ReadStore;
     use crate::query::testing::{explain_spec, plan_scans, plan_seeks_eq, plan_uses_index};
-    use crate::query::{Predicate, QuerySpec, Sort, Value};
+    use crate::query::{Cursor, PageDirection, Predicate, QuerySpec, Sort, Value};
 
     fn raised(key: u64, instance: u64, eik: u64, at: u64) -> Event {
         Event::IncidentRaised {
@@ -644,25 +644,23 @@ mod tests {
         }
     }
 
-    /// Every scope filter (none, `processInstanceKey`, `elementInstanceKey`)
-    /// crossed with every `state` filter (none, active) and every sort the
-    /// layer accepts (none, or each sortable field in both directions) reads
-    /// in index order: no full scan and no temporary sort (#3884).
+    /// Every scope filter (none, `processInstanceKey`, `elementInstanceKey`,
+    /// both) crossed with every `state` filter (none, active) and every sort
+    /// the layer accepts (none, or each sortable field in both directions)
+    /// reads in index order, on the first page and on a `searchAfter` /
+    /// `searchBefore` page whose cursor ties on the sort value: no full scan,
+    /// no temporary sort, and an equality seek on every supplied filter
+    /// column, so a sparse match never walks an ordering index (#3884).
     #[test]
     fn every_filter_and_sort_combination_reads_in_index_order() {
         let s = store();
-        let scopes: Vec<Option<Predicate>> = vec![
-            None,
-            Some(Predicate::new(
-                "processInstanceKey",
-                Op::Eq,
-                vec![Value::Int(101)],
-            )),
-            Some(Predicate::new(
-                "elementInstanceKey",
-                Op::Eq,
-                vec![Value::Int(1003)],
-            )),
+        let instance = || Predicate::new("processInstanceKey", Op::Eq, vec![Value::Int(101)]);
+        let element = || Predicate::new("elementInstanceKey", Op::Eq, vec![Value::Int(1003)]);
+        let scopes: Vec<Vec<Predicate>> = vec![
+            vec![],
+            vec![instance()],
+            vec![element()],
+            vec![instance(), element()],
         ];
         let states: Vec<Option<Predicate>> = vec![
             None,
@@ -687,44 +685,85 @@ mod tests {
                 for sort in &sorts {
                     let predicates: Vec<Predicate> =
                         scope.iter().chain(state.iter()).cloned().collect();
-                    let spec = QuerySpec {
-                        predicates,
-                        sort: sort.clone(),
-                        limit: 10,
-                        ..QuerySpec::default()
-                    };
-                    let plan = s
-                        .with_read_conn(|c| explain_spec(c, &INCIDENTS, &spec))
-                        .unwrap();
-                    // With a scope and a state filter, the lookup must seek
-                    // on both: an index that seeks on the scope alone and
-                    // filters `state` row by row walks the instance's whole
-                    // resolved history before filling an ACTIVE page.
-                    let seeks_both = match (scope, state) {
-                        (Some(p), Some(_)) => {
-                            let col = if p.field == "processInstanceKey" {
-                                "instance_key"
-                            } else {
-                                "element_instance_key"
-                            };
-                            plan_seeks_eq(&plan, col, false) && plan_seeks_eq(&plan, "state", false)
+                    // Each predicate must be an equality seek. With both scope
+                    // keys, a seek on either one bounds the lookup by that
+                    // scope (the same bound a single-scope request has).
+                    let mut required: Vec<Vec<&str>> = Vec::new();
+                    if !scope.is_empty() {
+                        required.push(
+                            scope
+                                .iter()
+                                .map(|p| INCIDENTS.field(&p.field).unwrap().column)
+                                .collect(),
+                        );
+                    }
+                    if state.is_some() {
+                        required.push(vec!["state"]);
+                    }
+                    // A cursor tying on the sort value (or on the key when
+                    // unsorted), with a positive and a negative sort value.
+                    let mut cursors: Vec<Option<(Cursor, PageDirection)>> = vec![None];
+                    for v in [7i64, -7] {
+                        for dir in [PageDirection::After, PageDirection::Before] {
+                            cursors.push(Some((
+                                Cursor {
+                                    sort_value: Value::Int(v),
+                                    key: 5,
+                                },
+                                dir,
+                            )));
                         }
-                        _ => true,
-                    };
-                    if plan.iter().any(|l| l.contains("TEMP B-TREE"))
-                        || plan_scans(&plan, "incidents")
-                        || !seeks_both
-                    {
-                        failures.push(format!(
-                            "scope={:?} state={} sort={sort:?}: {plan:?}",
-                            scope.as_ref().map(|p| &p.field),
-                            state.is_some()
-                        ));
+                    }
+                    for cursor in &cursors {
+                        let spec = QuerySpec {
+                            predicates: predicates.clone(),
+                            sort: sort.clone(),
+                            cursor: cursor.as_ref().map(|(c, _)| c.clone()),
+                            direction: cursor.as_ref().map(|(_, d)| *d).unwrap_or_default(),
+                            limit: 10,
+                        };
+                        let plan = s
+                            .with_read_conn(|c| explain_spec(c, &INCIDENTS, &spec))
+                            .unwrap();
+                        let unseeked: Vec<&Vec<&str>> = required
+                            .iter()
+                            .filter(|any_of| !plan_seeks_each_arm(&plan, any_of))
+                            .collect();
+                        // A first page must also read in index order; a
+                        // cursor page merges its arms (each bounded by the
+                        // page) in an outer sort.
+                        let temp_sort =
+                            cursor.is_none() && plan.iter().any(|l| l.contains("TEMP B-TREE"));
+                        if temp_sort || plan_scans(&plan, "incidents") || !unseeked.is_empty() {
+                            failures.push(format!(
+                                "scope={:?} state={} sort={sort:?} cursor={cursor:?} unseeked={unseeked:?}: {plan:?}",
+                                scope.iter().map(|p| &p.field).collect::<Vec<_>>(),
+                                state.is_some()
+                            ));
+                        }
                     }
                 }
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// Whether every `SEARCH incidents` line of `plan` (one per cursor arm)
+    /// seeks `column = ?` for one of `any_of`: a cursor arm that drops the
+    /// seek walks the scope's history even when another arm seeks. A
+    /// primary-key point lookup (`rowid=?`, a key-sort tie arm) reads at
+    /// most one row and needs no filter seek.
+    fn plan_seeks_each_arm(plan: &[String], any_of: &[&str]) -> bool {
+        let arms: Vec<&String> = plan
+            .iter()
+            .filter(|l| l.trim_start().starts_with("SEARCH incidents"))
+            .collect();
+        !arms.is_empty()
+            && arms.iter().all(|l| {
+                let line = std::slice::from_ref(*l);
+                plan_seeks_eq(line, "rowid", false)
+                    || any_of.iter().any(|col| plan_seeks_eq(line, col, false))
+            })
     }
 
     /// A store written by a build without the #3884 scope-sort indexes gains
