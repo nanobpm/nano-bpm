@@ -14,7 +14,7 @@ use nanobpmn_read_model::query::testing::{
     differential_walk, explain_spec, plan_scans, plan_uses_index, spec_matches,
 };
 use nanobpmn_read_model::query::{
-    Op, PageDirection, Predicate, QuerySpec, ResourceDecl, Sort, Value,
+    Cursor, Op, PageDirection, Predicate, QuerySpec, ResourceDecl, Sort, Value,
 };
 
 #[derive(Clone, Debug)]
@@ -568,4 +568,98 @@ fn process_definition_filters_read_their_index() {
             assert!(!plan_scans(&plan, "process_definitions"), "{p:?}: {plan:?}");
         }
     }
+}
+
+/// Cursored pages (`searchAfter` / `searchBefore`) of every declared order
+/// seek the `qx_*` ordering index on a range of the sort key (or of the key
+/// tie-break), so a deep page costs work proportional to the page, not to the
+/// history before the cursor (#3922): no bare scan of the table, no indexed
+/// walk from the index start (`SCAN … USING INDEX`), and no temporary sort
+/// of an index range. A cursor compiles to disjoint seekable arms, each
+/// stopped by `LIMIT`; the only sort allowed is the outer merge of those
+/// bounded arms (at most `arms * (limit + 1)` rows).
+fn assert_every_cursored_order_seeks(
+    store: &ReadStore,
+    resource: &ResourceDecl,
+    table: &str,
+    sample: fn(&str) -> (Value, Value),
+    cursor_key: i64,
+) {
+    for sort in sorts(resource) {
+        let sort_value = match &sort {
+            Some(s) => sample(&s.field).0,
+            None => Value::Int(cursor_key),
+        };
+        for direction in [PageDirection::After, PageDirection::Before] {
+            let spec = QuerySpec {
+                sort: sort.clone(),
+                cursor: Some(Cursor {
+                    sort_value: sort_value.clone(),
+                    key: cursor_key,
+                }),
+                direction,
+                limit: 50,
+                ..QuerySpec::default()
+            };
+            let plan = store
+                .with_read_conn(|c| explain_spec(c, resource, &spec))
+                .unwrap();
+            let ctx = format!("{table} {sort:?} {direction:?}: {plan:?}");
+            let compound = plan.iter().any(|l| l.contains("COMPOUND QUERY"));
+            for (i, l) in plan.iter().enumerate() {
+                if l.contains("TEMP B-TREE") {
+                    assert!(
+                        compound
+                            && i + 1 == plan.len()
+                            && l.trim() == "USE TEMP B-TREE FOR ORDER BY",
+                        "only the outer merge of bounded arms may sort: {ctx}"
+                    );
+                }
+            }
+            let reads: Vec<&String> = plan
+                .iter()
+                .filter(|l| {
+                    let l = l.trim_start();
+                    l.starts_with(&format!("SCAN {table}"))
+                        || l.starts_with(&format!("SEARCH {table}"))
+                })
+                .collect();
+            assert!(!reads.is_empty(), "{ctx}");
+            let mut ranged = false;
+            for l in reads {
+                let l = l.trim_start();
+                ranged |= l.contains('>') || l.contains('<');
+                assert!(l.starts_with("SEARCH "), "{ctx}");
+                assert!(
+                    l.contains("USING INDEX qx_")
+                        || l.contains("USING COVERING INDEX qx_")
+                        || l.contains("USING INTEGER PRIMARY KEY"),
+                    "{ctx}"
+                );
+                // A seek, never an unconstrained index walk.
+                assert!(l.ends_with(')') && l.contains(" ("), "{ctx}");
+            }
+            assert!(ranged, "a range on the sort key or tie-break: {ctx}");
+        }
+    }
+}
+
+#[test]
+fn every_cursored_order_seeks_the_ordering_index() {
+    let store = instance_store(&instances());
+    assert_every_cursored_order_seeks(
+        &store,
+        &PROCESS_INSTANCES,
+        "process_instances",
+        inst_sample,
+        (1 << 40) + 7,
+    );
+    let store = definition_store(&definitions());
+    assert_every_cursored_order_seeks(
+        &store,
+        &PROCESS_DEFINITIONS,
+        "process_definitions",
+        def_sample,
+        2_251_799_813_685_249 + 15,
+    );
 }
