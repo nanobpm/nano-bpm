@@ -1227,3 +1227,52 @@ fn reopening_a_pre_3995_store_bounds_every_admitted_open_shape() {
     drop(store);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// The native ordered read of the open table (`open_subscriptions_in_order`)
+/// must follow an index for every filter column, in both signed halves and
+/// both directions: no temp B-tree sort before `LIMIT` (#4234 review).
+#[test]
+fn open_ordered_halves_follow_an_index_without_sorting() {
+    let store = ReadStore::open(None).unwrap();
+    store
+        .with_read_conn(|c| {
+            let filters: &[&[&str]] = &[
+                &[],
+                &["message_name = ?"],
+                &["correlation_key = ?"],
+                &["element_id = ?"],
+                &["message_name = ?", "correlation_key = ?"],
+                &["element_id = ?", "correlation_key = ?"],
+            ];
+            for filter in filters {
+                for negative in [true, false] {
+                    for ascending in [true, false] {
+                        let mut clauses: Vec<String> =
+                            filter.iter().map(|s| (*s).to_owned()).collect();
+                        clauses.extend(signed_half_clauses(OPEN, negative));
+                        let sql = subscription_range_sql(
+                            OPEN,
+                            MESSAGE_SUBSCRIPTION_COLS,
+                            &clauses,
+                            ascending,
+                            "",
+                        );
+                        let mut params: Vec<Value> =
+                            filter.iter().map(|_| Value::Text("x".into())).collect();
+                        params.push(Value::Int(10));
+                        let plan = crate::query::read::explain(c, &sql, &params)?;
+                        let text = format!("{plan:?}");
+                        assert!(
+                            !text.contains("TEMP B-TREE"),
+                            "{filter:?} negative={negative} asc={ascending} sorts: {plan:?}"
+                        );
+                        if !filter.is_empty() {
+                            assert!(!plan_scans(&plan, OPEN), "{filter:?} scans: {plan:?}");
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+}
