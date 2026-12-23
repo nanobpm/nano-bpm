@@ -1893,6 +1893,164 @@ mod tests {
         assert!(bounded.response.total_items >= 5);
     }
 
+    /// Seeds `n` correlation rows whose walk orders cross several
+    /// [`WALK_CHUNK`] boundaries: message keys repeat in groups of 10 and
+    /// instance keys in groups of 50, so sort ties straddle the chunk edge at
+    /// row 256. Every 37th row carries a `businessId` (a sparse match of a
+    /// residual filter, one no SQL predicate pushes).
+    fn seed_many_correlations(server: &ServerImpl, n: i64) {
+        let shards = server.store.shards();
+        let (_, shard) = shards.first().expect("a shard");
+        shard
+            .with_read_conn(|c| {
+                for inst in 0..=(n / 50) {
+                    c.execute(
+                        "INSERT INTO process_instances (key, process_id, \
+                         process_definition_id, process_definition_key, version, state, \
+                         start_date_ms, has_incident, tags) \
+                         VALUES (?1, 'p', 'p', '900', 1, 0, 0, 0, '[]')",
+                        nanobpmn_read_model::query::rusqlite::params![100 + inst],
+                    )?;
+                }
+                for i in 0..n {
+                    c.execute(
+                        "INSERT INTO correlated_message_subscriptions (message_key, \
+                         subscription_key, instance_key, element_instance_key, element_id, \
+                         message_name, correlation_key, correlation_time_ms, partition_id, \
+                         business_id) VALUES (?1, ?2, ?3, 500, 'el', 'msg', 'ck', 0, 1, ?4)",
+                        nanobpmn_read_model::query::rusqlite::params![
+                            5000 + i / 10,
+                            // Within a tie group, subscription keys run
+                            // against insertion order.
+                            100_000 - i,
+                            100 + i / 50,
+                            (i % 37 == 0).then_some("hit"),
+                        ],
+                    )?;
+                }
+                Ok(())
+            })
+            .expect("seed");
+    }
+
+    /// #4126 review (R9025): ~700 history rows cross the first chunk (256)
+    /// and the doubled one (512), with ties straddling the boundary and a
+    /// residual filter matching a sparse subset; every forward and backward
+    /// page, cursor and total equals the in-memory reference, and a budget
+    /// running out mid-chunk yields the 400 or `hasMoreTotalItems`.
+    #[tokio::test]
+    async fn walked_correlated_pages_cross_chunk_boundaries() {
+        const ROWS: i64 = 700;
+        let server = ServerImpl::default();
+        seed_many_correlations(&server, ROWS);
+        let hits = (0..ROWS).filter(|i| i % 37 == 0).count();
+        for filter in [None, Some(serde_json::json!({ "businessId": "hit" }))] {
+            let filter: Option<models::CorrelatedMessageSubscriptionFilter> =
+                filter.map(|f| serde_json::from_value(f).unwrap());
+            let pushed = Pushed::correlated(filter.as_ref());
+            let limit = if filter.is_some() { 3 } else { 40 };
+            for (field, descending) in [
+                (None, false),
+                (Some("processInstanceKey"), false),
+                (Some("processInstanceKey"), true),
+            ] {
+                let sort: Vec<query::SortKey> = field
+                    .map(|f| query::SortKey {
+                        field: f.to_string(),
+                        descending,
+                    })
+                    .into_iter()
+                    .collect();
+                let (order, desc) = correlated_walk_order(&sort).expect("walkable");
+                let both = |page: models::SearchQueryPageRequest| {
+                    let walked = server
+                        .correlated_page_walked(
+                            filter.as_ref(),
+                            &pushed,
+                            &sort,
+                            (order, desc),
+                            Some(&page),
+                            CANDIDATE_BUDGET,
+                        )
+                        .ok()
+                        .expect("walked page");
+                    let reference = server
+                        .correlated_page_in_memory(filter.as_ref(), &pushed, &sort, Some(&page))
+                        .ok()
+                        .expect("reference page");
+                    assert_eq!(
+                        page_keys(&walked),
+                        page_keys(&reference),
+                        "{field:?} {desc}"
+                    );
+                    assert_eq!(walked.response, reference.response, "{field:?} {desc}");
+                    walked
+                };
+                let mut after: Option<String> = None;
+                let mut seen = 0usize;
+                loop {
+                    let page = both(
+                        serde_json::from_value(
+                            serde_json::json!({ "limit": limit, "after": after }),
+                        )
+                        .unwrap(),
+                    );
+                    let expected = if filter.is_some() {
+                        hits
+                    } else {
+                        ROWS as usize
+                    };
+                    assert_eq!(page.response.total_items, expected as i64);
+                    seen += page.items.len();
+                    if let Some(start) = cursor(&page.response.start_cursor) {
+                        both(
+                            serde_json::from_value(
+                                serde_json::json!({ "limit": 2, "before": start }),
+                            )
+                            .unwrap(),
+                        );
+                    }
+                    match cursor(&page.response.end_cursor) {
+                        Some(end) if page.items.len() == limit => after = Some(end),
+                        _ => break,
+                    }
+                }
+                let expected = if filter.is_some() {
+                    hits
+                } else {
+                    ROWS as usize
+                };
+                assert_eq!(seen, expected, "{field:?} {desc}: every row paged once");
+            }
+        }
+        // A budget of 400 runs out inside the doubled chunk (rows 256..768).
+        let hit: models::CorrelatedMessageSubscriptionFilter =
+            serde_json::from_value(serde_json::json!({ "businessId": "hit" })).unwrap();
+        let pushed = Pushed::correlated(Some(&hit));
+        assert_eq!(pushed.value_count(), 0, "the filter stays residual");
+        let page = |limit: usize| {
+            let p: models::SearchQueryPageRequest =
+                serde_json::from_value(serde_json::json!({ "limit": limit })).unwrap();
+            server.correlated_page_walked(
+                Some(&hit),
+                &pushed,
+                &[],
+                (layer::CorrelationOrder::MessageKey, false),
+                Some(&p),
+                400,
+            )
+        };
+        let in_budget = (0..400).filter(|i| i % 37 == 0).count();
+        let bounded = page(3).ok().expect("page satisfied within the budget");
+        assert_eq!(bounded.items.len(), 3);
+        assert!(bounded.response.has_more_total_items);
+        assert_eq!(bounded.response.total_items, in_budget as i64);
+        assert!(matches!(
+            page(hits),
+            Err(CorrPageError::Narrow(NarrowFilter::Budget(400)))
+        ));
+    }
+
     /// Partition 4096+ keys are stored as negative `i64`s; `$eq` and `$in`
     /// must push their stored bits, never drop them (a dropped key would
     /// either match nothing or, with one key, push no predicate at all).
