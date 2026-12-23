@@ -130,6 +130,18 @@ pub(crate) fn record_adoption(
         leader,
     };
     match record.partitions.iter_mut().find(|e| e.partition == p) {
+        // An exact duplicate is already durable.
+        Some(e) if *e == entry => return Ok(()),
+        // Never regress (#4246 review): a stale or tie-losing announcement
+        // (e.g. one that beat boot recovery to an empty in-memory register)
+        // must not replace a newer durable adoption.
+        Some(e) if !crate::fence::wins(e.epoch, e.leader, epoch, leader) => {
+            return Err(std::io::Error::other(format!(
+                "partition {p}: refusing to replace the recorded adoption of node {}'s \
+                 lineage (epoch {}) with the older or tie-losing node {leader} (epoch {epoch})",
+                e.leader, e.epoch
+            )));
+        }
         Some(e) => *e = entry,
         None => {
             record.partitions.push(entry);
@@ -183,6 +195,21 @@ pub(crate) fn recover_at_boot(
             bad.partition
         ));
     }
+    // A committed local promotion (this node was followed, then promoted
+    // itself) supersedes an older adoption of the same partition: its
+    // lineage lives in the member directory, so it must never be discarded
+    // (#4246 review). Drop the superseded entries durably first.
+    let marker = crate::promoted_lineage::read_marker(root)?;
+    let record = reconcile_with_promotion(record, marker.as_ref(), me);
+    if record.partitions.is_empty() {
+        crate::promoted_lineage::remove_file_if_present(&record_path(root))
+            .and_then(|()| sync_dir(&raft_dir(root)))
+            .map_err(|e| format!("cannot retire the superseded adoption record: {e}"))?;
+        return Ok(None);
+    }
+    let bytes = serde_json::to_vec_pretty(&record).map_err(|e| e.to_string())?;
+    write_atomic(&record_path(root), &bytes)
+        .map_err(|e| format!("cannot rewrite the adoption record: {e}"))?;
     for e in &record.partitions {
         discard_voting_log(root, e.partition).map_err(|err| {
             format!(
@@ -192,6 +219,31 @@ pub(crate) fn recover_at_boot(
         })?;
     }
     Ok(Some(record))
+}
+
+/// Drops every adoption a committed local promotion of `me` supersedes:
+/// the marker's `(epoch, me)` wins over (or equals) the adopted value. Pure.
+pub(crate) fn reconcile_with_promotion(
+    mut record: AdoptionRecord,
+    marker: Option<&crate::promoted_lineage::PromotionMarker>,
+    me: u64,
+) -> AdoptionRecord {
+    let Some(marker) = marker else {
+        return record;
+    };
+    if marker.node != me {
+        return record;
+    }
+    record
+        .partitions
+        .retain(|e| match marker.epoch_of(e.partition) {
+            Some(epoch) => {
+                !((epoch, me) == (e.epoch, e.leader)
+                    || crate::fence::wins(e.epoch, e.leader, epoch, me))
+            }
+            None => true,
+        });
+    record
 }
 
 #[cfg(test)]
@@ -243,6 +295,48 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn a_regressing_adoption_is_refused_and_a_duplicate_is_idempotent() {
+        let root = tempfile::tempdir().expect("tempdir");
+        record_adoption(root.path(), 0, 0, 9, 3).expect("record");
+        // A stale announcement arriving before boot recovery.
+        assert!(record_adoption(root.path(), 0, 0, 8, 1).is_err());
+        // A tie-losing one (same epoch, higher node id).
+        assert!(record_adoption(root.path(), 0, 0, 9, 4).is_err());
+        record_adoption(root.path(), 0, 0, 9, 3).expect("duplicate");
+        let r = read_record(root.path()).expect("read").expect("record");
+        assert_eq!(r.of(0).map(|e| (e.epoch, e.leader)), Some((9, 3)));
+        record_adoption(root.path(), 0, 0, 9, 2).expect("tie-winning");
+    }
+
+    #[test]
+    fn a_later_local_promotion_supersedes_the_adoption_at_boot() {
+        use crate::promoted_lineage::{PromotedPartition, PromotionMarker, commit_marker};
+        let root = tempfile::tempdir().expect("tempdir");
+        // Follow observer 3's lineage, then get promoted at a newer epoch.
+        record_adoption(root.path(), 4, 0, 9, 3).expect("record");
+        let log = member_dir(root.path(), 0);
+        std::fs::create_dir_all(&log).expect("promoted lineage log");
+        commit_marker(
+            root.path(),
+            &PromotionMarker {
+                node: 4,
+                generation: 1,
+                partitions: vec![PromotedPartition {
+                    partition: 0,
+                    epoch: 10,
+                }],
+            },
+        )
+        .expect("marker");
+        assert_eq!(recover_at_boot(root.path(), 4, 1), Ok(None));
+        assert!(
+            log.exists(),
+            "the promoted lineage's log survives the restart"
+        );
+        assert!(!is_recorded(root.path(), 0));
     }
 
     #[test]
