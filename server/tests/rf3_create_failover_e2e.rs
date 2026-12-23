@@ -12,8 +12,8 @@
 //!    every partition.
 //! 2. **failover** — one member is stopped; once the survivors agree on new
 //!    leaders, creates through each survivor still land on every partition.
-//! 3. **restart** — the member comes back; leadership may stay with the
-//!    failover incumbents, and creates through EVERY member (including the
+//! 3. **restart** — the member comes back; a survivor keeps leading the
+//!    partition it statically owns (asserted), and creates through EVERY member (including the
 //!    restarted one) must still land on every partition.
 //!
 //! Every create must succeed on its first attempt except for the product's
@@ -109,6 +109,10 @@ impl Cluster {
             // fsync guard would shed creates on the one healthy member during
             // recovery (#3592). Admission control is not under test here.
             .env("NANOBPMN_TIER1", "0")
+            // Non-weighted, leader-aware placement: the default `balanced`
+            // mode weights by gossiped load, so skewed or stale gossip could
+            // starve a partition within the bounded coverage window.
+            .env("NANOBPMN_CREATE_PLACEMENT", "protect")
             .env("PORT", m.port.to_string())
             .env_remove("NANOBPM_CONFIG")
             .env_remove("NANOBPM_API_TOKEN")
@@ -386,14 +390,32 @@ fn rf3_rest_creates_cover_every_partition_after_failover_and_restart() {
     // route to the stopped static owner (#4165). Every instance is read back
     // from every member once the cluster is whole again, below.
 
-    // 3. restart: the failover incumbents may keep leadership, which is the
+    // 3. restart: the failover incumbents keep leadership, which is the
     // #2690 case (the restarted node statically owns a partition it does not
     // lead). Creates through every member must still cover every partition.
+    // The victim statically owns partition `victim` (`p % NODES`, ADR 0072).
+    // The failover incumbent of that partition is a healthy survivor, so the
+    // returning member cannot depose it; assert that precondition before and
+    // after the coverage check so the phase cannot pass with ownership and
+    // leadership coinciding again.
+    let owned = victim;
+    let survivor_leads_owned = |view: &[i64], when: &str| {
+        let leader = view[owned];
+        assert!(
+            usize::try_from(leader).is_ok_and(|l| l != victim),
+            "#2690 precondition lost {when}: restarted node {victim} leads its statically \
+             owned partition {owned} ({view:?})"
+        );
+    };
+    survivor_leads_owned(&after_failover, "after failover");
     c.start(victim);
-    wait_converged(&c, &format!("leaders after restarting node {victim}"));
+    let after_restart = wait_converged(&c, &format!("leaders after restarting node {victim}"));
+    survivor_leads_owned(&after_restart, "after restart");
     wait_creates_accepted(&c, "restart", &mut keys);
     c.assert_running();
     assert_creates_cover_every_partition(&c, "restart", &mut keys);
+    let after_coverage = wait_converged(&c, "leaders after restart coverage");
+    survivor_leads_owned(&after_coverage, "during restart coverage");
 
     assert_visible_everywhere(&c, "restart", &keys);
 }
