@@ -144,13 +144,12 @@ fn remove_file_if_present(path: &Path) -> std::io::Result<()> {
 pub(crate) fn begin_staging(root: &Path, partitions: &[u64]) -> std::io::Result<()> {
     let _guard = marker_lock();
     let dir = raft_dir(root);
-    let created = !dir.exists();
     std::fs::create_dir_all(&dir)?;
-    if created {
-        // The new `raft` entry itself must survive power loss, or an
-        // acknowledged promotion could lose its whole recovery directory.
-        sync_dir(root)?;
-    }
+    // The `raft` entry itself must survive power loss, or an acknowledged
+    // promotion could lose its whole recovery directory. Synced on every
+    // attempt, not only when this call created it: a retry after a failed
+    // sync must re-run the barrier (#3703 review).
+    sync_dir(root)?;
     // A marker from an earlier promotion no longer describes the lineage
     // about to be formed: drop it first, so a crash from here on boots the
     // node as an observer rather than resuming wiped directories.
@@ -222,10 +221,11 @@ fn abort_staging_locked(_guard: &MarkerGuard, root: &Path) -> std::io::Result<()
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
-    if marker_path(root).exists() {
-        remove_file_if_present(&marker_path(root))?;
-        sync_dir(&raft_dir(root))?;
-    }
+    // Always sync after the idempotent removal, even when the marker is
+    // already absent: a retry after an unlink whose sync failed must make
+    // the removal durable before any directory is deleted (#3703 review).
+    remove_file_if_present(&marker_path(root))?;
+    sync_dir(&raft_dir(root))?;
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() {
@@ -324,7 +324,14 @@ pub(crate) fn recover_at_boot_locked(
     }
     // A committed marker supersedes a staging record left by a crash
     // between the marker write and the record's removal.
-    remove_file_if_present(&staging_path(root)).map_err(|e| e.to_string())?;
+    // Cleanup only: the marker is the commit point, so a failure here must
+    // not refuse boot (#3703 review), matching `commit_marker_if`.
+    if let Err(e) = remove_file_if_present(&staging_path(root)) {
+        tracing::warn!(
+            "observer promotion: could not drop the superseded staging record under {} ({e})",
+            raft_dir(root).display()
+        );
+    }
     if let Some(m) = &marker {
         if m.node != me {
             return Err(format!(
@@ -391,6 +398,8 @@ mod tests {
         std::fs::create_dir_all(staging.join("x")).expect("staging dir");
         assert!(commit_marker_if(root.path(), &marker(3), |_| true).expect("commit"));
         assert_eq!(read_marker(root.path()), Ok(Some(marker(3))));
+        // Boot must resume the committed lineage despite the leftover.
+        assert_eq!(recover_at_boot(root.path(), 3, 4), Ok(Some(marker(3))));
     }
 
     fn marker(node: u64) -> PromotionMarker {
