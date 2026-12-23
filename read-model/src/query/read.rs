@@ -11,7 +11,7 @@ use rusqlite::{Connection, Statement, StatementStatus};
 use super::ReadModelError;
 use super::compiler::{
     Cursor, PageDirection, Predicate, QuerySpec, Sort, WhereClauses, compile, order_criteria,
-    predicate_clauses, row_order,
+    predicate_clauses, resolved_order, row_order_resolved,
 };
 use super::field::{ResourceDecl, Value};
 use super::step_budget::{is_interrupt, steps_for_rows, with_step_budget};
@@ -460,10 +460,27 @@ pub fn merge_key_pages(
     spec: &QuerySpec,
     pages: Vec<(Page<i64>, QueryStats)>,
 ) -> (Page<i64>, QueryStats) {
+    let (page, stats, _) = merge_key_pages_sourced(resource, spec, pages);
+    (page, stats)
+}
+
+/// [`merge_key_pages`], also naming for every merged row the index of the
+/// page (shard) it came from, so a caller fetching rows maps each merged row
+/// back by `(page, key)`: a key alone is only shard-local for a resource
+/// with a declared identity (its key may be a per-shard `rowid`).
+///
+/// Duplicates are dropped by the row's identity: its declared identity
+/// values when the resource has one (replicas of one identity carry
+/// different rowids, and distinct identities may share one), else its key.
+pub fn merge_key_pages_sourced(
+    resource: &ResourceDecl,
+    spec: &QuerySpec,
+    pages: Vec<(Page<i64>, QueryStats)>,
+) -> (Page<i64>, QueryStats, Vec<usize>) {
     let mut stats = QueryStats::default();
-    let mut rows: Vec<Cursor> = Vec::new();
+    let mut rows: Vec<(Cursor, usize)> = Vec::new();
     let mut has_more = false;
-    for (page, s) in pages {
+    for (source, (page, s)) in pages.into_iter().enumerate() {
         if stats.statements == 0 {
             stats.plan = s.plan;
         }
@@ -473,20 +490,37 @@ pub fn merge_key_pages(
         stats.statements = stats.statements.saturating_add(s.statements);
         stats.residual_predicates = stats.residual_predicates.max(s.residual_predicates);
         has_more |= page.has_more;
-        rows.extend(page.rows);
+        rows.extend(page.rows.into_iter().map(|c| (c, source)));
     }
-    rows.sort_by(|a, b| {
-        row_order(
-            resource,
-            spec,
-            (&a.sort_values, a.key),
-            (&b.sort_values, b.key),
-        )
+    let order = resolved_order(resource, spec);
+    rows.sort_by(|(a, _), (b, _)| {
+        row_order_resolved(&order, (&a.sort_values, a.key), (&b.sort_values, b.key))
     });
     // Replicated resources (definitions, resources) live on several shards:
-    // one key is one row, so keep its first occurrence before paging.
-    let mut seen = std::collections::HashSet::new();
-    rows.retain(|c| seen.insert(c.key));
+    // one identity is one row, so keep its first occurrence before paging.
+    let criteria = order_criteria(resource, &spec.sort);
+    let identity_at: Vec<usize> = resource
+        .identity
+        .iter()
+        .filter_map(|id| criteria.iter().position(|s| s.field == *id))
+        .collect();
+    let mut seen_keys = std::collections::HashSet::new();
+    let mut seen_ids: Vec<Vec<Value>> = Vec::new();
+    rows.retain(|(c, _)| {
+        if identity_at.is_empty() {
+            return seen_keys.insert(c.key);
+        }
+        let id: Vec<Value> = identity_at
+            .iter()
+            .map(|&i| c.sort_values.get(i).cloned().unwrap_or(Value::Null))
+            .collect();
+        if seen_ids.contains(&id) {
+            false
+        } else {
+            seen_ids.push(id);
+            true
+        }
+    });
     if rows.len() > spec.limit {
         has_more = true;
         match spec.direction {
@@ -496,6 +530,8 @@ pub fn merge_key_pages(
             }
         }
     }
+    let sources: Vec<usize> = rows.iter().map(|(_, s)| *s).collect();
+    let rows: Vec<Cursor> = rows.into_iter().map(|(c, _)| c).collect();
     let items: Vec<i64> = rows.iter().map(|c| c.key).collect();
     stats.rows_returned = items.len() as u64;
     let page = Page {
@@ -505,7 +541,7 @@ pub fn merge_key_pages(
         rows,
         has_more,
     };
-    (page, stats)
+    (page, stats, sources)
 }
 
 #[cfg(test)]

@@ -701,17 +701,40 @@ pub fn row_order(
     a: (&[Value], i64),
     b: (&[Value], i64),
 ) -> std::cmp::Ordering {
+    row_order_resolved(&resolved_order(resource, spec), a, b)
+}
+
+/// `spec`'s ordering criteria ([`order_criteria`]) resolved once to each
+/// column's type and direction, so a sort comparator ([`row_order_resolved`])
+/// does no allocation or field lookup per comparison.
+pub fn resolved_order(resource: &ResourceDecl, spec: &QuerySpec) -> Vec<(ColumnType, bool)> {
+    order_criteria(resource, &spec.sort)
+        .iter()
+        .map(|s| {
+            (
+                resource
+                    .field(&s.field)
+                    .map_or(ColumnType::Integer, |f| f.ty),
+                s.descending,
+            )
+        })
+        .collect()
+}
+
+/// [`row_order`] over criteria already resolved by [`resolved_order`].
+pub fn row_order_resolved(
+    order: &[(ColumnType, bool)],
+    a: (&[Value], i64),
+    b: (&[Value], i64),
+) -> std::cmp::Ordering {
     const ABSENT: Value = Value::Null;
-    for (i, s) in order_criteria(resource, &spec.sort).iter().enumerate() {
-        let ty = resource
-            .field(&s.field)
-            .map_or(ColumnType::Integer, |f| f.ty);
+    for (i, (ty, descending)) in order.iter().enumerate() {
         let o = value_cmp(
-            ty,
+            *ty,
             a.0.get(i).unwrap_or(&ABSENT),
             b.0.get(i).unwrap_or(&ABSENT),
         );
-        let o = if s.descending { o.reverse() } else { o };
+        let o = if *descending { o.reverse() } else { o };
         if o.is_ne() {
             return o;
         }

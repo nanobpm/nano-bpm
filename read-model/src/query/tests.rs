@@ -1720,3 +1720,48 @@ fn stats_report_rows_visited_by_a_non_seekable_filter() {
     assert_eq!(again.fullscan_steps, scan.fullscan_steps);
     assert_eq!(again.vm_steps, scan.vm_steps);
 }
+
+/// Shards of an identity resource key rows by shard-local rowids: the merge
+/// must drop replicas of one identity (different rowids) and keep distinct
+/// identities that share a rowid, naming each row's source shard (#3759).
+#[test]
+fn merged_identity_pages_deduplicate_by_identity_not_rowid() {
+    let mk = |rowid: i64, a: i64, b: &str| IdRow {
+        rowid,
+        a,
+        b: b.to_owned(),
+        t: format!("{a}/{b}"),
+        n: 0,
+    };
+    let shard0 = vec![mk(1, 1, "x"), mk(2, 2, "x")];
+    // (1, "x") replicated under rowid 7; (3, "x") shares rowid 1 with shard 0.
+    let shard1 = vec![mk(7, 1, "x"), mk(1, 3, "x")];
+    for res in [&QI_COMPOSITE, &QI_TEXT] {
+        let spec = QuerySpec {
+            limit: 10,
+            ..QuerySpec::default()
+        };
+        let opts = ReadOptions {
+            budget: RowBudget(10_000),
+            explain: false,
+        };
+        let pages = [&shard0, &shard1]
+            .iter()
+            .map(|rows| {
+                let s = ReadStore::open(None).unwrap();
+                id_setup(&s, rows);
+                s.select_keys(
+                    res,
+                    &spec,
+                    opts,
+                    &mut |_: &Connection, _: i64, _: &[Predicate]| Ok(true),
+                )
+                .unwrap()
+            })
+            .collect();
+        let (got, _, sources) = merge_key_pages_sourced(res, &spec, pages);
+        let mut got: Vec<(usize, i64)> = sources.into_iter().zip(got.items).collect();
+        got.sort();
+        assert_eq!(got, vec![(0, 1), (0, 2), (1, 1)], "{}", res.name);
+    }
+}

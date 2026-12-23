@@ -1778,7 +1778,7 @@ impl ReadModel {
         q::validate(resource, spec)?;
         let mut by_key = std::collections::BTreeMap::new();
         let mut pages = Vec::with_capacity(self.shards.len());
-        for shard in &self.shards {
+        for (source, shard) in self.shards.iter().enumerate() {
             let (page, stats) = shard.with_read_conn(|conn| {
                 q::select_page(conn, resource, spec, opts, &mut *residual, |c, keys| {
                     fetch(c, keys)
@@ -1792,15 +1792,18 @@ impl ReadModel {
                 last: page.last,
             };
             for row in page.items {
-                by_key.entry(key_of(&row)).or_insert(row);
+                // Shard-qualified: a key is only shard-local for a resource
+                // whose identity is declared (its key may be a rowid).
+                by_key.entry((source, key_of(&row))).or_insert(row);
             }
             pages.push((key_page, stats));
         }
-        let (merged, stats) = q::merge_key_pages(resource, spec, pages);
+        let (merged, stats, sources) = q::merge_key_pages_sourced(resource, spec, pages);
         let items = merged
             .items
             .iter()
-            .filter_map(|k| by_key.remove(k))
+            .zip(sources)
+            .filter_map(|(k, source)| by_key.remove(&(source, *k)))
             .collect();
         Ok((
             q::Page {
