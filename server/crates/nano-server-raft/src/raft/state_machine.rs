@@ -1668,10 +1668,13 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 // partition already latched it).
                                 journal.set_signal_output_staging(signal_output_staging);
                                 // #4222: the ad-hoc container output mappings
-                                // the leader marked, applied as written
-                                // (unmarked: the previous release's
-                                // completion, which drops them).
-                                journal.set_adhoc_container_outputs(adhoc_container_outputs);
+                                // the leader marked, applied as written. The
+                                // first marked entry records the partition's
+                                // one-way latch; unmarked: the previous
+                                // release's completion, which drops them,
+                                // unless the partition already latched it (a
+                                // member restart must not lose the outputs).
+                                journal.set_adhoc_container_outputs_envelope(adhoc_container_outputs);
                                 // The leader's replicated rolling-upgrade
                                 // decisions (#1949, #2037), re-armed before
                                 // EVERY apply so no command inherits another's.

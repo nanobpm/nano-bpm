@@ -226,6 +226,7 @@ impl Engine {
             adhoc_script_tools: true,
             deployment_reused_definition: true,
             adhoc_container_outputs: true,
+            adhoc_container_outputs_envelope: false,
             legacy_config_distribution: false,
             usage_assigned_at: true,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
@@ -1716,7 +1717,25 @@ impl Engine {
 /// silently drop. Writing v16 makes such a build refuse the snapshot as
 /// `FormatMismatch` and fall back to replay, which rejects the journaled
 /// [`crate::Event::SignalOutputStaged`] as `UnknownVariant` (fail closed).
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 16;
+/// A partition that also recorded the ad-hoc container outputs latch writes
+/// version `17`: see [`PRE_ADHOC_CONTAINER_OUTPUTS_SNAPSHOT_FORMAT_VERSION`].
+///
+/// Version `17` is written once the partition recorded the one-way
+/// `adhoc-container-outputs-v1` activation latch
+/// (`State::adhoc_container_outputs_latched`, #4222), whatever other latch is
+/// set. A pre-#4222 build would silently drop the latch and complete a later
+/// ad-hoc sub-process without its output mappings. Writing v17 makes such a
+/// build refuse the snapshot as `FormatMismatch` and fall back to replay,
+/// which rejects the journaled
+/// [`crate::Event::AdhocContainerOutputsActivated`] as `UnknownVariant`
+/// (fail closed).
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 17;
+
+/// The snapshot format version written once a signal recipient output was
+/// staged (#3611, #4052), whatever older latch is set, but the ad-hoc
+/// container outputs latch was never recorded (#4222): the newest format a
+/// pre-#4222 build reads. See [`SNAPSHOT_FORMAT_VERSION`].
+pub const PRE_ADHOC_CONTAINER_OUTPUTS_SNAPSHOT_FORMAT_VERSION: u32 = 16;
 
 /// The snapshot format version written once a scope teardown was staged
 /// (#3698), whatever older latch is set, but no signal recipient output was
@@ -1802,8 +1821,10 @@ pub const PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION: u32 = 5;
 pub const PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION: u32 = 6;
 
 /// The snapshot format version to WRITE for a snapshot whose state has the
-/// given one-way latches: [`SNAPSHOT_FORMAT_VERSION`] once a signal recipient
-/// output was ever staged (#3611, #4052), else
+/// given one-way latches: [`SNAPSHOT_FORMAT_VERSION`] once the ad-hoc
+/// container outputs latch is recorded (#4222), else
+/// [`PRE_ADHOC_CONTAINER_OUTPUTS_SNAPSHOT_FORMAT_VERSION`] once a signal
+/// recipient output was ever staged (#3611, #4052), else
 /// [`PRE_SIGNAL_OUTPUT_STAGING_SNAPSHOT_FORMAT_VERSION`] once a scope teardown
 /// was ever staged (#3698), else
 /// [`PRE_SCOPE_TEARDOWN_STAGES_SNAPSHOT_FORMAT_VERSION`] once a revisioned
@@ -1843,9 +1864,12 @@ pub const fn snapshot_format_version(
     config_distribution_latched: bool,
     scope_teardown_staged: bool,
     signal_output_staging_latched: bool,
+    adhoc_container_outputs_latched: bool,
 ) -> u32 {
-    if signal_output_staging_latched {
+    if adhoc_container_outputs_latched {
         SNAPSHOT_FORMAT_VERSION
+    } else if signal_output_staging_latched {
+        PRE_ADHOC_CONTAINER_OUTPUTS_SNAPSHOT_FORMAT_VERSION
     } else if scope_teardown_staged {
         PRE_SIGNAL_OUTPUT_STAGING_SNAPSHOT_FORMAT_VERSION
     } else if config_distribution_latched {
@@ -1888,6 +1912,7 @@ impl State {
             self.config_distribution_required(),
             self.scope_teardown_staged,
             self.signal_output_staging_required(),
+            self.adhoc_container_outputs_latched,
         )
     }
 

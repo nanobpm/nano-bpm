@@ -7562,8 +7562,11 @@ async fn capability_gate_open_matches_what_an_idle_activation_entry_latches() {
             parts[0]
                 .capability_gate_open(cj::FEATURE_MESSAGE_CORRELATION_ACK_V2)
                 .await,
+            parts[0]
+                .capability_gate_open(cj::FEATURE_ADHOC_CONTAINER_OUTPUTS)
+                .await,
         ];
-        assert_eq!(gates, [expect_open; 2], "{name}: gate verdicts");
+        assert_eq!(gates, [expect_open; 3], "{name}: gate verdicts");
         assert_eq!(
             parts[0]
                 .capability_gate_open(cj::FEATURE_EVENT_GATEWAY_RUNTIME)
@@ -7585,13 +7588,14 @@ async fn capability_gate_open_matches_what_an_idle_activation_entry_latches() {
                     [
                         s.remote_buffered_delivery_latched,
                         s.message_correlation_ack_v2_latched,
+                        s.adhoc_container_outputs_latched,
                         s.event_gateway_runtime_latched,
                     ]
                 })
                 .await;
             assert_eq!(
                 latched,
-                [gates[0], gates[1], false],
+                [gates[0], gates[1], gates[2], false],
                 "{name}: replica latches match the gate verdict; the #2004 \
                  event-gateway latch is never recorded by an idle entry, so \
                  the server tick must not try to activate it"
@@ -10253,6 +10257,287 @@ async fn signal_output_staging_mark_reaches_raft_apply() {
     assert!(marked, "an all-new group marks the entry");
     assert!(staged, "the marked entry stages the output");
     assert_eq!(latched, vec![true; 3]);
+}
+
+/// A transport over which one member is unreachable once `down` names it:
+/// every RPC to it fails and it is not known to advertise any capability,
+/// exactly what a leader sees while a voter restarts (#4222).
+struct VoterDown {
+    inner: crate::raft_net::LocalCluster,
+    down: Arc<std::sync::Mutex<Option<NodeId>>>,
+}
+
+impl VoterDown {
+    fn is_down(&self, target: NodeId) -> bool {
+        *self.down.lock().unwrap_or_else(|e| e.into_inner()) == Some(target)
+    }
+}
+
+impl RaftTransport for VoterDown {
+    fn send<'a>(
+        &'a self,
+        target: NodeId,
+        partition: u64,
+        req: crate::raft_net::RaftRpcRequest,
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Result<crate::raft_net::RaftRpcResponse, crate::raft_net::TransportError>,
+    > {
+        if self.is_down(target) {
+            return Box::pin(async move {
+                Err(crate::raft_net::TransportError(format!(
+                    "node {target} unreachable"
+                )))
+            });
+        }
+        self.inner.send(target, partition, req)
+    }
+
+    fn peer_supports<'a>(
+        &'a self,
+        target: NodeId,
+        _feature: &'static str,
+    ) -> futures_util::future::BoxFuture<'a, bool> {
+        let ok = !self.is_down(target);
+        Box::pin(async move { ok })
+    }
+}
+
+/// A declarative ad-hoc sub-process over `=tools` whose own output mapping
+/// counts the propagated output collection into `toolCount` (#4222).
+fn adhoc_container_outputs_model() -> nanobpmn_engine_core::ProcessDefinition {
+    nanobpmn_engine_core::bpmn::parse_bpmn(
+        r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                    xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+    <bpmn:process id="p">
+      <bpmn:startEvent id="s" />
+      <bpmn:adHocSubProcess id="agent">
+        <bpmn:extensionElements>
+          <zeebe:adHoc activeElementsCollection="=tools" outputCollection="results" outputElement="=result" />
+          <zeebe:ioMapping>
+            <zeebe:output source="=count(results)" target="toolCount" />
+          </zeebe:ioMapping>
+        </bpmn:extensionElements>
+        <bpmn:serviceTask id="toolA">
+          <bpmn:extensionElements><zeebe:taskDefinition type="tool" /></bpmn:extensionElements>
+        </bpmn:serviceTask>
+      </bpmn:adHocSubProcess>
+      <bpmn:serviceTask id="after">
+        <bpmn:extensionElements><zeebe:taskDefinition type="after" /></bpmn:extensionElements>
+      </bpmn:serviceTask>
+      <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="agent" />
+      <bpmn:sequenceFlow id="f2" sourceRef="agent" targetRef="after" />
+    </bpmn:process>
+  </bpmn:definitions>"#,
+    )
+    .expect("valid model")
+    .remove(0)
+}
+
+/// Runs one ad-hoc container to completion through `leader` and returns,
+/// per member in `live`, the root `toolCount` the container's output mapping
+/// wrote (`None`: the mapping was dropped) and the partition's latch.
+async fn adhoc_container_completion(
+    leader: &RaftPartition,
+    live: &[&RaftPartition],
+    now: u64,
+) -> Vec<(Option<nanobpmn_engine_core::Value>, bool)> {
+    use nanobpmn_engine_core::Value;
+    leader
+        .propose(Command::DeployProcess(adhoc_container_outputs_model()), now)
+        .await
+        .expect("deploy");
+    let vars = BTreeMap::from([(
+        "tools".to_string(),
+        Value::List(vec![Value::Str("toolA".into())]),
+    )]);
+    leader
+        .propose(Command::create_instance_with("p", vars), now + 1)
+        .await
+        .expect("create");
+    let jobs = leader
+        .sm_engine()
+        .with(move |j| j.activate_jobs_with_fetch("tool", "w", 8, 60_000, now + 2, Vec::new()))
+        .await;
+    assert_eq!(jobs.len(), 1, "the tool job");
+    let item = leader
+        .propose_result(
+            Command::complete_job_with(
+                jobs[0].key,
+                BTreeMap::from([("result".to_string(), Value::Str("toolA".into()))]),
+            ),
+            now + 3,
+        )
+        .await
+        .expect("complete");
+    assert!(item.error.is_none(), "{:?}", item.error);
+    let idx = last_log_index(leader);
+    let mut seen = Vec::new();
+    for p in live {
+        assert!(applied_at_least(p, idx).await, "every live replica applies");
+        seen.push(
+            p.sm_engine()
+                .with(|j| {
+                    let e = j.engine();
+                    let count = e
+                        .state()
+                        .instances
+                        .values()
+                        .find_map(|i| i.variables.get("toolCount").cloned());
+                    (count, e.adhoc_container_outputs_latched())
+                })
+                .await,
+        );
+    }
+    seen
+}
+
+/// #4222 (operator ruling on https://github.com/nanobpm/nano-bpm/pull/4226):
+/// activation of the ad-hoc container output mappings is a replicated
+/// one-way latch. An idle entry records it on every replica as soon as the
+/// gate is first open (no ad-hoc completion needed); then the leader dies,
+/// so the NEW leader sees a voter unreachable and its gate is closed — and
+/// an ad-hoc completion still applies its output mappings on every live
+/// replica. Without the latch, the closed gate leaves the entry unmarked
+/// and the completion silently drops the mapped outputs (the
+/// `ai_agent_connector_survives_a_non_leader_restart_mid_loop` data loss).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn adhoc_container_outputs_survive_a_voter_down_and_a_leader_change() {
+    use nano_falcon_protocol::cluster_join::FEATURE_ADHOC_CONTAINER_OUTPUTS as ACO;
+    use nanobpmn_engine_core::Value;
+
+    use crate::raft_net::LocalCluster;
+    let cluster = LocalCluster::default();
+    let down = Arc::new(std::sync::Mutex::new(None));
+    let transport: Arc<dyn RaftTransport> = Arc::new(VoterDown {
+        inner: cluster.clone(),
+        down: down.clone(),
+    });
+    let mut parts = Vec::new();
+    for id in 0u64..3 {
+        let p = RaftPartition::bootstrap_member(
+            id,
+            0,
+            DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
+            transport.clone(),
+            None,
+            false,
+        )
+        .await
+        .expect("boot member");
+        cluster.register(0, id, p.raft.clone());
+        parts.push(p);
+    }
+    let mut members = BTreeMap::new();
+    for id in 0u64..3 {
+        members.insert(id, BasicNode::new(format!("local-{id}")));
+    }
+    parts[0].initialize(members).await.expect("form group");
+    assert!(
+        wait_until(3_000, || parts[0].raft.metrics().borrow().current_leader
+            == Some(0))
+        .await
+    );
+    assert!(parts[0].capability_gate_open(ACO).await, "all capable");
+    // The idle activation entry the server tick proposes.
+    parts[0]
+        .propose(Command::TriggerTimers { now: 1_000 }, 1_000)
+        .await
+        .expect("activation entry");
+    wait_all_applied(&parts).await;
+    for p in &parts {
+        assert!(
+            p.sm_engine()
+                .with(|j| j.engine().adhoc_container_outputs_latched())
+                .await,
+            "activated on every replica without an ad-hoc completion"
+        );
+    }
+    // The leader goes away: a voter is unavailable and leadership changes.
+    *down.lock().unwrap_or_else(|e| e.into_inner()) = Some(0);
+    parts[0].raft.shutdown().await.ok();
+    let new_leader = |p: &RaftPartition| {
+        matches!(p.raft.metrics().borrow().current_leader, Some(1) | Some(2))
+    };
+    assert!(wait_until(10_000, || new_leader(&parts[1]) && new_leader(&parts[2])).await);
+    let leader_id = parts[1]
+        .raft
+        .metrics()
+        .borrow()
+        .current_leader
+        .expect("leader");
+    let leader = &parts[leader_id as usize];
+    assert!(
+        wait_until(5_000, || leader.raft.metrics().borrow().state
+            == openraft::ServerState::Leader)
+        .await
+    );
+    assert!(
+        !leader.capability_gate_open(ACO).await,
+        "precondition: with a voter down the new leader's gate is closed"
+    );
+    let seen = adhoc_container_completion(leader, &[&parts[1], &parts[2]], 2_000).await;
+    assert_eq!(
+        seen,
+        vec![(Some(Value::Int(1)), true); 2],
+        "every live replica applies the container's output mappings"
+    );
+    for p in &parts[1..] {
+        p.raft.shutdown().await.ok();
+    }
+}
+
+/// #4222 (iv): in a mixed-version group the gate never opens, so no entry
+/// is marked, no replica records the latch and an ad-hoc completion stays
+/// the previous release's (the output mappings are not applied), so a
+/// v0.28.0 replica never receives an entry it cannot read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mixed_version_group_never_activates_adhoc_container_outputs() {
+    use nano_falcon_protocol::cluster_join::FEATURE_ADHOC_CONTAINER_OUTPUTS as ACO;
+
+    use crate::raft_net::LocalCluster;
+    let cluster = LocalCluster::default();
+    let transport: Arc<dyn RaftTransport> = Arc::new(LacksFeature {
+        inner: cluster.clone(),
+        legacy: 2,
+        feature: ACO,
+    });
+    let mut parts = Vec::new();
+    for id in 0u64..3 {
+        let p = RaftPartition::bootstrap_member(
+            id,
+            0,
+            DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
+            transport.clone(),
+            None,
+            false,
+        )
+        .await
+        .expect("boot member");
+        cluster.register(0, id, p.raft.clone());
+        parts.push(p);
+    }
+    let mut members = BTreeMap::new();
+    for id in 0u64..3 {
+        members.insert(id, BasicNode::new(format!("local-{id}")));
+    }
+    parts[0].initialize(members).await.expect("form group");
+    assert!(
+        wait_until(3_000, || parts[0].raft.metrics().borrow().current_leader
+            == Some(0))
+        .await
+    );
+    assert!(!parts[0].capability_gate_open(ACO).await);
+    parts[0]
+        .propose(Command::TriggerTimers { now: 1_000 }, 1_000)
+        .await
+        .expect("idle entry");
+    let seen =
+        adhoc_container_completion(&parts[0], &[&parts[0], &parts[1], &parts[2]], 2_000).await;
+    assert_eq!(seen, vec![(None, false); 3], "unactivated on every replica");
+    for p in parts {
+        p.raft.shutdown().await.ok();
+    }
 }
 
 /// #2700 mixed-version fence: an older replica ignores the replicated

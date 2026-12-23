@@ -125,7 +125,7 @@ pub use memory::{
     PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION, PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION,
     PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION,
     PRE_SCOPE_TEARDOWN_STAGES_SNAPSHOT_FORMAT_VERSION,
-    PRE_SIGNAL_OUTPUT_STAGING_SNAPSHOT_FORMAT_VERSION,
+    PRE_ADHOC_CONTAINER_OUTPUTS_SNAPSHOT_FORMAT_VERSION, PRE_SIGNAL_OUTPUT_STAGING_SNAPSHOT_FORMAT_VERSION,
     PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION, SNAPSHOT_FORMAT_VERSION,
 };
 use resolve::rearm_repetitions;
@@ -577,6 +577,11 @@ pub struct Engine {
     /// unless a Raft entry says otherwise; host-set per command, never
     /// persisted.
     adhoc_container_outputs: bool,
+    /// Whether the CURRENT command was applied under a replicated envelope
+    /// that enables `adhoc-container-outputs-v1` (#4222): the first such
+    /// command records [`Event::AdhocContainerOutputsActivated`], the
+    /// partition's one-way latch. Host-set per command, never persisted.
+    adhoc_container_outputs_envelope: bool,
     /// Whether configuration commands run the PREVIOUS release's semantics
     /// instead of the #3606 ordered distribution (#3733): `true` emits the
     /// previous release's records bit-for-bit (revision `0`, last-writer-wins

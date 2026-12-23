@@ -531,3 +531,160 @@ fn a_nested_container_applies_its_output_mappings_into_the_parent() {
         Some(Value::List(vec![answer()]))
     );
 }
+
+// --- #4222: the replicated one-way activation latch -------------------------
+//
+// A Raft entry is marked only while the leader sees EVERY member support
+// `adhoc-container-outputs-v1`. A member restart (or a new leader that has not
+// yet learnt its peers) leaves later entries unmarked, so the semantics must
+// not hang off the per-entry mark alone: the first marked entry records a
+// durable latch, and from then on every completion applies the mappings.
+
+/// Starts the shape under the REPLICATED envelope: deploy (and so the latch,
+/// when `marked`) under `marked`, then every later command unmarked, as a
+/// leader that lost sight of a voter would propose them.
+fn start_replicated(shape: Shape, marked: bool) -> (Engine, Key, Vec<Event>) {
+    let mut engine = Engine::new();
+    engine.set_adhoc_container_outputs_envelope(marked);
+    let log = engine
+        .apply_command(Command::DeployProcess(container_process(shape)))
+        .unwrap();
+    engine.set_adhoc_container_outputs_envelope(false);
+    let mut variables = BTreeMap::new();
+    if shape.declarative {
+        variables.insert(
+            "tools".to_string(),
+            Value::List(vec![Value::Str("toolA".into()), Value::Str("toolB".into())]),
+        );
+    }
+    let inst = create_instance_with_vars(&mut engine, "p", variables);
+    (engine, inst, log)
+}
+
+fn activations(events: &[Event]) -> usize {
+    events
+        .iter()
+        .filter(|e| matches!(e, Event::AdhocContainerOutputsActivated { .. }))
+        .count()
+}
+
+#[test]
+fn the_first_marked_entry_records_the_latch_without_an_adhoc_completion() {
+    let mut engine = Engine::new();
+    engine.set_adhoc_container_outputs_envelope(true);
+    let first = engine
+        .apply_command(Command::DeployProcess(container_process(Shape::default())))
+        .unwrap();
+    assert_eq!(activations(&first), 1, "activated on the first marked entry");
+    assert!(engine.adhoc_container_outputs_latched());
+    let second = engine
+        .apply_command(Command::DeployProcess(container_process(Shape::default())))
+        .unwrap();
+    assert_eq!(activations(&second), 0, "recorded once");
+}
+
+#[test]
+fn a_local_setting_never_records_the_latch() {
+    let mut engine = Engine::new();
+    engine.set_adhoc_container_outputs(true);
+    let events = engine
+        .apply_command(Command::DeployProcess(container_process(Shape::default())))
+        .unwrap();
+    assert_eq!(activations(&events), 0);
+    assert!(!engine.adhoc_container_outputs_latched());
+}
+
+/// (i) With a voter unavailable (every entry after activation unmarked), an
+/// ad-hoc completion still applies its output mappings.
+#[test]
+fn after_activation_an_unmarked_entry_applies_the_output_mappings() {
+    let (mut engine, inst, _) = start_replicated(Shape::default(), true);
+    engine.set_adhoc_container_outputs_envelope(false);
+    agent_turn(&mut engine, &[], true);
+    assert_outputs_applied(&engine, inst, 0);
+    assert_eq!(root(&engine, inst, "agent"), Some(answer()));
+}
+
+/// (iv) A mixed-version cluster never marks an entry: no latch is recorded
+/// and the completion stays the previous release's, bit-for-bit.
+#[test]
+fn a_never_marked_partition_stays_unactivated() {
+    let (mut engine, inst, log) = start_replicated(Shape::default(), false);
+    let turn = agent_turn(&mut engine, &[], true);
+    assert_eq!(activations(&log) + activations(&turn), 0);
+    assert!(!engine.adhoc_container_outputs_latched());
+    assert!(engine.state.snapshot_format_version() < crate::SNAPSHOT_FORMAT_VERSION);
+    assert!(reached_after(&engine));
+    assert_eq!(root(&engine, inst, "agent"), None);
+}
+
+/// (ii) An `IO_MAPPING_ERROR` raised after activation is resolved under an
+/// unmarked entry: the redriven completion re-runs the mapping instead of
+/// bypassing it.
+#[test]
+fn after_activation_resolving_a_mapping_incident_reruns_the_mapping() {
+    let shape = Shape {
+        condition: Some(true),
+        failing: true,
+        ..Shape::default()
+    };
+    let (mut engine, inst, _) = start_replicated(shape, true);
+    agent_turn(&mut engine, &["toolA", "toolB"], false);
+    complete_tool(&mut engine, "toolA", true);
+    let active = engine.active_incidents();
+    assert_eq!(active.len(), 1, "{active:?}");
+    let incident_key = active[0].key;
+    // An unresolvable mapping still parks the container on resolution.
+    engine
+        .apply_command(Command::resolve_incident(incident_key))
+        .unwrap();
+    assert!(!reached_after(&engine), "the mapping ran again and failed again");
+    assert_eq!(engine.active_incidents().len(), 1);
+    let incident_key = engine.active_incidents()[0].key;
+    engine
+        .apply_command(Command::set_variables(
+            inst,
+            BTreeMap::from([("base".to_string(), Value::Int(1))]),
+        ))
+        .unwrap();
+    engine
+        .apply_command(Command::resolve_incident(incident_key))
+        .unwrap();
+    assert!(reached_after(&engine));
+    assert_eq!(root(&engine, inst, "fixed"), Some(Value::Int(2)));
+    assert_eq!(root(&engine, inst, "agent"), Some(answer()));
+}
+
+/// (iii) The latch survives a snapshot install and journal replay, and a
+/// latched snapshot is written at the format a pre-#4222 build refuses.
+#[test]
+fn the_latch_survives_snapshot_install_and_replay() {
+    let mut engine = Engine::new();
+    engine.set_adhoc_container_outputs_envelope(true);
+    let log = engine
+        .apply_command(Command::DeployProcess(container_process(Shape::default())))
+        .unwrap();
+    assert_eq!(
+        engine.state.snapshot_format_version(),
+        crate::SNAPSHOT_FORMAT_VERSION
+    );
+    assert!(crate::PRE_ADHOC_CONTAINER_OUTPUTS_SNAPSHOT_FORMAT_VERSION < crate::SNAPSHOT_FORMAT_VERSION);
+
+    let mut restored = Engine::from_snapshot(engine.snapshot());
+    restored.set_adhoc_container_outputs_envelope(false);
+    assert!(restored.adhoc_container_outputs_latched());
+    assert!(restored.adhoc_container_outputs());
+
+    let mut replayed = Engine::new();
+    replayed.apply_replayed_events(log);
+    replayed.set_adhoc_container_outputs_envelope(false);
+    assert!(replayed.adhoc_container_outputs_latched());
+    assert!(replayed.adhoc_container_outputs());
+
+    // And the restored replica completes a container with its mappings.
+    let mut variables = BTreeMap::new();
+    variables.insert("unused".to_string(), Value::Int(0));
+    let inst = create_instance_with_vars(&mut restored, "p", variables);
+    agent_turn(&mut restored, &[], true);
+    assert_eq!(root(&restored, inst, "agent"), Some(answer()));
+}

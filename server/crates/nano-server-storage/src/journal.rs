@@ -6790,6 +6790,24 @@ impl Journal {
         self.engine.set_adhoc_container_outputs(enabled);
     }
 
+    /// Sets, for the NEXT applied command, the replicated entry's
+    /// `adhoc_container_outputs` mark (#4222; see
+    /// [`Engine::set_adhoc_container_outputs_envelope`](nanobpmn_engine_core::Engine::set_adhoc_container_outputs_envelope)):
+    /// the first command applied under a marked entry records the
+    /// partition's one-way activation latch, after which an unmarked entry
+    /// still applies the mappings. Refused outside a Raft entry on a
+    /// replicated-apply journal, like the other capability envelopes.
+    pub fn set_adhoc_container_outputs_envelope(&mut self, marked: bool) {
+        let marked = marked && self.capability_envelope_armable();
+        self.engine.set_adhoc_container_outputs_envelope(marked);
+    }
+
+    /// Whether the partition recorded the one-way
+    /// `adhoc-container-outputs-v1` activation latch (#4222).
+    pub fn adhoc_container_outputs_latched(&self) -> bool {
+        self.engine.adhoc_container_outputs_latched()
+    }
+
     /// Whether the next applied command applies ad-hoc container outputs.
     pub fn adhoc_container_outputs(&self) -> bool {
         self.engine.adhoc_container_outputs()

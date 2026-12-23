@@ -29483,9 +29483,9 @@ impl ServerImpl {
         }
         // Every feature the recovered/replicated state can depend on, each
         // with its one-way state predicate (sticky once observed).
-        const FEATURES: [&str; 32] = [
+        const FEATURES: [&str; 33] = [
             LC, CV, MB, MCA, EGR, MCA2, RD, RDF, SDI, RDH, SDA, DICM, DIF, ID, FB, EPE, IR, AST,
-            RT, RDD, RDDH, GL, FTC, BCL, EPF, CD, EC, ER, ESP, STS, SPI, SOS,
+            RT, RDD, RDDH, GL, FTC, BCL, EPF, CD, EC, ER, ESP, STS, SPI, SOS, ACO,
         ];
         let mut required: Vec<&'static str> = FEATURES
             .into_iter()
@@ -29645,6 +29645,14 @@ impl ServerImpl {
                         // holding a staged signal recipient output cannot be
                         // decoded by a pre-#3611 peer; sticky.
                         engine.signal_output_staging_required(),
+                        // #4222: past the one-way ad-hoc container outputs
+                        // latch the log holds the latch record and the
+                        // snapshot is format 17, and every later completion
+                        // applies the container's output mappings; a
+                        // pre-#4222 peer would complete it without them.
+                        // Sticky, so a snapshot-only recovery (marked
+                        // entries compacted) still requires it.
+                        engine.adhoc_container_outputs_latched(),
                     ];
                     (flags, engine.model_capabilities_required())
                 }),
@@ -32295,6 +32303,7 @@ impl ServerImpl {
                 let latches = CapabilityLatches {
                     remote_buffered_delivery: state.remote_buffered_delivery_latched,
                     message_correlation_ack_v2: state.message_correlation_ack_v2_latched,
+                    adhoc_container_outputs: state.adhoc_container_outputs_latched,
                 };
                 // #2087 stranded-completion safety net (rate-limited inside).
                 let stranded = journal.stranded_completions_due(now);
@@ -32357,6 +32366,11 @@ impl ServerImpl {
                     message_correlation_ack_v2: gate(
                         latches.message_correlation_ack_v2,
                         cj::FEATURE_MESSAGE_CORRELATION_ACK_V2,
+                    )
+                    .await,
+                    adhoc_container_outputs: gate(
+                        latches.adhoc_container_outputs,
+                        cj::FEATURE_ADHOC_CONTAINER_OUTPUTS,
                     )
                     .await,
                 },
@@ -38193,11 +38207,17 @@ async fn remote_buffered_delivery_gate(
 struct CapabilityLatches {
     remote_buffered_delivery: bool,
     message_correlation_ack_v2: bool,
+    /// #4222: recorded as soon as the gate is first open, never deferred to
+    /// the first ad-hoc completion, so a member restart around that
+    /// completion cannot leave it unmarked and drop the container's outputs.
+    adhoc_container_outputs: bool,
 }
 
 impl CapabilityLatches {
     fn all_recorded(self) -> bool {
-        self.remote_buffered_delivery && self.message_correlation_ack_v2
+        self.remote_buffered_delivery
+            && self.message_correlation_ack_v2
+            && self.adhoc_container_outputs
     }
 }
 
@@ -38208,6 +38228,7 @@ impl CapabilityLatches {
 fn capability_activation_due(latches: CapabilityLatches, gates: CapabilityLatches) -> bool {
     (gates.remote_buffered_delivery && !latches.remote_buffered_delivery)
         || (gates.message_correlation_ack_v2 && !latches.message_correlation_ack_v2)
+        || (gates.adhoc_container_outputs && !latches.adhoc_container_outputs)
 }
 
 /// The non-Raft cluster-wide rolling-upgrade gate for the event-gateway

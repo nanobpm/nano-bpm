@@ -1413,20 +1413,23 @@ fn capability_activation_is_due_only_for_an_open_unrecorded_gate() {
     let l = |bits: u8| CapabilityLatches {
         remote_buffered_delivery: bits & 1 != 0,
         message_correlation_ack_v2: bits & 2 != 0,
+        adhoc_container_outputs: bits & 4 != 0,
     };
-    for latch in 0u8..4 {
-        for gate in 0u8..4 {
+    for latch in 0u8..8 {
+        for gate in 0u8..8 {
             assert_eq!(
                 capability_activation_due(l(latch), l(gate)),
                 gate & !latch != 0,
-                "latches {latch:02b} gates {gate:02b}"
+                "latches {latch:03b} gates {gate:03b}"
             );
         }
     }
     // Already activated: never a perpetual no-op proposal.
-    assert!(!capability_activation_due(l(3), l(3)));
-    assert!(l(3).all_recorded());
-    assert!(!l(1).all_recorded());
+    assert!(!capability_activation_due(l(7), l(7)));
+    assert!(l(7).all_recorded());
+    assert!(!l(3).all_recorded());
+    // #4222: an open ad-hoc container outputs gate alone is due.
+    assert!(capability_activation_due(l(3), l(4)));
 }
 
 /// #1949 cluster-wide capability gate (ADR 0066), non-Raft path: a
