@@ -818,12 +818,13 @@ pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[(
 
 /// This family's entries of the cost-scaling allow-list (#3982); see
 /// [`Family::cost_gaps`](super::Family::cost_gaps).
-pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[crate::query::cost_scaling::CostGap {
-    resource: "user_tasks",
-    shape: "filter creationDate Gt",
-    reason: "under key order the range is filtered off the key-order index walk",
-    issue: "https://github.com/nanobpm/nano-bpm/issues/4230",
-}];
+pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] =
+    &[crate::query::cost_scaling::CostGap {
+        resource: "user_tasks",
+        shape: "filter creationDate Gt",
+        reason: "under key order the range is filtered off the key-order index walk",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4230",
+    }];
 
 /// This family's entries of the two-field cost ratchet (#3982); see
 /// [`Family::pair_cost_ratchet`](super::Family::pair_cost_ratchet).
@@ -1858,8 +1859,14 @@ mod tests {
         for i in 0..30u64 {
             let instance = 100 + i % 3;
             let vars: std::collections::BTreeMap<String, nanobpmn_engine_core::Value> = [
-                (format!("v{}", i % 5), nanobpmn_engine_core::Value::Int(i as i64)),
-                ("x".to_string(), nanobpmn_engine_core::Value::Str("y".into())),
+                (
+                    format!("v{}", i % 5),
+                    nanobpmn_engine_core::Value::Int(i as i64),
+                ),
+                (
+                    "x".to_string(),
+                    nanobpmn_engine_core::Value::Str("y".into()),
+                ),
             ]
             .into_iter()
             .collect();
@@ -2022,11 +2029,7 @@ mod tests {
                 let plan = explain_spec(c, &VARIABLES, &by_name)?;
                 assert!(plan_is_page_bounded(&plan), "{plan:?}");
                 let spec = QuerySpec {
-                    predicates: vec![Predicate::new(
-                        "scopeKey",
-                        Op::Eq,
-                        vec![Value::Int(1001)],
-                    )],
+                    predicates: vec![Predicate::new("scopeKey", Op::Eq, vec![Value::Int(1001)])],
                     limit: 10,
                     ..QuerySpec::default()
                 };

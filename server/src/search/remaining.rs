@@ -1175,9 +1175,7 @@ pub(crate) mod variables_layer {
             Some(models::ProcessInstanceKeyFilterProperty::ProcessInstanceKey(k)) => {
                 preds.push(eq("processInstanceKey", canonical_key(&k.0)?))
             }
-            Some(models::ProcessInstanceKeyFilterProperty::AdvancedProcessInstanceKeyFilter(
-                a,
-            )) => {
+            Some(models::ProcessInstanceKeyFilterProperty::AdvancedProcessInstanceKeyFilter(a)) => {
                 preds.push(eq(
                     "processInstanceKey",
                     key_eq_only!(a, models::AdvancedProcessInstanceKeyFilter),
@@ -1189,12 +1187,10 @@ pub(crate) mod variables_layer {
             Some(models::ScopeKeyFilterProperty::ScopeKey(k)) => {
                 preds.push(eq("scopeKey", canonical_key(&k.0)?))
             }
-            Some(models::ScopeKeyFilterProperty::AdvancedScopeKeyFilter(a)) => {
-                preds.push(eq(
-                    "scopeKey",
-                    key_eq_only!(a, models::AdvancedScopeKeyFilter),
-                ))
-            }
+            Some(models::ScopeKeyFilterProperty::AdvancedScopeKeyFilter(a)) => preds.push(eq(
+                "scopeKey",
+                key_eq_only!(a, models::AdvancedScopeKeyFilter),
+            )),
         }
         match name {
             None => {}
@@ -2147,7 +2143,10 @@ mod variables_layer_tests {
         // A value long enough to be truncated.
         s.export(&[&set(
             1001,
-            &[("big", FeelValue::Str("y".repeat(VARIABLE_VALUE_PREVIEW_LEN + 5)))],
+            &[(
+                "big",
+                FeelValue::Str("y".repeat(VARIABLE_VALUE_PREVIEW_LEN + 5)),
+            )],
         )])
         .unwrap();
         s
@@ -2187,7 +2186,11 @@ mod variables_layer_tests {
 
     /// Some stored variable's key (as the API spells it).
     fn a_key(s: &ReadStore) -> String {
-        let q = body(&json!({ "scopeKey": "1002", "name": "v3" }), &Value::Null, json!({}));
+        let q = body(
+            &json!({ "scopeKey": "1002", "name": "v3" }),
+            &Value::Null,
+            json!({}),
+        );
         let r = nanobpmn_search::variable::search_variables(s, true, Some(&q)).unwrap();
         r.items[0].variable_key.0.clone()
     }
@@ -2243,8 +2246,7 @@ mod variables_layer_tests {
                         let mut end = l["page"]["endCursor"].clone();
                         let mut pages = 0;
                         while let Some(after) = end.as_str().map(str::to_owned) {
-                            let q =
-                                body(&filter, &sort, json!({ "limit": limit, "after": after }));
+                            let q = body(&filter, &sort, json!({ "limit": limit, "after": after }));
                             let (l, r) = both(&s, truncate, &q).expect("cursor page deferred");
                             assert_eq!(l, r, "{filter} {sort} limit {limit} after {after}");
                             end = l["page"]["endCursor"].clone();
@@ -2278,7 +2280,10 @@ mod variables_layer_tests {
             (json!({ "variableKey": "05" }), Value::Null),
             (json!({ "variableKey": { "$in": ["5"] } }), Value::Null),
             (json!({ "variableKey": { "$neq": "5" } }), Value::Null),
-            (json!({ "processInstanceKey": { "$in": ["101"] } }), Value::Null),
+            (
+                json!({ "processInstanceKey": { "$in": ["101"] } }),
+                Value::Null,
+            ),
             (
                 json!({ "processInstanceKey": { "$eq": "101", "$exists": true } }),
                 Value::Null,
@@ -2291,7 +2296,10 @@ mod variables_layer_tests {
             (json!({ "isTruncated": true }), Value::Null),
             (json!({ "tenantId": "other" }), Value::Null),
             (Value::Null, json!([{ "field": "name" }])),
-            (Value::Null, json!([{ "field": "variableKey", "order": "DESC" }])),
+            (
+                Value::Null,
+                json!([{ "field": "variableKey", "order": "DESC" }]),
+            ),
             (
                 Value::Null,
                 json!([{ "field": "variableKey" }, { "field": "name" }]),
@@ -2314,8 +2322,9 @@ mod variables_layer_tests {
     fn total_is_capped_with_has_more_total_items() {
         let s = ReadStore::open(None).unwrap();
         let n = layer::TOTAL_CAP + 3;
-        let vars: Vec<(String, FeelValue)> =
-            (0..n).map(|i| (format!("n{i}"), FeelValue::Int(1))).collect();
+        let vars: Vec<(String, FeelValue)> = (0..n)
+            .map(|i| (format!("n{i}"), FeelValue::Int(1)))
+            .collect();
         let refs: Vec<(&str, FeelValue)> =
             vars.iter().map(|(n, v)| (n.as_str(), v.clone())).collect();
         s.export(&[&set(1000, &refs)]).unwrap();
@@ -2368,10 +2377,12 @@ mod variables_layer_tests {
                 && this.calls.get() < 2 + this.delete_selected
                 && let Ok((page, _)) = &out
             {
-                let rows = this.store.variables_matching(&nanobpmn_read_model::VariablePushdown {
-                    keys: Some(page.items.iter().map(|k| *k as u64).collect()),
-                    ..Default::default()
-                });
+                let rows = this
+                    .store
+                    .variables_matching(&nanobpmn_read_model::VariablePushdown {
+                        keys: Some(page.items.iter().map(|k| *k as u64).collect()),
+                        ..Default::default()
+                    });
                 for r in rows {
                     this.store
                         .export(&[&Event::ProcessInstanceHistoryDeleted {
