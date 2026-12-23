@@ -13,7 +13,7 @@
 //!   per-shard value is the global one.
 
 use crate::query::testing::QueryShape;
-use crate::query::{ColumnType, FieldDecl, IndexDecl, Op, ResourceDecl};
+use crate::query::{ColumnType, ExprSeed, FieldDecl, FieldSeed, IndexDecl, Op, ResourceDecl};
 
 /// Equality and membership: the operators the process searches push down.
 const EQ_IN: &[Op] = &[Op::Eq, Op::In];
@@ -82,6 +82,12 @@ pub const PROCESS_INSTANCES: ResourceDecl = ResourceDecl {
             true,
         ),
     ],
+    seeds: &[FieldSeed {
+        field: "suspended",
+        seed: ExprSeed::NotNull {
+            column: "suspended_date_ms",
+        },
+    }],
     guards: &[],
 };
 
@@ -116,6 +122,13 @@ pub const PROCESS_DEFINITIONS: ResourceDecl = ResourceDecl {
             false,
         ),
     ],
+    seeds: &[FieldSeed {
+        field: "isLatestVersion",
+        seed: ExprSeed::LatestInGroup {
+            group: "process_id",
+            version: "version",
+        },
+    }],
     guards: &[],
 };
 
@@ -371,32 +384,25 @@ pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[
 
 /// This family's entries of the cost-scaling allow-list (#3982); see
 /// [`Family::cost_gaps`](super::Family::cost_gaps).
-pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[
-    crate::query::cost_scaling::CostGap {
-        resource: "process_instances",
-        shape: "filter suspended Eq",
-        reason: "the field reads an expression the generic fixture cannot seed",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4181",
-    },
-    crate::query::cost_scaling::CostGap {
+pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] =
+    &[crate::query::cost_scaling::CostGap {
         resource: "process_definitions",
         shape: "filter isLatestVersion Eq",
-        reason: "the field reads an expression the generic fixture cannot seed",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4181",
-    },
-];
+        reason: "a correlated MAX(version) per row: no index selects on it",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4236",
+    }];
 
 /// This family's entries of the two-field cost ratchet (#3982); see
 /// [`Family::pair_cost_ratchet`](super::Family::pair_cost_ratchet).
 pub const PAIR_COST_RATCHET: &[(&str, usize, &str)] = &[
     (
         "process_definitions",
-        4,
+        3,
         "https://github.com/nanobpm/nano-bpm/issues/4182",
     ),
     (
         "process_instances",
-        16,
+        14,
         "https://github.com/nanobpm/nano-bpm/issues/4182",
     ),
 ];

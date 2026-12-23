@@ -29,7 +29,8 @@ pub use compiler::{
 };
 pub use error::ReadModelError;
 pub use field::{
-    ALL_OPS, ColumnType, FieldDecl, INDEX_PREFIX, IndexDecl, LiteralGuard, Op, ResourceDecl, Value,
+    ALL_OPS, ColumnType, ExprSeed, FieldDecl, FieldSeed, INDEX_PREFIX, IndexDecl, LiteralGuard, Op,
+    ResourceDecl, Value,
 };
 pub use read::{
     Page, QueryStats, RESIDUAL_BATCH, RESIDUAL_CHUNK, ReadOptions, RowBudget, count_matching,

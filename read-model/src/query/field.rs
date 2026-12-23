@@ -80,6 +80,44 @@ pub struct ResourceDecl {
     /// Literal guards that let SQLite use a partial index (see
     /// [`LiteralGuard`]).
     pub guards: &'static [LiteralGuard],
+    /// How the cost-scaling guard seeds a field whose declared column is an
+    /// expression over several table columns (see [`FieldSeed`]).
+    pub seeds: &'static [FieldSeed],
+}
+
+/// How the cost-scaling guard (#3982, #4181) writes table columns so that a
+/// field declared as an expression reads `1` or `0` on a row. Declared next
+/// to the field; the guard checks after seeding that the field's declared
+/// expression agrees with every row it wrote, so a seed cannot drift from
+/// its expression.
+#[derive(Clone, Copy, Debug)]
+pub struct FieldSeed {
+    /// The declared field (by name) the seed writes.
+    pub field: &'static str,
+    pub seed: ExprSeed,
+}
+
+/// The shape of a seedable boolean expression field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExprSeed {
+    /// `(column IS NOT NULL)`: `1` iff the nullable `column` holds a value.
+    NotNull { column: &'static str },
+    /// `1` iff the row's `version` is the greatest among the rows sharing
+    /// its `group` (a correlated `MAX(version)` per group).
+    LatestInGroup {
+        group: &'static str,
+        version: &'static str,
+    },
+}
+
+impl ExprSeed {
+    /// The table columns the seed writes.
+    pub fn columns(&self) -> Vec<&'static str> {
+        match *self {
+            Self::NotNull { column } => vec![column],
+            Self::LatestInGroup { group, version } => vec![group, version],
+        }
+    }
 }
 
 /// A redundant literal `WHERE` term the compiler adds when it is implied.
@@ -123,6 +161,11 @@ impl ResourceDecl {
     /// The declared field called `name`.
     pub fn field(&self, name: &str) -> Option<&'static FieldDecl> {
         self.fields.iter().find(|f| f.name == name)
+    }
+
+    /// The declared [`ExprSeed`] of field `name`, if any.
+    pub fn seed(&self, name: &str) -> Option<ExprSeed> {
+        self.seeds.iter().find(|s| s.field == name).map(|s| s.seed)
     }
 }
 
