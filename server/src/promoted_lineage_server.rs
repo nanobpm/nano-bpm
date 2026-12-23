@@ -694,6 +694,48 @@ impl ServerImpl {
         }
     }
 
+    /// Retires this node's adoption of `p` durably because it is about to
+    /// lead, or be the sole voter of, a new lineage of `p` (a leader-durable
+    /// failover self-promotion or a reclaim hand-off,
+    /// https://github.com/nanobpm/nano-bpm/issues/4280). Call it before the
+    /// new lineage can accept a write. `false` (the record cannot be
+    /// updated) means this node must NOT take leadership. Without a data
+    /// root there is no record. The in-memory pin is cleared by the caller
+    /// once the new lineage is installed ([`Self::clear_adoption_pin`]).
+    pub(crate) fn supersede_adoption_before_leading(&self, p: u64) -> bool {
+        let Some(root) = self.observer_promotion_root() else {
+            return true;
+        };
+        let me = u64::from(self.engine.topology().node_id);
+        match adopted_lineage::supersede_adoption(&root, me, p) {
+            Ok(retired) => {
+                if retired {
+                    tracing::info!(
+                        "partition {p}: node {me} leads a new lineage; its adoption record is \
+                         superseded (#4280)"
+                    );
+                }
+                true
+            }
+            Err(e) => {
+                tracing::error!(
+                    "partition {p}: cannot supersede the adoption record ({e}); refusing to \
+                     take leadership (#4280)"
+                );
+                false
+            }
+        }
+    }
+
+    /// Clears the adopted-lineage pin of `p` (#4280): this node now leads,
+    /// or is the sole voter of, a lineage of its own.
+    pub(crate) fn clear_adoption_pin(&self, p: u64) {
+        self.receiver_adopted
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&p);
+    }
+
     /// The receiver lineages this node recorded before a restart (#3704).
     /// Seeds the promotion register and the completed-adoption record of
     /// each, so the node follows the recorded leader and never forms or

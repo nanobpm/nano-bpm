@@ -20,8 +20,12 @@
 //! formed as a group by this node.
 //!
 //! The record is only ever moved forward (a later adoption of the same
-//! partition overwrites it); it is not retired automatically. Handing voting
-//! back to the returning voters is an operator action
+//! partition overwrites it) or superseded: when this node becomes the leader
+//! or sole voter of the partition again (a leader-durable failover
+//! self-promotion, or a reclaim hand-off), [`supersede_adoption`] retires the
+//! entry durably BEFORE the new lineage accepts a write
+//! (https://github.com/nanobpm/nano-bpm/issues/4280). Otherwise handing
+//! voting back to the returning voters is an operator action
 //! (https://github.com/nanobpm/nano-bpm/issues/4104).
 
 use std::path::{Path, PathBuf};
@@ -162,6 +166,64 @@ pub(crate) fn record_adoption(
 pub(crate) fn discard_voting_log(root: &Path, p: u64) -> std::io::Result<()> {
     remove_dir_if_present(&member_dir(root, p))?;
     sync_dir(&raft_dir(root))
+}
+
+/// `record` without partition `p`'s entry, and whether it had one. Pure.
+pub(crate) fn without_partition(mut record: AdoptionRecord, p: u64) -> (AdoptionRecord, bool) {
+    let before = record.partitions.len();
+    record.partitions.retain(|e| e.partition != p);
+    let had = record.partitions.len() != before;
+    (record, had)
+}
+
+/// Durably retires node `me`'s adoption of partition `p` because this node
+/// is about to lead (or be the sole voter of) a NEW lineage of `p`
+/// (https://github.com/nanobpm/nano-bpm/issues/4280). Call it before the
+/// new lineage can accept a write; `Err` means this node must not take
+/// leadership. Returns whether an entry was retired.
+///
+/// Crash ordering: the old voting log is discarded durably FIRST (a crash
+/// there leaves the record, so boot still hosts a receiver and finishes the
+/// discard; nothing was acknowledged on the new lineage), THEN the entry is
+/// removed atomically. Once the entry is gone there is no old voting log
+/// left to resume, and boot never discards the new lineage's log.
+pub(crate) fn supersede_adoption(root: &Path, me: u64, p: u64) -> std::io::Result<bool> {
+    let _guard = RECORD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(record) = read_record(root).map_err(std::io::Error::other)? else {
+        return Ok(false);
+    };
+    if record.node != me {
+        return Err(std::io::Error::other(format!(
+            "the adopted receiver lineage record {} names node {} but this is node {me}",
+            record_path(root).display(),
+            record.node
+        )));
+    }
+    let (record, had) = without_partition(record, p);
+    if !had {
+        return Ok(false);
+    }
+    discard_voting_log(root, p)?;
+    #[cfg(test)]
+    if SUPERSEDE_CRASH_AFTER_DISCARD.with(|c| c.replace(false)) {
+        return Err(std::io::Error::other("injected crash after the discard"));
+    }
+    if record.partitions.is_empty() {
+        crate::promoted_lineage::remove_file_if_present(&record_path(root))?;
+        sync_dir(&raft_dir(root))?;
+    } else {
+        let bytes = serde_json::to_vec_pretty(&record).map_err(std::io::Error::other)?;
+        write_atomic(&record_path(root), &bytes)?;
+    }
+    Ok(true)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only crash point: the next [`supersede_adoption`] on this thread
+    /// stops after the durable discard, before the record is rewritten.
+    pub(crate) static SUPERSEDE_CRASH_AFTER_DISCARD: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 /// Boot-time recovery for node `me` hosting `num_partitions` partitions:
@@ -418,5 +480,61 @@ mod tests {
         assert!(is_recorded(root.path(), 0));
         assert!(recover_at_boot(root.path(), 0, 1).is_err());
         assert!(record_adoption(root.path(), 0, 0, 9, 3).is_err());
+    }
+
+    /// #4280: retiring an adoption removes only that partition's entry, after
+    /// a durable discard of any leftover old voting log; the last entry
+    /// removes the record file.
+    #[test]
+    fn superseding_retires_only_that_partition() {
+        let root = tempfile::tempdir().expect("tempdir");
+        record_adoption(root.path(), 0, 0, 9, 3).expect("record p0");
+        record_adoption(root.path(), 0, 1, 9, 3).expect("record p1");
+        let leftover = member_dir(root.path(), 0);
+        std::fs::create_dir_all(&leftover).expect("leftover old log");
+        assert_eq!(supersede_adoption(root.path(), 0, 0).ok(), Some(true));
+        assert!(!leftover.exists(), "the old voting log can never resume");
+        assert!(!is_recorded(root.path(), 0));
+        assert!(is_recorded(root.path(), 1));
+        assert_eq!(supersede_adoption(root.path(), 0, 0).ok(), Some(false));
+        assert_eq!(supersede_adoption(root.path(), 0, 1).ok(), Some(true));
+        assert!(!record_path(root.path()).exists());
+        assert_eq!(supersede_adoption(root.path(), 0, 1).ok(), Some(false));
+    }
+
+    /// #4280: a record that cannot be read or names another node refuses
+    /// the supersede, so the caller does not take leadership.
+    #[test]
+    fn an_unupdatable_record_refuses_the_supersede() {
+        let root = tempfile::tempdir().expect("tempdir");
+        record_adoption(root.path(), 1, 0, 9, 3).expect("record");
+        assert!(supersede_adoption(root.path(), 0, 0).is_err(), "foreign");
+        std::fs::write(record_path(root.path()), b"{torn").expect("torn");
+        assert!(supersede_adoption(root.path(), 1, 0).is_err(), "unreadable");
+    }
+
+    /// #4280: a crash between the discard and the record update leaves the
+    /// old adoption (boot hosts a receiver, no log to resume); a crash after
+    /// the update boots with no adoption and keeps the new lineage's log.
+    #[test]
+    fn a_crash_at_any_supersede_step_never_resumes_the_old_log() {
+        let root = tempfile::tempdir().expect("tempdir");
+        record_adoption(root.path(), 0, 0, 9, 3).expect("record");
+        std::fs::create_dir_all(member_dir(root.path(), 0)).expect("leftover");
+        SUPERSEDE_CRASH_AFTER_DISCARD.with(|c| c.set(true));
+        assert!(supersede_adoption(root.path(), 0, 0).is_err());
+        assert!(!member_dir(root.path(), 0).exists());
+        let boot = recover_at_boot(root.path(), 0, 1).expect("boot");
+        assert_eq!(boot.and_then(|r| r.of(0)).map(|e| e.epoch), Some(9));
+
+        assert_eq!(supersede_adoption(root.path(), 0, 0).ok(), Some(true));
+        // The new lineage writes its log after the supersede.
+        let new_log = member_dir(root.path(), 0);
+        std::fs::create_dir_all(&new_log).expect("new lineage log");
+        assert_eq!(recover_at_boot(root.path(), 0, 1), Ok(None));
+        assert!(
+            new_log.exists(),
+            "boot never deletes the newer lineage's log"
+        );
     }
 }

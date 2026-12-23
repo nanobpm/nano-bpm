@@ -186,9 +186,16 @@ never promotes itself.
     log (a leftover one is deleted) and is never formed as a group by this node, so restarted
     returning voters cannot re-form the old quorum beside the promoted observer. A record that is
     unreadable, names another node or an unknown partition refuses to start. The record only
-    moves forward (a later adoption of the partition rewrites it); it is never retired
-    automatically, so voting stays with the promoted lineage until the operator re-forms the
-    cluster (https://github.com/nanobpm/nano-bpm/issues/4104).
+    moves forward (a later adoption of the partition rewrites it) until this node leads the
+    partition again: a `leader-durable` failover self-promotion (the promoted observer was lost)
+    or a reclaim hand-off reservation supersedes the entry durably BEFORE the new lineage exists
+    or the vote can move (https://github.com/nanobpm/nano-bpm/issues/4280). The supersede first
+    deletes any leftover old voting log durably, then removes the entry atomically, and clears the
+    in-memory pin once the new group is installed; a crash in between leaves either the old
+    adoption with nothing acknowledged on the new lineage, or no adoption and no old log to
+    resume, so boot never deletes the log of a newer lineage. A record that cannot be updated
+    refuses the leadership. Otherwise voting stays with the promoted lineage until the operator
+    re-forms the cluster (https://github.com/nanobpm/nano-bpm/issues/4104).
   - **One promotion at a time, per observer.** A node-wide guard serializes requests on one
     observer, and each partition is staged under its own rebuild lock. There is no single lock
     held across every partition from staging to publish, and nothing coordinates two observers:

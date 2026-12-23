@@ -26663,7 +26663,10 @@ impl ServerImpl {
                     let voters: Vec<u64> = m.membership_config.membership().voter_ids().collect();
                     voters == [me]
                 }
+                // #4280: never lead while the adoption record stands.
+                && self.supersede_adoption_before_leading(p)
             {
+                self.clear_adoption_pin(p);
                 if let Err(e) = part.raft.trigger().elect().await {
                     tracing::warn!(
                         partition = p,
@@ -26972,6 +26975,10 @@ impl ServerImpl {
     ) -> Option<Arc<crate::raft::RaftPartition>> {
         let topology = self.engine.topology().clone();
         let me = topology.node_id as u64;
+        // #4280: supersede an adoption durably before the new group exists.
+        if !self.supersede_adoption_before_leading(p) {
+            return None;
+        }
 
         // Tear down the stale group (a learner of the dead leader) before
         // replacing it, so its openraft task and sockets are released. This also
@@ -27034,6 +27041,7 @@ impl ServerImpl {
             part.raft.shutdown().await.ok();
             return None;
         }
+        self.clear_adoption_pin(p);
         metrics::record_promote(p);
         // Block until this fresh single-voter group has actually elected itself
         // (its `current_leader` metric reads `me`) before returning. A sole voter
@@ -27933,6 +27941,13 @@ impl ServerImpl {
         {
             return Err(std::io::Error::other("injected reservation failure"));
         }
+        // #4280: the vote moves on this confirmation; supersede first.
+        if !self.supersede_adoption_before_leading(partition) {
+            return Err(std::io::Error::other(
+                "cannot supersede the adoption record (#4280)",
+            ));
+        }
+        self.clear_adoption_pin(partition);
         let mut prior = self
             .handoff_reservation
             .lock()
