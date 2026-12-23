@@ -368,3 +368,35 @@ pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[
         "https://github.com/nanobpm/nano-bpm/issues/4000",
     ),
 ];
+
+/// This family's entries of the cost-scaling allow-list (#3982); see
+/// [`Family::cost_gaps`](super::Family::cost_gaps).
+pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[
+    crate::query::cost_scaling::CostGap {
+        resource: "process_instances",
+        shape: "filter suspended Eq",
+        reason: "the field reads an expression the generic fixture cannot seed",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4181",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "process_definitions",
+        shape: "filter isLatestVersion Eq",
+        reason: "the field reads an expression the generic fixture cannot seed",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4181",
+    },
+];
+
+/// This family's entries of the two-field cost ratchet (#3982); see
+/// [`Family::pair_cost_ratchet`](super::Family::pair_cost_ratchet).
+pub const PAIR_COST_RATCHET: &[(&str, usize, &str)] = &[
+    (
+        "process_definitions",
+        4,
+        "https://github.com/nanobpm/nano-bpm/issues/4182",
+    ),
+    (
+        "process_instances",
+        16,
+        "https://github.com/nanobpm/nano-bpm/issues/4182",
+    ),
+];

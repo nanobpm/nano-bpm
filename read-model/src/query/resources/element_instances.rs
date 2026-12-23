@@ -351,6 +351,103 @@ pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[(
     "https://github.com/nanobpm/nano-bpm/issues/4001",
 )];
 
+/// This family's entries of the cost-scaling allow-list (#3982); see
+/// [`Family::cost_gaps`](super::Family::cost_gaps).
+pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[
+    crate::query::cost_scaling::CostGap {
+        resource: "element_instances",
+        shape: "sort elementInstanceKey asc",
+        reason: "the sort reads every row into a temp B-tree: no index in unsigned key order",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4001",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "element_instances",
+        shape: "sort elementInstanceKey desc",
+        reason: "the sort reads every row into a temp B-tree: no index in unsigned key order",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4001",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "element_instances",
+        shape: "sort processInstanceKey asc",
+        reason: "the sort reads every row into a temp B-tree: no index in unsigned key order",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4001",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "element_instances",
+        shape: "sort processInstanceKey desc",
+        reason: "the sort reads every row into a temp B-tree: no index in unsigned key order",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4001",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "element_instances",
+        shape: "sort processDefinitionId asc",
+        reason: "the index cannot order a tie group: a page sorts the whole growing group",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "element_instances",
+        shape: "sort processDefinitionId desc",
+        reason: "the index cannot order a tie group: a page sorts the whole growing group",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "element_instances",
+        shape: "sort elementId asc",
+        reason: "the index cannot order a tie group: a page sorts the whole growing group",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "element_instances",
+        shape: "sort elementId desc",
+        reason: "the index cannot order a tie group: a page sorts the whole growing group",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "element_instances",
+        shape: "sort type asc",
+        reason: "the index cannot order a tie group: a page sorts the whole growing group",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "element_instances",
+        shape: "sort type desc",
+        reason: "the index cannot order a tie group: a page sorts the whole growing group",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "element_instances",
+        shape: "sort tenantId asc",
+        reason: "the index cannot order a tie group: a page sorts the whole growing group",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "element_instances",
+        shape: "sort tenantId desc",
+        reason: "the index cannot order a tie group: a page sorts the whole growing group",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "element_instances",
+        shape: "sort startDate asc",
+        reason: "the index cannot order a tie group: a page sorts the whole growing group",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "element_instances",
+        shape: "sort startDate desc",
+        reason: "the index cannot order a tie group: a page sorts the whole growing group",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
+    },
+];
+
+/// This family's entries of the two-field cost ratchet (#3982); see
+/// [`Family::pair_cost_ratchet`](super::Family::pair_cost_ratchet).
+pub const PAIR_COST_RATCHET: &[(&str, usize, &str)] = &[(
+    "element_instances",
+    44,
+    "https://github.com/nanobpm/nano-bpm/issues/4182",
+)];
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "tests")]
 mod tests {

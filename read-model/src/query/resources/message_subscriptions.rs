@@ -115,6 +115,14 @@ pub const INDEXES: &[IndexDecl] = &[
         &["correlation_key"],
     ),
     index("qx_message_subscriptions_element_id", OPEN, &["element_id"]),
+    // A `messageName` + `correlationKey` search (#3894) seeks both columns
+    // instead of walking every row of one name to match a few keys. The
+    // history table's twin is `qx_correlated_message_subscriptions_name_correlation_key`.
+    index(
+        "qx_message_subscriptions_name_correlation_key",
+        OPEN,
+        &["message_name", "correlation_key"],
+    ),
     index(
         "qx_correlated_message_subscriptions_subscription",
         HIST,
@@ -1639,6 +1647,122 @@ pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[
         "correlatedMessageSubscriptions",
         89,
         "https://github.com/nanobpm/nano-bpm/issues/3996",
+    ),
+];
+
+/// This family's entries of the cost-scaling allow-list (#3982); see
+/// [`Family::cost_gaps`](super::Family::cost_gaps).
+pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[
+    crate::query::cost_scaling::CostGap {
+        resource: "messageSubscriptions",
+        shape: "sort messageSubscriptionKey asc",
+        reason: "the sort reads every row into a temp B-tree: no index in unsigned key order",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/3995",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "messageSubscriptions",
+        shape: "sort messageSubscriptionKey desc",
+        reason: "the sort reads every row into a temp B-tree: no index in unsigned key order",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/3995",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "messageSubscriptions",
+        shape: "sort processInstanceKey asc",
+        reason: "the sort reads every row into a temp B-tree: no index in unsigned key order",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/3995",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "messageSubscriptions",
+        shape: "sort processInstanceKey desc",
+        reason: "the sort reads every row into a temp B-tree: no index in unsigned key order",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/3995",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "messageSubscriptions",
+        shape: "sort elementInstanceKey asc",
+        reason: "the sort reads every row into a temp B-tree: no index in unsigned key order",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/3995",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "messageSubscriptions",
+        shape: "sort elementInstanceKey desc",
+        reason: "the sort reads every row into a temp B-tree: no index in unsigned key order",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/3995",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "messageSubscriptions",
+        shape: "sort elementId asc",
+        reason: "the index cannot order a tie group: a page sorts the whole growing group",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "messageSubscriptions",
+        shape: "sort elementId desc",
+        reason: "the index cannot order a tie group: a page sorts the whole growing group",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "messageSubscriptions",
+        shape: "sort messageName asc",
+        reason: "the index cannot order a tie group: a page sorts the whole growing group",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "messageSubscriptions",
+        shape: "sort messageName desc",
+        reason: "the index cannot order a tie group: a page sorts the whole growing group",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "messageSubscriptions",
+        shape: "sort correlationKey asc",
+        reason: "the index cannot order a tie group: a page sorts the whole growing group",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "messageSubscriptions",
+        shape: "sort correlationKey desc",
+        reason: "the index cannot order a tie group: a page sorts the whole growing group",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "correlatedMessageSubscriptions",
+        shape: "sort messageKey asc",
+        reason: "the index cannot order a tie group: a page sorts the whole growing group",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "correlatedMessageSubscriptions",
+        shape: "sort subscriptionKey asc",
+        reason: "the index cannot order a tie group: a page sorts the whole growing group",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "correlatedMessageSubscriptions",
+        shape: "sort processInstanceKey asc",
+        reason: "the index cannot order a tie group: a page sorts the whole growing group",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "correlatedMessageSubscriptions",
+        shape: "sort elementInstanceKey asc",
+        reason: "the index cannot order a tie group: a page sorts the whole growing group",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
+    },
+];
+
+/// This family's entries of the two-field cost ratchet (#3982); see
+/// [`Family::pair_cost_ratchet`](super::Family::pair_cost_ratchet).
+pub const PAIR_COST_RATCHET: &[(&str, usize, &str)] = &[
+    (
+        "correlatedMessageSubscriptions",
+        18,
+        "https://github.com/nanobpm/nano-bpm/issues/4182",
+    ),
+    (
+        "messageSubscriptions",
+        10,
+        "https://github.com/nanobpm/nano-bpm/issues/4182",
     ),
 ];
 

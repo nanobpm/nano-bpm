@@ -238,6 +238,204 @@ pub(super) fn reopen_without_indexes(tag: &str, names: &[&str]) -> (ReadStore, s
     (store, dir)
 }
 
+/// The generic cost-scaling guard (#3982) over one family: every
+/// single-field filter and sort shape of its resources is flat in
+/// non-matching history or on its `cost_gaps` allow-list (and every listed
+/// shape still needs its entry), and the count of non-flat two-field
+/// combinations matches its `pair_cost_ratchet` exactly.
+fn family_costs_are_flat_or_listed(name: &str) {
+    use crate::query::cost_scaling::{HISTORY, cost_shapes, measure, pair_shapes};
+    let family = FAMILIES.iter().find(|f| f.name == name).unwrap();
+    let store = ReadStore::open(None).unwrap();
+    let mut failures = Vec::new();
+    // Every measured resource with the name its gaps and ratchet are keyed
+    // on: the family's own resources, then each twin under its base.
+    let measured: Vec<(&str, &ResourceDecl)> = family
+        .resources
+        .iter()
+        .map(|r| (r.name, r))
+        .chain(family.cost_twins.iter().map(|(base, t)| (*base, t)))
+        .collect();
+    for (base, t) in family.cost_twins {
+        assert!(
+            family
+                .resources
+                .iter()
+                .any(|r| r.name == *base && std::ptr::eq(r.fields, t.fields)),
+            "cost twin {} must share the fields of family resource {base}",
+            t.name
+        );
+    }
+    // Per (gap key, shape): whether any measured resource grew on it, so a
+    // gap is stale only when it is flat on the base and every twin.
+    let mut grew: Vec<(String, String, bool)> = Vec::new();
+    store
+        .with_read_conn(|c| {
+            for &(key, r) in &measured {
+                let listed = |id: &str| {
+                    family
+                        .cost_gaps
+                        .iter()
+                        .any(|g| g.resource == key && g.shape == id)
+                };
+                let shapes = cost_shapes(r);
+                for s in &shapes {
+                    let v = measure(c, r, s, HISTORY).unwrap_or_else(|e| panic!("{} {}: {e}", r.name, s.id()));
+                    if !v.is_flat() && !listed(&s.id()) {
+                        failures.push(format!(
+                            "{} `{}` is not flat in history ({v:?}): fix it, or list it in COST_GAPS with a reason and an issue",
+                            r.name,
+                            s.id()
+                        ));
+                    }
+                    match grew.iter_mut().find(|(k, id, _)| k == key && *id == s.id()) {
+                        Some(e) => e.2 |= !v.is_flat(),
+                        None => grew.push((key.to_string(), s.id(), !v.is_flat())),
+                    }
+                }
+                let mut grows = 0usize;
+                for s in pair_shapes(r) {
+                    let v = measure(c, r, &s, HISTORY).unwrap_or_else(|e| panic!("{} {}: {e}", r.name, s.id()));
+                    if !v.is_flat() {
+                        grows += 1;
+                    }
+                }
+                let want = family
+                    .pair_cost_ratchet
+                    .iter()
+                    .find(|(n, _, _)| *n == key)
+                    .map_or(0, |(_, n, _)| *n);
+                if grows != want {
+                    failures.push(format!(
+                        "{}: {grows} two-field combinations grow, PAIR_COST_RATCHET says {want}",
+                        r.name
+                    ));
+                }
+                for g in family.cost_gaps.iter().filter(|g| g.resource == key) {
+                    if !shapes.iter().any(|s| s.id() == g.shape) {
+                        failures.push(format!("{}: COST_GAPS names unknown shape `{}`", r.name, g.shape));
+                    }
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    for (key, id, grows) in &grew {
+        if !grows
+            && family
+                .cost_gaps
+                .iter()
+                .any(|g| g.resource == key && g.shape == id)
+        {
+            failures.push(format!(
+                "{key} `{id}` is flat now: drop its COST_GAPS entry"
+            ));
+        }
+    }
+    for g in family.cost_gaps {
+        assert!(
+            family.resources.iter().any(|r| r.name == g.resource),
+            "COST_GAPS names resource {} outside family {name}",
+            g.resource
+        );
+        assert!(
+            g.issue.starts_with("https://github.com/") && !g.reason.is_empty(),
+            "{} `{}` needs a reason and an issue URL",
+            g.resource,
+            g.shape
+        );
+    }
+    for (n, _, _) in family.pair_cost_ratchet {
+        assert!(
+            family.resources.iter().any(|r| r.name == *n),
+            "PAIR_COST_RATCHET names resource {n} outside family {name}"
+        );
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// One test per family, so they run in parallel; the list is pinned to
+/// [`FAMILIES`] so a new family cannot be left unguarded.
+macro_rules! cost_guard_tests {
+    ($($test:ident => $family:literal),* $(,)?) => {
+        $(
+            #[test]
+            fn $test() {
+                family_costs_are_flat_or_listed($family);
+            }
+        )*
+
+        #[test]
+        fn every_family_has_a_cost_guard_test() {
+            let guarded = [$($family),*];
+            let all: Vec<&str> = FAMILIES.iter().map(|f| f.name).collect();
+            assert_eq!(guarded.to_vec(), all);
+        }
+    };
+}
+
+cost_guard_tests! {
+    cost_guard_jobs => "jobs",
+    cost_guard_message_subscriptions => "message_subscriptions",
+    cost_guard_decisions => "decisions",
+    cost_guard_process => "process",
+    cost_guard_element_instances => "element_instances",
+    cost_guard_remaining => "remaining",
+    cost_guard_agent_wait => "agent_wait",
+}
+
+/// Red first (#3982): the guard fails on the pre-#3978 jobs `state` filter.
+/// Before #3978 the open-jobs partial indexes did not exist, so `state IN
+/// (CREATED, ACTIVATED)` walked the whole covering key-order index
+/// (`SCAN jobs USING COVERING INDEX qx_jobs_key_order`). The old
+/// index-only plan check passed that plan; the cost guard and the tightened
+/// `plan_scans` both reject it.
+#[test]
+fn cost_guard_catches_the_pre_3978_jobs_state_filter() {
+    use crate::query::cost_scaling::{CostShape, HISTORY, measure_variant};
+    use crate::query::testing::{explain_spec, plan_scans};
+    use crate::query::{Op, PageDirection, Predicate, QuerySpec, Value};
+    let shape = CostShape::Filter {
+        field: "state",
+        op: Op::In,
+    };
+    let store = ReadStore::open(None).unwrap();
+    store
+        .with_read_conn(|c| {
+            // Variant 0: history outside the open-jobs partial index.
+            assert!(
+                measure_variant(c, &jobs::JOBS, &shape, HISTORY, 0)
+                    .unwrap()
+                    .is_flat()
+            );
+            // Back to the pre-#3978 (and pre-#3880) index set.
+            for i in jobs::INDEXES.iter().filter(|i| i.where_clause.is_some()) {
+                c.execute_batch(&format!("DROP INDEX main.\"{}\"", i.name))?;
+            }
+            let v = measure_variant(c, &jobs::JOBS, &shape, HISTORY, 0).unwrap();
+            assert!(!v.is_flat(), "{v:?}");
+            let spec = QuerySpec {
+                predicates: vec![Predicate::new(
+                    "state",
+                    Op::In,
+                    jobs::OPEN_STATES.iter().map(|s| Value::Int(*s)).collect(),
+                )],
+                direction: PageDirection::After,
+                limit: 50,
+                ..QuerySpec::default()
+            };
+            let plan = explain_spec(c, &jobs::JOBS, &spec)?;
+            assert!(
+                plan.iter()
+                    .any(|l| l.trim() == "SCAN jobs USING COVERING INDEX qx_jobs_key_order"),
+                "{plan:?}"
+            );
+            assert!(plan_scans(&plan, "jobs"), "{plan:?}");
+            Ok(())
+        })
+        .unwrap();
+}
+
 /// Every family's declared index exists after each way the store gets a fresh
 /// schema: open, a replay reset and a below-floor reseed (#3933). The indexes
 /// live outside `SCHEMA`, so a rebuild that only recreated `SCHEMA` silently
