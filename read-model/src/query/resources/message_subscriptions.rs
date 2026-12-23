@@ -1761,7 +1761,7 @@ pub const PAIR_COST_RATCHET: &[(&str, usize, &str)] = &[
     ),
     (
         "messageSubscriptions",
-        10,
+        9,
         "https://github.com/nanobpm/nano-bpm/issues/4182",
     ),
 ];

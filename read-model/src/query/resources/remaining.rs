@@ -5,7 +5,7 @@
 //! the indexes that serve them.
 //!
 //! Migrated so far: `searchIncidents` ([`INCIDENTS`]) and `searchUserTasks`
-//! ([`USER_TASKS`]).
+//! ([`USER_TASKS`]) and `searchVariables` ([`VARIABLES`]).
 
 use crate::query::{ColumnType, FieldDecl, IndexDecl, Op, ResourceDecl};
 
@@ -132,8 +132,51 @@ pub const USER_TASKS: ResourceDecl = ResourceDecl {
     guards: &[],
 };
 
+/// `POST /v2/variables/search`.
+///
+/// The layer serves key order only (the default sort, matching the in-memory
+/// pipeline's `variableKey` tie-break); every declared column is `NOT NULL`.
+/// `name` is compared byte-for-byte (SQLite's `BINARY` collation), exactly
+/// as the matcher's `$eq` / `$in`.
+pub const VARIABLES: ResourceDecl = ResourceDecl {
+    name: "variables",
+    table: "variables",
+    key_column: "key",
+    fields: &[
+        FieldDecl {
+            name: "variableKey",
+            column: "key",
+            ty: ColumnType::Key,
+            ops: KEY_OPS,
+            sortable: false,
+        },
+        FieldDecl {
+            name: "processInstanceKey",
+            column: "instance_key",
+            ty: ColumnType::Key,
+            ops: KEY_OPS,
+            sortable: false,
+        },
+        FieldDecl {
+            name: "scopeKey",
+            column: "scope_key",
+            ty: ColumnType::Key,
+            ops: KEY_OPS,
+            sortable: false,
+        },
+        FieldDecl {
+            name: "name",
+            column: "name",
+            ty: ColumnType::Text,
+            ops: &[Op::Eq, Op::In],
+            sortable: false,
+        },
+    ],
+    guards: &[],
+};
+
 /// The family's searchable resources.
-pub const RESOURCES: &[ResourceDecl] = &[INCIDENTS, USER_TASKS];
+pub const RESOURCES: &[ResourceDecl] = &[INCIDENTS, USER_TASKS, VARIABLES];
 
 /// Indexes the family's fields need; applied idempotently at store open.
 /// `processInstanceKey` equality is served by the schema's
@@ -525,6 +568,47 @@ pub const INDEXES: &[IndexDecl] = &[
         ],
         where_clause: None,
     },
+    // `searchVariables` (#4137): key order, unscoped and under each
+    // equality filter, so the capped count and every page read in index
+    // order instead of sorting an instance's (or a name's) whole history.
+    IndexDecl {
+        name: "qx_variables_key_order",
+        table: "variables",
+        columns: &["(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_variables_instance_key",
+        table: "variables",
+        columns: &["instance_key", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_variables_scope_key",
+        table: "variables",
+        columns: &["scope_key", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_variables_name_key",
+        table: "variables",
+        columns: &["name", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    // An instance's variables in one scope, or under one name: equality on
+    // both columns, so neither walks the instance's other variables.
+    IndexDecl {
+        name: "qx_variables_instance_scope_key",
+        table: "variables",
+        columns: &["instance_key", "scope_key", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_variables_instance_name_key",
+        table: "variables",
+        columns: &["instance_key", "name", "(key < 0)", "key"],
+        where_clause: None,
+    },
     // A scope key sorted by a key column (#3884). The compiler orders key
     // sorts as `(col < 0), col, (key < 0), key`; SQLite cannot see that the
     // `(col < 0)` term is constant under `col = ?`, so a sort by the scope's
@@ -735,15 +819,27 @@ pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[(
 
 /// This family's entries of the cost-scaling allow-list (#3982); see
 /// [`Family::cost_gaps`](super::Family::cost_gaps).
-pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[];
+pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[crate::query::cost_scaling::CostGap {
+    resource: "user_tasks",
+    shape: "filter creationDate Gt",
+    reason: "under key order the range is filtered off the key-order index walk",
+    issue: "https://github.com/nanobpm/nano-bpm/issues/4230",
+}];
 
 /// This family's entries of the two-field cost ratchet (#3982); see
 /// [`Family::pair_cost_ratchet`](super::Family::pair_cost_ratchet).
-pub const PAIR_COST_RATCHET: &[(&str, usize, &str)] = &[(
-    "incidents",
-    1,
-    "https://github.com/nanobpm/nano-bpm/issues/4182",
-)];
+pub const PAIR_COST_RATCHET: &[(&str, usize, &str)] = &[
+    (
+        "incidents",
+        1,
+        "https://github.com/nanobpm/nano-bpm/issues/4182",
+    ),
+    (
+        "user_tasks",
+        4,
+        "https://github.com/nanobpm/nano-bpm/issues/4182",
+    ),
+];
 
 #[cfg(test)]
 mod tests {
@@ -1600,8 +1696,14 @@ mod tests {
                     !plan.iter().any(|l| l.contains("TEMP B-TREE")),
                     "{name:?} {sort:?}: {plan:?}"
                 );
+                // The unfiltered page walks an ordering index and stops at
+                // the limit; every filtered page must seek.
                 assert!(
-                    !plan_scans(&plan, "user_tasks"),
+                    if predicates.is_empty() {
+                        plan_is_page_bounded(&plan)
+                    } else {
+                        !plan_scans(&plan, "user_tasks")
+                    },
                     "{name:?} {sort:?}: {plan:?}"
                 );
             }
