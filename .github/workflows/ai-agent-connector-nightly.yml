@@ -1,0 +1,69 @@
+# The real Camunda AI Agent connector against ad-hoc script tools on RF3 (#3388).
+#
+# Runs a 3-node Raft cluster of this build, the pinned connector runtime and a
+# scripted stub OpenAI-compatible model server (no model credentials), and
+# checks nano's side of the agent loop: tool activation, results, scope
+# variables and completion across partitions, plus a member restart mid-loop.
+# All logic lives in scripts/ai-agent-connector-harness.sh +
+# server/tests/ai_agent_connector_e2e.rs, so a run reproduces locally with
+# `scripts/ai-agent-connector-harness.sh run`.
+#
+# NOT a required gate (not in branch protection / .mergify.yml). No retries.
+
+name: AI Agent connector harness (script tools on RF3, nightly)
+
+on:
+  schedule:
+    - cron: '47 4 * * *'
+  workflow_dispatch:
+  pull_request:
+    # Not `synchronize` (#3068): open, reopen and mark-ready cover it.
+    types: [opened, reopened, ready_for_review]
+    paths:
+      - '.github/workflows/ai-agent-connector-nightly.yml'
+      - 'scripts/ai-agent-connector-harness.sh'
+      - 'server/tests/ai_agent_connector_e2e.rs'
+      - 'server/tests/support/stub_openai.rs'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('ai-agent-connector-pr-{0}-{1}', github.event.pull_request.number, github.run_id) || 'ai-agent-connector-main' }}
+  cancel-in-progress: ${{ github.event_name != 'pull_request' }}
+
+jobs:
+  ai-agent-connector:
+    name: ai-agent-connector (connector runtime + stub model, 3-node raft)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build tools
+        uses: ./.github/actions/build-tools
+        with:
+          mold: 'true'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - name: REST codegen (Java + uv)
+        uses: ./.github/actions/rest-codegen
+      - name: Restore the cached openapi-generator JAR (#1684)
+        uses: ./.github/actions/openapi-generator-cache
+      - name: Generate codegen and stub the console
+        run: |
+          make generate
+          make stubs
+      - name: Run the AI Agent connector scenarios
+        env:
+          NANO_CONNECTOR_SCRATCH: ${{ runner.temp }}/ai-agent/runs
+        run: |
+          mkdir -p "$NANO_CONNECTOR_SCRATCH"
+          scripts/ai-agent-connector-harness.sh run
+      - name: Upload node and connector logs on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ai-agent-connector-logs
+          path: ${{ runner.temp }}/ai-agent/runs/**/*.log
+          if-no-files-found: ignore
