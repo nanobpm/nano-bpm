@@ -47,12 +47,16 @@ pub fn plan_uses_index(plan: &[String], index: &str) -> bool {
     })
 }
 
-/// Whether the plan full-scans `table` (a `SCAN` with no index).
+/// Whether the plan walks all of `table`: a `SCAN` of the table itself, or
+/// of any of its indexes (covering or not). An index walk with no seek
+/// constraint reads every entry, so it costs O(table) just like a table
+/// scan (#3982: the pre-#3978 jobs `state` filter read
+/// `SCAN jobs USING COVERING INDEX qx_jobs_key_order` and passed a check
+/// that only flagged index-less scans). A `SEARCH` (a seek) is not a scan.
 pub fn plan_scans(plan: &[String], table: &str) -> bool {
     plan.iter().any(|l| {
         let l = l.trim();
-        (l == format!("SCAN {table}") || l.starts_with(&format!("SCAN {table} ")))
-            && !l.contains("USING")
+        l == format!("SCAN {table}") || l.starts_with(&format!("SCAN {table} "))
     })
 }
 
@@ -395,6 +399,20 @@ mod plan_match_tests {
             }
         }
         assert!(!plan_uses_index(&["SCAN t".into()], "qx_a"));
+    }
+
+    #[test]
+    fn a_full_index_walk_counts_as_a_scan() {
+        use super::plan_scans;
+        // The pre-#3978 jobs `state` plan (#3982): a walk of a whole
+        // covering index is a scan, not a seek.
+        let walk = vec!["SCAN jobs USING COVERING INDEX qx_jobs_key_order".to_string()];
+        assert!(plan_scans(&walk, "jobs"));
+        assert!(plan_scans(&["SCAN jobs USING INDEX qx_a".into()], "jobs"));
+        assert!(plan_scans(&["SCAN jobs".into()], "jobs"));
+        assert!(!plan_scans(&["SCAN jobsx".into()], "jobs"));
+        let seek = vec!["SEARCH jobs USING INDEX qx_s (state=?)".to_string()];
+        assert!(!plan_scans(&seek, "jobs"));
     }
 
     #[test]

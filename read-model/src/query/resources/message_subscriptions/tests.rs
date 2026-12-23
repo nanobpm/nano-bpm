@@ -891,3 +891,280 @@ fn index_served_group_reads_are_bounded_by_the_group_budget() {
         Ok(())
     });
 }
+
+/// Seeds a skewed table: one message name across many correlation keys, so
+/// a single-column index would walk every row of the name (#3894).
+fn seed_one_name_many_keys(c: &Connection) -> Result<(), ReadModelError> {
+    for i in 0..2000i64 {
+        c.execute(
+            "INSERT INTO message_subscriptions (subscription_key, instance_key, \
+             element_instance_key, element_id, message_name, correlation_key, created_at_ms) \
+             VALUES (?1, 1, ?1, 'el', 'hot', ?2, 0)",
+            rusqlite::params![50_000 + i, format!("k{i}")],
+        )?;
+        c.execute(
+            "INSERT INTO correlated_message_subscriptions (message_key, subscription_key, \
+             instance_key, element_instance_key, element_id, message_name, correlation_key, \
+             correlation_time_ms, partition_id) VALUES (?1, ?1, 1, ?1, 'el', 'hot', ?2, 0, 1)",
+            rusqlite::params![50_000 + i, format!("k{i}")],
+        )?;
+    }
+    Ok(())
+}
+
+/// Each resource and the composite index that must serve its
+/// `messageName` + `correlationKey` search.
+const NAME_KEY_INDEXES: [(&ResourceDecl, &str); 2] = [
+    (
+        &MESSAGE_SUBSCRIPTIONS,
+        "qx_message_subscriptions_name_correlation_key",
+    ),
+    (
+        &CORRELATED_MESSAGE_SUBSCRIPTIONS,
+        "qx_correlated_message_subscriptions_name_correlation_key",
+    ),
+];
+
+/// Asserts the combined filter seeks the composite index and returns the
+/// one matching row within a budget far below the name's row count.
+fn assert_name_key_search_uses_composite(c: &Connection) -> Result<(), ReadModelError> {
+    seed_one_name_many_keys(c)?;
+    c.execute_batch("ANALYZE")?;
+    for (resource, index) in NAME_KEY_INDEXES {
+        let preds = vec![
+            Predicate::new("messageName", Op::Eq, vec![Value::Text("hot".into())]),
+            Predicate::new("correlationKey", Op::Eq, vec![Value::Text("k7".into())]),
+        ];
+        let (sql, params) = candidate_sql(resource, preds, 10, None)?;
+        let plan = crate::query::read::explain(c, &sql, &params)?;
+        assert!(
+            // The history's ascending and `_desc` twins seek alike.
+            crate::query::testing::plan_uses_index(&plan, index)
+                || crate::query::testing::plan_uses_index(&plan, &format!("{index}_desc")),
+            "{}: {plan:?}",
+            resource.name
+        );
+        assert!(
+            plan.iter()
+                .any(|l| l.contains("message_name=? AND correlation_key=?")),
+            "{} does not seek both columns: {plan:?}",
+            resource.name
+        );
+    }
+    let name_key = || {
+        vec![
+            Predicate::new("messageName", Op::Eq, vec![Value::Text("hot".into())]),
+            Predicate::new("correlationKey", Op::Eq, vec![Value::Text("k7".into())]),
+        ]
+    };
+    assert_eq!(open_subscriptions(c, name_key(), 10)?.len(), 1);
+    assert_eq!(correlations(c, name_key(), 10, false)?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn name_and_correlation_key_searches_seek_the_composite_index() {
+    with_seeded(assert_name_key_search_uses_composite);
+}
+
+/// A store opened by a build without the #3894 composite index gains it on
+/// reopen (indexes apply at every open, so no schema version bump), and the
+/// reopened store serves the combined search through it.
+#[test]
+fn reopening_an_older_store_adds_the_name_correlation_key_index() {
+    let (store, dir) = crate::query::resources::tests::reopen_without_indexes(
+        "3894",
+        &["qx_message_subscriptions_name_correlation_key"],
+    );
+    drop(store);
+    let c = Connection::open(dir.join("rm.sqlite")).unwrap();
+    assert_name_key_search_uses_composite(&c).unwrap();
+    drop(c);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Seeds a start-heavy history (2000 message-start correlations) and one
+/// non-interrupting subscription with a long instance-scoped history, then
+/// `ANALYZE`s: the shape the settled reads must not walk or sort (#4142
+/// review).
+fn seed_start_heavy_and_long_history(c: &Connection) -> Result<(), ReadModelError> {
+    for i in 0..2000i64 {
+        c.execute(
+            "INSERT INTO correlated_message_subscriptions (message_key, subscription_key, \
+             instance_key, element_instance_key, element_id, message_name, correlation_key, \
+             correlation_time_ms, partition_id) VALUES (?1, ?1, 0, 0, 'start', ?2, '', 0, 1)",
+            rusqlite::params![9000 + i, format!("msg{}", i % 4)],
+        )?;
+    }
+    for i in 0..500i64 {
+        c.execute(
+            "INSERT INTO correlated_message_subscriptions (message_key, subscription_key, \
+             instance_key, element_instance_key, element_id, message_name, correlation_key, \
+             correlation_time_ms, partition_id) VALUES (?1, 77777, 11, 501, 'el1', 'msg1', \
+             'ck1', 0, 1)",
+            [20000 + i],
+        )?;
+    }
+    c.execute_batch("ANALYZE")?;
+    Ok(())
+}
+
+/// #4142 review: every settled read in subscription-key order — each
+/// signed half, bounded or not, in both directions, under every pushed
+/// filter — is served by the instance-scoped subscription-key index with no
+/// temp sort, so neither the start-heavy prefix nor a filtered candidate
+/// set is sorted before `LIMIT`.
+#[test]
+fn settled_subscription_key_walks_use_the_scoped_index_and_never_sort() {
+    with_seeded(|c| {
+        seed_start_heavy_and_long_history(c)?;
+        let mut filters = vec![vec![]];
+        filters.extend(
+            predicates(&CORRELATED_MESSAGE_SUBSCRIPTIONS)
+                .into_iter()
+                .map(|p| vec![p]),
+        );
+        for preds in filters {
+            let where_ =
+                crate::query::predicate_clauses(&CORRELATED_MESSAGE_SUBSCRIPTIONS, &preds)?;
+            for negative in [false, true] {
+                for bounded in [false, true] {
+                    for ascending in [false, true] {
+                        let mut clauses = where_.clauses.clone();
+                        clauses.push(INSTANCE_SCOPED.to_owned());
+                        clauses.push(format!(
+                            "subscription_key {} 0",
+                            if negative { "<" } else { ">=" }
+                        ));
+                        let mut params = where_.params.clone();
+                        if bounded {
+                            clauses.push(format!(
+                                "subscription_key {} ?",
+                                if ascending { ">" } else { "<" }
+                            ));
+                            params.push(Value::Int(5));
+                        }
+                        params.push(Value::Int(10));
+                        let sql = subscription_range_sql(
+                            HIST,
+                            CORRELATED_MESSAGE_SUBSCRIPTION_COLS,
+                            &clauses,
+                            ascending,
+                            settled_key_order_index(&CORRELATED_MESSAGE_SUBSCRIPTIONS, &preds),
+                        );
+                        let plan = crate::query::explain(c, &sql, &params)?;
+                        assert!(
+                            crate::query::testing::plan_uses_index(
+                                &plan,
+                                settled_key_order_index(&CORRELATED_MESSAGE_SUBSCRIPTIONS, &preds)
+                            ) && !plan.iter().any(|l| l.contains("TEMP B-TREE")),
+                            "{preds:?}: {sql}: {plan:?}"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    });
+}
+
+/// #4142 review: the batched latest-correlation read seeks each key's
+/// newest matching row (`ORDER BY rowid DESC LIMIT 1` on the scoped
+/// subscription-key index) instead of aggregating its whole history, under
+/// every pushed filter, and still returns exactly the newest matching row.
+#[test]
+fn latest_settled_correlations_seek_one_row_per_key() {
+    with_seeded(|c| {
+        seed_start_heavy_and_long_history(c)?;
+        let mut filters = vec![vec![]];
+        filters.extend(
+            predicates(&CORRELATED_MESSAGE_SUBSCRIPTIONS)
+                .into_iter()
+                .map(|p| vec![p]),
+        );
+        for preds in &filters {
+            let on_key = preds.iter().any(|p| p.field == "subscriptionKey");
+            let where_ = crate::query::predicate_clauses(&CORRELATED_MESSAGE_SUBSCRIPTIONS, preds)?;
+            let (row, key) = if on_key {
+                (Vec::new(), where_.clauses.clone())
+            } else {
+                (where_.clauses.clone(), Vec::new())
+            };
+            let mut clauses = row;
+            clauses.push(INSTANCE_SCOPED.to_owned());
+            clauses.push("subscription_key = wanted.subscription_key".to_owned());
+            let mut params = vec![Value::Int(77777), Value::Int(1001)];
+            params.extend(where_.params.clone());
+            let sql = latest_settled_sql(2, &clauses, &key);
+            let plan = crate::query::explain(c, &sql, &params)?;
+            assert!(
+                crate::query::testing::plan_uses_index(
+                    &plan,
+                    "qx_correlated_message_subscriptions_scoped_subscription"
+                ) && !plan.iter().any(|l| l.contains("TEMP B-TREE")),
+                "{preds:?}: {sql}: {plan:?}"
+            );
+        }
+        let got = latest_settled_correlations(c, &[], &[77777])?;
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].message_key, 20499, "the newest correlation wins");
+        let none = latest_settled_correlations(
+            c,
+            &[Predicate::new(
+                "messageName",
+                Op::Eq,
+                vec![Value::Text("nope".into())],
+            )],
+            &[77777],
+        )?;
+        assert!(none.is_empty());
+        let in_key = |keys: Vec<i64>| {
+            latest_settled_correlations(
+                c,
+                &[Predicate::new(
+                    "subscriptionKey",
+                    Op::In,
+                    keys.into_iter().map(Value::Int).collect(),
+                )],
+                &[77777],
+            )
+        };
+        assert_eq!(in_key(vec![77777, 5])?.len(), 1, "a key the filter admits");
+        assert!(in_key(vec![5])?.is_empty(), "a key the filter excludes");
+        Ok(())
+    });
+}
+
+/// #4142 review: a single-value equality on any indexed history column
+/// seeks its own `(column, subscription_key)` scoped index, so a selective
+/// filter with no match reads no unrelated history; every mapped index is
+/// declared with exactly those columns under the scoped predicate.
+#[test]
+fn selective_equalities_pick_their_own_key_order_index() {
+    for (column, name) in SCOPED_KEY_ORDER_INDEXES {
+        let decl = INDEXES.iter().find(|i| i.name == name).expect("declared");
+        assert_eq!(decl.columns, &[column, "subscription_key"]);
+        assert_eq!(decl.where_clause, Some(INSTANCE_SCOPED));
+        let f = CORRELATED_MESSAGE_SUBSCRIPTIONS
+            .fields
+            .iter()
+            .find(|f| f.column == column)
+            .expect("field");
+        let v = match f.ty {
+            ColumnType::Text => Value::Text("x".into()),
+            _ => Value::Int(1),
+        };
+        for op in [Op::Eq, Op::In] {
+            let preds = vec![Predicate::new(f.name, op, vec![v.clone()])];
+            assert_eq!(
+                settled_key_order_index(&CORRELATED_MESSAGE_SUBSCRIPTIONS, &preds),
+                name
+            );
+        }
+        let multi = vec![Predicate::new(f.name, Op::In, vec![v.clone(), v.clone()])];
+        assert_eq!(
+            settled_key_order_index(&CORRELATED_MESSAGE_SUBSCRIPTIONS, &multi),
+            "qx_correlated_message_subscriptions_scoped_subscription"
+        );
+    }
+}

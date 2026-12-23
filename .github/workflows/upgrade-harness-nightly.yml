@@ -76,6 +76,10 @@ jobs:
           # #3177: ad-hoc script tools (#2906) across the upgrade.
           - feature: adhoc-script-tools-v1
             allow-unreleased: '1'
+          # #4063: staged scope-teardown announcements (#3698, cluster
+          # version 20), the RELEASE.md 1e2 check against the previous release.
+          - feature: scope-teardown-stages-v1
+            allow-unreleased: ''
           # #4103 (RELEASE.md section 1e2): staged signal recipient output
           # (#3611 / #4052, cluster version 21) across the upgrade, with a
           # really oversized recipient, restart replay, a snapshot install

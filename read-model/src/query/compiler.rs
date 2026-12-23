@@ -426,13 +426,29 @@ pub fn compile(
         }
         sql
     };
-    let sql = if let [(arm, arm_params, _)] = arms.as_slice() {
+    let sql = if let [(arm, arm_params, arm_order)] = arms.as_slice() {
         // The sort value is selected under an alias and ordered by that alias:
         // SQLite reads a bare integer-literal `ORDER BY` term as a result-column
         // position, so ordering by a constant-expression column (`"0"`, `"1"`)
         // directly would fail or silently sort by the wrong column.
-        let mut sql = arm_sql(arm, "");
-        sql.push_str(&order_by(key, SORT_ALIAS));
+        //
+        // A lone cursor arm keeps its own `ORDER BY` too: a key arm fixes the
+        // key's unsigned half, and ordering it by the full `(key < 0), key`
+        // tuple would sort the whole range before the cursor ahead of `LIMIT`
+        // (a `searchBefore` deep page, #3922).
+        let sql = match arm_order {
+            Some(o) => {
+                let mut sql = arm_sql(arm, &format!(" AS {KEY_ALIAS}"));
+                sql.push_str(o);
+                sql
+            }
+            None => {
+                let mut sql = arm_sql(arm, "");
+                sql.push_str(&order_by(key, SORT_ALIAS));
+                sql
+            }
+        };
+        let mut sql = sql;
         sql.push_str(" LIMIT ?");
         params.extend(arm_params.iter().cloned());
         params.push(limit);

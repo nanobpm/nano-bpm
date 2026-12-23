@@ -3072,30 +3072,59 @@ fn deletion_tombstones(conn: &Connection) -> rusqlite::Result<Vec<i64>> {
     rows.collect()
 }
 
-/// Rewrites incident `created_at_ms` values a pre-saturation build stored as a
+/// Rewrites `created_at_ms` values a pre-saturation build stored as a
 /// wrapped negative `i64` (a `u64` past `i64::MAX` cast with `as`) to the value
-/// a current insert saturates to (`i64::MAX`). The row mapper clamps a
-/// negative value to 0 while SQL orders it below 0, so a legacy row would make
-/// `creationTime` cursors disagree with stored order and repeat a page.
+/// a current insert saturates to (`i64::MAX`), in every table whose search
+/// sorts on it (`incidents`, `user_tasks`). The row mapper clamps a negative
+/// value to 0 while SQL orders it below 0, so a legacy row would make
+/// creation-time cursors disagree with stored order and repeat a page.
 /// Idempotent and runs on every open, so an already-current database that a
 /// legacy build wrote is healed too.
-fn normalize_legacy_incident_timestamps(conn: &Connection) -> rusqlite::Result<()> {
-    if !table_exists(conn, "incidents")? {
-        return Ok(());
+fn normalize_legacy_created_timestamps(conn: &Connection) -> rusqlite::Result<()> {
+    for table in ["incidents", "user_tasks"] {
+        if !table_exists(conn, table)? {
+            continue;
+        }
+        // The retained completion instant of a terminal user task wrapped
+        // the same way (it is bounded below by creation), so repair it too;
+        // NULL (an open task) is never `< 0` and stays NULL.
+        for col in ["created_at_ms", "completion_date_ms"] {
+            let has_col = conn
+                .query_row(
+                    &format!("SELECT 1 FROM pragma_table_info('{table}') WHERE name = '{col}'"),
+                    [],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if has_col {
+                conn.execute(
+                    &format!("UPDATE {table} SET {col} = ?1 WHERE {col} < 0"),
+                    params![i64::MAX],
+                )?;
+            }
+        }
     }
-    let has_col = conn
-        .query_row(
-            "SELECT 1 FROM pragma_table_info('incidents') WHERE name = 'created_at_ms'",
-            [],
-            |_| Ok(()),
-        )
-        .optional()?
-        .is_some();
-    if has_col {
-        conn.execute(
-            "UPDATE incidents SET created_at_ms = ?1 WHERE created_at_ms < 0",
-            params![i64::MAX],
-        )?;
+    // A terminal update stores `MAX(created_at_ms, completed_at)`, so a legacy
+    // row with a wrapped creation keeps a small completion instant that is now
+    // below the repaired creation; replay yields completion >= creation, so
+    // lift it to match. NULL (an open task) stays NULL.
+    if table_exists(conn, "user_tasks")? {
+        let has_col = conn
+            .query_row(
+                "SELECT 1 FROM pragma_table_info('user_tasks') WHERE name = 'completion_date_ms'",
+                [],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if has_col {
+            conn.execute(
+                "UPDATE user_tasks SET completion_date_ms = created_at_ms \
+                 WHERE completion_date_ms IS NOT NULL AND completion_date_ms < created_at_ms",
+                [],
+            )?;
+        }
     }
     Ok(())
 }
@@ -4051,6 +4080,7 @@ fn incident_kind_from(code: i64) -> IncidentKind {
 
 // --- denormalized read rows (carry everything a result projection needs) ---
 
+#[derive(Clone)]
 pub struct ProcessInstanceRow {
     pub key: Key,
     pub process_id: String,
@@ -5961,7 +5991,7 @@ impl ReadStore {
                 set_instance_history_deletion_boundary(conn, nb)?;
             }
         }
-        normalize_legacy_incident_timestamps(conn)?;
+        normalize_legacy_created_timestamps(conn)?;
         if stored_version == Some(SCHEMA_VERSION) {
             return Ok(());
         }
@@ -9788,6 +9818,12 @@ impl ReadStore {
     pub fn incidents_matching(&self, pushdown: &RowPushdown) -> Vec<IncidentRow> {
         self.rows_matching(PushdownTable::Incidents, pushdown, map_incident)
     }
+
+    /// The user-task rows admitted by `pushdown`: `keys` → primary key,
+    /// `instance_keys` → `idx_user_tasks_instance`. Superset-safe.
+    pub fn user_tasks_matching(&self, pushdown: &RowPushdown) -> Vec<UserTaskRow> {
+        self.rows_matching(PushdownTable::UserTasks, pushdown, map_user_task)
+    }
 }
 
 /// Above this many `$in` values a pushdown predicate is skipped (left to the
@@ -9884,6 +9920,7 @@ pub enum PushdownTable {
     ElementInstances,
     Jobs,
     Incidents,
+    UserTasks,
 }
 
 impl PushdownTable {
@@ -9919,6 +9956,13 @@ impl PushdownTable {
             PushdownTable::Incidents => (
                 "incidents",
                 INCIDENT_COLS,
+                "key",
+                Some("instance_key"),
+                None,
+            ),
+            PushdownTable::UserTasks => (
+                "user_tasks",
+                USER_TASK_COLS,
                 "key",
                 Some("instance_key"),
                 None,
@@ -10934,7 +10978,30 @@ fn instance_identity(
     state: &nanobpmn_engine_core::State,
     inst: &nanobpmn_engine_core::ProcessInstance,
 ) -> rusqlite::Result<(String, i32)> {
-    let pinned = (inst.process_definition_key != 0)
+    if let Some(identity) = deployed_identity(state, inst) {
+        return Ok(identity);
+    }
+    Ok(tx
+        .cquery_row(
+            "SELECT key, version FROM process_definitions WHERE process_id = ?1 \
+             ORDER BY version DESC LIMIT 1",
+            params![inst.process_id],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i32>(1)?)),
+        )
+        .optional()?
+        .map(|(k, v)| (k.to_string(), v))
+        .unwrap_or_else(|| ("-1".to_string(), 0)))
+}
+
+/// The `(definition key, version)` an instance is pinned to, resolved from
+/// engine state alone (live definition, deletion archive, then the latest
+/// definition of its process id for a legacy unpinned instance). `None` when
+/// the state carries no matching definition.
+fn deployed_identity(
+    state: &nanobpmn_engine_core::State,
+    inst: &nanobpmn_engine_core::ProcessInstance,
+) -> Option<(String, i32)> {
+    (inst.process_definition_key != 0)
         .then(|| {
             state
                 .process_by_key(inst.process_definition_key)
@@ -10949,20 +11016,90 @@ fn instance_identity(
         // #3104 review: an unpinned (legacy) instance resolves against the
         // snapshot's own latest definition first, so a pass that runs before
         // the seed projects `process_definitions` already sees the target.
-        .or_else(|| state.processes.get(&inst.process_id));
-    if let Some(deployed) = pinned {
-        return Ok((deployed.key.to_string(), deployed.version));
+        .or_else(|| state.processes.get(&inst.process_id))
+        .map(|deployed| (deployed.key.to_string(), deployed.version))
+}
+
+/// Builds the read-model row of instance `key` straight from engine `state`,
+/// with the same mapping the snapshot seed projects (`process_definition_id`
+/// is the process id, suspension from `suspended_at`). Serves a by-key read
+/// from a Raft replica's engine while the partition's projecting owner is
+/// unreachable (#4165). Engine state records no completion instant, so a
+/// terminal instance reports no `end_date_ms` rather than a per-request time
+/// that would change on every read and disagree with the owner's projection.
+pub fn process_instance_row_from_state(
+    state: &nanobpmn_engine_core::State,
+    key: Key,
+) -> Option<ProcessInstanceRow> {
+    process_instance_row_from_instance(state, state.instances.get(&key)?)
+}
+
+/// The row of `inst` resolved against engine `state` (its deployed definition
+/// identity). Shared by the resident and the cold-tier lookups (#4165), so a
+/// cold instance projects exactly like a resident one.
+pub fn process_instance_row_from_instance(
+    state: &nanobpmn_engine_core::State,
+    inst: &nanobpmn_engine_core::ProcessInstance,
+) -> Option<ProcessInstanceRow> {
+    let (process_definition_key, version) =
+        deployed_identity(state, inst).unwrap_or_else(|| ("-1".to_string(), 0));
+    let state_value = if inst.suspended_at.is_some() && inst.state == ProcessInstanceState::Active {
+        ProcessInstanceState::Suspended
+    } else {
+        inst.state
+    };
+    Some(ProcessInstanceRow {
+        key: inst.key,
+        process_id: inst.process_id.clone(),
+        process_definition_id: inst.process_id.clone(),
+        process_definition_key,
+        version,
+        state: state_value,
+        start_date_ms: inst.created_at,
+        has_incident: !inst.incidents.is_empty(),
+        tags: inst.tags.clone(),
+        business_id: inst.business_id.clone(),
+        parent_process_instance_key: inst.parent_process_instance_key,
+        parent_element_instance_key: inst.parent_element_instance_key,
+        suspended_date_ms: inst.suspended_at,
+        end_date_ms: None,
+    })
+}
+
+/// The row of instance `key` followed by the rows of its call-activity
+/// ancestors, all read from engine `state` (#4165). A replica answering for an
+/// unreachable owner has none of the partition's rows in its read model, so the
+/// ancestor chain must come from the same engine to resolve the true
+/// `rootProcessInstanceKey`. The walk stops at a missing ancestor or a cycle.
+pub fn process_instance_chain_from_state(
+    state: &nanobpmn_engine_core::State,
+    key: Key,
+) -> Vec<ProcessInstanceRow> {
+    process_instance_chain_with(key, |k| process_instance_row_from_state(state, k))
+}
+
+/// The row of instance `key` followed by its ancestors' rows, each produced by
+/// `row_of` (#4165). The single chain walk for every instance source (resident
+/// state, or resident plus the cold tier), so a cold instance or ancestor
+/// cannot be silently skipped by one source. Stops at a missing ancestor or a
+/// cycle (a repeated key), so it is bounded by the number of distinct keys.
+pub fn process_instance_chain_with(
+    key: Key,
+    mut row_of: impl FnMut(Key) -> Option<ProcessInstanceRow>,
+) -> Vec<ProcessInstanceRow> {
+    let mut rows: Vec<ProcessInstanceRow> = Vec::new();
+    let mut next = Some(key);
+    while let Some(k) = next {
+        if rows.iter().any(|r| r.key == k) {
+            break;
+        }
+        let Some(row) = row_of(k) else {
+            break;
+        };
+        next = row.parent_process_instance_key;
+        rows.push(row);
     }
-    Ok(tx
-        .cquery_row(
-            "SELECT key, version FROM process_definitions WHERE process_id = ?1 \
-             ORDER BY version DESC LIMIT 1",
-            params![inst.process_id],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i32>(1)?)),
-        )
-        .optional()?
-        .map(|(k, v)| (k.to_string(), v))
-        .unwrap_or_else(|| ("-1".to_string(), 0)))
+    rows
 }
 
 /// Whether a snapshot message subscription is a LIVE wait the read model
@@ -12761,7 +12898,8 @@ fn project_engine_state_rows(
                 ut.due_date.as_ref(),
                 ut.follow_up_date.as_ref(),
                 ut.priority,
-                ut.created_at as i64,
+                // Saturate (see `normalize_legacy_created_timestamps`).
+                i64::try_from(ut.created_at).unwrap_or(i64::MAX),
                 def_id,
                 def_key,
                 version,
@@ -12774,7 +12912,12 @@ fn project_engine_state_rows(
                 // is never null nor before `creationDate` (#2924). An
                 // already-projected instant is kept (ON CONFLICT).
                 (ut.state != UserTaskState::Created).then(|| {
-                    terminal_instant(ut.terminal_at.unwrap_or(0), now_ms).max(ut.created_at) as i64
+                    // Saturate like creation, so a `u64::MAX` instant agrees
+                    // with the event-driven projection instead of wrapping.
+                    i64::try_from(
+                        terminal_instant(ut.terminal_at.unwrap_or(0), now_ms).max(ut.created_at),
+                    )
+                    .unwrap_or(i64::MAX)
                 }),
             ],
         )?;
@@ -13926,7 +14069,7 @@ fn set_user_task_terminal(
         params![
             user_task_key as i64,
             user_task_state_code(state),
-            at_ms as i64
+            i64::try_from(at_ms).unwrap_or(i64::MAX)
         ],
     )?;
     Ok(())
@@ -15581,7 +15724,7 @@ fn project_event(
                     due_date,
                     follow_up_date,
                     *priority,
-                    *created_at as i64,
+                    i64::try_from(*created_at).unwrap_or(i64::MAX),
                     def_id,
                     def_key,
                     version,
@@ -17621,6 +17764,49 @@ pub(crate) mod writability_tests {
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(rows, vec![(1, 0), (2, i64::MAX)]);
+    }
+
+    /// The same saturation for `user_tasks.created_at_ms` (the
+    /// `searchUserTasks` `creationDate` sort, #3878).
+    #[test]
+    fn reopen_normalizes_legacy_negative_user_task_timestamps() {
+        let path = scratch_db();
+        {
+            let store = ReadStore::open(Some(&path)).expect("fresh open");
+            let conn = store.conn.lock().unwrap();
+            conn.execute_batch(
+                "INSERT INTO user_tasks (key, instance_key, element_instance_key, element_id, \
+                 state, created_at_ms, process_definition_id, process_definition_key, \
+                 process_definition_version, completion_date_ms) VALUES \
+                 (1, 10, 11, 'a', 0, 0, 'p', '1', 1, NULL), \
+                 (2, 10, 12, 'b', 0, -1, 'p', '1', 1, NULL), \
+                 (3, 10, 13, 'c', 1, -1, 'p', '1', 1, -1), \
+                 (4, 10, 14, 'd', 1, 5, 'p', '1', 1, 7), \
+                 (5, 10, 15, 'e', 1, -1, 'p', '1', 1, 5000);",
+            )
+            .unwrap();
+        }
+        let store = ReadStore::open(Some(&path)).expect("legacy reopen");
+        let conn = store.conn.lock().unwrap();
+        let rows: Vec<(i64, i64, Option<i64>)> = conn
+            .prepare("SELECT key, created_at_ms, completion_date_ms FROM user_tasks ORDER BY key")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        // A wrapped completion instant saturates like creation (matching a
+        // journal replay); NULL and in-range instants are untouched.
+        assert_eq!(
+            rows,
+            vec![
+                (1, 0, None),
+                (2, i64::MAX, None),
+                (3, i64::MAX, Some(i64::MAX)),
+                (4, 5, Some(7)),
+                (5, i64::MAX, Some(i64::MAX)),
+            ]
+        );
     }
 
     #[test]
@@ -21329,6 +21515,89 @@ mod definition_xml_tests {
     /// The genuinely-HELD case is a returned-to-`Created` row whose
     /// `last_update_ms` has advanced past `created_at_ms` (non-fresh); see
     /// `replayed_activation_is_held_on_a_non_fresh_row`.
+    /// #4165 review: a replica read of a nested call-activity instance walks
+    /// its whole ancestor chain from engine state (so the root is the top-level
+    /// instance, not the immediate parent), and a terminal instance reports a
+    /// stable (absent) end date instead of the request time.
+    #[test]
+    fn replica_chain_reaches_top_level_root_and_terminal_end_date_is_stable() {
+        use nanobpmn_engine_core::{ProcessInstance, ProcessInstanceState, State};
+
+        use crate::store::{
+            RootResolver, process_instance_chain_from_state, process_instance_row_from_state,
+        };
+
+        let mk = |key: u64, parent: Option<u64>, st: ProcessInstanceState| ProcessInstance {
+            start_message_key: None,
+            key,
+            process_id: "p".to_string(),
+            process_definition_key: 0,
+            state: st,
+            terminated_epoch: 0,
+            suspended_at: None,
+            created_at: 50,
+            tags: Vec::new(),
+            business_id: None,
+            parent_process_instance_key: parent,
+            parent_element_instance_key: None,
+            active: Default::default(),
+            scopes: Default::default(),
+            variables: Default::default(),
+            join_counts: Default::default(),
+            join_flow_arrivals: Default::default(),
+            join_instances: Default::default(),
+            parked_joins: Default::default(),
+            activating: Default::default(),
+            gateway_routes: Default::default(),
+            races: Default::default(),
+            gateway_subscriptions: Default::default(),
+            gateway_triggers: Default::default(),
+            latched_activations: Default::default(),
+            incidents: Vec::new(),
+            variables_spilled: false,
+            multi_instances: Default::default(),
+            adhoc_instances: Default::default(),
+            scope_parents: Default::default(),
+            scope_variables: Default::default(),
+            esp_held_payloads: Default::default(),
+            compensable: Default::default(),
+            compensation_waits: Default::default(),
+            agent_instances: Default::default(),
+            agent_history: Default::default(),
+            migrations: Vec::new(),
+            last_root_completed: None,
+        };
+        let mut state = State::default();
+        state
+            .instances
+            .insert(1, mk(1, None, ProcessInstanceState::Active));
+        state
+            .instances
+            .insert(2, mk(2, Some(1), ProcessInstanceState::Active));
+        state
+            .instances
+            .insert(3, mk(3, Some(2), ProcessInstanceState::Completed));
+
+        let chain = process_instance_chain_from_state(&state, 3);
+        assert_eq!(
+            chain.iter().map(|r| r.key).collect::<Vec<_>>(),
+            vec![3, 2, 1]
+        );
+        let resolver = RootResolver::new(|k| chain.iter().find(|r| r.key == k).cloned());
+        assert_eq!(resolver.root_of_row(&chain[0]), 1);
+
+        let first = process_instance_row_from_state(&state, 3).map(|r| r.end_date_ms);
+        let again = process_instance_row_from_state(&state, 3).map(|r| r.end_date_ms);
+        assert_eq!(first, Some(None));
+        assert_eq!(first, again);
+
+        // A self-parent cycle terminates.
+        state
+            .instances
+            .insert(4, mk(4, Some(4), ProcessInstanceState::Active));
+        assert_eq!(process_instance_chain_from_state(&state, 4).len(), 1);
+    }
+
     #[test]
     fn seed_from_engine_state_seeds_the_replay_floor_from_the_max_job_instant() {
         use nanobpmn_engine_core::{Job, JobKind, ProcessInstance, State};
@@ -33638,6 +33907,48 @@ mod read_surface_tests {
         );
     }
 
+    /// A terminal task created at `u64::MAX` reseeds with a saturated
+    /// completion instant (as a journal replay stores), never a wrapped
+    /// negative value the row mapper reads as 0 (#3878).
+    #[test]
+    fn reseed_saturates_an_oversized_user_task_completion_instant() {
+        let mut state = nanobpmn_engine_core::State::default();
+        state.user_tasks.insert(
+            100,
+            nanobpmn_engine_core::UserTask {
+                key: 100,
+                instance_key: 1,
+                element_instance_key: 1_100,
+                element_id: "t".into(),
+                state: UserTaskState::Completed,
+                assignee: None,
+                candidate_groups: Vec::new(),
+                candidate_users: Vec::new(),
+                due_date: None,
+                follow_up_date: None,
+                priority: 50,
+                form_key: None,
+                external_form_reference: None,
+                created_at: u64::MAX,
+                pending: None,
+                terminal_at: Some(5_000),
+            },
+        );
+        let store = ReadStore::open(None).expect("in-memory read store opens");
+        store.seed_from_engine_state(&state).expect("reseed");
+        let row: (i64, i64) = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT created_at_ms, completion_date_ms FROM user_tasks WHERE key = 100",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (i64::MAX, i64::MAX));
+    }
+
     /// #2924: a snapshot reseed that holds a task as CREATED over an existing
     /// terminal row (an older snapshot, rollback/replay) reopens the row, so it
     /// must clear the completion date (state CREATED <=> no date); a terminal
@@ -39724,9 +40035,13 @@ mod open_wait_rows_tests {
                 "jobs plan: {jobs}"
             );
             let tasks = plan(&store, &open_user_tasks_sql(scoped), scoped);
+            // An open-rows partial index, or a query-layer index seeking the
+            // open state (#3878: `state=?`, alone or behind `instance_key`)
+            // — either reads only open rows.
             assert!(
                 tasks.contains("idx_user_tasks_open")
-                    || tasks.contains("qx_user_tasks_open_wait_order"),
+                    || tasks.contains("qx_user_tasks_open_wait_order")
+                    || tasks.contains("state=?)"),
                 "tasks plan: {tasks}"
             );
             assert!(

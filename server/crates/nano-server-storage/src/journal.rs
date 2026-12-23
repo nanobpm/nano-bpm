@@ -8432,6 +8432,28 @@ impl Journal {
         self.engine.instance(key)
     }
 
+    /// Instance `key` wherever this journal holds it: resident, or parked in
+    /// the cold tier (read from the spill store WITHOUT rehydrating, so a read
+    /// never mutates engine state). `Ok(None)` when the journal holds no such
+    /// instance; `Err` when an indexed cold row cannot be read. For read paths
+    /// that must not miss a spilled instance (#4165).
+    pub fn instance_any(
+        &self,
+        key: Key,
+    ) -> Result<Option<std::borrow::Cow<'_, ProcessInstance>>, String> {
+        if let Some(inst) = self.engine.instance(key) {
+            return Ok(Some(std::borrow::Cow::Borrowed(inst)));
+        }
+        match self.cold.as_ref() {
+            Some(cold) if cold.index.contains(key) => match cold.store.try_get_cold(key) {
+                Ok(Some(snap)) => Ok(Some(std::borrow::Cow::Owned(snap.instance))),
+                Ok(None) => Err(format!("cold instance {key} has no spill-store row")),
+                Err(e) => Err(format!("cold instance {key} unreadable: {e}")),
+            },
+            _ => Ok(None),
+        }
+    }
+
     pub fn incident(&self, key: Key) -> Option<&Incident> {
         self.engine.incident(key)
     }
@@ -10931,6 +10953,50 @@ mod tests {
                 .activate_jobs("sib-work", "w", 1, 60_000, 0)
                 .is_empty(),
             "the cold sibling must be terminated with its ended parent"
+        );
+    }
+
+    /// #4165: a replica's by-key read must see an instance it cold-spilled.
+    /// `instance_any` finds it without rehydrating, answers `None` for an
+    /// unknown key, and fails closed on an unreadable cold row.
+    #[test]
+    fn instance_any_reads_cold_instances_without_rehydrating() {
+        let def = ProcessBuilder::new("p")
+            .start_event("s")
+            .service_task("work", "work")
+            .end_event("e")
+            .connect("s", "work")
+            .connect("work", "e")
+            .build()
+            .unwrap();
+        let mut engine = Engine::new();
+        let mut log = Vec::new();
+        log.extend(engine.apply_command(Command::DeployProcess(def)).unwrap());
+        log.extend(engine.apply_command(Command::create_instance("p")).unwrap());
+        let key = *engine.state().instances.keys().next().unwrap();
+
+        let mut journal = Journal::in_memory_from_events(0, log);
+        let store = Arc::new(crate::varspill::VarSpillStore::open(None).expect("in-memory store"));
+        journal.set_cold_spill(Arc::clone(&store), 1, 0);
+        assert!(journal.instance_any(key).unwrap().is_some(), "resident hit");
+        assert!(journal.force_cold_spill_all() > 0, "precondition: spilled");
+        assert!(journal.instance(key).is_none(), "precondition: cold");
+
+        let cold = journal
+            .instance_any(key)
+            .unwrap()
+            .expect("cold instance found");
+        assert_eq!(cold.key, key);
+        assert!(
+            journal.instance(key).is_none(),
+            "the read did not rehydrate"
+        );
+        assert!(journal.instance_any(key + 999).unwrap().is_none());
+
+        assert!(store.corrupt_cold_row(key));
+        assert!(
+            journal.instance_any(key).is_err(),
+            "unreadable fails closed"
         );
     }
 

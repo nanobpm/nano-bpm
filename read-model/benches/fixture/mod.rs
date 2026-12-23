@@ -21,7 +21,8 @@ use std::path::Path;
 
 use nanobpmn_read_model::ReadStore;
 use nanobpmn_read_model::query::resources::remaining::{
-    INCIDENT_STATE_ACTIVE, INCIDENT_STATE_RESOLVED,
+    INCIDENT_STATE_ACTIVE, INCIDENT_STATE_RESOLVED, USER_TASK_STATE_COMPLETED,
+    USER_TASK_STATE_CREATED,
 };
 use nanobpmn_read_model::query::rusqlite::{self, Connection, params};
 
@@ -46,6 +47,10 @@ pub struct Scale {
     pub incidents: u64,
     /// Incidents left `ACTIVE`, spread evenly through the key range.
     pub open_incidents: u64,
+    /// User tasks (`searchUserTasks`); the rest of the history is completed.
+    pub user_tasks: u64,
+    /// User tasks left `CREATED`, spread evenly through the key range.
+    pub open_user_tasks: u64,
     /// Open message subscriptions (waiting catch events / receive tasks).
     pub message_subscriptions: u64,
     /// Correlation history: correlated message subscription rows.
@@ -67,6 +72,8 @@ impl Scale {
         audited_user_tasks: 20_000,
         incidents: 50_000,
         open_incidents: 500,
+        user_tasks: 100_000,
+        open_user_tasks: 500,
         message_subscriptions: 2_000,
         correlated_message_subscriptions: 100_000,
     };
@@ -84,6 +91,8 @@ impl Scale {
         audited_user_tasks: 20,
         incidents: 50,
         open_incidents: 5,
+        user_tasks: 100,
+        open_user_tasks: 5,
         message_subscriptions: 20,
         correlated_message_subscriptions: 100,
     };
@@ -105,8 +114,8 @@ pub const JOB_BASE: i64 = 3 << 40;
 pub const AGENT_BASE: i64 = 4 << 40;
 pub const HISTORY_BASE: i64 = 5 << 40;
 pub const AUDIT_BASE: i64 = 6 << 40;
-/// User-task keys the audit-log rows reference (no `user_tasks` rows: the
-/// task-scoped audit-log read is keyed on `audit_logs.user_task_key` only).
+/// User-task keys: the `user_tasks` rows, and the keys the audit-log rows
+/// reference (the first [`Scale::audited_user_tasks`] of them).
 pub const USER_TASK_BASE: i64 = 7 << 40;
 pub const INCIDENT_BASE: i64 = 8 << 40;
 /// Decision definition / requirements keys (the decision search probes).
@@ -336,6 +345,36 @@ pub fn build(path: &Path, scale: &Scale) -> rusqlite::Result<ReadStore> {
                 T0_MS + i as i64 * 30,
                 format!("process-{def}"),
                 (1_000 + def).to_string(),
+            ])?;
+        }
+        // Open user tasks are spread like the open incidents.
+        let mut user_task = tx.prepare(
+            "INSERT INTO user_tasks (key, instance_key, element_instance_key, element_id, \
+             state, assignee, created_at_ms, process_definition_id, process_definition_key, \
+             process_definition_version, completion_date_ms) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10)",
+        )?;
+        let stride = (scale.user_tasks / scale.open_user_tasks.max(1)).max(1);
+        for i in 0..scale.user_tasks {
+            let pi_key = instance_of(i, scale);
+            let def = definition_of((pi_key - PI_BASE) as u64);
+            let open = i % stride == 0 && i / stride < scale.open_user_tasks;
+            let created = T0_MS + i as i64 * 20;
+            user_task.execute(params![
+                USER_TASK_BASE + i as i64,
+                pi_key,
+                EI_BASE + (i % scale.element_instances.max(1)) as i64,
+                format!("task-{}", i % 12),
+                if open {
+                    USER_TASK_STATE_CREATED
+                } else {
+                    USER_TASK_STATE_COMPLETED
+                },
+                format!("user-{}", i % 50),
+                created,
+                format!("process-{def}"),
+                (1_000 + def).to_string(),
+                (!open).then_some(created + 1_000),
             ])?;
         }
         let mut msub = tx.prepare(

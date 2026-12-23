@@ -106,6 +106,23 @@ struct Source {
     /// The open-row predicate, spelled exactly as the `qx_` partial index's
     /// `WHERE` so SQLite can use it (`None`: every row is open).
     open: Option<String>,
+    /// The wait-order partial index the unscoped page must read, pinned with
+    /// `INDEXED BY` where the table also carries query-layer indexes that
+    /// seek the open-row predicate alone (`user_tasks`' `state` indexes,
+    /// #3878): SQLite would otherwise pick one and sort every open row.
+    wait_order_index: Option<&'static str>,
+}
+
+impl Source {
+    /// The page query's `FROM` target: the table, pinned to its wait-order
+    /// index on an unscoped page (a scoped one keeps the planner's choice,
+    /// since an instance index bounds it tighter).
+    fn from(&self, q: &OpenWaitQuery<'_>) -> String {
+        match (self.wait_order_index, q.instances) {
+            (Some(index), None) => format!("{} INDEXED BY {index}", self.table),
+            _ => self.table.to_string(),
+        }
+    }
 }
 
 fn sources(kinds: OpenWaitKinds) -> Vec<(Source, Kind)> {
@@ -117,6 +134,7 @@ fn sources(kinds: OpenWaitKinds) -> Vec<(Source, Kind)> {
                 cols: JOB_COLS,
                 key: "key",
                 open: Some(open_jobs_predicate()),
+                wait_order_index: None,
             },
             Kind::Job,
         ));
@@ -128,6 +146,7 @@ fn sources(kinds: OpenWaitKinds) -> Vec<(Source, Kind)> {
                 cols: MESSAGE_SUBSCRIPTION_COLS,
                 key: "subscription_key",
                 open: None,
+                wait_order_index: None,
             },
             Kind::Message,
         ));
@@ -139,6 +158,7 @@ fn sources(kinds: OpenWaitKinds) -> Vec<(Source, Kind)> {
                 cols: USER_TASK_COLS,
                 key: "key",
                 open: Some(open_user_tasks_predicate()),
+                wait_order_index: Some("qx_user_tasks_open_wait_order"),
             },
             Kind::UserTask,
         ));
@@ -152,6 +172,7 @@ fn sources(kinds: OpenWaitKinds) -> Vec<(Source, Kind)> {
                 cols: EVENT_WAIT_COLS,
                 key: "wait_key",
                 open: Some(format!("wait_type IN ({})", types.join(", "))),
+                wait_order_index: None,
             },
             Kind::Event,
         ));
@@ -245,7 +266,7 @@ fn read_source(
         let sql = format!(
             "SELECT {} FROM {} WHERE {} ORDER BY element_instance_key, ({key} < 0), {key} LIMIT ?1",
             src.cols,
-            src.table,
+            src.from(q),
             clauses.join(" AND "),
             key = src.key,
         );
@@ -376,7 +397,7 @@ pub(crate) fn explain_open_waits(
         let sql = format!(
             "EXPLAIN QUERY PLAN SELECT {} FROM {} WHERE {} ORDER BY element_instance_key, ({key} < 0), {key} LIMIT 10",
             src.cols,
-            src.table,
+            src.from(q),
             clauses.join(" AND "),
             key = src.key,
         );
@@ -624,6 +645,43 @@ mod tests {
         }
         assert_eq!(read, per_source);
         assert!(read > limit, "several sources each read a page: {read}");
+    }
+
+    /// After `reset()` and `reset_for_reseed()`, an unscoped open-wait
+    /// search including user tasks still finds the wait-order indexes it
+    /// names with `INDEXED BY` (the reset paths re-apply the query-layer
+    /// indexes, #4203), on an empty and on a populated store.
+    #[test]
+    fn unscoped_search_works_after_both_reset_paths() {
+        let q = OpenWaitQuery {
+            instances: None,
+            kinds: OpenWaitKinds::ALL,
+            after: None,
+            limit: 50,
+        };
+        let user_tasks = OpenWaitQuery {
+            kinds: OpenWaitKinds {
+                user_task: true,
+                ..OpenWaitKinds::default()
+            },
+            ..q
+        };
+        let resets: [fn(&ReadStore) -> rusqlite::Result<()>; 2] =
+            [ReadStore::reset, ReadStore::reset_for_reseed];
+        for reset in resets {
+            for populated in [false, true] {
+                let store = if populated {
+                    fixture()
+                } else {
+                    ReadStore::open(None).unwrap()
+                };
+                reset(&store).unwrap();
+                for query in [&q, &user_tasks] {
+                    assert!(store.open_waits_page(query).unwrap().is_empty());
+                    assert_eq!(store.count_open_waits(None, query.kinds).unwrap(), 0);
+                }
+            }
+        }
     }
 
     /// A cursor whose row is gone (or never existed) resumes at the next row,
