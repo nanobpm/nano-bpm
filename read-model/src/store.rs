@@ -10902,7 +10902,16 @@ pub fn process_instance_row_from_state(
     state: &nanobpmn_engine_core::State,
     key: Key,
 ) -> Option<ProcessInstanceRow> {
-    let inst = state.instances.get(&key)?;
+    process_instance_row_from_instance(state, state.instances.get(&key)?)
+}
+
+/// The row of `inst` resolved against engine `state` (its deployed definition
+/// identity). Shared by the resident and the cold-tier lookups (#4165), so a
+/// cold instance projects exactly like a resident one.
+pub fn process_instance_row_from_instance(
+    state: &nanobpmn_engine_core::State,
+    inst: &nanobpmn_engine_core::ProcessInstance,
+) -> Option<ProcessInstanceRow> {
     let (process_definition_key, version) =
         deployed_identity(state, inst).unwrap_or_else(|| ("-1".to_string(), 0));
     let state_value = if inst.suspended_at.is_some() && inst.state == ProcessInstanceState::Active {
@@ -10932,19 +10941,30 @@ pub fn process_instance_row_from_state(
 /// ancestors, all read from engine `state` (#4165). A replica answering for an
 /// unreachable owner has none of the partition's rows in its read model, so the
 /// ancestor chain must come from the same engine to resolve the true
-/// `rootProcessInstanceKey`. The walk stops at a missing ancestor, a cycle, or
-/// after `state.instances.len()` steps.
+/// `rootProcessInstanceKey`. The walk stops at a missing ancestor or a cycle.
 pub fn process_instance_chain_from_state(
     state: &nanobpmn_engine_core::State,
     key: Key,
 ) -> Vec<ProcessInstanceRow> {
+    process_instance_chain_with(key, |k| process_instance_row_from_state(state, k))
+}
+
+/// The row of instance `key` followed by its ancestors' rows, each produced by
+/// `row_of` (#4165). The single chain walk for every instance source (resident
+/// state, or resident plus the cold tier), so a cold instance or ancestor
+/// cannot be silently skipped by one source. Stops at a missing ancestor or a
+/// cycle (a repeated key), so it is bounded by the number of distinct keys.
+pub fn process_instance_chain_with(
+    key: Key,
+    mut row_of: impl FnMut(Key) -> Option<ProcessInstanceRow>,
+) -> Vec<ProcessInstanceRow> {
     let mut rows: Vec<ProcessInstanceRow> = Vec::new();
     let mut next = Some(key);
     while let Some(k) = next {
-        if rows.len() > state.instances.len() || rows.iter().any(|r| r.key == k) {
+        if rows.iter().any(|r| r.key == k) {
             break;
         }
-        let Some(row) = process_instance_row_from_state(state, k) else {
+        let Some(row) = row_of(k) else {
             break;
         };
         next = row.parent_process_instance_key;
