@@ -4221,6 +4221,21 @@ pub struct State {
         serde(default, skip_serializing_if = "std::ops::Not::not")
     )]
     pub adhoc_container_outputs_latched: bool,
+    /// The capabilities a replicated envelope has EVER activated on this
+    /// partition through the generic one-way activation latch (#4237), by
+    /// stable capability name. From then on the host applies every entry
+    /// under each of them whatever a later entry's envelope says. One-way
+    /// and snapshotted; grown only by applying
+    /// [`crate::Event::CapabilitiesActivated`], so journal replay restores it
+    /// too. Once non-empty, a snapshot is written at
+    /// [`crate::SNAPSHOT_FORMAT_VERSION`] 18, which a pre-#4237 reader
+    /// refuses (falling back to replay, which rejects the latch record), and
+    /// the host requires every named capability of every peer. Additive.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "BTreeSet::is_empty")
+    )]
+    pub activated_capabilities: BTreeSet<String>,
     /// Whether this partition's journal carries an
     /// [`crate::Event::EnforcementPolicyFenced`] downgrade fence (#3597):
     /// the one-way switch from the pre-#3455 policy stamp and snapshot

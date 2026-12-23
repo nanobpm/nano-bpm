@@ -133,6 +133,7 @@ impl Engine {
             deployment_reused_definition: true,
             adhoc_container_outputs: true,
             adhoc_container_outputs_envelope: false,
+            capability_activation_envelope: Vec::new(),
             legacy_config_distribution: false,
             usage_assigned_at: true,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
@@ -582,6 +583,51 @@ impl Engine {
             let partition = self.partition_id;
             self.emit(log, Event::AdhocContainerOutputsActivated { partition });
         }
+    }
+
+    /// Sets, for the NEXT applied command, the capabilities its replicated
+    /// envelope activates (#4237, `CLUSTER_VERSION` 23): non-empty only once
+    /// the leader confirmed that EVERY member advertises each of them and
+    /// the generic activation latch. The first command applied under it
+    /// records [`Event::CapabilitiesActivated`] for the names not yet
+    /// activated; from then on [`Self::capability_activated`] answers `true`
+    /// for them whatever a later envelope says. The engine treats the names
+    /// as opaque: the host validates them.
+    pub fn set_capability_activation_envelope(&mut self, features: Vec<String>) {
+        self.capability_activation_envelope = features;
+    }
+
+    /// Whether this partition durably activated `feature` through the
+    /// generic one-way latch (#4237).
+    pub fn capability_activated(&self, feature: &str) -> bool {
+        self.state.activated_capabilities.contains(feature)
+    }
+
+    /// Every capability this partition durably activated (#4237): its log
+    /// and snapshots then depend on them, so every peer must have them.
+    pub fn activated_capabilities(&self) -> &BTreeSet<String> {
+        &self.state.activated_capabilities
+    }
+
+    /// Records the generic activation latch (#4237) for the envelope's
+    /// capabilities that are not yet activated, once, on the first command
+    /// applied under it. Sorted and deduplicated, so every replica journals
+    /// the same record.
+    pub(super) fn emit_capability_activation(&mut self, log: &mut Vec<Event>) {
+        let mut features: Vec<String> = Vec::new();
+        for feature in &self.capability_activation_envelope {
+            if !self.state.activated_capabilities.contains(feature) && !features.contains(feature)
+            {
+                features.push(feature.clone());
+            }
+        }
+        self.capability_activation_envelope.clear();
+        if features.is_empty() {
+            return;
+        }
+        features.sort();
+        let partition = self.partition_id;
+        self.emit(log, Event::CapabilitiesActivated { partition, features });
     }
 
     /// Sets whether the NEXT cluster-variable / global-task-listener
@@ -1346,6 +1392,7 @@ impl Engine {
             deployment_reused_definition: true,
             adhoc_container_outputs: true,
             adhoc_container_outputs_envelope: false,
+            capability_activation_envelope: Vec::new(),
             legacy_config_distribution: false,
             usage_assigned_at: true,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,

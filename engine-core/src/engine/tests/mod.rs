@@ -10,6 +10,7 @@ use crate::ActivateElementInstruction;
 // into the file matching its concern; shared helpers stay here.
 mod adhoc;
 mod adhoc_container_outputs;
+mod capability_activation;
 mod adhoc_drain_scaling;
 mod agent_scan_guard;
 mod boundary;
