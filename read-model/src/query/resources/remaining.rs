@@ -725,7 +725,52 @@ pub const INDEXES: &[IndexDecl] = &[
 
 /// This family's resources with an explicitly declared admitted filter ×
 /// sort shape list (#3887); see [`Family::admitted`](super::Family::admitted).
-pub const ADMITTED: &[(&str, &[crate::query::testing::QueryShape])] = &[];
+pub const ADMITTED: &[(&str, &[crate::query::testing::QueryShape])] =
+    &[("incidents", INCIDENTS_ADMITTED_SHAPES)];
+
+/// An admitted incident shape (#4002): `filter` `$eq`, sorted by `sort`
+/// (`None`: the default key order).
+const fn shape(
+    filter: Option<&'static str>,
+    sort: Option<&'static str>,
+    descending: bool,
+) -> crate::query::testing::QueryShape {
+    crate::query::testing::QueryShape {
+        filter,
+        sort,
+        descending,
+    }
+}
+
+/// The filter × sort shapes incidents admit (#4002, design of #3887): every
+/// sort unfiltered (both directions), and every sort under a `$eq` on the
+/// low-cardinality `state` (two values, so one can match most incidents).
+/// Each is served by an index in [`INDEXES`] with no temp sort, ties by the
+/// ascending unsigned key. The key filters (`incidentKey`,
+/// `processInstanceKey`, `elementInstanceKey`) are bounded by their own
+/// indexes too; the remaining ratchet entries are `creationTime` `$eq` ×
+/// the instance/element-instance key sorts — a millisecond equality narrows
+/// the match set itself, so those shapes are not worth an index each.
+pub const INCIDENTS_ADMITTED_SHAPES: &[crate::query::testing::QueryShape] = &[
+    shape(None, None, false),
+    shape(None, Some("incidentKey"), false),
+    shape(None, Some("incidentKey"), true),
+    shape(None, Some("processInstanceKey"), false),
+    shape(None, Some("processInstanceKey"), true),
+    shape(None, Some("elementInstanceKey"), false),
+    shape(None, Some("elementInstanceKey"), true),
+    shape(None, Some("creationTime"), false),
+    shape(None, Some("creationTime"), true),
+    shape(Some("state"), None, false),
+    shape(Some("state"), Some("incidentKey"), false),
+    shape(Some("state"), Some("incidentKey"), true),
+    shape(Some("state"), Some("processInstanceKey"), false),
+    shape(Some("state"), Some("processInstanceKey"), true),
+    shape(Some("state"), Some("elementInstanceKey"), false),
+    shape(Some("state"), Some("elementInstanceKey"), true),
+    shape(Some("state"), Some("creationTime"), false),
+    shape(Some("state"), Some("creationTime"), true),
+];
 
 /// This family's entries of the plan-guard ratchet (#3887); see
 /// [`Family::unbounded_ratchet`](super::Family::unbounded_ratchet).
