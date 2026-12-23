@@ -1062,6 +1062,23 @@ impl RaftPartition {
             .activation_due()
     }
 
+    /// The LIVE verdict of `feature`'s latchable gate (#4237): what the
+    /// batcher asks until the partition latches the capability.
+    pub async fn live_latchable_gate_open(&self, feature: &'static str) -> bool {
+        let (raft, transport) = self.batcher.gate();
+        live_latchable_gate(raft, transport, feature).await
+    }
+
+    /// The verdict the batcher would give `feature`'s latchable gate for an
+    /// entry proposed now (#4237): open once the partition latched it, else
+    /// the live gate.
+    pub async fn latchable_gate_open(&self, feature: &str) -> bool {
+        let (raft, transport) = self.batcher.gate();
+        LatchableGates::gather(raft, transport, &self.sm_engine)
+            .await
+            .open(feature)
+    }
+
     /// Like [`propose`](Self::propose) but returns the full per-command
     /// [`ReplicatedItem`] so the caller can distinguish a successful apply
     /// (events) from an engine rejection (`error`). Used by the server write path
