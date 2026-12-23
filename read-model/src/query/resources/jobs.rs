@@ -153,6 +153,7 @@ pub const JOBS: ResourceDecl = ResourceDecl {
             sortable: false,
         },
     ],
+    seeds: &[],
     guards: &[OPEN_GUARD, CLOSED_GUARD, RETRIES_LEFT_GUARD],
 };
 
@@ -891,7 +892,7 @@ pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[
 /// [`Family::pair_cost_ratchet`](super::Family::pair_cost_ratchet).
 pub const PAIR_COST_RATCHET: &[(&str, usize, &str)] = &[(
     "jobs",
-    91,
+    87,
     "https://github.com/nanobpm/nano-bpm/issues/4182",
 )];
 
