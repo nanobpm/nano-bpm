@@ -1706,6 +1706,7 @@ impl PartitionStateMachine {
                                 subscription_process_id,
                                 usage_assigned_at,
                                 scope_teardown_stages,
+                                signal_output_staging,
                                 // #3597: only the entry's stamp; apply is
                                 // identical either way (the fence itself is
                                 // the replicated `FenceEnforcementPolicy`).
@@ -1791,6 +1792,11 @@ impl PartitionStateMachine {
                                 // written (unmarked: every container
                                 // announced at once, as the previous release).
                                 journal.set_scope_teardown_stages(scope_teardown_stages);
+                                // #4052: the staged signal recipient output
+                                // the leader marked, applied as written
+                                // (unmarked: delivered whole, unless the
+                                // partition already latched it).
+                                journal.set_signal_output_staging(signal_output_staging);
                                 // The leader's replicated rolling-upgrade
                                 // decisions (#1949, #2037), re-armed before
                                 // EVERY apply so no command inherits another's.

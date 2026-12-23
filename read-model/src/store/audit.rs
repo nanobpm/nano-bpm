@@ -244,6 +244,24 @@ fn enrich_from_owner_rows(
     arg: i64,
 ) -> rusqlite::Result<()> {
     let (table, col) = owner.names();
+    enrich_from_owner_table(conn, table, col, schema, selector, arg)?;
+    // A job archived to `jobs_cold` (#3979) is still the entry's owner:
+    // moving it must not change what later entries inherit.
+    if matches!(owner, OwnerTable::Job) && schema == "main" {
+        enrich_from_owner_table(conn, "jobs_cold", col, schema, selector, arg)?;
+    }
+    Ok(())
+}
+
+/// [`enrich_from_owner_rows`] against one owner `table`.
+fn enrich_from_owner_table(
+    conn: &rusqlite::Connection,
+    table: &str,
+    col: &str,
+    schema: &str,
+    selector: &str,
+    arg: i64,
+) -> rusqlite::Result<()> {
     let row = format!("FROM {schema}.{table} o WHERE o.key = main.audit_logs.{col}");
     // Instance and element-instance keys survive a migration unchanged, so
     // they are filled regardless of definition agreement: a rejection

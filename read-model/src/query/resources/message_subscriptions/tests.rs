@@ -487,3 +487,407 @@ fn instance_scoped_history_excludes_start_correlations_before_the_budget() {
         Ok(())
     });
 }
+
+#[test]
+fn open_subscription_keys_returns_only_open_keys() {
+    with_seeded(|c| {
+        let open: std::collections::HashSet<u64> = (0..N).map(|i| (1000 + i) as u64).collect();
+        let probe: Vec<u64> = vec![1000, 1001, 999, 5000, (-7i64) as u64];
+        let got = open_subscription_keys(c, &probe)?;
+        let want: std::collections::HashSet<u64> =
+            probe.iter().copied().filter(|k| open.contains(k)).collect();
+        assert_eq!(got, want);
+        assert!(open_subscription_keys(c, &[])?.is_empty());
+        Ok(())
+    });
+}
+
+fn seed_start_subscriptions(c: &Connection) -> Result<(), ReadModelError> {
+    for i in 0..5i64 {
+        c.execute(
+            "INSERT INTO process_definitions (key, process_id, version, name) \
+             VALUES (?1, ?2, ?3, NULL)",
+            rusqlite::params![100 + i, format!("p{}", i % 2), i + 1],
+        )?;
+        c.execute(
+            "INSERT INTO message_start_subscriptions (message_name, process_definition_key, \
+             process_id, start_element_id) VALUES (?1, ?2, ?3, 'start')",
+            rusqlite::params![format!("start{i}"), 100 + i, format!("p{}", i % 2)],
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn start_subscriptions_push_the_message_name_and_honour_the_budget() {
+    let store = ReadStore::open(None).unwrap();
+    store
+        .with_read_conn(|c| {
+            seed_start_subscriptions(c)?;
+            assert_eq!(message_start_subscriptions(c, None, 5)?.len(), 5);
+            assert!(matches!(
+                message_start_subscriptions(c, None, 4),
+                Err(ReadModelError::RowBudgetExceeded { budget: 4 })
+            ));
+            let names = vec!["start1".to_string(), "start3".into(), "absent".into()];
+            let mut got: Vec<String> = message_start_subscriptions(c, Some(&names), 2)?
+                .into_iter()
+                .map(|r| r.message_name)
+                .collect();
+            got.sort();
+            assert_eq!(got, ["start1", "start3"]);
+            assert!(message_start_subscriptions(c, Some(&[]), 0)?.is_empty());
+            let plan = crate::query::read::explain(
+                c,
+                "SELECT message_name FROM message_start_subscriptions \
+                 WHERE message_name IN (?, ?) LIMIT ?",
+                &[
+                    Value::Text("start1".into()),
+                    Value::Text("start3".into()),
+                    Value::Int(3),
+                ],
+            )?;
+            assert!(
+                !plan_scans(&plan, "message_start_subscriptions"),
+                "message-name read must be keyed: {plan:?}"
+            );
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn process_definitions_by_keys_returns_only_the_referenced_definitions() {
+    let store = ReadStore::open(None).unwrap();
+    store
+        .with_read_conn(|c| {
+            seed_start_subscriptions(c)?;
+            let mut got = process_definitions_by_keys(c, &[100, 102, 104, 999])?;
+            got.sort_by_key(|d| d.key);
+            let keys: Vec<u64> = got.iter().map(|d| d.key).collect();
+            assert_eq!(keys, [100, 102, 104]);
+            // `p0` has versions 1, 3, 5: only key 104 (v5) is the latest.
+            let latest: Vec<bool> = got.iter().map(|d| d.is_latest).collect();
+            assert_eq!(latest, [false, false, true]);
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// Duplicate keys or names that straddle a `FETCH_CHUNK` boundary must not
+/// select the same row in two chunks (duplicate results, inflated totals,
+/// a false budget overrun).
+#[test]
+fn chunked_reads_return_each_row_once_for_duplicates_across_chunks() {
+    let store = ReadStore::open(None).unwrap();
+    store
+        .with_read_conn(|c| {
+            seed_start_subscriptions(c)?;
+            let names = vec!["start1".to_string(); FETCH_CHUNK + 1];
+            assert_eq!(message_start_subscriptions(c, Some(&names), 1)?.len(), 1);
+            let keys = vec![100u64; FETCH_CHUNK + 1];
+            assert_eq!(process_definitions_by_keys(c, &keys)?.len(), 1);
+            assert!(process_instances_by_keys(c, &keys)?.is_empty());
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// The reference order of [`CorrelationOrder`]: the gateway's `sort_items`
+/// over `SortVal`s (unsigned keys, byte-ordered text), ties broken by
+/// `(message_key, subscription_key)` ascending.
+fn reference_cmp(
+    order: CorrelationOrder,
+    descending: bool,
+    a: &CorrelatedMessageSubscriptionRow,
+    b: &CorrelatedMessageSubscriptionRow,
+) -> std::cmp::Ordering {
+    let v = |r: &CorrelatedMessageSubscriptionRow| -> (u64, String) {
+        match order {
+            CorrelationOrder::MessageKey => (r.message_key, String::new()),
+            CorrelationOrder::SubscriptionKey => (r.subscription_key, String::new()),
+            CorrelationOrder::InstanceKey => (r.instance_key, String::new()),
+            CorrelationOrder::ElementInstanceKey => (r.element_instance_key, String::new()),
+            CorrelationOrder::ElementId => (0, r.element_id.clone()),
+            CorrelationOrder::MessageName => (0, r.message_name.clone()),
+            CorrelationOrder::CorrelationKey => (0, r.correlation_key.clone()),
+            CorrelationOrder::CorrelationTime => (r.correlation_time_ms, String::new()),
+            CorrelationOrder::PartitionId => (r.partition_id as u64, String::new()),
+        }
+    };
+    let ord = v(a).cmp(&v(b));
+    let ord = if descending { ord.reverse() } else { ord };
+    ord.then((a.message_key, a.subscription_key).cmp(&(b.message_key, b.subscription_key)))
+}
+
+/// #4126: walking the history in bounded ordered chunks from each row (both
+/// directions, both sort directions, with and without a pushed filter)
+/// yields exactly the reference order, including high-partition (negative
+/// stored) keys, which sort after every non-negative key.
+#[test]
+fn ordered_correlation_walks_match_the_reference_sort() {
+    with_seeded(|c| {
+        // High-partition keys: stored negative, ordered last (unsigned).
+        let high = ((5000u64 << 51) | 3) as i64;
+        c.execute(
+            "INSERT INTO correlated_message_subscriptions (message_key, subscription_key, \
+             instance_key, element_instance_key, element_id, message_name, correlation_key, \
+             correlation_time_ms, partition_id) VALUES (?1, ?1, ?1, ?1, 'el1', 'msg1', 'ck1', 7, 2)",
+            [high],
+        )?;
+        // Groups that share an index-served key: a negative and positive
+        // subscription key under one message key (unsigned tie order within
+        // a group), and an instance group wider than a chunk (a `LIMIT`
+        // splits it).
+        let ins = "INSERT INTO correlated_message_subscriptions (message_key, subscription_key, \
+             instance_key, element_instance_key, element_id, message_name, correlation_key, \
+             correlation_time_ms, partition_id) VALUES (?1, ?2, ?3, 1, 'el1', 'msg1', 'ck1', 7, 2)";
+        for sub in [1i64, 2] {
+            c.execute(ins, [high, sub, 9])?;
+        }
+        for i in 0..9i64 {
+            c.execute(ins, [9000 + i, 9000 + i, 42])?;
+        }
+        let orders = [
+            CorrelationOrder::MessageKey,
+            CorrelationOrder::SubscriptionKey,
+            CorrelationOrder::InstanceKey,
+            CorrelationOrder::ElementInstanceKey,
+            CorrelationOrder::ElementId,
+            CorrelationOrder::MessageName,
+            CorrelationOrder::CorrelationKey,
+            CorrelationOrder::CorrelationTime,
+            CorrelationOrder::PartitionId,
+        ];
+        let filters = [
+            vec![],
+            vec![Predicate::new(
+                "messageName",
+                Op::In,
+                vec![Value::Text("msg1".into()), Value::Text("msg2".into())],
+            )],
+        ];
+        for preds in &filters {
+            let all = correlations(c, preds.clone(), 10_000, false)?;
+            for order in orders {
+                for descending in [false, true] {
+                    let mut want = all.clone();
+                    want.sort_by(|a, b| reference_cmp(order, descending, a, b));
+                    // Forward, in chunks of 7.
+                    let mut got = Vec::new();
+                    loop {
+                        let chunk = correlations_in_order(
+                            c,
+                            preds,
+                            order,
+                            descending,
+                            false,
+                            got.last(),
+                            (7, 10_000),
+                        )?;
+                        let done = chunk.len() < 7;
+                        got.extend(chunk);
+                        if done {
+                            break;
+                        }
+                    }
+                    assert_eq!(got, want, "{order:?} desc={descending} {preds:?}");
+                    // From every row, one step in each direction.
+                    for (i, row) in want.iter().enumerate() {
+                        let next = correlations_in_order(
+                            c,
+                            preds,
+                            order,
+                            descending,
+                            false,
+                            Some(row),
+                            (1, 10_000),
+                        )?;
+                        assert_eq!(next.first(), want.get(i + 1), "{order:?} after {i}");
+                        let prev = correlations_in_order(
+                            c,
+                            preds,
+                            order,
+                            descending,
+                            true,
+                            Some(row),
+                            (1, 10_000),
+                        )?;
+                        let expected = i.checked_sub(1).and_then(|j| want.get(j));
+                        assert_eq!(prev.first(), expected, "{order:?} before {i}");
+                    }
+                }
+            }
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn correlation_by_key_reads_one_row_by_primary_key() {
+    with_seeded(|c| {
+        let all = correlations(c, vec![], 10_000, false)?;
+        let row = &all[3];
+        assert_eq!(
+            correlation_by_key(c, row.message_key, row.subscription_key)?.as_ref(),
+            Some(row)
+        );
+        assert_eq!(correlation_by_key(c, 1, 1)?, None);
+        Ok(())
+    });
+}
+
+#[test]
+fn ordered_correlation_reads_reject_residual_predicates() {
+    with_seeded(|c| {
+        let like = Predicate::new("messageName", Op::Like, vec![Value::Text("m*".into())]);
+        assert!(matches!(
+            correlations_in_order(
+                c,
+                &[like],
+                CorrelationOrder::MessageKey,
+                false,
+                false,
+                None,
+                (5, 10_000)
+            ),
+            Err(ReadModelError::InvalidValue { .. })
+        ));
+        Ok(())
+    });
+}
+
+/// #4126: [`CorrelationOrder::seek_params`] is exactly what a cursor walk
+/// binds, so a caller that reserves it (plus the `LIMIT`) never selects a
+/// walk whose later chunk or cursor page fails with too many values.
+#[test]
+fn seek_params_is_exactly_what_a_cursor_walk_binds() {
+    with_seeded(|c| {
+        let from = correlations(c, vec![], 10_000, false)?[0].clone();
+        let keys = |n: usize| {
+            Predicate::new(
+                "subscriptionKey",
+                Op::In,
+                (0..n).map(|i| Value::Int(i as i64)).collect(),
+            )
+        };
+        for field in [
+            "messageKey",
+            "subscriptionKey",
+            "processInstanceKey",
+            "elementInstanceKey",
+            "elementId",
+            "messageName",
+            "correlationKey",
+            "correlationTime",
+            "partitionId",
+        ] {
+            let order = CorrelationOrder::from_field(field).expect("walkable");
+            let room = MAX_CANDIDATE_PARAMS - 1 - order.seek_params();
+            let read = |n: usize| {
+                correlations_in_order(c, &[keys(n)], order, false, false, Some(&from), (5, 10_000))
+            };
+            assert!(read(room).is_ok(), "{field}: {room} values fit");
+            assert!(
+                matches!(read(room + 1), Err(ReadModelError::InvalidValue { .. })),
+                "{field}: {} values overflow",
+                room + 1
+            );
+        }
+        Ok(())
+    });
+}
+
+/// #4126 review: every read of an index-served walk (the default
+/// `messageKey` order and `processInstanceKey`) is an index range or
+/// equality seek, in both signed halves, bounded or not, in both
+/// directions: never a full scan of the history, never a temp B-tree sort.
+#[test]
+fn index_served_walks_neither_scan_nor_sort_the_history() {
+    with_seeded(|c| {
+        for order in [CorrelationOrder::MessageKey, CorrelationOrder::InstanceKey] {
+            assert!(order.index_served());
+            let (column, _) = order.column();
+            let mut plans = Vec::new();
+            for negative in [false, true] {
+                for bounded in [false, true] {
+                    for ascending in [false, true] {
+                        let sql = index_range_sql(&[], column, negative, bounded, ascending);
+                        let mut params = Vec::new();
+                        if bounded {
+                            params.push(Value::Int(5));
+                        }
+                        params.push(Value::Int(10));
+                        plans.push((sql.clone(), crate::query::explain(c, &sql, &params)?));
+                    }
+                }
+            }
+            let sql = index_group_sql(&[], column);
+            plans.push((
+                sql.clone(),
+                crate::query::explain(c, &sql, &[Value::Int(5), Value::Int(10)])?,
+            ));
+            for (sql, plan) in plans {
+                assert!(
+                    crate::query::testing::plan_is_page_bounded(&plan),
+                    "{order:?}: {sql}: {plan:?}"
+                );
+                assert!(
+                    plan.iter().any(|l| l.contains("SEARCH")),
+                    "{order:?}: {sql}: {plan:?}"
+                );
+            }
+        }
+        for order in [
+            CorrelationOrder::SubscriptionKey,
+            CorrelationOrder::ElementInstanceKey,
+            CorrelationOrder::ElementId,
+            CorrelationOrder::MessageName,
+            CorrelationOrder::CorrelationKey,
+            CorrelationOrder::CorrelationTime,
+            CorrelationOrder::PartitionId,
+        ] {
+            assert!(!order.index_served(), "{order:?}");
+        }
+        Ok(())
+    });
+}
+
+/// #4126 review: an index-served walk reads a tie group (rows sharing the
+/// order key) whole, so the group read is bounded by the caller's budget: a
+/// group larger than it fails with `RowBudgetExceeded` after reading
+/// `budget + 1` rows instead of loading the whole group, for both orders.
+#[test]
+fn index_served_group_reads_are_bounded_by_the_group_budget() {
+    with_seeded(|c| {
+        let all = correlations(c, vec![], 10_000, false)?;
+        for order in [CorrelationOrder::MessageKey, CorrelationOrder::InstanceKey] {
+            let key = |r: &CorrelatedMessageSubscriptionRow| match order {
+                CorrelationOrder::InstanceKey => r.instance_key,
+                _ => r.message_key,
+            };
+            let mut sizes = std::collections::HashMap::<u64, usize>::new();
+            for r in &all {
+                *sizes.entry(key(r)).or_default() += 1;
+            }
+            let (&big, &size) = sizes.iter().max_by_key(|(_, n)| **n).expect("seeded");
+            assert!(size >= 2, "{order:?}: the seed needs a tie group");
+            let from = all.iter().find(|r| key(r) == big).expect("in group");
+            for backwards in [false, true] {
+                let read = |budget| {
+                    correlations_in_order(c, &[], order, false, backwards, Some(from), (1, budget))
+                };
+                assert!(
+                    matches!(
+                        read(size - 1),
+                        Err(ReadModelError::RowBudgetExceeded { budget }) if budget == size - 1
+                    ),
+                    "{order:?}: a group of {size} exceeds a budget of {}",
+                    size - 1
+                );
+                assert!(read(size).is_ok(), "{order:?}: a group of {size} fits");
+            }
+        }
+        Ok(())
+    });
+}

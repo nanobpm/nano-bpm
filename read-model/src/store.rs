@@ -33,6 +33,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::backend;
 
 mod audit;
+#[cfg(test)]
+mod cold_jobs_tests;
 mod export_window;
 mod open_waits;
 pub use audit::AuditLogRow;
@@ -44,7 +46,7 @@ pub use open_waits::{OpenWait, OpenWaitKinds, OpenWaitQuery, merge_open_wait_pag
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 48;
+const SCHEMA_VERSION: i64 = 50;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -247,7 +249,7 @@ const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = -1988669718128703782;
+const SCHEMA_FINGERPRINT: i64 = -8864279756468249255;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -297,6 +299,7 @@ const PROCESS_INSTANCE_HISTORY_TABLES: &[(&str, &str)] = &[
     ("element_instances", "instance_key"),
     ("variables", "instance_key"),
     ("jobs", "instance_key"),
+    ("jobs_cold", "instance_key"),
     ("incidents", "instance_key"),
     ("user_tasks", "instance_key"),
     ("decision_instances", "instance_key"),
@@ -313,7 +316,79 @@ const PROCESS_INSTANCE_HISTORY_TABLES: &[(&str, &str)] = &[
     ("process_instances", "key"),
 ];
 
-pub(crate) const SCHEMA: &str = "
+/// The `jobs` column list, shared by the hot `jobs` table and its cold twin
+/// `jobs_cold` (#3979), so the two can never drift apart: a column added here
+/// is added to both by the additive reconcile.
+macro_rules! jobs_columns {
+    () => {
+        "    business_id            TEXT,
+    key                    INTEGER PRIMARY KEY,
+    instance_key           INTEGER NOT NULL,
+    element_instance_key   INTEGER NOT NULL,
+    element_id             TEXT NOT NULL,
+    job_type               TEXT NOT NULL,
+    state                  INTEGER NOT NULL,
+    retries                INTEGER NOT NULL,
+    worker                 TEXT,
+    deadline_ms            INTEGER,
+    process_definition_id  TEXT NOT NULL,
+    process_definition_key TEXT NOT NULL,
+    job_kind               INTEGER NOT NULL DEFAULT 0,
+    listener_event_type    INTEGER NOT NULL DEFAULT 0,
+    created_at_ms          INTEGER NOT NULL DEFAULT 0,
+    -- Job timing for the Camunda-parity read model (#1344). `last_update_ms` is
+    -- the record-timestamp of the most recent projected job event (CREATED and
+    -- every subsequent FAILED / TIMED_OUT / RETRIES_UPDATED / TIMEOUT_UPDATED /
+    -- ERROR_THROWN / COMPLETED / CANCELED — activation is NOT projected, matching
+    -- Camunda). `end_ms` is the record-timestamp of the active→terminal
+    -- COMPLETED / CANCELED transition only (failures, timeouts and errors leave it
+    -- NULL). Both are NULL for rows migrated from a pre-#1344 database.
+    last_update_ms         INTEGER,
+    end_ms                 INTEGER,
+    -- Replay identity of the last projected job event (#1344 overlapping-prefix
+    -- idempotency): the engine-carried logical instant of the most recent event
+    -- that had one (CREATED's `created_at`, ACTIVATED's `activated_at`), else
+    -- `0`. `state` cannot carry this identity — lock expiry, a retryable
+    -- failure and incident resolution all RETURN a job to `Created`, so a
+    -- state-guarded upsert cannot tell a replayed `JobCreated` from the genuine
+    -- one. A replayed prefix re-stamps the SAME identity, never a larger one
+    -- (a genuine new event is always later), so the job-CREATION upsert gates
+    -- its state/retries/worker/deadline refresh on `created_at >=
+    -- COALESCE(last_event_identity_ms, 0)` and ACTIVATED raises the floor —
+    -- making a replayed `JobCreated` over a returned-to-`Created` row a no-op
+    -- while a genuine later event still applies. `0`/NULL (legacy events and
+    -- migrated rows that carry no timestamp) disables the gate, preserving the
+    -- prior last-writer-wins behaviour for pre-field journals.
+    last_event_identity_ms INTEGER NOT NULL DEFAULT 0,
+    -- Durable per-event replay identity (#1347): the absolute, 1-based journal
+    -- position (this shard's `exported_position` index) of the most recent job
+    -- event projected onto this row. Every job event is applied iff its
+    -- position is STRICTLY greater, so an overlapping-prefix replay (same
+    -- position) is a total no-op and a genuine event — even one in the same
+    -- millisecond as its predecessor — always applies. `0` = no positioned
+    -- event yet (a migrated row is backfilled to the cursor it reflects).
+    last_event_position INTEGER NOT NULL DEFAULT 0,
+    -- Declared read-set (`fetchVariables`) recorded on the durable
+    -- `JobActivated` event: the variable names the worker asked for on the most
+    -- recent activation that declared a non-empty set. Preserved across a later
+    -- fetch-all re-activation (not overwritten by a declaration-free activation).
+    -- Engine-native read provenance for reification (issue #986). A JSON array;
+    -- '[]' means no durable activation has declared a set (fetch-all / undeclared
+    -- reads) or the job has not been activated with a declared set.
+    read_set               TEXT NOT NULL DEFAULT '[]',
+    lease_token            TEXT,
+    -- Zeebe job `errorMessage` / `errorCode` / `hasFailedWithRetriesLeft`
+    -- (#1327): the last worker-reported failure/thrown-error message, the last
+    -- thrown error code, and whether the last FAILED / ERROR_THROWN left
+    -- retries > 0.
+    error_message          TEXT,
+    error_code             TEXT,
+    has_failed_with_retries_left INTEGER NOT NULL DEFAULT 0"
+    };
+}
+
+pub(crate) const SCHEMA: &str = concat!(
+"
 CREATE TABLE process_definitions (
     key        INTEGER PRIMARY KEY,
     process_id TEXT NOT NULL,
@@ -380,70 +455,19 @@ CREATE INDEX idx_process_instances_suspended ON process_instances(suspended_date
 CREATE INDEX idx_process_instances_sweep_retired ON process_instances(sweep_retired)
     WHERE sweep_retired != 0;
 CREATE TABLE jobs (
-    business_id            TEXT,
-    key                    INTEGER PRIMARY KEY,
-    instance_key           INTEGER NOT NULL,
-    element_instance_key   INTEGER NOT NULL,
-    element_id             TEXT NOT NULL,
-    job_type               TEXT NOT NULL,
-    state                  INTEGER NOT NULL,
-    retries                INTEGER NOT NULL,
-    worker                 TEXT,
-    deadline_ms            INTEGER,
-    process_definition_id  TEXT NOT NULL,
-    process_definition_key TEXT NOT NULL,
-    job_kind               INTEGER NOT NULL DEFAULT 0,
-    listener_event_type    INTEGER NOT NULL DEFAULT 0,
-    created_at_ms          INTEGER NOT NULL DEFAULT 0,
-    -- Job timing for the Camunda-parity read model (#1344). `last_update_ms` is
-    -- the record-timestamp of the most recent projected job event (CREATED and
-    -- every subsequent FAILED / TIMED_OUT / RETRIES_UPDATED / TIMEOUT_UPDATED /
-    -- ERROR_THROWN / COMPLETED / CANCELED — activation is NOT projected, matching
-    -- Camunda). `end_ms` is the record-timestamp of the active→terminal
-    -- COMPLETED / CANCELED transition only (failures, timeouts and errors leave it
-    -- NULL). Both are NULL for rows migrated from a pre-#1344 database.
-    last_update_ms         INTEGER,
-    end_ms                 INTEGER,
-    -- Replay identity of the last projected job event (#1344 overlapping-prefix
-    -- idempotency): the engine-carried logical instant of the most recent event
-    -- that had one (CREATED's `created_at`, ACTIVATED's `activated_at`), else
-    -- `0`. `state` cannot carry this identity — lock expiry, a retryable
-    -- failure and incident resolution all RETURN a job to `Created`, so a
-    -- state-guarded upsert cannot tell a replayed `JobCreated` from the genuine
-    -- one. A replayed prefix re-stamps the SAME identity, never a larger one
-    -- (a genuine new event is always later), so the job-CREATION upsert gates
-    -- its state/retries/worker/deadline refresh on `created_at >=
-    -- COALESCE(last_event_identity_ms, 0)` and ACTIVATED raises the floor —
-    -- making a replayed `JobCreated` over a returned-to-`Created` row a no-op
-    -- while a genuine later event still applies. `0`/NULL (legacy events and
-    -- migrated rows that carry no timestamp) disables the gate, preserving the
-    -- prior last-writer-wins behaviour for pre-field journals.
-    last_event_identity_ms INTEGER NOT NULL DEFAULT 0,
-    -- Durable per-event replay identity (#1347): the absolute, 1-based journal
-    -- position (this shard's `exported_position` index) of the most recent job
-    -- event projected onto this row. Every job event is applied iff its
-    -- position is STRICTLY greater, so an overlapping-prefix replay (same
-    -- position) is a total no-op and a genuine event — even one in the same
-    -- millisecond as its predecessor — always applies. `0` = no positioned
-    -- event yet (a migrated row is backfilled to the cursor it reflects).
-    last_event_position INTEGER NOT NULL DEFAULT 0,
-    -- Declared read-set (`fetchVariables`) recorded on the durable
-    -- `JobActivated` event: the variable names the worker asked for on the most
-    -- recent activation that declared a non-empty set. Preserved across a later
-    -- fetch-all re-activation (not overwritten by a declaration-free activation).
-    -- Engine-native read provenance for reification (issue #986). A JSON array;
-    -- '[]' means no durable activation has declared a set (fetch-all / undeclared
-    -- reads) or the job has not been activated with a declared set.
-    read_set               TEXT NOT NULL DEFAULT '[]',
-    lease_token            TEXT,
-    -- Zeebe job `errorMessage` / `errorCode` / `hasFailedWithRetriesLeft`
-    -- (#1327): the last worker-reported failure/thrown-error message, the last
-    -- thrown error code, and whether the last FAILED / ERROR_THROWN left
-    -- retries > 0.
-    error_message          TEXT,
-    error_code             TEXT,
-    has_failed_with_retries_left INTEGER NOT NULL DEFAULT 0
+",
+    jobs_columns!(),
+    "
 );
+CREATE TABLE jobs_cold (
+",
+    jobs_columns!(),
+    "
+);
+-- Completed / canceled jobs moved out of the hot `jobs` table once they
+-- ended more than a retention window ago (#3979), even while their instance
+-- is live, so searches over open work never pay for the completed history.
+-- Same columns as `jobs` (one macro); every read unions both tables.
 CREATE TABLE incidents (
     key                    INTEGER PRIMARY KEY,
     instance_key           INTEGER NOT NULL,
@@ -606,6 +630,11 @@ CREATE TABLE staged_signal_generation (
     position     INTEGER NOT NULL,
     floor        INTEGER NOT NULL DEFAULT 0
 );
+-- Prune candidates (#4089): journal-advanced generations in position order,
+-- so the bounded prune scan walks only these rows instead of the table. Not
+-- keyed on `floor`: a v48 row committed after a reseed keeps a stale floor.
+CREATE INDEX idx_staged_signal_generation_prunable
+    ON staged_signal_generation(position) WHERE position > 0;
 CREATE TABLE decision_definition_versions (
     decision_key              INTEGER PRIMARY KEY,
     decision_id               TEXT NOT NULL,
@@ -914,6 +943,12 @@ CREATE INDEX idx_user_tasks_instance ON user_tasks(instance_key);
 -- codes; `open_wait_rows_read_the_partial_indexes` pins that the queries use
 -- these indexes (a renumbered code would turn them back into table scans).
 CREATE INDEX idx_jobs_open ON jobs(instance_key) WHERE state IN (0, 1);
+CREATE INDEX idx_jobs_cold_instance ON jobs_cold(instance_key);
+-- The archival candidates (#3979): COMPLETED / CANCELED (codes 4, 5) by end
+-- time, so `COLD_JOB_CANDIDATES_SQL` seeks the cutoff instead of scanning
+-- every retained terminal job. The expression must match that query's.
+CREATE INDEX idx_jobs_archivable ON jobs(COALESCE(end_ms, last_update_ms, created_at_ms, 0))
+    WHERE state IN (4, 5);
 CREATE INDEX idx_user_tasks_open ON user_tasks(instance_key) WHERE state = 0;
 CREATE INDEX idx_decision_instances_instance ON decision_instances(instance_key);
 -- Decision-instance deletion (#2478): the by-evaluation lookup, the
@@ -964,7 +999,8 @@ CREATE INDEX idx_audit_logs_time ON audit_logs(timestamp_ms, key);
 CREATE INDEX idx_audit_logs_fail_missing_definition ON audit_logs(process_definition_key) WHERE result = 'FAIL' AND process_definition_id IS NULL;
 CREATE INDEX idx_audit_logs_fail_job ON audit_logs(job_key) WHERE result = 'FAIL' AND job_key IS NOT NULL;
 CREATE INDEX idx_audit_logs_fail_user_task ON audit_logs(user_task_key) WHERE result = 'FAIL' AND user_task_key IS NOT NULL;
-";
+"
+);
 
 // --- read-model schema migration (issue #831) ---
 //
@@ -1315,6 +1351,11 @@ fn drop_all_user_tables(conn: &Connection) -> rusqlite::Result<()> {
 /// version/fingerprint with `exported_position = 0`.
 fn create_fresh_schema(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(SCHEMA)?;
+    // ADR 0073 / #3933: the search families' declared indexes live outside
+    // SCHEMA, so every fresh schema (first open, reset, reseed, incompatible
+    // rebuild) applies them here; otherwise a rebuild drops them until the
+    // next process start and every search scans and sorts the whole table.
+    crate::query::resources::apply_indexes(conn)?;
     conn.execute(
         "INSERT INTO meta (k, v) VALUES ('schema_version', ?1) \
          ON CONFLICT(k) DO UPDATE SET v = excluded.v",
@@ -4479,6 +4520,7 @@ pub struct EventWaitRow {
 /// correlation key from the open subscription row before it is dropped). Feeds
 /// the `searchCorrelatedMessageSubscriptions` API. Unlike open subscriptions,
 /// these rows are retained after the subscription settles.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CorrelatedMessageSubscriptionRow {
     pub message_key: Key,
     pub subscription_key: Key,
@@ -4843,8 +4885,19 @@ fn archive_line_for_instance(conn: &Connection, key: i64) -> rusqlite::Result<St
             }
             out.push(serde_json::Value::Object(obj));
         }
+        // Cold jobs (#3979) are jobs: the record keeps one `jobs` list.
+        let table = if *table == "jobs_cold" {
+            "jobs"
+        } else {
+            *table
+        };
         if !out.is_empty() {
-            tables.insert((*table).to_string(), serde_json::Value::Array(out));
+            match tables.get_mut(table) {
+                Some(serde_json::Value::Array(rows)) => rows.extend(out),
+                _ => {
+                    tables.insert(table.to_string(), serde_json::Value::Array(out));
+                }
+            }
         }
     }
     Ok(serde_json::json!({
@@ -6692,6 +6745,10 @@ impl ReadStore {
                 terminal_keys.push(k);
             }
         }
+        // #4089: retire finished staged-signal generations the cursor this
+        // batch started at already covers (bounded, so a backlog drains across
+        // batches without a long transaction).
+        prune_finished_signal_generations(&tx, base.max(0) as u64, SIGNAL_GENERATION_PRUNE_BATCH)?;
         tx.cexecute(
             "UPDATE meta SET v = v + ?1 WHERE k = 'exported_position'",
             params![events.len() as i64],
@@ -8708,6 +8765,27 @@ impl ReadStore {
         self.jobs_scoped(Some(instance_key))
     }
 
+    /// Moves completed / canceled jobs that ended at or before `cutoff_ms`
+    /// out of the hot `jobs` table into `jobs_cold` (#3979), at most `batch`
+    /// in one short write transaction; returns how many moved. Call it
+    /// repeatedly until it returns less than `batch`. Every job read unions
+    /// both tables, so results are unchanged; open-job searches and indexes
+    /// no longer pay for the completed history of live instances.
+    pub fn archive_cold_jobs(&self, cutoff_ms: u64, batch: usize) -> rusqlite::Result<usize> {
+        if batch == 0 {
+            return Ok(0);
+        }
+        // Main-connection writers serialize through `write_lock` before
+        // `conn` (#2921 review), so they never contend with the pruner.
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let cutoff = i64::try_from(cutoff_ms).unwrap_or(i64::MAX);
+        let moved = move_cold_jobs(&tx, cutoff, batch)?;
+        tx.commit()?;
+        Ok(moved)
+    }
+
     /// The OPEN (`Created`/`Activated`) jobs — every one, or one process
     /// instance's — read through the `idx_jobs_open` partial index, so the
     /// wait-states search never loads the retained terminal history (#3634).
@@ -8744,8 +8822,12 @@ impl ReadStore {
     fn jobs_scoped(&self, instance: Option<Key>) -> Vec<JobRow> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let filter = instance_filter(instance);
+        // Hot and cold jobs (#3979): a key lives in exactly one of them.
         let mut stmt = conn
-            .prepare(&format!("SELECT {JOB_COLS} FROM jobs{filter}"))
+            .prepare(&format!(
+                "SELECT {JOB_COLS} FROM jobs{filter} \
+                 UNION ALL SELECT {JOB_COLS} FROM jobs_cold{filter}"
+            ))
             .or_corrupt("prepare jobs");
         let rows = stmt
             .query_map(
@@ -9654,6 +9736,20 @@ impl ReadStore {
         }
         let (sql, args) = pushdown.select_sql(table);
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        if table == PushdownTable::Jobs {
+            // Hot then cold jobs (#3979), each in key order and disjoint, so
+            // the concatenation is ordered by key like one table's scan.
+            let cold = sql.replacen(" FROM jobs", " FROM jobs_cold", 1);
+            let mut out = Vec::new();
+            for sql in [sql.as_str(), cold.as_str()] {
+                let mut stmt = conn.prepare(sql).or_corrupt("prepare rows_matching");
+                let rows = stmt
+                    .query_map(rusqlite::params_from_iter(args.iter()), map)
+                    .or_corrupt("query rows_matching");
+                out.extend(rows.map(|r| r.or_corrupt("decode row")));
+            }
+            return out;
+        }
         let mut stmt = conn.prepare(&sql).or_corrupt("prepare rows_matching");
         let rows = stmt
             .query_map(rusqlite::params_from_iter(args), map)
@@ -9940,9 +10036,11 @@ macro_rules! process_definition_select {
     };
 }
 /// One version by key.
+/// The process-definition select (with `is_latest`), aliased `pd`.
+pub(crate) const PROCESS_DEFINITION_SELECT_SQL: &str = process_definition_select!();
 const PROCESS_DEFINITION_BY_KEY_SQL: &str =
     concat!(process_definition_select!(), " WHERE key = ?1");
-fn map_process_definition(r: &rusqlite::Row) -> rusqlite::Result<ProcessDefinitionRow> {
+pub(crate) fn map_process_definition(r: &rusqlite::Row) -> rusqlite::Result<ProcessDefinitionRow> {
     Ok(ProcessDefinitionRow {
         key: r.get::<_, i64>(0)? as Key,
         process_id: r.get(1)?,
@@ -10246,10 +10344,10 @@ pub fn message_start_subscription_key(process_definition_key: Key, message_name:
 }
 
 /// Column list for `message_start_subscriptions` selects.
-const MESSAGE_START_SUBSCRIPTION_COLS: &str = "message_name, process_definition_key, process_id, \
+pub(crate) const MESSAGE_START_SUBSCRIPTION_COLS: &str = "message_name, process_definition_key, process_id, \
      start_element_id, tool_name, tool_properties, created_at_ms";
 
-fn map_message_start_subscription(
+pub(crate) fn map_message_start_subscription(
     r: &rusqlite::Row,
 ) -> rusqlite::Result<MessageStartSubscriptionRow> {
     let message_name: String = r.get(0)?;
@@ -11109,6 +11207,58 @@ fn publish_staged(
     Ok(delta)
 }
 
+/// Rows [`prune_finished_signal_generations`] retires per export batch.
+const SIGNAL_GENERATION_PRUNE_BATCH: i64 = 64;
+
+/// Deletes up to `limit` FINISHED `staged_signal_generation` rows (#4089)
+/// whose position is at or below `cursor`, and raises the snapshot fence to
+/// the highest pruned position (never past it), so a replay of any pruned
+/// generation's events stays a no-op. Returns the number of rows pruned.
+///
+/// Finished: the row was advanced by a journal event (`position > 0`; a
+/// reseeded row at 0 still holds a snapshot buffer) and buffers no chunks —
+/// a committed or cleared generation. The snapshot `floor` is deliberately
+/// NOT consulted: a positive floor only exists while its adopted buffer
+/// (chunks `[0, floor)`) does, so an empty buffer already proves the
+/// generation finished — including a row a v48 store committed after a
+/// reseed without clearing its floor, which the additive v49 migration
+/// carries over unchanged.
+/// Unreachable: the export window skips every event at or below the cursor,
+/// so no replay can project one again; the fence makes that local to the row.
+fn prune_finished_signal_generations(
+    tx: &rusqlite::Transaction,
+    cursor: u64,
+    limit: i64,
+) -> rusqlite::Result<usize> {
+    let cursor = i64::try_from(cursor).unwrap_or(i64::MAX);
+    let victims: Vec<(i64, i64)> = {
+        let mut stmt = tx.prepare_cached(
+            "SELECT subscription, position FROM staged_signal_generation g \
+             WHERE position > 0 AND position <= ?1 \
+             AND NOT EXISTS (SELECT 1 FROM staged_signal_output o \
+                             WHERE o.subscription = g.subscription) \
+             ORDER BY position LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![cursor, limit], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    let Some(highest) = victims.iter().map(|v| v.1).max() else {
+        return Ok(0);
+    };
+    tx.cexecute(
+        "INSERT INTO meta (k, v) VALUES ('staged_signal_fence', ?1) \
+         ON CONFLICT(k) DO UPDATE SET v = MAX(v, excluded.v)",
+        params![highest],
+    )?;
+    for (subscription, _) in &victims {
+        tx.cexecute(
+            "DELETE FROM staged_signal_generation WHERE subscription = ?1",
+            params![*subscription],
+        )?;
+    }
+    Ok(victims.len())
+}
+
 /// Records a staged-output event of `subscription` at journal `position`
 /// and returns whether it is fresh (#3611): only an event at a position
 /// STRICTLY after the last one projected for the subscription projects, so
@@ -11411,14 +11561,19 @@ fn reconcile_mapped_element_ids(
         if logged(job.instance_key, job.key) {
             continue;
         }
-        tx.cexecute(
-            "UPDATE jobs SET element_id = ?2, process_definition_id = COALESCE((SELECT p.process_definition_id FROM process_instances p \
-                 WHERE p.key = jobs.instance_key), process_definition_id), \
-             process_definition_key = COALESCE((SELECT p.process_definition_key FROM process_instances p \
-                 WHERE p.key = jobs.instance_key), process_definition_key) \
-             WHERE key = ?1 AND element_id != ?2",
-            params![job.key as i64, job.element_id.as_str()],
-        )?;
+        // Hot or cold (#3979): an archived job is re-pointed like a hot one.
+        for table in JOB_ROW_TABLES {
+            tx.cexecute(
+                &format!(
+                    "UPDATE {table} SET element_id = ?2, process_definition_id = COALESCE((SELECT p.process_definition_id FROM process_instances p \
+                     WHERE p.key = {table}.instance_key), process_definition_id), \
+                 process_definition_key = COALESCE((SELECT p.process_definition_key FROM process_instances p \
+                     WHERE p.key = {table}.instance_key), process_definition_key) \
+                 WHERE key = ?1 AND element_id != ?2"
+                ),
+                params![job.key as i64, job.element_id.as_str()],
+            )?;
+        }
     }
     for task in state.user_tasks.values() {
         if logged(task.instance_key, task.key) {
@@ -11724,9 +11879,10 @@ fn known_migrated_rows(
 }
 
 /// The dependent tables a migration re-homes, with their key column.
-const MIGRATED_ROW_TABLES: [(&str, &str); 4] = [
+const MIGRATED_ROW_TABLES: [(&str, &str); 5] = [
     ("element_instances", "element_instance_key"),
     ("jobs", "key"),
+    ("jobs_cold", "key"),
     ("user_tasks", "key"),
     ("incidents", "key"),
 ];
@@ -11803,7 +11959,7 @@ fn rehome_rows_by_provenance(
     let job_canceled = job_state_code(JobState::Canceled);
     let task_created = user_task_state_code(UserTaskState::Created);
     let incident_active = incident_state_code(IncidentState::Active);
-    let tables: [(&str, &str, String, bool, LiveInState<'_>); 4] = [
+    let tables: [(&str, &str, String, bool, LiveInState<'_>); 5] = [
         (
             "element_instances",
             "element_instance_key",
@@ -11818,6 +11974,9 @@ fn rehome_rows_by_provenance(
             false,
             &job_live,
         ),
+        // An archived job (#3979) is terminal: never live, re-homed only
+        // by the log, exactly like its hot twin that went terminal.
+        ("jobs_cold", "key", "0".to_string(), false, &job_live),
         (
             "user_tasks",
             "key",
@@ -12383,6 +12542,11 @@ fn project_engine_state_rows(
 
     // 7) Jobs (carry their current state/worker/deadline/kind directly).
     for job in state.jobs.values() {
+        // A cold job (#3979) is final: re-seeding it would duplicate it in
+        // the hot table.
+        if job_is_cold(tx, job.key)? {
+            continue;
+        }
         let (def_id, def_key) = instance_def(tx, job.instance_key);
         let (kind_code, event_code) = job_kind_codes(&job.kind);
         // Timing (#1344, #1440): a snapshotted job is USUALLY live — a terminal
@@ -13009,6 +13173,11 @@ fn job_event_is_stale(
     job_key: Key,
     position: u64,
 ) -> rusqlite::Result<bool> {
+    // A cold job (#3979) ended more than the retention window ago: every
+    // event it will ever have is projected, so any event for it is a replay.
+    if job_is_cold(tx, job_key)? {
+        return Ok(true);
+    }
     let last: Option<i64> = tx
         .query_row(
             "SELECT last_event_position FROM jobs WHERE key = ?1",
@@ -13017,6 +13186,76 @@ fn job_event_is_stale(
         )
         .optional()?;
     Ok(last.is_some_and(|l| position as i64 <= l))
+}
+
+/// The tables a job row can live in (#3979): hot, then cold.
+use crate::query::resources::jobs::JOB_TABLES as JOB_ROW_TABLES;
+
+/// Whether `job_key` was moved to `jobs_cold` (#3979).
+fn job_is_cold(conn: &Connection, job_key: Key) -> rusqlite::Result<bool> {
+    conn.prepare_cached("SELECT 1 FROM jobs_cold WHERE key = ?1")?
+        .exists(params![job_key as i64])
+}
+
+/// How long a completed or canceled job stays in the hot `jobs` table after
+/// it ended before [`ReadStore::archive_cold_jobs`] moves it to `jobs_cold`
+/// (#3979).
+pub const COLD_JOB_RETENTION_MS: u64 = 60 * 60 * 1000;
+
+/// Jobs one [`ReadStore::archive_cold_jobs`] call moves at most: one short
+/// write transaction, so the projection never waits long for the lock.
+pub const COLD_JOB_BATCH: usize = 1_000;
+
+/// The jobs [`ReadStore::archive_cold_jobs`] may move (`?1` = cutoff,
+/// `?2` = batch): COMPLETED / CANCELED only (a FAILED or ERRORED job can
+/// still return to `Created`), ended at or before the cutoff. Reads the
+/// `idx_jobs_archivable` partial expression index, so the batch bounds the
+/// rows examined, not only the rows moved.
+pub(crate) const COLD_JOB_CANDIDATES_SQL: &str = "SELECT key FROM jobs \
+     WHERE state IN (4, 5) \
+     AND COALESCE(end_ms, last_update_ms, created_at_ms, 0) <= ?1 LIMIT ?2";
+
+/// Moves at most `batch` cold jobs (see [`COLD_JOB_CANDIDATES_SQL`]) from
+/// `jobs` to `jobs_cold` inside `tx`, returning how many moved. Columns are
+/// named (from `jobs_cold`'s own table info), since an upgraded `jobs` may
+/// order them differently.
+fn move_cold_jobs(
+    tx: &rusqlite::Transaction,
+    cutoff_ms: i64,
+    batch: usize,
+) -> rusqlite::Result<usize> {
+    let cols = {
+        let mut stmt = tx.prepare("SELECT name FROM pragma_table_info('jobs_cold')")?;
+        let names = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        names
+            .map(|n| n.map(|n| format!("\"{}\"", n.replace('"', "\"\""))))
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .join(", ")
+    };
+    tx.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS _cold_jobs (key INTEGER PRIMARY KEY); \
+         DELETE FROM temp._cold_jobs;",
+    )?;
+    let batch = i64::try_from(batch).unwrap_or(i64::MAX);
+    let n = tx.execute(
+        &format!("INSERT INTO temp._cold_jobs (key) {COLD_JOB_CANDIDATES_SQL}"),
+        params![cutoff_ms, batch],
+    )?;
+    if n > 0 {
+        tx.execute(
+            &format!(
+                "INSERT OR REPLACE INTO jobs_cold ({cols}) SELECT {cols} FROM jobs \
+                 WHERE key IN (SELECT key FROM temp._cold_jobs)"
+            ),
+            [],
+        )?;
+        tx.execute(
+            "DELETE FROM jobs WHERE key IN (SELECT key FROM temp._cold_jobs)",
+            [],
+        )?;
+    }
+    tx.execute("DELETE FROM temp._cold_jobs", [])?;
+    Ok(n)
 }
 
 /// Records `position` as the newest event projected onto the job row (#1347).
@@ -13795,6 +14034,14 @@ fn project_event(
             if signal_generation_advance(tx, *subscription_key, *signal_key, position)? {
                 delta =
                     publish_signal_tokens(tx, *subscription_key, *signal_key, position, now_ms)?;
+                // The generation is finished: its chunks all sit at or below
+                // this position, so the position guard (and, once pruned, the
+                // fence) rejects their replay and the snapshot floor is moot.
+                // Clearing it marks the row prunable (#4089).
+                tx.cexecute(
+                    "UPDATE staged_signal_generation SET floor = 0 WHERE subscription = ?1",
+                    params![*subscription_key as i64],
+                )?;
             }
         }
         Event::SignalOutputStagingCleared {
@@ -15958,11 +16205,16 @@ fn project_event(
                 // `element_instances` remap keeps a state filter, because the
                 // applier likewise remaps only *active* element instances — the
                 // ids in `instance.active`.)
-                tx.cexecute(
-                    "UPDATE jobs SET element_id = ?3 \
-                     WHERE instance_key = ?1 AND element_id = ?2",
-                    params![ik, source_id, t],
-                )?;
+                // Cold jobs (#3979) are remapped like hot ones.
+                for table in JOB_ROW_TABLES {
+                    tx.cexecute(
+                        &format!(
+                            "UPDATE {table} SET element_id = ?3 \
+                             WHERE instance_key = ?1 AND element_id = ?2"
+                        ),
+                        params![ik, source_id, t],
+                    )?;
+                }
                 tx.cexecute(
                     "UPDATE user_tasks SET element_id = ?3 \
                      WHERE instance_key = ?1 AND element_id = ?2",
@@ -16036,11 +16288,16 @@ fn project_event(
                         t
                     ],
                 )?;
-                tx.cexecute(
-                    "UPDATE jobs SET element_id = ?2, process_definition_id = ?3, \
-                     process_definition_key = ?4 WHERE instance_key = ?1 AND element_id = ?5",
-                    params![ik, target_id, target_process_id, target_key_str, t],
-                )?;
+                // Cold jobs (#3979) are remapped like hot ones.
+                for table in JOB_ROW_TABLES {
+                    tx.cexecute(
+                        &format!(
+                            "UPDATE {table} SET element_id = ?2, process_definition_id = ?3, \
+                             process_definition_key = ?4 WHERE instance_key = ?1 AND element_id = ?5"
+                        ),
+                        params![ik, target_id, target_process_id, target_key_str, t],
+                    )?;
+                }
                 tx.cexecute(
                     "UPDATE user_tasks SET element_id = ?2, process_definition_id = ?3, \
                      process_definition_key = ?4, process_definition_version = ?5 \
@@ -18155,7 +18412,9 @@ pub(crate) mod writability_tests {
         {
             let conn = rusqlite::Connection::open(&path).unwrap();
             conn.execute_batch(
-                "ALTER TABLE jobs DROP COLUMN last_event_identity_ms;
+                "DROP INDEX IF EXISTS qx_jobs_last_update;
+                 DROP INDEX IF EXISTS idx_jobs_archivable;
+                 ALTER TABLE jobs DROP COLUMN last_event_identity_ms;
                  ALTER TABLE jobs DROP COLUMN last_update_ms;
                  UPDATE meta SET v = 11 WHERE k = 'schema_version';",
             )
@@ -20464,6 +20723,61 @@ mod definition_xml_tests {
             .unwrap();
         assert_eq!(job.process_definition_id, "pb");
         assert_eq!(job.element_id, "t2");
+    }
+
+    /// #3979 review: a follower that archived a completed job to `jobs_cold`
+    /// and then learns a migration only through the snapshot re-homes the
+    /// archived row exactly like one still in `jobs`.
+    #[test]
+    fn snapshot_only_migration_rehomes_an_archived_job_like_a_hot_one() {
+        use nanobpmn_engine_core::{Command, Engine, Event};
+        let mut engine = Engine::new();
+        let mut events: Vec<Event> = Vec::new();
+        for (id, t) in [("pa", "t"), ("pb", "t2")] {
+            run_cmd(
+                &mut engine,
+                &mut events,
+                Command::DeployProcess(ids_definition(id, t, "u")),
+            );
+        }
+        run_cmd(&mut engine, &mut events, Command::create_instance("pa"));
+        let inst = *engine.state().instances.keys().next().unwrap();
+        complete_live_job(&mut engine, &mut events);
+        let seen = events.len();
+        let b = def_key_of(&engine, "pb");
+        run_cmd(
+            &mut engine,
+            &mut events,
+            Command::migrate_instance(inst, b, mapping(&[("t", "t2"), ("u", "u")])),
+        );
+        let follow = |archive: bool| {
+            let follower = ReadStore::open(None).unwrap();
+            let refs: Vec<&Event> = events[..seen].iter().collect();
+            follower.export(&refs).unwrap();
+            if archive {
+                assert!(follower.archive_cold_jobs(u64::MAX, 100).unwrap() > 0);
+            }
+            follower
+                .reconcile_from_engine_state(engine.state())
+                .unwrap();
+            let mut jobs: Vec<_> = follower
+                .jobs()
+                .into_iter()
+                .map(|j| {
+                    (
+                        j.key,
+                        j.element_id,
+                        j.process_definition_id,
+                        j.process_definition_key,
+                    )
+                })
+                .collect();
+            jobs.sort();
+            jobs
+        };
+        let hot = follow(false);
+        assert!(hot.iter().any(|j| j.2 == "pb"), "control re-homes: {hot:?}");
+        assert_eq!(follow(true), hot);
     }
 
     /// #3391 review: an EXPLICITLY mapped completed job (`t → t`) is moved to
@@ -40004,6 +40318,182 @@ mod staged_signal_output_tests {
         }];
         store.export(&commit.iter().collect::<Vec<_>>()).unwrap();
         assert_eq!(names(&store, ik), ["blob", "x"]);
+    }
+
+    /// #4089 (review r5022802202): a v48 store may hold a generation that
+    /// committed after a snapshot reseed without clearing its replay floor
+    /// (`position > 0`, `floor > 0`, no buffered chunks). The additive v49
+    /// migration keeps it as-is, so pruning must not key on `floor`, or the
+    /// row would never be retired. An unfinished reseeded row (floor > 0 with
+    /// its buffer still present) must stay.
+    #[test]
+    fn legacy_committed_generation_with_stale_floor_is_pruned() {
+        let (_, log, _) = setup(100_000);
+        let store = ReadStore::open(None).unwrap();
+        store.export(&log.iter().collect::<Vec<_>>()).unwrap();
+        let pos = store.exported_position();
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO staged_signal_generation (subscription, signal, position, floor) \
+                 VALUES (7, 5, ?1, 3), (8, 5, ?1, 2)",
+                rusqlite::params![pos as i64],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO staged_signal_output (subscription, signal, seq, idx, token) \
+                 VALUES (8, 5, 0, 0, '{}')",
+                [],
+            )
+            .unwrap();
+        }
+        store
+            .export(&[&Event::SignalOutputStagingCleared {
+                instance_key: 1,
+                subscription_key: 424_242,
+                signal_key: 1,
+            }])
+            .unwrap();
+        let conn = store.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT subscription FROM staged_signal_generation ORDER BY subscription")
+            .unwrap();
+        let left: Vec<i64> = stmt
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            left,
+            [8, 424_242],
+            "stale-floor finished row pruned, buffered one kept"
+        );
+    }
+
+    /// #4089: a finished generation's replay-identity row is pruned once
+    /// the cursor covers it (bounded per export batch), an unfinished one
+    /// never is, and an overlapping-prefix replay of a pruned generation
+    /// still changes nothing.
+    #[test]
+    fn finished_generations_are_pruned_and_their_replay_stays_a_no_op() {
+        use nanobpmn_engine_core::staged_output;
+
+        use super::read_surface_tests::replay_at;
+        let (_, log, ik) = setup(100_000);
+        let store = ReadStore::open(None).unwrap();
+        store.export(&log.iter().collect::<Vec<_>>()).unwrap();
+        let tokens = |name: &str| {
+            staged_output::encode(
+                &[Event::VariablesUpdated {
+                    instance_key: ik,
+                    variables: BTreeMap::from([(name.to_owned(), Value::Int(3))]),
+                }],
+                64,
+            )
+            .unwrap()
+        };
+        let stage = |sub: u64, name: &str| Event::SignalOutputStaged {
+            instance_key: ik,
+            subscription_key: sub,
+            signal_key: 5,
+            seq: 0,
+            now_ms: 0,
+            rng_state: 0,
+            tokens: tokens(name),
+        };
+        let one = |e: &Event| -> u64 {
+            store.export(&[e]).unwrap();
+            store.exported_position() as u64
+        };
+        let generations = || -> Vec<i64> {
+            let conn = store.conn.lock().unwrap();
+            let mut stmt = conn
+                .prepare("SELECT subscription FROM staged_signal_generation ORDER BY subscription")
+                .unwrap();
+            stmt.query_map([], |r| r.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        // An unfinished staging, then many finished (committed or cleared)
+        // generations — more than two prune batches' worth — exported in ONE
+        // batch, so the eligible backlog really exceeds the batch limit.
+        one(&stage(9_999, "pending"));
+        let base = store.exported_position() as u64;
+        let mut batch = Vec::new();
+        let mut replays = Vec::new();
+        for sub in 1..=150u64 {
+            let s = stage(sub, &format!("v{sub}"));
+            let end = if sub % 3 == 0 {
+                Event::SignalOutputStagingCleared {
+                    instance_key: ik,
+                    subscription_key: sub,
+                    signal_key: 5,
+                }
+            } else {
+                Event::SignalOutputCommitted {
+                    instance_key: ik,
+                    subscription_key: sub,
+                    signal_key: 5,
+                }
+            };
+            let p = base + batch.len() as u64 + 1;
+            replays.push((s.clone(), p, end.clone(), p + 1));
+            batch.push(s);
+            batch.push(end);
+        }
+        store.export(&batch.iter().collect::<Vec<_>>()).unwrap();
+        assert_eq!(
+            generations().len(),
+            151,
+            "nothing pruned within its own batch"
+        );
+        // Maintenance passes: each export batch prunes at most one batch.
+        let noop = |sub: u64| Event::SignalOutputStagingCleared {
+            instance_key: ik,
+            subscription_key: sub,
+            signal_key: 1,
+        };
+        let mut counts = Vec::new();
+        for sub in 0..4u64 {
+            one(&noop(424_242 + sub));
+            counts.push(generations().len());
+        }
+        // 151 - 64 + 1 noop row, then - 64 + 1, then the last 22 and both
+        // earlier noop rows go, leaving each later pass one fresh noop row.
+        assert_eq!(counts, [88, 25, 2, 2], "bounded per-batch pruning");
+        assert_eq!(
+            generations(),
+            [9_999, 424_245],
+            "only the unfinished staging and the rows still within reach remain"
+        );
+        let before = names(&store, ik);
+        let staged_rows = || -> i64 {
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .query_row("SELECT COUNT(*) FROM staged_signal_output", [], |r| {
+                    r.get(0)
+                })
+                .unwrap()
+        };
+        let staged_before = staged_rows();
+        // Overlapping-prefix replay of every pruned generation.
+        for (s, p_stage, end, p_end) in &replays {
+            replay_at(&store, s, *p_stage, 0);
+            replay_at(&store, end, *p_end, 0);
+        }
+        assert_eq!(names(&store, ik), before, "replay republished nothing");
+        assert_eq!(staged_rows(), staged_before, "replay re-staged nothing");
+        assert_eq!(generations(), [9_999, 424_245], "replay recreated no row");
+        // The unfinished staging still commits.
+        one(&Event::SignalOutputCommitted {
+            instance_key: ik,
+            subscription_key: 9_999,
+            signal_key: 5,
+        });
+        assert!(names(&store, ik).contains(&"pending".to_owned()));
     }
 
     /// Review findings (overlapping-prefix replay): signal keys are monotonic

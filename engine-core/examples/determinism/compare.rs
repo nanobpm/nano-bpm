@@ -296,6 +296,7 @@ pub const STATE_FIELD_RULES: &[(&str, FieldRule)] = &[
     ("fanout_teardown_latched", FieldRule::Exact),
     ("fanout_teardown_fenced", FieldRule::Exact),
     ("scope_teardown_staged", FieldRule::Exact),
+    ("signal_output_staging_latched", FieldRule::Exact),
     ("enforcement_policy_fenced", FieldRule::Exact),
     ("identity_revision_latched", FieldRule::Exact),
     ("receive_task_latched", FieldRule::Exact),

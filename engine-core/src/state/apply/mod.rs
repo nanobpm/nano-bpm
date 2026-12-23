@@ -351,6 +351,8 @@ pub fn apply_reporting(state: &mut State, event: &Event) -> IdentityApply {
             rng_state,
             tokens,
         } => {
+            // #4052: one-way capability latch.
+            state.signal_output_staging_latched = true;
             let fresh = || crate::state::StagedSignalOutput {
                 instance_key: *instance_key,
                 signal_key: *signal_key,

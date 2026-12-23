@@ -348,3 +348,23 @@ pub const INDEXES: &[IndexDecl] = &[
         where_clause: None,
     },
 ];
+
+/// This family's resources with an explicitly declared admitted filter ×
+/// sort shape list (#3887); see [`Family::admitted`](super::Family::admitted).
+pub const ADMITTED: &[(&str, &[crate::query::testing::QueryShape])] =
+    &[("process_definitions", PROCESS_DEFINITIONS_ADMITTED_SHAPES)];
+
+/// This family's entries of the plan-guard ratchet (#3887); see
+/// [`Family::unbounded_ratchet`](super::Family::unbounded_ratchet).
+pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[
+    (
+        "process_instances",
+        43,
+        "https://github.com/nanobpm/nano-bpm/issues/3999",
+    ),
+    (
+        "process_definitions",
+        7,
+        "https://github.com/nanobpm/nano-bpm/issues/4000",
+    ),
+];

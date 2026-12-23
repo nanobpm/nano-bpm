@@ -80,9 +80,30 @@ pub struct RaftPartition {
     /// wait for a fresh capture, not just a snapshot index an older (possibly
     /// stale) snapshot already covers.
     published_builds: Arc<AtomicU64>,
+    /// Whether this member refuses every proposal (#3590): a lineage a
+    /// manual observer promotion staged but has not published yet must not
+    /// acknowledge a write that a later partition's failure would roll back.
+    proposals_held: Arc<AtomicBool>,
 }
 
 impl RaftPartition {
+    /// Holds every proposal on this member (#3590): each is refused with the
+    /// retryable [`ProposeError::Leader`] until
+    /// [`release_proposals`](Self::release_proposals).
+    pub fn hold_proposals(&self) {
+        self.proposals_held.store(true, Ordering::SeqCst);
+    }
+
+    /// Lifts [`hold_proposals`](Self::hold_proposals).
+    pub fn release_proposals(&self) {
+        self.proposals_held.store(false, Ordering::SeqCst);
+    }
+
+    /// Whether proposals are currently held.
+    pub fn proposals_held(&self) -> bool {
+        self.proposals_held.load(Ordering::SeqCst)
+    }
+
     /// Test hook: the orphan-proposer task handles.
     #[cfg(test)]
     pub(crate) fn orphan_tasks_mut(&mut self) -> &mut [tokio::task::JoinHandle<()>; 2] {
@@ -124,7 +145,7 @@ impl RaftPartition {
         )
         .await?;
         // Config validation is fallible too, so it also runs after the gate.
-        let config = Arc::new(raft_config().validate()?);
+        let config = Arc::new(partition_raft_config().validate()?);
         let state_machine = Arc::new(PartitionStateMachine::new(
             engine,
             partition_id,
@@ -182,6 +203,7 @@ impl RaftPartition {
             caught_up_with_leader: AtomicBool::new(false),
             outbound_open,
             published_builds,
+            proposals_held: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -212,7 +234,7 @@ impl RaftPartition {
         )
         .await?;
         // Config validation is fallible too, so it also runs after the gate.
-        let config = Arc::new(raft_config().validate()?);
+        let config = Arc::new(partition_raft_config().validate()?);
         let log_store = crate::raft_logstore::RaftLogStore::open(&log_dir)?;
         refuse_unreplicable_retained_log(&log_store)?;
         let log_bytes = log_store.bytes_handle();
@@ -280,6 +302,7 @@ impl RaftPartition {
             caught_up_with_leader: AtomicBool::new(false),
             outbound_open,
             published_builds,
+            proposals_held: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -415,7 +438,7 @@ impl RaftPartition {
             BootGate::RecoveryOnly => true,
         };
         // Config validation is fallible too, so it also runs after the gate.
-        let config = Arc::new(raft_config().validate()?);
+        let config = Arc::new(partition_raft_config().validate()?);
         let state_machine = Arc::new(PartitionStateMachine::new(
             engine,
             partition_id,
@@ -527,6 +550,7 @@ impl RaftPartition {
             caught_up_with_leader: AtomicBool::new(false),
             outbound_open,
             published_builds,
+            proposals_held: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -1049,6 +1073,9 @@ impl RaftPartition {
         operation_reference: Option<i64>,
         caller: Option<nanobpmn_engine_core::CallerClaims>,
     ) -> Result<ReplicatedItem, ProposeError> {
+        if self.proposals_held() {
+            return Err(ProposeError::Leader);
+        }
         self.batcher
             .submit(command, now, operation_reference, caller)
             .await
@@ -1286,4 +1313,26 @@ impl RaftPartition {
         let snapshot = m.snapshot.map(|l| l.index).unwrap_or(0);
         (last_applied, snapshot)
     }
+}
+
+/// The partition's openraft config: [`raft_config`], plus the test-only
+/// election switch.
+fn partition_raft_config() -> openraft::Config {
+    #[allow(unused_mut, reason = "mutated only by the test-only election switch")]
+    let mut config = raft_config();
+    #[cfg(test)]
+    if TEST_DISABLE_ELECTIONS.with(std::cell::Cell::get) {
+        config.enable_elect = false;
+    }
+    config
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only switch: a partition bootstrapped on this thread while it is set
+    /// gets `enable_elect = false` from construction, so a sole effective voter
+    /// cannot elect itself (openraft elects a sole voter at once) and commit an
+    /// entry a test means to keep uncommitted.
+    pub(crate) static TEST_DISABLE_ELECTIONS: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }

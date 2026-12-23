@@ -2822,7 +2822,10 @@ fn an_unmarked_entry_announces_every_container_at_once() {
         });
         assert!(!staged_record, "no announcement stage on the legacy path");
         assert!(!engine.scope_teardown_stages_required());
-        assert!(engine.state().snapshot_format_version() < crate::SNAPSHOT_FORMAT_VERSION);
+        assert!(
+            engine.state().snapshot_format_version()
+                < crate::PRE_SIGNAL_OUTPUT_STAGING_SNAPSHOT_FORMAT_VERSION
+        );
         let canceled = log
             .iter()
             .filter(|e| matches!(e, Event::UserTaskCanceled { .. }))
@@ -2867,7 +2870,7 @@ fn a_staged_teardown_journals_its_replay_fence_once() {
     assert!(engine.scope_teardown_stages_required());
     assert_eq!(
         engine.state().snapshot_format_version(),
-        crate::SNAPSHOT_FORMAT_VERSION
+        crate::PRE_SIGNAL_OUTPUT_STAGING_SNAPSHOT_FORMAT_VERSION
     );
     let replayed = Engine::replay(log.iter().cloned());
     assert!(replayed.scope_teardown_stages_required());
@@ -3173,7 +3176,11 @@ fn a_staged_teardown_resumes_identically_after_snapshot_restore() {
                 let (version, mid_stage) = restored.expect("the cut is reached");
                 if mid_stage {
                     mid_stage_cuts += 1;
-                    assert_eq!(version, crate::SNAPSHOT_FORMAT_VERSION, "{ctx}");
+                    assert_eq!(
+                        version,
+                        crate::PRE_SIGNAL_OUTPUT_STAGING_SNAPSHOT_FORMAT_VERSION,
+                        "{ctx}"
+                    );
                     assert!(
                         version > crate::PRE_SCOPE_TEARDOWN_STAGES_SNAPSHOT_FORMAT_VERSION,
                         "{ctx}: an old-version node refuses the snapshot"

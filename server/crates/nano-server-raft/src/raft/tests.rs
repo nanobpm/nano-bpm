@@ -10257,6 +10257,171 @@ async fn scope_teardown_stages_mark_reaches_raft_apply() {
     assert_eq!(latched, vec![true; 3]);
 }
 
+/// Boots a 3-voter p0 group over `transport` with a fan-out byte ceiling
+/// of 100 KB, parks one instance at a signal catch whose output mappings
+/// copy an 8 KiB variable 12 times (so they alone exceed the budget),
+/// broadcasts the signal and returns: whether the leader's gate marks
+/// `signal_output_staging`, whether any replicated command journaled a
+/// #3611 staged-output record, and each replica's
+/// `signal_output_staging_required` latch. The replicas are asserted
+/// byte-identical.
+async fn signal_output_staging_on_group(
+    cluster: crate::raft_net::LocalCluster,
+    transport: Arc<dyn RaftTransport>,
+) -> (bool, bool, Vec<bool>) {
+    use nanobpmn_engine_core::{IoMapping, Mapping, Value};
+    let mut parts = Vec::new();
+    let mut engines = Vec::new();
+    for id in 0u64..3 {
+        let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+        engine
+            .with(|j| j.set_fanout_byte_budget_ceiling_for_test(100_000))
+            .await;
+        let p =
+            RaftPartition::bootstrap_member(id, 0, engine.clone(), transport.clone(), None, false)
+                .await
+                .expect("boot member");
+        cluster.register(0, id, p.raft.clone());
+        parts.push(p);
+        engines.push(engine);
+    }
+    let mut members = BTreeMap::new();
+    for id in 0u64..3 {
+        members.insert(id, BasicNode::new(format!("local-{id}")));
+    }
+    parts[0].initialize(members).await.expect("form group");
+    assert!(
+        wait_until(3_000, || parts[0]
+            .raft
+            .metrics()
+            .borrow_watched()
+            .current_leader
+            == Some(0))
+        .await
+    );
+    let io = IoMapping {
+        inputs: Vec::new(),
+        outputs: (0..12)
+            .map(|i| Mapping {
+                source: "=blob".into(),
+                target: format!("copy{i}"),
+            })
+            .collect(),
+    };
+    let model = ProcessBuilder::new("await-signal")
+        .start_event("start")
+        .signal_intermediate_catch_event("await", "all-clear")
+        .user_task("after_signal")
+        .connect("start", "await")
+        .connect("await", "after_signal")
+        .with_io("await", io)
+        .build()
+        .expect("valid model");
+    parts[0]
+        .propose(Command::DeployProcess(model), 1_000)
+        .await
+        .expect("deploy");
+    let blob = BTreeMap::from([("blob".to_string(), Value::Str("\u{1}".repeat(8 * 1024)))]);
+    parts[0]
+        .propose(Command::create_instance_with("await-signal", blob), 1_001)
+        .await
+        .expect("create");
+    let staged_record = |events: &[Event]| {
+        events.iter().any(|e| {
+            matches!(
+                e,
+                Event::SignalOutputStaged { .. }
+                    | Event::SignalOutputCommitted { .. }
+                    | Event::SignalOutputStagingCleared { .. }
+            )
+        })
+    };
+    let mut staged = staged_record(
+        &parts[0]
+            .propose(
+                Command::BroadcastSignal {
+                    signal_name: "all-clear".into(),
+                    variables: BTreeMap::new(),
+                    signal_key: None,
+                },
+                2_000,
+            )
+            .await
+            .expect("broadcast"),
+    );
+    let mut rounds = 0;
+    loop {
+        let pending = engines[0]
+            .with(|j| j.engine().pending_fanout_keys().first().copied())
+            .await;
+        let Some(key) = pending else { break };
+        rounds += 1;
+        assert!(rounds < 100, "the chain terminates");
+        let events = parts[0]
+            .propose(Command::ContinueFanout { key }, 2_000 + rounds)
+            .await
+            .expect("continue");
+        staged |= staged_record(&events);
+    }
+    let idx = last_log_index(&parts[0]);
+    for p in &parts {
+        assert!(applied_at_least(p, idx).await, "every replica applies");
+    }
+    let mut latched = Vec::new();
+    for e in &engines {
+        latched.push(
+            e.with(|j| j.engine().signal_output_staging_required())
+                .await,
+        );
+    }
+    assert_byte_identical(
+        &[&engines[0], &engines[1], &engines[2]],
+        "after the signal output broadcast",
+    )
+    .await;
+    let marked = cluster_capability_gate(
+        &parts[0].raft,
+        transport.as_ref(),
+        nano_falcon_protocol::cluster_join::FEATURE_SIGNAL_OUTPUT_STAGING,
+    )
+    .await;
+    for p in &parts {
+        p.raft.shutdown().await.ok();
+    }
+    (marked, staged, latched)
+}
+
+/// #4052: the `signal_output_staging` entry mark, driven through Raft apply
+/// in a mixed-version group. While a member lacks
+/// `signal-output-staging-v1` the leader marks nothing and every replica
+/// delivers the oversized recipient whole (no staged record reaches the
+/// log, nothing latches), as the previous release does; in an all-capable
+/// group the mark reaches every replica's apply, which stages the output.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn signal_output_staging_mark_reaches_raft_apply() {
+    use crate::raft_net::LocalCluster;
+    let cluster = LocalCluster::default();
+    let mixed: Arc<dyn RaftTransport> = Arc::new(LacksFeature {
+        inner: cluster.clone(),
+        legacy: 2,
+        feature: nano_falcon_protocol::cluster_join::FEATURE_SIGNAL_OUTPUT_STAGING,
+    });
+    let (marked, staged, latched) = signal_output_staging_on_group(cluster, mixed).await;
+    assert!(!marked, "a mixed-version group never marks an entry");
+    assert!(
+        !staged,
+        "a mixed-version cluster never receives a staged record"
+    );
+    assert_eq!(latched, vec![false; 3]);
+
+    let cluster = LocalCluster::default();
+    let all_new: Arc<dyn RaftTransport> = Arc::new(cluster.clone());
+    let (marked, staged, latched) = signal_output_staging_on_group(cluster, all_new).await;
+    assert!(marked, "an all-new group marks the entry");
+    assert!(staged, "the marked entry stages the output");
+    assert_eq!(latched, vec![true; 3]);
+}
+
 /// #2700 mixed-version fence: an older replica ignores the replicated
 /// `caller` and journals no `CallerAttributed` record, so its entry
 /// digest chain would diverge from an upgraded replica's. While any group
@@ -10293,6 +10458,32 @@ async fn attributed_deploy_on_group(
     cluster: crate::raft_net::LocalCluster,
     transport: Arc<dyn RaftTransport>,
 ) -> Vec<usize> {
+    deploy_on_group(
+        cluster,
+        transport,
+        deploy_command(),
+        Some(nanobpmn_engine_core::CallerClaims::user("oidc:corp:alice")),
+    )
+    .await
+    .iter()
+    .map(|exported| {
+        exported
+            .iter()
+            .filter(|e| matches!(e, Event::CallerAttributed { .. }))
+            .count()
+    })
+    .collect()
+}
+
+/// Boots a 3-voter p0 group over `transport`, proposes `deploy` (inside
+/// `caller`'s scope) and returns every replica's exported records once each
+/// applied the entry and exported its `ProcessDeployed`.
+async fn deploy_on_group(
+    cluster: crate::raft_net::LocalCluster,
+    transport: Arc<dyn RaftTransport>,
+    deploy: Command,
+    caller: Option<nanobpmn_engine_core::CallerClaims>,
+) -> Vec<Vec<Event>> {
     let mut parts = Vec::new();
     let mut exports = Vec::new();
     for id in 0u64..3 {
@@ -10327,17 +10518,14 @@ async fn attributed_deploy_on_group(
             == Some(0))
         .await
     );
-    crate::caller::scope(
-        Some(nanobpmn_engine_core::CallerClaims::user("oidc:corp:alice")),
-        parts[0].propose(deploy_command(), 1_000),
-    )
-    .await
-    .expect("deploy");
+    crate::caller::scope(caller, parts[0].propose(deploy, 1_000))
+        .await
+        .expect("deploy");
     let idx = last_log_index(&parts[0]);
     for p in &parts {
         assert!(applied_at_least(p, idx).await, "every replica applies");
     }
-    let mut attributed = Vec::new();
+    let mut per_replica = Vec::new();
     for rx in &exports {
         let mut exported = Vec::new();
         while let Ok(batch) = rx.recv_timeout(std::time::Duration::from_secs(3)) {
@@ -10355,17 +10543,78 @@ async fn attributed_deploy_on_group(
                 .any(|e| matches!(e, Event::ProcessDeployed { .. })),
             "every replica exports the deploy: {exported:?}"
         );
-        attributed.push(
-            exported
-                .iter()
-                .filter(|e| matches!(e, Event::CallerAttributed { .. }))
-                .count(),
-        );
+        per_replica.push(exported);
     }
     for p in &parts {
         p.raft.shutdown().await.ok();
     }
-    attributed
+    per_replica
+}
+
+/// #4128 mixed-version fence: a release before v0.24.0 drops the unknown
+/// `flow_id` of a replicated definition, so its journal would diverge from an
+/// upgraded replica's. While any member lacks the v0.24.0 capability
+/// `resource-deletion-drain-v1` the leader strips the ids and every replica
+/// deploys the definition without them; in an all-new group (v0.24.0 to
+/// v0.27.0 included, which advertise it) every replica keeps them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mixed_version_group_replicates_no_sequence_flow_ids() {
+    use crate::raft_net::LocalCluster;
+    fn deploy_with_flow_id() -> Command {
+        let proc = ProcessBuilder::new("p")
+            .start_event("s")
+            .end_event("e")
+            .connect("s", "e")
+            .flow_id("f1")
+            .build()
+            .expect("valid process");
+        Command::DeployProcess(proc)
+    }
+    fn deployed_flow_ids(exported: &[Event]) -> Vec<Option<String>> {
+        exported
+            .iter()
+            .filter_map(|e| match e {
+                Event::ProcessDeployed { process, .. } => Some(process),
+                _ => None,
+            })
+            .flat_map(|p| p.elements.values())
+            .flat_map(|el| el.outgoing.iter())
+            .map(|f| f.id.as_ref().map(|id| id.to_string()))
+            .collect()
+    }
+    assert!(
+        deploy_with_flow_id().strip_sequence_flow_ids(),
+        "the probe deploy carries a flow id"
+    );
+    let cluster = LocalCluster::default();
+    let mixed: Arc<dyn RaftTransport> = Arc::new(LacksFeature {
+        inner: cluster.clone(),
+        legacy: 2,
+        feature: super::batcher::SEQUENCE_FLOW_IDS_FEATURE,
+    });
+    let ids: Vec<_> = deploy_on_group(cluster, mixed, deploy_with_flow_id(), None)
+        .await
+        .iter()
+        .map(|e| deployed_flow_ids(e))
+        .collect();
+    assert_eq!(
+        ids,
+        vec![vec![None]; 3],
+        "a mixed-version group deploys no flow id on any replica"
+    );
+
+    let cluster = LocalCluster::default();
+    let all_new: Arc<dyn RaftTransport> = Arc::new(cluster.clone());
+    let ids: Vec<_> = deploy_on_group(cluster, all_new, deploy_with_flow_id(), None)
+        .await
+        .iter()
+        .map(|e| deployed_flow_ids(e))
+        .collect();
+    assert_eq!(
+        ids,
+        vec![vec![Some("f1".to_string())]; 3],
+        "an all-new group keeps the flow id on every replica"
+    );
 }
 
 /// #2700 previous-release decoder regression: a release supporting at
@@ -10999,7 +11248,11 @@ fn fanout_cluster_version_is_single_sourced() {
     );
     assert_eq!(
         SUPPORTED_CLUSTER_VERSION,
-        CLUSTER_VERSION_SCOPE_TEARDOWN_STAGES
+        CLUSTER_VERSION_SIGNAL_OUTPUT_STAGING
+    );
+    assert_eq!(
+        CLUSTER_VERSION_SIGNAL_OUTPUT_STAGING,
+        CLUSTER_VERSION_SCOPE_TEARDOWN_STAGES + 1
     );
     assert_eq!(
         CLUSTER_VERSION_SCOPE_TEARDOWN_STAGES,
@@ -12659,4 +12912,287 @@ async fn snapshot_cadence_driver_snapshots_at_normal_and_multiplied_thresholds()
 
     set_snapshot_logs_multiplier_permille(1000);
     leader.raft.shutdown().await.ok();
+}
+
+/// #4105: a superseded lineage's leader must not reach into a fresh
+/// single-voter lineage. A reclaiming owner forms a fresh group (sole voter,
+/// low term) while the failover incumbent still leads the previous lineage
+/// at a higher term and still lists the owner as its learner. Its
+/// AppendEntries carry a log id from a different lineage at an index the
+/// fresh group has already committed: openraft's `has_log_id` then trips
+/// `Some(log_id) <= committed` (a debug assertion that kills the core; in
+/// release it silently accepts the foreign log), and the higher vote alone
+/// would make the fresh leader step down to a node outside its membership.
+/// The transport's receiving half must refuse it before openraft sees it.
+#[tokio::test]
+async fn sole_voter_refuses_append_entries_from_a_superseded_lineage() {
+    use openraft::raft::AppendEntriesRequest;
+
+    use crate::oraft::{LogId, Vote};
+
+    let part = RaftPartition::bootstrap_single(
+        0,
+        0,
+        "http://self".into(),
+        DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
+    )
+    .await
+    .expect("bootstrap single-voter raft");
+    part.propose(deploy_command(), 1_000).await.expect("deploy");
+    let before = part.raft.metrics().borrow_watched().clone();
+    assert_eq!(before.current_leader, Some(0));
+    let own_term = before.vote.leader_id().term;
+    let committed = before.last_applied.expect("committed entries").index;
+
+    // The incumbent of the superseded lineage: node 1 at a higher term.
+    let foreign_term = own_term + 5;
+    let req = AppendEntriesRequest {
+        vote: Vote::new_committed(foreign_term, 1),
+        prev_log_id: Some(LogId::new(
+            crate::oraft::leader_id(foreign_term, 1),
+            committed,
+        )),
+        entries: Vec::new(),
+        leader_commit: Some(LogId::new(
+            crate::oraft::leader_id(foreign_term, 1),
+            committed,
+        )),
+    };
+    let res = crate::raft_net::dispatch(
+        &part.raft,
+        crate::raft_net::RaftRpcRequest::AppendEntries(req),
+    )
+    .await;
+    assert!(
+        res.is_err(),
+        "a sole voter refuses another leader's AppendEntries (got {res:?})"
+    );
+
+    // The fresh lineage is untouched: still led by node 0 at its own term,
+    // and it still commits.
+    part.propose(deploy_command(), 2_000)
+        .await
+        .expect("the fresh lineage still commits");
+    let after = part.raft.metrics().borrow_watched().clone();
+    assert_eq!(after.current_leader, Some(0));
+    assert_eq!(after.vote.leader_id().term, own_term);
+    part.raft.shutdown().await.ok();
+}
+
+/// #4105: an interrupted same-lineage hand-off survives a restart from a
+/// snapshot. The departing leader (node 1) hands the group to node 0
+/// (`change_voters_to([0])`): node 0 commits the joint configuration, which a
+/// snapshot then covers (the log below it is purged, so after a restart the
+/// committed membership comes from snapshot recovery), and appends the final
+/// `[0]` entry but does not see it commit. Node 0 restarts. Its effective
+/// voters are now `[0]` alone, yet the departing leader is a voter of the
+/// committed membership, so the lineage guard must still accept its
+/// AppendEntries and let the hand-off commit. A node outside the committed
+/// membership is still refused.
+#[tokio::test]
+async fn interrupted_hand_off_commits_after_a_restart_from_snapshot() {
+    use openraft::raft::AppendEntriesRequest;
+
+    use crate::oraft::{Entry, EntryPayload, LogId, Membership, Vote};
+    use crate::raft_net::{RaftRpcRequest, RaftRpcResponse, dispatch};
+
+    const TERM: u64 = 3;
+    let lid = |index: u64| LogId::new(crate::oraft::leader_id(TERM, 1), index);
+    let nodes: BTreeMap<NodeId, BasicNode> = [0u64, 1, 2]
+        .into_iter()
+        .map(|n| (n, BasicNode::new(format!("http://node-{n}"))))
+        .collect();
+    let membership = |configs: Vec<Vec<NodeId>>| {
+        Membership::new(
+            configs
+                .into_iter()
+                .map(|c| c.into_iter().collect())
+                .collect(),
+            nodes.clone(),
+        )
+        .expect("every voter has a node")
+    };
+    let entry = |index: u64, payload: EntryPayload| Entry {
+        log_id: lid(index),
+        payload,
+    };
+    // Elections are disabled below, so node 0 cannot elect itself and commit
+    // the final entry early.
+    let send = |raft: crate::oraft::Raft,
+                sender: NodeId,
+                prev: Option<u64>,
+                entries: Vec<Entry>,
+                commit: Option<u64>| async move {
+        let own = raft.metrics().borrow_watched().vote.leader_id().term;
+        let req = AppendEntriesRequest {
+            vote: Vote::new_committed(own.max(TERM) + 1, sender),
+            prev_log_id: prev.map(lid),
+            entries,
+            leader_commit: commit.map(lid),
+        };
+        dispatch(&raft, RaftRpcRequest::AppendEntries(req)).await
+    };
+    let committed_voters = |raft: crate::oraft::Raft| async move {
+        raft.with_raft_state(|s| {
+            s.membership_state
+                .committed()
+                .membership()
+                .voter_ids()
+                .collect::<Vec<_>>()
+        })
+        .await
+        .expect("read raft state")
+    };
+    let boot = |dir: std::path::PathBuf| {
+        RaftPartition::bootstrap_member(
+            0,
+            0,
+            DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
+            Arc::new(NullTransport),
+            Some(dir),
+            false,
+        )
+    };
+    let log_dir = unique_log_dir("handoff-restart");
+    // A sole effective voter `[0]` would elect itself at once and commit the
+    // final entry before the assertions; disable elections from construction
+    // for both boots (the test runs on a current-thread runtime).
+    super::partition::TEST_DISABLE_ELECTIONS.with(|f| f.set(true));
+
+    // Boot 1: node 0 follows node 1's group, commits the joint configuration
+    // of the hand-off, snapshots it, and appends the final `[0]` entry
+    // without seeing it commit.
+    {
+        let part = boot(log_dir.clone()).await.expect("boot node 0");
+        let res = send(
+            part.raft.clone(),
+            1,
+            None,
+            vec![
+                entry(0, EntryPayload::Membership(membership(vec![vec![1, 0]]))),
+                entry(1, EntryPayload::Blank),
+                entry(
+                    2,
+                    EntryPayload::Membership(membership(vec![vec![1, 0], vec![0]])),
+                ),
+            ],
+            Some(2),
+        )
+        .await;
+        assert!(
+            matches!(res, Ok(RaftRpcResponse::AppendEntries(ref r)) if *r == crate::raft_net::AppendEntriesResponse::Success),
+            "node 0 follows the group (got {res:?})"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while part
+            .raft
+            .metrics()
+            .borrow_watched()
+            .last_applied
+            .map(|l| l.index)
+            != Some(2)
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "apply the joint config"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        part.raft
+            .trigger()
+            .snapshot()
+            .await
+            .expect("trigger snapshot");
+        while part
+            .raft
+            .metrics()
+            .borrow_watched()
+            .snapshot
+            .map(|l| l.index)
+            != Some(2)
+        {
+            assert!(std::time::Instant::now() < deadline, "build the snapshot");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        part.raft
+            .trigger()
+            .purge_log(2)
+            .await
+            .expect("trigger purge");
+        while part.raft.metrics().borrow_watched().purged.map(|l| l.index) != Some(2) {
+            assert!(std::time::Instant::now() < deadline, "purge the log");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let res = send(
+            part.raft.clone(),
+            1,
+            Some(2),
+            vec![entry(
+                3,
+                EntryPayload::Membership(membership(vec![vec![0]])),
+            )],
+            Some(2),
+        )
+        .await;
+        assert!(
+            matches!(res, Ok(RaftRpcResponse::AppendEntries(ref r)) if *r == crate::raft_net::AppendEntriesResponse::Success),
+            "node 0 appends the final hand-off entry (got {res:?})"
+        );
+        part.raft.shutdown().await.expect("clean shutdown");
+    }
+
+    // Boot 2: the committed membership is rebuilt from the snapshot, the
+    // effective one from the uncommitted log tail.
+    let part = boot(log_dir.clone()).await.expect("restart node 0");
+    assert_eq!(
+        part.effective_voter_ids().await.expect("effective voters"),
+        vec![0],
+        "the uncommitted final entry is the effective membership"
+    );
+    assert_eq!(
+        committed_voters(part.raft.clone()).await,
+        vec![0, 1],
+        "the snapshot's joint configuration is the committed membership"
+    );
+
+    // A node outside the committed membership is refused.
+    let res = send(part.raft.clone(), 2, Some(3), Vec::new(), Some(3)).await;
+    assert!(res.is_err(), "node 2 leads another lineage (got {res:?})");
+
+    // The departing leader is accepted and the hand-off commits.
+    let res = send(part.raft.clone(), 1, Some(3), Vec::new(), Some(3)).await;
+    assert!(
+        matches!(res, Ok(RaftRpcResponse::AppendEntries(ref r)) if *r == crate::raft_net::AppendEntriesResponse::Success),
+        "the departing leader's AppendEntries is accepted (got {res:?})"
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while committed_voters(part.raft.clone()).await != vec![0] {
+        assert!(std::time::Instant::now() < deadline, "the hand-off commits");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    part.raft.shutdown().await.ok();
+    super::partition::TEST_DISABLE_ELECTIONS.with(|f| f.set(false));
+    let _ = std::fs::remove_dir_all(&log_dir);
+}
+
+/// #3590: a held member refuses every proposal with the retryable
+/// `ProposeError::Leader` (nothing reaches the log), and accepts again
+/// once released.
+#[tokio::test]
+async fn held_proposals_are_refused_until_released() {
+    let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+    let part = RaftPartition::bootstrap_single(0, 0, "http://self".into(), engine.clone())
+        .await
+        .expect("bootstrap single-voter raft");
+    part.hold_proposals();
+    let before = part.raft.metrics().borrow_watched().last_log_index;
+    assert!(matches!(
+        part.propose_result(wait_process_command(), 1).await,
+        Err(ProposeError::Leader)
+    ));
+    assert_eq!(part.raft.metrics().borrow_watched().last_log_index, before);
+    part.release_proposals();
+    part.propose(wait_process_command(), 2)
+        .await
+        .expect("released member accepts proposals");
 }

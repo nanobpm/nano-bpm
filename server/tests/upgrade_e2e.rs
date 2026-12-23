@@ -29,6 +29,12 @@
 //! deployment is fenced while an old member remains, a script tool evaluates
 //! after the upgrade, and its scope state survives snapshot recovery.
 //!
+//! `signal_output_staging_survives_a_real_rolling_upgrade` (#4103, RELEASE.md
+//! section 1e2) runs them for `signal-output-staging-v1` (cluster version 21):
+//! no marked entry while an old member is present, a really oversized signal
+//! recipient staged after the upgrade, restart replay, a snapshot install on a
+//! member behind the purge point, and refusal by the old binary.
+//!
 //! Ignored by default: it needs the old binary. Run it through
 //! `scripts/upgrade-harness.sh run <outdir>` (nightly workflow
 //! `upgrade-harness-nightly.yml`).
@@ -75,6 +81,7 @@ fn envelope_field() -> &'static str {
         "message-correlation-ack-v2" => "message_correlation_ack_v2",
         "start-dispatch-ack-v1" => "start_dispatch_ack",
         "adhoc-script-tools-v1" => "adhoc_script_tools",
+        "signal-output-staging-v1" => "signal_output_staging",
         other => panic!("unsupported NANO_UPGRADE_FEATURE {other:?}"),
     }
 }
@@ -452,31 +459,39 @@ fn assert_visible_on(c: &mut Cluster, keys: &[String], members: &[usize]) {
             let port = c.port(id);
             let path = format!("/v2/process-instances/{key}");
             let partition = key.parse::<u64>().map(nanobpmn_engine_core::partition_of);
-            let mut last = None;
-            wait_for(
-                &format!("instance {key} on node {id}"),
-                Duration::from_secs(60),
-                || {
-                    if old
-                        && let Ok(p) = partition
-                        && p as usize % NODES != id
-                        && raft_status(c, id).is_some_and(|s| {
-                            s.get(p as usize).is_some_and(|&(leader, _)| {
-                                leader >= 0 && leader != (p as usize % NODES) as i128
-                            })
+            let mut last: Option<(u16, String)>;
+            let deadline = Instant::now() + Duration::from_secs(60);
+            loop {
+                if old
+                    && let Ok(p) = partition
+                    && p as usize % NODES != id
+                    && raft_status(c, id).is_some_and(|s| {
+                        s.get(p as usize).is_some_and(|&(leader, _)| {
+                            leader >= 0 && leader != (p as usize % NODES) as i128
                         })
-                    {
-                        return true;
-                    }
-                    last = request(port, "GET", &path, None);
-                    match &last {
-                        Some((200, body)) => serde_json::from_str::<serde_json::Value>(body)
-                            .is_ok_and(|v| v["state"] == "ACTIVE"),
-                        _ => false,
-                    }
-                },
-                c,
-            );
+                    })
+                {
+                    break;
+                }
+                last = request(port, "GET", &path, None);
+                if let Some((200, body)) = &last
+                    && serde_json::from_str::<serde_json::Value>(body)
+                        .is_ok_and(|v| v["state"] == "ACTIVE")
+                {
+                    break;
+                }
+                // Name the member's last answer and its Raft view, so a
+                // timeout tells a missing read-model row (404) from a
+                // forwarding failure or a leaderless partition.
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for instance {key} on node {id}: last answer \
+                         {last:?}; node {id} (leader, applied) per partition: {:?}\n{}",
+                    raft_status(c, id),
+                    tail(&c.all_logs())
+                );
+                std::thread::sleep(Duration::from_millis(200));
+            }
         }
     }
 }
@@ -556,7 +571,19 @@ fn raft_batches(data: &Path, partition: u64) -> Vec<(u64, serde_json::Value)> {
             by_index.insert(index, entry["payload"]["Normal"].clone());
         }
     }
-    by_index.into_iter().collect()
+    // Entries at or below `last_purged` (`state.json`) are gone from the log
+    // even while the segment file still holds their lines (it is pruned
+    // lazily). After a snapshot install the follower never held the
+    // snapshot's own last index, so reading those stale lines would compare a
+    // purged prefix with a gap in it against a peer's live log.
+    let purged = std::fs::read_to_string(dir.join("state.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v["last_purged"]["index"].as_u64());
+    by_index
+        .into_iter()
+        .filter(|(i, _)| purged.is_none_or(|purged| *i > purged))
+        .collect()
 }
 
 /// Every replicated command in a member's Raft log, each carrying its batch's
@@ -694,9 +721,14 @@ fn kill_and_await_reelection(c: &mut Cluster, id: usize) {
 
 /// The member every live node reports as partition 0's leader, if they agree.
 fn partition0_leader(c: &Cluster) -> Option<usize> {
+    partition_leader(c, 0)
+}
+
+/// The member every live node reports as partition `p`'s leader, if they agree.
+fn partition_leader(c: &Cluster, p: u64) -> Option<usize> {
     let mut seen = None;
     for j in (0..NODES).filter(|&j| c.members[j].child.is_some()) {
-        let leader = usize::try_from(raft_status(c, j)?.first()?.0).ok()?;
+        let leader = usize::try_from(raft_status(c, j)?.get(p as usize)?.0).ok()?;
         if seen.is_some_and(|s| s != leader) {
             return None;
         }
@@ -712,15 +744,23 @@ fn partition0_leader(c: &Cluster) -> Option<usize> {
 /// have exactly one old member left, or the re-election could pick another
 /// old member.
 fn ensure_partition0_led_by_new(c: &mut Cluster) {
-    let old_members = (0..NODES)
-        .filter(|&j| c.members[j].child.as_ref().map(|x| x.1) == Some(Bin::Old))
+    ensure_partition0_led_by(c, Bin::New);
+}
+
+/// Makes partition 0's leader a member running `bin` while exactly one member
+/// runs the other binary: when that member leads, it is crashed so the
+/// survivors (all on `bin`) elect one of their own, then restarted on its
+/// binary as a follower of the stable leader.
+fn ensure_partition0_led_by(c: &mut Cluster, bin: Bin) {
+    let others = (0..NODES)
+        .filter(|&j| c.members[j].child.as_ref().is_some_and(|x| x.1 != bin))
         .count();
     assert_eq!(
-        old_members, 1,
-        "ensure_partition0_led_by_new needs exactly one old member to guarantee an upgraded leader"
+        others, 1,
+        "ensure_partition0_led_by({bin:?}) needs exactly one member on the other binary \
+         to guarantee a {bin:?} leader"
     );
-    let runs_new =
-        |c: &Cluster, j: usize| c.members[j].child.as_ref().map(|x| x.1) == Some(Bin::New);
+    let runs = |c: &Cluster, j: usize| c.members[j].child.as_ref().map(|x| x.1) == Some(bin);
     let mut leader = None;
     wait_for(
         "every live member to agree on partition 0's leader",
@@ -731,16 +771,21 @@ fn ensure_partition0_led_by_new(c: &mut Cluster) {
         },
         c,
     );
-    let Some(old) = leader.filter(|&l| !runs_new(c, l)) else {
+    let Some(other) = leader.filter(|&l| !runs(c, l)) else {
         return;
     };
-    kill_and_await_reelection(c, old);
-    c.start(old, Bin::Old);
-    wait_ready(c, old);
+    let other_bin = c.members[other]
+        .child
+        .as_ref()
+        .map(|x| x.1)
+        .expect("the leader runs");
+    kill_and_await_reelection(c, other);
+    c.start(other, other_bin);
+    wait_ready(c, other);
     wait_for(
-        "an upgraded member to lead partition 0 with the old member back",
+        &format!("a {bin:?} member to lead partition 0 with the {other_bin:?} member back"),
         Duration::from_secs(60),
-        || partition0_leader(c).is_some_and(|l| runs_new(c, l)),
+        || partition0_leader(c).is_some_and(|l| runs(c, l)),
         c,
     );
 }
@@ -833,11 +878,32 @@ enum RollbackRefusal {
 /// exit" and time out on the still-running-but-refusing path.
 fn classify_rollback(exited_ok: Option<bool>, log: &str) -> RollbackRefusal {
     let fail_closed = log.contains("cannot replay") && log.contains("fail-closed");
-    let version_refused = (0..PARTITIONS).all(|p| {
-        log.contains(&format!(
-            "failed to host partition {p}: replicated entry carries committed cluster version"
-        ))
-    }) && log.contains("downgrading is not supported");
+    // Every partition is refused (it hosts nothing, so applies nothing), and
+    // at least one refusal is the committed-cluster-version check. A partition
+    // whose installed snapshot the old binary cannot even decode (#4103: a
+    // member that caught up by snapshot install) is refused before that check,
+    // with the decode error.
+    // Each partition's hosting failures must ALL be one of the two known
+    // refusals; a missing-file or permission error (RELEASE.md §1e2 excludes
+    // those) on any partition is not downgrade protection.
+    let reasons: Vec<Vec<&str>> = (0..PARTITIONS)
+        .map(|p| {
+            let prefix = format!("failed to host partition {p}: ");
+            log.lines()
+                .filter_map(|l| l.split_once(prefix.as_str()).map(|(_, r)| r))
+                .collect()
+        })
+        .collect();
+    let unrelated = reasons
+        .iter()
+        .flatten()
+        .any(|r| !is_version_refusal(r) && !is_snapshot_decode_refusal(r));
+    let version_refused = !unrelated
+        && reasons.iter().all(|r| !r.is_empty())
+        && reasons.iter().flatten().any(|r| is_version_refusal(r));
+    if unrelated {
+        return RollbackRefusal::Wrong("failed to host a partition for an unrelated reason");
+    }
     match exited_ok {
         Some(true) => RollbackRefusal::Wrong("exited successfully"),
         Some(false) if fail_closed || version_refused => RollbackRefusal::Refused,
@@ -845,6 +911,27 @@ fn classify_rollback(exited_ok: Option<bool>, log: &str) -> RollbackRefusal {
         None if version_refused => RollbackRefusal::Refused,
         None => RollbackRefusal::Pending,
     }
+}
+
+/// The committed-cluster-version refusal (#2404).
+fn is_version_refusal(reason: &str) -> bool {
+    reason.contains("replicated entry carries committed cluster version")
+        && reason.contains("downgrading is not supported")
+}
+
+/// A serde decode error of a snapshot the old binary cannot read (#4103), as
+/// opposed to an I/O error (missing file, permission denied).
+fn is_snapshot_decode_refusal(reason: &str) -> bool {
+    [
+        "missing field `",
+        "unknown field `",
+        "unknown variant `",
+        "invalid type: ",
+    ]
+    .iter()
+    .any(|k| reason.starts_with(k))
+        && reason.contains(" at line ")
+        && reason.contains(" column ")
 }
 
 /// Wait (bounded) for the old binary on member `id` to refuse `what`, then
@@ -896,6 +983,43 @@ fn rollback_classifier_accepts_a_running_binary_that_refused_every_partition() {
     // Only some partitions refused yet: keep waiting.
     let some: String = (0..PARTITIONS - 1).map(refuse).collect();
     assert_eq!(classify_rollback(None, &some), RollbackRefusal::Pending);
+    // #4103: a partition whose installed snapshot the old binary cannot
+    // decode is refused with the decode error; the others by version.
+    let undecodable = "ERROR raft: failed to host partition 0: missing field `control` at line 1 \
+                       column 30601\n"
+        .to_string()
+        + &(1..PARTITIONS).map(refuse).collect::<String>();
+    assert_eq!(
+        classify_rollback(None, &undecodable),
+        RollbackRefusal::Refused
+    );
+    // A decode failure alone, with no version refusal anywhere, is not enough.
+    let decode_only: String = (0..PARTITIONS)
+        .map(|p| {
+            format!(
+                "ERROR raft: failed to host partition {p}: missing field `x` at line 1 column 2\n"
+            )
+        })
+        .collect();
+    assert_eq!(
+        classify_rollback(None, &decode_only),
+        RollbackRefusal::Pending
+    );
+    // A version refusal plus unrelated hosting errors (missing file,
+    // permission denied) on the other partitions is NOT a refusal.
+    for unrelated in [
+        "No such file or directory (os error 2)",
+        "Permission denied (os error 13)",
+    ] {
+        let mixed = format!("ERROR raft: failed to host partition 0: {unrelated}\n")
+            + &(1..PARTITIONS).map(refuse).collect::<String>();
+        for exited in [None, Some(false)] {
+            assert!(
+                matches!(classify_rollback(exited, &mixed), RollbackRefusal::Wrong(_)),
+                "{unrelated} ({exited:?}) must not count as a refusal"
+            );
+        }
+    }
     // Fail-closed replay exit.
     let replay = "cannot replay journal record; fail-closed\n";
     assert_eq!(
@@ -1382,8 +1506,8 @@ fn drive_until_covered(
 #[test]
 #[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
 fn capability_latch_survives_a_real_mixed_binary_rolling_upgrade() {
-    if feature() == ENFORCEMENT_FEATURE {
-        eprintln!("[upgrade] skipped: {ENFORCEMENT_FEATURE} is a setting, not a capability latch");
+    if feature() == ENFORCEMENT_FEATURE || feature() == SEQUENCE_FLOW_IDS_FEATURE {
+        eprintln!("[upgrade] skipped: {} is not a capability latch", feature());
         return;
     }
     envelope_field(); // fail fast on an unsupported NANO_UPGRADE_FEATURE
@@ -1791,6 +1915,195 @@ fn partition_log_deployments_survive_a_real_quiesced_upgrade() {
         }
         keys.extend(create_instances(&c, id, 2));
         assert_visible_everywhere(&mut c, &keys);
+        c.assert_no_divergence(&format!("after restarting node {id} on HEAD"));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// #4128: sequence-flow ids across a REAL rolling upgrade.
+// ---------------------------------------------------------------------------
+
+/// `NANO_UPGRADE_FEATURE` of the #4128 scenario. Not a capability: the CI
+/// matrix pins the old release, once from before v0.24.0 (which drops the
+/// `flow_id` of a replicated definition) and once from v0.24.0 to v0.27.0
+/// (which writes it unconditionally). HEAD must match both.
+const SEQUENCE_FLOW_IDS_FEATURE: &str = "sequence-flow-ids";
+/// The v0.24.0 capability HEAD gates replicated flow ids on.
+const SEQUENCE_FLOW_IDS_GATE: &str = "resource-deletion-drain-v1";
+
+/// Deploys `id` through `via` and runs it on every partition through every
+/// live member: each straight-through instance journals a
+/// `SequenceFlowTaken` from the replicated definition.
+fn deploy_and_run(c: &Cluster, via: usize, id: &str) {
+    deploy_resource(c, via, &format!("{id}.bpmn"), &straight_through_bpmn(id));
+    for j in (0..NODES).filter(|&j| c.members[j].child.is_some()) {
+        create_on_every_partition(c, j, id);
+    }
+}
+
+/// Asserts whether the replicated definition of `process` carries its
+/// sequence-flow id (`flow_id`) in `member`'s Raft log, on every partition
+/// that holds it: the deployment on partition 0 and every install copy
+/// distributed to the others. At least one carrier must exist, so the check
+/// never passes vacuously.
+///
+/// A commit needs only a quorum, and a create through `member` is served by
+/// the partition's leader, so a member that has just restarted may still be
+/// catching up: the check first waits for the deployment to reach its log.
+fn assert_replicated_flow_ids(c: &Cluster, member: usize, process: &str, expected: bool) {
+    for (p, index, carries) in replicated_flow_ids(c, member, process) {
+        assert_eq!(
+            carries,
+            expected,
+            "node {member} partition {p} entry {index} for {process}: expected the \
+             replicated definition {} sequence-flow ids",
+            if expected { "to carry" } else { "to omit" }
+        );
+    }
+}
+
+/// Deploys and runs `{prefix}_1`, `{prefix}_2`, ... through `via` until a
+/// definition replicates with its sequence-flow id, and returns every process
+/// it deployed. A HEAD leader also omits the ids while a member is
+/// unreachable, and a member that answers `wait_ready` may still be behind a
+/// peer's open circuit breaker, so the first deployments may omit them. It
+/// must not stay that way: the ids have to appear within a minute.
+fn deploy_until_flow_ids(c: &Cluster, via: usize, member: usize, prefix: &str) -> Vec<String> {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut deployed = Vec::new();
+    loop {
+        let process = format!("{prefix}_{}", deployed.len() + 1);
+        deploy_and_run(c, via, &process);
+        let carried = replicated_flow_ids(c, member, &process)
+            .iter()
+            .all(|(_, _, carries)| *carries);
+        deployed.push(process);
+        if carried {
+            return deployed;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no deployment replicated its sequence-flow ids within 60 s: {deployed:?}"
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// Every replicated definition of `process` in `member`'s Raft log, as
+/// (partition, index, whether it carries a `flow_id`). Never empty.
+fn replicated_flow_ids(c: &Cluster, member: usize, process: &str) -> Vec<(u64, u64, bool)> {
+    let name = format!("\"{process}\"");
+    // Every logged item that carries the definition, as (partition, index,
+    // payload). Reads the batches directly: `raft_items` stamps each item with
+    // the latch envelope field, which this non-latch feature has none of.
+    let carriers = || -> Vec<(u64, u64, String)> {
+        let mut found = Vec::new();
+        for p in 0..PARTITIONS {
+            for (index, normal) in raft_batches(&c.members[member].data, p) {
+                for raw in normal["items"].as_array().into_iter().flatten() {
+                    let payload = raw.to_string();
+                    // A definition-carrying item (a deploy or an install copy)
+                    // names the process and lists its `elements`; a create
+                    // names only the id.
+                    if payload.contains(&name) && payload.contains("\"elements\"") {
+                        found.push((p, index, payload));
+                    }
+                }
+            }
+        }
+        found
+    };
+    wait_for(
+        &format!("node {member} to hold a replicated definition of {process} in its Raft log"),
+        Duration::from_secs(60),
+        || !carriers().is_empty(),
+        c,
+    );
+    carriers()
+        .into_iter()
+        .map(|(p, index, payload)| (p, index, payload.contains("\"flow_id\"")))
+        .collect()
+}
+
+#[test]
+#[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
+fn sequence_flow_ids_agree_across_a_real_rolling_upgrade() {
+    if feature() != SEQUENCE_FLOW_IDS_FEATURE {
+        eprintln!(
+            "[upgrade] skipped: NANO_UPGRADE_FEATURE={} (this scenario needs \
+             NANO_UPGRADE_FEATURE={SEQUENCE_FLOW_IDS_FEATURE})",
+            feature()
+        );
+        return;
+    }
+    let old = std::fs::read(Bin::Old.path()).expect("read the old binary");
+    let old_writes_ids = binary_carries_feature(&old, SEQUENCE_FLOW_IDS_GATE);
+    eprintln!(
+        "[upgrade] old binary {} sequence-flow ids",
+        if old_writes_ids {
+            "writes (v0.24.0 or later)"
+        } else {
+            "drops (before v0.24.0)"
+        }
+    );
+    let mut c = Cluster::new("flow-ids");
+    for id in 0..NODES {
+        c.start(id, Bin::Old);
+    }
+    for id in 0..NODES {
+        wait_ready(&c, id);
+    }
+    wait_all_partitions_led(&c);
+    let mut deployed = Vec::new();
+    deploy_and_run(&c, 0, "all_old");
+    deployed.push("all_old".to_string());
+    assert_replicated_flow_ids(&c, 0, "all_old", old_writes_ids);
+    c.assert_no_divergence("on the all-old cluster");
+
+    // One member upgraded: an old leader deploys and runs, the new
+    // follower applies its entries.
+    kill_and_await_reelection(&mut c, 0);
+    c.start(0, Bin::New);
+    wait_ready(&c, 0);
+    wait_all_partitions_led(&c);
+    ensure_partition0_led_by(&mut c, Bin::Old);
+    deploy_and_run(&c, 0, "old_leader");
+    deployed.push("old_leader".to_string());
+    assert_replicated_flow_ids(&c, 0, "old_leader", old_writes_ids);
+    c.assert_no_divergence("with an old leader and a new follower");
+
+    // Two members upgraded: a new leader deploys and runs, the old follower
+    // applies its entries.
+    kill_and_await_reelection(&mut c, 1);
+    c.start(1, Bin::New);
+    wait_ready(&c, 1);
+    wait_all_partitions_led(&c);
+    ensure_partition0_led_by(&mut c, Bin::New);
+    if old_writes_ids {
+        deployed.extend(deploy_until_flow_ids(&c, 2, 0, "new_leader"));
+    } else {
+        deploy_and_run(&c, 2, "new_leader");
+        deployed.push("new_leader".to_string());
+        assert_replicated_flow_ids(&c, 0, "new_leader", false);
+    }
+    c.assert_no_divergence("with a new leader and an old follower");
+
+    // Every member upgraded: a restart replays every retained entry, old
+    // and new, and the cluster keeps deploying and running.
+    kill_and_await_reelection(&mut c, 2);
+    c.start(2, Bin::New);
+    wait_ready(&c, 2);
+    wait_all_partitions_led(&c);
+    deployed.extend(deploy_until_flow_ids(&c, 1, 0, "all_new"));
+    c.assert_no_divergence("on the all-new cluster");
+    for id in 0..NODES {
+        kill_and_await_reelection(&mut c, id);
+        c.start(id, Bin::New);
+        wait_ready(&c, id);
+        wait_all_partitions_led(&c);
+        for process in &deployed {
+            create_on_every_partition(&c, id, process);
+        }
         c.assert_no_divergence(&format!("after restarting node {id} on HEAD"));
     }
 }
@@ -2582,6 +2895,734 @@ fn adhoc_script_tools_survive_a_real_rolling_upgrade() {
     c.assert_no_divergence("after the rollback attempts");
 }
 
+/// Capability of the #4103 scenario: staged signal recipient output
+/// (#3611 / #4052, `CLUSTER_VERSION` 21).
+const SIGNAL_STAGING_FEATURE: &str = "signal-output-staging-v1";
+/// Process id of the signal-recipient probe (#4103).
+const SIGNAL_STAGING_PROCESS: &str = "upg_signal_staging";
+/// Signal the probe's catch event waits for.
+const SIGNAL_STAGING_SIGNAL: &str = "upg-signal-staging";
+/// Output mappings on the probe's catch event. Each copies the instance's
+/// `chunk` 2048 times (a FEEL evaluation is capped at 10M allocated elements), so the recipient's mapped output is
+/// `OUTPUTS * 2048 * chunk` characters.
+const SIGNAL_STAGING_OUTPUTS: usize = 48;
+/// Journal bytes of one fan-out command, taken from the engine itself so the
+/// size guard tracks production. A recipient whose output journals more than
+/// this is staged across commands once the cluster runs version 21.
+const FANOUT_BYTE_BUDGET: u64 = nanobpmn_engine_core::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND;
+/// Journal records of a staged delivery (`Event::SignalOutputStaged`,
+/// `Event::SignalOutputCommitted`), as externally tagged JSON variant names.
+const STAGED_RECORD: &str = "\"SignalOutputStaged\"";
+const COMMITTED_RECORD: &str = "\"SignalOutputCommitted\"";
+/// The leader's mark on a staged-output entry and the cluster version it
+/// implies (`nano-server-raft` `command.rs`), as serialized in a Raft log item.
+const STAGING_MARK: &str = "\"signal_output_staging\":true";
+const VERSION_21_STAMP: &str = "\"cluster_version\":21";
+/// openraft's INFO line (target `openraft::core::sm::worker`) once a state
+/// machine installed a snapshot streamed from the leader.
+const SNAPSHOT_INSTALLED: &str = "Done install complete snapshot";
+
+/// `start -> signal catch (SIGNAL_STAGING_OUTPUTS output mappings) -> end`,
+/// with DI. Instances wait for [`SIGNAL_STAGING_SIGNAL`]; on delivery each
+/// mapping writes `copy<i>` = 2048 copies of the instance's `chunk`, then the
+/// instance completes (which drops its variables from hot state, so the large
+/// output does not stay in every later snapshot).
+fn signal_staging_bpmn() -> String {
+    let id = SIGNAL_STAGING_PROCESS;
+    let signal = SIGNAL_STAGING_SIGNAL;
+    let outputs: String = (0..SIGNAL_STAGING_OUTPUTS)
+        .map(|i| {
+            format!(
+                r#"<zeebe:output source="=string join(for i in 1..2048 return chunk)" target="copy{i}" />"#
+            )
+        })
+        .collect();
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" id="defs-{id}" targetNamespace="http://bpmn.io/schema/bpmn">
+  <bpmn:signal id="sig" name="{signal}" />
+  <bpmn:process id="{id}" isExecutable="true">
+    <bpmn:startEvent id="start"><bpmn:outgoing>f1</bpmn:outgoing></bpmn:startEvent>
+    <bpmn:intermediateCatchEvent id="await">
+      <bpmn:extensionElements><zeebe:ioMapping>{outputs}</zeebe:ioMapping></bpmn:extensionElements>
+      <bpmn:incoming>f1</bpmn:incoming>
+      <bpmn:outgoing>f2</bpmn:outgoing>
+      <bpmn:signalEventDefinition signalRef="sig" />
+    </bpmn:intermediateCatchEvent>
+    <bpmn:endEvent id="end"><bpmn:incoming>f2</bpmn:incoming></bpmn:endEvent>
+    <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="await" />
+    <bpmn:sequenceFlow id="f2" sourceRef="await" targetRef="end" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="d-{id}">
+    <bpmndi:BPMNPlane id="pl-{id}" bpmnElement="{id}">
+      <bpmndi:BPMNShape id="start_di" bpmnElement="start"><dc:Bounds x="100" y="100" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="await_di" bpmnElement="await"><dc:Bounds x="200" y="100" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="end_di" bpmnElement="end"><dc:Bounds x="300" y="100" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="f1_di" bpmnElement="f1"><di:waypoint x="136" y="118" /><di:waypoint x="200" y="118" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f2_di" bpmnElement="f2"><di:waypoint x="236" y="118" /><di:waypoint x="300" y="118" /></bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>"#
+    )
+}
+
+/// The create body of a probe instance whose `chunk` is `n` copies of U+0001.
+/// The control character serializes as the six-byte escape `\u0001`, so an
+/// `n = 1024` recipient journals about `48 * 2048 * 1024 * 6` bytes (576 MiB),
+/// above [`FANOUT_BYTE_BUDGET`] (512 MiB): really oversized, with no
+/// test-only budget override in the binary.
+fn signal_waiter_body(n: usize) -> String {
+    format!(
+        r#"{{"processDefinitionId":"{SIGNAL_STAGING_PROCESS}","variables":{{"chunk":"{}"}}}}"#,
+        "\\u0001".repeat(n)
+    )
+}
+
+/// Characters of `chunk` for an oversized recipient.
+const OVERSIZED_CHUNK: usize = 1024;
+
+#[test]
+fn oversized_signal_recipient_exceeds_the_fanout_byte_budget() {
+    // The JSON body of the mapped output alone, without record overhead.
+    let journal_bytes = (SIGNAL_STAGING_OUTPUTS * 2048 * OVERSIZED_CHUNK * "\\u0001".len()) as u64;
+    assert!(
+        journal_bytes > FANOUT_BYTE_BUDGET + FANOUT_BYTE_BUDGET / 20,
+        "the oversized probe ({journal_bytes} B) must exceed the fan-out budget \
+         ({FANOUT_BYTE_BUDGET} B) by a clear margin, or it would not be staged"
+    );
+    // A small recipient stays far below it.
+    assert!((SIGNAL_STAGING_OUTPUTS * 2048 * 6) as u64 * 100 < FANOUT_BYTE_BUDGET);
+}
+
+/// Creates one probe instance (`chunk` of `n` characters) through `via`,
+/// retrying transient errors. Returns its key.
+fn create_signal_waiter(c: &Cluster, via: usize, n: usize) -> String {
+    let body = signal_waiter_body(n);
+    let mut key = None;
+    wait_for(
+        &format!("a committed signal-waiter create through node {via}"),
+        Duration::from_secs(90),
+        || match request(c.port(via), "POST", "/v2/process-instances", Some(&body)) {
+            Some((200, resp)) => {
+                let v: serde_json::Value = serde_json::from_str(&resp).unwrap();
+                key = v["processInstanceKey"].as_str().map(str::to_string);
+                key.is_some()
+            }
+            _ => false,
+        },
+        c,
+    );
+    key.unwrap()
+}
+
+/// Small probe waiters (`chunk` = 1 character) until one waits on every
+/// partition, so every partition's fan-out delivers recipient output.
+fn small_waiters_on_every_partition(c: &Cluster, via: usize) -> Vec<String> {
+    let mut keys = Vec::new();
+    let mut landed = vec![false; PARTITIONS as usize];
+    for _ in 0..20 * PARTITIONS {
+        if landed.iter().all(|l| *l) {
+            return keys;
+        }
+        let key = create_signal_waiter(c, via, 1);
+        landed[nanobpmn_engine_core::partition_of(key.parse::<u64>().unwrap()) as usize] = true;
+        keys.push(key);
+    }
+    assert!(
+        landed.iter().all(|l| *l),
+        "signal waiters never covered every partition ({landed:?})\n{}",
+        placement_diagnostics(c)
+    );
+    keys
+}
+
+/// The state (`ACTIVE`, `COMPLETED`, ...) member `id` answers for `key`.
+fn instance_state(c: &Cluster, id: usize, key: &str) -> Option<String> {
+    let (code, body) = request(
+        c.port(id),
+        "GET",
+        &format!("/v2/process-instances/{key}"),
+        None,
+    )?;
+    (code == 200)
+        .then(|| serde_json::from_str::<serde_json::Value>(&body).ok())
+        .flatten()
+        .and_then(|v| v["state"].as_str().map(str::to_string))
+}
+
+/// Broadcasts [`SIGNAL_STAGING_SIGNAL`] through `via` and waits until every
+/// waiter in `keys` is `COMPLETED` (read through `via`, an upgraded member).
+/// The broadcast is re-sent only after a long quiet period, since an
+/// oversized delivery may outlast the request's read timeout: a waiter is
+/// delivered at most once whatever the number of broadcasts.
+fn broadcast_and_await(c: &Cluster, via: usize, keys: &[String], phase: &str) {
+    let body = format!(r#"{{"signalName":"{SIGNAL_STAGING_SIGNAL}"}}"#);
+    let mut last_broadcast: Option<Instant> = None;
+    wait_for(
+        &format!("{} signal waiter(s) to complete {phase}", keys.len()),
+        Duration::from_secs(600),
+        || {
+            if last_broadcast.is_none_or(|t| t.elapsed() > Duration::from_secs(120)) {
+                let answer = request(c.port(via), "POST", "/v2/signals/broadcast", Some(&body));
+                eprintln!("[upgrade] signal broadcast {phase}: {answer:?}");
+                // A 500 "outcome is unknown" may still have been applied:
+                // wait out the same quiet period before re-sending.
+                last_broadcast = Some(Instant::now());
+                let _ = answer;
+            }
+            for k in keys {
+                if let Some((200, body)) = request(
+                    c.port(via),
+                    "GET",
+                    &format!("/v2/process-instances/{k}"),
+                    None,
+                ) {
+                    assert!(
+                        !body.contains(r#""hasIncident":true"#),
+                        "signal waiter {k} raised an incident {phase}: {body}"
+                    );
+                }
+            }
+            keys.iter()
+                .all(|k| instance_state(c, via, k).as_deref() == Some("COMPLETED"))
+        },
+        c,
+    );
+}
+
+/// How many times `needle` occurs in the files under the member's data dir
+/// outside its Raft log (the engine journal). Streams in bounded chunks:
+/// an oversized delivery makes single journal records hundreds of MiB long.
+fn journal_count(data: &Path, needle: &str) -> usize {
+    let needle = needle.as_bytes();
+    let mut count = 0;
+    let mut stack = vec![data.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if path.file_name().and_then(|n| n.to_str()) != Some("raft") {
+                    stack.push(path);
+                }
+                continue;
+            }
+            let Ok(mut f) = std::fs::File::open(&path) else {
+                continue;
+            };
+            // `carry` keeps the last `needle.len() - 1` bytes so a match
+            // straddling two reads is counted exactly once.
+            let mut carry: Vec<u8> = Vec::new();
+            let mut buf = vec![0u8; 8 << 20];
+            loop {
+                let n = match f.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                carry.extend_from_slice(&buf[..n]);
+                count += carry.windows(needle.len()).filter(|w| *w == needle).count();
+                let keep = carry.len().min(needle.len() - 1);
+                carry.drain(..carry.len() - keep);
+            }
+        }
+    }
+    count
+}
+
+#[test]
+fn journal_count_finds_records_straddling_read_chunks() {
+    let dir = std::env::temp_dir().join(format!("nano-journal-count-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("raft")).unwrap();
+    let mut body = vec![b'x'; (8 << 20) - 5];
+    body.extend_from_slice(STAGED_RECORD.as_bytes());
+    body.extend_from_slice(STAGED_RECORD.as_bytes());
+    std::fs::write(dir.join("journal.ndjson"), &body).unwrap();
+    // The Raft log is not the journal.
+    std::fs::write(dir.join("raft").join("seg-0.ndjson"), STAGED_RECORD).unwrap();
+    assert_eq!(journal_count(&dir, STAGED_RECORD), 2);
+    assert_eq!(journal_count(&dir, COMMITTED_RECORD), 0);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Per partition, the instance and job state counts member `id` holds in its
+/// engine (`/debug/instances`, the `instances={..} jobs={..}` part).
+fn engine_states(c: &Cluster, id: usize) -> Option<Vec<String>> {
+    let (code, body) = request(c.port(id), "GET", "/debug/instances", None)?;
+    if code != 200 {
+        return None;
+    }
+    let mut out = vec![String::new(); PARTITIONS as usize];
+    let mut current = None;
+    for line in body.lines() {
+        if let Some(p) = line.strip_prefix("partition=") {
+            current = p
+                .split_whitespace()
+                .next()
+                .and_then(|p| p.parse::<usize>().ok());
+        } else if let (Some(p), Some(rest)) = (current, line.trim().strip_prefix("instances=")) {
+            let summary = rest.split(" activated_idx=").next().unwrap_or(rest);
+            if let Some(slot) = out.get_mut(p) {
+                *slot = format!("instances={summary}");
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Every running member holds the same instance and job states on every
+/// partition (polled while followers apply the tail).
+fn assert_same_engine_states(c: &Cluster, phase: &str) {
+    let live: Vec<usize> = (0..NODES)
+        .filter(|&j| c.members[j].child.is_some())
+        .collect();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let last: Vec<Option<Vec<String>>> = live.iter().map(|&j| engine_states(c, j)).collect();
+        if last.iter().all(Option::is_some)
+            && last.windows(2).all(|w| w[0] == w[1])
+            && last[0]
+                .as_ref()
+                .is_some_and(|s| s.iter().all(|p| !p.is_empty()))
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{phase}: members hold different engine states: {last:#?}\n{}",
+            tail(&c.all_logs())
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// Per partition, `purged` from member `id`'s Raft debug view (-1 if none).
+fn raft_purged(c: &Cluster, id: usize) -> Option<Vec<i128>> {
+    let (code, body) = request(c.port(id), "GET", "/debug/raft", None)?;
+    if code != 200 {
+        return None;
+    }
+    let mut out = vec![-1i128; PARTITIONS as usize];
+    for line in body.lines() {
+        let p = kv(line, "partition").and_then(|p| usize::try_from(p).ok());
+        let purged = line
+            .split_whitespace()
+            .find_map(|t| t.strip_prefix("purged=")?.parse::<i128>().ok());
+        if let (Some(p), Some(purged)) = (p, purged)
+            && let Some(slot) = out.get_mut(p)
+        {
+            *slot = purged;
+        }
+    }
+    Some(out)
+}
+
+/// The member whose data dir projects partition `p`'s read model: the
+/// partition's owner, the one member journaling its engine events.
+fn journal_owner(c: &Cluster, p: u64) -> usize {
+    c.members
+        .iter()
+        .position(|m| m.data.join(format!("read-model.p{p}.sqlite")).exists())
+        .unwrap_or_else(|| panic!("no member projects partition {p}"))
+}
+
+/// On partition `p`, every member's Raft log carries the same, non-empty set
+/// of entries marked `signal_output_staging` (version 21).
+fn assert_marked_entries_agree(c: &Cluster, p: u64) {
+    // Compare only through a common applied cutoff: a marked tail entry may
+    // still be replicating to one member while the prefix already agrees.
+    // Wait until that cutoff covers every marked entry any member holds, so
+    // the comparison cannot pass vacuously on a lagging floor.
+    let mut floor = -1i128;
+    wait_for(
+        &format!("partition {p}: every member to apply the marked entries"),
+        Duration::from_secs(120),
+        || {
+            let Some(f) = committed_floor(c).map(|f| f[p as usize]) else {
+                return false;
+            };
+            let newest = c
+                .members
+                .iter()
+                .flat_map(|m| raft_items(&m.data, p))
+                .filter(|i| i.payload.contains(STAGING_MARK))
+                .map(|i| i128::from(i.index))
+                .max();
+            floor = f;
+            newest.is_some_and(|n| n <= f)
+        },
+        c,
+    );
+    let marked: Vec<Vec<u64>> = c
+        .members
+        .iter()
+        .map(|m| {
+            raft_items(&m.data, p)
+                .into_iter()
+                .filter(|i| i128::from(i.index) <= floor && i.payload.contains(STAGING_MARK))
+                .map(|i| i.index)
+                .collect()
+        })
+        .collect();
+    eprintln!("[upgrade] partition {p}: marked entries through {floor} per member {marked:?}");
+    assert!(
+        !marked[0].is_empty() && marked.windows(2).all(|w| w[0] == w[1]),
+        "partition {p}: members disagree on (or lack) the marked staged-output entries: {marked:?}"
+    );
+}
+
+/// Waits until member `id` has applied, on every partition, at least what
+/// the partition's leader had applied when the wait started.
+fn wait_caught_up(c: &Cluster, id: usize) {
+    wait_all_partitions_led(c);
+    let mut target: Vec<Option<i128>> = vec![None; PARTITIONS as usize];
+    wait_for(
+        &format!("node {id} to catch up with every partition leader"),
+        Duration::from_secs(180),
+        || {
+            let Some(mine) = raft_status(c, id) else {
+                return false;
+            };
+            (0..PARTITIONS as usize).all(|p| {
+                if target[p].is_none() {
+                    target[p] = usize::try_from(mine[p].0)
+                        .ok()
+                        .filter(|l| *l < NODES)
+                        .and_then(|leader| raft_status(c, leader))
+                        .map(|s| s[p].1);
+                }
+                target[p].is_some_and(|want| mine[p].1 >= want)
+            })
+        },
+        c,
+    );
+}
+
+/// No member's Raft log carries a staged-output mark or the version-21 stamp.
+fn assert_no_version_21_entry(c: &Cluster, phase: &str) {
+    for m in &c.members {
+        for p in 0..PARTITIONS {
+            for item in raft_items(&m.data, p) {
+                assert!(
+                    !item.payload.contains(STAGING_MARK)
+                        && !item.payload.contains(VERSION_21_STAMP),
+                    "{phase}: node {} partition {p} logged a version-21 entry while an old member \
+                     is present: {item:?}",
+                    m.id
+                );
+            }
+        }
+    }
+}
+
+/// #4103 (RELEASE.md section 1e2): staged signal recipient output
+/// (`signal-output-staging-v1`, cluster version 21) on a real 3-node, RF=3
+/// cluster rolled from the previous release (which predates it) onto HEAD:
+///
+/// 1. **mixed cluster** — with one old member and two upgraded ones, a signal
+///    broadcast delivers a small recipient on every partition and one
+///    recipient whose output is above the fan-out byte budget. The leaders
+///    propose no marked (version-21) entry, nothing is staged, every member
+///    holds the same engine state and nothing diverges;
+/// 2. **fully upgraded** — the leaders mark entries
+///    `signal_output_staging` (version 21), and an oversized recipient is
+///    really staged: the journal holds `SignalOutputStaged` records followed
+///    by `SignalOutputCommitted` on every member, and every member agrees;
+/// 3. **restart and replay** — every member in turn is restarted and replays
+///    its journal (staged records included) to the same state as its peers,
+///    with fresh agreeing digest claims;
+/// 4. **snapshot install** — one member is stopped, the leaders' logs are
+///    compacted past its last applied index, and on restart it catches up by
+///    installing a snapshot streamed from the leader, to the same state;
+/// 5. **rollback refusal** — the previous release's binary started on that
+///    upgraded data directory refuses it with an explicit incompatibility
+///    error, and an old replacement member is refused at the join handshake.
+#[test]
+#[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
+fn signal_output_staging_survives_a_real_rolling_upgrade() {
+    if feature() != SIGNAL_STAGING_FEATURE {
+        eprintln!(
+            "[upgrade] skipped: NANO_UPGRADE_FEATURE={} (this scenario needs an old build \
+             lacking {SIGNAL_STAGING_FEATURE})",
+            feature()
+        );
+        return;
+    }
+    assert_old_binary_predates_feature();
+    let mut c = Cluster::new("signal-staging");
+    // openraft's snapshot-install line is INFO; keep the rest at the default.
+    c.env.push((
+        "RUST_LOG",
+        "info,openraft=warn,openraft::core::sm::worker=info",
+    ));
+    for id in 0..NODES {
+        c.start(id, Bin::Old);
+    }
+    for id in 0..NODES {
+        wait_ready(&c, id);
+    }
+    wait_all_partitions_led(&c);
+    deploy_demo(&c, 0);
+    deploy_resource(&c, 0, "signal-staging.bpmn", &signal_staging_bpmn());
+    let mut keys = create_instances(&c, 0, 6);
+    assert_visible_everywhere(&mut c, &keys);
+
+    // ---- Step 1: two members upgraded, one old member present.
+    for id in 0..NODES - 1 {
+        kill_and_await_reelection(&mut c, id);
+        c.start(id, Bin::New);
+        wait_ready(&c, id);
+        keys.extend(create_instances(&c, id, 2));
+        assert_visible_everywhere(&mut c, &keys);
+    }
+    // The old member may lead every partition, and then the broadcast never
+    // reaches an upgraded leader's capability gate. Restart it on the OLD
+    // binary: while it is down only upgraded members can win the elections.
+    let old_member = NODES - 1;
+    let restart_old = |c: &mut Cluster| {
+        kill_and_await_reelection(c, old_member);
+        c.start(old_member, Bin::Old);
+        wait_ready(c, old_member);
+        wait_all_partitions_led(c);
+    };
+    restart_old(&mut c);
+    let mut waiters = small_waiters_on_every_partition(&c, 0);
+    let oversized_mixed = create_signal_waiter(&c, 0, OVERSIZED_CHUNK);
+    waiters.push(oversized_mixed.clone());
+    let mixed_partition =
+        nanobpmn_engine_core::partition_of(oversized_mixed.parse::<u64>().unwrap());
+    let led_by_upgraded = |c: &Cluster| {
+        let mut leader = None;
+        wait_for(
+            &format!("every live member to agree on partition {mixed_partition}'s leader"),
+            Duration::from_secs(60),
+            || {
+                leader = partition_leader(c, mixed_partition);
+                leader.is_some()
+            },
+            c,
+        );
+        leader
+    };
+    const MAX_RESTARTS: usize = 5;
+    let mut leader = led_by_upgraded(&c);
+    let mut restarts = 0;
+    while leader.is_some_and(|l| l >= old_member) && restarts < MAX_RESTARTS {
+        restart_old(&mut c);
+        restarts += 1;
+        leader = led_by_upgraded(&c);
+    }
+    assert!(
+        leader.is_some_and(|l| l < old_member),
+        "partition {mixed_partition} (the oversized waiter's) is led by node {leader:?}, not an \
+         upgraded member, after {restarts} restart(s) of old node {old_member}: the mixed \
+         broadcast would not exercise the upgraded leader's capability gate"
+    );
+    broadcast_and_await(&c, 0, &waiters, "with an old member present");
+    let leader_after = led_by_upgraded(&c);
+    assert!(
+        leader_after.is_some_and(|l| l < old_member),
+        "partition {mixed_partition} (the oversized waiter's) moved to node {leader_after:?} \
+         during the mixed broadcast: it was not handled by an upgraded leader"
+    );
+    assert_eq!(
+        c.latch_refusals(),
+        0,
+        "latch recorded while an old member is present\n{}",
+        tail(&c.all_logs())
+    );
+    assert_same_engine_states(&c, "mixed cluster");
+    assert_no_version_21_entry(&c, "mixed cluster");
+    for m in &c.members {
+        assert_eq!(
+            journal_count(&m.data, STAGED_RECORD),
+            0,
+            "node {} staged signal output while an old member is present",
+            m.id
+        );
+    }
+    c.assert_no_divergence("mixed cluster");
+
+    // ---- Step 2: upgrade the last member; marked entries and a staged
+    // oversized recipient.
+    let last = NODES - 1;
+    drive_until_covered(
+        &mut c,
+        &mut keys,
+        "the pre-upgrade workload",
+        |d, p, applied| raft_items(d, p).iter().any(|i| i.index <= applied),
+    );
+    kill_and_await_reelection(&mut c, last);
+    let mut barrier = vec![0u64; PARTITIONS as usize];
+    for (p, b) in barrier.iter_mut().enumerate() {
+        *b = c
+            .members
+            .iter()
+            .flat_map(|m| raft_items(&m.data, p as u64))
+            .map(|i| i.index)
+            .max()
+            .unwrap_or_default();
+    }
+    c.start(last, Bin::New);
+    wait_ready(&c, last);
+    keys.extend(create_instances(&c, last, 2));
+    assert_visible_everywhere(&mut c, &keys);
+    drive_until_covered(
+        &mut c,
+        &mut keys,
+        "the post-upgrade workload",
+        |d, p, applied| {
+            let after = barrier[p as usize];
+            raft_items(d, p)
+                .iter()
+                .any(|i| i.stamped && i.index <= applied && i.payload.contains(VERSION_21_STAMP))
+                && raft_batches(d, p)
+                    .iter()
+                    .any(|(i, b)| *i > after && *i <= applied && !b["digest"].is_null())
+        },
+    );
+    let staged_partition =
+        |key: &str| nanobpmn_engine_core::partition_of(key.parse::<u64>().unwrap());
+    let mut waiters = small_waiters_on_every_partition(&c, 0);
+    let oversized = create_signal_waiter(&c, 0, OVERSIZED_CHUNK);
+    let p = staged_partition(&oversized);
+    // Only the partition's owner journals its events (and projects its read
+    // model); the other members hold its replicated Raft log.
+    let owner = journal_owner(&c, p);
+    let staged_before = journal_count(&c.members[owner].data, STAGED_RECORD);
+    let committed_before = journal_count(&c.members[owner].data, COMMITTED_RECORD);
+    waiters.push(oversized.clone());
+    broadcast_and_await(&c, 0, &waiters, "after the upgrade");
+    assert_same_engine_states(&c, "after the staged delivery");
+    let staged = journal_count(&c.members[owner].data, STAGED_RECORD) - staged_before;
+    let committed = journal_count(&c.members[owner].data, COMMITTED_RECORD) - committed_before;
+    eprintln!(
+        "[upgrade] partition {p} (owner node {owner}): {staged} SignalOutputStaged and \
+         {committed} SignalOutputCommitted record(s) for the oversized recipient"
+    );
+    // Over the budget, the output cannot fit one command: at least two
+    // staged pieces, then the commit.
+    assert!(
+        staged >= 2 && committed >= 1,
+        "the oversized recipient {oversized} was not staged on partition {p} \
+         ({staged} staged, {committed} committed record(s))\n{}",
+        tail(&c.all_logs())
+    );
+    // Every member replicated the same marked entries of the staged delivery.
+    assert_marked_entries_agree(&c, p);
+    c.assert_no_divergence("after the staged delivery");
+    assert_digest_cutover_agreed(&c, &barrier);
+    // Read before compaction (step 4) purges the logs: nothing marked at or
+    // below the barrier, marked entries after it, replicas agree.
+    assert_latch_ordering(&c, &barrier);
+
+    // ---- Step 3: restart every member in turn; each replays its journal
+    // (staged records included) to its peers' state. From here on the Raft
+    // logs keep no entries below a snapshot, so step 4's follower must
+    // install one.
+    for id in 0..NODES {
+        let before = log_heads(&c);
+        kill_and_await_reelection(&mut c, id);
+        c.start(id, Bin::New);
+        wait_ready(&c, id);
+        // Wait for the restarted member to catch up before reading its log.
+        assert_restarted_matches_prefix(&c, id);
+        let log = strip_ansi(&c.log_of_boot(id, c.last_boot(id)));
+        let recovered = log.lines().filter(|l| l.contains(RECOVERED)).count();
+        assert!(
+            recovered > 0,
+            "node {id}: no `{RECOVERED}` line after its restart\n{}",
+            tail(&log)
+        );
+        assert_fresh_digest_claims(&c, &before, id, &mut keys);
+        assert_visible_everywhere(&mut c, &keys);
+        assert_same_engine_states(&c, &format!("after the restart of node {id}"));
+        assert_eq!(
+            instance_state(&c, id, &oversized).as_deref(),
+            Some("COMPLETED"),
+            "node {id} lost the staged delivery on replay"
+        );
+        c.assert_no_divergence(&format!("after the restart of node {id}"));
+    }
+
+    // ---- Step 4: a member that falls behind the purge point catches up by
+    // installing a snapshot.
+    // The leaders keep no log entry below their snapshot and snapshot
+    // whenever the log is quiet, so a stopped member falls behind the purge
+    // point. Every member restarts with that setting first. (With the whole
+    // log purged there is no shared log interval left to compare, so these
+    // members are checked by applied index and engine state.)
+    c.env.push(("NANOBPMN_RAFT_KEEP_LOGS", "0"));
+    c.env.push(("NANOBPMN_RAFT_LAGGING_RETAIN", "0"));
+    c.env.push(("NANOBPMN_RAFT_COMPACT_TICK_MS", "1000"));
+    c.env.push(("NANOBPMN_RAFT_SNAPSHOT_LOGS", "50"));
+    c.env.push(("NANOBPMN_RAFT_SNAPSHOT_JITTER_PCT", "0"));
+    for id in 0..NODES {
+        kill_and_await_reelection(&mut c, id);
+        c.start(id, Bin::New);
+        wait_ready(&c, id);
+        wait_caught_up(&c, id);
+    }
+    let behind = NODES - 1;
+    let applied_before = raft_status(&c, behind).expect("node answers the raft debug view");
+    kill_and_await_reelection(&mut c, behind);
+    // Plain traffic grows every partition's log past the stopped member. (A
+    // signal broadcast is best-effort while a partition's owner is down, so it
+    // is not part of this step.)
+    wait_for(
+        &format!("every partition leader to purge its log past node {behind}'s applied index"),
+        Duration::from_secs(420),
+        || {
+            let Some(status) = raft_status(&c, 0) else {
+                return false;
+            };
+            let purged = (0..PARTITIONS as usize).all(|p| {
+                usize::try_from(status[p].0)
+                    .ok()
+                    .and_then(|leader| raft_purged(&c, leader))
+                    .is_some_and(|purged| purged[p] > applied_before[p].1)
+            });
+            if !purged {
+                // Grow the logs until the next snapshot purges them.
+                keys.extend(create_instances(&c, 0, 15));
+            }
+            purged
+        },
+        &c,
+    );
+    c.start(behind, Bin::New);
+    wait_ready(&c, behind);
+    // Caught up first, then its log is read.
+    wait_caught_up(&c, behind);
+    let log = strip_ansi(&c.log_of_boot(behind, c.last_boot(behind)));
+    let installs = log.matches(SNAPSHOT_INSTALLED).count();
+    assert!(
+        installs >= PARTITIONS as usize,
+        "node {behind}: {installs} snapshot install(s) for {PARTITIONS} partitions behind the \
+         purge point\n{}",
+        tail(&log)
+    );
+    keys.extend(create_instances(&c, behind, PARTITIONS as usize));
+    assert_visible_everywhere(&mut c, &keys);
+    assert_same_engine_states(&c, "after the snapshot install");
+    c.assert_no_divergence("after the snapshot install");
+
+    // ---- Step 5: the previous release refuses the upgraded data directory.
+    c.kill(behind);
+    c.start(behind, Bin::Old);
+    await_rollback_refusal(&mut c, behind, "post-upgrade signal-staging data");
+    std::fs::remove_dir_all(&c.members[behind].data).unwrap();
+    let before = c.latch_refusals();
+    c.start(behind, Bin::Old);
+    wait_for(
+        "the upgraded members to refuse an old replacement member",
+        Duration::from_secs(60),
+        || c.latch_refusals() > before,
+        &c,
+    );
+    keys.extend(create_instances(&c, 0, 2));
+    c.kill(behind);
+    c.assert_no_divergence("after the rollback attempts");
+}
+
 /// Old binary of the #3954 enforcement scenario: the newest release that has
 /// the replicated enforcement policy (`authz-enforcement-policy-v3`) but no
 /// operator setting to turn it on (#4083). Selected by
@@ -2848,6 +3889,7 @@ fn latch_precondition_detects_an_old_binary_that_already_ships_the_feature() {
         "message-correlation-ack-v1",
         "message-correlation-ack-v2",
         "start-dispatch-ack-v1",
+        "signal-output-staging-v1",
     ] {
         assert!(
             binary_carries_feature(&head, feature),
@@ -3003,15 +4045,16 @@ fn raft_snapshot_status(c: &Cluster, id: usize) -> Option<Vec<(i128, i128)>> {
 /// One mixed-binary snapshot catch-up: `sender` (the only other member left
 /// running) must ship a snapshot to `lagger`, restarted EMPTY as `lagger_bin`.
 ///
-/// While `lagger` is down, instances are created until `sender` has
-/// compacted and purged its Raft log on every partition, so `lagger` can only
-/// catch up from a snapshot. Then the third member is stopped: `sender` is the
-/// sole up-to-date member and must lead every partition (an empty member can
-/// never win an election against it), so every partition's snapshot crosses
-/// `sender`'s binary -> `lagger_bin`. With `NANOBPMN_RAFT_MAX_RPC_BYTES` at its
-/// 64 KiB floor each chunk carries at most 8 KiB, so every transfer is
-/// multi-chunk. `lagger` must install a snapshot covering `sender`'s purge
-/// point on every partition and answer every instance.
+/// First, with every member up, instances are created through every member
+/// until `sender` has compacted and purged its Raft log on every partition.
+/// `lagger` is then stopped and its data wiped, so it can only catch up from a
+/// snapshot. Then the third member is stopped: `sender` is the sole up-to-date
+/// member and must lead every partition (an empty member can never win an
+/// election against it), so every partition's snapshot crosses `sender`'s
+/// binary -> `lagger_bin`. With `NANOBPMN_RAFT_MAX_RPC_BYTES` at its 64 KiB
+/// floor each chunk carries at most 8 KiB, so every transfer is multi-chunk.
+/// `lagger` must install a snapshot covering `sender`'s purge point on every
+/// partition and answer every instance.
 fn mixed_snapshot_catch_up(
     c: &mut Cluster,
     keys: &mut Vec<String>,
@@ -3023,25 +4066,40 @@ fn mixed_snapshot_catch_up(
     let sender_bin = c.members[sender].child.as_ref().map(|x| x.1).unwrap();
     let third_bin = c.members[third].child.as_ref().map(|x| x.1).unwrap();
     eprintln!("[upgrade] snapshot {sender_bin:?} node {sender} -> {lagger_bin:?} node {lagger}");
-    kill_and_await_reelection(c, lagger);
 
-    // Grow the log past the snapshot threshold until the sender purged it.
+    // Grow the log past the snapshot threshold until the sender purged it on
+    // every partition. This runs while every member is up: an old release
+    // places a create only on a partition its receiving node owns, so with
+    // the lagger down nothing ever reached the lagger's own partition and it
+    // never purged. Creating through every member reaches every partition
+    // under both placement policies. The lagger's data is wiped below, so it
+    // still restarts empty and can only catch up from a snapshot.
     let deadline = Instant::now() + Duration::from_secs(180);
     let purged = loop {
-        keys.extend(create_instances(c, sender, 6));
         if let Some(s) = raft_snapshot_status(c, sender)
             && s.iter().all(|&(_, purged)| purged > 0)
         {
             break s.iter().map(|&(_, purged)| purged).collect::<Vec<_>>();
         }
+        for id in 0..NODES {
+            keys.extend(create_instances(c, id, 3));
+        }
         assert!(
             Instant::now() < deadline,
-            "node {sender} never purged its Raft log on every partition\n{}",
+            "node {sender} never purged its Raft log on every partition: {:?}\n{}",
+            raft_snapshot_status(c, sender),
             tail(&c.all_logs())
         );
     };
+    kill_and_await_reelection(c, lagger);
     let _ = std::fs::remove_dir_all(&c.members[lagger].data);
 
+    // The third member restarts below behind the sender's purge point, so it
+    // also catches up from a snapshot. A release before v0.22.0 never projects
+    // what an installed snapshot carries (#3024), so let it apply every
+    // instance first: its own journal then re-exports them on restart, and
+    // the snapshot carries nothing it has not already projected.
+    assert_receiver_caught_up(c, sender, third);
     c.kill(third);
     c.start(lagger, lagger_bin);
     wait_ready(c, lagger);
@@ -3067,6 +4125,12 @@ fn mixed_snapshot_catch_up(
     c.start(third, third_bin);
     wait_ready(c, third);
     wait_all_partitions_led(c);
+    // The restarted third member catches up from a snapshot as well. Let it
+    // finish before creating more: a create committed while it is still
+    // installing reaches it only through that snapshot, which a release
+    // before v0.22.0 never projects (#3024).
+    assert_receiver_caught_up(c, sender, third);
+    let installed_keys = keys.len();
     keys.extend(create_instances(c, lagger, 3));
     if lagger_bin == Bin::Old && !old_receiver_projects_installed_snapshot() {
         // Releases before v0.22.0 never reseed their read model from a Raft
@@ -3077,16 +4141,65 @@ fn mixed_snapshot_catch_up(
         // the install must deliver on the receiver instead — its Raft state
         // caught up with the sender and its engine state agrees with the
         // replica digests — and the full read-model visibility everywhere else.
+        //
+        // Reads are routed to a partition's static owner, the only member
+        // that projects it (#2130), so the instances of the lagger's OWN
+        // partition that only the installed snapshot carries are absent from
+        // every member's answer, not just the lagger's. Instances created
+        // after the install are exported normally and stay asserted.
         assert_receiver_caught_up(c, sender, lagger);
-        assert_visible_on(
-            c,
-            keys,
-            &(0..NODES).filter(|&id| id != lagger).collect::<Vec<_>>(),
-        );
+        let servable = servable_after_unprojected_install(keys, installed_keys, lagger);
+        assert_visible_everywhere(c, &servable);
     } else {
         assert_visible_everywhere(c, keys);
     }
     c.assert_no_divergence("mixed snapshot catch-up");
+}
+
+/// The keys a cluster still serves after `lagger`, an old receiver that never
+/// projects an installed snapshot (releases before v0.22.0), installed one:
+/// all but those of the first `installed` keys (the ones only the snapshot
+/// carries) on a partition `lagger` statically owns, since by-key reads are
+/// answered by the owner's read model (#2130).
+fn servable_after_unprojected_install(
+    keys: &[String],
+    installed: usize,
+    lagger: usize,
+) -> Vec<String> {
+    keys.iter()
+        .enumerate()
+        .filter(|&(i, key)| {
+            i >= installed
+                || key
+                    .parse::<u64>()
+                    .map(nanobpmn_engine_core::partition_of)
+                    .is_ok_and(|p| p as usize % NODES != lagger)
+        })
+        .map(|(_, key)| key.clone())
+        .collect()
+}
+
+#[test]
+fn unprojected_install_drops_only_snapshot_carried_keys_of_the_lagger_partition() {
+    // Keys minted on partitions 0, 1 and 2 (the partition lives in the high
+    // bits; partition p's first key is p << 51 | 1).
+    let on = |p: u64, n: u64| ((p << 51) | n).to_string();
+    for p in 0..PARTITIONS {
+        assert_eq!(nanobpmn_engine_core::partition_of((p << 51) | 7), p);
+    }
+    let keys = vec![on(0, 1), on(1, 1), on(2, 1), on(2, 5), on(1, 9)];
+    // The first four predate the install; the lagger (node 2) owns partition 2.
+    assert_eq!(
+        servable_after_unprojected_install(&keys, 4, 2),
+        vec![on(0, 1), on(1, 1), on(1, 9)]
+    );
+    // A key of the lagger's partition created after the install stays asserted.
+    let mut later = keys.clone();
+    later.push(on(2, 13));
+    assert_eq!(
+        servable_after_unprojected_install(&later, 5, 2),
+        vec![on(0, 1), on(1, 1), on(1, 9), on(2, 13)]
+    );
 }
 
 /// First release whose receiver reseeds its read model from a Raft snapshot

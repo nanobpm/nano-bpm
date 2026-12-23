@@ -19,6 +19,7 @@ pub mod error;
 pub mod field;
 pub mod read;
 pub mod resources;
+pub mod step_budget;
 pub mod testing;
 
 pub use compiler::{
@@ -30,8 +31,9 @@ pub use field::{
     ALL_OPS, ColumnType, FieldDecl, INDEX_PREFIX, IndexDecl, LiteralGuard, Op, ResourceDecl, Value,
 };
 pub use read::{
-    Page, QueryStats, RESIDUAL_CHUNK, ReadOptions, RowBudget, count_matching, cursor_sort_value,
-    explain, merge_key_pages, select_page,
+    Page, QueryStats, RESIDUAL_BATCH, RESIDUAL_CHUNK, ReadOptions, RowBudget, count_matching,
+    count_matching_capped, count_matching_capped_steps, cursor_sort_value, explain,
+    merge_key_pages, select_page, select_page_batched,
 };
 /// The SQL driver the layer speaks, re-exported so family code and tests in
 /// downstream crates use the same `rusqlite` the store links.

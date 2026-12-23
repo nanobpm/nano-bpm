@@ -32,6 +32,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use openraft::BasicNode;
+use openraft::async_runtime::WatchReceiver;
 use openraft::error::{NetworkError, RPCError, Unreachable};
 use openraft::error::{ReplicationClosed, StreamingError};
 use openraft::network::v2::RaftNetworkV2;
@@ -605,10 +606,38 @@ pub trait RaftTransport: Send + Sync + 'static {
 /// Feeds an inbound RPC into a local Raft instance and returns its response. The
 /// receiving half of any transport — the falcon server handler will call
 /// this with the partition's hosted Raft once leader routing mounts the groups.
+///
+/// An RPC from another lineage's leader or candidate to a group whose sole
+/// voter is this node is refused before openraft sees it (#4105, see
+/// [`crate::lineage_guard`]).
 pub async fn dispatch(
     raft: &crate::oraft::Raft,
     req: RaftRpcRequest,
 ) -> anyhow::Result<RaftRpcResponse> {
+    let sender = match &req {
+        RaftRpcRequest::AppendEntries(r) => Some(r.vote.leader_id().node_id),
+        RaftRpcRequest::Vote(r) => Some(r.vote.leader_id().node_id),
+        RaftRpcRequest::InstallSnapshot(r) => Some(r.vote.leader_id().node_id),
+    };
+    // Read the membership from the Raft core itself, not its metrics: right
+    // after `initialize()` the metrics may not be published yet, and an
+    // empty voter set would let a superseded lineage's RPC through.
+    // The node id is fixed at construction, so the metrics always carry it.
+    let me = raft.metrics().borrow_watched().id;
+    let (voters, committed) = raft
+        .with_raft_state(|s| {
+            let ms = &s.membership_state;
+            let voters: Vec<NodeId> = ms.effective().membership().voter_ids().collect();
+            let committed: Vec<NodeId> = ms.committed().membership().voter_ids().collect();
+            (voters, committed)
+        })
+        .await?;
+    if crate::lineage_guard::refuses(me, &voters, &committed, sender) {
+        anyhow::bail!(
+            "raft rpc from node {sender:?} refused: node {me} is the sole voter of this \
+             group, so the sender leads another lineage (#4105)"
+        );
+    }
     Ok(match req {
         RaftRpcRequest::AppendEntries(r) => RaftRpcResponse::AppendEntries(
             AppendEntriesResponse::from(raft.append_entries(r).await?),
@@ -1393,11 +1422,11 @@ pub fn required_features_for_with(
         FEATURE_REPLICATED_LENIENT_COMPLETION, FEATURE_RESOURCE_DELETION,
         FEATURE_RESOURCE_DELETION_DEFERRED_HISTORY, FEATURE_RESOURCE_DELETION_DRAIN,
         FEATURE_RESOURCE_DELETION_FENCE, FEATURE_RESOURCE_DELETION_HISTORY_INTENT,
-        FEATURE_SCOPE_TEARDOWN_STAGES, FEATURE_STAGED_DEPLOYMENT_INSTALL,
-        FEATURE_START_ADMISSION_SHED, FEATURE_START_DISPATCH_ACK, FEATURE_STORED_VALUE_BOUNDS,
-        FEATURE_STORED_VALUE_BOUNDS_V2, FEATURE_SUBSCRIPTION_PROCESS_ID,
-        FEATURE_SUBSCRIPTION_PROCESS_ID_ENVELOPE, FEATURE_TERMINAL_DEADLINES,
-        FEATURE_USAGE_METRICS,
+        FEATURE_SCOPE_TEARDOWN_STAGES, FEATURE_SIGNAL_OUTPUT_STAGING,
+        FEATURE_STAGED_DEPLOYMENT_INSTALL, FEATURE_START_ADMISSION_SHED,
+        FEATURE_START_DISPATCH_ACK, FEATURE_STORED_VALUE_BOUNDS, FEATURE_STORED_VALUE_BOUNDS_V2,
+        FEATURE_SUBSCRIPTION_PROCESS_ID, FEATURE_SUBSCRIPTION_PROCESS_ID_ENVELOPE,
+        FEATURE_TERMINAL_DEADLINES, FEATURE_USAGE_METRICS,
     };
     use nanobpmn_engine_core::Command;
     let RaftRpcRequest::AppendEntries(r) = req else {
@@ -1554,6 +1583,12 @@ pub fn required_features_for_with(
             // without them.
             if item.scope_teardown_stages && !required.contains(&FEATURE_SCOPE_TEARDOWN_STAGES) {
                 required.push(FEATURE_SCOPE_TEARDOWN_STAGES);
+            }
+            // #4052: an entry marked for the staged signal recipient output
+            // journals `SignalOutputStaged` records a peer without the
+            // capability cannot decode.
+            if item.signal_output_staging && !required.contains(&FEATURE_SIGNAL_OUTPUT_STAGING) {
+                required.push(FEATURE_SIGNAL_OUTPUT_STAGING);
             }
             // #3080: an entry marked for the reused-definition record would
             // journal an identical redeployment's `DeploymentCreated`
@@ -2418,6 +2453,35 @@ mod codec_tests {
         assert!(required_features_for(&req(false)).is_empty());
     }
 
+    /// #4052: an entry marked for the staged signal recipient output never
+    /// ships to a peer without `signal-output-staging-v1`; an unmarked one
+    /// requires nothing.
+    #[test]
+    fn a_signal_output_staging_marked_entry_requires_the_capability() {
+        use nanobpmn_engine_core::Command;
+
+        use crate::oraft::{EntryPayload, LogId, Vote};
+        let req = |marked| {
+            let mut item =
+                crate::raft::ReplicatedCommand::new(Command::TriggerTimers { now: 1 }, 0);
+            item.signal_output_staging = marked;
+            RaftRpcRequest::AppendEntries(AppendEntriesRequest {
+                vote: Vote::new_committed(1, 0),
+                prev_log_id: None,
+                entries: vec![crate::oraft::Entry {
+                    log_id: LogId::new(crate::oraft::leader_id(1, 0), 1),
+                    payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![item])),
+                }],
+                leader_commit: None,
+            })
+        };
+        assert_eq!(
+            required_features_for(&req(true)),
+            vec![nano_falcon_protocol::cluster_join::FEATURE_SIGNAL_OUTPUT_STAGING]
+        );
+        assert!(required_features_for(&req(false)).is_empty());
+    }
+
     /// #3278 (#3357 review): a retained entry marked `usage_assigned_at`
     /// never ships to a peer without `usage-metrics-v1`; an unmarked one
     /// requires nothing.
@@ -2697,6 +2761,7 @@ mod codec_tests {
                     config_distribution: false,
                     usage_assigned_at: false,
                     scope_teardown_stages: false,
+                    signal_output_staging: false,
                     subscription_process_id: false,
                     enforcement_policy_fenced: false,
                     budget_semantics: crate::raft::BUDGET_SEMANTICS_CURRENT,
@@ -3719,6 +3784,7 @@ mod codec_tests {
                         config_distribution: false,
                         usage_assigned_at: false,
                         scope_teardown_stages: false,
+                        signal_output_staging: false,
                         subscription_process_id: false,
                         enforcement_policy_fenced: false,
                         budget_semantics: crate::raft::BUDGET_SEMANTICS_CURRENT,

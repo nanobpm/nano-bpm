@@ -14,6 +14,7 @@ use super::compiler::{
     row_order,
 };
 use super::field::{ResourceDecl, Value};
+use super::step_budget::{is_interrupt, steps_for_rows, with_step_budget};
 
 /// Candidate rows read per phase-1 chunk when residual predicates must be
 /// evaluated in memory.
@@ -21,6 +22,9 @@ pub const RESIDUAL_CHUNK: usize = 256;
 
 /// The maximum number of candidate rows phase 1 may scan. Exceeding it is an
 /// error ([`ReadModelError::RowBudgetExceeded`]), never a silent full scan.
+/// It also bounds the rows SQLite *examines* behind the SQL filter: phase 1
+/// may spend at most [`steps_for_rows`](super::step_budget::steps_for_rows)
+/// VM instructions for it, and running out is the same error (#4111).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RowBudget(pub usize);
 
@@ -90,12 +94,63 @@ pub fn select_page<T>(
     mut residual: impl FnMut(&Connection, i64, &[Predicate]) -> Result<bool, ReadModelError>,
     fetch: impl FnOnce(&Connection, &[i64]) -> Result<Vec<T>, ReadModelError>,
 ) -> Result<(Page<T>, QueryStats), ReadModelError> {
+    select_page_in_batches(
+        conn,
+        resource,
+        spec,
+        opts,
+        1,
+        |c, keys, p| {
+            let mut out = Vec::with_capacity(keys.len());
+            for k in keys {
+                out.push(residual(c, *k, p)?);
+            }
+            Ok(out)
+        },
+        fetch,
+    )
+}
+
+/// Candidates whose residual predicates [`select_page_batched`] decides in
+/// one `residual` call.
+pub const RESIDUAL_BATCH: usize = 64;
+
+/// [`select_page`] with a batched residual: `residual(conn, keys,
+/// predicates)` decides up to [`RESIDUAL_BATCH`] candidates at once and
+/// returns one verdict per key, in `keys` order, so the caller reads the
+/// matcher's rows in one statement per batch instead of one per candidate
+/// (#3880). The page, cursor and stats are exactly [`select_page`]'s.
+pub fn select_page_batched<T>(
+    conn: &Connection,
+    resource: &ResourceDecl,
+    spec: &QuerySpec,
+    opts: ReadOptions,
+    residual: impl FnMut(&Connection, &[i64], &[Predicate]) -> Result<Vec<bool>, ReadModelError>,
+    fetch: impl FnOnce(&Connection, &[i64]) -> Result<Vec<T>, ReadModelError>,
+) -> Result<(Page<T>, QueryStats), ReadModelError> {
+    select_page_in_batches(conn, resource, spec, opts, RESIDUAL_BATCH, residual, fetch)
+}
+
+/// The one phase-1/phase-2 implementation behind [`select_page`] and
+/// [`select_page_batched`]: residual verdicts are asked for `batch`
+/// candidates at a time, in scan order, and only as far as the page needs.
+fn select_page_in_batches<T>(
+    conn: &Connection,
+    resource: &ResourceDecl,
+    spec: &QuerySpec,
+    opts: ReadOptions,
+    batch: usize,
+    mut residual: impl FnMut(&Connection, &[i64], &[Predicate]) -> Result<Vec<bool>, ReadModelError>,
+    fetch: impl FnOnce(&Connection, &[i64]) -> Result<Vec<T>, ReadModelError>,
+) -> Result<(Page<T>, QueryStats), ReadModelError> {
+    let batch = batch.max(1);
     let want = spec.limit.saturating_add(1);
     let mut stats = QueryStats::default();
     let mut hits: Vec<(i64, Value)> = Vec::new();
     let mut cursor = spec.cursor.clone();
     let budget = opts.budget.0;
     let mut scanned = 0usize;
+    let mut steps_left = steps_for_rows(u64::try_from(budget).unwrap_or(u64::MAX));
     let has_residual = !compile(resource, spec, None, 0)?.residual.is_empty();
     loop {
         // Conservative: a full chunk that ends exactly on the budget errors
@@ -118,28 +173,56 @@ pub fn select_page<T>(
             }
         }
         stats.statements += 1;
-        let rows: Vec<(i64, Value)> = {
-            let mut stmt = conn.prepare_cached(&q.sql)?;
-            let mut out = Vec::new();
+        let mut stmt = conn.prepare_cached(&q.sql)?;
+        let (rows, spent) = with_step_budget(steps_left, || {
+            let mut out: Vec<(i64, Value)> = Vec::new();
             let mut rs = stmt.query(rusqlite::params_from_iter(q.params.iter()))?;
             while let Some(r) = rs.next()? {
                 let k: i64 = r.get(0)?;
                 let s = Value::from_sql(r.get_ref(1)?, resource.key_column)?;
                 out.push((k, s));
             }
-            out
+            Ok::<_, ReadModelError>(out)
+        });
+        drop(stmt);
+        steps_left = steps_left.saturating_sub(spent.steps);
+        // The SQL filter examined more rows than the budget pays for (#4111):
+        // fail closed exactly as a candidate-row overrun does.
+        let rows = match rows {
+            Err(e) if spent.exhausted && is_interrupt(&e) => {
+                return Err(ReadModelError::RowBudgetExceeded { budget });
+            }
+            r => r?,
         };
         scanned += rows.len();
         stats.rows_scanned = scanned as u64;
         let full_chunk = rows.len() == fetch_n;
         let mut done = false;
-        for (k, s) in rows {
+        let mut verdicts: Vec<bool> = Vec::new();
+        for (i, (k, s)) in rows.iter().enumerate() {
             cursor = Some(Cursor {
                 sort_value: s.clone(),
-                key: k,
+                key: *k,
             });
-            if q.residual.is_empty() || residual(conn, k, &q.residual)? {
-                hits.push((k, s));
+            let keep = if q.residual.is_empty() {
+                true
+            } else {
+                let at = i % batch;
+                if at == 0 {
+                    let end = rows.len().min(i.saturating_add(batch));
+                    let keys: Vec<i64> = rows[i..end].iter().map(|(k, _)| *k).collect();
+                    verdicts = residual(conn, &keys, &q.residual)?;
+                    if verdicts.len() != keys.len() {
+                        return Err(ReadModelError::InvalidValue {
+                            field: resource.key_column.to_owned(),
+                            reason: "the batched residual must return one verdict per key",
+                        });
+                    }
+                }
+                verdicts.get(at).copied().unwrap_or(false)
+            };
+            if keep {
+                hits.push((*k, s.clone()));
                 if hits.len() >= want {
                     done = true;
                     break;
@@ -225,6 +308,65 @@ pub fn count_matching(
         r.get(0)
     })?;
     Ok(u64::try_from(n).unwrap_or(0))
+}
+
+/// `COUNT(*)` of `resource`'s rows matching every one of `predicates`, read
+/// no further than `cap` rows: `(count, capped)`, where `capped` means `count`
+/// is a lower bound (as `hasMoreTotalItems` reports it). Like
+/// [`count_matching`] it carries no `ORDER BY`, so SQLite counts through
+/// whichever index filters cheapest (#3880).
+///
+/// Two bounds apply: at most `cap` matching rows, and at most
+/// [`steps_for_rows(cap)`](super::step_budget::steps_for_rows) SQLite VM
+/// instructions, so a filter no index can seek stops examining non-matching
+/// history once the budget is spent and reports the matches seen so far as a
+/// lower bound (#4111).
+pub fn count_matching_capped(
+    conn: &Connection,
+    resource: &ResourceDecl,
+    predicates: &[Predicate],
+    cap: u64,
+) -> Result<(u64, bool), ReadModelError> {
+    count_matching_capped_steps(conn, resource, predicates, cap, steps_for_rows(cap))
+        .map(|(n, capped, _)| (n, capped))
+}
+
+/// [`count_matching_capped`] with an explicit VM step budget, also returning
+/// the steps it spent (in [`STEP_GRANULARITY`](super::step_budget::STEP_GRANULARITY)
+/// units).
+pub fn count_matching_capped_steps(
+    conn: &Connection,
+    resource: &ResourceDecl,
+    predicates: &[Predicate],
+    cap: u64,
+    steps: u64,
+) -> Result<(u64, bool, u64), ReadModelError> {
+    let (filter, mut params) = exact_where(resource, predicates)?;
+    let sql = format!("SELECT 1 FROM {}{filter} LIMIT ?", resource.table);
+    params.push(Value::Int(
+        i64::try_from(cap.saturating_add(1)).unwrap_or(i64::MAX),
+    ));
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let mut n: u64 = 0;
+    let (r, spent) = with_step_budget(steps, || -> Result<(), ReadModelError> {
+        let mut rs = stmt.query(rusqlite::params_from_iter(params.iter()))?;
+        while rs.next()?.is_some() {
+            n = n.saturating_add(1);
+        }
+        Ok(())
+    });
+    match r {
+        Ok(()) => {}
+        Err(e) if spent.exhausted && is_interrupt(&e) => {
+            return Ok((n.min(cap), true, spent.steps));
+        }
+        Err(e) => return Err(e),
+    }
+    Ok(if n > cap {
+        (cap, true, spent.steps)
+    } else {
+        (n, false, spent.steps)
+    })
 }
 
 /// The sort value of the row `key`, if that row exists AND matches every one

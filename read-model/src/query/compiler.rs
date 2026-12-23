@@ -141,6 +141,10 @@ pub(crate) fn operand(column: &str) -> String {
     }
 }
 
+/// The selectivity the planner assumes for a pushed range term (see
+/// [`predicate_clauses`]).
+const RANGE_LIKELIHOOD: &str = "0.001";
+
 /// Result-column alias of the selected sort value (see [`compile`]).
 const SORT_ALIAS: &str = "nano_sort_v";
 /// The key column alias inside a multi-arm cursor query (see [`compile`]).
@@ -192,9 +196,22 @@ pub fn predicate_clauses(
         }
         let c = &operand(f.column);
         let n = p.values.len();
+        // A range on a declared (so indexed) field is planned as selective
+        // (#3983): with no `ANALYZE` statistics SQLite otherwise prefers
+        // walking the key-order index and testing every row, a cost that
+        // grows with the rows outside the range. `likelihood` is a planner
+        // hint only; SQLite still uses the wrapped term for an index seek.
+        //
+        // A lower bound at or below zero on a non-key column is a presence
+        // floor (the gateway spells `$exists: true` and its "0 means
+        // absent" guard as `> 0`), so it matches nearly every row: it gets
+        // no hint, keeping the key-ordered scan that stops at `LIMIT`.
+        let floor = matches!(p.op, Op::Gt | Op::Gte)
+            && matches!(p.values.as_slice(), [Value::Int(v)] if *v <= 0);
         let range = |op: &str| match f.ty {
             ColumnType::Key => unsigned_cmp_sql(c, op),
-            _ => format!("{c} {op} ?"),
+            _ if floor => format!("{c} {op} ?"),
+            _ => format!("likelihood({c} {op} ?, {RANGE_LIKELIHOOD})"),
         };
         let clause = match p.op {
             Op::Eq => format!("{c} = ?"),
@@ -344,22 +361,45 @@ pub fn compile(
                 Some(f) => {
                     check_cursor_value(f, &cur.sort_value)?;
                     let s = &operand(f.column);
+                    // A key sort orders by `({s} < 0), {s}`, so its ordering
+                    // indexes lead with the sign term: the tie arm states the
+                    // (constant) sign too, so it seeks through the equality
+                    // prefix instead of filtering a scope row by row (#3884).
+                    let tie = match (f.ty, &cur.sort_value) {
+                        (ColumnType::Key, Value::Int(v)) => {
+                            format!("({s} < 0) = {} AND {s} = ?", i32::from(*v < 0))
+                        }
+                        _ => format!("{s} = ?"),
+                    };
                     let mut arms: Vec<(String, Vec<Value>, Option<String>)> = key_arms
                         .into_iter()
                         .map(|a| {
                             (
-                                format!("{s} = ? AND {a}"),
+                                format!("{tie} AND {a}"),
                                 vec![cur.sort_value.clone()],
                                 Some(key_only.clone()),
                             )
                         })
                         .collect();
                     match (f.ty, &cur.sort_value) {
-                        (ColumnType::Key, Value::Int(v)) => arms.extend(
-                            unsigned_beyond_arms(s, *v, !ascending)
-                                .into_iter()
-                                .map(|a| (a, Vec::new(), None)),
-                        ),
+                        (ColumnType::Key, Value::Int(v)) => {
+                            // Each beyond arm fixes the sort value's unsigned
+                            // half, so it orders without the (constant) sign
+                            // term: SQLite cannot prove it constant through
+                            // the alias and would sort the whole arm range
+                            // before `LIMIT` (#3884 review).
+                            let key_order = if rowid_key {
+                                format!("{KEY_ALIAS} {key_dir}")
+                            } else {
+                                format!("({KEY_ALIAS} < 0) {key_dir}, {KEY_ALIAS} {key_dir}")
+                            };
+                            let beyond_order = format!(" ORDER BY {SORT_ALIAS} {dir}, {key_order}");
+                            arms.extend(
+                                unsigned_beyond_arms(s, *v, !ascending)
+                                    .into_iter()
+                                    .map(|a| (a, Vec::new(), Some(beyond_order.clone()))),
+                            )
+                        }
                         _ => {
                             arms.push((format!("{s} {cmp} ?"), vec![cur.sort_value.clone()], None))
                         }
