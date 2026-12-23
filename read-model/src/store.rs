@@ -46,7 +46,7 @@ pub use open_waits::{OpenWait, OpenWaitKinds, OpenWaitQuery, merge_open_wait_pag
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 51;
+const SCHEMA_VERSION: i64 = 52;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -249,7 +249,7 @@ const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = -7612861182679757244;
+const SCHEMA_FINGERPRINT: i64 = 3788001408373707960;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -36836,6 +36836,42 @@ mod history_deletion_tests {
             .iter()
             .map(|(t, c)| rows(store, t, c, key))
             .sum()
+    }
+
+    /// #2704: a v51 store (taken-flow tables without the originating process
+    /// id) gains the column on open. Its rows are kept with an unknown origin.
+    #[test]
+    fn a_v51_store_gains_the_taken_flow_origin_columns() {
+        let path = crate::writability_tests::scratch_db();
+        drop(ReadStore::open(Some(&path)).expect("fresh store"));
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "ALTER TABLE sequence_flows_taken DROP COLUMN process_definition_id;
+                 ALTER TABLE sequence_flow_ids_taken DROP COLUMN process_definition_id;
+                 INSERT INTO sequence_flows_taken VALUES (1, 'a', 'b');
+                 INSERT INTO sequence_flow_ids_taken VALUES (1, 'f1');
+                 UPDATE meta SET v = 7 WHERE k = 'exported_position';
+                 UPDATE meta SET v = 51 WHERE k = 'schema_version';",
+            )
+            .unwrap();
+        }
+        let store = ReadStore::open(Some(&path)).expect("migration on open");
+        assert_eq!(store.exported_position(), 7, "cursor preserved");
+        assert_eq!(
+            store.sequence_flows_taken(1),
+            vec![crate::TakenFlow {
+                flow: ("a".to_string(), "b".to_string()),
+                process_definition_id: String::new(),
+            }]
+        );
+        assert_eq!(
+            store.sequence_flow_ids_taken(1),
+            vec![crate::TakenFlow {
+                flow: "f1".to_string(),
+                process_definition_id: String::new(),
+            }]
+        );
     }
 
     /// #3206: `SequenceFlowTaken` projects the distinct `(source, target)`
