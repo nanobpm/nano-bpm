@@ -1565,7 +1565,7 @@ fn the_staging_latch_survives_snapshot_and_replay() {
     );
     assert_eq!(
         engine.state().snapshot_format_version(),
-        crate::SNAPSHOT_FORMAT_VERSION
+        crate::PRE_ADHOC_CONTAINER_OUTPUTS_SNAPSHOT_FORMAT_VERSION
     );
     let replayed = Engine::replay(log.iter().cloned());
     assert!(
@@ -1609,7 +1609,7 @@ fn a_pre_latch_snapshot_with_staged_outputs_backfills_the_latch() {
     assert!(snapshot.state.signal_output_staging_required());
     assert_eq!(
         snapshot.state.snapshot_format_version(),
-        crate::SNAPSHOT_FORMAT_VERSION
+        crate::PRE_ADHOC_CONTAINER_OUTPUTS_SNAPSHOT_FORMAT_VERSION
     );
     let mut restored = Engine::from_snapshot(snapshot);
     assert!(restored.state().signal_output_staging_latched, "backfilled");
@@ -1622,6 +1622,6 @@ fn a_pre_latch_snapshot_with_staged_outputs_backfills_the_latch() {
     );
     assert_eq!(
         restored.state().snapshot_format_version(),
-        crate::SNAPSHOT_FORMAT_VERSION
+        crate::PRE_ADHOC_CONTAINER_OUTPUTS_SNAPSHOT_FORMAT_VERSION
     );
 }

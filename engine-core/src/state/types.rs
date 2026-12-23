@@ -4206,6 +4206,21 @@ pub struct State {
         serde(default, skip_serializing_if = "std::ops::Not::not")
     )]
     pub signal_output_staging_latched: bool,
+    /// Whether a replicated envelope has EVER enabled
+    /// `adhoc-container-outputs-v1` on this partition (#4222): from then on
+    /// a completing ad-hoc sub-process applies its own `zeebe:output`
+    /// mappings whatever a later entry's envelope says. One-way and
+    /// snapshotted; set only by applying
+    /// [`crate::Event::AdhocContainerOutputsActivated`], so journal replay
+    /// restores it too. Once set, a snapshot is written at
+    /// [`crate::SNAPSHOT_FORMAT_VERSION`] 17, which a pre-#4222 reader
+    /// refuses (falling back to replay, which rejects the latch record), and
+    /// the host requires the capability of every peer. Additive.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub adhoc_container_outputs_latched: bool,
     /// Whether this partition's journal carries an
     /// [`crate::Event::EnforcementPolicyFenced`] downgrade fence (#3597):
     /// the one-way switch from the pre-#3455 policy stamp and snapshot

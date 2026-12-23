@@ -1413,20 +1413,23 @@ fn capability_activation_is_due_only_for_an_open_unrecorded_gate() {
     let l = |bits: u8| CapabilityLatches {
         remote_buffered_delivery: bits & 1 != 0,
         message_correlation_ack_v2: bits & 2 != 0,
+        adhoc_container_outputs: bits & 4 != 0,
     };
-    for latch in 0u8..4 {
-        for gate in 0u8..4 {
+    for latch in 0u8..8 {
+        for gate in 0u8..8 {
             assert_eq!(
                 capability_activation_due(l(latch), l(gate)),
                 gate & !latch != 0,
-                "latches {latch:02b} gates {gate:02b}"
+                "latches {latch:03b} gates {gate:03b}"
             );
         }
     }
     // Already activated: never a perpetual no-op proposal.
-    assert!(!capability_activation_due(l(3), l(3)));
-    assert!(l(3).all_recorded());
-    assert!(!l(1).all_recorded());
+    assert!(!capability_activation_due(l(7), l(7)));
+    assert!(l(7).all_recorded());
+    assert!(!l(3).all_recorded());
+    // #4222: an open ad-hoc container outputs gate alone is due.
+    assert!(capability_activation_due(l(3), l(4)));
 }
 
 /// #1949 cluster-wide capability gate (ADR 0066), non-Raft path: a
@@ -19239,8 +19242,9 @@ async fn rf3_mixed_version_cutover_gates_replicated_lenience() {
     // acknowledgement protocol, the #2660 sticky fan-out bounds
     // latch, the #2906 ad-hoc script tools latch, the #3049 fan-out
     // teardown continuations latch, the boundary canceling-listeners
-    // latch, the #3698 scope-teardown stages latch and the #4052 signal
-    // output staging latch, so all are
+    // latch, the #3698 scope-teardown stages latch, the #4052 signal
+    // output staging latch and the #4222 ad-hoc container outputs latch
+    // (listed once, though the transport latches it too), so all are
     // required too. The #3927 transport latches the subscription
     // process-id envelope for entries it replicates with the envelope bit.
     assert_eq!(
@@ -19259,6 +19263,7 @@ async fn rf3_mixed_version_cutover_gates_replicated_lenience() {
             nano_falcon_protocol::cluster_join::FEATURE_BOUNDARY_CANCELING_LISTENERS,
             nano_falcon_protocol::cluster_join::FEATURE_SCOPE_TEARDOWN_STAGES,
             nano_falcon_protocol::cluster_join::FEATURE_SIGNAL_OUTPUT_STAGING,
+            nano_falcon_protocol::cluster_join::FEATURE_ADHOC_CONTAINER_OUTPUTS,
         ])
     );
     assert!(
@@ -29731,6 +29736,47 @@ async fn latched_subscription_process_id_envelope_survives_admission() {
     assert!(
         required.contains(&SPIE),
         "latched envelope dropped: {required:?}"
+    );
+}
+
+/// #4222 review: an already-latched `adhoc-container-outputs` requirement
+/// (the transport latches it for every entry it replicates with the bit set)
+/// survives into `/cluster` admission, so an otherwise-compatible older
+/// replacement is refused on the incoming join exactly as outbound
+/// replication refuses it.
+#[tokio::test]
+async fn latched_adhoc_container_outputs_survives_admission() {
+    use nano_falcon_protocol::cluster_join::FEATURE_ADHOC_CONTAINER_OUTPUTS as ACO;
+    let topology = cluster::Topology {
+        node_id: 0,
+        peers: vec![
+            "http://127.0.0.1:1".to_string(),
+            "http://127.0.0.1:2".to_string(),
+        ],
+        num_partitions: 1,
+        replication_factor: 2,
+        observers: Vec::new(),
+    };
+    let server = build_server_in_memory(
+        vec![Journal::in_memory_from_events(0, Vec::new())],
+        topology,
+    );
+    let required = server
+        .required_cluster_features()
+        .await
+        .expect("engine answered");
+    assert!(
+        !required.contains(&ACO),
+        "required before latch: {required:?}"
+    );
+    server.peers.require_feature(ACO).await;
+    let required = server
+        .required_cluster_features()
+        .await
+        .expect("engine answered");
+    assert!(
+        required.contains(&ACO),
+        "latched container outputs dropped: {required:?}"
     );
 }
 

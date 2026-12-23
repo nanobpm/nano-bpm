@@ -1537,7 +1537,7 @@ pub fn multi_snapshot_format_version<'a>(
         .map(nanobpmn_engine_core::State::snapshot_format_version)
         .max()
         .unwrap_or(nanobpmn_engine_core::snapshot_format_version(
-            false, false, false, false, false, false, false, false, false, false, false,
+            false, false, false, false, false, false, false, false, false, false, false, false,
         ))
 }
 
@@ -5020,7 +5020,8 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use nanobpmn_engine_core::{
-        Command, PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION,
+        Command, PRE_ADHOC_CONTAINER_OUTPUTS_SNAPSHOT_FORMAT_VERSION,
+        PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION,
         PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION,
         PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION,
         PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION,
@@ -8479,7 +8480,11 @@ mod tests {
         .expect("catch up");
         assert_eq!(store.exported_position(), events.len());
         assert_eq!(
-            store.sequence_flow_ids_taken(instance),
+            store
+                .sequence_flow_ids_taken(instance)
+                .into_iter()
+                .map(|t| t.flow)
+                .collect::<Vec<_>>(),
             vec!["f1".to_string()]
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -10619,7 +10624,7 @@ mod tests {
             );
         };
         type Latch = fn(&mut EngineSnapshot);
-        let cases: [(&str, Latch, u32); 19] = [
+        let cases: [(&str, Latch, u32); 21] = [
             (
                 "start-dispatch",
                 |s| s.state.start_dispatch_ack_latched = true,
@@ -10755,18 +10760,34 @@ mod tests {
                 PRE_SIGNAL_OUTPUT_STAGING_SNAPSHOT_FORMAT_VERSION,
             ),
             // #4052: a signal recipient output ever staged selects the
-            // current format, which a pre-#3611 build refuses instead of
+            // pre-#4222 format, which a pre-#3611 build refuses instead of
             // dropping the staging buffer.
             (
                 "signal-output-staging",
                 |s| s.state.signal_output_staging_latched = true,
-                SNAPSHOT_FORMAT_VERSION,
+                PRE_ADHOC_CONTAINER_OUTPUTS_SNAPSHOT_FORMAT_VERSION,
             ),
             (
                 "signal-output-staging-and-scope",
                 |s| {
                     s.state.scope_teardown_staged = true;
                     s.state.signal_output_staging_latched = true;
+                },
+                PRE_ADHOC_CONTAINER_OUTPUTS_SNAPSHOT_FORMAT_VERSION,
+            ),
+            // #4222: the ad-hoc container outputs latch selects the current
+            // format, which a pre-#4222 build refuses instead of dropping
+            // the latch (and with it the container's output mappings).
+            (
+                "adhoc-container-outputs",
+                |s| s.state.adhoc_container_outputs_latched = true,
+                SNAPSHOT_FORMAT_VERSION,
+            ),
+            (
+                "adhoc-container-outputs-and-signal",
+                |s| {
+                    s.state.signal_output_staging_latched = true;
+                    s.state.adhoc_container_outputs_latched = true;
                 },
                 SNAPSHOT_FORMAT_VERSION,
             ),

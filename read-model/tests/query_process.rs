@@ -237,17 +237,39 @@ const INSTANCE_FILTER_INDEX: &[(&str, &[&str])] = &[
         &[
             "qx_process_instances_state_unsigned_key",
             "idx_process_instances_state",
+            // The #3999 filter × sort composites lead with `state` too.
+            "qx_process_instances_state_definition_id",
+            "qx_process_instances_state_definition_id_desc",
+            "qx_process_instances_state_start_date",
+            "qx_process_instances_state_start_date_desc",
+            "qx_process_instances_state_version",
+            "qx_process_instances_state_version_desc",
         ],
     ),
     (
         "suspended",
-        &["qx_process_instances_suspended_state_unsigned_key"],
+        &[
+            "qx_process_instances_suspended_state_unsigned_key",
+            "qx_process_instances_suspended_unsigned_key",
+            "qx_process_instances_suspended_definition_id",
+            "qx_process_instances_suspended_definition_id_desc",
+            "qx_process_instances_suspended_start_date",
+            "qx_process_instances_suspended_start_date_desc",
+            "qx_process_instances_suspended_version",
+            "qx_process_instances_suspended_version_desc",
+        ],
     ),
     (
         "hasIncident",
         &[
             "qx_process_instances_has_incident",
             "qx_process_instances_has_incident_desc",
+            "qx_process_instances_has_incident_definition_id",
+            "qx_process_instances_has_incident_definition_id_desc",
+            "qx_process_instances_has_incident_start_date",
+            "qx_process_instances_has_incident_start_date_desc",
+            "qx_process_instances_has_incident_version",
+            "qx_process_instances_has_incident_version_desc",
         ],
     ),
     (
@@ -665,4 +687,93 @@ fn every_cursored_order_seeks_the_ordering_index() {
         def_sample,
         2_251_799_813_685_249 + 15,
     );
+}
+
+/// Every page of `spec`, each read past the previous page's edge cursor, with
+/// `between` run once after the first page (#3886).
+fn walk_with_change(store: &ReadStore, spec: &QuerySpec, between: impl FnOnce()) -> Vec<i64> {
+    use nanobpmn_read_model::query::{ReadOptions, RowBudget};
+    let opts = ReadOptions {
+        budget: RowBudget(10_000),
+        explain: false,
+    };
+    let mut between = Some(between);
+    let mut spec = spec.clone();
+    let mut seen = Vec::new();
+    for _ in 0..1_000 {
+        let (page, _) = store
+            .select_keys(&PROCESS_INSTANCES, &spec, opts, &mut |_, _, _| Ok(true))
+            .unwrap();
+        seen.extend(page.items.iter().copied());
+        if !page.has_more {
+            return seen;
+        }
+        if let Some(f) = between.take() {
+            f();
+        }
+        spec.cursor = match spec.direction {
+            PageDirection::After => page.last,
+            PageDirection::Before => page.first,
+        };
+    }
+    panic!("walk did not terminate: {spec:?}");
+}
+
+#[test]
+/// An incident created or resolved between page reads (#3886) moves at most
+/// the toggled instance: under the default key order nothing repeats or is
+/// skipped (the sort key never changes); under a `hasIncident` sort every
+/// other instance is still returned exactly once, and the toggled one at
+/// most twice (keyset pagination follows the row to its new position — it
+/// is never duplicated by, nor hides, its neighbours).
+///
+/// Scope: this pins the read-model keyset walk, whose cursor carries the
+/// boundary row's sort value as read. The REST cursor is key-only and the
+/// handler re-reads the boundary row's current sort value, so a toggle of
+/// the boundary row itself is not covered by this guarantee at the REST
+/// layer (#4235).
+fn incident_toggled_between_pages_never_repeats_or_skips_other_rows() {
+    let rows = instances();
+    let mut orders = vec![None];
+    for descending in [false, true] {
+        orders.push(Some(Sort {
+            field: "hasIncident".into(),
+            descending,
+        }));
+    }
+    for sort in orders {
+        for direction in [PageDirection::After, PageDirection::Before] {
+            for toggled in &rows {
+                let store = instance_store(&rows);
+                let spec = QuerySpec {
+                    sort: sort.clone(),
+                    direction,
+                    limit: 5,
+                    ..QuerySpec::default()
+                };
+                let key = toggled.key;
+                let walked = walk_with_change(&store, &spec, || {
+                    store
+                        .with_read_conn(|c| {
+                            c.execute(
+                                "UPDATE process_instances SET has_incident = 1 - has_incident \
+                                 WHERE key = ?1",
+                                [key],
+                            )?;
+                            Ok(())
+                        })
+                        .unwrap();
+                });
+                let ctx = format!("{sort:?} {direction:?} toggling {key}");
+                for r in &rows {
+                    let n = walked.iter().filter(|k| **k == r.key).count();
+                    if r.key == key && sort.is_some() {
+                        assert!(n <= 2, "{ctx}: toggled row seen {n} times");
+                    } else {
+                        assert_eq!(n, 1, "{ctx}: row {} seen {n} times", r.key);
+                    }
+                }
+            }
+        }
+    }
 }

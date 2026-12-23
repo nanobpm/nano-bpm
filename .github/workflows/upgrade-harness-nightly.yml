@@ -86,6 +86,10 @@ jobs:
           # and rollback refusal.
           - feature: signal-output-staging-v1
             allow-unreleased: ''
+          # #4222 (RELEASE.md section 1e2): ad-hoc sub-process output
+          # mappings (cluster version 22) across the upgrade.
+          - feature: adhoc-container-outputs-v1
+            allow-unreleased: '1'
           # #3954: the engine enforcement setting (#4083) turned on across a
           # rolling upgrade. The setting is not a cluster capability, so
           # `old-ref` cannot derive the release: pin the newest one that has
