@@ -1826,36 +1826,47 @@ fn deploy_and_run(c: &Cluster, via: usize, id: &str) {
 /// that holds it: the deployment on partition 0 and every install copy
 /// distributed to the others. At least one carrier must exist, so the check
 /// never passes vacuously.
+///
+/// A commit needs only a quorum, and a create through `member` is served by
+/// the partition's leader, so a member that has just restarted may still be
+/// catching up: the check first waits for the deployment to reach its log.
 fn assert_replicated_flow_ids(c: &Cluster, member: usize, process: &str, expected: bool) {
     let name = format!("\"{process}\"");
-    let mut carriers = 0;
-    for p in 0..PARTITIONS {
-        // Read the batches directly: `raft_items` stamps each item with the
-        // latch envelope field, which this non-latch feature has none of.
-        for (index, normal) in raft_batches(&c.members[member].data, p) {
-            for raw in normal["items"].as_array().into_iter().flatten() {
-                let payload = raw.to_string();
-                // A definition-carrying item (a deploy or an install copy) names
-                // the process and lists its `elements`; a create names only the id.
-                if !payload.contains(&name) || !payload.contains("\"elements\"") {
-                    continue;
+    // Every logged item that carries the definition, as (partition, index,
+    // payload). Reads the batches directly: `raft_items` stamps each item with
+    // the latch envelope field, which this non-latch feature has none of.
+    let carriers = || -> Vec<(u64, u64, String)> {
+        let mut found = Vec::new();
+        for p in 0..PARTITIONS {
+            for (index, normal) in raft_batches(&c.members[member].data, p) {
+                for raw in normal["items"].as_array().into_iter().flatten() {
+                    let payload = raw.to_string();
+                    // A definition-carrying item (a deploy or an install copy)
+                    // names the process and lists its `elements`; a create
+                    // names only the id.
+                    if payload.contains(&name) && payload.contains("\"elements\"") {
+                        found.push((p, index, payload));
+                    }
                 }
-                carriers += 1;
-                assert_eq!(
-                    payload.contains("\"flow_id\""),
-                    expected,
-                    "node {member} partition {p} entry {} for {process}: expected the \
-                 replicated definition {} sequence-flow ids",
-                    index,
-                    if expected { "to carry" } else { "to omit" }
-                );
             }
         }
-    }
-    assert!(
-        carriers > 0,
-        "node {member} holds no replicated definition of {process} in its Raft log"
+        found
+    };
+    wait_for(
+        &format!("node {member} to hold a replicated definition of {process} in its Raft log"),
+        Duration::from_secs(60),
+        || !carriers().is_empty(),
+        c,
     );
+    for (p, index, payload) in carriers() {
+        assert_eq!(
+            payload.contains("\"flow_id\""),
+            expected,
+            "node {member} partition {p} entry {index} for {process}: expected the \
+             replicated definition {} sequence-flow ids",
+            if expected { "to carry" } else { "to omit" }
+        );
+    }
 }
 
 #[test]
