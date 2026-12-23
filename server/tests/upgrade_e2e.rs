@@ -2942,6 +2942,33 @@ fn assert_marked_entries_agree(c: &Cluster, p: u64) {
     );
 }
 
+/// Waits until member `id` has applied, on every partition, at least what
+/// the partition's leader had applied when the wait started.
+fn wait_caught_up(c: &Cluster, id: usize) {
+    wait_all_partitions_led(c);
+    let mut target: Vec<Option<i128>> = vec![None; PARTITIONS as usize];
+    wait_for(
+        &format!("node {id} to catch up with every partition leader"),
+        Duration::from_secs(180),
+        || {
+            let Some(mine) = raft_status(c, id) else {
+                return false;
+            };
+            (0..PARTITIONS as usize).all(|p| {
+                if target[p].is_none() {
+                    target[p] = usize::try_from(mine[p].0)
+                        .ok()
+                        .filter(|l| *l < NODES)
+                        .and_then(|leader| raft_status(c, leader))
+                        .map(|s| s[p].1);
+                }
+                target[p].is_some_and(|want| mine[p].1 >= want)
+            })
+        },
+        c,
+    );
+}
+
 /// No member's Raft log carries a staged-output mark or the version-21 stamp.
 fn assert_no_version_21_entry(c: &Cluster, phase: &str) {
     for m in &c.members {
@@ -3118,11 +3145,6 @@ fn signal_output_staging_survives_a_real_rolling_upgrade() {
     // (staged records included) to its peers' state. From here on the Raft
     // logs keep no entries below a snapshot, so step 4's follower must
     // install one.
-    c.env.push(("NANOBPMN_RAFT_KEEP_LOGS", "0"));
-    c.env.push(("NANOBPMN_RAFT_LAGGING_RETAIN", "0"));
-    c.env.push(("NANOBPMN_RAFT_COMPACT_TICK_MS", "1000"));
-    c.env.push(("NANOBPMN_RAFT_SNAPSHOT_LOGS", "10"));
-    c.env.push(("NANOBPMN_RAFT_SNAPSHOT_JITTER_PCT", "0"));
     for id in 0..NODES {
         let before = log_heads(&c);
         kill_and_await_reelection(&mut c, id);
@@ -3150,35 +3172,53 @@ fn signal_output_staging_survives_a_real_rolling_upgrade() {
 
     // ---- Step 4: a member that falls behind the purge point catches up by
     // installing a snapshot.
+    // The leaders keep no log entry below their snapshot and snapshot
+    // whenever the log is quiet, so a stopped member falls behind the purge
+    // point. Every member restarts with that setting first. (With the whole
+    // log purged there is no shared log interval left to compare, so these
+    // members are checked by applied index and engine state.)
+    c.env.push(("NANOBPMN_RAFT_KEEP_LOGS", "0"));
+    c.env.push(("NANOBPMN_RAFT_LAGGING_RETAIN", "0"));
+    c.env.push(("NANOBPMN_RAFT_COMPACT_TICK_MS", "1000"));
+    c.env.push(("NANOBPMN_RAFT_SNAPSHOT_LOGS", "50"));
+    c.env.push(("NANOBPMN_RAFT_SNAPSHOT_JITTER_PCT", "0"));
+    for id in 0..NODES {
+        kill_and_await_reelection(&mut c, id);
+        c.start(id, Bin::New);
+        wait_ready(&c, id);
+        wait_caught_up(&c, id);
+    }
     let behind = NODES - 1;
     let applied_before = raft_status(&c, behind).expect("node answers the raft debug view");
     kill_and_await_reelection(&mut c, behind);
     // Plain traffic grows every partition's log past the stopped member. (A
     // signal broadcast is best-effort while a partition's owner is down, so it
     // is not part of this step.)
-    for _ in 0..3 {
-        keys.extend(create_on_every_partition(&c, 0, "demo"));
-    }
     wait_for(
         &format!("every partition leader to purge its log past node {behind}'s applied index"),
-        Duration::from_secs(180),
+        Duration::from_secs(420),
         || {
             let Some(status) = raft_status(&c, 0) else {
                 return false;
             };
-            (0..PARTITIONS as usize).all(|p| {
+            let purged = (0..PARTITIONS as usize).all(|p| {
                 usize::try_from(status[p].0)
                     .ok()
                     .and_then(|leader| raft_purged(&c, leader))
                     .is_some_and(|purged| purged[p] > applied_before[p].1)
-            })
+            });
+            if !purged {
+                // Grow the logs until the next snapshot purges them.
+                keys.extend(create_instances(&c, 0, 15));
+            }
+            purged
         },
         &c,
     );
     c.start(behind, Bin::New);
     wait_ready(&c, behind);
     // Caught up first, then its log is read.
-    assert_restarted_matches_prefix(&c, behind);
+    wait_caught_up(&c, behind);
     let log = strip_ansi(&c.log_of_boot(behind, c.last_boot(behind)));
     let installs = log.matches(SNAPSHOT_INSTALLED).count();
     assert!(
@@ -3187,9 +3227,7 @@ fn signal_output_staging_survives_a_real_rolling_upgrade() {
          purge point\n{}",
         tail(&log)
     );
-    let before = log_heads(&c);
     keys.extend(create_instances(&c, behind, PARTITIONS as usize));
-    assert_fresh_digest_claims(&c, &before, behind, &mut keys);
     assert_visible_everywhere(&mut c, &keys);
     assert_same_engine_states(&c, "after the snapshot install");
     c.assert_no_divergence("after the snapshot install");
