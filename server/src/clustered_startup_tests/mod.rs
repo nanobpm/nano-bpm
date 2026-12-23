@@ -24503,8 +24503,21 @@ async fn recovery_tick_hands_off_a_boot_deferred_partition_from_the_epoch_map() 
 
     // ONE lineage: the incumbent stepped down, and the fence advanced to
     // (incumbent_epoch + 1, owner) — never a fresh self-promote at epoch 1.
+    // The step-down is eventual, not simultaneous: the incumbent's raft metrics
+    // only flip once it observes the owner's higher term (the next heartbeat or
+    // vote), which can land a moment after the owner's own metrics report
+    // leadership. Asserting it at the same instant raced that propagation, so
+    // wait (bounded) for the incumbent to observe it.
+    let mut incumbent_stepped_down = false;
+    for _ in 0..300 {
+        if !node1.i_lead_raft(0) {
+            incumbent_stepped_down = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
     assert!(
-        !node1.i_lead_raft(0),
+        incumbent_stepped_down,
         "the incumbent stepped down to a learner after handing off"
     );
     assert_eq!(
