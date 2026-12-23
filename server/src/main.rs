@@ -29523,11 +29523,9 @@ impl ServerImpl {
         // admission never accepts a peer the outbound transport rejects.
         // #3927: likewise the subscription process id envelope bit, latched by
         // the transport for every entry it replicates with the bit set.
-        // #4222: likewise the ad-hoc container output mappings bit, latched
-        // by the transport for every entry it replicates with the bit set.
         // Every transport-latched capability without an engine-state
         // predicate belongs in this list.
-        for latched in [EP, SPIE, ACO] {
+        for latched in [EP, SPIE] {
             if self.peers.requires_feature(latched) {
                 required.push(latched);
             }
