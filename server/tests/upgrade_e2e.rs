@@ -848,10 +848,27 @@ fn classify_rollback(exited_ok: Option<bool>, log: &str) -> RollbackRefusal {
     // whose installed snapshot the old binary cannot even decode (#4103: a
     // member that caught up by snapshot install) is refused before that check,
     // with the decode error.
-    let version_refused = (0..PARTITIONS)
-        .all(|p| log.contains(&format!("failed to host partition {p}: ")))
-        && log.contains("replicated entry carries committed cluster version")
-        && log.contains("downgrading is not supported");
+    // Each partition's hosting failures must ALL be one of the two known
+    // refusals; a missing-file or permission error (RELEASE.md §1e2 excludes
+    // those) on any partition is not downgrade protection.
+    let reasons: Vec<Vec<&str>> = (0..PARTITIONS)
+        .map(|p| {
+            let prefix = format!("failed to host partition {p}: ");
+            log.lines()
+                .filter_map(|l| l.split_once(prefix.as_str()).map(|(_, r)| r))
+                .collect()
+        })
+        .collect();
+    let unrelated = reasons
+        .iter()
+        .flatten()
+        .any(|r| !is_version_refusal(r) && !is_snapshot_decode_refusal(r));
+    let version_refused = !unrelated
+        && reasons.iter().all(|r| !r.is_empty())
+        && reasons.iter().flatten().any(|r| is_version_refusal(r));
+    if unrelated {
+        return RollbackRefusal::Wrong("failed to host a partition for an unrelated reason");
+    }
     match exited_ok {
         Some(true) => RollbackRefusal::Wrong("exited successfully"),
         Some(false) if fail_closed || version_refused => RollbackRefusal::Refused,
@@ -859,6 +876,27 @@ fn classify_rollback(exited_ok: Option<bool>, log: &str) -> RollbackRefusal {
         None if version_refused => RollbackRefusal::Refused,
         None => RollbackRefusal::Pending,
     }
+}
+
+/// The committed-cluster-version refusal (#2404).
+fn is_version_refusal(reason: &str) -> bool {
+    reason.contains("replicated entry carries committed cluster version")
+        && reason.contains("downgrading is not supported")
+}
+
+/// A serde decode error of a snapshot the old binary cannot read (#4103), as
+/// opposed to an I/O error (missing file, permission denied).
+fn is_snapshot_decode_refusal(reason: &str) -> bool {
+    [
+        "missing field `",
+        "unknown field `",
+        "unknown variant `",
+        "invalid type: ",
+    ]
+    .iter()
+    .any(|k| reason.starts_with(k))
+        && reason.contains(" at line ")
+        && reason.contains(" column ")
 }
 
 /// Wait (bounded) for the old binary on member `id` to refuse `what`, then
@@ -922,12 +960,31 @@ fn rollback_classifier_accepts_a_running_binary_that_refused_every_partition() {
     );
     // A decode failure alone, with no version refusal anywhere, is not enough.
     let decode_only: String = (0..PARTITIONS)
-        .map(|p| format!("ERROR raft: failed to host partition {p}: missing field `x`\n"))
+        .map(|p| {
+            format!(
+                "ERROR raft: failed to host partition {p}: missing field `x` at line 1 column 2\n"
+            )
+        })
         .collect();
     assert_eq!(
         classify_rollback(None, &decode_only),
         RollbackRefusal::Pending
     );
+    // A version refusal plus unrelated hosting errors (missing file,
+    // permission denied) on the other partitions is NOT a refusal.
+    for unrelated in [
+        "No such file or directory (os error 2)",
+        "Permission denied (os error 13)",
+    ] {
+        let mixed = format!("ERROR raft: failed to host partition 0: {unrelated}\n")
+            + &(1..PARTITIONS).map(refuse).collect::<String>();
+        for exited in [None, Some(false)] {
+            assert!(
+                matches!(classify_rollback(exited, &mixed), RollbackRefusal::Wrong(_)),
+                "{unrelated} ({exited:?}) must not count as a refusal"
+            );
+        }
+    }
     // Fail-closed replay exit.
     let replay = "cannot replay journal record; fail-closed\n";
     assert_eq!(
@@ -2946,18 +3003,42 @@ fn journal_owner(c: &Cluster, p: u64) -> usize {
 /// On partition `p`, every member's Raft log carries the same, non-empty set
 /// of entries marked `signal_output_staging` (version 21).
 fn assert_marked_entries_agree(c: &Cluster, p: u64) {
+    // Compare only through a common applied cutoff: a marked tail entry may
+    // still be replicating to one member while the prefix already agrees.
+    // Wait until that cutoff covers every marked entry any member holds, so
+    // the comparison cannot pass vacuously on a lagging floor.
+    let mut floor = -1i128;
+    wait_for(
+        &format!("partition {p}: every member to apply the marked entries"),
+        Duration::from_secs(120),
+        || {
+            let Some(f) = committed_floor(c).map(|f| f[p as usize]) else {
+                return false;
+            };
+            let newest = c
+                .members
+                .iter()
+                .flat_map(|m| raft_items(&m.data, p))
+                .filter(|i| i.payload.contains(STAGING_MARK))
+                .map(|i| i128::from(i.index))
+                .max();
+            floor = f;
+            newest.is_some_and(|n| n <= f)
+        },
+        c,
+    );
     let marked: Vec<Vec<u64>> = c
         .members
         .iter()
         .map(|m| {
             raft_items(&m.data, p)
                 .into_iter()
-                .filter(|i| i.payload.contains(STAGING_MARK))
+                .filter(|i| i128::from(i.index) <= floor && i.payload.contains(STAGING_MARK))
                 .map(|i| i.index)
                 .collect()
         })
         .collect();
-    eprintln!("[upgrade] partition {p}: marked entries per member {marked:?}");
+    eprintln!("[upgrade] partition {p}: marked entries through {floor} per member {marked:?}");
     assert!(
         !marked[0].is_empty() && marked.windows(2).all(|w| w[0] == w[1]),
         "partition {p}: members disagree on (or lack) the marked staged-output entries: {marked:?}"
