@@ -637,7 +637,7 @@ impl ServerImpl {
         .await
         {
             Ok(part) => {
-                self.raft_registry().insert(Arc::new(part));
+                self.install_recovered_receiver(p, Arc::new(part), adopted.epoch, adopted.leader);
                 tracing::warn!(
                     "node {me} hosts partition {p} as a receiver of node {}'s lineage (epoch \
                      {}) it adopted before the restart; it does not resume its old voting \

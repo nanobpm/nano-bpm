@@ -130,8 +130,10 @@ pub(crate) fn record_adoption(
         leader,
     };
     match record.partitions.iter_mut().find(|e| e.partition == p) {
-        // An exact duplicate is already durable.
-        Some(e) if *e == entry => return Ok(()),
+        // An exact duplicate is readable, but not necessarily durable: a prior
+        // attempt may have renamed the record and then failed its directory
+        // fsync (#4246 review). Fall through and repeat the barriers.
+        Some(e) if *e == entry => {}
         // Never regress (#4246 review): a stale or tie-losing announcement
         // (e.g. one that beat boot recovery to an empty in-memory register)
         // must not replace a newer durable adoption.
@@ -309,6 +311,25 @@ mod tests {
         let r = read_record(root.path()).expect("read").expect("record");
         assert_eq!(r.of(0).map(|e| (e.epoch, e.leader)), Some((9, 3)));
         record_adoption(root.path(), 0, 0, 9, 2).expect("tie-winning");
+    }
+
+    /// #4246 review: a readable duplicate may not be durable (a prior attempt
+    /// renamed the record, then failed its directory fsync), so a retry must
+    /// repeat the write barriers rather than return early.
+    #[cfg(unix)]
+    #[test]
+    fn a_duplicate_adoption_repeats_the_durability_barriers() {
+        use std::os::unix::fs::MetadataExt;
+        let root = tempfile::tempdir().expect("tempdir");
+        record_adoption(root.path(), 0, 0, 9, 3).expect("record");
+        let before = std::fs::metadata(record_path(root.path()))
+            .expect("record")
+            .ino();
+        record_adoption(root.path(), 0, 0, 9, 3).expect("duplicate");
+        let after = std::fs::metadata(record_path(root.path()))
+            .expect("record")
+            .ino();
+        assert_ne!(before, after, "the duplicate re-ran the atomic write");
     }
 
     #[test]

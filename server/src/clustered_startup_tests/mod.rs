@@ -29515,6 +29515,17 @@ fn recovery_resuming_a_durable_log_keeps_the_adoption_mark() {
     assert_eq!(recovery_install_adoption_token(true, 0), 0);
 }
 
+/// #3704 review: a stale announcement that beat boot recovery leaves an
+/// adoption mark; installing the recovered receiver clears it when the
+/// register names the recovered lineage, but never a newer adoption's mark.
+#[test]
+fn recovered_receiver_clears_only_a_mark_its_lineage_satisfies() {
+    assert!(recovered_receiver_clears_mark(Some((9, 3)), 9, 3));
+    assert!(!recovered_receiver_clears_mark(Some((10, 2)), 9, 3));
+    assert!(!recovered_receiver_clears_mark(Some((9, 2)), 9, 3));
+    assert!(!recovered_receiver_clears_mark(None, 9, 3));
+}
+
 /// #3479 review: a peer's promotion adopted while this owner still LEADS its
 /// old group must fail the local-leader fence too: `ensure_linearizable` only
 /// proves the obsolete log. Without the adoption check this returns Ok.
