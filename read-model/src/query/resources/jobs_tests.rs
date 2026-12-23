@@ -35,7 +35,9 @@ fn seed(c: &Connection) -> rusqlite::Result<()> {
         c.execute(
             "INSERT INTO jobs (key, instance_key, element_instance_key, element_id, \
              job_type, state, retries, process_definition_id, process_definition_key, \
-             created_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 3, ?7, ?8, ?9)",
+             created_at_ms, last_update_ms, end_ms, deadline_ms, error_code, \
+             error_message, has_failed_with_retries_left) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 3, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             rusqlite::params![
                 key,
                 (next() % 5) as i64 + 100,
@@ -52,6 +54,13 @@ fn seed(c: &Connection) -> rusqlite::Result<()> {
                 // Negative timestamps (a corrupt row) read clamped to 0: the SQL
                 // order must agree with that clamp, ties included.
                 (next() % 4) as i64 * 1000 - 1000,
+                // Nullable timestamps: absent, negative (read clamped), set.
+                [None, Some(-3), Some(0), Some(1000), Some(4)][next() % 5],
+                [None, Some(-3), Some(0), Some(1000), Some(4)][next() % 5],
+                [None, Some(0), Some(1000), Some(4)][next() % 4],
+                [None, Some("a"), Some("B"), Some(""), Some("a*b")][next() % 5],
+                [None, Some("ab"), Some("ä"), Some("a\0b")][next() % 4],
+                (next() % 2) as i64,
             ],
         )?;
     }
@@ -70,12 +79,24 @@ fn value_of(j: &JobRow, field: &str) -> Value {
         "processDefinitionId" => t(&j.process_definition_id),
         "state" => Value::Int(state_code(j.state)),
         "creationTime" => Value::Int(j.created_at_ms as i64),
+        "lastUpdateTime" => j
+            .last_update_ms
+            .map_or(Value::Null, |v| Value::Int(v as i64)),
+        "endTime" => j.end_ms.map_or(Value::Null, |v| Value::Int(v as i64)),
+        "deadline" => j.deadline_ms.map_or(Value::Null, |v| Value::Int(v as i64)),
+        "errorCode" => j.error_code.as_deref().map_or(Value::Null, t),
+        "errorMessage" => j.error_message.as_deref().map_or(Value::Null, t),
+        "hasFailedWithRetriesLeft" => Value::Int(i64::from(j.has_failed_with_retries_left)),
         other => panic!("undeclared field {other}"),
     }
 }
 
 fn samples(field: &FieldDecl) -> Vec<Value> {
     let t = |s: &str| Value::Text(s.to_owned());
+    if field.name == "hasFailedWithRetriesLeft" {
+        // `1` first: the `=` sample is the partial-index (guarded) value.
+        return vec![Value::Int(1), Value::Int(0)];
+    }
     match field.ty {
         ColumnType::Text => vec![t("a"), t("B"), t(""), t("07"), t("7")],
         ColumnType::Key => vec![
@@ -139,6 +160,7 @@ fn every_declared_operator_and_sort_matches_the_reference() {
                 let vals = samples(f);
                 for &op in f.ops {
                     let values = match op {
+                        Op::IsNull | Op::IsNotNull => Vec::new(),
                         Op::In | Op::NotIn => vals.clone(),
                         _ => vals[..1].to_vec(),
                     };
@@ -175,6 +197,9 @@ fn every_declared_filter_uses_an_index() {
             seed(c)?;
             for f in JOBS.fields.iter().filter(|f| !f.ops.is_empty()) {
                 for op in [Op::Eq, Op::In] {
+                    if !f.ops.contains(&op) {
+                        continue;
+                    }
                     let v = samples(f);
                     let spec = QuerySpec {
                         predicates: vec![Predicate {
@@ -414,6 +439,16 @@ fn partial_indexes_match_a_guard() {
     let column = JOBS.field(OPEN_GUARD.field).unwrap().column;
     assert_eq!(OPEN_WHERE, OPEN_GUARD.sql(column));
     assert_eq!(CLOSED_WHERE, CLOSED_GUARD.sql(column));
+    let retries = JOBS.field(RETRIES_LEFT_GUARD.field).unwrap().column;
+    assert_eq!(RETRIES_LEFT_WHERE, RETRIES_LEFT_GUARD.sql(retries));
+    // A nullable text field's partial index holds its non-NULL rows: every
+    // value comparison implies `IS NOT NULL`, so SQLite proves it unaided.
+    let not_null: Vec<String> = JOBS
+        .fields
+        .iter()
+        .filter(|f| f.ops.contains(&Op::IsNull) && f.ty == ColumnType::Text)
+        .map(|f| format!("{} IS NOT NULL", f.column))
+        .collect();
     let partial: Vec<_> = INDEXES
         .iter()
         .filter(|i| i.where_clause.is_some())
@@ -421,7 +456,8 @@ fn partial_indexes_match_a_guard() {
     assert!(!partial.is_empty());
     for i in partial {
         assert!(
-            matches!(i.where_clause, Some(w) if w == OPEN_WHERE || w == CLOSED_WHERE),
+            matches!(i.where_clause, Some(w) if w == OPEN_WHERE || w == CLOSED_WHERE
+                || w == RETRIES_LEFT_WHERE || not_null.iter().any(|n| n == w)),
             "{}",
             i.name
         );
@@ -778,4 +814,204 @@ fn reopening_an_older_store_adds_the_job_seek_indexes() {
         .unwrap();
     drop(store);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// An existing store opened by a build without the #3983 residual-filter
+/// indexes gains them on reopen, and the reopened store serves each pushed
+/// filter from its index.
+#[test]
+fn reopening_an_older_store_adds_the_residual_filter_indexes() {
+    let new = [
+        "qx_jobs_last_update",
+        "qx_jobs_end",
+        "qx_jobs_deadline",
+        "qx_jobs_error_code",
+        "qx_jobs_error_message",
+        "qx_jobs_retries_left",
+    ];
+    for n in new {
+        assert!(INDEXES.iter().any(|i| i.name == n), "{n} is declared");
+    }
+    let (store, dir) = super::super::tests::reopen_without_indexes("3983", &new);
+    store
+        .with_read_conn(|c| {
+            for (field, value, index) in [
+                ("lastUpdateTime", Value::Int(4), "qx_jobs_last_update"),
+                ("endTime", Value::Int(4), "qx_jobs_end"),
+                ("deadline", Value::Int(4), "qx_jobs_deadline"),
+                ("errorCode", Value::Text("E".into()), "qx_jobs_error_code"),
+                (
+                    "errorMessage",
+                    Value::Text("m".into()),
+                    "qx_jobs_error_message",
+                ),
+                (
+                    "hasFailedWithRetriesLeft",
+                    Value::Int(1),
+                    "qx_jobs_retries_left",
+                ),
+            ] {
+                let spec = QuerySpec {
+                    predicates: vec![Predicate::new(field, Op::Eq, vec![value])],
+                    limit: 10,
+                    ..Default::default()
+                };
+                let plan = explain_spec(c, &JOBS, &spec)?;
+                assert!(plan_uses_index(&plan, index), "{field}: {plan:?}");
+            }
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A time-range or `$like`-prefix filter reads only the rows in its range:
+/// its VM cost does not grow with the jobs outside it (#3983).
+#[test]
+fn pushed_range_filters_do_not_scale_with_history() {
+    let steps = |history: i64| {
+        let store = ReadStore::open(None).unwrap();
+        store
+            .with_read_conn(|c| {
+                for i in 0..history + 5 {
+                    // Five recent jobs; the history is old and error-free.
+                    let recent = i >= history;
+                    c.execute(
+                        "INSERT INTO jobs (key, instance_key, element_instance_key, element_id, \
+                         job_type, state, retries, process_definition_id, \
+                         process_definition_key, created_at_ms, last_update_ms, end_ms, \
+                         deadline_ms, error_code, has_failed_with_retries_left) \
+                         VALUES (?1, 1, 1, 'e', 't', 4, 0, 'p', '1', ?2, ?2, ?2, ?2, ?3, ?4)",
+                        rusqlite::params![
+                            i + 1,
+                            if recent { 1_000_000 + i } else { 1 + i },
+                            recent.then_some("E-recent"),
+                            i64::from(recent),
+                        ],
+                    )?;
+                }
+                let mut out = Vec::new();
+                for p in [
+                    Predicate::new("creationTime", Op::Gte, vec![Value::Int(1_000_000)]),
+                    Predicate::new("lastUpdateTime", Op::Gte, vec![Value::Int(1_000_000)]),
+                    Predicate::new("endTime", Op::Gt, vec![Value::Int(999_999)]),
+                    Predicate::new("deadline", Op::Gte, vec![Value::Int(1_000_000)]),
+                    Predicate::new("errorCode", Op::Gte, vec![Value::Text("E-".into())]),
+                    Predicate::new("hasFailedWithRetriesLeft", Op::Eq, vec![Value::Int(1)]),
+                ] {
+                    let spec = QuerySpec {
+                        predicates: vec![p],
+                        limit: 50,
+                        ..Default::default()
+                    };
+                    out.push(vm_steps(c, &spec));
+                }
+                Ok(out)
+            })
+            .unwrap()
+    };
+    let small = steps(100);
+    let large = steps(5_000);
+    assert_eq!(
+        small, large,
+        "steps grow with the history outside the range"
+    );
+}
+
+/// A broad time range (matching nearly every row) combined with a selective
+/// equality filter must not be planned through the range index: the range's
+/// selectivity hint must not override the equality index (#3983). Its VM
+/// cost stays bounded by the equality filter's few rows, not the history.
+#[test]
+fn broad_range_with_selective_equality_does_not_scale_with_history() {
+    let steps = |history: i64| {
+        let store = ReadStore::open(None).unwrap();
+        store
+            .with_read_conn(|c| {
+                for i in 0..history + 5 {
+                    // Five jobs of instance 7 / type `rare`; the rest are
+                    // other instances, all inside the broad range.
+                    let target = i >= history;
+                    c.execute(
+                        "INSERT INTO jobs (key, instance_key, element_instance_key, element_id, \
+                         job_type, state, retries, process_definition_id, \
+                         process_definition_key, created_at_ms, last_update_ms, end_ms, \
+                         deadline_ms) \
+                         VALUES (?1, ?2, 1, 'e', ?3, 4, 0, 'p', '1', ?4, ?4, ?4, ?4)",
+                        rusqlite::params![
+                            i + 1,
+                            if target { 7 } else { 100 + i },
+                            if target { "rare" } else { "common" },
+                            1_000 + i,
+                        ],
+                    )?;
+                }
+                let mut out = Vec::new();
+                for (field, value) in [
+                    ("processInstanceKey", Value::Int(7)),
+                    ("type", Value::Text("rare".into())),
+                ] {
+                    for range in ["creationTime", "lastUpdateTime", "endTime", "deadline"] {
+                        let spec = QuerySpec {
+                            predicates: vec![
+                                Predicate::new(range, Op::Gte, vec![Value::Int(0)]),
+                                Predicate::new(field, Op::Eq, vec![value.clone()]),
+                            ],
+                            limit: 50,
+                            ..Default::default()
+                        };
+                        out.push(vm_steps(c, &spec));
+                    }
+                }
+                Ok(out)
+            })
+            .unwrap()
+    };
+    let small = steps(100);
+    let large = steps(5_000);
+    assert_eq!(
+        small, large,
+        "a broad range overrides the selective equality index"
+    );
+}
+
+/// A presence floor (`$exists: true`, spelled `> 0` by the gateway) matches
+/// nearly every row, so with the default key order it must keep the
+/// key-ordered scan that stops at `LIMIT` instead of sorting the whole
+/// matching history through a time index (#3983).
+#[test]
+fn presence_floor_alone_does_not_scale_with_history() {
+    let steps = |history: i64| {
+        let store = ReadStore::open(None).unwrap();
+        store
+            .with_read_conn(|c| {
+                for i in 0..history {
+                    c.execute(
+                        "INSERT INTO jobs (key, instance_key, element_instance_key, element_id, \
+                         job_type, state, retries, process_definition_id, \
+                         process_definition_key, created_at_ms, last_update_ms, end_ms, \
+                         deadline_ms) \
+                         VALUES (?1, 1, 1, 'e', 't', 4, 0, 'p', '1', ?2, ?2, ?2, ?2)",
+                        rusqlite::params![i + 1, 1_000 + i],
+                    )?;
+                }
+                let mut out = Vec::new();
+                for range in ["creationTime", "lastUpdateTime", "endTime", "deadline"] {
+                    for (op, v) in [(Op::Gt, 0), (Op::Gte, 0)] {
+                        let spec = QuerySpec {
+                            predicates: vec![Predicate::new(range, op, vec![Value::Int(v)])],
+                            limit: 50,
+                            ..Default::default()
+                        };
+                        out.push(vm_steps(c, &spec));
+                    }
+                }
+                Ok(out)
+            })
+            .unwrap()
+    };
+    let small = steps(200);
+    let large = steps(5_000);
+    assert_eq!(small, large, "a presence floor sorts the whole history");
 }

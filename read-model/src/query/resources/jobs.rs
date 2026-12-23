@@ -21,6 +21,9 @@ use crate::query::{
 /// Operators on an engine-key or exact-text field.
 const EXACT: &[Op] = &[Op::Eq, Op::Neq, Op::In, Op::NotIn];
 
+/// [`EXACT`] plus the range a `$like` literal prefix narrows to (#3983).
+const EXACT_PREFIX: &[Op] = &[Op::Eq, Op::Neq, Op::In, Op::NotIn, Op::Gte, Op::Lt];
+
 /// The `jobs` table as a searchable resource. Field names are the REST
 /// filter / sort field names.
 pub const JOBS: ResourceDecl = ResourceDecl {
@@ -60,14 +63,14 @@ pub const JOBS: ResourceDecl = ResourceDecl {
             name: "type",
             column: "job_type",
             ty: ColumnType::Text,
-            ops: EXACT,
+            ops: EXACT_PREFIX,
             sortable: true,
         },
         FieldDecl {
             name: "elementId",
             column: "element_id",
             ty: ColumnType::Text,
-            ops: EXACT,
+            ops: EXACT_PREFIX,
             sortable: true,
         },
         FieldDecl {
@@ -86,20 +89,112 @@ pub const JOBS: ResourceDecl = ResourceDecl {
             ops: EXACT,
             sortable: false,
         },
-        // Sort only: the REST filter treats `0` as "absent", which a column
-        // comparison cannot express, so the matcher decides it.
+        // The REST filter treats `0` as "absent": the gateway adds a
+        // `> 0` term to every value operator and spells `$exists` as
+        // `= 0` / `> 0` (#3983), so no null test is declared here (and
+        // `IsNotNull` stays residual: the gateway's forced-residual marker).
         FieldDecl {
             name: "creationTime",
             // Clamped as `map_job` reads it, so the SQL order, the index and
             // a cursor's position (taken from the mapped row) all agree.
             column: CREATED_AT_SORT,
             ty: ColumnType::Integer,
-            ops: &[],
+            ops: RANGE,
             sortable: true,
         },
+        // Nullable timestamps (#3983), clamped as `map_job` reads them
+        // (`MAX(NULL, 0)` is NULL, so absent stays absent). Filter only:
+        // a sort key must be NOT NULL.
+        FieldDecl {
+            name: "lastUpdateTime",
+            column: "MAX(last_update_ms, 0)",
+            ty: ColumnType::Integer,
+            ops: NULLABLE_RANGE,
+            sortable: false,
+        },
+        FieldDecl {
+            name: "endTime",
+            column: "MAX(end_ms, 0)",
+            ty: ColumnType::Integer,
+            ops: NULLABLE_RANGE,
+            sortable: false,
+        },
+        // `map_job` reads `deadline_ms` unclamped.
+        FieldDecl {
+            name: "deadline",
+            column: "deadline_ms",
+            ty: ColumnType::Integer,
+            ops: NULLABLE_RANGE,
+            sortable: false,
+        },
+        // Nullable texts (#3983). `Gte`/`Lt` carry a `$like` literal
+        // prefix as a range (the matcher still decides the pattern).
+        FieldDecl {
+            name: "errorCode",
+            column: "error_code",
+            ty: ColumnType::Text,
+            ops: NULLABLE_TEXT,
+            sortable: false,
+        },
+        FieldDecl {
+            name: "errorMessage",
+            column: "error_message",
+            ty: ColumnType::Text,
+            ops: NULLABLE_TEXT,
+            sortable: false,
+        },
+        // Stored 0/1. `= 1` emits [`RETRIES_LEFT_GUARD`], so it reads the
+        // partial index of the (few) jobs that failed with retries left.
+        FieldDecl {
+            name: "hasFailedWithRetriesLeft",
+            column: "has_failed_with_retries_left",
+            ty: ColumnType::Integer,
+            ops: &[Op::Eq],
+            sortable: false,
+        },
     ],
-    guards: &[OPEN_GUARD, CLOSED_GUARD],
+    guards: &[OPEN_GUARD, CLOSED_GUARD, RETRIES_LEFT_GUARD],
 };
+
+/// Operators on a NOT NULL time field.
+const RANGE: &[Op] = &[Op::Eq, Op::Neq, Op::Gt, Op::Gte, Op::Lt, Op::Lte, Op::In];
+
+/// Operators on a nullable time field.
+const NULLABLE_RANGE: &[Op] = &[
+    Op::Eq,
+    Op::Neq,
+    Op::Gt,
+    Op::Gte,
+    Op::Lt,
+    Op::Lte,
+    Op::In,
+    Op::IsNull,
+    Op::IsNotNull,
+];
+
+/// Operators on a nullable text field (`Gte`/`Lt`: a `$like` prefix range).
+const NULLABLE_TEXT: &[Op] = &[
+    Op::Eq,
+    Op::Neq,
+    Op::In,
+    Op::NotIn,
+    Op::Gte,
+    Op::Lt,
+    Op::IsNull,
+    Op::IsNotNull,
+];
+
+/// `hasFailedWithRetriesLeft = true` also emits the literal
+/// `has_failed_with_retries_left IN (1)`, so it reads
+/// [`RETRIES_LEFT_WHERE`]'s partial index (#3983).
+pub const RETRIES_LEFT_GUARD: LiteralGuard = LiteralGuard {
+    field: "hasFailedWithRetriesLeft",
+    values: &[1],
+};
+
+/// The retries-left partial-index predicate: exactly
+/// `RETRIES_LEFT_GUARD.sql(..)` (pinned by `partial_indexes_match_a_guard`).
+pub const RETRIES_LEFT_WHERE: &str = "has_failed_with_retries_left IN (1)";
 
 /// Stored codes of the open job states (REST `CREATED`, which covers
 /// created and activated jobs).
@@ -253,6 +348,45 @@ pub const INDEXES: &[IndexDecl] = &[
         columns: &[CREATED_AT_SORT, "(key < 0)", "key"],
         where_clause: None,
     },
+    // Residual job filters pushed into SQL (#3983). The nullable texts are
+    // partial (`IS NOT NULL`, implied by every value comparison), so they
+    // cost nothing for the jobs that never failed.
+    IndexDecl {
+        name: "qx_jobs_last_update",
+        table: "jobs",
+        columns: &["MAX(last_update_ms, 0)", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_jobs_end",
+        table: "jobs",
+        columns: &["MAX(end_ms, 0)", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_jobs_deadline",
+        table: "jobs",
+        columns: &["deadline_ms", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_jobs_error_code",
+        table: "jobs",
+        columns: &["error_code", "(key < 0)", "key"],
+        where_clause: Some("error_code IS NOT NULL"),
+    },
+    IndexDecl {
+        name: "qx_jobs_error_message",
+        table: "jobs",
+        columns: &["error_message", "(key < 0)", "key"],
+        where_clause: Some("error_message IS NOT NULL"),
+    },
+    IndexDecl {
+        name: "qx_jobs_retries_left",
+        table: "jobs",
+        columns: &["(key < 0)", "key"],
+        where_clause: Some(RETRIES_LEFT_WHERE),
+    },
     IndexDecl {
         name: "qx_jobs_instance_order",
         table: "jobs",
@@ -369,9 +503,13 @@ pub const ADMITTED: &[(&str, &[crate::query::testing::QueryShape])] = &[];
 
 /// This family's entries of the plan-guard ratchet (#3887); see
 /// [`Family::unbounded_ratchet`](super::Family::unbounded_ratchet).
+///
+/// #3983 raised it from 81 to 168: the error, time and retries-left fields
+/// it pushed into SQL add `$eq` shapes that walk a sort index and filter
+/// (each was a full residual scan before, so none is a regression).
 pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[(
     "jobs",
-    81,
+    168,
     "https://github.com/nanobpm/nano-bpm/issues/3994",
 )];
 
