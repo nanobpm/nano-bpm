@@ -254,6 +254,19 @@ pub const INDEXES: &[IndexDecl] = &[
     },
 ];
 
+/// This family's resources with an explicitly declared admitted filter ×
+/// sort shape list (#3887); see [`Family::admitted`](super::Family::admitted).
+pub const ADMITTED: &[(&str, &[crate::query::testing::QueryShape])] =
+    &[("agent_instances", ADMITTED_SHAPES)];
+
+/// This family's entries of the plan-guard ratchet (#3887); see
+/// [`Family::unbounded_ratchet`](super::Family::unbounded_ratchet).
+pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[(
+    "agent_instances",
+    16,
+    "https://github.com/nanobpm/nano-bpm/issues/3993",
+)];
+
 #[cfg(test)]
 mod tests {
     //! Agent-instance declarations against the real `agent_instances` schema:
@@ -263,7 +276,7 @@ mod tests {
 
     use rusqlite::Connection;
 
-    use super::AGENT_INSTANCES;
+    use super::{AGENT_INSTANCES, INDEXES};
     use crate::ReadStore;
     use crate::query::testing::{differential_walk, explain_spec, plan_scans, spec_matches};
     use crate::query::{Op, Predicate, QuerySpec, Sort, Value};
@@ -497,5 +510,28 @@ mod tests {
                 "{spec:?} reads no declared index: {plan:?}"
             );
         }
+    }
+
+    /// An existing store opened by a build without the #3887 agent-instance
+    /// indexes gains them on reopen (indexes apply at every open; no schema
+    /// version bump).
+    #[test]
+    fn reopening_an_older_store_adds_the_admitted_shape_indexes() {
+        let new: Vec<&str> = INDEXES
+            .iter()
+            .map(|i| i.name)
+            .filter(|n| {
+                n.starts_with("qx_agent_instances_")
+                    && (n.ends_with("_desc") || n.ends_with("_created") || n.ends_with("_updated"))
+                    && !matches!(
+                        *n,
+                        "qx_agent_instances_created" | "qx_agent_instances_updated"
+                    )
+            })
+            .collect();
+        assert_eq!(new.len(), 14, "{new:?}");
+        let (store, dir) = super::super::tests::reopen_without_indexes("3887", &new);
+        drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
