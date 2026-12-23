@@ -354,6 +354,106 @@ fn open_subscription_keys(
     Ok(out)
 }
 
+/// Every Zeebe `MessageSubscriptionFilter` field: the reference matcher both
+/// `searchMessageSubscriptions` read paths (and the statistics route) apply.
+///
+/// `toolName` is projected for START_EVENT rows (the start event's
+/// `io.camunda.tool:name` zeebe:property, #1499) and absent elsewhere, so an
+/// equality/`$like` filter matches only tool-marked start subscriptions while
+/// `$exists: false` matches every row without a tool name. Fields Nano does
+/// not yet project (`processDefinitionName`, `inboundConnectorType`) are
+/// matched against an absent value, so an equality/`$like` filter on them
+/// correctly yields no rows (rather than being silently ignored) while
+/// `$exists: false` still matches.
+fn msg_sub_matches(filter: Option<&models::MessageSubscriptionFilter>, e: &MsgSubEntry) -> bool {
+    let Some(f) = filter else {
+        return true;
+    };
+    let type_str = msg_sub_type_str(e);
+    query::match_message_subscription_key(
+        &f.message_subscription_key,
+        &e.subscription_key.to_string(),
+    ) && query::match_process_definition_key(
+        &f.process_definition_key,
+        e.process_definition_key.as_deref().unwrap_or(""),
+    ) && query::match_string(&f.process_definition_id, &e.process_definition_id)
+        && query::match_process_instance_key_opt(
+            &f.process_instance_key,
+            e.process_instance_key.map(|k| k.to_string()).as_deref(),
+        )
+        && query::match_string(&f.element_id, &e.element_id)
+        && query::match_element_instance_key_opt(
+            &f.element_instance_key,
+            e.element_instance_key.map(|k| k.to_string()).as_deref(),
+        )
+        && query::match_string(&f.message_name, &e.message_name)
+        && query::match_string_opt(&f.correlation_key, e.correlation_key.as_deref())
+        && query::match_message_subscription_state(
+            &f.message_subscription_state,
+            &e.state.to_string(),
+        )
+        && query::match_message_subscription_type(&f.message_subscription_type, &type_str)
+        && query::match_string(&f.tenant_id, "<default>")
+        && query::match_integer(
+            &f.process_definition_version,
+            e.process_definition_version.map(i64::from),
+        )
+        && query::match_date_time_ms(&f.last_updated_date, Some(e.last_updated_ms as i64))
+        && query::match_string_opt(&f.process_definition_name, None)
+        && query::match_string_opt(&f.tool_name, e.tool_name.as_deref())
+        && query::match_string_opt(&f.inbound_connector_type, None)
+        && query::match_string_opt(&f.business_id, e.business_id.as_deref())
+}
+
+/// Which sources a `MessageSubscriptionFilter` can draw rows from. A type or
+/// state filter that excludes a source skips its reads entirely, so an
+/// over-budget source the filter can never return cannot fail the search
+/// (the same matchers [`msg_sub_matches`] applies, so skipping is exact).
+struct SourceWants {
+    /// The state filter admits `CREATED` (open and start rows are all
+    /// `CREATED`; when it does not, the settled history checks open
+    /// membership by key instead, #3883).
+    created: bool,
+    /// Open instance-scoped (`PROCESS_EVENT`, `CREATED`) rows.
+    open: bool,
+    /// The settled history (`PROCESS_EVENT`, `CORRELATED`), only when the
+    /// caller includes it.
+    settled: bool,
+    /// Definition-scoped `START_EVENT` rows.
+    start: bool,
+}
+
+impl SourceWants {
+    fn of(
+        filter: Option<&models::MessageSubscriptionFilter>,
+        history: SubscriptionHistory,
+    ) -> Self {
+        let wants_type = |t: models::MessageSubscriptionTypeEnum| {
+            filter.is_none_or(|f| {
+                query::match_message_subscription_type(&f.message_subscription_type, &t.to_string())
+            })
+        };
+        let wants_state = |s: models::MessageSubscriptionStateEnum| {
+            filter.is_none_or(|f| {
+                query::match_message_subscription_state(
+                    &f.message_subscription_state,
+                    &s.to_string(),
+                )
+            })
+        };
+        let created = wants_state(models::MessageSubscriptionStateEnum::Created);
+        let process_events = wants_type(models::MessageSubscriptionTypeEnum::ProcessEvent);
+        Self {
+            created,
+            open: process_events && created,
+            settled: history == SubscriptionHistory::Include
+                && process_events
+                && wants_state(models::MessageSubscriptionStateEnum::Correlated),
+            start: created && wants_type(models::MessageSubscriptionTypeEnum::StartEvent),
+        }
+    }
+}
+
 /// How [`ServerImpl::settled_history`] decides that a subscription is still
 /// open (and so not `CORRELATED`).
 enum OpenMembership<'a> {
@@ -412,31 +512,8 @@ impl ServerImpl {
         history: SubscriptionHistory,
         budget: usize,
     ) -> Result<Vec<MsgSubEntry>, NarrowFilter> {
-        // A type filter that excludes a source skips its reads entirely, so
-        // an over-budget source the filter can never return cannot fail the
-        // search (the same matcher the row filter below applies).
-        let wants_type = |t: models::MessageSubscriptionTypeEnum| {
-            filter.is_none_or(|f| {
-                query::match_message_subscription_type(&f.message_subscription_type, &t.to_string())
-            })
-        };
-        let wants_state = |s: models::MessageSubscriptionStateEnum| {
-            filter.is_none_or(|f| {
-                query::match_message_subscription_state(
-                    &f.message_subscription_state,
-                    &s.to_string(),
-                )
-            })
-        };
-        // Open and start rows are all `CREATED`: a state filter excluding it
-        // skips both reads (the same matcher the row filter below applies,
-        // so skipping is exact), and the settled history checks open
-        // membership by key instead (#3883).
-        let wants_created = wants_state(models::MessageSubscriptionStateEnum::Created);
-        let wants_process_events = wants_type(models::MessageSubscriptionTypeEnum::ProcessEvent);
-        let wants_start_events =
-            wants_created && wants_type(models::MessageSubscriptionTypeEnum::StartEvent);
-        let pinned = if wants_process_events && wants_created {
+        let wants = SourceWants::of(filter, history);
+        let pinned = if wants.open {
             pushed.predicates("messageSubscriptionKey", false)
         } else {
             None
@@ -455,55 +532,77 @@ impl ServerImpl {
                 subs
             }
         };
-        // START_EVENT rows (#1499): a budgeted read-connection read per
-        // shard with the `messageName` filter pushed into SQL (#3883).
-        let start_subs = if wants_start_events {
-            let mut start = Vec::new();
-            for (_, shard) in self.store.shards() {
-                start.extend(
-                    shard
-                        .with_read_conn(|c| {
-                            layer::message_start_subscriptions(
-                                c,
-                                pushed.message_name.as_deref(),
-                                budget,
-                            )
-                        })
-                        .map_err(narrow)?,
-                );
-            }
-            start
+        let start_subs = if wants.start {
+            self.start_subscription_rows(&pushed, budget)?
         } else {
             Vec::new()
         };
 
-        // Resolve process-definition attributes by joining to the owning instance
-        // (PROCESS_EVENT rows, looked up by key) or directly to the deployed
-        // definition (START_EVENT rows, only the referenced keys).
-        let instances = instances_by_key(&self.store, subs.iter().map(|s| s.instance_key))?;
-        let by_definition_key = definitions_by_key(
-            &self.store,
-            start_subs.iter().map(|s| s.process_definition_key),
-        )?;
-
-        let type_str = msg_sub_type_str;
         // Every open subscription key, collected BEFORE the instance join drops
         // rows whose instance is not yet visible: the settled-history exclusion
         // must cover all open subscriptions, or an instance that becomes
         // visible mid-read would surface a still-open one as `CORRELATED`.
         let open_keys: std::collections::HashSet<u64> =
             subs.iter().map(|s| s.subscription_key).collect();
+        let mut entries = self.open_entries(subs)?;
+        if wants.settled {
+            let membership = if wants.created {
+                OpenMembership::Read(&open_keys)
+            } else {
+                OpenMembership::Lookup
+            };
+            let history = self.settled_history(&pushed, membership, budget)?;
+            entries.extend(history);
+        }
+        entries.extend(self.start_entries(start_subs)?);
 
-        let mut entries: Vec<MsgSubEntry> = subs
+        Ok(entries
+            .into_iter()
+            .filter(|e| msg_sub_matches(filter, e))
+            .collect())
+    }
+
+    /// The START_EVENT rows (#1499): a budgeted read-connection read per
+    /// shard with the `messageName` filter pushed into SQL (#3883).
+    fn start_subscription_rows(
+        &self,
+        pushed: &Pushed,
+        budget: usize,
+    ) -> Result<Vec<readstore::MessageStartSubscriptionRow>, NarrowFilter> {
+        let mut start = Vec::new();
+        for (_, shard) in self.store.shards() {
+            start.extend(
+                shard
+                    .with_read_conn(|c| {
+                        layer::message_start_subscriptions(
+                            c,
+                            pushed.message_name.as_deref(),
+                            budget,
+                        )
+                    })
+                    .map_err(narrow)?,
+            );
+        }
+        Ok(start)
+    }
+
+    /// The open (`CREATED`, `PROCESS_EVENT`) entries of `subs`, in `subs`
+    /// order, joined to their owning instance by key.
+    ///
+    /// A subscription whose owning instance is not yet projected (eventual
+    /// consistency / shard ordering) is skipped. Emitting a row with an empty
+    /// `processDefinitionId` and null definition metadata would be malformed
+    /// Zeebe-parity output; surfacing the subscription only once its instance
+    /// join resolves keeps definition attributes and the subscription atomic,
+    /// so a partially-populated row can never escape.
+    fn open_entries(
+        &self,
+        subs: Vec<readstore::MessageSubscriptionRow>,
+    ) -> Result<Vec<MsgSubEntry>, NarrowFilter> {
+        let instances = instances_by_key(&self.store, subs.iter().map(|s| s.instance_key))?;
+        Ok(subs
             .into_iter()
             .filter_map(|sub| {
-                // Skip subscriptions whose owning instance is not yet projected
-                // (eventual consistency / shard ordering). Emitting a row with an
-                // empty `processDefinitionId` and null definition metadata would be
-                // malformed Zeebe-parity output; surfacing the subscription only
-                // once its instance join resolves keeps definition attributes and
-                // the subscription atomic, so a partially-populated row can never
-                // escape.
                 let inst = instances.get(&sub.instance_key)?;
                 Some(MsgSubEntry {
                     subscription_key: sub.subscription_key,
@@ -523,104 +622,43 @@ impl ServerImpl {
                     state: models::MessageSubscriptionStateEnum::Created,
                 })
             })
-            .collect();
-        // Derive the settled history only when it can reach the result: the
-        // caller wants it and the state filter admits `CORRELATED` (the same
-        // predicate the row filter below applies, so skipping is exact). The
-        // history scan reads every correlation and definition snapshot.
-        let wants_history = history == SubscriptionHistory::Include
-            && wants_process_events
-            && wants_state(models::MessageSubscriptionStateEnum::Correlated);
-        if wants_history {
-            let membership = if wants_created {
-                OpenMembership::Read(&open_keys)
-            } else {
-                OpenMembership::Lookup
-            };
-            let history = self.settled_history(&pushed, membership, budget)?;
-            entries.extend(history);
-        }
+            .collect())
+    }
 
-        // Definition-scoped message start event subscriptions (#1499). The
-        // subscription key is the read model's canonical derived key
-        // (`message_start_subscription_key`), unique per start event even when
-        // one definition declares several message starts.
-        entries.extend(start_subs.into_iter().filter_map(|sub| {
-            let def = by_definition_key.get(&sub.process_definition_key)?;
-            Some(MsgSubEntry {
-                subscription_key: sub.subscription_key,
-                process_definition_id: def.process_id.clone(),
-                process_definition_key: Some(sub.process_definition_key.to_string()),
-                process_instance_key: None,
-                element_id: sub.start_element_id,
-                element_instance_key: None,
-                last_updated_ms: sub.created_at_ms,
-                message_name: sub.message_name,
-                correlation_key: None,
-                process_definition_version: Some(def.version),
-                business_id: None,
-                tool_name: sub.tool_name,
-                tool_properties: serde_json::from_str(&sub.tool_properties).unwrap_or_default(),
-                is_start_event: true,
-                state: models::MessageSubscriptionStateEnum::Created,
-            })
-        }));
-
-        // All Zeebe `MessageSubscriptionFilter` fields are honoured. `toolName`
-        // is projected for START_EVENT rows (the start event's
-        // `io.camunda.tool:name` zeebe:property, #1499) and absent elsewhere, so
-        // an equality/`$like` filter matches only tool-marked start
-        // subscriptions while `$exists: false` matches every row without a tool
-        // name. Fields Nano does not yet project (`processDefinitionName`,
-        // `inboundConnectorType`) are matched against an absent value, so an
-        // equality/`$like` filter on them correctly yields no rows (rather than
-        // being silently ignored) while `$exists: false` still matches.
-        Ok(entries
+    /// The definition-scoped message start event entries (#1499) of
+    /// `start_subs`, joined directly to the deployed definition (only the
+    /// referenced keys). The subscription key is the read model's canonical
+    /// derived key (`message_start_subscription_key`), unique per start event
+    /// even when one definition declares several message starts.
+    fn start_entries(
+        &self,
+        start_subs: Vec<readstore::MessageStartSubscriptionRow>,
+    ) -> Result<Vec<MsgSubEntry>, NarrowFilter> {
+        let by_definition_key = definitions_by_key(
+            &self.store,
+            start_subs.iter().map(|s| s.process_definition_key),
+        )?;
+        Ok(start_subs
             .into_iter()
-            .filter(|e| match filter {
-                None => true,
-                Some(f) => {
-                    let type_str = type_str(e);
-                    query::match_message_subscription_key(
-                        &f.message_subscription_key,
-                        &e.subscription_key.to_string(),
-                    ) && query::match_process_definition_key(
-                        &f.process_definition_key,
-                        e.process_definition_key.as_deref().unwrap_or(""),
-                    ) && query::match_string(&f.process_definition_id, &e.process_definition_id)
-                        && query::match_process_instance_key_opt(
-                            &f.process_instance_key,
-                            e.process_instance_key.map(|k| k.to_string()).as_deref(),
-                        )
-                        && query::match_string(&f.element_id, &e.element_id)
-                        && query::match_element_instance_key_opt(
-                            &f.element_instance_key,
-                            e.element_instance_key.map(|k| k.to_string()).as_deref(),
-                        )
-                        && query::match_string(&f.message_name, &e.message_name)
-                        && query::match_string_opt(&f.correlation_key, e.correlation_key.as_deref())
-                        && query::match_message_subscription_state(
-                            &f.message_subscription_state,
-                            &e.state.to_string(),
-                        )
-                        && query::match_message_subscription_type(
-                            &f.message_subscription_type,
-                            &type_str,
-                        )
-                        && query::match_string(&f.tenant_id, "<default>")
-                        && query::match_integer(
-                            &f.process_definition_version,
-                            e.process_definition_version.map(i64::from),
-                        )
-                        && query::match_date_time_ms(
-                            &f.last_updated_date,
-                            Some(e.last_updated_ms as i64),
-                        )
-                        && query::match_string_opt(&f.process_definition_name, None)
-                        && query::match_string_opt(&f.tool_name, e.tool_name.as_deref())
-                        && query::match_string_opt(&f.inbound_connector_type, None)
-                        && query::match_string_opt(&f.business_id, e.business_id.as_deref())
-                }
+            .filter_map(|sub| {
+                let def = by_definition_key.get(&sub.process_definition_key)?;
+                Some(MsgSubEntry {
+                    subscription_key: sub.subscription_key,
+                    process_definition_id: def.process_id.clone(),
+                    process_definition_key: Some(sub.process_definition_key.to_string()),
+                    process_instance_key: None,
+                    element_id: sub.start_element_id,
+                    element_instance_key: None,
+                    last_updated_ms: sub.created_at_ms,
+                    message_name: sub.message_name,
+                    correlation_key: None,
+                    process_definition_version: Some(def.version),
+                    business_id: None,
+                    tool_name: sub.tool_name,
+                    tool_properties: serde_json::from_str(&sub.tool_properties).unwrap_or_default(),
+                    is_start_event: true,
+                    state: models::MessageSubscriptionStateEnum::Created,
+                })
             })
             .collect())
     }
@@ -704,11 +742,21 @@ impl ServerImpl {
             // can message keys (they encode the minting partition).
             latest.insert(row.subscription_key, row);
         }
-        let instances = instances_by_key(&self.store, latest.values().map(|r| r.instance_key))?;
+        self.settled_entries(latest.into_values().collect())
+    }
+
+    /// The settled entries of `rows`, each the latest correlation of a
+    /// subscription that is no longer open, in `rows` order: joined to the
+    /// owning instance (a row whose instance is not projected is skipped) and
+    /// to the definition it ran when it consumed the message (#2045).
+    fn settled_entries(
+        &self,
+        rows: Vec<readstore::CorrelatedMessageSubscriptionRow>,
+    ) -> Result<Vec<MsgSubEntry>, NarrowFilter> {
+        let instances = instances_by_key(&self.store, rows.iter().map(|r| r.instance_key))?;
         let snapshots = correlation_snapshots(
             &self.store,
-            latest
-                .values()
+            rows.iter()
                 .map(|r| (r.instance_key, r.message_key, r.subscription_key)),
         )?;
         let definitions =
@@ -721,8 +769,8 @@ impl ServerImpl {
             .values()
             .map(|d| (d.key.to_string(), d.version))
             .collect();
-        let mut out = Vec::with_capacity(latest.len());
-        for row in latest.into_values() {
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
             let Some(inst) = instances.get(&row.instance_key) else {
                 continue;
             };
@@ -787,65 +835,41 @@ impl ServerImpl {
     ) -> Result<apis::message_subscription::SearchMessageSubscriptionsResponse, ()> {
         use apis::message_subscription::SearchMessageSubscriptionsResponse as Resp;
 
-        let type_str = msg_sub_type_str;
         let filter = body.as_ref().and_then(|q| q.filter.as_ref());
-        let mut matched = match self.matched_message_subscriptions_within(
-            filter,
-            SubscriptionHistory::Include,
-            CANDIDATE_BUDGET,
-        ) {
-            Ok(m) => m,
-            Err(n) => return Ok(narrow_response!(n, Resp)),
-        };
-
         let sort = query::sort_keys(
             body.as_ref().and_then(|q| q.sort.as_ref()),
             |r: &models::MessageSubscriptionSearchQuerySortRequest| (r.field.clone(), r.order),
         );
-        query::sort_items(
-            &mut matched,
-            &sort,
-            |e, field| match field {
-                "processDefinitionId" => query::SortVal::Str(e.process_definition_id.clone()),
-                "processDefinitionKey" => {
-                    query::key_sort_val(e.process_definition_key.as_deref().unwrap_or(""))
-                }
-                "processDefinitionVersion" => {
-                    query::opt_num_sort_val(e.process_definition_version.map(|v| v as i128))
-                }
-                "processInstanceKey" => {
-                    query::opt_num_sort_val(e.process_instance_key.map(|v| v as i128))
-                }
-                "elementId" => query::SortVal::Str(e.element_id.clone()),
-                "elementInstanceKey" => {
-                    query::opt_num_sort_val(e.element_instance_key.map(|v| v as i128))
-                }
-                "messageName" => query::SortVal::Str(e.message_name.clone()),
-                "correlationKey" => query::opt_str_sort_val(e.correlation_key.as_deref()),
-                "lastUpdatedDate" => query::SortVal::Num(e.last_updated_ms as i128),
-                "businessId" => query::opt_str_sort_val(e.business_id.as_deref()),
-                "toolName" => query::opt_str_sort_val(e.tool_name.as_deref()),
-                "messageSubscriptionType" => query::SortVal::Str(type_str(e)),
-                "messageSubscriptionState" => query::SortVal::Str(e.state.to_string()),
-                // `processDefinitionName` / `inboundConnectorType` are never
-                // projected (null), so all rows tie and the subscription-key
-                // tiebreak orders them.
-                "processDefinitionName" | "inboundConnectorType" => query::SortVal::Num(0),
-                "messageSubscriptionKey" => query::SortVal::Num(e.subscription_key as i128),
-                "tenantId" => query::SortVal::Str("<default>".to_string()),
-                _ => query::SortVal::Num(e.subscription_key as i128),
-            },
-            |e| e.subscription_key,
-        );
-
-        let sorted: Vec<(u64, MsgSubEntry)> = matched
-            .into_iter()
-            .map(|e| (e.subscription_key, e))
-            .collect();
-        let page = page_or_400!(
-            query::paginate(sorted, body.as_ref().and_then(|q| q.page.as_ref())),
-            Resp
-        );
+        let page_request = body.as_ref().and_then(|q| q.page.as_ref());
+        let pushed = Pushed::open(filter);
+        // A sort every source can be walked in (#4142) reads only the page's
+        // candidates; any other sort (a joined attribute, `elementId`,
+        // `lastUpdatedDate`, several keys) keeps the bounded in-memory
+        // reference path. The walk is taken only where it never sorts a whole
+        // source: the index-served `messageSubscriptionKey` order, or a native
+        // order under a keyed filter bounding the candidates.
+        let read = match subscription_walk_order(&sort)
+            .filter(|(order, _)| subscription_walk_admitted(*order, &pushed))
+        {
+            Some(walk_order) => self.subscription_page_walked(
+                filter,
+                &pushed,
+                &sort,
+                walk_order,
+                page_request,
+                CANDIDATE_BUDGET,
+            ),
+            None => self.subscription_page_in_memory(filter, &sort, page_request),
+        };
+        let page = match read {
+            Ok(page) => page,
+            Err(CorrPageError::Narrow(n)) => return Ok(narrow_response!(n, Resp)),
+            Err(CorrPageError::Cursor(e)) => {
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(
+                    crate::invalid_cursor_problem(&e),
+                ));
+            }
+        };
         let items: Vec<models::MessageSubscriptionResult> = page
             .items
             .into_iter()
@@ -1023,6 +1047,44 @@ impl ServerImpl {
     }
 }
 
+/// The reference sort value of `field` for a `searchMessageSubscriptions`
+/// entry.
+fn msg_sub_sort_val(e: &MsgSubEntry, field: &str) -> query::SortVal {
+    let type_str = msg_sub_type_str;
+    match field {
+        "processDefinitionId" => query::SortVal::Str(e.process_definition_id.clone()),
+        "processDefinitionKey" => {
+            query::key_sort_val(e.process_definition_key.as_deref().unwrap_or(""))
+        }
+        "processDefinitionVersion" => {
+            query::opt_num_sort_val(e.process_definition_version.map(|v| v as i128))
+        }
+        "processInstanceKey" => query::opt_num_sort_val(e.process_instance_key.map(|v| v as i128)),
+        "elementId" => query::SortVal::Str(e.element_id.clone()),
+        "elementInstanceKey" => query::opt_num_sort_val(e.element_instance_key.map(|v| v as i128)),
+        "messageName" => query::SortVal::Str(e.message_name.clone()),
+        "correlationKey" => query::opt_str_sort_val(e.correlation_key.as_deref()),
+        "lastUpdatedDate" => query::SortVal::Num(e.last_updated_ms as i128),
+        "businessId" => query::opt_str_sort_val(e.business_id.as_deref()),
+        "toolName" => query::opt_str_sort_val(e.tool_name.as_deref()),
+        "messageSubscriptionType" => query::SortVal::Str(type_str(e)),
+        "messageSubscriptionState" => query::SortVal::Str(e.state.to_string()),
+        // `processDefinitionName` / `inboundConnectorType` are never
+        // projected (null), so all rows tie and the subscription-key
+        // tiebreak orders them.
+        "processDefinitionName" | "inboundConnectorType" => query::SortVal::Num(0),
+        "messageSubscriptionKey" => query::SortVal::Num(e.subscription_key as i128),
+        "tenantId" => query::SortVal::Str("<default>".to_string()),
+        _ => query::SortVal::Num(e.subscription_key as i128),
+    }
+}
+
+/// Sorts `entries` in the reference order (the single order both
+/// `searchMessageSubscriptions` read paths page in).
+fn sort_msg_sub_entries(entries: &mut [MsgSubEntry], sort: &[query::SortKey]) {
+    query::sort_items(entries, sort, msg_sub_sort_val, |e| e.subscription_key);
+}
+
 /// One correlation as `searchCorrelatedMessageSubscriptions` reports it:
 /// the history row joined to its owning instance and consumption-time
 /// definition (#2045).
@@ -1183,9 +1245,9 @@ struct CorrWalk<'a> {
 }
 
 /// What a walk found on one shard.
-struct WalkOut {
+struct WalkOut<T> {
     /// The first matches, in walk order.
-    kept: Vec<CorrEntry>,
+    kept: Vec<T>,
     /// Matches counted (at least `kept.len()`).
     counted: usize,
     /// The walk stopped at the row budget after keeping what it needed: more
@@ -1193,27 +1255,25 @@ struct WalkOut {
     budget_stopped: bool,
 }
 
-/// The page window a correlated search request asks for.
-enum CorrWindow {
+/// The page window a walked search request asks for, over cursor keys `K`.
+enum PageWindow<K> {
     /// `limit` rows after skipping `start` matches, from the first row or
     /// strictly after the `after` cursor row.
     Forward {
-        after: Option<(u64, u64)>,
+        after: Option<K>,
         start: usize,
         limit: usize,
     },
     /// The `limit` matches immediately before the `before` cursor row.
-    Backward { before: (u64, u64), limit: usize },
+    Backward { before: K, limit: usize },
 }
 
-fn corr_window(
+fn page_window<K: query::CursorKey>(
     page: Option<&models::SearchQueryPageRequest>,
-) -> Result<CorrWindow, query::InvalidCursor> {
+) -> Result<PageWindow<K>, query::InvalidCursor> {
     use models::SearchQueryPageRequest as P;
     if let Some(P::CursorBackwardPagination(p)) = page {
-        let before = query::decode_page_cursor("before", p.before.as_deref(), |c| {
-            <(u64, u64) as query::CursorKey>::decode(c)
-        })?;
+        let before = query::decode_page_cursor("before", p.before.as_deref(), |c| K::decode(c))?;
         // The same clamp as every page request; without a cursor a backward
         // page is the first `limit` rows, as `query::paginate` serves it.
         let mut limit_page = models::LimitPagination::new();
@@ -1221,23 +1281,23 @@ fn corr_window(
         let (_, limit) =
             query::positional_window(Some(&P::LimitPagination(limit_page))).unwrap_or((0, 0));
         return Ok(match before {
-            Some(before) => CorrWindow::Backward { before, limit },
-            None => CorrWindow::Forward {
+            Some(before) => PageWindow::Backward { before, limit },
+            None => PageWindow::Forward {
                 after: None,
                 start: 0,
                 limit,
             },
         });
     }
-    if let Some((after, limit)) = query::keyset_window::<(u64, u64)>(page)? {
-        return Ok(CorrWindow::Forward {
+    if let Some((after, limit)) = query::keyset_window::<K>(page)? {
+        return Ok(PageWindow::Forward {
             after,
             start: 0,
             limit,
         });
     }
     let (start, limit) = query::positional_window(page).unwrap_or((0, 0));
-    Ok(CorrWindow::Forward {
+    Ok(PageWindow::Forward {
         after: None,
         start,
         limit,
@@ -1340,7 +1400,7 @@ impl ServerImpl {
         from: Option<readstore::CorrelatedMessageSubscriptionRow>,
         keep: usize,
         count_upto: usize,
-    ) -> Result<WalkOut, NarrowFilter> {
+    ) -> Result<WalkOut<CorrEntry>, NarrowFilter> {
         let mut pos = from;
         let mut out = WalkOut {
             kept: Vec::new(),
@@ -1445,19 +1505,19 @@ impl ServerImpl {
         page: Option<&models::SearchQueryPageRequest>,
         budget: usize,
     ) -> Result<CorrPage, CorrPageError> {
-        let window = corr_window(page).map_err(CorrPageError::Cursor)?;
+        let window = page_window::<(u64, u64)>(page).map_err(CorrPageError::Cursor)?;
         let Some(predicates) = pushed.predicates("subscriptionKey", true) else {
             // No row can match, so no cursor row can either.
             return match window {
-                CorrWindow::Forward { after: Some(_), .. } => {
+                PageWindow::Forward { after: Some(_), .. } => {
                     Err(CorrPageError::Cursor(query::InvalidCursor {
                         field: "after",
                     }))
                 }
-                CorrWindow::Backward { .. } => Err(CorrPageError::Cursor(query::InvalidCursor {
+                PageWindow::Backward { .. } => Err(CorrPageError::Cursor(query::InvalidCursor {
                     field: "before",
                 })),
-                CorrWindow::Forward { .. } => Ok(CorrPage {
+                PageWindow::Forward { .. } => Ok(CorrPage {
                     items: Vec::new(),
                     response: query::page_response::<(u64, u64)>(0, None, None),
                 }),
@@ -1490,12 +1550,12 @@ impl ServerImpl {
         };
         // (from, backwards, keep, whether this walk also counts the total)
         let (from, backwards, keep, counts) = match window {
-            CorrWindow::Forward {
+            PageWindow::Forward {
                 after: None,
                 start,
                 limit,
             } => (None, false, start.saturating_add(limit), true),
-            CorrWindow::Forward {
+            PageWindow::Forward {
                 after: Some(k),
                 limit,
                 ..
@@ -1505,7 +1565,7 @@ impl ServerImpl {
                 limit,
                 false,
             ),
-            CorrWindow::Backward { before, limit } => (
+            PageWindow::Backward { before, limit } => (
                 Some(self.correlated_cursor_row(filter, before, "before")?),
                 true,
                 limit,
@@ -1543,10 +1603,10 @@ impl ServerImpl {
         }
         sort_corr_entries(&mut found, sort);
         let items: Vec<CorrEntry> = match window {
-            CorrWindow::Forward { start, limit, .. } => {
+            PageWindow::Forward { start, limit, .. } => {
                 found.into_iter().skip(start).take(limit).collect()
             }
-            CorrWindow::Backward { limit, .. } => {
+            PageWindow::Backward { limit, .. } => {
                 let skip = found.len().saturating_sub(limit);
                 found.into_iter().skip(skip).collect()
             }
@@ -1558,6 +1618,499 @@ impl ServerImpl {
         );
         response.has_more_total_items = capped;
         Ok(CorrPage { items, response })
+    }
+}
+
+/// The order a `searchMessageSubscriptions` sorted by `sort` can be walked
+/// in (#4142): unsorted (the reference order is then the subscription key)
+/// or one native column constant per subscription. `None` for a joined
+/// attribute, `elementId` / `lastUpdatedDate` (they change between a
+/// subscription's correlations), a computed or constant one, or several
+/// keys: those keep the bounded in-memory path.
+fn subscription_walk_order(sort: &[query::SortKey]) -> Option<(layer::SubscriptionOrder, bool)> {
+    match sort {
+        [] => Some((layer::SubscriptionOrder::SubscriptionKey, false)),
+        [k] => layer::SubscriptionOrder::from_field(&k.field).map(|o| (o, k.descending)),
+        _ => None,
+    }
+}
+
+/// Whether a `searchMessageSubscriptions` filtered by `pushed` walks its
+/// sources in `order` (#4142) rather than taking the bounded reference
+/// path: only when no walk sorts a whole source (the index-served
+/// subscription-key order, or a keyed filter bounding the candidates) and
+/// the cursor seek still fits the parameter bound.
+fn subscription_walk_admitted(order: layer::SubscriptionOrder, pushed: &Pushed) -> bool {
+    let keyed = pushed.subscription_key.is_some()
+        || pushed.process_instance_key.is_some()
+        || pushed.element_instance_key.is_some();
+    (order.index_served() || keyed)
+        && pushed
+            .value_count()
+            .saturating_add(order.seek_params())
+            .saturating_add(1)
+            <= layer::MAX_CANDIDATE_PARAMS
+}
+
+/// The stored value of `order`'s column for `e`; `None` where the entry has
+/// none (a `START_EVENT` row has no instance, element instance or
+/// correlation key), which the reference order sorts first.
+fn subscription_order_value(order: layer::SubscriptionOrder, e: &MsgSubEntry) -> Option<Value> {
+    use layer::SubscriptionOrder as O;
+    match order {
+        O::SubscriptionKey => Some(stored_key(e.subscription_key)),
+        O::InstanceKey => e.process_instance_key.map(stored_key),
+        O::ElementInstanceKey => e.element_instance_key.map(stored_key),
+        O::MessageName => Some(Value::Text(e.message_name.clone())),
+        O::CorrelationKey => e.correlation_key.clone().map(Value::Text),
+    }
+}
+
+/// A `searchMessageSubscriptions` page and its response envelope.
+struct MsgSubPage {
+    items: Vec<MsgSubEntry>,
+    response: models::SearchQueryPageResponse,
+}
+
+/// A walked `searchMessageSubscriptions` source read from SQL. Start
+/// subscriptions are a small table, read budgeted and merged in memory.
+#[derive(Clone, Copy)]
+enum SubSource {
+    /// Open instance-scoped rows (`message_subscriptions`).
+    Open,
+    /// The settled history: the latest correlation of each subscription
+    /// that is no longer open.
+    Settled,
+}
+
+/// One ordered walk over one source of one shard.
+struct SubWalk<'a> {
+    filter: Option<&'a models::MessageSubscriptionFilter>,
+    source: SubSource,
+    predicates: &'a [Predicate],
+    order: layer::SubscriptionOrder,
+    descending: bool,
+    backwards: bool,
+    /// Rows read per source and shard at most (plus one probe row).
+    budget: usize,
+}
+
+/// One chunk a [`SubWalk`] read.
+struct SubChunk {
+    /// Rows the read returned (before the budget cut).
+    read: usize,
+    /// Rows kept within the budget.
+    kept_rows: usize,
+    /// The walk position of the last kept row.
+    last: Option<layer::SubscriptionPos>,
+    /// The kept rows' entries, in walk order.
+    entries: Vec<MsgSubEntry>,
+}
+
+impl ServerImpl {
+    /// The reference path: every candidate under the per-shard budget,
+    /// joined, matched, sorted and paged in memory. Serves the sorts no
+    /// walk orders ([`subscription_walk_order`]).
+    fn subscription_page_in_memory(
+        &self,
+        filter: Option<&models::MessageSubscriptionFilter>,
+        sort: &[query::SortKey],
+        page: Option<&models::SearchQueryPageRequest>,
+    ) -> Result<MsgSubPage, CorrPageError> {
+        let mut matched = self.matched_message_subscriptions_within(
+            filter,
+            SubscriptionHistory::Include,
+            CANDIDATE_BUDGET,
+        )?;
+        sort_msg_sub_entries(&mut matched, sort);
+        let sorted: Vec<(u64, MsgSubEntry)> = matched
+            .into_iter()
+            .map(|e| (e.subscription_key, e))
+            .collect();
+        let page = query::paginate(sorted, page).map_err(CorrPageError::Cursor)?;
+        Ok(MsgSubPage {
+            items: page.items,
+            response: page.response,
+        })
+    }
+
+    /// Reads one chunk of `walk` on `shard`: at most `n` rows strictly after
+    /// `pos`, of which the first `in_budget` are kept and turned into
+    /// entries (settled rows: one per subscription, its latest correlation,
+    /// unless the subscription is still open).
+    fn subscription_chunk(
+        &self,
+        shard: &ReadStore,
+        walk: &SubWalk<'_>,
+        pos: Option<&layer::SubscriptionPos>,
+        n: usize,
+        in_budget: usize,
+    ) -> Result<SubChunk, NarrowFilter> {
+        let read = layer::SubscriptionWalk {
+            order: walk.order,
+            descending: walk.descending,
+            backwards: walk.backwards,
+            from: pos,
+            limit: n,
+        };
+        match walk.source {
+            SubSource::Open => {
+                let mut rows = shard
+                    .with_read_conn(|c| {
+                        layer::open_subscriptions_in_order(c, walk.predicates, read)
+                    })
+                    .map_err(narrow)?;
+                let returned = rows.len();
+                rows.truncate(in_budget);
+                let last = rows.last().map(|r| layer::SubscriptionPos {
+                    at: walk.order.open_value(r),
+                    subscription_key: r.subscription_key,
+                });
+                Ok(SubChunk {
+                    read: returned,
+                    kept_rows: rows.len(),
+                    last,
+                    entries: self.open_entries(rows)?,
+                })
+            }
+            SubSource::Settled => {
+                let mut rows = shard
+                    .with_read_conn(|c| {
+                        layer::settled_correlations_in_order(c, walk.predicates, read)
+                    })
+                    .map_err(narrow)?;
+                let returned = rows.len();
+                rows.truncate(in_budget);
+                let last = rows.last().map(|r| layer::SubscriptionPos {
+                    at: walk.order.correlation_value(r),
+                    subscription_key: r.subscription_key,
+                });
+                // A subscription's rows are adjacent in walk order.
+                let mut keys: Vec<u64> = Vec::new();
+                for r in &rows {
+                    if keys.last() != Some(&r.subscription_key) {
+                        keys.push(r.subscription_key);
+                    }
+                }
+                let open = open_subscription_keys(&self.store, &keys)?;
+                let mut latest = Vec::with_capacity(keys.len());
+                for key in keys {
+                    if open.contains(&key) {
+                        continue;
+                    }
+                    let row = shard
+                        .with_read_conn(|c| {
+                            layer::latest_settled_correlation(c, walk.predicates, key)
+                        })
+                        .map_err(narrow)?;
+                    latest.extend(row);
+                }
+                Ok(SubChunk {
+                    read: returned,
+                    kept_rows: rows.len(),
+                    last,
+                    entries: self.settled_entries(latest)?,
+                })
+            }
+        }
+    }
+
+    /// Walks one source of `shard` in `walk` order strictly after `from`,
+    /// in bounded chunks, checking the residual filter over each chunk:
+    /// keeps the first `keep` matches and counts matches up to `count_upto`
+    /// (at least `keep`). Reads at most `walk.budget` rows plus one probe;
+    /// running out before `keep` matches is the caller's 400 (narrow the
+    /// filter), after it only bounds the count.
+    fn walk_subscriptions(
+        &self,
+        shard: &ReadStore,
+        walk: &SubWalk<'_>,
+        from: Option<layer::SubscriptionPos>,
+        keep: usize,
+        count_upto: usize,
+    ) -> Result<WalkOut<MsgSubEntry>, NarrowFilter> {
+        let mut pos = from;
+        let mut out = WalkOut {
+            kept: Vec::new(),
+            counted: 0,
+            budget_stopped: false,
+        };
+        let mut scanned = 0usize;
+        let mut chunk = WALK_CHUNK;
+        let reach = walk.budget.saturating_add(1);
+        while out.counted < count_upto.max(keep) {
+            let n = chunk.min(reach.saturating_sub(scanned));
+            let in_budget = walk.budget.saturating_sub(scanned);
+            let got = self.subscription_chunk(shard, walk, pos.as_ref(), n, in_budget)?;
+            let exhausted = got.read < n;
+            let over = got.read > in_budget;
+            scanned = scanned.saturating_add(got.kept_rows);
+            if got.last.is_some() {
+                pos = got.last;
+            }
+            for e in got.entries {
+                if !msg_sub_matches(walk.filter, &e) {
+                    continue;
+                }
+                out.counted += 1;
+                if out.kept.len() < keep {
+                    out.kept.push(e);
+                }
+            }
+            if over {
+                if out.kept.len() < keep {
+                    return Err(NarrowFilter::Budget(walk.budget));
+                }
+                out.budget_stopped = true;
+                break;
+            }
+            if exhausted {
+                break;
+            }
+            chunk = chunk.saturating_mul(2);
+        }
+        Ok(out)
+    }
+
+    /// The entry a `searchMessageSubscriptions` cursor names, if it is still
+    /// among the filter's matches. Like the in-memory path (which looks the
+    /// cursor up among the matches), a cursor whose subscription is gone, or
+    /// no longer matches, is rejected, never restarted at the first page.
+    fn subscription_cursor_entry(
+        &self,
+        filter: Option<&models::MessageSubscriptionFilter>,
+        (wants_open, settled): (bool, Option<&[Predicate]>),
+        starts: &[MsgSubEntry],
+        key: u64,
+        field: &'static str,
+    ) -> Result<MsgSubEntry, CorrPageError> {
+        let invalid = || CorrPageError::Cursor(query::InvalidCursor { field });
+        if let Some(e) = starts.iter().find(|e| e.subscription_key == key) {
+            return Ok(e.clone());
+        }
+        for (_, shard) in self.store.shards() {
+            let row = shard
+                .with_read_conn(|c| layer::open_subscription_by_key(c, key))
+                .map_err(narrow)?;
+            if let Some(row) = row {
+                // Still open: never a settled row.
+                if !wants_open {
+                    return Err(invalid());
+                }
+                return self
+                    .open_entries(vec![row])?
+                    .into_iter()
+                    .find(|e| msg_sub_matches(filter, e))
+                    .ok_or_else(invalid);
+            }
+        }
+        let Some(predicates) = settled else {
+            return Err(invalid());
+        };
+        for (_, shard) in self.store.shards() {
+            let row = shard
+                .with_read_conn(|c| layer::latest_settled_correlation(c, predicates, key))
+                .map_err(narrow)?;
+            if let Some(row) = row {
+                return self
+                    .settled_entries(vec![row])?
+                    .into_iter()
+                    .find(|e| msg_sub_matches(filter, e))
+                    .ok_or_else(invalid);
+            }
+        }
+        Err(invalid())
+    }
+
+    /// The paged keyed read (#4142): each shard walks its open rows and its
+    /// settled history in the requested order from the cursor position,
+    /// checks the residual filter in bounded chunks and stops once it holds
+    /// the page; start subscriptions (a small table) are read budgeted and
+    /// merged in memory. The per-source pages merge in the reference order,
+    /// so the candidate budget applies after the cursor, not to the whole
+    /// filter. The total is counted by the same walks from the first row, up
+    /// to `budget` rows per source and shard (beyond it, a lower bound with
+    /// `hasMoreTotalItems`). Page-for-page identical to
+    /// [`Self::subscription_page_in_memory`] wherever that one answers.
+    fn subscription_page_walked(
+        &self,
+        filter: Option<&models::MessageSubscriptionFilter>,
+        pushed: &Pushed,
+        sort: &[query::SortKey],
+        (order, descending): (layer::SubscriptionOrder, bool),
+        page: Option<&models::SearchQueryPageRequest>,
+        budget: usize,
+    ) -> Result<MsgSubPage, CorrPageError> {
+        let window = page_window::<u64>(page).map_err(CorrPageError::Cursor)?;
+        let wants = SourceWants::of(filter, SubscriptionHistory::Include);
+        let open_preds = wants
+            .open
+            .then(|| pushed.predicates("messageSubscriptionKey", false))
+            .flatten();
+        let settled_preds = wants
+            .settled
+            .then(|| pushed.predicates("subscriptionKey", false))
+            .flatten();
+        let starts: Vec<MsgSubEntry> = if wants.start {
+            self.start_entries(self.start_subscription_rows(pushed, budget)?)?
+                .into_iter()
+                .filter(|e| msg_sub_matches(filter, e))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let cursor_entry = |key: u64, field: &'static str| {
+            self.subscription_cursor_entry(
+                filter,
+                (wants.open, settled_preds.as_deref()),
+                &starts,
+                key,
+                field,
+            )
+        };
+        // (cursor, backwards, keep, whether this walk also counts the total)
+        let (cursor, backwards, keep, counts) = match window {
+            PageWindow::Forward {
+                after: None,
+                start,
+                limit,
+            } => (None, false, start.saturating_add(limit), true),
+            PageWindow::Forward {
+                after: Some(k),
+                limit,
+                ..
+            } => (Some(cursor_entry(k, "after")?), false, limit, false),
+            PageWindow::Backward { before, limit } => {
+                (Some(cursor_entry(before, "before")?), true, limit, false)
+            }
+        };
+        // The SQL walks' start: strictly after the cursor's position. A
+        // cursor without a value in this order (a start subscription) sorts
+        // first, so a walk running up the order starts at its first row and
+        // one running down has nothing left.
+        let walk_ascending = descending == backwards;
+        let from = match &cursor {
+            None => Some(None),
+            Some(c) => match subscription_order_value(order, c) {
+                Some(at) => Some(Some(layer::SubscriptionPos {
+                    at,
+                    subscription_key: c.subscription_key,
+                })),
+                None if walk_ascending => Some(None),
+                None => None,
+            },
+        };
+        let mut sources: Vec<(SubSource, &[Predicate])> = Vec::new();
+        if let Some(p) = &open_preds {
+            sources.push((SubSource::Open, p));
+        }
+        if let Some(p) = &settled_preds {
+            sources.push((SubSource::Settled, p));
+        }
+        let shards: Vec<std::sync::Arc<ReadStore>> =
+            self.store.shards().into_iter().map(|(_, s)| s).collect();
+        // Every source and shard counts under its own budget, exactly as the
+        // reference path reads each under its own budget, and the counts sum
+        // unclipped: one that stopped at its budget makes the total a lower
+        // bound (`hasMoreTotalItems`) instead of failing the page.
+        let mut found = Vec::new();
+        let mut total = starts.len();
+        let mut capped = false;
+        for &(source, predicates) in &sources {
+            for shard in &shards {
+                let Some(from) = &from else {
+                    break;
+                };
+                let count_upto = if counts {
+                    budget.saturating_add(1)
+                } else {
+                    keep
+                };
+                let out = self.walk_subscriptions(
+                    shard,
+                    &SubWalk {
+                        filter,
+                        source,
+                        predicates,
+                        order,
+                        descending,
+                        backwards,
+                        budget,
+                    },
+                    from.clone(),
+                    keep,
+                    count_upto,
+                )?;
+                if counts {
+                    total = total.saturating_add(out.counted);
+                    capped |= out.budget_stopped;
+                }
+                found.extend(out.kept);
+            }
+        }
+        if !counts {
+            for &(source, predicates) in &sources {
+                for shard in &shards {
+                    let out = self.walk_subscriptions(
+                        shard,
+                        &SubWalk {
+                            filter,
+                            source,
+                            predicates,
+                            order,
+                            descending,
+                            backwards: false,
+                            budget,
+                        },
+                        None,
+                        0,
+                        budget.saturating_add(1),
+                    )?;
+                    total = total.saturating_add(out.counted);
+                    capped |= out.budget_stopped;
+                }
+            }
+        }
+        // Start subscriptions: placed around the cursor in the reference
+        // order itself.
+        match &cursor {
+            None => found.extend(starts),
+            Some(c) => {
+                let mut all = starts;
+                if !all.iter().any(|e| e.subscription_key == c.subscription_key) {
+                    all.push(c.clone());
+                }
+                sort_msg_sub_entries(&mut all, sort);
+                if let Some(at) = all
+                    .iter()
+                    .position(|e| e.subscription_key == c.subscription_key)
+                {
+                    if backwards {
+                        all.truncate(at);
+                        found.extend(all);
+                    } else {
+                        found.extend(all.into_iter().skip(at.saturating_add(1)));
+                    }
+                }
+            }
+        }
+        sort_msg_sub_entries(&mut found, sort);
+        let items: Vec<MsgSubEntry> = match window {
+            PageWindow::Forward { start, limit, .. } => {
+                found.into_iter().skip(start).take(limit).collect()
+            }
+            PageWindow::Backward { limit, .. } => {
+                let skip = found.len().saturating_sub(limit);
+                found.into_iter().skip(skip).collect()
+            }
+        };
+        let mut response = query::page_response(
+            i64::try_from(total).unwrap_or(i64::MAX),
+            items.first().map(|e| e.subscription_key),
+            items.last().map(|e| e.subscription_key),
+        );
+        response.has_more_total_items = capped;
+        Ok(MsgSubPage { items, response })
     }
 }
 
@@ -2049,6 +2602,385 @@ mod tests {
             page(hits),
             Err(CorrPageError::Narrow(NarrowFilter::Budget(400)))
         ));
+    }
+
+    /// Seeds the three `searchMessageSubscriptions` sources on the server's
+    /// first read-model shard: open subscriptions (some still open after a
+    /// non-interrupting correlation), a settled history with several
+    /// correlations per subscription (some message-start rows, some owned by
+    /// the unprojected instance 106), high-partition keys, and message start
+    /// subscriptions with their definitions.
+    fn seed_subscriptions(server: &ServerImpl, open: i64, settled: i64) {
+        let shards = server.store.shards();
+        let (_, shard) = shards.first().expect("a shard");
+        let high = ((5000u64 << 51) | 3) as i64;
+        shard
+            .with_read_conn(|c| {
+                use nanobpmn_read_model::query::rusqlite::params;
+                for i in 0..6i64 {
+                    c.execute(
+                        "INSERT INTO process_instances (key, process_id, \
+                         process_definition_id, process_definition_key, version, state, \
+                         start_date_ms, has_incident, tags, business_id) \
+                         VALUES (?1, ?2, ?2, ?3, 1, 0, 0, 0, '[]', ?4)",
+                        params![
+                            100 + i,
+                            format!("proc{}", i % 3),
+                            (900 + i).to_string(),
+                            (i % 2 == 0).then(|| format!("b{i}")),
+                        ],
+                    )?;
+                    c.execute(
+                        "INSERT INTO process_definitions (key, process_id, version) \
+                         VALUES (?1, ?2, ?3)",
+                        params![900 + i, format!("proc{}", i % 3), 1 + i % 2],
+                    )?;
+                }
+                // Attributes constant per subscription, derived from its key.
+                let attrs = |s: i64| {
+                    let u = (s as u64) % 1000;
+                    (
+                        100 + (u % 7) as i64,
+                        500 + (u % 9) as i64,
+                        format!("msg{}", u % 3),
+                        format!("ck{}", u % 5),
+                    )
+                };
+                let sub_key = |i: i64| if i % 13 == 0 { high - i } else { 3000 + i * 3 };
+                for i in 0..open {
+                    let s = sub_key(i);
+                    let (inst, eik, name, ck) = attrs(s);
+                    c.execute(
+                        "INSERT INTO message_subscriptions (subscription_key, instance_key, \
+                         element_instance_key, element_id, message_name, correlation_key, \
+                         created_at_ms, business_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                        params![
+                            s,
+                            inst,
+                            eik,
+                            format!("el{}", i % 4),
+                            name,
+                            ck,
+                            i % 10,
+                            (i % 3 == 0).then_some("hit"),
+                        ],
+                    )?;
+                }
+                for i in 0..settled {
+                    // Three correlations per subscription; every fifth
+                    // subscription is one of the open ones above.
+                    let g = i / 3;
+                    let s = if g % 5 == 0 {
+                        sub_key(g % open.max(1))
+                    } else if g % 17 == 0 {
+                        high + g
+                    } else {
+                        // Insertion order runs against key order.
+                        1_000_000 - g * 11
+                    };
+                    let (inst, eik, name, ck) = attrs(s);
+                    let eik = if g % 11 == 1 { 0 } else { eik };
+                    c.execute(
+                        "INSERT INTO correlated_message_subscriptions (message_key, \
+                         subscription_key, instance_key, element_instance_key, element_id, \
+                         message_name, correlation_key, correlation_time_ms, partition_id, \
+                         business_id, subscription_business_id, \
+                         subscription_business_id_captured) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, NULL, ?9, 1)",
+                        params![
+                            2000 + i,
+                            s,
+                            inst,
+                            eik,
+                            format!("el{}", i % 4),
+                            name,
+                            ck,
+                            i % 10,
+                            (g % 3 == 0).then_some("hit"),
+                        ],
+                    )?;
+                }
+                for (name, def) in [("msg1", 900), ("start-a", 901), ("start-b", 904)] {
+                    c.execute(
+                        "INSERT INTO message_start_subscriptions (message_name, \
+                         process_definition_key, process_id, start_element_id, tool_name, \
+                         tool_properties, created_at_ms) VALUES (?1, ?2, 'p', 'start', NULL, \
+                         '{}', 3)",
+                        params![name, def],
+                    )?;
+                }
+                Ok(())
+            })
+            .expect("seed");
+    }
+
+    fn sub_keys(p: &MsgSubPage) -> Vec<u64> {
+        p.items.iter().map(|e| e.subscription_key).collect()
+    }
+
+    /// Pages the walked and the reference read through every forward page
+    /// (by `endCursor`), back from each page (by `startCursor`), by offset
+    /// and unpaged, asserting both agree; returns the pages compared.
+    fn compare_subscription_pages(
+        server: &ServerImpl,
+        filter: Option<&models::MessageSubscriptionFilter>,
+        sort: &[query::SortKey],
+        (limit, back): (usize, usize),
+        budget: usize,
+    ) -> usize {
+        let pushed = Pushed::open(filter);
+        let order = subscription_walk_order(sort).expect("walkable");
+        let sort_label: Vec<(&str, bool)> = sort
+            .iter()
+            .map(|k| (k.field.as_str(), k.descending))
+            .collect();
+        let both = |page: Option<models::SearchQueryPageRequest>| {
+            let walked = server
+                .subscription_page_walked(filter, &pushed, sort, order, page.as_ref(), budget)
+                .ok()
+                .expect("walked page");
+            let reference = server
+                .subscription_page_in_memory(filter, sort, page.as_ref())
+                .ok()
+                .expect("reference page");
+            assert_eq!(
+                sub_keys(&walked),
+                sub_keys(&reference),
+                "{filter:?} {sort_label:?} {page:?}"
+            );
+            assert_eq!(
+                walked.response, reference.response,
+                "{filter:?} {sort_label:?} {page:?}"
+            );
+            walked
+        };
+        let mut compared = 0;
+        let mut after: Option<String> = None;
+        loop {
+            let page = both(Some(
+                serde_json::from_value(serde_json::json!({ "limit": limit, "after": after }))
+                    .unwrap(),
+            ));
+            compared += 1;
+            if let Some(start) = cursor(&page.response.start_cursor) {
+                both(Some(
+                    serde_json::from_value(serde_json::json!({ "limit": back, "before": start }))
+                        .unwrap(),
+                ));
+            }
+            assert!(compared < 200, "paging terminates");
+            match cursor(&page.response.end_cursor) {
+                Some(end) if page.items.len() == limit => after = Some(end),
+                _ => break,
+            }
+        }
+        both(Some(
+            serde_json::from_value(serde_json::json!({ "from": 5, "limit": 6 })).unwrap(),
+        ));
+        both(None);
+        compared
+    }
+
+    /// #4142: the walked `searchMessageSubscriptions` read (open rows and
+    /// settled history walked in order from the cursor, start subscriptions
+    /// merged in memory, residual filter checked per chunk) returns exactly
+    /// the reference in-memory page, cursors and total for every walkable
+    /// sort, filters with and without residual parts (state, type, joined
+    /// attributes), forward / offset / backward pages, high-partition keys,
+    /// still-open correlated subscriptions and unprojected instances.
+    #[tokio::test]
+    async fn walked_subscription_pages_equal_the_in_memory_reference() {
+        let server = ServerImpl::default();
+        seed_subscriptions(&server, 40, 90);
+        let all = server
+            .subscription_page_in_memory(None, &[], None)
+            .ok()
+            .expect("reference page");
+        let states: std::collections::BTreeSet<String> = all
+            .items
+            .iter()
+            .map(|e| format!("{}/{}", e.state, msg_sub_type_str(e)))
+            .collect();
+        assert_eq!(states.len(), 3, "every source is seeded: {states:?}");
+        let filters = [
+            None,
+            Some(serde_json::json!({ "messageName": "msg1" })),
+            Some(serde_json::json!({ "processDefinitionId": "proc1" })),
+            Some(serde_json::json!({ "messageSubscriptionState": "CORRELATED" })),
+            Some(serde_json::json!({ "messageSubscriptionState": "CREATED" })),
+            Some(serde_json::json!({ "messageSubscriptionType": "START_EVENT" })),
+            Some(serde_json::json!({ "messageSubscriptionType": "PROCESS_EVENT" })),
+            Some(serde_json::json!({ "processInstanceKey": "101" })),
+            Some(
+                serde_json::json!({ "elementId": { "$like": "el*" }, "correlationKey": { "$in": ["ck1", "ck3"] } }),
+            ),
+            Some(serde_json::json!({ "businessId": "hit" })),
+        ];
+        let fields = [
+            None,
+            Some("messageSubscriptionKey"),
+            Some("processInstanceKey"),
+            Some("elementInstanceKey"),
+            Some("messageName"),
+            Some("correlationKey"),
+        ];
+        let mut compared = 0;
+        for filter in &filters {
+            let filter: Option<models::MessageSubscriptionFilter> =
+                filter.clone().map(|f| serde_json::from_value(f).unwrap());
+            for field in fields {
+                for descending in [false, true] {
+                    if field.is_none() && descending {
+                        continue;
+                    }
+                    let sort: Vec<query::SortKey> = field
+                        .map(|f| query::SortKey {
+                            field: f.to_string(),
+                            descending,
+                        })
+                        .into_iter()
+                        .collect();
+                    compared += compare_subscription_pages(
+                        &server,
+                        filter.as_ref(),
+                        &sort,
+                        (7, 4),
+                        CANDIDATE_BUDGET,
+                    );
+                }
+            }
+        }
+        assert!(compared > 200, "the comparison is not vacuous: {compared}");
+    }
+
+    /// #4142: open rows and a settled history crossing several
+    /// [`WALK_CHUNK`] boundaries (three correlations per subscription, so a
+    /// chunk can split one), with a sparse residual filter: every page equals
+    /// the reference, and a budget running out mid-walk yields the 400 or
+    /// `hasMoreTotalItems`.
+    #[tokio::test]
+    async fn walked_subscription_pages_cross_chunk_boundaries() {
+        let server = ServerImpl::default();
+        seed_subscriptions(&server, 600, 1500);
+        for filter in [
+            None,
+            Some(serde_json::json!({ "businessId": "hit" })),
+            Some(serde_json::json!({ "messageSubscriptionState": "CORRELATED" })),
+        ] {
+            let filter: Option<models::MessageSubscriptionFilter> =
+                filter.map(|f| serde_json::from_value(f).unwrap());
+            for descending in [false, true] {
+                let sort = [query::SortKey {
+                    field: "messageSubscriptionKey".to_string(),
+                    descending,
+                }];
+                compare_subscription_pages(
+                    &server,
+                    filter.as_ref(),
+                    &sort,
+                    (97, 13),
+                    CANDIDATE_BUDGET,
+                );
+            }
+        }
+        // A budget of 300 rows per source runs out inside the doubled chunk.
+        let hit: models::MessageSubscriptionFilter =
+            serde_json::from_value(serde_json::json!({ "businessId": "hit" })).unwrap();
+        let pushed = Pushed::open(Some(&hit));
+        let page = |limit: usize| {
+            let p: models::SearchQueryPageRequest =
+                serde_json::from_value(serde_json::json!({ "limit": limit })).unwrap();
+            server.subscription_page_walked(
+                Some(&hit),
+                &pushed,
+                &[],
+                (layer::SubscriptionOrder::SubscriptionKey, false),
+                Some(&p),
+                300,
+            )
+        };
+        let bounded = page(3).ok().expect("page satisfied within the budget");
+        assert_eq!(bounded.items.len(), 3);
+        assert!(bounded.response.has_more_total_items);
+        assert!(matches!(
+            page(1000),
+            Err(CorrPageError::Narrow(NarrowFilter::Budget(300)))
+        ));
+    }
+
+    /// #4142: a cursor whose subscription is gone, or no longer matches the
+    /// filter, is rejected by the walked read exactly as by the reference.
+    #[tokio::test]
+    async fn walked_subscription_pages_reject_unknown_cursors() {
+        let server = ServerImpl::default();
+        seed_subscriptions(&server, 40, 90);
+        let created: models::MessageSubscriptionFilter =
+            serde_json::from_value(serde_json::json!({ "messageSubscriptionState": "CREATED" }))
+                .unwrap();
+        // A settled subscription's key, then one that never existed.
+        let settled = 1_000_000 - 22;
+        for (filter, key) in [(Some(&created), settled), (None, 1)] {
+            let gone = <u64 as query::CursorKey>::encode(key);
+            for json in [
+                serde_json::json!({ "limit": 3, "after": gone }),
+                serde_json::json!({ "limit": 3, "before": gone }),
+            ] {
+                let p: models::SearchQueryPageRequest = serde_json::from_value(json).unwrap();
+                let walked = server.subscription_page_walked(
+                    filter,
+                    &Pushed::open(filter),
+                    &[],
+                    (layer::SubscriptionOrder::SubscriptionKey, false),
+                    Some(&p),
+                    CANDIDATE_BUDGET,
+                );
+                let reference = server.subscription_page_in_memory(filter, &[], Some(&p));
+                assert!(matches!(walked, Err(CorrPageError::Cursor(_))));
+                assert!(matches!(reference, Err(CorrPageError::Cursor(_))));
+            }
+        }
+    }
+
+    /// #4142: an unfiltered search walks only the subscription-key order (an
+    /// index serves it on every source); the other native orders walk under
+    /// a keyed filter, and joined or per-correlation attributes never walk.
+    #[test]
+    fn only_index_served_or_keyed_subscription_walks_are_admitted() {
+        let pushed = |json: serde_json::Value| Pushed::open(Some(&open_filter(json)));
+        let unfiltered = Pushed::default();
+        let by_name = pushed(serde_json::json!({ "messageName": "m" }));
+        let by_instance = pushed(serde_json::json!({ "processInstanceKey": "7" }));
+        for field in [
+            "messageSubscriptionKey",
+            "processInstanceKey",
+            "elementInstanceKey",
+            "messageName",
+            "correlationKey",
+        ] {
+            let order = layer::SubscriptionOrder::from_field(field).unwrap();
+            let served = field == "messageSubscriptionKey";
+            assert_eq!(subscription_walk_admitted(order, &unfiltered), served);
+            assert_eq!(subscription_walk_admitted(order, &by_name), served);
+            assert!(subscription_walk_admitted(order, &by_instance), "{field}");
+        }
+        for field in [
+            "elementId",
+            "lastUpdatedDate",
+            "processDefinitionId",
+            "processDefinitionKey",
+            "processDefinitionVersion",
+            "messageSubscriptionState",
+        ] {
+            let sort = [query::SortKey {
+                field: field.to_string(),
+                descending: false,
+            }];
+            assert_eq!(subscription_walk_order(&sort), None, "{field}");
+        }
+        assert_eq!(
+            subscription_walk_order(&[]),
+            Some((layer::SubscriptionOrder::SubscriptionKey, false))
+        );
     }
 
     /// Partition 4096+ keys are stored as negative `i64`s; `$eq` and `$in`

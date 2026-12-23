@@ -925,6 +925,345 @@ fn walk_index_served(
     Ok(out)
 }
 
+/// A native column a `searchMessageSubscriptions` page can be walked in
+/// (#4142): one whose value is constant per subscription, so a walk over
+/// the settled history (several correlations per subscription) cuts its
+/// chunks between whole subscriptions. `elementId` (a migration re-points
+/// it) and `lastUpdatedDate` (the latest correlation's time) change between
+/// correlations, and joined attributes are not stored here: those keep the
+/// in-memory reference path. Ties break by `subscription_key` ascending,
+/// unsigned, as the reference `sort_items` breaks them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubscriptionOrder {
+    SubscriptionKey,
+    InstanceKey,
+    ElementInstanceKey,
+    MessageName,
+    CorrelationKey,
+}
+
+impl SubscriptionOrder {
+    /// The order for the Camunda `searchMessageSubscriptions` sort field
+    /// `field`; `None` for a field this walk cannot order.
+    pub fn from_field(field: &str) -> Option<Self> {
+        Some(match field {
+            "messageSubscriptionKey" => Self::SubscriptionKey,
+            "processInstanceKey" => Self::InstanceKey,
+            "elementInstanceKey" => Self::ElementInstanceKey,
+            "messageName" => Self::MessageName,
+            "correlationKey" => Self::CorrelationKey,
+            _ => return None,
+        })
+    }
+
+    /// The column (the same name in the open table and the history) and
+    /// whether it holds a `u64` engine key as its `i64` bits.
+    fn column(self) -> (&'static str, bool) {
+        match self {
+            Self::SubscriptionKey => ("subscription_key", true),
+            Self::InstanceKey => ("instance_key", true),
+            Self::ElementInstanceKey => ("element_instance_key", true),
+            Self::MessageName => ("message_name", false),
+            Self::CorrelationKey => ("correlation_key", false),
+        }
+    }
+
+    /// Whether every source serves this order from an index: the open
+    /// table's `subscription_key` primary key and the history's
+    /// `subscription_key` index, each read one signed half at a time. Any
+    /// other order sorts its candidates, so the caller walks it only under a
+    /// keyed filter that bounds them.
+    pub fn index_served(self) -> bool {
+        matches!(self, Self::SubscriptionKey)
+    }
+
+    /// The parameters a walk's cursor seek binds (see
+    /// [`CorrelationOrder::seek_params`]).
+    pub fn seek_params(self) -> usize {
+        if self.index_served() {
+            return 1;
+        }
+        let width = |key: bool| if key { 2usize } else { 1 };
+        let n = width(self.column().1).saturating_add(2);
+        n.saturating_mul(n.saturating_add(1)) / 2
+    }
+
+    /// The stored value of this column in an open subscription row.
+    pub fn open_value(self, row: &MessageSubscriptionRow) -> Value {
+        match self {
+            Self::SubscriptionKey => Value::Int(row.subscription_key as i64),
+            Self::InstanceKey => Value::Int(row.instance_key as i64),
+            Self::ElementInstanceKey => Value::Int(row.element_instance_key as i64),
+            Self::MessageName => Value::Text(row.message_name.clone()),
+            Self::CorrelationKey => Value::Text(row.correlation_key.clone()),
+        }
+    }
+
+    /// The stored value of this column in a correlation row.
+    pub fn correlation_value(self, row: &CorrelatedMessageSubscriptionRow) -> Value {
+        match self {
+            Self::SubscriptionKey => Value::Int(row.subscription_key as i64),
+            Self::InstanceKey => Value::Int(row.instance_key as i64),
+            Self::ElementInstanceKey => Value::Int(row.element_instance_key as i64),
+            Self::MessageName => Value::Text(row.message_name.clone()),
+            Self::CorrelationKey => Value::Text(row.correlation_key.clone()),
+        }
+    }
+}
+
+/// A walk position in a [`SubscriptionOrder`]: the stored order value
+/// (never NULL) and the subscription key breaking ties.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SubscriptionPos {
+    pub at: Value,
+    pub subscription_key: u64,
+}
+
+/// One ordered subscription read (#4142): `order` (`descending` or not),
+/// walked in reverse when `backwards` (a `searchBefore` page), strictly
+/// after `from` in walk order, at most `limit` rows.
+#[derive(Clone, Copy, Debug)]
+pub struct SubscriptionWalk<'a> {
+    pub order: SubscriptionOrder,
+    pub descending: bool,
+    pub backwards: bool,
+    pub from: Option<&'a SubscriptionPos>,
+    pub limit: usize,
+}
+
+/// The rows of `resource` (selected as `cols` from `table`) matching
+/// `predicates` and `extra`, read in `walk` order. A
+/// [`SubscriptionOrder::index_served`] order reads each signed half of
+/// `subscription_key` as one index range; any other order sorts the
+/// candidates by the lexicographic terms (sign, value, then the
+/// subscription-key tiebreak).
+fn subscriptions_in_order<T>(
+    conn: &Connection,
+    (resource, cols, extra): (&ResourceDecl, &str, Option<&str>),
+    predicates: &[Predicate],
+    walk: SubscriptionWalk<'_>,
+    map: fn(&rusqlite::Row) -> rusqlite::Result<T>,
+) -> Result<Vec<T>, ReadModelError> {
+    let where_ = crate::query::predicate_clauses(resource, predicates)?;
+    if let Some(p) = where_.residual.first() {
+        return Err(ReadModelError::InvalidValue {
+            field: p.field.clone(),
+            reason: "ordered subscription reads push every predicate into SQL",
+        });
+    }
+    if where_
+        .params
+        .len()
+        .saturating_add(walk.order.seek_params())
+        .saturating_add(1)
+        > MAX_CANDIDATE_PARAMS
+    {
+        return Err(ReadModelError::InvalidValue {
+            field: predicates
+                .iter()
+                .max_by_key(|p| p.values.len())
+                .map(|p| p.field.clone())
+                .unwrap_or_default(),
+            reason: TOO_MANY_VALUES,
+        });
+    }
+    let mut clauses = where_.clauses;
+    clauses.extend(extra.map(str::to_owned));
+    let table = resource.table;
+    let primary_ascending = walk.descending == walk.backwards;
+    let run = |sql: &str, params: Vec<Value>| -> Result<Vec<T>, ReadModelError> {
+        let mut stmt = conn.prepare_cached(sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), map)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    };
+    let limit_value = |n: usize| Value::Int(i64::try_from(n).unwrap_or(i64::MAX));
+    if walk.order.index_served() {
+        let bound = walk.from.map(|p| p.subscription_key as i64);
+        let first_negative = signed_ranges(primary_ascending)[0];
+        let mut out = Vec::new();
+        for negative in signed_ranges(primary_ascending) {
+            let range_bound = match bound {
+                Some(b) if (b < 0) == negative => Some(b),
+                Some(b) if first_negative == (b < 0) => None,
+                Some(_) => continue,
+                None => None,
+            };
+            let n = walk.limit.saturating_sub(out.len());
+            if n == 0 {
+                break;
+            }
+            let mut all = clauses.clone();
+            all.push(format!(
+                "subscription_key {} 0",
+                if negative { "<" } else { ">=" }
+            ));
+            let mut params = where_.params.clone();
+            if let Some(b) = range_bound {
+                all.push(format!(
+                    "subscription_key {} ?",
+                    if primary_ascending { ">" } else { "<" }
+                ));
+                params.push(Value::Int(b));
+            }
+            params.push(limit_value(n));
+            let sql = format!(
+                "SELECT {cols} FROM {table} WHERE {} ORDER BY subscription_key {} LIMIT ?",
+                all.join(" AND "),
+                if primary_ascending { "ASC" } else { "DESC" }
+            );
+            out.extend(run(&sql, params)?);
+        }
+        return Ok(out);
+    }
+    // (expression, ascending, start value)
+    let mut terms: Vec<(String, bool, Option<Value>)> = Vec::new();
+    let mut push = |column: &str, is_key: bool, ascending: bool, at: Option<Value>| {
+        if is_key {
+            let neg = at.as_ref().map(|v| match v {
+                Value::Int(i) => Value::Int(i64::from(*i < 0)),
+                other => other.clone(),
+            });
+            terms.push((format!("({column} < 0)"), ascending, neg));
+        }
+        terms.push((column.to_owned(), ascending, at));
+    };
+    let (column, is_key) = walk.order.column();
+    push(
+        column,
+        is_key,
+        primary_ascending,
+        walk.from.map(|p| p.at.clone()),
+    );
+    push(
+        "subscription_key",
+        true,
+        !walk.backwards,
+        walk.from.map(|p| Value::Int(p.subscription_key as i64)),
+    );
+    let mut params = where_.params;
+    if walk.from.is_some() {
+        let mut arms = Vec::new();
+        for (i, (expr, ascending, at)) in terms.iter().enumerate() {
+            let mut conj: Vec<String> = Vec::new();
+            for (prev, _, prev_at) in terms.iter().take(i) {
+                conj.push(format!("{prev} = ?"));
+                params.push(prev_at.clone().unwrap_or(Value::Null));
+            }
+            conj.push(format!("{expr} {} ?", if *ascending { ">" } else { "<" }));
+            params.push(at.clone().unwrap_or(Value::Null));
+            arms.push(format!("({})", conj.join(" AND ")));
+        }
+        clauses.push(format!("({})", arms.join(" OR ")));
+    }
+    let order_by: Vec<String> = terms
+        .iter()
+        .map(|(e, asc, _)| format!("{e} {}", if *asc { "ASC" } else { "DESC" }))
+        .collect();
+    let where_sql = if clauses.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", clauses.join(" AND "))
+    };
+    params.push(limit_value(walk.limit));
+    let sql = format!(
+        "SELECT {cols} FROM {table}{where_sql} ORDER BY {} LIMIT ?",
+        order_by.join(", ")
+    );
+    run(&sql, params)
+}
+
+/// The open subscriptions matching `predicates` (every one pushed into
+/// SQL), in `walk` order (#4142).
+pub fn open_subscriptions_in_order(
+    conn: &Connection,
+    predicates: &[Predicate],
+    walk: SubscriptionWalk<'_>,
+) -> Result<Vec<MessageSubscriptionRow>, ReadModelError> {
+    subscriptions_in_order(
+        conn,
+        (&MESSAGE_SUBSCRIPTIONS, MESSAGE_SUBSCRIPTION_COLS, None),
+        predicates,
+        walk,
+        map_message_subscription,
+    )
+}
+
+/// The instance-scoped correlations matching `predicates`, in `walk` order
+/// (#4142): the rows of one subscription are adjacent (the order value is
+/// constant per subscription and the tiebreak is the subscription key), in
+/// no particular order among themselves, and `LIMIT` may split the last
+/// subscription's rows. A caller resuming strictly after that row's
+/// position skips the rest of its rows, so it reads each subscription once
+/// and picks its latest correlation with [`latest_settled_correlation`].
+pub fn settled_correlations_in_order(
+    conn: &Connection,
+    predicates: &[Predicate],
+    walk: SubscriptionWalk<'_>,
+) -> Result<Vec<CorrelatedMessageSubscriptionRow>, ReadModelError> {
+    subscriptions_in_order(
+        conn,
+        (
+            &CORRELATED_MESSAGE_SUBSCRIPTIONS,
+            CORRELATED_MESSAGE_SUBSCRIPTION_COLS,
+            Some(INSTANCE_SCOPED),
+        ),
+        predicates,
+        walk,
+        map_correlated_message_subscription,
+    )
+}
+
+/// The latest (last projected, highest `rowid`) instance-scoped correlation
+/// of `subscription_key` matching `predicates` on this shard, by an index
+/// seek: the row the settled-history derivation keeps for the subscription.
+pub fn latest_settled_correlation(
+    conn: &Connection,
+    predicates: &[Predicate],
+    subscription_key: u64,
+) -> Result<Option<CorrelatedMessageSubscriptionRow>, ReadModelError> {
+    let where_ = crate::query::predicate_clauses(&CORRELATED_MESSAGE_SUBSCRIPTIONS, predicates)?;
+    if let Some(p) = where_.residual.first() {
+        return Err(ReadModelError::InvalidValue {
+            field: p.field.clone(),
+            reason: "ordered subscription reads push every predicate into SQL",
+        });
+    }
+    let mut clauses = where_.clauses;
+    clauses.push(INSTANCE_SCOPED.to_owned());
+    clauses.push("subscription_key = ?".to_owned());
+    let mut params = where_.params;
+    params.push(Value::Int(subscription_key as i64));
+    if params.len() > MAX_CANDIDATE_PARAMS {
+        return Err(ReadModelError::InvalidValue {
+            field: "subscriptionKey".to_owned(),
+            reason: TOO_MANY_VALUES,
+        });
+    }
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {CORRELATED_MESSAGE_SUBSCRIPTION_COLS} FROM {HIST} WHERE {} \
+         ORDER BY rowid DESC LIMIT 1",
+        clauses.join(" AND ")
+    ))?;
+    let mut rows = stmt.query_map(
+        rusqlite::params_from_iter(params.iter()),
+        map_correlated_message_subscription,
+    )?;
+    Ok(rows.next().transpose()?)
+}
+
+/// The open subscription `subscription_key` on this shard, by primary key
+/// (the row a `searchMessageSubscriptions` cursor may name).
+pub fn open_subscription_by_key(
+    conn: &Connection,
+    subscription_key: u64,
+) -> Result<Option<MessageSubscriptionRow>, ReadModelError> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {MESSAGE_SUBSCRIPTION_COLS} FROM {OPEN} WHERE subscription_key = ?"
+    ))?;
+    let mut rows = stmt.query_map([subscription_key as i64], map_message_subscription)?;
+    Ok(rows.next().transpose()?)
+}
+
 /// The correlation `(message_key, subscription_key)` on this shard, by
 /// primary key (the row a correlated-search cursor names).
 pub fn correlation_by_key(
