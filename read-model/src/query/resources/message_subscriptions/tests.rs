@@ -1168,3 +1168,111 @@ fn selective_equalities_pick_their_own_key_order_index() {
         );
     }
 }
+
+/// A store written by a build before #3995 (no open-table sort indexes, and
+/// the filter indexes on their old single-column / pair shapes) is upgraded
+/// at reopen: the new indexes are created, the reshaped ones rebuilt, and
+/// every admitted open shape is page-bounded again. Indexes apply at every
+/// open, so no schema version bump is involved.
+#[test]
+fn reopening_a_pre_3995_store_bounds_every_admitted_open_shape() {
+    use crate::query::testing::shape_is_page_bounded;
+    let added: Vec<&str> = INDEXES
+        .iter()
+        .filter(|i| i.table == "message_subscriptions")
+        .map(|i| i.name)
+        .collect();
+    let (store, dir) = crate::query::resources::tests::reopen_without_indexes("3995", &added);
+    drop(store);
+    let path = dir.join("rm.sqlite");
+    {
+        // The pre-#3995 shapes of the indexes it reshaped.
+        let c = Connection::open(&path).unwrap();
+        for n in &added {
+            c.execute_batch(&format!("DROP INDEX main.\"{n}\""))
+                .unwrap();
+        }
+        c.execute_batch(
+            "CREATE INDEX qx_message_subscriptions_message_name \
+               ON message_subscriptions (message_name);
+             CREATE INDEX qx_message_subscriptions_correlation_key \
+               ON message_subscriptions (correlation_key);
+             CREATE INDEX qx_message_subscriptions_element_id \
+               ON message_subscriptions (element_id);
+             CREATE INDEX qx_message_subscriptions_name_correlation_key \
+               ON message_subscriptions (message_name, correlation_key);",
+        )
+        .unwrap();
+        for a in OPEN_ADMITTED_SHAPES {
+            if a.filter.is_none() && a.sort.is_none() {
+                assert!(
+                    !shape_is_page_bounded(&c, &MESSAGE_SUBSCRIPTIONS, a).unwrap(),
+                    "the old store already bounds the default page"
+                );
+            }
+        }
+    }
+    let store = ReadStore::open(Some(&path)).unwrap();
+    store
+        .with_read_conn(|c| {
+            for a in OPEN_ADMITTED_SHAPES {
+                assert!(
+                    shape_is_page_bounded(c, &MESSAGE_SUBSCRIPTIONS, a)?,
+                    "{a:?} unbounded after reopen"
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The native ordered read of the open table (`open_subscriptions_in_order`)
+/// must follow an index for every filter column, in both signed halves and
+/// both directions: no temp B-tree sort before `LIMIT` (#4234 review).
+#[test]
+fn open_ordered_halves_follow_an_index_without_sorting() {
+    let store = ReadStore::open(None).unwrap();
+    store
+        .with_read_conn(|c| {
+            let filters: &[&[&str]] = &[
+                &[],
+                &["message_name = ?"],
+                &["correlation_key = ?"],
+                &["element_id = ?"],
+                &["message_name = ?", "correlation_key = ?"],
+                &["element_id = ?", "correlation_key = ?"],
+            ];
+            for filter in filters {
+                for negative in [true, false] {
+                    for ascending in [true, false] {
+                        let mut clauses: Vec<String> =
+                            filter.iter().map(|s| (*s).to_owned()).collect();
+                        clauses.extend(signed_half_clauses(OPEN, negative));
+                        let sql = subscription_range_sql(
+                            OPEN,
+                            MESSAGE_SUBSCRIPTION_COLS,
+                            &clauses,
+                            ascending,
+                            "",
+                        );
+                        let mut params: Vec<Value> =
+                            filter.iter().map(|_| Value::Text("x".into())).collect();
+                        params.push(Value::Int(10));
+                        let plan = crate::query::read::explain(c, &sql, &params)?;
+                        let text = format!("{plan:?}");
+                        assert!(
+                            !text.contains("TEMP B-TREE"),
+                            "{filter:?} negative={negative} asc={ascending} sorts: {plan:?}"
+                        );
+                        if !filter.is_empty() {
+                            assert!(!plan_scans(&plan, OPEN), "{filter:?} scans: {plan:?}");
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+}

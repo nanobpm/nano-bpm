@@ -98,8 +98,32 @@ fn spec(predicates: Vec<Predicate>, sort: Option<Sort>) -> QuerySpec {
     }
 }
 
-/// `processDefinitionId = <the last fixture definition>`, newest first.
+/// `processDefinitionId = <the last fixture definition>`, newest first; then
+/// a selective filter whose order no composite index serves (#3886):
+/// `state = 0` (the fixture's ~2% open instances) newest first, first page
+/// and deep cursor. Both costs sum into the route's probe, so a filtered
+/// deep keyset read that degrades to walking the history shows here.
 fn instances_probe(s: &ReadStore) -> ProbeOutcome {
+    let by_definition = definition_page(s);
+    let selective = layer_page(
+        s,
+        &PROCESS_INSTANCES,
+        spec(
+            vec![Predicate::new("state", Op::Eq, vec![Value::Int(0)])],
+            Some(Sort {
+                field: "startDate".to_string(),
+                descending: true,
+            }),
+        ),
+        |s, k| s.process_instance(k).is_some(),
+    );
+    ProbeOutcome {
+        rows_scanned: by_definition.rows_scanned + selective.rows_scanned,
+        rows_returned: by_definition.rows_returned.max(selective.rows_returned),
+    }
+}
+
+fn definition_page(s: &ReadStore) -> ProbeOutcome {
     layer_page(
         s,
         &PROCESS_INSTANCES,
