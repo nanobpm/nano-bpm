@@ -91,6 +91,7 @@ pub const DECISION_DEFINITIONS: ResourceDecl = ResourceDecl {
             ORD_OPS,
         ),
     ],
+    seeds: &[],
     guards: &[],
 };
 
@@ -122,6 +123,7 @@ pub const DECISION_REQUIREMENTS: ResourceDecl = ResourceDecl {
         field("version", "version", ColumnType::Integer, ORD_OPS),
         field("resourceName", "resource_name", ColumnType::Text, TEXT_OPS),
     ],
+    seeds: &[],
     guards: &[],
 };
 
