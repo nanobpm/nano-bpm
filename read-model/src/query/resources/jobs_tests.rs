@@ -792,7 +792,12 @@ fn reopening_an_older_store_adds_the_job_seek_indexes() {
     let new: Vec<&str> = INDEXES
         .iter()
         .map(|i| i.name)
-        .filter(|n| n.ends_with("_desc") || *n == "qx_jobs_closed_state")
+        .filter(|n| {
+            // The `_<field>_created_desc` twins are #3994's.
+            (n.ends_with("_desc")
+                && (!n.ends_with("_created_desc") || *n == "qx_jobs_created_desc"))
+                || *n == "qx_jobs_closed_state"
+        })
         .collect();
     assert_eq!(new.len(), 7, "{new:?}");
     let (store, dir) = super::super::tests::reopen_without_indexes("3880", &new);
@@ -1014,4 +1019,51 @@ fn presence_floor_alone_does_not_scale_with_history() {
     let small = steps(200);
     let large = steps(5_000);
     assert_eq!(small, large, "a presence floor sorts the whole history");
+}
+
+/// An existing store opened by a build without the #3994 admitted-shape
+/// indexes gains them on reopen (indexes apply at every open, so no schema
+/// version bump), and the reopened store serves every admitted shape, hot
+/// and cold, without a temp sort.
+#[test]
+fn reopening_an_older_store_adds_the_admitted_shape_indexes() {
+    use crate::query::testing::shape_is_page_bounded;
+    let new = [
+        "qx_jobs_type_created",
+        "qx_jobs_type_created_desc",
+        "qx_jobs_element_id_created",
+        "qx_jobs_element_id_created_desc",
+        "qx_jobs_definition_id_created",
+        "qx_jobs_definition_id_created_desc",
+        "qx_jobs_retries_left_created",
+        "qx_jobs_retries_left_created_desc",
+        // Redeclared flag-leading by #3994.
+        "qx_jobs_retries_left",
+    ];
+    for n in new {
+        assert!(INDEXES.iter().any(|i| i.name == n), "{n} is declared");
+    }
+    let mut dropped: Vec<String> = new.iter().map(|n| (*n).to_owned()).collect();
+    dropped.extend(
+        new.iter()
+            .map(|n| n.replacen("qx_jobs_", "qx_jobs_cold_", 1)),
+    );
+    let dropped: Vec<&str> = dropped.iter().map(String::as_str).collect();
+    let (store, dir) = super::super::tests::reopen_without_indexes("3994", &dropped);
+    store
+        .with_read_conn(|c| {
+            for table in [&JOBS, &JOBS_COLD] {
+                for shape in ADMITTED_SHAPES {
+                    assert!(
+                        shape_is_page_bounded(c, table, shape)?,
+                        "{}: {shape:?}",
+                        table.name
+                    );
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+    std::fs::remove_dir_all(&dir).unwrap();
 }
