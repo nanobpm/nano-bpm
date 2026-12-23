@@ -1644,6 +1644,7 @@ fn snapshot_without_latch_field_relatches_from_pending_fanouts() {
 /// the pre-#3455 v8 slot; only the downgrade fence selects v12.
 #[test]
 fn snapshot_format_version_orders_the_latches() {
+    use crate::PRE_CAPABILITY_ACTIVATION_SNAPSHOT_FORMAT_VERSION as V17;
     use crate::{
         snapshot_format_version as v, PRE_ADHOC_CONTAINER_OUTPUTS_SNAPSHOT_FORMAT_VERSION as V16,
         PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION as V9,
@@ -1658,7 +1659,6 @@ fn snapshot_format_version_orders_the_latches() {
         PRE_SIGNAL_OUTPUT_STAGING_SNAPSHOT_FORMAT_VERSION as V15,
         PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION as V5, SNAPSHOT_FORMAT_VERSION as V18,
     };
-    use crate::PRE_CAPABILITY_ACTIVATION_SNAPSHOT_FORMAT_VERSION as V17;
     for mask in 0u16..8192 {
         let activated = mask & 4096 != 0;
         let staged = mask & 512 != 0;

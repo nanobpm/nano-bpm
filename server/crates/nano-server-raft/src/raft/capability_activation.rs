@@ -19,13 +19,13 @@
 //! The feature names are the stable capability strings peers advertise. A
 //! name this build does not know fails the decode closed.
 
+pub use nano_falcon_protocol::cluster_join::FEATURE_CAPABILITY_ACTIVATION_LATCH;
 use nano_falcon_protocol::cluster_join::{
     FEATURE_ADHOC_SCRIPT_TOOLS, FEATURE_ADHOC_TOOL_BOUNDARIES, FEATURE_CALLER_ATTRIBUTION,
     FEATURE_CANCEL_SUSPENDED_INSTANCE, FEATURE_CONFIG_DISTRIBUTION,
     FEATURE_DEPLOYMENT_REUSED_DEFINITION, FEATURE_STORED_VALUE_BOUNDS,
     FEATURE_STORED_VALUE_BOUNDS_V2, FEATURE_TERMINAL_DEADLINES, FEATURE_USAGE_METRICS,
 };
-pub use nano_falcon_protocol::cluster_join::FEATURE_CAPABILITY_ACTIVATION_LATCH;
 
 use super::batcher::SEQUENCE_FLOW_IDS_FEATURE;
 
@@ -122,9 +122,8 @@ mod tests {
             for mask in 0u8..64 {
                 let latched: Vec<bool> = (0..3).map(|i| mask & (1 << i) != 0).collect();
                 let live: Vec<bool> = (0..3).map(|i| mask & (8 << i) != 0).collect();
-                let expected: Vec<usize> = (0..3)
-                    .filter(|&i| gate && live[i] && !latched[i])
-                    .collect();
+                let expected: Vec<usize> =
+                    (0..3).filter(|&i| gate && live[i] && !latched[i]).collect();
                 assert_eq!(due_activations(gate, &latched, &live), expected);
             }
         }

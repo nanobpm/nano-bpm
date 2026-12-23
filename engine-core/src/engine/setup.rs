@@ -616,8 +616,7 @@ impl Engine {
     pub(super) fn emit_capability_activation(&mut self, log: &mut Vec<Event>) {
         let mut features: Vec<String> = Vec::new();
         for feature in &self.capability_activation_envelope {
-            if !self.state.activated_capabilities.contains(feature) && !features.contains(feature)
-            {
+            if !self.state.activated_capabilities.contains(feature) && !features.contains(feature) {
                 features.push(feature.clone());
             }
         }
@@ -627,7 +626,13 @@ impl Engine {
         }
         features.sort();
         let partition = self.partition_id;
-        self.emit(log, Event::CapabilitiesActivated { partition, features });
+        self.emit(
+            log,
+            Event::CapabilitiesActivated {
+                partition,
+                features,
+            },
+        );
     }
 
     /// Sets whether the NEXT cluster-variable / global-task-listener

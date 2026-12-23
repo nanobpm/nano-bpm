@@ -37,5 +37,30 @@ unsupported, so **one member that is down closes every
 | START_ADMISSION_SHED | no | under disk pressure, starts are not shed |
 | REPLICA_DIGEST / _CUTOVER | cutover latch re-arms | none visible (divergence check paused) |
 
-Status: inventory only. The user-visible, unlatched gates (11) still need a
-one-way activation; see the PR for the open design decision.
+## Status
+
+Resolved by https://github.com/nanobpm/nano-bpm/pull/4256 (cluster version
+23, [upgrade note](../upgrading/cluster-version-23.md)):
+
+- **The 11 user-visible, unlatched gates** (TERMINAL_DEADLINES,
+  CANCEL_SUSPENDED_INSTANCE, STORED_VALUE_BOUNDS, STORED_VALUE_BOUNDS_V2,
+  ADHOC_TOOL_BOUNDARIES, ADHOC_SCRIPT_TOOLS, DEPLOYMENT_REUSED_DEFINITION,
+  CONFIG_DISTRIBUTION, USAGE_METRICS, CALLER_ATTRIBUTION, SEQUENCE_FLOW_IDS)
+  are activated through one generic one-way latch
+  (`capability-activation-latch-v1`, `LATCHABLE_FEATURES` in
+  `server/crates/nano-server-raft/src/raft/capability_activation.rs`). The
+  leader names a feature in an entry's `activate_capabilities` once every
+  member advertises it and the latch capability; every replica journals
+  `CapabilitiesActivated`. After that the batcher treats the gate as open
+  from applied state, so the strips (terminal deadlines, cancel-suspended,
+  caller attribution, sequence-flow ids) stop as well. Tests:
+  `every_latchable_gate_survives_a_voter_down_and_a_leader_change` and
+  `a_mixed_version_group_never_latches_a_capability`.
+- **The dedicated latches** (MESSAGE_CORRELATION_ACK, EVENT_GATEWAY_RUNTIME,
+  BOUNDARY_CANCELING_LISTENERS, SUBSCRIPTION_PROCESS_ID_ENVELOPE,
+  MESSAGE_CORRELATION_ACK_V2, START_DISPATCH_ACK, ADHOC_CONTAINER_OUTPUTS)
+  are unchanged.
+- **The gates whose fallback is harmless** (FANOUT_BOUNDS,
+  FANOUT_BYTE_BOUNDS, SIGNAL_OUTPUT_STAGING, FANOUT_TEARDOWN_CONTINUATIONS,
+  SCOPE_TEARDOWN_STAGES, START_ADMISSION_SHED, REPLICA_DIGEST / _CUTOVER)
+  stay per entry, each with a comment at the gate saying why.

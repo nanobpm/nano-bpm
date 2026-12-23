@@ -181,9 +181,7 @@ fn control_frame_key(state: &nanobpmn_engine_core::State) -> &'static str {
     let version = state.snapshot_format_version();
     if version >= nanobpmn_engine_core::SNAPSHOT_FORMAT_VERSION {
         "capability_activation_control"
-    } else if version
-        >= nanobpmn_engine_core::PRE_CAPABILITY_ACTIVATION_SNAPSHOT_FORMAT_VERSION
-    {
+    } else if version >= nanobpmn_engine_core::PRE_CAPABILITY_ACTIVATION_SNAPSHOT_FORMAT_VERSION {
         "adhoc_container_outputs_control"
     } else if version >= nanobpmn_engine_core::PRE_ADHOC_CONTAINER_OUTPUTS_SNAPSHOT_FORMAT_VERSION {
         "signal_output_staging_control"

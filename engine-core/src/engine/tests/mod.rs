@@ -10,13 +10,13 @@ use crate::ActivateElementInstruction;
 // into the file matching its concern; shared helpers stay here.
 mod adhoc;
 mod adhoc_container_outputs;
-mod capability_activation;
 mod adhoc_drain_scaling;
 mod agent_scan_guard;
 mod boundary;
 mod boundary_canceling_listeners;
 mod bounds_fuzz;
 mod call_activity;
+mod capability_activation;
 mod cluster_variables;
 mod compensation_activity_ref;
 mod compensation_escalation;

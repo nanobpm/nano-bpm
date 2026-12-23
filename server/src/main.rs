@@ -29542,12 +29542,11 @@ impl ServerImpl {
         // and the latch itself. Seeded from the peer set like the
         // transport-latched features, so admission never accepts a peer
         // the outbound transport already rejects.
-        let mut activated: Vec<&'static str> = std::iter::once(
-            crate::raft::FEATURE_CAPABILITY_ACTIVATION_LATCH,
-        )
-        .chain(crate::raft::LATCHABLE_FEATURES)
-        .filter(|f| self.peers.requires_feature(f))
-        .collect();
+        let mut activated: Vec<&'static str> =
+            std::iter::once(crate::raft::FEATURE_CAPABILITY_ACTIVATION_LATCH)
+                .chain(crate::raft::LATCHABLE_FEATURES)
+                .filter(|f| self.peers.requires_feature(f))
+                .collect();
         let mut models: Vec<&'static str> =
             nanobpmn_engine_core::model_capability::MODEL_CAPABILITIES
                 .iter()
@@ -29703,10 +29702,9 @@ impl ServerImpl {
             {
                 Ok(Some((flags, caps, latched))) => {
                     if !latched.is_empty() {
-                        for feature in std::iter::once(
-                            crate::raft::FEATURE_CAPABILITY_ACTIVATION_LATCH,
-                        )
-                        .chain(latched)
+                        for feature in
+                            std::iter::once(crate::raft::FEATURE_CAPABILITY_ACTIVATION_LATCH)
+                                .chain(latched)
                         {
                             if !activated.contains(&feature) {
                                 activated.push(feature);

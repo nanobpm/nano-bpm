@@ -3034,7 +3034,10 @@ pub enum Event {
     /// names, sorted and never already activated. One-way latch, recorded in
     /// the journal so replay restores it; the snapshot carries it as
     /// `State::activated_capabilities`. Partition-level; names no instance.
-    CapabilitiesActivated { partition: u64, features: Vec<String> },
+    CapabilitiesActivated {
+        partition: u64,
+        features: Vec<String>,
+    },
     /// A process-level message start subscription was opened at deploy time: a
     /// later [`Event::MessagePublished`] with a matching `message_name` creates a
     /// new instance of `process_id`. Carried on the log so replay reconstructs

@@ -490,7 +490,8 @@ impl Batcher {
                 // would ignore them and diverge, so strip until every member
                 // does (the pre-#1570 behaviour: `deadline: None` everywhere).
                 if items.iter().any(|i| !i.terminal_deadlines.is_empty())
-                    && !latchable.open(nano_falcon_protocol::cluster_join::FEATURE_TERMINAL_DEADLINES)
+                    && !latchable
+                        .open(nano_falcon_protocol::cluster_join::FEATURE_TERMINAL_DEADLINES)
                 {
                     items
                         .iter_mut()
@@ -625,11 +626,16 @@ impl Batcher {
                 // entries, so the new limits need their own cluster-wide
                 // decision. Until every member advertises v2, every replica
                 // evaluates with the v1 semantics.
-                if latchable.open(nano_falcon_protocol::cluster_join::FEATURE_STORED_VALUE_BOUNDS_V2) {
+                if latchable
+                    .open(nano_falcon_protocol::cluster_join::FEATURE_STORED_VALUE_BOUNDS_V2)
+                {
                     items
                         .iter_mut()
                         .for_each(ReplicatedCommand::enable_stored_value_bounds_v2);
                 }
+                // #4237 audit: not latched. A false close (a member down) runs
+                // the entry unbounded, as the previous release did; no data or
+                // request outcome changes, only the resource bound.
                 // Rolling-upgrade boundary of the #2578 fan-out bounds: an
                 // entry is applied capped only once every member caps it too.
                 // Until then every replica runs it unbounded.
@@ -648,11 +654,15 @@ impl Batcher {
                 // semantics (`CLUSTER_VERSION` 8): an entry runs the new
                 // routing only once every member runs it too. Until then
                 // every replica applies the previous release's routing.
-                if latchable.open(nano_falcon_protocol::cluster_join::FEATURE_ADHOC_TOOL_BOUNDARIES) {
+                if latchable.open(nano_falcon_protocol::cluster_join::FEATURE_ADHOC_TOOL_BOUNDARIES)
+                {
                     items
                         .iter_mut()
                         .for_each(ReplicatedCommand::enable_adhoc_tool_boundaries);
                 }
+                // #4237 audit: not latched. A false close delivers count-capped
+                // chunks only (and, below, the recipient output whole); the
+                // delivered result is the same.
                 // Rolling-upgrade boundary of the #2584 fan-out emitted-bytes
                 // bound (`CLUSTER_VERSION` 9): a broadcast is split by bytes
                 // only once every member splits it too. Until then every
@@ -700,7 +710,9 @@ impl Batcher {
                 // names the definition it reused only once every member does
                 // too. Until then every replica journals the previous
                 // release's `DeploymentCreated`, so the digest chains agree.
-                if latchable.open(nano_falcon_protocol::cluster_join::FEATURE_DEPLOYMENT_REUSED_DEFINITION) {
+                if latchable
+                    .open(nano_falcon_protocol::cluster_join::FEATURE_DEPLOYMENT_REUSED_DEFINITION)
+                {
                     items
                         .iter_mut()
                         .for_each(ReplicatedCommand::enable_deployment_reused_definition);
@@ -728,12 +740,15 @@ impl Batcher {
                 // every replica journals the previous release's records, so
                 // an older follower's digest chain agrees.
                 if items.iter().any(|item| item.command.is_config_lifecycle())
-                    && latchable.open(nano_falcon_protocol::cluster_join::FEATURE_CONFIG_DISTRIBUTION)
+                    && latchable
+                        .open(nano_falcon_protocol::cluster_join::FEATURE_CONFIG_DISTRIBUTION)
                 {
                     items
                         .iter_mut()
                         .for_each(ReplicatedCommand::enable_config_distribution);
                 }
+                // #4237 audit: not latched. A false close tears down inline (and,
+                // below, announces at once); the outcome is the same.
                 // Rolling-upgrade boundary of the #3049 fan-out teardown
                 // continuations (`CLUSTER_VERSION` 15): a signal recipient's
                 // oversized teardown is split into continuations only once
@@ -805,7 +820,8 @@ impl Batcher {
                 // entry digest chain would diverge and fail-stop it; until
                 // then every replica journals the command unattributed.
                 if items.iter().any(|item| item.caller.is_some())
-                    && !latchable.open(nano_falcon_protocol::cluster_join::FEATURE_CALLER_ATTRIBUTION)
+                    && !latchable
+                        .open(nano_falcon_protocol::cluster_join::FEATURE_CALLER_ATTRIBUTION)
                 {
                     items.iter_mut().for_each(ReplicatedCommand::strip_caller);
                 }
@@ -825,6 +841,8 @@ impl Batcher {
                         .iter_mut()
                         .for_each(ReplicatedCommand::strip_sequence_flow_ids);
                 }
+                // #4237 audit: not latched. A false close admits starts under disk
+                // pressure, as the previous release did; an operational guard only.
                 // #2277: the disk-pressure start admission, decided HERE —
                 // once, before the log — from this leader's own disk, and
                 // applied as written on every replica. Only while every
@@ -869,6 +887,8 @@ impl Batcher {
                 // entry, so later entries keep the capability on whatever a
                 // member's reachability.
                 latchable.activate_in(&mut items);
+                // #4237 audit: not latched. A false close pauses the divergence
+                // comparison (and re-arms the cutover); no user-visible effect.
                 // Carry this (leader) replica's latest chain digest so
                 // followers can compare at that index (#1664).
                 // Rolling-upgrade gate (#1664 / #1661): stamp only while
