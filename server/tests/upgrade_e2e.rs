@@ -843,11 +843,15 @@ enum RollbackRefusal {
 /// exit" and time out on the still-running-but-refusing path.
 fn classify_rollback(exited_ok: Option<bool>, log: &str) -> RollbackRefusal {
     let fail_closed = log.contains("cannot replay") && log.contains("fail-closed");
-    let version_refused = (0..PARTITIONS).all(|p| {
-        log.contains(&format!(
-            "failed to host partition {p}: replicated entry carries committed cluster version"
-        ))
-    }) && log.contains("downgrading is not supported");
+    // Every partition is refused (it hosts nothing, so applies nothing), and
+    // at least one refusal is the committed-cluster-version check. A partition
+    // whose installed snapshot the old binary cannot even decode (#4103: a
+    // member that caught up by snapshot install) is refused before that check,
+    // with the decode error.
+    let version_refused = (0..PARTITIONS)
+        .all(|p| log.contains(&format!("failed to host partition {p}: ")))
+        && log.contains("replicated entry carries committed cluster version")
+        && log.contains("downgrading is not supported");
     match exited_ok {
         Some(true) => RollbackRefusal::Wrong("exited successfully"),
         Some(false) if fail_closed || version_refused => RollbackRefusal::Refused,
@@ -906,6 +910,24 @@ fn rollback_classifier_accepts_a_running_binary_that_refused_every_partition() {
     // Only some partitions refused yet: keep waiting.
     let some: String = (0..PARTITIONS - 1).map(refuse).collect();
     assert_eq!(classify_rollback(None, &some), RollbackRefusal::Pending);
+    // #4103: a partition whose installed snapshot the old binary cannot
+    // decode is refused with the decode error; the others by version.
+    let undecodable = "ERROR raft: failed to host partition 0: missing field `control` at line 1 \
+                       column 30601\n"
+        .to_string()
+        + &(1..PARTITIONS).map(refuse).collect::<String>();
+    assert_eq!(
+        classify_rollback(None, &undecodable),
+        RollbackRefusal::Refused
+    );
+    // A decode failure alone, with no version refusal anywhere, is not enough.
+    let decode_only: String = (0..PARTITIONS)
+        .map(|p| format!("ERROR raft: failed to host partition {p}: missing field `x`\n"))
+        .collect();
+    assert_eq!(
+        classify_rollback(None, &decode_only),
+        RollbackRefusal::Pending
+    );
     // Fail-closed replay exit.
     let replay = "cannot replay journal record; fail-closed\n";
     assert_eq!(
