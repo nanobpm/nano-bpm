@@ -1,0 +1,239 @@
+//! Registry tests: declared indexes apply, reapply and rebuild, and every
+//! family's resource shapes pass the plan guard or its ratchet.
+use std::collections::BTreeSet;
+
+use super::*;
+use crate::ReadStore;
+use crate::query::INDEX_PREFIX;
+
+const PROBE: IndexDecl = IndexDecl {
+    name: "qx_probe_jobs_key",
+    table: "jobs",
+    columns: &["key"],
+    where_clause: None,
+};
+
+#[test]
+fn declared_names_are_prefixed_and_unique() {
+    let mut seen = BTreeSet::new();
+    let mut resources = BTreeSet::new();
+    for f in FAMILIES {
+        for i in f.indexes {
+            assert!(i.name.starts_with(INDEX_PREFIX), "{} lacks prefix", i.name);
+            assert!(seen.insert(i.name), "duplicate index {}", i.name);
+        }
+        for r in f.resources {
+            assert!(resources.insert(r.name), "duplicate resource {}", r.name);
+        }
+    }
+    assert_eq!(FAMILIES.len(), 7);
+}
+
+#[test]
+fn indexes_apply_to_the_schema_and_reapply_idempotently() {
+    let store = ReadStore::open(None).unwrap();
+    store
+        .with_read_conn(|c| {
+            apply_indexes(c)?;
+            apply_indexes(c)?;
+            apply(c, [PROBE, PROBE].iter())?;
+            let n: i64 = c.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?",
+                [PROBE.name],
+                |r| r.get(0),
+            )?;
+            assert_eq!(n, 1);
+            Ok(())
+        })
+        .unwrap();
+}
+
+fn columns_of(c: &Connection, name: &str) -> Vec<String> {
+    let mut st = c
+        .prepare("SELECT name FROM pragma_index_info(?1) ORDER BY seqno")
+        .unwrap();
+    st.query_map([name], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<String>>>()
+        .unwrap()
+}
+
+#[test]
+fn a_same_named_index_with_other_columns_is_rebuilt() {
+    let store = ReadStore::open(None).unwrap();
+    store
+        .with_read_conn(|c| {
+            // A stale index under the declared name, on the wrong columns.
+            c.execute_batch(&format!(
+                "CREATE INDEX main.\"{}\" ON jobs (key, state)",
+                PROBE.name
+            ))?;
+            apply(c, [PROBE].iter())?;
+            assert_eq!(columns_of(c, PROBE.name), vec!["key".to_string()]);
+            // A stale partial index under the declared name is rebuilt too.
+            c.execute_batch(&format!(
+                "DROP INDEX main.\"{0}\"; CREATE INDEX main.\"{0}\" ON jobs (key) \
+                 WHERE key > 0",
+                PROBE.name
+            ))?;
+            apply(c, [PROBE].iter())?;
+            let sql: String = c.query_row(
+                "SELECT sql FROM sqlite_master WHERE name = ?1",
+                [PROBE.name],
+                |r| r.get(0),
+            )?;
+            assert!(!sql.contains("WHERE"), "{sql}");
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn unchanged_expression_and_desc_indexes_are_not_rebuilt() {
+    const EXPR: IndexDecl = IndexDecl {
+        name: "qx_probe_jobs_expr",
+        table: "jobs",
+        columns: &["(key < 0)", "key DESC"],
+        where_clause: Some("key > 0"),
+    };
+    let store = ReadStore::open(None).unwrap();
+    store
+        .with_read_conn(|c| {
+            apply(c, [EXPR].iter())?;
+            let sql: String = c.query_row(
+                "SELECT sql FROM sqlite_master WHERE name = ?1",
+                [EXPR.name],
+                |r| r.get(0),
+            )?;
+            assert_eq!(sql, EXPR.stored_sql());
+            // `apply` rebuilds iff the stored text differs: equal text
+            // means a reopen keeps the index as is.
+            apply(c, [EXPR].iter())?;
+            // Every declared index is stored exactly as declared.
+            apply_indexes(c)?;
+            for f in FAMILIES {
+                for i in f.indexes {
+                    let s: String = c.query_row(
+                        "SELECT sql FROM sqlite_master WHERE name = ?1",
+                        [i.name],
+                        |r| r.get(0),
+                    )?;
+                    assert_eq!(s, i.stored_sql(), "{}", i.name);
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn file_store_reopens_with_its_indexes() {
+    let dir = std::env::temp_dir().join(format!("qx-reopen-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("rm.sqlite");
+    for _ in 0..2 {
+        let store = ReadStore::open(Some(&path)).unwrap();
+        store.with_read_conn(|c| Ok(apply_indexes(c)?)).unwrap();
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The generic `EXPLAIN` plan guard (#3887) over every resource's
+/// filter × sort shapes: admitted shapes are page-bounded, and the
+/// count of unbounded ones matches the ratchet exactly.
+#[test]
+fn every_resource_shape_is_page_bounded_or_ratcheted() {
+    use crate::query::testing::{query_shapes, shape_is_page_bounded};
+    let store = ReadStore::open(None).unwrap();
+    let mut failures = Vec::new();
+    store
+        .with_read_conn(|c| {
+            for f in FAMILIES {
+                for r in f.resources {
+                    let admitted = FAMILIES
+                        .iter()
+                        .flat_map(|f| f.admitted.iter())
+                        .find(|(n, _)| *n == r.name)
+                        .map_or(&[][..], |(_, s)| *s);
+                    let shapes = query_shapes(r);
+                    for a in admitted {
+                        if !shapes.contains(a) {
+                            failures.push(format!("{}: admitted {a:?} is not a shape", r.name));
+                        } else if !shape_is_page_bounded(c, r, a)? {
+                            failures.push(format!("{}: admitted {a:?} is unbounded", r.name));
+                        }
+                    }
+                    let mut unbounded = 0usize;
+                    for s in &shapes {
+                        if !shape_is_page_bounded(c, r, s)? {
+                            unbounded += 1;
+                        }
+                    }
+                    let want = FAMILIES
+                        .iter()
+                        .flat_map(|f| f.unbounded_ratchet.iter())
+                        .find(|(n, _, _)| *n == r.name)
+                        .map_or(0, |(_, n, _)| *n);
+                    if unbounded != want {
+                        failures.push(format!(
+                            "{}: {unbounded} unbounded shapes, ratchet says {want}",
+                            r.name
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    for (n, _, _) in FAMILIES.iter().flat_map(|f| f.unbounded_ratchet.iter()) {
+        assert!(
+            FAMILIES
+                .iter()
+                .any(|f| f.resources.iter().any(|r| r.name == *n)),
+            "ratchet names unknown resource {n}"
+        );
+    }
+    for (n, _) in FAMILIES.iter().flat_map(|f| f.admitted.iter()) {
+        assert!(
+            FAMILIES
+                .iter()
+                .any(|f| f.resources.iter().any(|r| r.name == *n)),
+            "admitted list names unknown resource {n}"
+        );
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// The upgrade path shared by every family's index-upgrade test: writes a
+/// store, drops `names` (a store written by an older build that lacked
+/// them), reopens it and asserts each index is back. Indexes apply at every
+/// open, so no schema version bump is involved. Returns the reopened store
+/// and the directory to remove once the caller is done with it.
+pub(super) fn reopen_without_indexes(tag: &str, names: &[&str]) -> (ReadStore, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!("qx-upgrade-{tag}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("rm.sqlite");
+    drop(ReadStore::open(Some(&path)).unwrap());
+    {
+        let c = Connection::open(&path).unwrap();
+        for n in names {
+            c.execute_batch(&format!("DROP INDEX main.\"{n}\""))
+                .unwrap();
+        }
+    }
+    let store = ReadStore::open(Some(&path)).unwrap();
+    store
+        .with_read_conn(|c| {
+            for n in names {
+                let k: i64 = c.query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?1",
+                    [n],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(k, 1, "{n} missing after reopen");
+            }
+            Ok(())
+        })
+        .unwrap();
+    (store, dir)
+}
