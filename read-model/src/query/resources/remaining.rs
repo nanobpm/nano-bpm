@@ -137,7 +137,9 @@ pub const USER_TASKS: ResourceDecl = ResourceDecl {
 /// The layer serves key order only (the default sort, matching the in-memory
 /// pipeline's `variableKey` tie-break); every declared column is `NOT NULL`.
 /// `name` is compared byte-for-byte (SQLite's `BINARY` collation), exactly
-/// as the matcher's `$eq` / `$in`.
+/// as the matcher's `$eq`. Only equality is declared: an `$in` stays on the
+/// in-memory pipeline (its per-value seeks would need a temporary sort to
+/// merge into key order).
 pub const VARIABLES: ResourceDecl = ResourceDecl {
     name: "variables",
     table: "variables",
@@ -147,28 +149,28 @@ pub const VARIABLES: ResourceDecl = ResourceDecl {
             name: "variableKey",
             column: "key",
             ty: ColumnType::Key,
-            ops: KEY_OPS,
+            ops: &[Op::Eq],
             sortable: false,
         },
         FieldDecl {
             name: "processInstanceKey",
             column: "instance_key",
             ty: ColumnType::Key,
-            ops: KEY_OPS,
+            ops: &[Op::Eq],
             sortable: false,
         },
         FieldDecl {
             name: "scopeKey",
             column: "scope_key",
             ty: ColumnType::Key,
-            ops: KEY_OPS,
+            ops: &[Op::Eq],
             sortable: false,
         },
         FieldDecl {
             name: "name",
             column: "name",
             ty: ColumnType::Text,
-            ops: &[Op::Eq, Op::In],
+            ops: &[Op::Eq],
             sortable: false,
         },
     ],
@@ -570,7 +572,10 @@ pub const INDEXES: &[IndexDecl] = &[
     },
     // `searchVariables` (#4137): key order, unscoped and under each
     // equality filter, so the capped count and every page read in index
-    // order instead of sorting an instance's (or a name's) whole history.
+    // order instead of sorting an instance's (or a scope's) whole history.
+    // `name` is served by the schema's `idx_variables_name`, which carries
+    // the same key order (a second `(name, …)` index would lose the
+    // planner's tie to the schema one).
     IndexDecl {
         name: "qx_variables_key_order",
         table: "variables",
@@ -587,12 +592,6 @@ pub const INDEXES: &[IndexDecl] = &[
         name: "qx_variables_scope_key",
         table: "variables",
         columns: &["scope_key", "(key < 0)", "key"],
-        where_clause: None,
-    },
-    IndexDecl {
-        name: "qx_variables_name_key",
-        table: "variables",
-        columns: &["name", "(key < 0)", "key"],
         where_clause: None,
     },
     // An instance's variables in one scope, or under one name: equality on
@@ -1847,6 +1846,192 @@ mod tests {
                     plan_uses_index(&plan, "qx_user_tasks_assignee_state_key"),
                     "{plan:?}"
                 );
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn vars_store() -> ReadStore {
+        let s = ReadStore::open(None).unwrap();
+        for i in 0..30u64 {
+            let instance = 100 + i % 3;
+            let vars: std::collections::BTreeMap<String, nanobpmn_engine_core::Value> = [
+                (format!("v{}", i % 5), nanobpmn_engine_core::Value::Int(i as i64)),
+                ("x".to_string(), nanobpmn_engine_core::Value::Str("y".into())),
+            ]
+            .into_iter()
+            .collect();
+            s.export(&[&Event::ScopedVariablesUpdated {
+                instance_key: instance,
+                scope_key: 1000 + i % 6,
+                variables: vars,
+            }])
+            .unwrap();
+        }
+        s
+    }
+
+    fn variable_filters() -> Vec<Vec<Predicate>> {
+        let key = |f: &str, v: i64| Predicate::new(f, Op::Eq, vec![Value::Int(v)]);
+        let name = || Predicate::new("name", Op::Eq, vec![Value::Text("x".into())]);
+        vec![
+            vec![],
+            vec![key("variableKey", 3)],
+            vec![key("processInstanceKey", 101)],
+            vec![key("scopeKey", 1002)],
+            vec![name()],
+            vec![key("processInstanceKey", 101), key("scopeKey", 1001)],
+            vec![key("processInstanceKey", 101), name()],
+            vec![key("scopeKey", 1001), name()],
+        ]
+    }
+
+    /// Every pushed `searchVariables` filter reads its count and its pages
+    /// in index order: no temporary sort, and only the unfiltered page walks
+    /// a whole (ordering) index, which `LIMIT` stops.
+    #[test]
+    fn variable_pages_need_no_temp_sort_or_scan() {
+        let s = vars_store();
+        for predicates in variable_filters() {
+            for cursor in [
+                None,
+                Some(Cursor {
+                    sort_value: Value::Int(1),
+                    key: 1,
+                }),
+            ] {
+                let spec = QuerySpec {
+                    predicates: predicates.clone(),
+                    cursor: cursor.clone(),
+                    direction: PageDirection::After,
+                    limit: 10,
+                    ..QuerySpec::default()
+                };
+                let plan = s
+                    .with_read_conn(|c| explain_spec(c, &VARIABLES, &spec))
+                    .unwrap();
+                let name: Vec<&str> = predicates.iter().map(|p| p.field.as_str()).collect();
+                if cursor.is_none() {
+                    assert!(plan_is_page_bounded(&plan), "{name:?}: {plan:?}");
+                    assert!(
+                        predicates.is_empty() || !plan_scans(&plan, "variables"),
+                        "{name:?}: {plan:?}"
+                    );
+                } else {
+                    // A cursor page is a union of keyset arms, each a seek
+                    // capped by `LIMIT`; the outer sort merges at most
+                    // `limit` rows per arm, never a whole arm.
+                    assert!(!plan_scans(&plan, "variables"), "{name:?}: {plan:?}");
+                }
+            }
+        }
+    }
+
+    /// The instance + scope and instance + name pairs seek both columns, so
+    /// a scoped search never walks the instance's other variables.
+    #[test]
+    fn variable_instance_pairs_constrain_both_columns() {
+        let s = vars_store();
+        for (other, index) in [
+            (
+                Predicate::new("scopeKey", Op::Eq, vec![Value::Int(1001)]),
+                "qx_variables_instance_scope_key",
+            ),
+            (
+                Predicate::new("name", Op::Eq, vec![Value::Text("x".into())]),
+                "qx_variables_instance_name_key",
+            ),
+        ] {
+            let spec = QuerySpec {
+                predicates: vec![
+                    Predicate::new("processInstanceKey", Op::Eq, vec![Value::Int(101)]),
+                    other,
+                ],
+                limit: 10,
+                ..QuerySpec::default()
+            };
+            let plan = s
+                .with_read_conn(|c| explain_spec(c, &VARIABLES, &spec))
+                .unwrap();
+            // The UNIQUE(scope_key, name) autoindex serves a scope + name
+            // pair equally well; either way both columns are sought.
+            assert!(
+                plan_uses_index(&plan, index) || plan.iter().any(|l| l.contains("autoindex")),
+                "{index}: {plan:?}"
+            );
+        }
+    }
+
+    /// An existing store (opened before #4137) gains the variable indexes on
+    /// its next open: they are applied at every open, so no schema bump.
+    #[test]
+    fn reopening_an_older_store_adds_the_variable_indexes() {
+        use crate::query::rusqlite::Connection;
+        let dir = std::env::temp_dir().join(format!("qx-upgrade-4137-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rm.sqlite");
+        let new: Vec<&str> = INDEXES
+            .iter()
+            .filter(|i| i.table == "variables")
+            .map(|i| i.name)
+            .collect();
+        assert_eq!(new.len(), 5, "{new:?}");
+        drop(ReadStore::open(Some(&path)).unwrap());
+        {
+            let c = Connection::open(&path).unwrap();
+            for n in &new {
+                c.execute_batch(&format!("DROP INDEX main.\"{n}\""))
+                    .unwrap();
+            }
+            // A v50 store carries the `(name)`-only schema index.
+            c.execute_batch(
+                "DROP INDEX idx_variables_name;
+                 CREATE INDEX idx_variables_name ON variables(name);
+                 UPDATE meta SET v = 50 WHERE k = 'schema_version';",
+            )
+            .unwrap();
+        }
+        let store = ReadStore::open(Some(&path)).unwrap();
+        store
+            .with_read_conn(|c| {
+                for n in &new {
+                    let k: i64 = c.query_row(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?1",
+                        [n],
+                        |r| r.get(0),
+                    )?;
+                    assert_eq!(k, 1, "{n} missing after reopen");
+                }
+                let name_sql: String = c.query_row(
+                    "SELECT sql FROM sqlite_master WHERE name = 'idx_variables_name'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                assert!(name_sql.contains("(key < 0)"), "{name_sql}");
+                let by_name = QuerySpec {
+                    predicates: vec![Predicate::new(
+                        "name",
+                        Op::Eq,
+                        vec![Value::Text("x".into())],
+                    )],
+                    limit: 10,
+                    ..QuerySpec::default()
+                };
+                let plan = explain_spec(c, &VARIABLES, &by_name)?;
+                assert!(plan_is_page_bounded(&plan), "{plan:?}");
+                let spec = QuerySpec {
+                    predicates: vec![Predicate::new(
+                        "scopeKey",
+                        Op::Eq,
+                        vec![Value::Int(1001)],
+                    )],
+                    limit: 10,
+                    ..QuerySpec::default()
+                };
+                let plan = explain_spec(c, &VARIABLES, &spec)?;
+                assert!(plan_uses_index(&plan, "qx_variables_scope_key"), "{plan:?}");
                 Ok(())
             })
             .unwrap();
