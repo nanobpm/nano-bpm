@@ -159,7 +159,11 @@ async fn layer_matches_the_in_memory_reference_for_every_filter_sort_and_page() 
                     )),
                 });
                 let layer = result_json(&server.search_element_instances_impl(&q).await.unwrap());
-                let reference = result_json(&server.search_element_instances_fallback(&q).unwrap());
+                let reference = result_json(
+                    &server
+                        .search_element_instances_fallback(&q, &ReadScope::All)
+                        .unwrap(),
+                );
                 assert_eq!(
                     layer, reference,
                     "filter {filter:?} sort {sort:?} after {after:?}"
@@ -177,7 +181,11 @@ async fn layer_matches_the_in_memory_reference_for_every_filter_sort_and_page() 
                 });
                 assert_eq!(
                     result_json(&server.search_element_instances_impl(&back).await.unwrap()),
-                    result_json(&server.search_element_instances_fallback(&back).unwrap()),
+                    result_json(
+                        &server
+                            .search_element_instances_fallback(&back, &ReadScope::All)
+                            .unwrap()
+                    ),
                     "filter {filter:?} sort {sort:?} before {before:?}"
                 );
                 after = cursor(&layer, "endCursor");
@@ -207,7 +215,11 @@ async fn unknown_cursor_is_rejected_like_the_reference() {
         serde_json::json!("400")
     );
     assert_eq!(
-        result_json(&server.search_element_instances_fallback(&q).unwrap()),
+        result_json(
+            &server
+                .search_element_instances_fallback(&q, &ReadScope::All)
+                .unwrap()
+        ),
         serde_json::json!("400")
     );
 }

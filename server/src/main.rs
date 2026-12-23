@@ -38,7 +38,16 @@ mod identity_init;
 mod instance_collection;
 #[cfg(test)]
 mod instance_collection_tests;
+mod instance_statistics;
 mod keep_alive;
+mod read_authz;
+#[cfg(test)]
+use instance_statistics::{MessageSubscriptionStatistics, element_statistics};
+use instance_statistics::{
+    instance_statistics_body, instance_statistics_from_owner, message_subscription_statistics,
+    scoped_element_statistics, sequence_flow_ids, statistics_instance_filter, visible_taken_flows,
+    wait_state_statistics,
+};
 mod route_metrics;
 #[cfg(test)]
 mod search_handler_bench;
@@ -81,6 +90,7 @@ mod retry_after;
 mod secrets;
 mod security_gate;
 mod security_mapping;
+mod sequence_flows_read;
 mod stub_impls;
 
 // Cross-crate peer-uplink integration tests. `peer` moved into
@@ -190,6 +200,7 @@ use crate::capability_latches::{CapabilityLatches, capability_activation_due};
 use crate::deepthi::DeepthiHandle;
 use crate::journal::{Commit, ExportBatch, Journal, SharedWriter};
 use crate::partition::Partitions;
+use crate::read_authz::ReadFamily;
 use crate::readstore::{ExportOutcome, ProjectionSink, ReadModel, ReadStore};
 
 /// Default long-poll window (ms) when a client passes `requestTimeout` 0.
@@ -11811,6 +11822,9 @@ impl ServerImpl {
             }
         };
 
+        // #2704: a get of an instance the caller cannot read is `403`.
+        let visible = self.read_scope(ReadFamily::ProcessInstance).await;
+        let forbidden = || Resp::Status403_Forbidden(ReadFamily::ProcessInstance.forbidden());
         let result = self.store.try_process_instance(key).map_err(|_| ())?;
         if result.is_none()
             && let Some(node) = self.read_route(key)
@@ -11819,7 +11833,8 @@ impl ServerImpl {
                 .forward_get(node, crate::falcon::ReadKind::ProcessInstance, key)
                 .await;
             return Ok(match (status, body) {
-                (200, Some(b)) => match decode_peer_body(b) {
+                (200, Some(b)) => match decode_peer_body::<models::ProcessInstanceResult>(b) {
+                    Ok(r) if !visible.admits(&r.process_definition_id) => forbidden(),
                     Ok(r) => Resp::Status200_TheProcessInstanceIsSuccessfullyReturned(r),
                     Err(e) => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
                         problem("Peer error", 500, e.to_string()),
@@ -11832,6 +11847,8 @@ impl ServerImpl {
                     ))
                 }
                 (s, _) => match self.process_instance_from_replica(key).await {
+                    // #2704: the replica row is authorized like a local one.
+                    Some(chain) if !visible.admits(&chain[0].process_definition_id) => forbidden(),
                     // The projecting owner is unreachable (a failover, #4165):
                     // serve the instance from this node's Raft replica engine.
                     // Ancestors come from the same replica engine (the read
@@ -11862,6 +11879,7 @@ impl ServerImpl {
             });
         }
         match result {
+            Some(instance) if !visible.admits(&instance.process_id) => Ok(forbidden()),
             Some(instance) => Ok(Resp::Status200_TheProcessInstanceIsSuccessfullyReturned(
                 process_instance_result(
                     &instance,
@@ -11904,6 +11922,23 @@ impl ServerImpl {
             }
         };
 
+        // #2704: a resource the caller cannot read is `403`.
+        let visible = self.read_scope(ReadFamily::ProcessDefinition).await;
+        // A key with no metadata row is `404` here, before any XML read: the
+        // XML is only ever returned for a row whose id was authorized.
+        let Some(row) = self.store.process_definition_by_key(key) else {
+            return Ok(
+                Resp::Status404_TheProcessDefinitionWithTheGivenKeyWasNotFound(rejection(
+                    ProblemKind::NotFound,
+                    format!("No process definition with key {key}."),
+                )),
+            );
+        };
+        if !visible.admits(&row.process_id) {
+            return Ok(Resp::Status403_Forbidden(
+                ReadFamily::ProcessDefinition.forbidden(),
+            ));
+        }
         match self.store.process_definition_xml(key) {
             Some(xml) if !xml.is_empty() => {
                 Ok(Resp::Status200_TheXMLOfTheProcessDefinitionIsSuccessfullyReturned(xml))
@@ -15619,17 +15654,16 @@ impl ServerImpl {
                     &readstore::RootResolver::new(|k| self.store.process_instance(k)),
                 ))
             }),
-            ReadKind::Variable => self
-                .store
-                .variable(key)
-                .map(|v| serde_json::to_value(variable_result(&v))),
+            ReadKind::Variable => self.store.variable(key).map(|v| {
+                crate::read_authz::with_row_process_id(
+                    variable_result(&v),
+                    &v.process_definition_id,
+                )
+            }),
             ReadKind::ProcessInstanceElementStatistics => {
                 let rows = self.store.element_instances_of_instance(key);
-                (!rows.is_empty() || self.store.process_instance(key).is_some()).then(|| {
-                    serde_json::to_value(models::ProcessInstanceElementStatisticsQueryResult::new(
-                        element_statistics(&rows),
-                    ))
-                })
+                (!rows.is_empty() || self.store.process_instance(key).is_some())
+                    .then(|| instance_statistics_body(&rows))
             }
             ReadKind::ElementInstance => self.store.element_instance(key).map(|x| {
                 serde_json::to_value(element_instance_result(
@@ -17451,6 +17485,9 @@ impl ServerImpl {
             }
         };
 
+        // #2704: a get of an incident the caller cannot read is `403`.
+        let visible = self.read_scope(ReadFamily::ProcessInstance).await;
+        let forbidden = || Resp::Status403_Forbidden(ReadFamily::ProcessInstance.forbidden());
         let result = self.store.incident(key);
         if result.is_none()
             && let Some(node) = self.read_route(key)
@@ -17459,7 +17496,8 @@ impl ServerImpl {
                 .forward_get(node, crate::falcon::ReadKind::Incident, key)
                 .await;
             return Ok(match (status, body) {
-                (200, Some(b)) => match decode_peer_body(b) {
+                (200, Some(b)) => match decode_peer_body::<models::IncidentResult>(b) {
+                    Ok(r) if !visible.admits(&r.process_definition_id) => forbidden(),
                     Ok(r) => Resp::Status200_TheIncidentIsSuccessfullyReturned(r),
                     Err(e) => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
                         problem("Peer error", 500, e.to_string()),
@@ -17479,6 +17517,7 @@ impl ServerImpl {
             });
         }
         match result {
+            Some(incident) if !visible.admits(&incident.process_definition_id) => Ok(forbidden()),
             Some(incident) => Ok(Resp::Status200_TheIncidentIsSuccessfullyReturned(
                 incident_result(&incident),
             )),
@@ -17530,9 +17569,34 @@ impl ServerImpl {
                 ),
             )));
         };
+        // #2704: an instance the caller cannot read is `403`.
+        match self.instance_read_denied(key).await {
+            Some(crate::read_authz::InstanceReadRefusal::Forbidden(p)) => {
+                return Ok(Resp::Status403_Forbidden(p));
+            }
+            Some(crate::read_authz::InstanceReadRefusal::Unavailable(p)) => {
+                return Ok(Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p));
+            }
+            None => {}
+        }
         // Scoped to this instance through the `instance_key` indexes; the
         // filter below is a belt-and-braces guard on the scoped read.
         let states = self.collect_wait_states(&|_| true, Some(key));
+        // #2704: re-authorize after the read: the waits were collected
+        // before this check, so they belong to the process judged here even
+        // if the instance migrated since the preflight.
+        let visible = self.read_scope(ReadFamily::ProcessInstance).await;
+        if !visible.is_all()
+            && !self
+                .store
+                .process_instance(key)
+                .is_some_and(|i| visible.admits(&i.process_definition_id))
+            && !states.is_empty()
+        {
+            return Ok(Resp::Status403_Forbidden(
+                ReadFamily::ProcessInstance.forbidden(),
+            ));
+        }
         let items = wait_state_statistics(
             states
                 .iter()
@@ -17541,64 +17605,6 @@ impl ServerImpl {
         );
         Ok(Resp::Status200_TheProcessInstanceWaitStateStatisticsResult(
             models::ProcessInstanceWaitStateStatisticsQueryResult { items },
-        ))
-    }
-
-    /// `getProcessInstanceSequenceFlows` (#3206): the sequence flows the
-    /// instance took, projected from `SequenceFlowTaken` by flow id (#3241),
-    /// or for a legacy event without one as a `(source, target)` pair
-    /// resolved from the definition XML ([`sequence_flow_ids`]). An unknown
-    /// instance yields an empty list.
-    pub(crate) async fn get_process_instance_sequence_flows_impl(
-        &self,
-        path_params: &models::GetProcessInstanceSequenceFlowsPathParams,
-    ) -> Result<apis::process_instance::GetProcessInstanceSequenceFlowsResponse, ()> {
-        use apis::process_instance::GetProcessInstanceSequenceFlowsResponse as Resp;
-        let Ok(key) = path_params.process_instance_key.parse::<u64>() else {
-            return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                ProblemKind::InvalidArgument,
-                format!(
-                    "Process instance key '{}' is not a valid key.",
-                    path_params.process_instance_key
-                ),
-            )));
-        };
-        let Some(instance) = self.store.process_instance(key) else {
-            return Ok(Resp::Status200_TheProcessInstanceSequenceFlowsResult(
-                models::ProcessInstanceSequenceFlowsQueryResult { items: Vec::new() },
-            ));
-        };
-        let taken_ids = self.store.sequence_flow_ids_taken(key);
-        let taken_pairs = self.store.sequence_flows_taken(key);
-        let xml = instance
-            .process_definition_key
-            .parse::<u64>()
-            .ok()
-            // A deleted definition whose history was kept still resolves.
-            .and_then(|k| self.store.history_definition_xml(k))
-            .unwrap_or_default();
-        let root =
-            readstore::RootResolver::new(|k| self.store.process_instance(k)).root_of_row(&instance);
-        let items = sequence_flow_ids(&xml, &taken_ids, &taken_pairs)
-            .into_iter()
-            .map(|flow_id| models::ProcessInstanceSequenceFlowResult {
-                sequence_flow_id: flow_id.clone(),
-                process_instance_key: models::ProcessInstanceKey(key.to_string()),
-                root_process_instance_key: types::Nullable::Present(models::ProcessInstanceKey(
-                    root.to_string(),
-                )),
-                process_definition_key: types::Nullable::Present(models::ProcessDefinitionKey(
-                    instance.process_definition_key.clone(),
-                )),
-                process_definition_id: types::Nullable::Present(
-                    instance.process_definition_id.clone(),
-                ),
-                element_id: flow_id,
-                tenant_id: "<default>".to_string(),
-            })
-            .collect();
-        Ok(Resp::Status200_TheProcessInstanceSequenceFlowsResult(
-            models::ProcessInstanceSequenceFlowsQueryResult { items },
         ))
     }
 
@@ -17612,7 +17618,12 @@ impl ServerImpl {
         use apis::decision_instance::GetDecisionInstanceResponse as Resp;
 
         let key = &path_params.decision_evaluation_instance_key;
+        // #2704: a resource the caller cannot read is `403`.
+        let visible = self.read_scope(ReadFamily::DecisionInstance).await;
         match self.store.decision_instance(key) {
+            Some(row) if !visible.admits(&row.decision_id) => Ok(Resp::Status403_Forbidden(
+                ReadFamily::DecisionInstance.forbidden(),
+            )),
             Some(row) => Ok(Resp::Status200_TheDecisionInstanceIsSuccessfullyReturned(
                 decision_instance_get_result(&row),
             )),
@@ -17989,7 +18000,12 @@ impl ServerImpl {
             }
         };
 
+        // #2704: a resource the caller cannot read is `403`.
+        let visible = self.read_scope(ReadFamily::DecisionDefinition).await;
         match self.store.decision_definition_by_key(key) {
+            Some(row) if !visible.admits(&row.decision_id) => Ok(Resp::Status403_Forbidden(
+                ReadFamily::DecisionDefinition.forbidden(),
+            )),
             Some(row) => Ok(Resp::Status200_TheDecisionDefinitionIsSuccessfullyReturned(
                 decision_definition_result(&row),
             )),
@@ -18021,6 +18037,23 @@ impl ServerImpl {
             }
         };
 
+        // #2704: a resource the caller cannot read is `403`.
+        let visible = self.read_scope(ReadFamily::DecisionDefinition).await;
+        // A key with no metadata row is `404` here, before any XML read: the
+        // XML is only ever returned for a row whose id was authorized.
+        let Some(row) = self.store.decision_definition_by_key(key) else {
+            return Ok(
+                Resp::Status404_TheDecisionDefinitionWithTheGivenKeyWasNotFound(rejection(
+                    ProblemKind::NotFound,
+                    format!("No decision definition with key {key}."),
+                )),
+            );
+        };
+        if !visible.admits(&row.decision_id) {
+            return Ok(Resp::Status403_Forbidden(
+                ReadFamily::DecisionDefinition.forbidden(),
+            ));
+        }
         match self.store.decision_definition_xml(key) {
             Some(xml) => {
                 Ok(Resp::Status200_TheXMLOfTheDecisionDefinitionIsSuccessfullyReturned(xml))
@@ -18316,6 +18349,10 @@ impl ServerImpl {
             }
         };
 
+        // #2704: an element instance of a process the caller cannot read is
+        // `403`.
+        let visible = self.read_scope(ReadFamily::ProcessInstance).await;
+        let forbidden = || Resp::Status403_Forbidden(ReadFamily::ProcessInstance.forbidden());
         let result = self.store.element_instance(key);
         if result.is_none()
             && let Some(node) = self.read_route(key)
@@ -18324,7 +18361,14 @@ impl ServerImpl {
                 .forward_get(node, crate::falcon::ReadKind::ElementInstance, key)
                 .await;
             return Ok(match (status, body) {
-                (200, Some(b)) => match decode_peer_body(b) {
+                (200, Some(b)) => match decode_peer_body::<models::ElementInstanceResult>(b) {
+                    Ok(r)
+                        if !visible.is_all()
+                            && !matches!(&r.process_definition_id,
+                            types::Nullable::Present(p) if visible.admits(p)) =>
+                    {
+                        forbidden()
+                    }
                     Ok(r) => Resp::Status200_TheElementInstanceIsSuccessfullyReturned(r),
                     Err(e) => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
                         problem("Peer error", 500, e.to_string()),
@@ -18346,6 +18390,7 @@ impl ServerImpl {
             });
         }
         match result {
+            Some(row) if !visible.admits(&row.process_definition_id) => Ok(forbidden()),
             Some(row) => Ok(Resp::Status200_TheElementInstanceIsSuccessfullyReturned(
                 element_instance_result(
                     &row,
@@ -19487,7 +19532,13 @@ impl ServerImpl {
             }
         };
 
+        // #2704: a get of a user task the caller cannot read is `403`.
+        let visible = self.user_task_read_scope().await;
+        let forbidden = || Resp::Status403_Forbidden(crate::read_authz::user_task_forbidden());
         match self.store.user_task(user_task_key) {
+            Some(task) if !nanobpmn_search::user_task::user_task_visible(&visible, &task) => {
+                Ok(forbidden())
+            }
             Some(task) => Ok(Resp::Status200_TheUserTaskIsSuccessfullyReturned(
                 user_task_result(
                     &task,
@@ -19500,7 +19551,10 @@ impl ServerImpl {
                         .forward_get(node, crate::falcon::ReadKind::UserTask, user_task_key)
                         .await;
                     return Ok(match (status, body) {
-                        (200, Some(b)) => match decode_peer_body(b) {
+                        (200, Some(b)) => match decode_peer_body::<models::UserTaskResult>(b) {
+                            Ok(r) if !crate::read_authz::user_task_result_visible(&visible, &r) => {
+                                forbidden()
+                            }
                             Ok(r) => Resp::Status200_TheUserTaskIsSuccessfullyReturned(r),
                             Err(e) => {
                                 Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
@@ -19559,7 +19613,14 @@ impl ServerImpl {
         // Resolve the task's form key: locally first, then from the owning node
         // for a task on a remote partition (forms are replicated to every node,
         // so the form itself is always resolvable locally once we know its key).
+        // #2704: the form of a user task the caller cannot read is `403`,
+        // as the task get is.
+        let visible = self.user_task_read_scope().await;
+        let forbidden = || Resp::Status403_Forbidden(crate::read_authz::user_task_forbidden());
         let form_key: Option<u64> = match self.store.user_task(user_task_key) {
+            Some(task) if !nanobpmn_search::user_task::user_task_visible(&visible, &task) => {
+                return Ok(forbidden());
+            }
             Some(task) => task.form_key,
             None => {
                 if let Some(node) = self.read_route(user_task_key) {
@@ -19568,6 +19629,9 @@ impl ServerImpl {
                         .await;
                     match (status, body) {
                         (200, Some(b)) => match decode_peer_body::<models::UserTaskResult>(b) {
+                            Ok(r) if !crate::read_authz::user_task_result_visible(&visible, &r) => {
+                                return Ok(forbidden());
+                            }
                             Ok(r) => match r.form_key {
                                 types::Nullable::Present(fk) => match fk.0.parse::<u64>() {
                                     Ok(k) => Some(k),
@@ -19955,7 +20019,15 @@ impl ServerImpl {
             }
         };
 
+        // #2704: a get of a variable of an instance the caller cannot read is
+        // `403`.
+        let visible = self.read_scope(ReadFamily::ProcessInstance).await;
+        let forbidden = || Resp::Status403_Forbidden(ReadFamily::ProcessInstance.forbidden());
         match self.store.variable(key) {
+            // Authorize the row being returned by its own process id (the
+            // same check `search_variables_visible` applies), never a
+            // second read of the instance that may have migrated since.
+            Some(v) if !visible.admits(&v.process_definition_id) => Ok(forbidden()),
             Some(v) => Ok(Resp::Status200_TheVariableIsSuccessfullyReturned(
                 variable_result(&v),
             )),
@@ -19965,13 +20037,21 @@ impl ServerImpl {
                         .forward_get(node, crate::falcon::ReadKind::Variable, key)
                         .await;
                     return Ok(match (status, body) {
-                        (200, Some(b)) => match decode_peer_body(b) {
-                            Ok(r) => Resp::Status200_TheVariableIsSuccessfullyReturned(r),
+                        (200, Some(b)) => match crate::read_authz::peer_row_readable(&visible, &b) {
+                            Ok(false) => forbidden(),
                             Err(e) => {
                                 Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                                    problem("Peer error", 500, e.to_string()),
+                                    problem("Peer error", 500, e),
                                 )
                             }
+                            Ok(true) => match decode_peer_body::<models::VariableResult>(b) {
+                                Ok(r) => Resp::Status200_TheVariableIsSuccessfullyReturned(r),
+                                Err(e) => {
+                                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                                        problem("Peer error", 500, e.to_string()),
+                                    )
+                                }
+                            },
                         },
                         (404, _) => Resp::Status404_NotFound(rejection(
                             ProblemKind::NotFound,
@@ -23799,7 +23879,12 @@ impl ServerImpl {
             }
         };
 
+        // #2704: a resource the caller cannot read is `403`.
+        let visible = self.read_scope(ReadFamily::ProcessDefinition).await;
         match self.store.process_definition_by_key(key) {
+            Some(row) if !visible.admits(&row.process_id) => Ok(Resp::Status403_Forbidden(
+                ReadFamily::ProcessDefinition.forbidden(),
+            )),
             Some(row) => Ok(Resp::Status200_TheProcessDefinitionIsSuccessfullyReturned(
                 process_definition_result(&row),
             )),
@@ -35500,6 +35585,9 @@ impl ServerImpl {
                 detail,
             ))
         };
+        // #2704: an instance the caller cannot read is `403`; the walk
+        // below stops at the first ancestor the caller cannot read.
+        let visible = self.read_scope(ReadFamily::ProcessInstance).await;
         // Each hop resolves through its key's owner (#3206 review): a call
         // activity's parent can live on another partition, so a local-only
         // walk would 404 or truncate the chain on a cluster.
@@ -35513,6 +35601,11 @@ impl ServerImpl {
             }
             Err(detail) => return Ok(fail(detail)),
         };
+        if !visible.admits(&first.process_definition_id) {
+            return Ok(Resp::Status403_Forbidden(
+                ReadFamily::ProcessInstance.forbidden(),
+            ));
+        }
         let mut chain = vec![first];
         // Bounded walk (a corrupt parent cycle cannot loop forever).
         while chain.len() < CALL_HIERARCHY_MAX_DEPTH {
@@ -35523,6 +35616,7 @@ impl ServerImpl {
                 break;
             }
             match self.call_hierarchy_node(parent_key).await {
+                Ok(Some(parent)) if !visible.admits(&parent.process_definition_id) => break,
                 Ok(Some(parent)) => chain.push(parent),
                 // A parent whose history is gone ends the chain at the
                 // oldest ancestor still known.
@@ -46402,6 +46496,8 @@ mod definite_rejection_tests;
 
 #[cfg(test)]
 mod publication_authz_403_tests;
+#[cfg(test)]
+mod read_authz_tests;
 
 #[cfg(test)]
 mod keyed_continuation_scope_tests;
@@ -47070,27 +47166,6 @@ fn call_hierarchy_node_from_owner(
     }
 }
 
-/// Maps an owner's `GetByKey { ProcessInstanceElementStatistics }` answer
-/// (#3206 review): 200 decodes the statistics, 404 is an instance the owner
-/// does not know (empty statistics, as for an unknown local key), anything
-/// else (or a malformed body) is an error — never an empty answer.
-fn instance_statistics_from_owner(
-    owner: u32,
-    status: u16,
-    body: Option<serde_json::Value>,
-) -> Result<models::ProcessInstanceElementStatisticsQueryResult, String> {
-    match (status, body) {
-        (200, Some(b)) => serde_json::from_value(b)
-            .map_err(|e| format!("owner node {owner} returned malformed statistics: {e}")),
-        (404, _) => Ok(models::ProcessInstanceElementStatisticsQueryResult::new(
-            Vec::new(),
-        )),
-        (status, _) => Err(format!(
-            "owner node {owner} answered {status} for process instance statistics"
-        )),
-    }
-}
-
 /// What a cluster decision-history collection lists on each peer: a DRD's
 /// evaluations (`deleteHistory`, #2478) or those matching a REST
 /// `DecisionInstanceFilter` as JSON (`DELETE_DECISION_INSTANCE`, #3206).
@@ -47177,72 +47252,6 @@ fn matching_decision_evaluation_keys(
 type DecisionHistoryHolders =
     std::collections::BTreeMap<u64, std::collections::BTreeSet<Option<u32>>>;
 
-/// Counts waiting element instances per element id, sorted by element id
-/// (`getProcessInstanceWaitStateStatistics`, #3206). Takes one
-/// `(element_instance_key, element_id)` per wait source; an element instance
-/// with several waits (a job plus its boundary timer) counts once, while
-/// distinct instances of one element (multi-instance executions) each count.
-fn wait_state_statistics<'a>(
-    waits: impl Iterator<Item = (u64, &'a str)>,
-) -> Vec<models::ProcessInstanceWaitStateStatisticsResult> {
-    let distinct: std::collections::BTreeSet<(u64, &str)> = waits.collect();
-    let mut counts: std::collections::BTreeMap<&str, i64> = std::collections::BTreeMap::new();
-    for (_, id) in distinct {
-        *counts.entry(id).or_insert(0) += 1;
-    }
-    counts
-        .into_iter()
-        .map(
-            |(element_id, waiting_count)| models::ProcessInstanceWaitStateStatisticsResult {
-                element_id: element_id.to_string(),
-                waiting_count,
-            },
-        )
-        .collect()
-}
-
-/// The ids of the taken `sequenceFlow`s, each once: those in `xml` recorded by
-/// id in `flow_ids` (#3241) or, for a legacy event that journaled only its
-/// endpoints, whose `(sourceRef, targetRef)` is one of `pairs` (#3206), in
-/// document order; then any recorded id the XML does not hold. Unparseable
-/// XML resolves no pairs.
-fn sequence_flow_ids(xml: &str, flow_ids: &[String], pairs: &[(String, String)]) -> Vec<String> {
-    use nanobpmn_engine_core::xml;
-    let recorded: std::collections::HashSet<&str> = flow_ids.iter().map(String::as_str).collect();
-    let pairs: std::collections::HashSet<(&str, &str)> = pairs
-        .iter()
-        .map(|(s, t)| (s.as_str(), t.as_str()))
-        .collect();
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut ids: Vec<String> = Vec::new();
-    for token in xml::tokenize(xml).unwrap_or_default() {
-        let xml::Token::Start { name, attrs, .. } = &token else {
-            continue;
-        };
-        if xml::local_name(name) != "sequenceFlow" {
-            continue;
-        }
-        let Some(id) = xml::attr(attrs, "id") else {
-            continue;
-        };
-        let by_pair = matches!(
-            (xml::attr(attrs, "sourceRef"), xml::attr(attrs, "targetRef")),
-            (Some(source), Some(target)) if pairs.contains(&(source, target))
-        );
-        if (recorded.contains(id) || by_pair) && seen.insert(id.to_string()) {
-            ids.push(id.to_string());
-        }
-    }
-    // A recorded id the current XML no longer holds (the instance migrated
-    // away from the definition in force when it took the flow) still counts.
-    for id in flow_ids {
-        if seen.insert(id.clone()) {
-            ids.push(id.clone());
-        }
-    }
-    ids
-}
-
 /// One element-instance wait state (job, message, user task, timer, signal
 /// or condition), as `searchElementInstanceWaitStates` and
 /// `getProcessInstanceWaitStateStatistics` (#3206) both read it.
@@ -47261,49 +47270,6 @@ struct WaitState {
     /// The discriminated wait-state details; the wait-state type is
     /// derived from it (`wait_state_type_of`), never stored alongside.
     details: models::WaitStateDetails,
-}
-
-/// Per-element statistics over element instance rows (#3206), ordered by
-/// element id: `active` counts active element instances without an incident,
-/// `incidents` active ones with an incident, `completed` / `canceled` the
-/// completed / terminated ones.
-fn element_statistics(
-    rows: &[readstore::ElementInstanceRow],
-) -> Vec<models::ProcessElementStatisticsResult> {
-    let facts: Vec<instance_collection::ElementFact> = rows
-        .iter()
-        .map(instance_collection::ElementFact::of)
-        .collect();
-    instance_collection::element_statistics_from_facts(&facts)
-}
-
-/// The process-instance filter a process-definition statistics query selects
-/// (#3206): the statistics filter is the process-instance filter subset, so it
-/// is carried over field for field (by its JSON shape), scoped to the path's
-/// process definition key.
-fn statistics_instance_filter(
-    filter: Option<&models::ProcessDefinitionStatisticsFilter>,
-    process_definition_key: &str,
-) -> Result<models::ProcessInstanceFilter, String> {
-    let mut json = match filter {
-        Some(f) => serde_json::to_value(f).map_err(|e| e.to_string())?,
-        None => serde_json::Value::Object(Default::default()),
-    };
-    if let Some(obj) = json.as_object_mut() {
-        obj.insert(
-            "processDefinitionKey".to_string(),
-            serde_json::Value::String(process_definition_key.to_string()),
-        );
-    }
-    let filter: models::ProcessInstanceFilter =
-        serde_json::from_value(json).map_err(|e| format!("Invalid statistics filter: {e}"))?;
-    // The shared filter contract (spec/process-instances.yaml,
-    // `BaseProcessInstanceFilterFields`) rejects both batch-operation ids
-    // with a 400 (#3286).
-    match conflicting_batch_operation_filter(&filter) {
-        Some(detail) => Err(detail),
-        None => Ok(filter),
-    }
 }
 
 /// The 400 detail when a process-instance filter carries both the deprecated
@@ -47778,46 +47744,6 @@ fn unlicensed_license_response() -> models::LicenseResponse {
     }
 }
 
-/// Per-definition aggregate of message subscriptions.
-#[derive(Debug, PartialEq, Eq)]
-struct MessageSubscriptionStatistics {
-    process_definition_key: u64,
-    process_definition_id: String,
-    subscriptions: i64,
-    instances: i64,
-}
-
-/// Groups `(process definition key, process definition id, process instance
-/// key)` subscription rows by definition key, ordered by key: the count of rows
-/// and of distinct non-null instance keys per definition.
-fn message_subscription_statistics(
-    rows: Vec<(u64, String, Option<u64>)>,
-) -> Vec<MessageSubscriptionStatistics> {
-    let mut groups: std::collections::BTreeMap<
-        u64,
-        (String, i64, std::collections::BTreeSet<u64>),
-    > = std::collections::BTreeMap::new();
-    for (key, id, instance) in rows {
-        let group = groups
-            .entry(key)
-            .or_insert_with(|| (id, 0, std::collections::BTreeSet::new()));
-        group.1 = group.1.saturating_add(1);
-        if let Some(instance) = instance {
-            group.2.insert(instance);
-        }
-    }
-    groups
-        .into_iter()
-        .map(
-            |(key, (id, subscriptions, instances))| MessageSubscriptionStatistics {
-                process_definition_key: key,
-                process_definition_id: id,
-                subscriptions,
-                instances: i64::try_from(instances.len()).unwrap_or(i64::MAX),
-            },
-        )
-        .collect()
-}
 /// Where a REST-shaped create may be placed (#2619).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CreatePlacement {
