@@ -669,7 +669,7 @@ fn two_shard_jobs(server: &ServerImpl, split: usize) -> ServerImpl {
     let (_, src) = server.store.shards().into_iter().next().expect("a shard");
     let rows: Vec<Vec<SqlValue>> = src
         .with_read_conn(|c| {
-            let mut stmt = c.prepare("SELECT * FROM jobs ORDER BY job_key")?;
+            let mut stmt = c.prepare("SELECT * FROM jobs ORDER BY rowid")?;
             let cols = stmt.column_count();
             let rows = stmt
                 .query_map([], |r| {
