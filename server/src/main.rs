@@ -195,6 +195,7 @@ use crate::backpressure::{
 use crate::deepthi::DeepthiHandle;
 use crate::journal::{Commit, ExportBatch, Journal, SharedWriter};
 use crate::partition::Partitions;
+use crate::read_authz::ReadFamily;
 use crate::readstore::{ExportOutcome, ProjectionSink, ReadModel, ReadStore};
 
 /// Default long-poll window (ms) when a client passes `requestTimeout` 0.
@@ -11814,12 +11815,8 @@ impl ServerImpl {
         };
 
         // #2704: a get of an instance the caller cannot read is `403`.
-        let visible = self
-            .read_scope(crate::read_authz::ReadFamily::ProcessInstance)
-            .await;
-        let forbidden = || {
-            Resp::Status403_Forbidden(crate::read_authz::ReadFamily::ProcessInstance.forbidden())
-        };
+        let visible = self.read_scope(ReadFamily::ProcessInstance).await;
+        let forbidden = || Resp::Status403_Forbidden(ReadFamily::ProcessInstance.forbidden());
         let result = self.store.try_process_instance(key).map_err(|_| ())?;
         if result.is_none()
             && let Some(node) = self.read_route(key)
@@ -11916,9 +11913,7 @@ impl ServerImpl {
         };
 
         // #2704: a resource the caller cannot read is `403`.
-        let visible = self
-            .read_scope(crate::read_authz::ReadFamily::ProcessDefinition)
-            .await;
+        let visible = self.read_scope(ReadFamily::ProcessDefinition).await;
         // A key with no metadata row is `404` here, before any XML read: the
         // XML is only ever returned for a row whose id was authorized.
         let Some(row) = self.store.process_definition_by_key(key) else {
@@ -11931,7 +11926,7 @@ impl ServerImpl {
         };
         if !visible.admits(&row.process_id) {
             return Ok(Resp::Status403_Forbidden(
-                crate::read_authz::ReadFamily::ProcessDefinition.forbidden(),
+                ReadFamily::ProcessDefinition.forbidden(),
             ));
         }
         match self.store.process_definition_xml(key) {
@@ -17481,12 +17476,8 @@ impl ServerImpl {
         };
 
         // #2704: a get of an incident the caller cannot read is `403`.
-        let visible = self
-            .read_scope(crate::read_authz::ReadFamily::ProcessInstance)
-            .await;
-        let forbidden = || {
-            Resp::Status403_Forbidden(crate::read_authz::ReadFamily::ProcessInstance.forbidden())
-        };
+        let visible = self.read_scope(ReadFamily::ProcessInstance).await;
+        let forbidden = || Resp::Status403_Forbidden(ReadFamily::ProcessInstance.forbidden());
         let result = self.store.incident(key);
         if result.is_none()
             && let Some(node) = self.read_route(key)
@@ -17584,9 +17575,7 @@ impl ServerImpl {
         // #2704: re-authorize after the read: the waits were collected
         // before this check, so they belong to the process judged here even
         // if the instance migrated since the preflight.
-        let visible = self
-            .read_scope(crate::read_authz::ReadFamily::ProcessInstance)
-            .await;
+        let visible = self.read_scope(ReadFamily::ProcessInstance).await;
         if !visible.is_all()
             && !self
                 .store
@@ -17595,7 +17584,7 @@ impl ServerImpl {
             && !states.is_empty()
         {
             return Ok(Resp::Status403_Forbidden(
-                crate::read_authz::ReadFamily::ProcessInstance.forbidden(),
+                ReadFamily::ProcessInstance.forbidden(),
             ));
         }
         let items = wait_state_statistics(
@@ -17646,12 +17635,10 @@ impl ServerImpl {
         // #2704: authorize against the row this answer is built from, not
         // only the preflight's snapshot (the instance may have migrated in
         // between).
-        let scope = self
-            .read_scope(crate::read_authz::ReadFamily::ProcessInstance)
-            .await;
+        let scope = self.read_scope(ReadFamily::ProcessInstance).await;
         if !scope.admits(&instance.process_definition_id) {
             return Ok(Resp::Status403_Forbidden(
-                crate::read_authz::ReadFamily::ProcessInstance.forbidden(),
+                ReadFamily::ProcessInstance.forbidden(),
             ));
         }
         // #2704: each taken flow is authorized by the process it was taken
@@ -17707,12 +17694,10 @@ impl ServerImpl {
 
         let key = &path_params.decision_evaluation_instance_key;
         // #2704: a resource the caller cannot read is `403`.
-        let visible = self
-            .read_scope(crate::read_authz::ReadFamily::DecisionInstance)
-            .await;
+        let visible = self.read_scope(ReadFamily::DecisionInstance).await;
         match self.store.decision_instance(key) {
             Some(row) if !visible.admits(&row.decision_id) => Ok(Resp::Status403_Forbidden(
-                crate::read_authz::ReadFamily::DecisionInstance.forbidden(),
+                ReadFamily::DecisionInstance.forbidden(),
             )),
             Some(row) => Ok(Resp::Status200_TheDecisionInstanceIsSuccessfullyReturned(
                 decision_instance_get_result(&row),
@@ -18091,12 +18076,10 @@ impl ServerImpl {
         };
 
         // #2704: a resource the caller cannot read is `403`.
-        let visible = self
-            .read_scope(crate::read_authz::ReadFamily::DecisionDefinition)
-            .await;
+        let visible = self.read_scope(ReadFamily::DecisionDefinition).await;
         match self.store.decision_definition_by_key(key) {
             Some(row) if !visible.admits(&row.decision_id) => Ok(Resp::Status403_Forbidden(
-                crate::read_authz::ReadFamily::DecisionDefinition.forbidden(),
+                ReadFamily::DecisionDefinition.forbidden(),
             )),
             Some(row) => Ok(Resp::Status200_TheDecisionDefinitionIsSuccessfullyReturned(
                 decision_definition_result(&row),
@@ -18130,9 +18113,7 @@ impl ServerImpl {
         };
 
         // #2704: a resource the caller cannot read is `403`.
-        let visible = self
-            .read_scope(crate::read_authz::ReadFamily::DecisionDefinition)
-            .await;
+        let visible = self.read_scope(ReadFamily::DecisionDefinition).await;
         // A key with no metadata row is `404` here, before any XML read: the
         // XML is only ever returned for a row whose id was authorized.
         let Some(row) = self.store.decision_definition_by_key(key) else {
@@ -18145,7 +18126,7 @@ impl ServerImpl {
         };
         if !visible.admits(&row.decision_id) {
             return Ok(Resp::Status403_Forbidden(
-                crate::read_authz::ReadFamily::DecisionDefinition.forbidden(),
+                ReadFamily::DecisionDefinition.forbidden(),
             ));
         }
         match self.store.decision_definition_xml(key) {
@@ -18445,12 +18426,8 @@ impl ServerImpl {
 
         // #2704: an element instance of a process the caller cannot read is
         // `403`.
-        let visible = self
-            .read_scope(crate::read_authz::ReadFamily::ProcessInstance)
-            .await;
-        let forbidden = || {
-            Resp::Status403_Forbidden(crate::read_authz::ReadFamily::ProcessInstance.forbidden())
-        };
+        let visible = self.read_scope(ReadFamily::ProcessInstance).await;
+        let forbidden = || Resp::Status403_Forbidden(ReadFamily::ProcessInstance.forbidden());
         let result = self.store.element_instance(key);
         if result.is_none()
             && let Some(node) = self.read_route(key)
@@ -20119,12 +20096,8 @@ impl ServerImpl {
 
         // #2704: a get of a variable of an instance the caller cannot read is
         // `403`.
-        let visible = self
-            .read_scope(crate::read_authz::ReadFamily::ProcessInstance)
-            .await;
-        let forbidden = || {
-            Resp::Status403_Forbidden(crate::read_authz::ReadFamily::ProcessInstance.forbidden())
-        };
+        let visible = self.read_scope(ReadFamily::ProcessInstance).await;
+        let forbidden = || Resp::Status403_Forbidden(ReadFamily::ProcessInstance.forbidden());
         match self.store.variable(key) {
             // Authorize the row being returned by its own process id (the
             // same check `search_variables_visible` applies), never a
@@ -23982,12 +23955,10 @@ impl ServerImpl {
         };
 
         // #2704: a resource the caller cannot read is `403`.
-        let visible = self
-            .read_scope(crate::read_authz::ReadFamily::ProcessDefinition)
-            .await;
+        let visible = self.read_scope(ReadFamily::ProcessDefinition).await;
         match self.store.process_definition_by_key(key) {
             Some(row) if !visible.admits(&row.process_id) => Ok(Resp::Status403_Forbidden(
-                crate::read_authz::ReadFamily::ProcessDefinition.forbidden(),
+                ReadFamily::ProcessDefinition.forbidden(),
             )),
             Some(row) => Ok(Resp::Status200_TheProcessDefinitionIsSuccessfullyReturned(
                 process_definition_result(&row),
@@ -35658,9 +35629,7 @@ impl ServerImpl {
         };
         // #2704: an instance the caller cannot read is `403`; the walk
         // below stops at the first ancestor the caller cannot read.
-        let visible = self
-            .read_scope(crate::read_authz::ReadFamily::ProcessInstance)
-            .await;
+        let visible = self.read_scope(ReadFamily::ProcessInstance).await;
         // Each hop resolves through its key's owner (#3206 review): a call
         // activity's parent can live on another partition, so a local-only
         // walk would 404 or truncate the chain on a cluster.
@@ -35676,7 +35645,7 @@ impl ServerImpl {
         };
         if !visible.admits(&first.process_definition_id) {
             return Ok(Resp::Status403_Forbidden(
-                crate::read_authz::ReadFamily::ProcessInstance.forbidden(),
+                ReadFamily::ProcessInstance.forbidden(),
             ));
         }
         let mut chain = vec![first];
