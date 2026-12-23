@@ -12813,6 +12813,107 @@ impl Drop for DirGuard {
     }
 }
 
+/// #3403: with `SnapshotPolicy::Never` the app-side cadence driver is the only
+/// source of automatic snapshots. Drive a real single-node Raft through its
+/// metrics-to-trigger loop (no manual triggers, no compaction governor) and
+/// check it snapshots at the normal threshold, holds off below the multiplied
+/// threshold, and snapshots again once that is crossed (successive builds).
+#[tokio::test]
+async fn snapshot_cadence_driver_snapshots_at_normal_and_multiplied_thresholds() {
+    use super::snapshot_cadence::{MULTIPLIER_TEST_LOCK, spawn_snapshot_cadence};
+
+    const THRESHOLD: u64 = 4;
+    let _lock = MULTIPLIER_TEST_LOCK.lock().await;
+    set_snapshot_logs_multiplier_permille(1000);
+
+    let transport: Arc<dyn RaftTransport> = Arc::new(NullTransport);
+    let leader = RaftPartition::bootstrap_member(
+        0,
+        0,
+        DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
+        transport,
+        None,
+        false,
+    )
+    .await
+    .expect("boot");
+    let mut members = BTreeMap::new();
+    members.insert(0, BasicNode::new("local-0"));
+    leader.initialize(members).await.expect("form group");
+    assert!(
+        wait_until(3_000, || leader
+            .raft
+            .metrics()
+            .borrow_watched()
+            .current_leader
+            == Some(0))
+        .await,
+        "leader elected"
+    );
+    // The partition's own driver runs on the env threshold (thousands of
+    // entries), so it never fires here; this one runs on a tiny threshold.
+    let _driver = spawn_snapshot_cadence(&leader.raft, THRESHOLD);
+    let snapshot_index = |p: &RaftPartition| {
+        p.raft
+            .metrics()
+            .borrow_watched()
+            .snapshot
+            .map_or(0, |l| l.index.saturating_add(1))
+    };
+    let applied_next = |p: &RaftPartition| {
+        p.raft
+            .metrics()
+            .borrow_watched()
+            .last_applied
+            .map_or(0, |l| l.index.saturating_add(1))
+    };
+    // Proposes one entry and waits until it is applied.
+    async fn propose_one(p: &RaftPartition) {
+        p.propose(deploy_command(), 1_000).await.expect("deploy");
+        assert!(
+            wait_until(5_000, || {
+                let m = p.raft.metrics().borrow_watched().clone();
+                m.last_applied.map(|l| l.index) == m.last_log_index
+            })
+            .await,
+            "the entry is applied"
+        );
+    }
+
+    // 1.0x: an automatic snapshot lands once THRESHOLD entries are applied.
+    while applied_next(&leader) < THRESHOLD {
+        propose_one(&leader).await;
+    }
+    assert!(
+        wait_until(5_000, || snapshot_index(&leader) > 0).await,
+        "the driver snapshots at the normal threshold"
+    );
+    let first = snapshot_index(&leader);
+
+    // 4.0x: no snapshot until 4 * THRESHOLD entries past the first one.
+    set_snapshot_logs_multiplier_permille(4000);
+    let multiplied = first + 4 * THRESHOLD;
+    while applied_next(&leader) < multiplied - 1 {
+        propose_one(&leader).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(
+        first,
+        snapshot_index(&leader),
+        "no snapshot below the multiplied threshold"
+    );
+    while applied_next(&leader) < multiplied {
+        propose_one(&leader).await;
+    }
+    assert!(
+        wait_until(5_000, || snapshot_index(&leader) > first).await,
+        "the driver snapshots again at the multiplied threshold"
+    );
+
+    set_snapshot_logs_multiplier_permille(1000);
+    leader.raft.shutdown().await.ok();
+}
+
 /// #4105: a superseded lineage's leader must not reach into a fresh
 /// single-voter lineage. A reclaiming owner forms a fresh group (sole voter,
 /// low term) while the failover incumbent still leads the previous lineage

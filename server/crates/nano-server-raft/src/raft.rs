@@ -107,6 +107,7 @@ mod mem_log;
 mod orphan;
 mod partition;
 mod registry;
+mod snapshot_cadence;
 mod snapshot_files;
 mod state_machine;
 mod tuning;
@@ -120,6 +121,10 @@ pub use mem_log::*;
 use orphan::*;
 pub use partition::*;
 pub use registry::*;
+use snapshot_cadence::spawn_snapshot_cadence;
+pub use snapshot_cadence::{
+    set_snapshot_logs_multiplier_permille, snapshot_logs_multiplier_permille,
+};
 pub use snapshot_files::*;
 pub use state_machine::*;
 pub use tuning::*;

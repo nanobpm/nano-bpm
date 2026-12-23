@@ -313,22 +313,20 @@ pub(super) fn jitter_snapshot_logs(base: u64, pct: u64, partition_id: u64) -> u6
 /// elections settle quickly. All three timings are env-overridable for tuning
 /// (read once at bootstrap, never in the hot path) — on a heavily contended box a
 /// calmer cadence can avoid heartbeat-miss election churn, but the brisk defaults
-/// are what the failover tests and the A/B benchmark are validated against. The
-/// snapshot cadence is jittered per partition (see
-/// [`snapshot_logs_for_partition`]) so co-hosted partitions do not snapshot in
-/// lockstep.
-pub(super) fn raft_config(partition_id: u64) -> Config {
+/// are what the failover tests and the A/B benchmark are validated against.
+/// openraft's own snapshot policy is `Never`: the app-side cadence driver
+/// (`snapshot_cadence`) snapshots on the per-partition jittered threshold (see
+/// [`snapshot_logs_for_partition`]) scaled by the recovery multiplier.
+pub(super) fn raft_config() -> Config {
     Config {
         heartbeat_interval: raft_env_u64("NANOBPMN_RAFT_HEARTBEAT_MS", 250),
         election_timeout_min: raft_env_u64("NANOBPMN_RAFT_ELECTION_MIN_MS", 500),
         election_timeout_max: raft_env_u64("NANOBPMN_RAFT_ELECTION_MAX_MS", 1000),
-        // Snapshot every N applied log entries to compact the log (openraft
-        // default 5000). Env-tunable so a deployment can trade snapshot frequency
-        // (memory/IO) against log length, and so tests can force the snapshot
-        // build/install path with a small threshold.
-        snapshot_policy: openraft::SnapshotPolicy::LogsSinceLast(snapshot_logs_for_partition(
-            partition_id,
-        )),
+        // openraft never snapshots on its own: the app-side cadence driver
+        // (`snapshot_cadence`) triggers a snapshot every N applied entries
+        // (`snapshot_logs_for_partition`), scaled by the recovery multiplier
+        // (vendored P4, #3403).
+        snapshot_policy: openraft::SnapshotPolicy::Never,
         // Entries retained below the snapshot point for followers to catch up via
         // log replication instead of a full snapshot install. openraft's default
         // is 1000; under large variable payloads a single batched entry can be

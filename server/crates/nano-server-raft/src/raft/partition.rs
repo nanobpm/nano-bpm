@@ -51,6 +51,11 @@ pub struct RaftPartition {
     /// Stops this member's orphan propose tasks on retire / drop (#1574
     /// review), breaking the drainer ⇄ journal ownership cycle.
     orphan_stop: OrphanProposeStop,
+    /// Aborts this member's snapshot cadence driver on drop (#3403 review):
+    /// the driver holds a strong `Raft` clone that would otherwise keep the
+    /// core alive after the partition is dropped.
+    #[allow(dead_code, reason = "held for its Drop")]
+    snapshot_cadence: super::snapshot_cadence::SnapshotCadenceGuard,
     /// The orphan watcher + drainer task handles (#1574 review), kept so tests
     /// can assert they exit on shutdown.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -140,7 +145,7 @@ impl RaftPartition {
         )
         .await?;
         // Config validation is fallible too, so it also runs after the gate.
-        let config = Arc::new(partition_raft_config(partition_id).validate()?);
+        let config = Arc::new(partition_raft_config().validate()?);
         let state_machine = Arc::new(PartitionStateMachine::new(
             engine,
             partition_id,
@@ -167,6 +172,8 @@ impl RaftPartition {
             outbound_open.clone(),
         );
         let raft = openraft::Raft::new(node_id, config, network, log_store, state_machine).await?;
+        let snapshot_cadence =
+            spawn_snapshot_cadence(&raft, snapshot_logs_for_partition(partition_id));
 
         let mut members = BTreeMap::new();
         members.insert(node_id, BasicNode::new(addr));
@@ -188,6 +195,7 @@ impl RaftPartition {
             // A single in-memory voter anchors its snapshots in a temp dir.
             sm_volatile_snap: true,
             orphan_stop,
+            snapshot_cadence,
             orphan_tasks: [orphan_watcher, orphan_drainer],
             digest,
             recovering: recovering_flag,
@@ -226,7 +234,7 @@ impl RaftPartition {
         )
         .await?;
         // Config validation is fallible too, so it also runs after the gate.
-        let config = Arc::new(partition_raft_config(partition_id).validate()?);
+        let config = Arc::new(partition_raft_config().validate()?);
         let log_store = crate::raft_logstore::RaftLogStore::open(&log_dir)?;
         refuse_unreplicable_retained_log(&log_store)?;
         let log_bytes = log_store.bytes_handle();
@@ -259,6 +267,8 @@ impl RaftPartition {
             outbound_open.clone(),
         );
         let raft = openraft::Raft::new(node_id, config, network, log_store, state_machine).await?;
+        let snapshot_cadence =
+            spawn_snapshot_cadence(&raft, snapshot_logs_for_partition(partition_id));
 
         // A fresh log needs the one-shot membership bootstrap; a recovered log
         // already carries it, so initializing again would be an error.
@@ -284,6 +294,7 @@ impl RaftPartition {
             // Snapshots anchor next to the durable log — never reclaimed on retire.
             sm_volatile_snap: false,
             orphan_stop,
+            snapshot_cadence,
             orphan_tasks: [orphan_watcher, orphan_drainer],
             digest,
             recovering: recovering_flag,
@@ -427,7 +438,7 @@ impl RaftPartition {
             BootGate::RecoveryOnly => true,
         };
         // Config validation is fallible too, so it also runs after the gate.
-        let config = Arc::new(partition_raft_config(partition_id).validate()?);
+        let config = Arc::new(partition_raft_config().validate()?);
         let state_machine = Arc::new(PartitionStateMachine::new(
             engine,
             partition_id,
@@ -481,20 +492,24 @@ impl RaftPartition {
         // `Raft` inside each arm avoids needing a common concrete store type. The
         // durable arm also captures the store's live-byte handle for the governor;
         // the volatile arm has none (never byte-triggered).
-        let (raft, log_bytes) = match log_dir {
+        let (raft, log_bytes, snapshot_cadence) = match log_dir {
             Some(dir) => {
                 let log_store = crate::raft_logstore::RaftLogStore::open(dir)?;
                 refuse_unreplicable_retained_log(&log_store)?;
                 let log_bytes = log_store.bytes_handle();
                 let raft =
                     openraft::Raft::new(node_id, config, network, log_store, state_machine).await?;
-                (raft, log_bytes)
+                let snapshot_cadence =
+                    spawn_snapshot_cadence(&raft, snapshot_logs_for_partition(partition_id));
+                (raft, log_bytes, snapshot_cadence)
             }
             None => {
                 let log_store = MemLogStore::default();
                 let raft =
                     openraft::Raft::new(node_id, config, network, log_store, state_machine).await?;
-                (raft, Arc::new(AtomicI64::new(0)))
+                let snapshot_cadence =
+                    spawn_snapshot_cadence(&raft, snapshot_logs_for_partition(partition_id));
+                (raft, Arc::new(AtomicI64::new(0)), snapshot_cadence)
             }
         };
         let batcher = Batcher::spawn(raft.clone(), stamp_engine, digest.clone(), transport);
@@ -527,6 +542,7 @@ impl RaftPartition {
             sm_snapshot_dir,
             sm_volatile_snap: volatile_snap,
             orphan_stop,
+            snapshot_cadence,
             orphan_tasks: [orphan_watcher, orphan_drainer],
             digest,
             recovering: recovering_flag,
@@ -1301,9 +1317,9 @@ impl RaftPartition {
 
 /// The partition's openraft config: [`raft_config`], plus the test-only
 /// election switch.
-fn partition_raft_config(partition_id: u64) -> openraft::Config {
+fn partition_raft_config() -> openraft::Config {
     #[allow(unused_mut, reason = "mutated only by the test-only election switch")]
-    let mut config = raft_config(partition_id);
+    let mut config = raft_config();
     #[cfg(test)]
     if TEST_DISABLE_ELECTIONS.with(std::cell::Cell::get) {
         config.enable_elect = false;

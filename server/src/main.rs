@@ -7698,10 +7698,6 @@ fn leader_durable_recovery_grace_ticks() -> u32 {
 /// the shared disk — by ~4x while the state machine is large. Clamped to a floor of
 /// 1000 (the setter clamps too) so it can only stretch the cadence, never tighten
 /// it. `NANOBPMN_RAFT_RECOVERY_SNAPSHOT_MULT_PERMILLE`.
-#[expect(
-    dead_code,
-    reason = "P4 setter absent on the openraft-0.10 integration branch; #3403 restores its use"
-)]
 fn recovery_snapshot_logs_multiplier_permille() -> u64 {
     std::env::var("NANOBPMN_RAFT_RECOVERY_SNAPSHOT_MULT_PERMILLE")
         .ok()
@@ -26077,11 +26073,18 @@ impl ServerImpl {
                 crate::raft_logstore::set_recovery_fsync_relief(
                     server.recovery_fsync_load_active(),
                 );
-                // Fix C (stretching the snapshot cadence while the state
-                // machine is large) used the vendored-openraft P4 setter, which
-                // crates.io openraft 0.10 does not carry. It is absent on the
-                // openraft-0.10 integration branch only (#3399); #3403 restores
-                // it app-side via `SnapshotPolicy::Never`.
+                // Fix C: stretch the snapshot cadence while the state machine
+                // is large (a returning owner applying its reclaim backlog), so
+                // fewer large builds hit the shared disk. Reset to 1.0x once the
+                // SM is back to its lean steady-state size. The app-side cadence
+                // driver applies it (#3403; openraft runs `SnapshotPolicy::Never`).
+                crate::raft::set_snapshot_logs_multiplier_permille(
+                    if crate::raft::snapshot_recovery_engaged() {
+                        recovery_snapshot_logs_multiplier_permille()
+                    } else {
+                        1000
+                    },
+                );
             }
         });
     }
