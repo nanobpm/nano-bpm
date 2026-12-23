@@ -748,15 +748,18 @@ mod tests {
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
-    /// Whether every `SEARCH incidents` line of `plan` (one per cursor arm)
-    /// seeks `column = ?` for one of `any_of`: a cursor arm that drops the
+    /// Whether every `SEARCH incidents` / `SCAN incidents` line of `plan`
+    /// (one per cursor arm; an indexed scan never seeks, so it fails) seeks `column = ?` for one of `any_of`: a cursor arm that drops the
     /// seek walks the scope's history even when another arm seeks. A
     /// primary-key point lookup (`rowid=?`, a key-sort tie arm) reads at
     /// most one row and needs no filter seek.
     fn plan_seeks_each_arm(plan: &[String], any_of: &[&str]) -> bool {
         let arms: Vec<&String> = plan
             .iter()
-            .filter(|l| l.trim_start().starts_with("SEARCH incidents"))
+            .filter(|l| {
+                let l = l.trim_start();
+                l.starts_with("SEARCH incidents") || l.starts_with("SCAN incidents")
+            })
             .collect();
         !arms.is_empty()
             && arms.iter().all(|l| {
@@ -764,6 +767,67 @@ mod tests {
                 plan_seeks_eq(line, "rowid", false)
                     || any_of.iter().any(|col| plan_seeks_eq(line, col, false))
             })
+    }
+
+    /// A cursor page's arms each seek on scope and state and read in index
+    /// order up to the page limit: page work must not grow with the size of
+    /// a tie group (an arm that sorted its whole matching range before its
+    /// `LIMIT` would), for `searchAfter` and `searchBefore` (#3884 review).
+    #[test]
+    fn scoped_cursor_pages_do_not_sort_a_whole_arm() {
+        let steps_for = |n: u64| {
+            let s = ReadStore::open(None).unwrap();
+            let events: Vec<Event> = (1..=n).map(|k| raised(k, 101, 5000, k)).collect();
+            for chunk in events.chunks(1000) {
+                let refs: Vec<&Event> = chunk.iter().collect();
+                s.export(&refs).unwrap();
+            }
+            let mut total = 0;
+            for (field, value) in [("processInstanceKey", 101i64), ("elementInstanceKey", 5000)] {
+                for (key, direction) in [
+                    (10i64, PageDirection::After),
+                    (n as i64 - 10, PageDirection::Before),
+                ] {
+                    let spec = QuerySpec {
+                        predicates: vec![
+                            Predicate::new(field, Op::Eq, vec![Value::Int(value)]),
+                            Predicate::new(
+                                "state",
+                                Op::Eq,
+                                vec![Value::Int(INCIDENT_STATE_ACTIVE)],
+                            ),
+                        ],
+                        sort: Some(Sort {
+                            field: field.into(),
+                            descending: false,
+                        }),
+                        cursor: Some(Cursor {
+                            sort_value: Value::Int(value),
+                            key,
+                        }),
+                        direction,
+                        limit: 10,
+                    };
+                    let q = crate::query::compiler::compile(&INCIDENTS, &spec, None, 11).unwrap();
+                    total += s
+                        .with_read_conn(|c| {
+                            let mut stmt = c.prepare(&q.sql)?;
+                            let rows = stmt
+                                .query_map(rusqlite::params_from_iter(q.params.iter()), |_| Ok(()))?
+                                .count();
+                            assert_eq!(rows, 11, "{}", q.sql);
+                            Ok(stmt.get_status(rusqlite::StatementStatus::VmStep))
+                        })
+                        .unwrap();
+                }
+            }
+            total
+        };
+        let (small, large) = (steps_for(2_000), steps_for(20_000));
+        assert!(
+            large <= small.saturating_mul(2).max(2_000),
+            "cursor page took {large} VM steps at 20k ties vs {small} at 2k"
+        );
     }
 
     /// A store written by a build without the #3884 scope-sort indexes gains
