@@ -79,7 +79,9 @@ fn value_of(j: &JobRow, field: &str) -> Value {
         "processDefinitionId" => t(&j.process_definition_id),
         "state" => Value::Int(state_code(j.state)),
         "creationTime" => Value::Int(j.created_at_ms as i64),
-        "lastUpdateTime" => j.last_update_ms.map_or(Value::Null, |v| Value::Int(v as i64)),
+        "lastUpdateTime" => j
+            .last_update_ms
+            .map_or(Value::Null, |v| Value::Int(v as i64)),
         "endTime" => j.end_ms.map_or(Value::Null, |v| Value::Int(v as i64)),
         "deadline" => j.deadline_ms.map_or(Value::Null, |v| Value::Int(v as i64)),
         "errorCode" => j.error_code.as_deref().map_or(Value::Null, t),
@@ -838,8 +840,16 @@ fn reopening_an_older_store_adds_the_residual_filter_indexes() {
                 ("endTime", Value::Int(4), "qx_jobs_end"),
                 ("deadline", Value::Int(4), "qx_jobs_deadline"),
                 ("errorCode", Value::Text("E".into()), "qx_jobs_error_code"),
-                ("errorMessage", Value::Text("m".into()), "qx_jobs_error_message"),
-                ("hasFailedWithRetriesLeft", Value::Int(1), "qx_jobs_retries_left"),
+                (
+                    "errorMessage",
+                    Value::Text("m".into()),
+                    "qx_jobs_error_message",
+                ),
+                (
+                    "hasFailedWithRetriesLeft",
+                    Value::Int(1),
+                    "qx_jobs_retries_left",
+                ),
             ] {
                 let spec = QuerySpec {
                     predicates: vec![Predicate::new(field, Op::Eq, vec![value])],
@@ -903,5 +913,8 @@ fn pushed_range_filters_do_not_scale_with_history() {
     };
     let small = steps(100);
     let large = steps(5_000);
-    assert_eq!(small, large, "steps grow with the history outside the range");
+    assert_eq!(
+        small, large,
+        "steps grow with the history outside the range"
+    );
 }

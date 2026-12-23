@@ -283,7 +283,9 @@ fn filters(server: &ServerImpl) -> Vec<(Option<models::JobFilter>, bool)> {
         },
     ] {
         let mut f = models::JobFilter::new();
-        f.error_message = Some(models::StringFilterProperty::AdvancedStringFilter(adv.clone()));
+        f.error_message = Some(models::StringFilterProperty::AdvancedStringFilter(
+            adv.clone(),
+        ));
         push(f, true);
         let mut f = models::JobFilter::new();
         f.error_code = Some(models::StringFilterProperty::AdvancedStringFilter(adv));
@@ -311,7 +313,11 @@ fn filters(server: &ServerImpl) -> Vec<(Option<models::JobFilter>, bool)> {
     // and `$exists`, for every time field.
     let dt = |ms: i64| chrono::DateTime::from_timestamp_millis(ms).expect("valid");
     let created = a.created_at_ms as i64;
-    let updated = jobs.iter().filter_map(|j| j.last_update_ms).max().unwrap_or(0) as i64;
+    let updated = jobs
+        .iter()
+        .filter_map(|j| j.last_update_ms)
+        .max()
+        .unwrap_or(0) as i64;
     let deadline = jobs.iter().filter_map(|j| j.deadline_ms).max().unwrap_or(0) as i64;
     for (field, t) in [
         ("creationTime", created),
@@ -540,7 +546,10 @@ fn like_prefix_and_its_upper_bound() {
     assert_eq!(like_prefix("a\\?b*"), "a?b");
     assert_eq!(like_prefix("a\\"), "a");
     assert_eq!(prefix_upper_bound("ab").as_deref(), Some("ac"));
-    assert_eq!(prefix_upper_bound("a\u{D7FF}").as_deref(), Some("a\u{E000}"));
+    assert_eq!(
+        prefix_upper_bound("a\u{D7FF}").as_deref(),
+        Some("a\u{E000}")
+    );
     assert_eq!(
         prefix_upper_bound("a\u{10FFFF}").as_deref(),
         Some("b"),

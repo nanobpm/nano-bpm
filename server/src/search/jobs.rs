@@ -7,12 +7,15 @@
 //! * **Phase 1 (narrow).** The filter fields the shared matcher
 //!   ([`crate::job_matches_filter`]) checks and SQL can express exactly — job,
 //!   process-instance, element-instance and process-definition keys, `type`,
-//!   `elementId` and `state` under `$eq`/`$neq`/`$in`/`$notIn`/`$exists` —
-//!   become compiled predicates over the `qx_jobs_*` indexes. A request sorted
+//!   `elementId`, `state`, `errorCode`, `errorMessage`,
+//!   `hasFailedWithRetriesLeft` and the `creationTime` / `lastUpdateTime` /
+//!   `endTime` / `deadline` ranges (#3983) — become compiled predicates over
+//!   the `qx_jobs_*` indexes. A request sorted
 //!   by one index-ordered field (or unsorted) is read as a keyset page:
 //!   `(sort, key) > (?, ?) LIMIT n + 1`.
 //! * **Residual.** When the filter carries anything SQL does not select
-//!   exactly (`$like`, error/time/retry filters), the full matcher runs over
+//!   exactly (`$like`, which pushes only its literal prefix as a range), the
+//!   full matcher runs over
 //!   each pushed-down candidate on the read connection, so the result is the
 //!   matcher's by construction; the SQL predicates only ever narrow.
 //! * **Phase 2 (fetch).** Wide rows are read only for the returned page.
@@ -319,14 +322,20 @@ pub(crate) fn job_pushdown(f: &models::JobFilter) -> Option<JobPushdown> {
     }
     // `creationTime` is stored NOT NULL, `0` meaning absent.
     push_time(&mut out, "creationTime", f.creation_time.as_ref(), true);
-    push_time(&mut out, "lastUpdateTime", f.last_update_time.as_ref(), false);
+    push_time(
+        &mut out,
+        "lastUpdateTime",
+        f.last_update_time.as_ref(),
+        false,
+    );
     push_time(&mut out, "endTime", f.end_time.as_ref(), false);
     match &f.deadline {
         None => {}
         // An explicit `null` selects the jobs with no deadline.
-        Some(types::Nullable::Null) => out
-            .predicates
-            .push(Predicate::new("deadline", Op::IsNull, Vec::new())),
+        Some(types::Nullable::Null) => {
+            out.predicates
+                .push(Predicate::new("deadline", Op::IsNull, Vec::new()))
+        }
         Some(types::Nullable::Present(d)) => push_time(&mut out, "deadline", Some(d), false),
     }
     cap_bind_params(&mut out, MAX_FILTER_PARAMS);
@@ -363,10 +372,12 @@ fn push_opt_text(
     }
     let texts = |v: &Vec<String>| v.iter().map(|s| Value::Text(s.clone())).collect::<Vec<_>>();
     if let Some(v) = &a.dollar_eq {
-        out.predicates.push(Predicate::new(field, Op::Eq, text_values(v)));
+        out.predicates
+            .push(Predicate::new(field, Op::Eq, text_values(v)));
     }
     if let Some(v) = &a.dollar_neq {
-        out.predicates.push(Predicate::new(field, Op::Neq, text_values(v)));
+        out.predicates
+            .push(Predicate::new(field, Op::Neq, text_values(v)));
     }
     if let Some(v) = &a.dollar_in {
         if v.is_empty() {
@@ -375,7 +386,8 @@ fn push_opt_text(
         out.predicates.push(Predicate::new(field, Op::In, texts(v)));
     }
     if let Some(v) = &a.dollar_not_in {
-        out.predicates.push(Predicate::new(field, Op::NotIn, texts(v)));
+        out.predicates
+            .push(Predicate::new(field, Op::NotIn, texts(v)));
     }
     if a.dollar_like.is_some() {
         out.exact = false;

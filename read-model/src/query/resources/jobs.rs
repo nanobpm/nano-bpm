@@ -157,15 +157,7 @@ pub const JOBS: ResourceDecl = ResourceDecl {
 };
 
 /// Operators on a NOT NULL time field.
-const RANGE: &[Op] = &[
-    Op::Eq,
-    Op::Neq,
-    Op::Gt,
-    Op::Gte,
-    Op::Lt,
-    Op::Lte,
-    Op::In,
-];
+const RANGE: &[Op] = &[Op::Eq, Op::Neq, Op::Gt, Op::Gte, Op::Lt, Op::Lte, Op::In];
 
 /// Operators on a nullable time field.
 const NULLABLE_RANGE: &[Op] = &[
