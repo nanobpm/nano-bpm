@@ -47581,6 +47581,7 @@ enum SubscriptionHistory {
 }
 
 /// One message subscription row as seen by the message-subscription reads.
+#[derive(Clone)]
 struct MsgSubEntry {
     subscription_key: u64,
     process_definition_id: String,
