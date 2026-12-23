@@ -724,6 +724,48 @@ pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[
         reason: "SQLite cannot seek a negated operator: it walks every index entry",
         issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
     },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_definitions",
+        shape: "filter decisionDefinitionId Like",
+        reason: "a residual predicate is decided in memory: paging traverses non-matching history",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_definitions",
+        shape: "filter name Like",
+        reason: "a residual predicate is decided in memory: paging traverses non-matching history",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_definitions",
+        shape: "filter decisionRequirementsId Like",
+        reason: "a residual predicate is decided in memory: paging traverses non-matching history",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_definitions",
+        shape: "filter decisionRequirementsName Like",
+        reason: "a residual predicate is decided in memory: paging traverses non-matching history",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_requirements",
+        shape: "filter decisionRequirementsId Like",
+        reason: "a residual predicate is decided in memory: paging traverses non-matching history",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_requirements",
+        shape: "filter decisionRequirementsName Like",
+        reason: "a residual predicate is decided in memory: paging traverses non-matching history",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_requirements",
+        shape: "filter resourceName Like",
+        reason: "a residual predicate is decided in memory: paging traverses non-matching history",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
+    },
 ];
 
 /// This family's entries of the two-field cost ratchet (#3982); see

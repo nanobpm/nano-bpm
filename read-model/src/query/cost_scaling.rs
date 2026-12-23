@@ -274,17 +274,62 @@ struct Fixture {
     predicates: Vec<Predicate>,
 }
 
-/// The `$eq` codes of a field the guards partition (#3978): the first
-/// guard's first code (matching) and the second guard's (history).
-fn guard_codes(resource: &ResourceDecl, field: &str) -> Option<(i64, i64)> {
+/// The stored codes of a field the guards partition (#3978): the matching
+/// code (the first guard's first value) and every history code the fixture
+/// measures against it, one fixture variant each. The history codes are, in
+/// order and deduplicated: another guard's first value (history outside the
+/// matching guard's partial index), another value of the matching guard
+/// (non-matching rows *inside* that partial index), and a value no guard
+/// covers (the other side of a single-guard field such as a boolean).
+fn guard_codes(resource: &ResourceDecl, field: &str) -> Option<(i64, Vec<i64>)> {
     let guarded: Vec<&super::field::LiteralGuard> = resource
         .guards
         .iter()
         .filter(|g| g.field == field)
         .collect();
-    match guarded[..] {
-        [first, second, ..] => Some((*first.values.first()?, *second.values.first()?)),
-        _ => None,
+    let first = guarded.first()?;
+    let m = *first.values.first()?;
+    let mut history = Vec::new();
+    for g in guarded.iter().skip(1) {
+        if let Some(x) = g.values.iter().find(|v| **v != m) {
+            history.push(*x);
+            break;
+        }
+    }
+    if let Some(x) = first.values.iter().find(|v| **v != m) {
+        history.push(*x);
+    }
+    let covered = |v: i64| guarded.iter().any(|g| g.values.contains(&v));
+    let mut outside = 0i64;
+    while covered(outside) {
+        outside = outside.saturating_add(1);
+    }
+    history.push(outside);
+    let mut seen = Vec::new();
+    for x in history {
+        if x != m && !seen.contains(&x) {
+            seen.push(x);
+        }
+    }
+    Some((m, seen))
+}
+
+/// How many fixture variants `shape` is measured over: one per history code
+/// of a guarded field (see [`guard_codes`]), two for a sort (distinct
+/// values, then two growing tie groups), one otherwise. A shape is flat only
+/// when every variant is.
+pub fn variant_count(resource: &ResourceDecl, shape: &CostShape) -> usize {
+    match *shape {
+        CostShape::Sort { .. } => 2,
+        CostShape::Filter {
+            field,
+            op: Op::Eq | Op::In | Op::Neq | Op::NotIn,
+        } => guard_codes(resource, field).map_or(1, |(_, h)| h.len().max(1)),
+        CostShape::Filter { .. } => 1,
+        CostShape::Pair { a, b } => {
+            let n = |f| guard_codes(resource, f).map_or(1, |(_, h)| h.len().max(1));
+            n(a).max(n(b))
+        }
     }
 }
 
@@ -298,6 +343,7 @@ fn pair_fixture(
     ta: Column,
     tb: Column,
     n: usize,
+    variant: usize,
 ) -> Result<Fixture, CostError> {
     if ta.name == tb.name {
         return Err(CostError::Unseedable(
@@ -306,7 +352,10 @@ fn pair_fixture(
     }
     // (matching cell, non-matching cell of row i) for one field.
     let side = |f: &FieldDecl, t: &Column| -> (Cell, Box<dyn Fn(usize) -> Cell>) {
-        if let Some((m, x)) = guard_codes(resource, f.name) {
+        if let Some((m, h)) = guard_codes(resource, f.name)
+            && let Some(x) = h.get(variant.min(h.len().saturating_sub(1)))
+        {
+            let x = *x;
             return (Cell::Int(m), Box::new(move |_| Cell::Int(x)));
         }
         let ty = f.ty;
@@ -364,15 +413,21 @@ fn shape_plan(
     shape: &CostShape,
     target: &Column,
     n: usize,
+    variant: usize,
 ) -> Result<Plan, CostError> {
     let (field, op) = match *shape {
         CostShape::Pair { .. } => return Err(failed("a pair has its own fixture")),
         CostShape::Sort { .. } => {
             // Every row is a candidate; the page must stop at its LIMIT.
+            // Variant 0 writes distinct values; variant 1 (a non-unique
+            // column only) two values, so each tie group grows with `n` and
+            // an index that cannot order the ties must sort a whole group.
+            let ty = sort_ty(resource, shape);
+            let tied = variant == 1 && !target.unique;
             return Ok(Plan {
                 matching: Vec::new(),
                 non_matching: (0..n)
-                    .map(|i| band(sort_ty(resource, shape), i % 2 == 0, i))
+                    .map(|i| band(ty, i % 2 == 0, if tied { 0 } else { i }))
                     .collect(),
                 predicate: None,
             });
@@ -385,11 +440,13 @@ fn shape_plan(
     let unique = target.unique;
     let ty = f.ty;
     // A field with literal guards (#3978) is only ever filtered on the
-    // stored codes the guards partition: match the first guard's first
-    // code against the second guard's history (open jobs among completed).
-    if let Some((m, x)) = guard_codes(resource, f.name)
+    // stored codes the guards partition: match the first guard's first code
+    // against one history code per variant (see [`guard_codes`]).
+    if let Some((m, h)) = guard_codes(resource, f.name)
         && matches!(op, Op::Eq | Op::In | Op::Neq | Op::NotIn)
+        && let Some(x) = h.get(variant)
     {
+        let x = *x;
         // `=`/`IN` name the matching code, `!=`/`NOT IN` the history's.
         let pick = if matches!(op, Op::Eq | Op::In) { m } else { x };
         return Ok(Plan {
@@ -546,6 +603,7 @@ pub fn shape_cost(
     resource: &ResourceDecl,
     shape: &CostShape,
     n: usize,
+    variant: usize,
 ) -> Result<u64, CostError> {
     let tx = conn.unchecked_transaction().map_err(failed)?;
     let out = (|| -> Result<u64, CostError> {
@@ -569,11 +627,11 @@ pub fn shape_cost(
                 let (fb, tb) = target_of(b)?;
                 let joint =
                     unique_together(conn, resource.table, &ta.name, &tb.name).map_err(failed)?;
-                pair_fixture(resource, joint, fa, fb, ta, tb, n)?
+                pair_fixture(resource, joint, fa, fb, ta, tb, n, variant)?
             }
             CostShape::Sort { field, .. } | CostShape::Filter { field, .. } => {
                 let (_, target) = target_of(field)?;
-                let plan = shape_plan(resource, shape, &target, n)?;
+                let plan = shape_plan(resource, shape, &target, n, variant)?;
                 Fixture {
                     targets: vec![target],
                     rows: plan
@@ -605,6 +663,16 @@ pub fn shape_cost(
                 limit: PAGE,
             };
             let q = compile(resource, &spec, None, PAGE + 1).map_err(failed)?;
+            // A predicate left to the in-memory matcher (a pushed-down
+            // superset such as `$like`) makes paging traverse non-matching
+            // rows until a page fills: a `LIMIT` query cannot measure that,
+            // so the shape must be a tracked gap, never reported flat.
+            if !q.residual.is_empty() {
+                return Err(CostError::Unseedable(
+                    "a residual predicate is decided in memory: paging traverses non-matching history"
+                        .into(),
+                ));
+            }
             total = total.saturating_add(run_steps(conn, &q.sql, &q.params).map_err(failed)?);
         }
         // A predicate with no exact SQL form (a pushed-down superset such as
@@ -621,19 +689,40 @@ pub fn shape_cost(
     out
 }
 
-/// Measures `shape` at `n` and `4n` non-matching rows.
+/// Measures `shape` at `n` and `4n` non-matching rows, over every fixture
+/// variant ([`variant_count`]): the first growing variant decides.
 pub fn measure(
     conn: &Connection,
     resource: &ResourceDecl,
     shape: &CostShape,
     n: usize,
 ) -> Result<CostVerdict, String> {
-    let small = match shape_cost(conn, resource, shape, n) {
+    let mut verdict = CostVerdict::Flat { small: 0, large: 0 };
+    for variant in 0..variant_count(resource, shape) {
+        verdict = measure_variant(conn, resource, shape, n, variant)?;
+        if !verdict.is_flat() {
+            return Ok(verdict);
+        }
+    }
+    Ok(verdict)
+}
+
+/// Measures one fixture `variant` of `shape` at `n` and `4n` non-matching
+/// rows.
+pub fn measure_variant(
+    conn: &Connection,
+    resource: &ResourceDecl,
+    shape: &CostShape,
+    n: usize,
+    variant: usize,
+) -> Result<CostVerdict, String> {
+    let small = match shape_cost(conn, resource, shape, n, variant) {
         Ok(s) => s,
         Err(CostError::Unseedable(why)) => return Ok(CostVerdict::Unseedable(why)),
         Err(CostError::Failed(e)) => return Err(e),
     };
-    let large = shape_cost(conn, resource, shape, n.saturating_mul(4)).map_err(String::from)?;
+    let large =
+        shape_cost(conn, resource, shape, n.saturating_mul(4), variant).map_err(String::from)?;
     let limit = small.saturating_add(small.saturating_mul(MAX_GROWTH_PERCENT) / 100);
     Ok(if large <= limit {
         CostVerdict::Flat { small, large }
@@ -658,5 +747,27 @@ mod tests {
             descending: true,
         };
         assert_eq!(s.id(), "sort type desc");
+    }
+
+    /// #4202 review: a single-guard field (a boolean) matches its stored
+    /// value against the other one, and a multi-value guard is also measured
+    /// against non-matching rows inside its own partial index.
+    #[test]
+    fn guard_codes_cover_every_history_side() {
+        use crate::query::resources::jobs::JOBS;
+        assert_eq!(
+            guard_codes(&JOBS, "hasFailedWithRetriesLeft"),
+            Some((1, vec![0]))
+        );
+        let (m, h) = guard_codes(&JOBS, "state").unwrap();
+        assert_eq!(m, 0);
+        assert_eq!(h[0], 2, "across guards: a closed state");
+        assert_eq!(h[1], 1, "within the open guard");
+        assert!(h.len() == 3 && !JOBS.guards.iter().any(|g| g.values.contains(&h[2])));
+        let sort = CostShape::Sort {
+            field: "type",
+            descending: false,
+        };
+        assert_eq!(variant_count(&JOBS, &sort), 2);
     }
 }

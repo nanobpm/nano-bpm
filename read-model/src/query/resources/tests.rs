@@ -361,7 +361,7 @@ cost_guard_tests! {
 /// `plan_scans` both reject it.
 #[test]
 fn cost_guard_catches_the_pre_3978_jobs_state_filter() {
-    use crate::query::cost_scaling::{CostShape, HISTORY, measure};
+    use crate::query::cost_scaling::{CostShape, HISTORY, measure_variant};
     use crate::query::testing::{explain_spec, plan_scans};
     use crate::query::{Op, PageDirection, Predicate, QuerySpec, Value};
     let shape = CostShape::Filter {
@@ -371,12 +371,17 @@ fn cost_guard_catches_the_pre_3978_jobs_state_filter() {
     let store = ReadStore::open(None).unwrap();
     store
         .with_read_conn(|c| {
-            assert!(measure(c, &jobs::JOBS, &shape, HISTORY).unwrap().is_flat());
+            // Variant 0: history outside the open-jobs partial index.
+            assert!(
+                measure_variant(c, &jobs::JOBS, &shape, HISTORY, 0)
+                    .unwrap()
+                    .is_flat()
+            );
             // Back to the pre-#3978 (and pre-#3880) index set.
             for i in jobs::INDEXES.iter().filter(|i| i.where_clause.is_some()) {
                 c.execute_batch(&format!("DROP INDEX main.\"{}\"", i.name))?;
             }
-            let v = measure(c, &jobs::JOBS, &shape, HISTORY).unwrap();
+            let v = measure_variant(c, &jobs::JOBS, &shape, HISTORY, 0).unwrap();
             assert!(!v.is_flat(), "{v:?}");
             let spec = QuerySpec {
                 predicates: vec![Predicate::new(

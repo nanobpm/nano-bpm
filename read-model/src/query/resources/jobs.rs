@@ -704,9 +704,15 @@ pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[
     },
     crate::query::cost_scaling::CostGap {
         resource: "jobs",
-        shape: "filter hasFailedWithRetriesLeft Eq",
-        reason: "no index seeks the predicate: the page and the count walk every job",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4194",
+        shape: "filter state Eq",
+        reason: "the other open state's rows sit inside the open-jobs partial index: the walk grows with them",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "jobs",
+        shape: "filter state In",
+        reason: "the other open state's rows sit inside the open-jobs partial index: the walk grows with them",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
     },
 ];
 
@@ -714,7 +720,7 @@ pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[
 /// [`Family::pair_cost_ratchet`](super::Family::pair_cost_ratchet).
 pub const PAIR_COST_RATCHET: &[(&str, usize, &str)] = &[(
     "jobs",
-    90,
+    91,
     "https://github.com/nanobpm/nano-bpm/issues/4182",
 )];
 

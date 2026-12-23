@@ -754,7 +754,15 @@ mod tests {
                         // page) in an outer sort.
                         let temp_sort =
                             cursor.is_none() && plan.iter().any(|l| l.contains("TEMP B-TREE"));
-                        if temp_sort || plan_scans(&plan, "incidents") || !unseeked.is_empty() {
+                        // An unfiltered first page walks its sort index in
+                        // order and stops at the LIMIT: that walk is the
+                        // plan, so only a filtered page must not scan.
+                        let scans = if predicates.is_empty() && cursor.is_none() {
+                            !plan_is_page_bounded(&plan)
+                        } else {
+                            plan_scans(&plan, "incidents")
+                        };
+                        if temp_sort || scans || !unseeked.is_empty() {
                             failures.push(format!(
                                 "scope={:?} state={} sort={sort:?} cursor={cursor:?} unseeked={unseeked:?}: {plan:?}",
                                 scope.iter().map(|p| &p.field).collect::<Vec<_>>(),
