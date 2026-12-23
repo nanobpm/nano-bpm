@@ -1499,9 +1499,12 @@ pub(crate) mod audit_logs_layer {
             Some(models::AuditLogKeyFilterProperty::AuditLogKey(k)) => {
                 preds.push(eq("auditLogKey", canonical_key(&k.0)?))
             }
-            Some(models::AuditLogKeyFilterProperty::AdvancedAuditLogKeyFilter(a)) => preds.push(
-                eq("auditLogKey", key_eq_only!(a, models::AdvancedAuditLogKeyFilter)),
-            ),
+            Some(models::AuditLogKeyFilterProperty::AdvancedAuditLogKeyFilter(a)) => {
+                preds.push(eq(
+                    "auditLogKey",
+                    key_eq_only!(a, models::AdvancedAuditLogKeyFilter),
+                ))
+            }
         }
         match process_instance_key {
             None => {}
@@ -2831,10 +2834,10 @@ mod variables_layer_tests {
 
 #[cfg(test)]
 mod audit_logs_layer_tests {
+    use nano_server_storage::readstore::ReadModel;
     use nanobpmn_read_model::query::ReadModelError;
     use nanobpmn_read_model::{ReadStore, audit_log::AUDIT_FAIL_KEY_BASE};
     use nanobpmn_search::models;
-    use nano_server_storage::readstore::ReadModel;
     use serde_json::{Value, json};
 
     use super::{audit_logs_layer, layer};
@@ -2844,8 +2847,8 @@ mod audit_logs_layer_tests {
     /// `audit_logs`: timestamps collide (`k % 5`), and some entries carry no
     /// instance (`k % 7 == 0`) or no user task (`k % 5 == 0`).
     fn insert(store: &ReadStore, key: u64, k: u64) {
-        let instance = (k % 7 != 0).then_some(100 + (k % 3) as i64);
-        let task = (k % 5 != 0).then_some(200 + (k % 4) as i64);
+        let instance = (!k.is_multiple_of(7)).then_some(100 + (k % 3) as i64);
+        let task = (!k.is_multiple_of(5)).then_some(200 + (k % 4) as i64);
         store
             .with_read_conn(|c| {
                 c.execute(
@@ -2855,7 +2858,7 @@ mod audit_logs_layer_tests {
                      ?2, 'USER', '<default>', ?3, ?4, ?5)",
                     nanobpmn_read_model::query::rusqlite::params![
                         key as i64,
-                        if k % 6 == 0 { "FAIL" } else { "SUCCESS" },
+                        if k.is_multiple_of(6) { "FAIL" } else { "SUCCESS" },
                         1_000 + (k % 5) as i64,
                         instance,
                         task,
@@ -2909,7 +2912,10 @@ mod audit_logs_layer_tests {
     }
 
     type Outcome = Result<
-        Option<(models::AuditLogSearchQueryResult, nanobpmn_read_model::query::QueryStats)>,
+        Option<(
+            models::AuditLogSearchQueryResult,
+            nanobpmn_read_model::query::QueryStats,
+        )>,
         layer::LayerError,
     >;
 
@@ -2961,8 +2967,8 @@ mod audit_logs_layer_tests {
 
     /// Follows every page of `run(page)` comparing layer and in-memory.
     fn follow(what: &str, limit: u64, run: &dyn Fn(Value) -> Option<(Value, Value)>) {
-        let (l, r) = run(json!({ "limit": limit }))
-            .unwrap_or_else(|| panic!("layer deferred {what}"));
+        let (l, r) =
+            run(json!({ "limit": limit })).unwrap_or_else(|| panic!("layer deferred {what}"));
         assert_eq!(l, r, "{what} limit {limit}");
         let mut end = l["page"]["endCursor"].clone();
         let mut pages = 0;

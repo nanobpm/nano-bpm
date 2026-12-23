@@ -2365,7 +2365,12 @@ mod tests {
     #[test]
     fn only_audit_logs_have_shard_local_keys() {
         for r in RESOURCES {
-            assert_eq!(has_shard_local_keys(r), r.name == "audit_logs", "{}", r.name);
+            assert_eq!(
+                has_shard_local_keys(r),
+                r.name == "audit_logs",
+                "{}",
+                r.name
+            );
         }
     }
 }
