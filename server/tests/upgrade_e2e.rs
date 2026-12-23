@@ -2682,10 +2682,10 @@ const SIGNAL_STAGING_SIGNAL: &str = "upg-signal-staging";
 /// `chunk` 2048 times (a FEEL evaluation is capped at 10M allocated elements), so the recipient's mapped output is
 /// `OUTPUTS * 2048 * chunk` characters.
 const SIGNAL_STAGING_OUTPUTS: usize = 48;
-/// Journal bytes of one fan-out command (`MAX_FANOUT_EMITTED_BYTES_PER_COMMAND`
-/// in engine-core, `u32::MAX / 8`). A recipient whose output journals more
-/// than this is staged across commands once the cluster runs version 21.
-const FANOUT_BYTE_BUDGET: u64 = u32::MAX as u64 / 8;
+/// Journal bytes of one fan-out command, taken from the engine itself so the
+/// size guard tracks production. A recipient whose output journals more than
+/// this is staged across commands once the cluster runs version 21.
+const FANOUT_BYTE_BUDGET: u64 = nanobpmn_engine_core::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND;
 /// Journal records of a staged delivery (`Event::SignalOutputStaged`,
 /// `Event::SignalOutputCommitted`), as externally tagged JSON variant names.
 const STAGED_RECORD: &str = "\"SignalOutputStaged\"";
