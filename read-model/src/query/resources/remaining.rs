@@ -733,13 +733,27 @@ pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[(
     "https://github.com/nanobpm/nano-bpm/issues/4002",
 )];
 
+/// This family's entries of the cost-scaling allow-list (#3982); see
+/// [`Family::cost_gaps`](super::Family::cost_gaps).
+pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[];
+
+/// This family's entries of the two-field cost ratchet (#3982); see
+/// [`Family::pair_cost_ratchet`](super::Family::pair_cost_ratchet).
+pub const PAIR_COST_RATCHET: &[(&str, usize, &str)] = &[(
+    "incidents",
+    1,
+    "https://github.com/nanobpm/nano-bpm/issues/4182",
+)];
+
 #[cfg(test)]
 mod tests {
     use nanobpmn_engine_core::{Event, IncidentKind};
 
     use super::*;
     use crate::ReadStore;
-    use crate::query::testing::{explain_spec, plan_scans, plan_seeks_eq, plan_uses_index};
+    use crate::query::testing::{
+        explain_spec, plan_is_page_bounded, plan_scans, plan_seeks_eq, plan_uses_index,
+    };
     use crate::query::{Cursor, PageDirection, Predicate, QuerySpec, Sort, Value};
 
     fn raised(key: u64, instance: u64, eik: u64, at: u64) -> Event {
@@ -851,7 +865,13 @@ mod tests {
                 !plan.iter().any(|l| l.contains("TEMP B-TREE")),
                 "{name} {sort:?}: {plan:?}"
             );
-            assert!(!plan_scans(&plan, "incidents"), "{name} {sort:?}: {plan:?}");
+            // An unfiltered page walks an ordering index up to `LIMIT`; a
+            // filtered one must seek (#3982: a full index walk is a scan).
+            if spec.predicates.is_empty() {
+                assert!(plan_is_page_bounded(&plan), "{name} {sort:?}: {plan:?}");
+            } else {
+                assert!(!plan_scans(&plan, "incidents"), "{name} {sort:?}: {plan:?}");
+            }
         }
     }
 
@@ -997,7 +1017,15 @@ mod tests {
                         // page) in an outer sort.
                         let temp_sort =
                             cursor.is_none() && plan.iter().any(|l| l.contains("TEMP B-TREE"));
-                        if temp_sort || plan_scans(&plan, "incidents") || !unseeked.is_empty() {
+                        // An unfiltered first page walks its sort index in
+                        // order and stops at the LIMIT: that walk is the
+                        // plan, so only a filtered page must not scan.
+                        let scans = if predicates.is_empty() && cursor.is_none() {
+                            !plan_is_page_bounded(&plan)
+                        } else {
+                            plan_scans(&plan, "incidents")
+                        };
+                        if temp_sort || scans || !unseeked.is_empty() {
                             failures.push(format!(
                                 "scope={:?} state={} sort={sort:?} cursor={cursor:?} unseeked={unseeked:?}: {plan:?}",
                                 scope.iter().map(|p| &p.field).collect::<Vec<_>>(),
