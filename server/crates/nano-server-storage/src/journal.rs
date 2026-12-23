@@ -6802,6 +6802,26 @@ impl Journal {
         self.engine.set_adhoc_container_outputs_envelope(marked);
     }
 
+    /// Sets, for the NEXT applied command, the capabilities the replicated
+    /// entry activates through the generic one-way latch (#4237; see
+    /// [`Engine::set_capability_activation_envelope`](nanobpmn_engine_core::Engine::set_capability_activation_envelope)).
+    /// Refused outside a Raft entry on a replicated-apply journal, like the
+    /// other capability envelopes.
+    pub fn set_capability_activation_envelope(&mut self, features: Vec<String>) {
+        let features = if self.capability_envelope_armable() {
+            features
+        } else {
+            Vec::new()
+        };
+        self.engine.set_capability_activation_envelope(features);
+    }
+
+    /// Whether the partition durably activated `feature` through the
+    /// generic latch (#4237).
+    pub fn capability_activated(&self, feature: &str) -> bool {
+        self.engine.capability_activated(feature)
+    }
+
     /// Whether the partition recorded the one-way
     /// `adhoc-container-outputs-v1` activation latch (#4222).
     pub fn adhoc_container_outputs_latched(&self) -> bool {

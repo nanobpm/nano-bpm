@@ -121,6 +121,7 @@ control_frame_with_aliases!(
     "scope_teardown_stages_control",
     "signal_output_staging_control",
     "adhoc_container_outputs_control",
+    "capability_activation_control",
 );
 
 /// The control frame as WRITTEN (#2404, #2660). Identical to
@@ -141,7 +142,8 @@ control_frame_with_aliases!(
 /// once a scope teardown was staged (#3698), `signal_output_staging_control`
 /// once a signal recipient output was staged (#3611, #4052),
 /// `adhoc_container_outputs_control` once the ad-hoc container outputs latch
-/// is recorded (#4222). A reader
+/// is recorded (#4222), `capability_activation_control` once any capability
+/// is activated through the generic latch (#4237). A reader
 /// predating a latch requires one of
 /// the keys it knows, so it REFUSES a post-latch snapshot (missing field)
 /// instead of silently dropping the latched state (pending dispatches and
@@ -178,6 +180,10 @@ impl serde::Serialize for KeyedControlFrame<'_> {
 fn control_frame_key(state: &nanobpmn_engine_core::State) -> &'static str {
     let version = state.snapshot_format_version();
     if version >= nanobpmn_engine_core::SNAPSHOT_FORMAT_VERSION {
+        "capability_activation_control"
+    } else if version
+        >= nanobpmn_engine_core::PRE_CAPABILITY_ACTIVATION_SNAPSHOT_FORMAT_VERSION
+    {
         "adhoc_container_outputs_control"
     } else if version >= nanobpmn_engine_core::PRE_ADHOC_CONTAINER_OUTPUTS_SNAPSHOT_FORMAT_VERSION {
         "signal_output_staging_control"
@@ -2126,6 +2132,78 @@ mod tests {
             let restored = read_streaming_engine_snapshot(&path).expect("this build reads it");
             assert_eq!(restored.state.adhoc_container_outputs_latched, latched);
             assert_eq!(restored.state.signal_output_staging_latched, staged);
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    /// #4237: a partition that activated a capability through the generic
+    /// latch writes its control frame under a new key, which a pre-#4237
+    /// reader (the #4222 frame shape) refuses, while one that did not stays
+    /// readable by it; this build restores both with the activated set.
+    #[test]
+    fn a_capability_activation_latch_fences_pre_4237_readers() {
+        /// Byte-for-byte the pre-#4237 (#4222) control frame shape.
+        #[derive(serde::Deserialize)]
+        #[allow(dead_code, reason = "decode-only witness of the old reader")]
+        struct PreCapabilityActivationControlFrame {
+            covered_events: u64,
+            #[serde(
+                alias = "latched_control",
+                alias = "fanout_control",
+                alias = "policy_control",
+                alias = "revision_control",
+                alias = "script_tools_control",
+                alias = "teardown_control",
+                alias = "enforcement_control",
+                alias = "boundary_listeners_control",
+                alias = "config_distribution_control",
+                alias = "scope_teardown_stages_control",
+                alias = "signal_output_staging_control",
+                alias = "adhoc_container_outputs_control"
+            )]
+            control: EngineSnapshot,
+        }
+        for (activated, adhoc) in [(false, false), (false, true), (true, false), (true, true)] {
+            let engine = engine_with_instances(3);
+            let (control, instances) =
+                Engine::decompose_state_for_streaming(engine.state().clone());
+            let mut snap = control_snapshot(&control, &engine);
+            if activated {
+                snap.state
+                    .activated_capabilities
+                    .insert("terminal-deadlines-v1".to_string());
+            }
+            snap.state.adhoc_container_outputs_latched = adhoc;
+            let path = tmp_path(&format!("capability-activation-{activated}-{adhoc}"));
+            write_streaming_snapshot(StreamWrite {
+                path: &path,
+                header_line: &header_line(),
+                covered_events: 7,
+                base_id: None,
+                control: snap,
+                instances,
+                cold: &[],
+                read_cold: |_key| Err(invalid_data("no cold tier in this test")),
+                resolve_spilled: |_snap| Ok(()),
+                control_only: false,
+            })
+            .expect("streaming write");
+            let text = std::fs::read_to_string(&path).expect("read back");
+            let control_line = text.lines().nth(1).expect("control frame line");
+            assert_eq!(
+                serde_json::from_str::<PreCapabilityActivationControlFrame>(control_line).is_err(),
+                activated,
+                "a pre-#4237 reader must refuse iff a capability is activated"
+            );
+            let restored = read_streaming_engine_snapshot(&path).expect("this build reads it");
+            assert_eq!(
+                restored
+                    .state
+                    .activated_capabilities
+                    .contains("terminal-deadlines-v1"),
+                activated
+            );
+            assert_eq!(restored.state.adhoc_container_outputs_latched, adhoc);
             let _ = std::fs::remove_file(&path);
         }
     }
