@@ -758,6 +758,7 @@ merges it:
     { "name": "website snippet (typecheck)", "reason": "Not yet promoted; website snippet typecheck, the deployed site itself is gated by the required 'site (pages build)'." },
     { "name": "dap-adapter (typecheck + test)", "reason": "Not yet promoted; change-gated to the DAP adapter, which nothing else in the repo depends on." },
     { "name": "parity-runtime (two-backend)", "reason": "Deliberately optional: its live Camunda 8 differential depends on an external runtime, so a skip or missing runtime must never block a sibling PR." },
+    { "workflow": "ai-agent-connector-nightly.yml", "name": "ai-agent-connector (connector runtime + stub model, 3-node raft)", "reason": "Path-gated PR smoke of a nightly harness that pulls the pinned external connector runtime; not a merge gate (#3388)." },
     { "workflow": "cancel-closed-pr-runs.yml", "name": "cancel the closed PR's runs", "reason": "Runs on pull_request: closed only, after the merge decision; housekeeping, not a gate." },
     { "workflow": "dependabot-push.yml", "name": "record Dependabot push", "reason": "Dependabot bookkeeping on synchronize; records state for the auto-queue, validates nothing." },
     { "workflow": "dependency-audit.yml", "name": "cargo deny (${{ matrix.workspace }})", "reason": "Advisory-database audit: a new upstream advisory fails it regardless of the PR, so gating would block unrelated PRs." },

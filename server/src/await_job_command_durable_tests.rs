@@ -102,14 +102,15 @@ async fn unanswered_write_is_a_bounded_503() {
 /// reply on the fail-open `Commit::wait`.
 #[test]
 fn rest_job_command_handlers_never_use_fail_open_wait() {
-    let src = include_str!("main.rs");
+    // The job REST handlers live in their area module (#3380).
+    let src = include_str!("rest/jobs.rs");
     // The needles are assembled with `concat!` so this test's own source
     // never contains them verbatim: `find` must hit the real declaration
     // (indented inside the impl block), not a literal in this array.
     let names = [
-        concat!("\n    async fn complete_", "job_impl("),
-        concat!("\n    async fn fail_", "job_impl("),
-        concat!("\n    async fn throw_", "job_error_impl("),
+        concat!("\n    pub(crate) async fn complete_", "job_impl("),
+        concat!("\n    pub(crate) async fn fail_", "job_impl("),
+        concat!("\n    pub(crate) async fn throw_", "job_error_impl("),
     ];
     for name in names {
         assert_eq!(
@@ -119,7 +120,7 @@ fn rest_job_command_handlers_never_use_fail_open_wait() {
         );
         let start = src.find(name).unwrap();
         let rest = &src[start + name.len()..];
-        let end = rest.find("\n    async fn ").unwrap();
+        let end = rest.find("\n    pub(crate) async fn ").unwrap();
         let body = &rest[..end];
         let wait = concat!("commit", ".wait()");
         assert!(
@@ -437,6 +438,14 @@ fn raw_direct_job_apply_is_only_reached_through_the_bounded_owner() {
         1,
         "the raw direct apply is called outside apply_job_command_direct_bounded"
     );
+    // Handlers moved out of `main.rs` (#3380) may not call it either.
+    for (name, area) in crate::rest::AREA_SOURCES {
+        assert_eq!(
+            area.matches(call).count(),
+            0,
+            "rest/{name} calls the raw direct apply; go through the bounded owner"
+        );
+    }
 }
 
 /// #3806: a Raft proposal that never completes is reported as the proposal
