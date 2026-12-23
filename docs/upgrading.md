@@ -26,6 +26,7 @@ file. Add a new page there and link it here, newest first.
 
 - [Process id on canonical message subscriptions (#3927)](upgrading/subscription-process-id.md)
 - [`activateJobs` no longer returns `jobs[].leaseToken` (#3230)](upgrading/activate-jobs-lease-token.md)
+- [Cluster version 21: staged signal recipient output (#4052)](upgrading/cluster-version-21.md)
 - [Cluster version 20: staged scope-teardown announcements (#3698)](upgrading/cluster-version-20.md)
 - [Cluster version 19: ordered configuration distribution (#3606)](upgrading/cluster-version-19.md)
 - [Cluster version 18: canceling listeners before an interrupting timer boundary (#3464)](upgrading/cluster-version-18.md)

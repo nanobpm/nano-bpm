@@ -21,6 +21,9 @@ use crate::query::{
 /// Operators on an engine-key or exact-text field.
 const EXACT: &[Op] = &[Op::Eq, Op::Neq, Op::In, Op::NotIn];
 
+/// [`EXACT`] plus the range a `$like` literal prefix narrows to (#3983).
+const EXACT_PREFIX: &[Op] = &[Op::Eq, Op::Neq, Op::In, Op::NotIn, Op::Gte, Op::Lt];
+
 /// The `jobs` table as a searchable resource. Field names are the REST
 /// filter / sort field names.
 pub const JOBS: ResourceDecl = ResourceDecl {
@@ -60,14 +63,14 @@ pub const JOBS: ResourceDecl = ResourceDecl {
             name: "type",
             column: "job_type",
             ty: ColumnType::Text,
-            ops: EXACT,
+            ops: EXACT_PREFIX,
             sortable: true,
         },
         FieldDecl {
             name: "elementId",
             column: "element_id",
             ty: ColumnType::Text,
-            ops: EXACT,
+            ops: EXACT_PREFIX,
             sortable: true,
         },
         FieldDecl {
@@ -86,20 +89,112 @@ pub const JOBS: ResourceDecl = ResourceDecl {
             ops: EXACT,
             sortable: false,
         },
-        // Sort only: the REST filter treats `0` as "absent", which a column
-        // comparison cannot express, so the matcher decides it.
+        // The REST filter treats `0` as "absent": the gateway adds a
+        // `> 0` term to every value operator and spells `$exists` as
+        // `= 0` / `> 0` (#3983), so no null test is declared here (and
+        // `IsNotNull` stays residual: the gateway's forced-residual marker).
         FieldDecl {
             name: "creationTime",
             // Clamped as `map_job` reads it, so the SQL order, the index and
             // a cursor's position (taken from the mapped row) all agree.
             column: CREATED_AT_SORT,
             ty: ColumnType::Integer,
-            ops: &[],
+            ops: RANGE,
             sortable: true,
         },
+        // Nullable timestamps (#3983), clamped as `map_job` reads them
+        // (`MAX(NULL, 0)` is NULL, so absent stays absent). Filter only:
+        // a sort key must be NOT NULL.
+        FieldDecl {
+            name: "lastUpdateTime",
+            column: "MAX(last_update_ms, 0)",
+            ty: ColumnType::Integer,
+            ops: NULLABLE_RANGE,
+            sortable: false,
+        },
+        FieldDecl {
+            name: "endTime",
+            column: "MAX(end_ms, 0)",
+            ty: ColumnType::Integer,
+            ops: NULLABLE_RANGE,
+            sortable: false,
+        },
+        // `map_job` reads `deadline_ms` unclamped.
+        FieldDecl {
+            name: "deadline",
+            column: "deadline_ms",
+            ty: ColumnType::Integer,
+            ops: NULLABLE_RANGE,
+            sortable: false,
+        },
+        // Nullable texts (#3983). `Gte`/`Lt` carry a `$like` literal
+        // prefix as a range (the matcher still decides the pattern).
+        FieldDecl {
+            name: "errorCode",
+            column: "error_code",
+            ty: ColumnType::Text,
+            ops: NULLABLE_TEXT,
+            sortable: false,
+        },
+        FieldDecl {
+            name: "errorMessage",
+            column: "error_message",
+            ty: ColumnType::Text,
+            ops: NULLABLE_TEXT,
+            sortable: false,
+        },
+        // Stored 0/1. `= 1` emits [`RETRIES_LEFT_GUARD`], so it reads the
+        // partial index of the (few) jobs that failed with retries left.
+        FieldDecl {
+            name: "hasFailedWithRetriesLeft",
+            column: "has_failed_with_retries_left",
+            ty: ColumnType::Integer,
+            ops: &[Op::Eq],
+            sortable: false,
+        },
     ],
-    guards: &[OPEN_GUARD],
+    guards: &[OPEN_GUARD, CLOSED_GUARD, RETRIES_LEFT_GUARD],
 };
+
+/// Operators on a NOT NULL time field.
+const RANGE: &[Op] = &[Op::Eq, Op::Neq, Op::Gt, Op::Gte, Op::Lt, Op::Lte, Op::In];
+
+/// Operators on a nullable time field.
+const NULLABLE_RANGE: &[Op] = &[
+    Op::Eq,
+    Op::Neq,
+    Op::Gt,
+    Op::Gte,
+    Op::Lt,
+    Op::Lte,
+    Op::In,
+    Op::IsNull,
+    Op::IsNotNull,
+];
+
+/// Operators on a nullable text field (`Gte`/`Lt`: a `$like` prefix range).
+const NULLABLE_TEXT: &[Op] = &[
+    Op::Eq,
+    Op::Neq,
+    Op::In,
+    Op::NotIn,
+    Op::Gte,
+    Op::Lt,
+    Op::IsNull,
+    Op::IsNotNull,
+];
+
+/// `hasFailedWithRetriesLeft = true` also emits the literal
+/// `has_failed_with_retries_left IN (1)`, so it reads
+/// [`RETRIES_LEFT_WHERE`]'s partial index (#3983).
+pub const RETRIES_LEFT_GUARD: LiteralGuard = LiteralGuard {
+    field: "hasFailedWithRetriesLeft",
+    values: &[1],
+};
+
+/// The retries-left partial-index predicate: exactly
+/// `RETRIES_LEFT_GUARD.sql(..)` (pinned by `partial_indexes_match_a_guard`).
+pub const RETRIES_LEFT_WHERE: &str = "has_failed_with_retries_left IN (1)";
 
 /// Stored codes of the open job states (REST `CREATED`, which covers
 /// created and activated jobs).
@@ -121,9 +216,44 @@ pub const OPEN_GUARD: LiteralGuard = LiteralGuard {
 /// carries the same predicate).
 pub const OPEN_WHERE: &str = "state IN (0, 1)";
 
+/// The one spelling of the clamped creation-time expression.
+macro_rules! created_at_sort {
+    () => {
+        "MAX(created_at_ms, 0)"
+    };
+}
+
+/// Stored codes of the closed job states: every state not in
+/// [`OPEN_STATES`] (pinned by a test, so a new state lands in one or the
+/// other).
+pub const CLOSED_STATES: &[i64] = &[
+    state_code(JobState::Failed),
+    state_code(JobState::Errored),
+    state_code(JobState::Completed),
+    state_code(JobState::Canceled),
+];
+
+/// A closed-state filter (`state` = / IN only closed codes) also emits the
+/// literal `state IN (2, 3, 4, 5)`, so it reads [`CLOSED_WHERE`]'s
+/// state-leading partial index: `state = FAILED` seeks its own rows instead
+/// of walking the key order past every other job (#3880). Partial, so the
+/// open-wait readers' `state IN (0, 1)` scans can never pick it.
+pub const CLOSED_GUARD: LiteralGuard = LiteralGuard {
+    field: "state",
+    values: CLOSED_STATES,
+};
+
+/// The closed-jobs partial-index predicate: exactly
+/// `CLOSED_GUARD.sql("state")` (pinned by a test).
+pub const CLOSED_WHERE: &str = "state IN (2, 3, 4, 5)";
+
 /// `created_at_ms` as `crate::store::map_job` reads it: a negative stored
 /// value is clamped to 0.
-const CREATED_AT_SORT: &str = "MAX(created_at_ms, 0)";
+const CREATED_AT_SORT: &str = created_at_sort!();
+
+/// [`CREATED_AT_SORT`] as a descending index term (derived, so the two can
+/// never drift apart).
+const CREATED_AT_SORT_DESC: &str = concat!(created_at_sort!(), " DESC");
 
 /// The family's searchable resources.
 pub const RESOURCES: &[ResourceDecl] = &[JOBS];
@@ -136,11 +266,14 @@ pub const RESOURCES: &[ResourceDecl] = &[JOBS];
 /// every match in a temp B-tree. Engine-key sorts order the same way, so they
 /// get a fully unsigned-ordered index each.
 ///
-/// `state` has no index of its own: a leading `state` index wins the
+/// `state` has no full index of its own: a leading `state` index wins the
 /// planner's (statistics-free) choice for the open-wait readers' `state IN
-/// (0, 1)` scans and makes them sort (pinned by their plan tests). A `state`
-/// filter instead walks the key-order index, which covers `state`, so it is
-/// decided from index entries alone, without touching a table row.
+/// (0, 1)` scans and makes them sort (pinned by their plan tests). Open
+/// states read the open partial indexes; closed states seek the
+/// state-leading closed partial index (`qx_jobs_closed_state`), which those
+/// readers cannot use. A mixed open/closed `state` filter walks the
+/// key-order index, which covers `state`, so it is decided from index
+/// entries alone, without touching a table row.
 pub const INDEXES: &[IndexDecl] = &[
     IndexDecl {
         name: "qx_jobs_key_order",
@@ -164,6 +297,14 @@ pub const INDEXES: &[IndexDecl] = &[
         table: "jobs",
         columns: &["job_type", "(key < 0)", "key", "state"],
         where_clause: Some(OPEN_WHERE),
+    },
+    // Closed jobs only, state-leading (#3880): `state = <closed>` seeks its
+    // rows in key order.
+    IndexDecl {
+        name: "qx_jobs_closed_state",
+        table: "jobs",
+        columns: &["state", "(key < 0)", "key"],
+        where_clause: Some(CLOSED_WHERE),
     },
     IndexDecl {
         name: "qx_jobs_instance",
@@ -207,6 +348,45 @@ pub const INDEXES: &[IndexDecl] = &[
         columns: &[CREATED_AT_SORT, "(key < 0)", "key"],
         where_clause: None,
     },
+    // Residual job filters pushed into SQL (#3983). The nullable texts are
+    // partial (`IS NOT NULL`, implied by every value comparison), so they
+    // cost nothing for the jobs that never failed.
+    IndexDecl {
+        name: "qx_jobs_last_update",
+        table: "jobs",
+        columns: &["MAX(last_update_ms, 0)", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_jobs_end",
+        table: "jobs",
+        columns: &["MAX(end_ms, 0)", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_jobs_deadline",
+        table: "jobs",
+        columns: &["deadline_ms", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_jobs_error_code",
+        table: "jobs",
+        columns: &["error_code", "(key < 0)", "key"],
+        where_clause: Some("error_code IS NOT NULL"),
+    },
+    IndexDecl {
+        name: "qx_jobs_error_message",
+        table: "jobs",
+        columns: &["error_message", "(key < 0)", "key"],
+        where_clause: Some("error_message IS NOT NULL"),
+    },
+    IndexDecl {
+        name: "qx_jobs_retries_left",
+        table: "jobs",
+        columns: &["(key < 0)", "key"],
+        where_clause: Some(RETRIES_LEFT_WHERE),
+    },
     IndexDecl {
         name: "qx_jobs_instance_order",
         table: "jobs",
@@ -224,6 +404,57 @@ pub const INDEXES: &[IndexDecl] = &[
         ],
         where_clause: None,
     },
+    // Mixed-direction twins (#3880): a `DESC` sort breaks ties by ASCENDING
+    // key, which the ascending indexes above cannot give without a temp
+    // B-tree over every tie. Each twin serves the `DESC` sort forwards and
+    // its `searchBefore` backwards (pinned by
+    // `every_sortable_field_is_index_ordered`).
+    IndexDecl {
+        name: "qx_jobs_type_desc",
+        table: "jobs",
+        columns: &["job_type DESC", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_jobs_element_id_desc",
+        table: "jobs",
+        columns: &["element_id DESC", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_jobs_definition_id_desc",
+        table: "jobs",
+        columns: &["process_definition_id DESC", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_jobs_created_desc",
+        table: "jobs",
+        columns: &[CREATED_AT_SORT_DESC, "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_jobs_instance_order_desc",
+        table: "jobs",
+        columns: &[
+            "(instance_key < 0) DESC",
+            "instance_key DESC",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_jobs_element_instance_order_desc",
+        table: "jobs",
+        columns: &[
+            "(element_instance_key < 0) DESC",
+            "element_instance_key DESC",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
 ];
 
 /// The stored code of a job state: the value the `state` field compares.
@@ -231,13 +462,61 @@ pub const fn state_code(s: JobState) -> i64 {
     crate::store::job_state_code(s)
 }
 
+/// The cold twin of [`JOBS`] (#3979): completed / canceled jobs that ended
+/// more than the retention window ago live in `jobs_cold`, which has the same
+/// columns. A search reads both tables and merges their keyset pages (a key
+/// lives in exactly one), so results are those of one `jobs` table.
+pub const JOBS_COLD: ResourceDecl = ResourceDecl {
+    name: "jobs_cold",
+    table: "jobs_cold",
+    ..JOBS
+};
+
+/// The tables holding job rows: hot first, then cold (#3979).
+pub const JOB_TABLES: &[&str] = &[JOBS.table, JOBS_COLD.table];
+
+/// [`INDEXES`] retargeted at `jobs_cold` (#3979), so a cold read is
+/// index-ordered exactly like a hot one. Derived, never declared twice: each
+/// is `(name, CREATE INDEX IF NOT EXISTS DDL, stored sqlite_master SQL)`.
+pub fn cold_indexes() -> Vec<(String, String, String)> {
+    INDEXES
+        .iter()
+        .map(|idx| {
+            let name = idx.name.replacen("qx_jobs_", "qx_jobs_cold_", 1);
+            let mut tail = format!(
+                "\"{name}\" ON \"{}\" ({})",
+                JOBS_COLD.table,
+                idx.columns.join(", ")
+            );
+            if let Some(w) = idx.where_clause {
+                tail.push_str(" WHERE ");
+                tail.push_str(w);
+            }
+            (
+                name,
+                format!("CREATE INDEX IF NOT EXISTS main.{tail}"),
+                format!("CREATE INDEX {tail}"),
+            )
+        })
+        .collect()
+}
+
 /// One job row read through `conn` (the residual matcher's row source: it
-/// runs on the connection the phase-1 read holds).
+/// runs on the connection the phase-1 read holds), hot or cold (#3979).
 pub fn job_on(conn: &Connection, key: i64) -> Result<Option<JobRow>, ReadModelError> {
-    let sql = format!("SELECT {} FROM jobs WHERE key = ?1", crate::store::JOB_COLS);
-    Ok(conn
-        .query_row(&sql, [key], crate::store::map_job)
-        .optional()?)
+    for table in JOB_TABLES {
+        let sql = format!(
+            "SELECT {} FROM {table} WHERE key = ?1",
+            crate::store::JOB_COLS
+        );
+        if let Some(row) = conn
+            .query_row(&sql, [key], crate::store::map_job)
+            .optional()?
+        {
+            return Ok(Some(row));
+        }
+    }
+    Ok(None)
 }
 
 /// The job rows for `keys` read through `conn`, in `keys` order (absent keys
@@ -249,10 +528,13 @@ pub fn jobs_on(conn: &Connection, keys: &[i64]) -> Result<Vec<JobRow>, ReadModel
         std::collections::HashMap::with_capacity(keys.len());
     for chunk in keys.chunks(crate::PUSHDOWN_MAX_IN) {
         let marks = vec!["?"; chunk.len()].join(",");
+        // Hot and cold (#3979); a key lives in exactly one of them.
         let sql = format!(
-            "SELECT {} FROM jobs WHERE key IN ({marks})",
-            crate::store::JOB_COLS
+            "SELECT {cols} FROM jobs WHERE key IN ({marks}) \
+             UNION ALL SELECT {cols} FROM jobs_cold WHERE key IN ({marks})",
+            cols = crate::store::JOB_COLS
         );
+        let chunk: Vec<i64> = chunk.iter().chain(chunk.iter()).copied().collect();
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(
             rusqlite::params_from_iter(chunk.iter()),
@@ -265,6 +547,22 @@ pub fn jobs_on(conn: &Connection, keys: &[i64]) -> Result<Vec<JobRow>, ReadModel
     }
     Ok(keys.iter().filter_map(|k| by_key.remove(k)).collect())
 }
+
+/// This family's resources with an explicitly declared admitted filter ×
+/// sort shape list (#3887); see [`Family::admitted`](super::Family::admitted).
+pub const ADMITTED: &[(&str, &[crate::query::testing::QueryShape])] = &[];
+
+/// This family's entries of the plan-guard ratchet (#3887); see
+/// [`Family::unbounded_ratchet`](super::Family::unbounded_ratchet).
+///
+/// #3983 raised it from 81 to 168: the error, time and retries-left fields
+/// it pushed into SQL add `$eq` shapes that walk a sort index and filter
+/// (each was a full residual scan before, so none is a regression).
+pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[(
+    "jobs",
+    168,
+    "https://github.com/nanobpm/nano-bpm/issues/3994",
+)];
 
 #[cfg(test)]
 #[path = "jobs_tests.rs"]

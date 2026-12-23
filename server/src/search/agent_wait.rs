@@ -674,16 +674,50 @@ impl ServerImpl {
                 Err(AgentLayerError::Store) => Err(()),
             };
         }
+        // Per-route metrics + slow-query WARN for the fallback pipeline
+        // (#3895): every summary row it reads (across consistency retries)
+        // and every full row it loads counts as scanned, the page items as
+        // returned. A failed or rejected request is observed with zero rows
+        // returned.
+        let started = std::time::Instant::now();
+        let scanned = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observe = |returned: usize| {
+            crate::search::observe_query(
+                "searchAgentInstances",
+                &nanobpmn_read_model::query::QueryStats {
+                    rows_scanned: scanned.load(std::sync::atomic::Ordering::Relaxed) as u64,
+                    rows_returned: returned as u64,
+                    ..Default::default()
+                },
+                started.elapsed(),
+            );
+        };
         let body = body.clone();
+        let counter = Arc::clone(&scanned);
         let result = Arc::clone(&self.store)
             .agent_search_cancellable(
                 &AGENT_SEARCH_PERMITS,
                 move |snapshot| {
+                    let count = |n: usize| {
+                        counter.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+                    };
                     // Only the SQL-bound page runs inside the shard snapshots.
                     Ok(nanobpmn_search::agent::search_agent_instance_page(
                         body.as_ref(),
-                        |pushdown| snapshot.summaries(pushdown),
-                        |keys| snapshot.by_keys(keys),
+                        |pushdown| {
+                            let rows = snapshot.summaries(pushdown);
+                            if let Ok(rows) = &rows {
+                                count(rows.len());
+                            }
+                            rows
+                        },
+                        |keys| {
+                            let rows = snapshot.by_keys(keys);
+                            if let Ok(rows) = &rows {
+                                count(rows.len());
+                            }
+                            rows
+                        },
                     ))
                 },
                 // The REST projection runs after they are released (#3657),
@@ -695,18 +729,21 @@ impl ServerImpl {
                     })
                 },
             )
-            .await
-            .map_err(|_| ())?
-            .ok_or(())?;
+            .await;
         let result = match result {
-            Ok(result) => result,
-            Err(nanobpmn_search::SearchError::InvalidCursor(e)) => {
+            Ok(Some(Ok(result))) => result,
+            Ok(Some(Err(nanobpmn_search::SearchError::InvalidCursor(e)))) => {
+                observe(0);
                 return Ok(Resp::Status400_TheProvidedDataIsNotValid(
                     crate::invalid_cursor_problem(&e),
                 ));
             }
-            Err(_) => return Err(()),
+            _ => {
+                observe(0);
+                return Err(());
+            }
         };
+        observe(result.items.len());
         Ok(Resp::Status200_TheAgentInstanceSearchResult(result))
     }
 }

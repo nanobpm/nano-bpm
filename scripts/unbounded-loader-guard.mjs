@@ -60,11 +60,11 @@ export const NOT_TABLE_LOADERS = ["connections"];
 export const BASELINE = {
   "server/src/instance_collection.rs": { try_process_instances_any: 1, process_instances: 3, incidents: 2, element_instances: 1 },
   "server/src/console_api.rs": { process_definitions: 2 },
-  "server/src/main.rs": { try_process_instances_any: 1, try_decision_instances_with_archive: 1, process_definitions: 1, jobs: 2, process_instances: 1, active_instance_candidates: 2 },
+  "server/src/main.rs": { try_process_instances_any: 1, try_decision_instances_with_archive: 1, process_definitions: 1, process_instances: 1, active_instance_candidates: 2 },
+  "server/src/rest/jobs.rs": { jobs: 2 },
   "server/src/mcp/processes_tools.rs": { process_definitions: 1, message_start_subscriptions: 1 },
   "server/src/search/agent_wait.rs": { message_subscriptions: 1 },
   "server/src/search/decisions.rs": { decision_instances: 1, decision_definitions: 1, decision_requirements: 1 },
-  "server/src/search/message_subscriptions.rs": { process_definitions: 2, message_start_subscriptions: 1 },
   "server/src/search/process.rs": { process_definitions: 1 },
   "server/src/search/remaining.rs": { audit_logs: 1, resources_meta: 1 },
 };

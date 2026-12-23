@@ -125,6 +125,7 @@ pub use memory::{
     PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION, PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION,
     PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION,
     PRE_SCOPE_TEARDOWN_STAGES_SNAPSHOT_FORMAT_VERSION,
+    PRE_SIGNAL_OUTPUT_STAGING_SNAPSHOT_FORMAT_VERSION,
     PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION, SNAPSHOT_FORMAT_VERSION,
 };
 use resolve::rearm_repetitions;
@@ -344,6 +345,13 @@ pub struct Engine {
     /// `SignalOutputCommitted` of this command applied, by subscription, so
     /// conditional re-evaluation sees them as written.
     committed_signal_outputs: BTreeMap<Key, Vec<Event>>,
+    /// The staged signal output plans retained across a staging's commands
+    /// (#4064), by recipient subscription. Never persisted: a cold engine
+    /// rebuilds a plan once from the pinned environment.
+    signal_output_plan_cache: BTreeMap<Key, signal_output_stage::CachedStagePlan>,
+    /// Test probe (#4064): how many staged output plans were fully built.
+    #[cfg(test)]
+    pub(crate) signal_output_plan_builds: std::cell::Cell<usize>,
     /// A fired gateway-owned subscription's payload (#2047 review), keyed by
     /// `(instance, gateway element instance)`, staged by `merge_event_payload`
     /// and consumed by `trigger_event_gateway` later in the same drain, which
@@ -525,6 +533,14 @@ pub struct Engine {
     /// entry keeps the previous emission on every replica. Host-set, never
     /// persisted.
     scope_teardown_stages: bool,
+    /// Whether a byte-bounded broadcast may stage an oversized signal
+    /// recipient's output across commands (#3611) instead of delivering it
+    /// whole in one command (the previous release's emission). On by
+    /// default; a replicated host sets it per command from the entry's
+    /// leader-decided mark (#4052), so an unmarked entry never journals a
+    /// `SignalOutputStaged` a pre-#3611 replica cannot decode. Ignored once
+    /// `State::signal_output_staging_latched`. Host-set, never persisted.
+    signal_output_staging: bool,
     /// Whether the next command runs the #632 ad-hoc tool-boundary semantics
     /// (`CLUSTER_VERSION` 8): an interrupting boundary on a tool takes over
     /// the tool's execution path (releasing the tool and re-driving the

@@ -4119,11 +4119,15 @@ async fn raft_mode_create_with_empty_registry_is_not_applied_locally() {
 fn raft_mode_checks_go_through_raft_replicated() {
     // Scan every file that dispatches on Raft mode, for both spellings of
     // the registry-occupancy check.
-    let files: [(&str, &str); 3] = [
+    let files: Vec<(&str, &str)> = [
         ("main.rs", include_str!("../main.rs")),
         ("falcon.rs", include_str!("../falcon.rs")),
         ("console_api.rs", include_str!("../console_api.rs")),
-    ];
+    ]
+    .into_iter()
+    // REST handlers moved out of `main.rs` (#3380) stay under the scan.
+    .chain(crate::rest::AREA_SOURCES.iter().copied())
+    .collect();
     let needles = [
         concat!("raft", ".is_empty()"),
         concat!("raft_registry()", ".is_empty()"),
@@ -10178,6 +10182,21 @@ async fn search_message_subscriptions_surfaces_open_subscriptions_and_filters() 
             )
             .is_err(),
         "a process-event search reads the over-budget source"
+    );
+    // A CORRELATED-only search checks open membership by key (#3883): the
+    // open rows it can never return do not charge its budget.
+    let correlated_only: models::MessageSubscriptionFilter =
+        serde_json::from_value(serde_json::json!({ "messageSubscriptionState": "CORRELATED" }))
+            .unwrap();
+    assert!(
+        server
+            .matched_message_subscriptions_within(
+                Some(&correlated_only),
+                SubscriptionHistory::Include,
+                0,
+            )
+            .is_ok_and(|rows| rows.is_empty()),
+        "a correlated-only search skips the over-budget open read"
     );
     let sub = &items[0];
     assert_eq!(sub.element_id, "await");
@@ -16930,6 +16949,195 @@ async fn a_dead_predecessor_engine_actor_is_rebuilt_not_reused() {
     }
 }
 
+/// #3590: the reseeding evidence that clears an EMPTY replica's unseeded
+/// mark is bound to the member generation that rebuild installs. While a
+/// dead-engine rebuild has published its empty replacement engine but the
+/// predecessor member (which HAS applied entries) is still registered, the
+/// mark must hold; only the replacement member's own applied entries clear it.
+#[tokio::test]
+async fn unseeded_mark_is_bound_to_the_rebuilt_member_generation() {
+    let (_node0, node1, part0, part1) = two_node_p0_group(ReplicationMode::LeaderDurable).await;
+    let proc = ProcessBuilder::new("unseeded-generation")
+        .start_event("s")
+        .end_event("e")
+        .connect("s", "e")
+        .build()
+        .expect("valid process");
+    part0
+        .propose(Command::DeployProcess(proc), 1_000)
+        .await
+        .expect("propose deploy via the leader");
+    let mut applied = false;
+    for _ in 0..500 {
+        if part1.raft.metrics().borrow_watched().last_applied.is_some() {
+            applied = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(applied, "the predecessor member applied entries");
+
+    // Kill the replica engine, so a receiver rebuild reconstructs it EMPTY.
+    let replica = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+    node1
+        .raft_replicas
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(0, replica.clone());
+    replica.spawn_job(|_journal| panic!("kill the engine actor"));
+    for _ in 0..300 {
+        if !replica.is_alive() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(!replica.is_alive(), "the engine actor died");
+
+    // The interleaving: the empty replacement engine is published, the
+    // predecessor member is still registered with applied entries.
+    let fresh = node1
+        .rebuild_engine_for_receiver(0)
+        .await
+        .expect("a fresh replica engine");
+    assert!(fresh.is_alive());
+    assert!(
+        node1.replica_unseeded(0),
+        "the predecessor's applied entries are no reseeding evidence"
+    );
+    assert!(
+        node1.replica_unseeded(0),
+        "a refused check never clears the mark"
+    );
+
+    // The actual dead-engine rebuild installs the replacement member; it is
+    // unseeded until it applies the leader's entries.
+    part1
+        .raft
+        .shutdown()
+        .await
+        .expect("drive the follower core to shutdown");
+    let recovered = node1.recover_shutdown_partitions_once().await;
+    assert!(recovered.contains(&0), "{recovered:?}");
+    // A SECOND receiver rebuild before catch-up keeps the (now healthy)
+    // engine; the outstanding mark must follow it to the newly installed
+    // member, or that member's applied entries can never clear it.
+    node1
+        .raft_registry()
+        .get(0)
+        .expect("the first replacement member")
+        .raft
+        .shutdown()
+        .await
+        .expect("drive the first replacement to shutdown");
+    let recovered = node1.recover_shutdown_partitions_once().await;
+    assert!(recovered.contains(&0), "{recovered:?}");
+    assert!(node1.replica_unseeded(0), "still unseeded before catch-up");
+    let proc2 = ProcessBuilder::new("unseeded-generation-2")
+        .start_event("s")
+        .end_event("e")
+        .connect("s", "e")
+        .build()
+        .expect("valid process");
+    part0
+        .propose(Command::DeployProcess(proc2), 2_000)
+        .await
+        .expect("propose via the leader");
+    let mut reseeded = false;
+    for _ in 0..500 {
+        if !node1.replica_unseeded(0) {
+            reseeded = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(reseeded, "the replacement member's own entries reseed it");
+
+    part0.raft.shutdown().await.ok();
+    if let Some(p) = node1.raft_registry().get(0) {
+        p.raft.shutdown().await.ok();
+    }
+}
+
+/// #3590: concurrent DUPLICATE announcements of the same promotion rebuild
+/// the receiver once. The adoption is rechecked and recorded under the
+/// partition rebuild lock, so the second never tears down the receiver the
+/// first already installed for that lineage.
+#[tokio::test]
+async fn concurrent_duplicate_promotion_announcements_rebuild_the_receiver_once() {
+    let (_node0, node1, part0, _part1) = two_node_p0_group(ReplicationMode::LeaderDurable).await;
+    let before = node1
+        .rebuild_depth_probe
+        .receiver_rebuilds
+        .load(std::sync::atomic::Ordering::SeqCst);
+    let (a, b) = tokio::join!(
+        node1.handle_promotion(0, 7, 0),
+        node1.handle_promotion(0, 7, 0)
+    );
+    assert!(a && b, "both report the lineage followed");
+    let after = node1
+        .rebuild_depth_probe
+        .receiver_rebuilds
+        .load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(after - before, 1, "the adopted receiver is rebuilt once");
+    // A later duplicate is a no-op too.
+    assert!(node1.handle_promotion(0, 7, 0).await);
+    assert_eq!(
+        node1
+            .rebuild_depth_probe
+            .receiver_rebuilds
+            .load(std::sync::atomic::Ordering::SeqCst),
+        after
+    );
+    part0.raft.shutdown().await.ok();
+    if let Some(p) = node1.raft_registry().get(0) {
+        p.raft.shutdown().await.ok();
+    }
+}
+
+/// #3590 review: an announcement whose rebuild queued behind the partition
+/// rebuild lock while a NEWER epoch was selected must not install its (older)
+/// receiver and acknowledge: the fence selection runs under the same lock as
+/// the receiver installation, so it sees the newer register and refuses.
+#[tokio::test]
+async fn an_announcement_superseded_while_queued_is_refused_not_installed() {
+    let (_node0, node1, part0, _part1) = two_node_p0_group(ReplicationMode::LeaderDurable).await;
+    let lock = node1.partition_rebuild_lock(0);
+    let held = lock.clone().lock_owned().await;
+    let older = {
+        let node1 = node1.clone();
+        tokio::spawn(async move { node1.handle_promotion(0, 7, 0).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    // A newer lineage is selected while the older handler is queued.
+    node1
+        .promotion_epoch
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(0, (9, 2));
+    drop(held);
+    let acked = older.await.expect("handler task");
+    assert!(!acked, "a superseded announcement is never acknowledged");
+    assert_ne!(
+        node1.receiver_adopted_for(0),
+        Some((7, 0)),
+        "the superseded lineage's receiver is never installed"
+    );
+    assert_eq!(
+        node1
+            .promotion_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&0)
+            .copied(),
+        Some((9, 2)),
+        "the newer register stands"
+    );
+    part0.raft.shutdown().await.ok();
+    if let Some(p) = node1.raft_registry().get(0) {
+        p.raft.shutdown().await.ok();
+    }
+}
+
 /// Defect-class guard (issue #53 follow-through): rebuilding a follower as a
 /// fresh receiver reverts its local log, and the leader's replication
 /// progress must NOT panic on that reversion (openraft's
@@ -19081,7 +19289,8 @@ async fn rf3_mixed_version_cutover_gates_replicated_lenience() {
     // acknowledgement protocol, the #2660 sticky fan-out bounds
     // latch, the #2906 ad-hoc script tools latch, the #3049 fan-out
     // teardown continuations latch, the boundary canceling-listeners
-    // latch and the #3698 scope-teardown stages latch, so all are
+    // latch, the #3698 scope-teardown stages latch and the #4052 signal
+    // output staging latch, so all are
     // required too. The #3927 transport latches the subscription
     // process-id envelope for entries it replicates with the envelope bit.
     assert_eq!(
@@ -19099,6 +19308,7 @@ async fn rf3_mixed_version_cutover_gates_replicated_lenience() {
             nano_falcon_protocol::cluster_join::FEATURE_FANOUT_TEARDOWN_CONTINUATIONS,
             nano_falcon_protocol::cluster_join::FEATURE_BOUNDARY_CANCELING_LISTENERS,
             nano_falcon_protocol::cluster_join::FEATURE_SCOPE_TEARDOWN_STAGES,
+            nano_falcon_protocol::cluster_join::FEATURE_SIGNAL_OUTPUT_STAGING,
         ])
     );
     assert!(
@@ -21705,13 +21915,13 @@ fn raft_applied_total(node: &ServerImpl) -> u64 {
 }
 
 /// openraft publishes `last_applied` on its metrics watch asynchronously,
-/// after the write has applied and returned. An immediate read can therefore
-/// still see the pre-write index. Wait (bounded) for the metric to move past
-/// `prior` and return the observed total.
-async fn raft_applied_total_after(node: &ServerImpl, prior: u64) -> u64 {
+/// after the `client_write` that applied the entry has already returned, so a
+/// read straight after the write can observe the previous value. Wait
+/// (bounded) for the published total to pass `floor`; return the last value.
+async fn wait_raft_applied_above(node: &ServerImpl, floor: u64) -> u64 {
     let mut total = raft_applied_total(node);
     for _ in 0..250 {
-        if total > prior {
+        if total > floor {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -21767,7 +21977,7 @@ async fn standalone_decision_evaluate_and_delete_replicate_through_raft() {
         Resp::Status200_TheDecisionWasEvaluated(r) => r,
         other => panic!("evaluate through raft should be 200, got {other:?}"),
     };
-    let after_eval = raft_applied_total_after(&node0, before).await;
+    let after_eval = wait_raft_applied_above(&node0, before).await;
     assert!(
         after_eval > before,
         "the evaluation entered the Raft log ({before} -> {after_eval})"
@@ -21808,7 +22018,7 @@ async fn standalone_decision_evaluate_and_delete_replicate_through_raft() {
         ),
         "{deleted:?}"
     );
-    let after_delete = raft_applied_total_after(&node0, after_eval).await;
+    let after_delete = wait_raft_applied_above(&node0, after_eval).await;
     assert!(
         after_delete > after_eval,
         "the deletion entered the Raft log ({after_eval} -> {after_delete})"
@@ -24313,8 +24523,21 @@ async fn recovery_tick_hands_off_a_boot_deferred_partition_from_the_epoch_map() 
 
     // ONE lineage: the incumbent stepped down, and the fence advanced to
     // (incumbent_epoch + 1, owner) — never a fresh self-promote at epoch 1.
+    // The step-down is eventual, not simultaneous: the incumbent's raft metrics
+    // only flip once it observes the owner's higher term (the next heartbeat or
+    // vote), which can land a moment after the owner's own metrics report
+    // leadership. Asserting it at the same instant raced that propagation, so
+    // wait (bounded) for the incumbent to observe it.
+    let mut incumbent_stepped_down = false;
+    for _ in 0..300 {
+        if !node1.i_lead_raft(0) {
+            incumbent_stepped_down = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
     assert!(
-        !node1.i_lead_raft(0),
+        incumbent_stepped_down,
         "the incumbent stepped down to a learner after handing off"
     );
     assert_eq!(
@@ -25193,8 +25416,32 @@ async fn leader_durable_split_brain_reconverges_to_one_leader_via_epoch_tiebreak
     // Heal: each side now learns of the other's promotion (same epoch). Deliver
     // both announcements. The lowest-id winner (node 1) keeps leadership; node 2
     // adopts (1, 1) and steps down to a learner.
-    node1.handle_promotion(0, 1, 2).await; // tie-loser announcement: node 1 keeps lead
-    node2.handle_promotion(0, 1, 1).await; // winning announcement: node 2 yields
+    // The refusal is REPORTED (#3590): the synchronous step-down barrier
+    // answers 409 for it, so the tie-loser never counts node 1 as stepped down.
+    assert!(
+        !node1.handle_promotion(0, 1, 2).await,
+        "tie-loser announcement: node 1 keeps lead and reports the refusal"
+    );
+    // #3590: model a broadcast `Promote` whose fence update landed but whose
+    // receiver rebuild FAILED — the register names node 1 at epoch 1 while
+    // node 2 still leads its old core. The synchronous retry of the same
+    // promotion must not count as already followed: it retries the rebuild.
+    // The failed rebuild leaves the adoption pending (#3479 review), which
+    // is what routes the retry to a rebuild.
+    node2.promotion_epoch.lock().unwrap().insert(0, (1, 1));
+    node2
+        .promotion_adoption_pending
+        .lock()
+        .unwrap()
+        .insert(0, 1);
+    assert!(
+        leads(&node2, 2),
+        "the failed rebuild left node 2's old core leading"
+    );
+    assert!(
+        node2.handle_promotion(0, 1, 1).await,
+        "winning announcement: node 2 yields and reports adoption"
+    );
 
     // Convergence: both agree the leader is node 1 at epoch 1; node 2 no longer
     // leads partition 0 (it rebuilt as a receiver/learner). One history, one
@@ -29287,6 +29534,75 @@ async fn reserved_self_promotion_is_fenced_until_installed() {
     parity_shutdown(nodes, serve).await;
 }
 
+/// #3590 review: a formed-epoch watermark raises a self-promotion's requested
+/// epoch (1 becomes 2). The announcement must carry the EFFECTIVE epoch: a
+/// peer already following epoch 1 would otherwise acknowledge a duplicate,
+/// keep the retired lineage and never receive the fresh log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn watermark_bumped_self_promotion_announces_the_effective_epoch() {
+    let (node0, node1, node2, mut handles) = boot_rf3_intake_cluster_cfg2(false, true).await;
+
+    // First promotion: node 1 forms a fresh log at epoch 1 (its formed
+    // watermark is now 1) and node 0 follows it.
+    node1.promote_partition(0, 1).await;
+    let mut follows = false;
+    for _ in 0..1500 {
+        let leader = node0
+            .raft_registry()
+            .get(0)
+            .and_then(|part| part.raft.metrics().borrow_watched().current_leader);
+        if node0.promotion_epoch.lock().unwrap().get(&0).copied() == Some((1, 1))
+            && leader == Some(1)
+        {
+            follows = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(follows, "node 0 follows node 1's epoch-1 lineage");
+    let epoch1_member = node0.raft_registry().get(0).expect("node 0 hosts p0");
+
+    // Second promotion requested at epoch 1 again: the watermark forces 2.
+    node1.promote_partition(0, 1).await;
+    assert_eq!(
+        node1.promotion_epoch.lock().unwrap().get(&0).copied(),
+        Some((2, 1)),
+        "the fresh log carries the bumped epoch"
+    );
+
+    // The peer adopts the effective epoch and rebuilds onto the fresh log.
+    let mut rebuilt = false;
+    for _ in 0..500 {
+        let adopted = node0.promotion_epoch.lock().unwrap().get(&0).copied() == Some((2, 1));
+        let fresh = node0
+            .raft_registry()
+            .get(0)
+            .is_some_and(|cur| !Arc::ptr_eq(&cur, &epoch1_member));
+        if adopted && fresh {
+            rebuilt = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        rebuilt,
+        "a peer following epoch 1 must adopt epoch 2 and rebuild onto the fresh log, \
+         register {:?}",
+        node0.promotion_epoch.lock().unwrap().get(&0).copied()
+    );
+
+    for node in [&node0, &node1, &node2] {
+        for p in 0..3u64 {
+            if let Some(part) = node.raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+    for h in handles.drain(..) {
+        h.abort();
+    }
+}
+
 /// #3479 review: a shutdown recovery that resumes its durable log after a
 /// promotion was adopted keeps the OLD lineage, so it must not clear the
 /// adoption mark; only a fresh receiver binds the adopted epoch.
@@ -29388,9 +29704,12 @@ async fn queued_promotion_retry_does_not_retire_a_receiver_installed_meanwhile()
     parity_shutdown(nodes, serve).await;
 }
 
-/// #3479 review: the INITIAL adoption's receiver rebuild, queued behind a
-/// recovery holding the partition rebuild lock that installs a receiver and
-/// clears the adoption mark, must not retire that receiver.
+/// #3479 review: the INITIAL adoption, queued behind a recovery holding the
+/// partition rebuild lock, must not let that recovery's install clear an
+/// adoption whose receiver was never built. Since #3590 the fence decision
+/// itself runs under the rebuild lock, so the adoption is not even recorded
+/// (no new epoch, no mark) until the lock holder is done, and then it builds
+/// and installs its OWN receiver, clearing the mark.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn queued_initial_adoption_does_not_retire_a_receiver_installed_meanwhile() {
     let (n0, n1, n2, serve) =
@@ -29404,20 +29723,30 @@ async fn queued_initial_adoption_does_not_retire_a_receiver_installed_meanwhile(
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     assert!(
         !adoption.is_finished(),
-        "the adoption's rebuild must queue on the rebuild lock"
+        "the adoption must queue on the rebuild lock"
     );
-    assert!(n0.promotion_adoption_pending(0));
-    // The lock holder (a recovery) installs a group, clearing the mark.
+    assert!(
+        !n0.promotion_adoption_pending(0) && !n0.promotion_epoch_is(0, 50, 1),
+        "the fence decision waits for the rebuild lock"
+    );
+    // The lock holder (a recovery) installs a group of the OLD lineage.
     let installed = n0.raft.get(0).expect("partition 0 group");
     let token = n0.promotion_adoption_token(0);
     n0.install_raft_group(0, installed.clone(), token);
-    assert!(!n0.promotion_adoption_pending(0));
     drop(held);
-    adoption.await.expect("adoption task");
+    assert!(
+        adoption.await.expect("adoption task"),
+        "the adoption completes"
+    );
+    assert!(n0.promotion_epoch_is(0, 50, 1));
+    assert!(
+        !n0.promotion_adoption_pending(0),
+        "the adoption installed its own receiver"
+    );
     let live = n0.raft.get(0).expect("partition 0 group");
     assert!(
-        std::sync::Arc::ptr_eq(&installed, &live),
-        "the queued initial adoption must not retire the receiver installed meanwhile"
+        !std::sync::Arc::ptr_eq(&installed, &live),
+        "the old-lineage group is replaced by the adoption's receiver"
     );
     parity_shutdown(nodes, serve).await;
 }

@@ -76,11 +76,12 @@ impl ReadPool {
     }
 
     fn open(&self) -> rusqlite::Result<Connection> {
-        let conn = Connection::open_with_flags(
+        let mut conn = Connection::open_with_flags(
             &self.file,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        super::step_budget::install(&mut conn)?;
         Ok(conn)
     }
 
@@ -184,6 +185,12 @@ impl ReadStore {
 /// needs through the same connection.
 pub type ResidualFn<'a> =
     dyn FnMut(&Connection, i64, &[super::Predicate]) -> Result<bool, ReadModelError> + 'a;
+
+/// Batched residual callback for [`super::select_page_batched`]: decides the
+/// residual predicates for a batch of candidate keys, one verdict per key in
+/// key-slice order.
+pub type BatchResidualFn<'a> =
+    dyn FnMut(&Connection, &[i64], &[super::Predicate]) -> Result<Vec<bool>, ReadModelError> + 'a;
 
 impl ReadStore {
     /// Phase 1 of a search (ADR 0073) on this store: the page's keys, in sort

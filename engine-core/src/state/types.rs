@@ -4191,6 +4191,21 @@ pub struct State {
         serde(default, skip_serializing_if = "std::ops::Not::not")
     )]
     pub scope_teardown_staged: bool,
+    /// Whether this partition has EVER journaled a
+    /// [`crate::Event::SignalOutputStaged`] (#3611, #4052): a signal
+    /// recipient's output was staged across commands here, so the retained
+    /// log and snapshots carry staging records a pre-#3611 reader cannot
+    /// decode. Never cleared (sticky across the commit or clear of the
+    /// staging, compaction and restart), so journal replay restores it too.
+    /// Once set, staging stays enabled whatever the host's envelope bit says,
+    /// a snapshot is written at [`crate::SNAPSHOT_FORMAT_VERSION`] 16, which
+    /// such a reader refuses, and the host re-derives the
+    /// `signal-output-staging-v1` peer requirement from it. Additive.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub signal_output_staging_latched: bool,
     /// Whether this partition's journal carries an
     /// [`crate::Event::EnforcementPolicyFenced`] downgrade fence (#3597):
     /// the one-way switch from the pre-#3455 policy stamp and snapshot
