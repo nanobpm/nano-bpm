@@ -131,9 +131,11 @@ pub(crate) struct ControlFrame {
 /// instead of silently dropping the latched state (pending dispatches and
 /// dedup pins for #2404, `pending_fanouts` for #2660). This is the rollback
 /// and mixed-version fence for the Raft snapshot path, whose readers
-/// (`restore_from_current_snapshot`, `install_snapshot_inner`) skip the
-/// envelope header without checking its version; the seglog path is fenced
-/// by the header version as well.
+/// (`restore_from_current_snapshot`, `install_snapshot_inner`) released
+/// before #4158 skip the envelope header without checking its version. Since
+/// #4158 the streaming reader checks the header version first and reports an
+/// unknown control key as possibly newer-release data; the seglog path is
+/// fenced by the header version as well.
 struct KeyedControlFrame<'a> {
     covered_events: u64,
     control: &'a EngineSnapshot,
@@ -781,13 +783,24 @@ where
             .map(|()| None);
     }
 
+    // Check the header's format version BEFORE decoding the payload (#4158):
+    // a snapshot written by a newer release must be refused with the
+    // operator-actionable downgrade message, not a raw decode error from a
+    // payload shape this build does not know.
+    let format_version = envelope_format_version(&header_line);
+    if let Some(found) = format_version
+        && found > u64::from(nanobpmn_engine_core::SNAPSHOT_FORMAT_VERSION)
+    {
+        return Err(invalid_data(&newer_release_message(found, None)));
+    }
+
     // Line 2: the control frame.
     let mut control_line = String::new();
     if reader.read_line(&mut control_line)? == 0 {
         return Err(invalid_data("streaming snapshot has no control frame"));
     }
-    let control_frame: ControlFrame =
-        serde_json::from_str(&control_line).map_err(into_invalid_data)?;
+    let control_frame: ControlFrame = serde_json::from_str(&control_line)
+        .map_err(|e| control_frame_decode_error(format_version, &control_line, e))?;
     let base_id = control_frame.base_id;
     restore_control(control_frame.control, control_frame.covered_events);
 
@@ -820,6 +833,79 @@ where
         ));
     }
     Ok(base_id)
+}
+
+/// Every key a [`ControlFrame`] is read from: the canonical `control` and each
+/// of its serde aliases. Kept in step with the aliases by
+/// `known_control_frame_keys_all_decode`.
+const KNOWN_CONTROL_FRAME_KEYS: &[&str] = &[
+    "control",
+    "latched_control",
+    "fanout_control",
+    "policy_control",
+    "revision_control",
+    "script_tools_control",
+    "teardown_control",
+    "enforcement_control",
+    "boundary_listeners_control",
+    "config_distribution_control",
+    "scope_teardown_stages_control",
+    "signal_output_staging_control",
+];
+
+/// The `format_version` of an envelope header line, if it parses as one.
+fn envelope_format_version(header_line: &str) -> Option<u64> {
+    serde_json::from_str::<serde_json::Value>(header_line.trim())
+        .ok()?
+        .get("format_version")?
+        .as_u64()
+}
+
+/// The refusal for a snapshot that may come from a newer release (#4158).
+/// `decode` carries the underlying decode error, kept so real corruption is
+/// never hidden behind the downgrade message.
+fn newer_release_message(found: u64, decode: Option<&str>) -> String {
+    let supported = nanobpmn_engine_core::SNAPSHOT_FORMAT_VERSION;
+    let mut msg = format!(
+        "snapshot (format version {found}) may be data from a newer release: this binary \
+         supports snapshot format version at most {supported}; downgrading is not supported, \
+         start a binary at least as new as the one that wrote this data"
+    );
+    if let Some(decode) = decode {
+        msg.push_str(&format!(" (snapshot decode error: {decode})"));
+    }
+    msg
+}
+
+/// Maps a control-frame decode failure to an error (#4158). When the frame's
+/// engine skeleton is keyed by a control key this build does not know (the
+/// latch fence a newer release writes, see [`control_frame_key`]), or the
+/// header version is unknown, the snapshot may be from a newer release: say so,
+/// keeping the decode error. Otherwise it is plain corruption.
+fn control_frame_decode_error(
+    format_version: Option<u64>,
+    control_line: &str,
+    e: serde_json::Error,
+) -> std::io::Error {
+    let unknown_key = match serde_json::from_str::<serde_json::Value>(control_line.trim()) {
+        Ok(serde_json::Value::Object(map)) => {
+            !KNOWN_CONTROL_FRAME_KEYS
+                .iter()
+                .any(|k| map.contains_key(*k))
+                && map.keys().any(|k| k.ends_with("control"))
+        }
+        _ => false,
+    };
+    match format_version {
+        Some(found) if unknown_key => {
+            invalid_data(&newer_release_message(found, Some(&e.to_string())))
+        }
+        None => invalid_data(&format!(
+            "snapshot of unknown format version may be data from a newer release; \
+             downgrading is not supported (snapshot decode error: {e})"
+        )),
+        Some(_) => into_invalid_data(e),
+    }
 }
 
 fn into_invalid_data(e: serde_json::Error) -> std::io::Error {
@@ -2670,5 +2756,75 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// A chunked snapshot with the given header version whose control frame
+    /// carries `engine` under `key` (#4158).
+    fn framed_snapshot(format_version: u64, key: &str, control: &str) -> Vec<u8> {
+        format!(
+            "{{\"format_version\":{format_version},\"incarnation\":1,\"engine_fingerprint\":\"t\"}}\n\
+             {{\"covered_events\":0,\"{key}\":{control}}}\n\
+             {{\"instances\":[],\"end\":true}}\n"
+        )
+        .into_bytes()
+    }
+
+    fn empty_engine_json() -> String {
+        serde_json::to_string(&Engine::new().snapshot()).unwrap()
+    }
+
+    /// Every key in `KNOWN_CONTROL_FRAME_KEYS` is one the control frame really
+    /// decodes, so the list cannot drift from the serde aliases (#4158).
+    #[test]
+    fn known_control_frame_keys_all_decode() {
+        let engine = empty_engine_json();
+        let current = u64::from(nanobpmn_engine_core::SNAPSHOT_FORMAT_VERSION);
+        for key in KNOWN_CONTROL_FRAME_KEYS {
+            let bytes = framed_snapshot(current, key, &engine);
+            read_streaming_engine_snapshot_from(&bytes[..])
+                .unwrap_or_else(|e| panic!("control key {key} must decode: {e}"));
+        }
+    }
+
+    /// #4158: a snapshot whose header declares a newer format is refused with
+    /// the downgrade message BEFORE its payload is decoded.
+    #[test]
+    fn newer_header_version_is_refused_before_decoding() {
+        let newer = u64::from(nanobpmn_engine_core::SNAPSHOT_FORMAT_VERSION) + 1;
+        let bytes = framed_snapshot(newer, "future_control", "{\"unknown\":true}");
+        let err = read_streaming_engine_snapshot_from(&bytes[..])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("may be data from a newer release"), "{err}");
+        assert!(err.contains("downgrading is not supported"), "{err}");
+        assert!(err.contains(&format!("format version {newer}")), "{err}");
+        assert!(!err.contains("missing field"), "{err}");
+    }
+
+    /// #4158: a control frame keyed by a control key this build does not know
+    /// is reported as possibly newer-release data, keeping the decode error.
+    #[test]
+    fn unknown_control_key_reports_newer_release_and_keeps_decode_error() {
+        let current = u64::from(nanobpmn_engine_core::SNAPSHOT_FORMAT_VERSION);
+        let bytes = framed_snapshot(current, "future_control", &empty_engine_json());
+        let err = read_streaming_engine_snapshot_from(&bytes[..])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("may be data from a newer release"), "{err}");
+        assert!(err.contains("downgrading is not supported"), "{err}");
+        assert!(err.contains("missing field `control`"), "{err}");
+    }
+
+    /// #4158: real corruption under a known key is not dressed up as a
+    /// downgrade: the raw decode error is reported.
+    #[test]
+    fn corrupt_known_control_frame_is_not_reported_as_newer_release() {
+        let current = u64::from(nanobpmn_engine_core::SNAPSHOT_FORMAT_VERSION);
+        let bytes = framed_snapshot(current, "control", "42");
+        let err = read_streaming_engine_snapshot_from(&bytes[..])
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("newer release"), "{err}");
+        assert!(err.contains("invalid type"), "{err}");
     }
 }
