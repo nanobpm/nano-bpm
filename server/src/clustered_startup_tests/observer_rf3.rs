@@ -2413,3 +2413,270 @@ fn a_completed_handshake_whose_lane_has_since_closed_counts_as_answered() {
     let probe: Result<(), nano_server_raft::peer::PeerError> = Ok(());
     assert!(crate::promotion_witness_answered(&probe));
 }
+
+/// Kills every voter of the observer cluster: cuts every link to and from
+/// them and shuts their Raft cores down.
+async fn kill_every_voter(nodes: &[ServerImpl]) {
+    let observer = &nodes[OBSERVER as usize];
+    for i in 0..3u32 {
+        observer.peers.fail_node(i).await;
+        for j in 0..3u32 {
+            if i != j {
+                nodes[j as usize].peers.fail_node(i).await;
+            }
+        }
+        nodes[i as usize].peers.fail_node(OBSERVER).await;
+        for p in 0..3u64 {
+            if let Some(part) = nodes[i as usize].raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+}
+
+fn set_promotion_root(node: &ServerImpl, root: &std::path::Path) {
+    *node
+        .rebuild_depth_probe
+        .promotion_data_root
+        .lock()
+        .expect("probe lock") = Some(root.to_path_buf());
+}
+
+/// #3703: a manually promoted observer persists its lineage. Its writes and
+/// its sole-voter role survive a restart of the node, and a promotion that
+/// failed part-way leaves no committed marker, so the node stays an
+/// observer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn promoted_observer_lineage_survives_a_restart() {
+    let nodes = start_observer_cluster().await;
+    let observer = &nodes[OBSERVER as usize];
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(observer, root.path());
+    assert!(
+        eventually(|| (0..3).all(|p| leader_view(&nodes[0], p).is_some())).await,
+        "every partition elects a leader"
+    );
+    deploy_obs(&nodes[leader_view(&nodes[0], 0).expect("p0 leader") as usize]).await;
+    for p in 0..3u64 {
+        let leader = &nodes[leader_view(&nodes[0], p).expect("leader") as usize];
+        assert!(
+            await_observer_learner(leader, p).await,
+            "observer learns p{p}"
+        );
+        create_obs_on(leader, p).await;
+        let idx = leader
+            .raft_registry()
+            .get(p)
+            .expect("leader hosts p")
+            .raft
+            .metrics()
+            .borrow()
+            .last_log_index;
+        observer
+            .raft_registry()
+            .get(p)
+            .expect("observer hosts p")
+            .raft
+            .wait(Some(std::time::Duration::from_secs(30)))
+            .applied_index_at_least(idx, "the observer applies the leader's log")
+            .await
+            .unwrap_or_else(|e| panic!("observer p{p} up to {idx:?}: {e}"));
+    }
+    kill_every_voter(&nodes).await;
+
+    // A promotion that fails part-way commits no marker and discards its
+    // staged directories: the node stays an observer.
+    *observer
+        .rebuild_depth_probe
+        .fail_observer_promotion_at
+        .lock()
+        .expect("probe lock") = Some(2);
+    assert!(matches!(
+        observer.promote_observer(1).await.err(),
+        Some(crate::ObserverPromotionError::Failed { partition: 2, .. })
+    ));
+    *observer
+        .rebuild_depth_probe
+        .fail_observer_promotion_at
+        .lock()
+        .expect("probe lock") = None;
+    assert_eq!(crate::promoted_lineage::read_marker(root.path()), Ok(None));
+    for p in 0..3u64 {
+        assert!(
+            !crate::promoted_lineage::member_dir(root.path(), p).exists(),
+            "p{p}'s staged lineage is discarded"
+        );
+    }
+
+    let report = observer
+        .promote_observer(1)
+        .await
+        .expect("promotion allowed once every voter is lost");
+    assert!(report.iter().all(|r| r.promoted && r.durable), "{report:?}");
+    let marker = crate::promoted_lineage::read_marker(root.path())
+        .expect("readable marker")
+        .expect("committed marker");
+    assert_eq!(marker.node, u64::from(OBSERVER));
+    assert_eq!(marker.generation, 1);
+    for p in 0..3u64 {
+        let part = observer.raft_registry().get(p).expect("promoted group");
+        create_obs_instance(&part, p).await;
+        assert_eq!(obs_jobs(observer, p).await, 2, "p{p} takes writes");
+    }
+
+    // A higher-generation request while one promoted core is shut down
+    // (the others still lead) is refused before anything changes: the
+    // committed marker and every member directory are untouched.
+    observer
+        .raft_registry()
+        .get(0)
+        .expect("promoted group")
+        .raft
+        .shutdown()
+        .await
+        .ok();
+    for p in 1..3u64 {
+        assert!(
+            eventually(|| leader_view(observer, p) == Some(u64::from(OBSERVER))).await,
+            "p{p} still leads"
+        );
+    }
+    let refused = observer.promote_observer(2).await.err();
+    assert!(
+        matches!(
+            refused,
+            Some(crate::ObserverPromotionError::DurableLineageHeld { generation: 1 })
+        ),
+        "{refused:?}"
+    );
+    assert!(
+        refused
+            .as_ref()
+            .is_some_and(|e| e.to_string().contains("Restart the node")),
+        "{refused:?}"
+    );
+    assert_eq!(
+        crate::promoted_lineage::read_marker(root.path()),
+        Ok(Some(marker.clone())),
+        "the committed marker is untouched"
+    );
+    for p in 0..3u64 {
+        assert!(
+            crate::promoted_lineage::member_dir(root.path(), p).is_dir(),
+            "p{p}'s durable lineage is untouched"
+        );
+    }
+
+    // Restart the promoted observer: a fresh process with empty in-memory
+    // engines, over the same data root.
+    for p in 0..3u64 {
+        if let Some(part) = observer.raft_registry().get(p) {
+            part.raft.shutdown().await.ok();
+        }
+    }
+    let restarted = build_server_in_memory(Vec::new(), observer.engine.topology().clone());
+    set_promotion_root(&restarted, root.path());
+    for i in 0..3u32 {
+        restarted.peers.fail_node(i).await;
+    }
+    tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        restarted.raft_bootstrap(),
+    )
+    .await
+    .expect("the restarted node boots");
+    for p in 0..3u64 {
+        assert!(
+            eventually(|| leader_view(&restarted, p) == Some(u64::from(OBSERVER))).await,
+            "the restarted node leads p{p} again"
+        );
+        assert_eq!(
+            voters_of(&restarted, p),
+            vec![u64::from(OBSERVER)],
+            "the restarted node is p{p}'s sole voter"
+        );
+        let part = restarted.raft_registry().get(p).expect("resumed group");
+        part.raft
+            .wait(Some(std::time::Duration::from_secs(30)))
+            .applied_index_at_least(
+                part.raft.metrics().borrow().last_log_index,
+                "the resumed lineage re-applies its log",
+            )
+            .await
+            .unwrap_or_else(|e| panic!("p{p} re-applies its log: {e}"));
+        assert_eq!(
+            obs_jobs(&restarted, p).await,
+            2,
+            "p{p}'s acknowledged writes survive the restart"
+        );
+        assert_eq!(
+            restarted.current_app_epoch(p),
+            marker.epoch_of(p).expect("marked partition"),
+            "p{p}'s promotion register is restored"
+        );
+        create_obs_instance(&part, p).await;
+        assert_eq!(obs_jobs(&restarted, p).await, 3, "p{p} takes writes again");
+    }
+    let again = restarted
+        .promote_observer(1)
+        .await
+        .expect("the resumed promotion is idempotent");
+    assert_eq!(again.len(), 3);
+
+    // A marker that disagrees with the recovered log (here: its epoch)
+    // refuses to resume the lineage.
+    restarted
+        .raft_registry()
+        .get(0)
+        .expect("resumed group")
+        .raft
+        .shutdown()
+        .await
+        .ok();
+    let refused = restarted
+        .host_promoted_lineage(
+            0,
+            marker.epoch_of(0).expect("marked") + 1,
+            DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
+            restarted.raft_transport(),
+        )
+        .await
+        .err();
+    assert!(
+        refused.as_deref().is_some_and(|e| e.contains("epoch")),
+        "{refused:?}"
+    );
+    for p in 0..3u64 {
+        if let Some(part) = restarted.raft_registry().get(p) {
+            part.raft.shutdown().await.ok();
+        }
+    }
+}
+
+/// #3703 review: a marker retirement whose persistence is uncertain (here the
+/// marker cannot even be read) must refuse the adoption AND fence the
+/// standing member, so it acknowledges no write a restart would ignore; the
+/// register is untouched so a retried announcement still wins the fence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_marker_retirement_fences_the_member() {
+    let nodes = start_observer_cluster().await;
+    let observer = &nodes[OBSERVER as usize];
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(observer, root.path());
+    // A directory where the marker file belongs: reading it fails.
+    std::fs::create_dir_all(crate::promoted_lineage::marker_path(root.path()))
+        .expect("unreadable marker");
+    assert!(!observer.promotion_adoption_pending(0));
+    assert!(
+        !observer.handle_promotion(0, 99, 0).await,
+        "a failed retirement refuses the adoption"
+    );
+    assert!(
+        observer.promotion_adoption_pending(0),
+        "the member is fenced while the retirement is uncertain"
+    );
+    assert!(
+        !observer.promotion_epoch_is(0, 99, 0),
+        "the register does not move, so a retry still wins the fence"
+    );
+}
