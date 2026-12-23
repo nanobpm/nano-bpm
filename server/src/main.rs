@@ -45,6 +45,7 @@ mod search_handler_bench;
 // `nanobpm_job_type_workers` gauge on every build — only the console *routes*
 // that render the data stay feature-gated (issue #1294).
 mod adopted_lineage;
+mod adopted_lineage_guard;
 mod consumers;
 #[cfg(test)]
 mod decision_instance_filter_date_tests;
@@ -4921,6 +4922,10 @@ impl ServerImpl {
         // #3723: the leader's commit, recorded below only if Raft accepts the
         // request, so a fresh receiver joins the orphan sweep only once
         // applied through it.
+        // #3704 review: a receiver of an adopted lineage refuses the old one.
+        self.refuse_unadopted_raft_sender(partition, &part, &req)
+            .await
+            .map_err(|e| (500u16, e))?;
         let leader_commit = crate::raft::RaftPartition::leader_commit_of(&req);
         let dispatch_timer = crate::metrics::RaftRpcStageTimer::start("follower", "dispatch");
         let resp = dispatch_timer.finish(
@@ -29109,7 +29114,15 @@ impl ServerImpl {
         {
             Ok(part) => {
                 let part = Arc::new(part);
-                self.install_raft_group(p, part.clone(), adoption_token);
+                // #3704 review: an unpinned rebuild completes a pending
+                // adoption only once it is recorded (a pinned one persisted
+                // it above).
+                let observed = if expected.is_some() {
+                    adoption_token
+                } else {
+                    self.adoption_token_if_persisted(p, adoption_token)
+                };
+                self.install_raft_group(p, part.clone(), observed);
                 self.bind_unseeded_generation(p, &part);
                 if let Some((epoch, _)) = expected {
                     // #3704: the old member is retired, so its voting log
@@ -29354,7 +29367,11 @@ impl ServerImpl {
                 // A resumed durable log is the OLD lineage: it must not bind a
                 // promotion adopted before this recovery took the lock (#3479
                 // review), so only a fresh receiver may clear the mark.
-                let observed = recovery_install_adoption_token(rebuilt_fresh, adoption_token);
+                // #3704 review: and only once the adoption is recorded.
+                let observed = self.adoption_token_if_persisted(
+                    p,
+                    recovery_install_adoption_token(rebuilt_fresh, adoption_token),
+                );
                 let part = Arc::new(part);
                 self.install_raft_group(p, part.clone(), observed);
                 self.bind_unseeded_generation(p, &part);

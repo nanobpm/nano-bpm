@@ -553,6 +553,80 @@ impl ServerImpl {
         }
     }
 
+    /// Whether an installer may complete the adoption pending on `p` (#3704
+    /// review): the register's adoption of another leader's lineage must be
+    /// recorded durably first, exactly as the pinned rebuild does. `false`
+    /// when the record could not be written: the installer then leaves the
+    /// adoption pending, so it stays fenced and a duplicate announcement
+    /// retries the write instead of acknowledging it.
+    pub(crate) fn pending_adoption_persisted(&self, p: u64) -> bool {
+        let me = u64::from(self.engine.topology().node_id);
+        let register = self
+            .promotion_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&p)
+            .copied();
+        match register {
+            Some((epoch, leader)) if leader != me && leader != crate::fence::NO_LEADER => {
+                self.persist_adopted_lineage(p, epoch, leader)
+            }
+            _ => true,
+        }
+    }
+
+    /// The adoption token an installer passes to `install_raft_group` for
+    /// `p` (#3704 review): `observed` only when the pending adoption is
+    /// durably recorded (see [`Self::pending_adoption_persisted`]), else 0,
+    /// which leaves the adoption pending.
+    pub(crate) fn adoption_token_if_persisted(&self, p: u64, observed: u64) -> u64 {
+        adopted_lineage::completion_token(
+            observed,
+            observed == 0 || self.pending_adoption_persisted(p),
+        )
+    }
+
+    /// Refuses an inbound Raft RPC to `part` (partition `p`) whose leader or
+    /// candidate is outside the adopted lineage `p` follows (#3704 review; see
+    /// [`crate::adopted_lineage_guard`]). The pin is seeded with the promotion
+    /// register at boot, before the receiver is published, so it holds while
+    /// the receiver's membership is still empty.
+    pub(crate) async fn refuse_unadopted_raft_sender(
+        &self,
+        p: u64,
+        part: &crate::raft::RaftPartition,
+        req: &crate::raft_net::RaftRpcRequest,
+    ) -> Result<(), String> {
+        let pinned = self.receiver_adopted_for(p).is_some();
+        if !pinned {
+            return Ok(());
+        }
+        let sender = crate::raft_net::sender_of(req);
+        let register_leader = self
+            .promotion_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&p)
+            .map(|(_, leader)| *leader);
+        let members: Vec<u64> = part
+            .raft
+            .with_raft_state(|s| {
+                let ms = &s.membership_state;
+                let mut v: Vec<u64> = ms.effective().membership().voter_ids().collect();
+                v.extend(ms.committed().membership().voter_ids());
+                v
+            })
+            .await
+            .map_err(|e| format!("cannot read the membership of partition {p}: {e}"))?;
+        if crate::adopted_lineage_guard::refuses(pinned, register_leader, &members, sender) {
+            return Err(format!(
+                "raft rpc from node {sender:?} refused: partition {p} follows the adopted \
+                 lineage of node {register_leader:?}, and the sender is outside it (#3704)"
+            ));
+        }
+        Ok(())
+    }
+
     /// Discards the old voting log of `p` once its member retired (#3704),
     /// when an adoption record covers `p`. Best effort: boot finishes it.
     pub(crate) fn discard_adopted_voting_log(&self, p: u64) {

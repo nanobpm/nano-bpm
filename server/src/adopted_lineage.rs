@@ -248,9 +248,24 @@ pub(crate) fn reconcile_with_promotion(
     record
 }
 
+/// The adoption token an installer may pass on (#3704 review): `observed`
+/// only when the pending adoption is durably `persisted`, else 0, which
+/// completes no adoption and leaves it pending (fenced, and retried by a
+/// duplicate announcement).
+pub(crate) fn completion_token(observed: u64, persisted: bool) -> u64 {
+    if persisted { observed } else { 0 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unpersisted_adoption_completes_nothing() {
+        assert_eq!(completion_token(7, true), 7);
+        assert_eq!(completion_token(7, false), 0);
+        assert_eq!(completion_token(0, false), 0);
+    }
 
     #[test]
     fn only_observer_led_or_already_recorded_adoptions_persist() {

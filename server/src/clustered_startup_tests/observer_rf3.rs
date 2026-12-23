@@ -2843,3 +2843,184 @@ async fn returned_voters_restart_as_receivers_and_never_reform_the_old_quorum() 
         }
     }
 }
+
+/// A partition node `node` follows but does not statically own.
+fn followed_partition(node: &ServerImpl) -> u64 {
+    let topology = node.engine.topology();
+    (0..3u64)
+        .find(|p| topology.leader_of(*p) != topology.node_id)
+        .expect("a followed partition")
+}
+
+/// #3704 review: a leader-durable shutdown recovery that installs a fresh
+/// receiver while an observer-led adoption is pending must not complete the
+/// adoption unless its record is saved. Red before the fix: the recovery
+/// cleared the mark, and the duplicate announcement then acknowledged the
+/// adoption with no record on disk and the old voting log kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_recovery_never_completes_an_unrecorded_adoption() {
+    let (nodes, _peers, handles) = boot_observer_cluster(ReplicationMode::LeaderDurable).await;
+    let node = &nodes[1];
+    let p = followed_partition(node);
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(node, root.path());
+    // A directory where the record belongs: every record write fails.
+    let record = crate::adopted_lineage::record_path(root.path());
+    std::fs::create_dir_all(&record).expect("unwritable record");
+    let leader = u64::from(OBSERVER);
+    assert!(
+        !node.handle_promotion(p, 99, leader).await,
+        "an unrecorded adoption is not acknowledged"
+    );
+    assert!(node.promotion_adoption_pending(p));
+
+    node.raft_registry()
+        .get(p)
+        .expect("hosted")
+        .raft
+        .shutdown()
+        .await
+        .ok();
+    assert!(
+        node.recover_shutdown_partition(p).await,
+        "the recovery installs a fresh receiver"
+    );
+    assert!(
+        node.promotion_adoption_pending(p),
+        "the recovery completes no adoption whose record is unsaved"
+    );
+    assert!(
+        !node.handle_promotion(p, 99, leader).await,
+        "a duplicate announcement must not acknowledge the unrecorded adoption"
+    );
+    assert!(node.promotion_adoption_pending(p));
+
+    std::fs::remove_dir(&record).expect("writable again");
+    assert!(
+        node.handle_promotion(p, 99, leader).await,
+        "the retried write lets the adoption be acknowledged"
+    );
+    assert!(!node.promotion_adoption_pending(p));
+    let saved = crate::adopted_lineage::read_record(root.path())
+        .expect("readable")
+        .expect("recorded");
+    assert_eq!(
+        saved.of(p),
+        Some(crate::adopted_lineage::AdoptedPartition {
+            partition: p,
+            epoch: 99,
+            leader,
+        })
+    );
+    shutdown_cluster(&nodes, handles).await;
+}
+
+fn vote_from(sender: u64, term: u64) -> crate::raft_net::RaftRpcRequest {
+    crate::raft_net::RaftRpcRequest::Vote(openraft::raft::VoteRequest::new(
+        openraft::Vote::new(term, sender),
+        None,
+    ))
+}
+
+fn append_from(sender: u64, term: u64) -> crate::raft_net::RaftRpcRequest {
+    crate::raft_net::RaftRpcRequest::AppendEntries(openraft::raft::AppendEntriesRequest {
+        vote: openraft::Vote::new_committed(term, sender),
+        prev_log_id: None,
+        entries: Vec::new(),
+        leader_commit: None,
+    })
+}
+
+async fn dispatch_to(
+    node: &ServerImpl,
+    p: u64,
+    req: crate::raft_net::RaftRpcRequest,
+) -> Result<serde_json::Value, (u16, String)> {
+    let (rpc, zip) = crate::raft_net::encode_request_offloaded(req)
+        .await
+        .expect("encode");
+    node.dispatch_raft_rpc(p, &rpc, zip).await
+}
+
+/// #3704 review: a receiver restored from its adoption record refuses Raft
+/// RPCs from an original leader that never adopted the promotion, even while
+/// its membership is still empty, so the old quorum cannot re-form through
+/// it. A later promotion it adopts at a higher epoch is not refused. Red
+/// before the fix: the empty-membership receiver accepted the old leader's
+/// vote and AppendEntries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restored_receiver_refuses_the_unadopted_original_leader() {
+    let (nodes, _peers, handles) = boot_observer_cluster(ReplicationMode::LeaderDurable).await;
+    let node = &nodes[1];
+    let p = followed_partition(node);
+    let original = leader_view(&nodes[0], p).expect("original leader");
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(node, root.path());
+    let promoted = u64::from(OBSERVER);
+    assert!(node.handle_promotion(p, 99, promoted).await, "adopted");
+    for q in 0..3u64 {
+        if let Some(part) = node.raft_registry().get(q) {
+            part.raft.shutdown().await.ok();
+        }
+    }
+
+    let mut restarted = restart_process(node);
+    restarted.replication_mode = ReplicationMode::LeaderDurable;
+    set_promotion_root(&restarted, root.path());
+    for n in 0..4u32 {
+        restarted.peers.fail_node(n).await;
+    }
+    tokio::time::timeout(
+        std::time::Duration::from_secs(90),
+        restarted.raft_bootstrap(),
+    )
+    .await
+    .expect("the restarted receiver boots");
+    assert_eq!(voters_of(&restarted, p), Vec::<u64>::new());
+    let term = 1_000;
+    for req in [vote_from(original, term), append_from(original, term)] {
+        let refused = dispatch_to(&restarted, p, req).await.err();
+        assert!(
+            refused.as_ref().is_some_and(|(_, e)| e.contains("#3704")),
+            "the original leader is refused: {refused:?}"
+        );
+    }
+    let part = restarted.raft_registry().get(p).expect("receiver");
+    assert!(
+        part.raft.metrics().borrow().vote.leader_id().term < term,
+        "the receiver never took the original leader's term (no vote, no follow)"
+    );
+    assert_eq!(
+        voters_of(&restarted, p),
+        Vec::<u64>::new(),
+        "no old membership reached the receiver"
+    );
+    assert!(
+        restarted
+            .refuse_unadopted_raft_sender(p, &part, &vote_from(promoted, term))
+            .await
+            .is_ok(),
+        "the adopted leader is accepted"
+    );
+
+    // A later, higher-epoch promotion led by another node is adopted, and
+    // its leader is then accepted.
+    let successor = (0..3u64)
+        .find(|n| *n != 1 && *n != original)
+        .expect("another voter");
+    assert!(restarted.handle_promotion(p, 120, successor).await);
+    let part = restarted.raft_registry().get(p).expect("receiver");
+    assert!(
+        restarted
+            .refuse_unadopted_raft_sender(p, &part, &vote_from(successor, term))
+            .await
+            .is_ok(),
+        "a later valid promotion is not refused"
+    );
+    for q in 0..3u64 {
+        if let Some(part) = restarted.raft_registry().get(q) {
+            part.raft.shutdown().await.ok();
+        }
+    }
+    shutdown_cluster(&nodes, handles).await;
+}
