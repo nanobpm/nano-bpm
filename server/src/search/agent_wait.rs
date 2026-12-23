@@ -80,6 +80,74 @@ fn residual_page_total(seen: usize, more: bool, after_cursor: bool) -> (i64, boo
     (seen.saturating_add(i64::from(more)), more || after_cursor)
 }
 
+/// One keyset page of the default-order wait-states search (#3756): reads
+/// chunks of the open sources through `fetch(cursor, chunk, left)`
+/// (returning the merged rows), keeps the rows
+/// `accept` maps to a match, and stops at `limit` matches plus a look-ahead
+/// match (`more`) or when the sources are exhausted. The first chunk is the
+/// page plus its look-ahead row; a residual filter that rejects rows widens
+/// later chunks up to [`WAIT_STATE_MAX_CHUNK`]. The merged rows walked across
+/// all chunks are bounded by `budget` (#3835, cf. the query layer's
+/// `select_page`): a page whose cursor must walk more than `budget` merged
+/// rows fails with
+/// [`RowBudgetExceeded`](readstore::query::ReadModelError::RowBudgetExceeded)
+/// instead of walking every open wait state. The budget is charged on the
+/// merged rows the cursor walks, not on the rows each source and shard reads
+/// before the merge: a fan-out over several sources reads a full chunk from
+/// each, so charging those would reject a valid mixed-source page (#3835
+/// review). `fetch` receives the merged-row budget left as its third
+/// argument and bounds its own pre-merge read by it times its fan-out. The
+/// budget always covers one full page plus its look-ahead row, so the
+/// largest accepted page of an unfiltered read is never rejected.
+fn keyset_wait_page<T>(
+    after: Option<(u64, u64)>,
+    limit: usize,
+    budget: usize,
+    mut fetch: impl FnMut(
+        Option<(u64, u64)>,
+        usize,
+        usize,
+    ) -> Result<Vec<readstore::OpenWait>, readstore::query::ReadModelError>,
+    mut accept: impl FnMut(readstore::OpenWait) -> Option<T>,
+) -> Result<(Vec<T>, bool), readstore::query::ReadModelError> {
+    let budget = budget.max(limit.saturating_add(1));
+    let mut items: Vec<T> = Vec::new();
+    let mut cursor = after;
+    let mut read = 0usize;
+    let mut chunk = limit.saturating_add(1);
+    loop {
+        let left = budget.saturating_sub(read);
+        if left == 0 {
+            return Err(readstore::query::ReadModelError::RowBudgetExceeded { budget });
+        }
+        let ask = chunk.min(left);
+        let rows = fetch(cursor, ask, left).map_err(|e| match e {
+            readstore::query::ReadModelError::RowBudgetExceeded { .. } => {
+                readstore::query::ReadModelError::RowBudgetExceeded { budget }
+            }
+            e => e,
+        })?;
+        read = read.saturating_add(rows.len());
+        let exhausted = rows.len() < ask;
+        for row in rows {
+            cursor = Some(row.order_key());
+            let Some(item) = accept(row) else {
+                continue;
+            };
+            if items.len() == limit {
+                return Ok((items, true));
+            }
+            items.push(item);
+        }
+        if exhausted {
+            return Ok((items, false));
+        }
+        chunk = chunk
+            .saturating_mul(2)
+            .min(WAIT_STATE_MAX_CHUNK.max(limit.saturating_add(1)));
+    }
+}
+
 impl ServerImpl {
     /// Every open wait state in the read model whose type `wants` accepts —
     /// the single collector behind `searchElementInstanceWaitStates` (when
@@ -486,57 +554,68 @@ impl ServerImpl {
         {
             let kinds = wait_kinds(&wants);
             let instances = scope.as_deref();
-            let mut items: Vec<WaitState> = Vec::new();
-            let mut cursor = after;
-            let mut more = false;
-            // The first chunk is the page plus its look-ahead row; a residual
-            // filter that rejects rows widens later chunks (bounded).
-            let mut chunk = limit.saturating_add(1);
-            loop {
-                let (rows, read) = self
-                    .store
-                    .open_waits_page_counted(&readstore::OpenWaitQuery {
+            let page = keyset_wait_page(
+                after,
+                limit,
+                readstore::OPEN_WAITS_ROW_BUDGET,
+                |cursor, chunk, left| {
+                    let mut q = readstore::OpenWaitQuery {
                         instances,
                         kinds,
                         after: cursor,
                         limit: chunk,
-                    })
-                    .map_err(|_| ())?;
-                let exhausted = rows.len() < chunk;
-                // Rows read before the per-source and per-shard merges
-                // truncated them to the chunk (#3830).
-                scanned.fetch_add(read, std::sync::atomic::Ordering::Relaxed);
-                for row in rows {
-                    cursor = Some(row.order_key());
-                    let Some(ws) = self.wait_state_of(row, kinds) else {
-                        continue;
+                        max_read: usize::MAX,
                     };
-                    if !matches(&ws) {
-                        continue;
-                    }
-                    if items.len() == limit {
-                        more = true;
-                        break;
-                    }
-                    items.push(ws);
+                    // Every source, instance scope and shard reads up to a
+                    // chunk before the merge (#3835 review): the raw read
+                    // allowance is the merged-row budget left per read.
+                    q.max_read = left.saturating_mul(self.store.open_waits_fan_out(&q));
+                    let max_read = q.max_read;
+                    let counted = self.store.open_waits_page_counted(&q);
+                    let (rows, read) = counted.inspect_err(|e| {
+                        // An overrun read the whole allowance plus the row
+                        // that tripped it: record it before failing (#3835).
+                        if matches!(
+                            e,
+                            readstore::query::ReadModelError::RowBudgetExceeded { .. }
+                        ) {
+                            scanned.fetch_add(
+                                max_read.saturating_add(1),
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                        }
+                    })?;
+                    // Rows read before the per-source and per-shard merges
+                    // truncated them to the chunk (#3830).
+                    scanned.fetch_add(read, std::sync::atomic::Ordering::Relaxed);
+                    Ok(rows)
+                },
+                |row| self.wait_state_of(row, kinds).filter(|ws| matches(ws)),
+            );
+            let (items, more) = match page {
+                Ok(p) => p,
+                Err(readstore::query::ReadModelError::RowBudgetExceeded { budget }) => {
+                    return Ok(Resp::Status400_TheProvidedDataIsNotValid(crate::rejection(
+                        crate::ProblemKind::InvalidArgument,
+                        format!(
+                            "this wait-state search reads more than {budget} rows; narrow the \
+                             filter (for example by processInstanceKey)"
+                        ),
+                    )));
                 }
-                if more || exhausted {
-                    break;
-                }
-                chunk = chunk
-                    .saturating_mul(2)
-                    .min(WAIT_STATE_MAX_CHUNK.max(limit + 1));
-            }
-            // Exact total from the narrow index counts when SQL selects
-            // exactly the matches; otherwise counting would need the full
-            // scan this path avoids, so the total is the lower bound seen,
-            // flagged by `hasMoreTotalItems`.
+                Err(_) => return Err(()),
+            };
+            // The total from the narrow index counts when SQL selects
+            // exactly the matches, bounded by `OPEN_WAITS_COUNT_CAP` (#3835:
+            // a larger total is the cap flagged by `hasMoreTotalItems`);
+            // otherwise counting would need the full scan this path avoids,
+            // so the total is the lower bound seen, flagged the same way.
             let (total, has_more_total) = if wait_filter_is_exact(filter) {
-                let total = self
+                let (total, capped) = self
                     .store
-                    .count_open_waits(instances, kinds)
+                    .count_open_waits(instances, kinds, readstore::OPEN_WAITS_COUNT_CAP)
                     .map_err(|_| ())?;
-                (i64::try_from(total).unwrap_or(i64::MAX), false)
+                (i64::try_from(total).unwrap_or(i64::MAX), capped)
             } else {
                 residual_page_total(items.len(), more, after.is_some())
             };
@@ -1074,7 +1153,7 @@ pub(crate) fn agent_layer_page(
 
 #[cfg(test)]
 mod tests {
-    use super::{is_canonical_key, residual_page_total};
+    use super::{is_canonical_key, keyset_wait_page, residual_page_total};
 
     #[test]
     fn only_canonical_decimal_keys_are_exact() {
@@ -1093,6 +1172,151 @@ mod tests {
         assert_eq!(residual_page_total(2, false, true), (2, true));
         assert_eq!(residual_page_total(3, true, false), (4, true));
         assert_eq!(residual_page_total(2, false, false), (2, false));
+    }
+
+    /// `n` open timer waits, one per element instance `1..=n`.
+    fn timers(n: i64) -> nanobpmn_read_model::ReadStore {
+        let store = nanobpmn_read_model::ReadStore::open(None).expect("store");
+        store
+            .with_read_conn(|c| {
+                for k in 1..=n {
+                    c.execute(
+                        "INSERT INTO event_waits (wait_key, wait_type, instance_key, \
+                         element_instance_key, element_id, detail) \
+                         VALUES (?1, 'TIMER', 1, ?1, 'e', 'd')",
+                        [k],
+                    )?;
+                }
+                Ok(())
+            })
+            .expect("insert");
+        store
+    }
+
+    fn page_of(
+        store: &nanobpmn_read_model::ReadStore,
+        limit: usize,
+        budget: usize,
+        accept: impl Fn(u64) -> bool,
+    ) -> (
+        Result<(Vec<u64>, bool), nanobpmn_read_model::query::ReadModelError>,
+        usize,
+    ) {
+        let mut read = 0usize;
+        let kinds = nanobpmn_read_model::OpenWaitKinds {
+            timer: true,
+            ..Default::default()
+        };
+        let page = keyset_wait_page(
+            None,
+            limit,
+            budget,
+            |after, chunk, max_read| {
+                let (rows, n) =
+                    store.open_waits_page_counted(&nanobpmn_read_model::OpenWaitQuery {
+                        instances: None,
+                        kinds,
+                        after,
+                        limit: chunk,
+                        max_read,
+                    })?;
+                read += n;
+                Ok(rows)
+            },
+            |row| Some(row.order_key().0).filter(|k| accept(*k)),
+        );
+        (page, read)
+    }
+
+    /// The residual-filter keyset loop spends a cumulative row budget
+    /// (#3835): a filter that rejects every row fails with
+    /// `RowBudgetExceeded` after reading at most the budget, instead of
+    /// walking every open wait state; within the budget it pages normally.
+    #[test]
+    fn the_residual_keyset_loop_is_row_budgeted() {
+        use nanobpmn_read_model::query::ReadModelError;
+        let store = timers(300);
+        let (page, read) = page_of(&store, 2, 50, |_| false);
+        assert!(
+            matches!(page, Err(ReadModelError::RowBudgetExceeded { budget: 50 })),
+            "{page:?}"
+        );
+        assert!(read <= 50, "read {read}");
+        // A sparse match inside the budget is found, with its look-ahead.
+        let (page, read) = page_of(&store, 2, 1_000, |k| k % 40 == 0);
+        assert_eq!(page.unwrap(), (vec![40, 80], true));
+        assert!(read <= 1_000, "read {read}");
+        // Exhausting the sources within the budget is not an error.
+        let (page, _) = page_of(&store, 2, 1_000, |_| false);
+        assert_eq!(page.unwrap(), (vec![], false));
+        // An unfiltered page needs one chunk, whatever the budget left.
+        let (page, read) = page_of(&store, 3, 4, |_| true);
+        assert_eq!(page.unwrap(), (vec![1, 2, 3], true));
+        assert_eq!(read, 4);
+    }
+
+    /// A page fanned out over several sources is charged on the merged rows
+    /// it walks, not on the rows each source reads before the merge (#3835
+    /// review): with as many TIMER as SIGNAL waits, a budget-sized
+    /// unfiltered page is still served, with its look-ahead row, and the raw
+    /// read stays within the budget times the fan-out.
+    #[test]
+    fn a_mixed_source_budget_sized_page_is_served() {
+        let store = nanobpmn_read_model::ReadStore::open(None).expect("store");
+        store
+            .with_read_conn(|c| {
+                for k in 1..=120i64 {
+                    let kind = if k % 2 == 0 { "TIMER" } else { "SIGNAL" };
+                    c.execute(
+                        "INSERT INTO event_waits (wait_key, wait_type, instance_key, \
+                         element_instance_key, element_id, detail) \
+                         VALUES (?1, ?2, 1, ?1, 'e', 'd')",
+                        rusqlite::params![k, kind],
+                    )?;
+                }
+                Ok(())
+            })
+            .expect("insert");
+        let kinds = nanobpmn_read_model::OpenWaitKinds {
+            timer: true,
+            signal: true,
+            ..Default::default()
+        };
+        let mut read = 0usize;
+        let page = keyset_wait_page(
+            None,
+            50,
+            50,
+            |after, chunk, left| {
+                let mut q = nanobpmn_read_model::OpenWaitQuery {
+                    instances: None,
+                    kinds,
+                    after,
+                    limit: chunk,
+                    max_read: usize::MAX,
+                };
+                q.max_read = left.saturating_mul(q.fan_out());
+                let (rows, n) = store.open_waits_page_counted(&q)?;
+                read += n;
+                Ok(rows)
+            },
+            |row| Some(row.order_key().0),
+        );
+        assert_eq!(page.unwrap(), ((1..=50).collect::<Vec<u64>>(), true));
+        assert!(read <= 2 * 51, "read {read}");
+    }
+
+    /// A page as large as the budget still gets its look-ahead row (#3835
+    /// review): the budget always covers the page plus one, so the largest
+    /// accepted unfiltered page is never rejected.
+    #[test]
+    fn a_budget_sized_page_keeps_its_look_ahead() {
+        let store = timers(300);
+        let (page, read) = page_of(&store, 50, 50, |_| true);
+        assert_eq!(page.unwrap(), ((1..=50).collect::<Vec<_>>(), true));
+        assert_eq!(read, 51);
+        let (page, _) = page_of(&store, 300, 300, |_| true);
+        assert_eq!(page.unwrap(), ((1..=300).collect::<Vec<_>>(), false));
     }
 }
 

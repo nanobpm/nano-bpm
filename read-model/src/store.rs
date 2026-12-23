@@ -38,7 +38,10 @@ mod cold_jobs_tests;
 mod export_window;
 mod open_waits;
 pub use audit::AuditLogRow;
-pub use open_waits::{OpenWait, OpenWaitKinds, OpenWaitQuery, merge_open_wait_pages};
+pub use open_waits::{
+    OPEN_WAITS_COUNT_CAP, OPEN_WAITS_ROW_BUDGET, OpenWait, OpenWaitKinds, OpenWaitQuery,
+    merge_open_wait_pages,
+};
 
 /// Monotonic read-model schema version, recorded in `meta(schema_version)`.
 ///
@@ -40026,10 +40029,10 @@ mod open_wait_rows_tests {
         let store = fixture();
         for scoped in [false, true] {
             let jobs = plan(&store, &open_jobs_sql(scoped), scoped);
-            // Either open-rows partial index serves it (#3756 added the
-            // wait-order one, `qx_jobs_open_wait_order`).
+            // Any open-rows partial index serves it (`idx_jobs_open`, or a
+            // query-layer `qx_jobs_open_*` one, all `WHERE state IN (0, 1)`).
             assert!(
-                jobs.contains("idx_jobs_open") || jobs.contains("qx_jobs_open_wait_order"),
+                jobs.contains("idx_jobs_open") || jobs.contains("qx_jobs_open_"),
                 "jobs plan: {jobs}"
             );
             // A scan of the (open-rows-only) partial index is fine; a bare
