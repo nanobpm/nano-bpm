@@ -1051,6 +1051,17 @@ impl RaftPartition {
         cluster_capability_gate(raft, transport, feature).await
     }
 
+    /// Whether an entry proposed now would activate a capability through
+    /// the generic one-way latch (#4237): the exact decision the batcher
+    /// makes for the entry, so an idle partition proposing one only to
+    /// record the latch never loops on an entry that records nothing.
+    pub async fn capability_activation_pending(&self) -> bool {
+        let (raft, transport) = self.batcher.gate();
+        LatchableGates::gather(raft, transport, &self.sm_engine)
+            .await
+            .activation_due()
+    }
+
     /// Like [`propose`](Self::propose) but returns the full per-command
     /// [`ReplicatedItem`] so the caller can distinguish a successful apply
     /// (events) from an engine rejection (`error`). Used by the server write path

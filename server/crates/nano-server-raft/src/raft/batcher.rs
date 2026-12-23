@@ -251,6 +251,11 @@ impl LatchableGates {
             .is_some_and(|i| self.open[i])
     }
 
+    /// Whether this batch must activate any capability.
+    pub(super) fn activation_due(&self) -> bool {
+        !self.due.is_empty()
+    }
+
     /// Names the due capabilities in the first item that can carry them.
     pub(super) fn activate_in(&self, items: &mut [ReplicatedCommand]) {
         if self.due.is_empty() {

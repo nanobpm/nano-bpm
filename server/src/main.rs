@@ -29538,6 +29538,16 @@ impl ServerImpl {
         // (e.g. by the transport for a not-yet-applied deployment, or the
         // fail-closed unknown sentinel), so `/cluster` admission never
         // accepts a peer the outbound transport already rejects.
+        // #4237: a capability activated through the generic one-way latch,
+        // and the latch itself. Seeded from the peer set like the
+        // transport-latched features, so admission never accepts a peer
+        // the outbound transport already rejects.
+        let mut activated: Vec<&'static str> = std::iter::once(
+            crate::raft::FEATURE_CAPABILITY_ACTIVATION_LATCH,
+        )
+        .chain(crate::raft::LATCHABLE_FEATURES)
+        .filter(|f| self.peers.requires_feature(f))
+        .collect();
         let mut models: Vec<&'static str> =
             nanobpmn_engine_core::model_capability::MODEL_CAPABILITIES
                 .iter()
@@ -29677,12 +29687,32 @@ impl ServerImpl {
                         // entries compacted) still requires it.
                         engine.adhoc_container_outputs_latched(),
                     ];
-                    (flags, engine.model_capabilities_required())
+                    // #4237: past the generic latch the log holds the
+                    // `CapabilitiesActivated` record and the snapshot is
+                    // format 18, and every later entry runs each activated
+                    // capability; a peer lacking one would apply it the
+                    // previous release's way. Sticky like the latch.
+                    let activated: Vec<&'static str> = crate::raft::LATCHABLE_FEATURES
+                        .into_iter()
+                        .filter(|f| engine.capability_activated(f))
+                        .collect();
+                    (flags, engine.model_capabilities_required(), activated)
                 }),
             )
             .await
             {
-                Ok(Some((flags, caps))) => {
+                Ok(Some((flags, caps, latched))) => {
+                    if !latched.is_empty() {
+                        for feature in std::iter::once(
+                            crate::raft::FEATURE_CAPABILITY_ACTIVATION_LATCH,
+                        )
+                        .chain(latched)
+                        {
+                            if !activated.contains(&feature) {
+                                activated.push(feature);
+                            }
+                        }
+                    }
                     for cap in caps {
                         if !models.contains(&cap) {
                             models.push(cap);
@@ -29700,6 +29730,20 @@ impl ServerImpl {
         }
         // The order is canonical (FEATURES order) regardless of discovery order.
         required.sort_by_key(|f| FEATURES.iter().position(|g| g == f));
+        // The latch and its activated capabilities follow, in table order;
+        // sticky like the fixed features.
+        activated.sort_by_key(|f| {
+            crate::raft::LATCHABLE_FEATURES
+                .iter()
+                .position(|g| g == f)
+                .map_or(0, |i| i + 1)
+        });
+        for feature in activated {
+            if !required.contains(&feature) {
+                self.peers.require_feature(feature).await;
+                required.push(feature);
+            }
+        }
         // Model-shape capabilities follow, in discovery order; sticky like
         // the fixed features, so a later probe never drops one.
         for cap in models {
@@ -32400,6 +32444,9 @@ impl ServerImpl {
             )
         };
 
+        // #4237: likewise the generic one-way latch, so an idle partition
+        // records an activated capability before a member goes down.
+        let activation_due = activation_due || part.capability_activation_pending().await;
         let mut produced = false;
         // Cross-partition follow-ups in PROPOSAL order (#2578 review): the
         // routing pump delivers a buffered message to the first catch that
