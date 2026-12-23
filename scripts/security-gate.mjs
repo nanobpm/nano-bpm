@@ -802,7 +802,9 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
         if (alertNumber !== null) {
           if (!states.has(alertNumber)) {
             const res = overBudget() ? budgetExhausted() : api([`repos/${repo}/code-scanning/alerts/${alertNumber}`]);
-            if (!res.ok) return apiError(res, `reading code scanning alert ${alertNumber} (${key}) of ${sha.slice(0, 12)} failed: ${res.message}, so its dismissal cannot be checked.`);
+            // Always fail closed (never `infra`): an outage here would otherwise
+            // clear alerts already known to block.
+            if (!res.ok) return fail(`reading code scanning alert ${alertNumber} (${key}) of ${sha.slice(0, 12)} failed: ${res.message}, so its dismissal cannot be checked.`);
             states.set(alertNumber, res.data?.state);
           }
           if (states.get(alertNumber) === "dismissed") continue;

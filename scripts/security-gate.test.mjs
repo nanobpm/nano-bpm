@@ -553,6 +553,16 @@ describe("collectCodeScanning", () => {
       assert.match(r.message, /alert 7/);
     });
 
+    for (const res of [{ ok: false, status: 503, message: "HTTP 503" }, { ok: false, status: 429, message: "HTTP 429" }, { ok: false, status: null, message: "timed out" }]) {
+      it(`fails closed, not as an outage, when a dismissal read hits ${res.message}`, async () => {
+        const api = withAlerts(() => res);
+        const r = await collectCodeScanning({ ...opts, waitMinutes: 5, api });
+        assert.equal(r.status, "error");
+        assert.equal(r.infra, undefined);
+        assert.match(r.message, /alert 7/);
+      });
+    }
+
     it("keeps a result that carries no alert number", async () => {
       const bare = { runs: [{ ...sarif.runs[0], results: [{ ruleId: "js/new" }] }] };
       const { api: base } = fakeApi([list]);
