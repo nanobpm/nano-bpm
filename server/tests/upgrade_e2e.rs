@@ -3749,6 +3749,38 @@ fn journal_count_finds_records_straddling_read_chunks() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// `summary` (`{"Active": 5, "Completed": 2} jobs={..}`) without its counts of
+/// finished instances. Each member evicts those from hot state on its own,
+/// best effort and outside the Raft log, so agreeing members can hold different
+/// numbers of them. An instance that finished on one member only still shows
+/// up, as a different `Active` count.
+fn without_finished_instances(summary: &str) -> String {
+    let Some((instances, jobs)) = summary.split_once('}') else {
+        return summary.to_string();
+    };
+    let kept: Vec<&str> = instances
+        .trim_start_matches('{')
+        .split(", ")
+        .filter(|e| !e.starts_with("\"Completed\"") && !e.starts_with("\"Terminated\""))
+        .collect();
+    format!("{{{}}}{jobs}", kept.join(", "))
+}
+
+#[test]
+fn engine_state_summary_ignores_only_finished_instances() {
+    let evicted = r#"{"Active": 5} jobs={"Created": 5}"#;
+    let resident = r#"{"Active": 5, "Completed": 2, "Terminated": 1} jobs={"Created": 5}"#;
+    assert_eq!(without_finished_instances(resident), evicted);
+    assert_eq!(without_finished_instances(evicted), evicted);
+    let stuck = r#"{"Active": 6} jobs={"Created": 5}"#;
+    assert_ne!(without_finished_instances(stuck), evicted);
+    let jobs = r#"{"Completed": 1} jobs={"Completed": 3}"#;
+    assert_eq!(
+        without_finished_instances(jobs),
+        r#"{} jobs={"Completed": 3}"#
+    );
+}
+
 /// Per partition, the instance and job state counts member `id` holds in its
 /// engine (`/debug/instances`, the `instances={..} jobs={..}` part).
 fn engine_states(c: &Cluster, id: usize) -> Option<Vec<String>> {
@@ -3767,7 +3799,7 @@ fn engine_states(c: &Cluster, id: usize) -> Option<Vec<String>> {
         } else if let (Some(p), Some(rest)) = (current, line.trim().strip_prefix("instances=")) {
             let summary = rest.split(" activated_idx=").next().unwrap_or(rest);
             if let Some(slot) = out.get_mut(p) {
-                *slot = format!("instances={summary}");
+                *slot = format!("instances={}", without_finished_instances(summary));
             }
         }
     }
