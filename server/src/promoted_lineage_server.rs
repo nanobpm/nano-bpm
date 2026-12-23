@@ -126,6 +126,12 @@ impl ServerImpl {
             .map(|root| promoted_lineage::member_dir(&root, p))
     }
 
+    /// The formed-epoch watermark marker of `p` under its member dir (#3703).
+    pub(crate) fn formed_epoch_marker(&self, p: u64) -> Option<PathBuf> {
+        self.raft_member_dir(p)
+            .map(|d| promotion_formed_epoch_marker(&d))
+    }
+
     /// Resumes the durable lineage of `p` a committed manual observer
     /// promotion formed at `epoch` (#3703), at boot. Skips a partition already
     /// hosted or superseded by a newer lineage; refuses to start when the
@@ -493,5 +499,26 @@ impl ServerImpl {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(p, generation);
+    }
+}
+
+/// Display text of the #3703 `ObserverPromotionError` variants.
+pub(crate) fn fmt_promotion_error(
+    f: &mut std::fmt::Formatter<'_>,
+    e: &ObserverPromotionError,
+) -> std::fmt::Result {
+    match e {
+        ObserverPromotionError::DurableLineageHeld { generation } => write!(
+            f,
+            "this node already holds a durable promoted lineage (recovery generation \
+             {generation}); nothing was changed. Restart the node to recover that \
+             lineage, or let it adopt a newer lineage, which retires it"
+        ),
+        ObserverPromotionError::Persist(detail) => write!(
+            f,
+            "the promoted lineage could not be persisted ({detail}); the node is still \
+             an observer; retry the promotion"
+        ),
+        _ => Ok(()),
     }
 }
