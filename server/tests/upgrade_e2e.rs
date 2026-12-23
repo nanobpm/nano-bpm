@@ -436,7 +436,12 @@ fn create_instances(c: &Cluster, via: usize, n: usize) -> Vec<String> {
 /// non-owner is therefore not asserted; every new member and the owner still
 /// serve it.
 fn assert_visible_everywhere(c: &mut Cluster, keys: &[String]) {
-    for id in 0..NODES {
+    assert_visible_on(c, keys, &(0..NODES).collect::<Vec<_>>());
+}
+
+/// [`assert_visible_everywhere`], restricted to `members`.
+fn assert_visible_on(c: &mut Cluster, keys: &[String], members: &[usize]) {
+    for &id in members {
         assert!(
             c.running(id),
             "node {id} exited unexpectedly\n{}",
@@ -3063,8 +3068,86 @@ fn mixed_snapshot_catch_up(
     wait_ready(c, third);
     wait_all_partitions_led(c);
     keys.extend(create_instances(c, lagger, 3));
-    assert_visible_everywhere(c, keys);
+    if lagger_bin == Bin::Old && !old_receiver_projects_installed_snapshot() {
+        // Releases before v0.22.0 never reseed their read model from a Raft
+        // snapshot installed at runtime (fixed by #3024, first released in
+        // v0.22.0), so such an old receiver answers 404 for instances that
+        // only its snapshot carries, whichever binary sent it. That is the
+        // old binary's own behaviour, not a cross-version defect: assert what
+        // the install must deliver on the receiver instead — its Raft state
+        // caught up with the sender and its engine state agrees with the
+        // replica digests — and the full read-model visibility everywhere else.
+        assert_receiver_caught_up(c, sender, lagger);
+        assert_visible_on(
+            c,
+            keys,
+            &(0..NODES).filter(|&id| id != lagger).collect::<Vec<_>>(),
+        );
+    } else {
+        assert_visible_everywhere(c, keys);
+    }
     c.assert_no_divergence("mixed snapshot catch-up");
+}
+
+/// First release whose receiver reseeds its read model from a Raft snapshot
+/// installed at runtime (#3024).
+const RUNTIME_SNAPSHOT_RESEED_RELEASE: (u64, u64, u64) = (0, 22, 0);
+
+/// Parses a release tag `vX.Y.Z` (an optional pre-release suffix ignored).
+fn parse_release_tag(tag: &str) -> Option<(u64, u64, u64)> {
+    let core = tag.trim().strip_prefix('v')?;
+    let core = core.split(['-', '+']).next()?;
+    let mut parts = core.split('.').map(|p| p.parse::<u64>().ok());
+    let v = (parts.next()??, parts.next()??, parts.next()??);
+    parts.next().is_none().then_some(v)
+}
+
+/// Whether an old receiver at `tag` projects an installed snapshot into its
+/// read model. Fails closed: an unknown or unparseable tag keeps the full
+/// visibility assertion.
+fn release_projects_installed_snapshot(tag: Option<&str>) -> bool {
+    tag.and_then(parse_release_tag)
+        .is_none_or(|v| v >= RUNTIME_SNAPSHOT_RESEED_RELEASE)
+}
+
+fn old_receiver_projects_installed_snapshot() -> bool {
+    release_projects_installed_snapshot(std::env::var("NANO_UPGRADE_OLD_TAG").ok().as_deref())
+}
+
+#[test]
+fn snapshot_reseed_rule_relaxes_only_releases_before_the_fix() {
+    assert!(!release_projects_installed_snapshot(Some("v0.21.0")));
+    assert!(!release_projects_installed_snapshot(Some("v0.20.3-rc.1")));
+    assert!(release_projects_installed_snapshot(Some("v0.22.0")));
+    assert!(release_projects_installed_snapshot(Some("v0.27.0")));
+    assert!(release_projects_installed_snapshot(Some("v1.0.0")));
+    // Fail closed: no tag, or one that does not parse, keeps the full check.
+    assert!(release_projects_installed_snapshot(None));
+    assert!(release_projects_installed_snapshot(Some("main")));
+    assert!(release_projects_installed_snapshot(Some("v0.21")));
+    assert!(release_projects_installed_snapshot(Some("v0.21.0.1")));
+}
+
+/// The receiver's Raft state caught up with the sender's on every partition:
+/// same leader, and applied at least as far as the sender had applied when
+/// checked. Engine-state agreement is checked by the replica digests
+/// (`assert_no_divergence`).
+fn assert_receiver_caught_up(c: &Cluster, sender: usize, lagger: usize) {
+    let target = raft_status(c, sender).expect("sender answers /debug/raft");
+    wait_for(
+        &format!("node {lagger} to apply up to node {sender} on every partition"),
+        Duration::from_secs(120),
+        || {
+            raft_status(c, lagger).is_some_and(|s| {
+                s.iter()
+                    .zip(&target)
+                    .all(|(&(leader, applied), &(t_leader, t_applied))| {
+                        leader >= 0 && leader == t_leader && applied >= t_applied
+                    })
+            })
+        },
+        c,
+    );
 }
 
 /// #3675: the app-side `full_snapshot` sender (openraft 0.10, #3400) and the
@@ -3100,5 +3183,33 @@ fn snapshot_install_crosses_a_real_mixed_binary_cluster() {
     // Old sender -> new receiver.
     mixed_snapshot_catch_up(&mut c, &mut keys, 1, 2, Bin::New);
     // New sender -> old receiver.
+    mixed_snapshot_catch_up(&mut c, &mut keys, 0, 2, Bin::Old);
+}
+
+/// Control for the new -> old leg above: the same catch-up into an empty OLD
+/// receiver, with only old binaries in the cluster. Whatever the old receiver
+/// does with an installed snapshot here is the old release's own behaviour, so
+/// the relaxed receiver assertion for releases before v0.22.0 must hold (and
+/// the full one for later releases) without any new binary involved.
+#[test]
+#[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
+fn snapshot_install_between_old_binaries_control() {
+    let mut c = Cluster::new("snapshot-all-old");
+    c.extra_env = vec![
+        ("NANOBPMN_RAFT_MAX_RPC_BYTES", "65536".into()),
+        ("NANOBPMN_RAFT_SNAPSHOT_LOGS", "8".into()),
+        ("NANOBPMN_RAFT_SNAPSHOT_JITTER_PCT", "0".into()),
+        ("NANOBPMN_RAFT_KEEP_LOGS", "0".into()),
+    ];
+    for id in 0..NODES {
+        c.start(id, Bin::Old);
+    }
+    for id in 0..NODES {
+        wait_ready(&c, id);
+    }
+    wait_all_partitions_led(&c);
+    deploy_demo(&c, 0);
+    let mut keys = create_instances(&c, 0, 6);
+    assert_visible_everywhere(&mut c, &keys);
     mixed_snapshot_catch_up(&mut c, &mut keys, 0, 2, Bin::Old);
 }
