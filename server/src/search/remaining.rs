@@ -433,25 +433,18 @@ impl ServerImpl {
     }
 }
 
-/// `searchIncidents` on the read-model query layer (epic #3641): the filter is
-/// compiled to SQL (`WHERE` / `ORDER BY` / keyset `LIMIT n+1`) over the
-/// declared [`INCIDENTS`](nanobpmn_read_model::query::resources::remaining::INCIDENTS)
-/// fields, keys are narrowed first and only the returned page's rows are
-/// fetched. A request the layer cannot answer exactly (a filter operator or
-/// sort it does not declare, an offset past the first page) yields `None`, and
-/// the handler keeps the in-memory pipeline for it, so every response matches
-/// that pipeline (pinned by the differential tests below).
-pub(crate) mod incidents_layer {
-    use nanobpmn_read_model::query::resources::remaining::{
-        INCIDENT_STATE_ACTIVE, INCIDENT_STATE_RESOLVED, INCIDENTS,
-    };
+/// The narrow-then-fetch driver every `remaining` route on the query layer
+/// shares (epic #3641): a capped key-only count, then the page's keys
+/// (keyset `LIMIT n+1`), then only those rows, each re-checked against the
+/// request's filter. One implementation, so the race handling (refills,
+/// the request-wide selection budget) cannot drift between routes.
+pub(crate) mod layer {
     use nanobpmn_read_model::query::{
         Cursor, Op, PageDirection, Predicate, QuerySpec, QueryStats, ReadModelError, ReadOptions,
-        RowBudget, Sort, Value,
+        ResourceDecl, RowBudget, Sort, Value,
     };
-    use nanobpmn_read_model::{IncidentRow, RowPushdown};
+    use nanobpmn_search::query;
     use nanobpmn_search::source::ReadSource;
-    use nanobpmn_search::{incident, models, query};
 
     /// `totalItems` is counted exactly up to this many matches; past it the
     /// response reports the cap with `hasMoreTotalItems` (Camunda's semantics
@@ -459,16 +452,16 @@ pub(crate) mod incidents_layer {
     pub(crate) const TOTAL_CAP: usize = 10_000;
 
     /// Most keys fetched per statement (inside the pushdown `$in` limit).
-    const FETCH_CHUNK: usize = 500;
+    pub(crate) const FETCH_CHUNK: usize = 500;
     /// Upper bound on page-selection reads per search (the first plus
     /// refills after revalidation drops rows), so a stream of concurrent
-    /// resolutions cannot make one request loop unboundedly.
+    /// changes cannot make one request loop unboundedly.
     pub(crate) const MAX_REFILLS: usize = 4;
     /// Hard, request-wide bound on page-selection reads, including the
     /// refills an *empty* page may take past [`MAX_REFILLS`]. When it expires
     /// with the page still empty while the selection reports more rows, the
     /// search fails with a read-budget error instead of looping (a stream of
-    /// new-then-resolved incidents could otherwise keep it going forever) or
+    /// new-then-changed rows could otherwise keep it going forever) or
     /// ending with a null cursor that silently stops the client's paging.
     pub(crate) const MAX_SELECTIONS: usize = 16;
 
@@ -486,14 +479,204 @@ pub(crate) mod incidents_layer {
 
     /// The canonical decimal key a string names, if any. A non-canonical
     /// spelling can never equal a projected key, so it is left to the matcher.
-    fn canonical_key(s: &str) -> Option<i64> {
+    pub(crate) fn canonical_key(s: &str) -> Option<i64> {
         let k: u64 = s.parse().ok()?;
         (k.to_string() == s).then_some(k as i64)
     }
 
-    fn eq(field: &str, v: i64) -> Predicate {
+    pub(crate) fn eq(field: &str, v: i64) -> Predicate {
         Predicate::new(field, Op::Eq, vec![Value::Int(v)])
     }
+
+    pub(crate) fn no_residual(
+        _: &nanobpmn_read_model::query::rusqlite::Connection,
+        _: i64,
+        _: &[Predicate],
+    ) -> Result<bool, ReadModelError> {
+        // Every predicate a route builds is declared, so the compiler pushes
+        // all of them to SQL and never asks for a residual check.
+        Ok(true)
+    }
+
+    /// One served page: its rows, the capped count and whether it was capped.
+    pub(crate) struct Served<R> {
+        pub(crate) rows: Vec<R>,
+        pub(crate) total: i64,
+        pub(crate) has_more_total: bool,
+        pub(crate) stats: QueryStats,
+    }
+
+    /// The request's filter as declared predicates, its sort, the decoded
+    /// forward-keyset window, and the row accessors the driver needs.
+    pub(crate) struct Request<'a, R> {
+        pub(crate) resource: &'a ResourceDecl,
+        pub(crate) predicates: Vec<Predicate>,
+        pub(crate) sort: Option<Sort>,
+        pub(crate) after: Option<u64>,
+        pub(crate) limit: usize,
+        /// The rows of `keys`, in `keys` order (vanished keys skipped).
+        pub(crate) fetch: &'a dyn Fn(&[u64]) -> Vec<R>,
+        /// Whether a fetched row still matches the request's filter.
+        pub(crate) keep: &'a dyn Fn(&R) -> bool,
+        /// The row's key and its value under `sort` (the cursor position).
+        pub(crate) position: &'a dyn Fn(&R, &Option<Sort>) -> (u64, Value),
+    }
+
+    /// Runs `req`: count, then select and fetch the page (with bounded
+    /// refills when revalidation drops rows).
+    pub(crate) fn serve<S: ReadSource + ?Sized, R>(
+        store: &S,
+        req: Request<'_, R>,
+    ) -> Result<Served<R>, LayerError> {
+        let Request {
+            resource,
+            predicates,
+            sort,
+            after,
+            limit,
+            fetch,
+            keep,
+            position,
+        } = req;
+        // A cursor resumes from its row's sort position; a cursor whose row is
+        // gone, or outside the filter, is rejected (as the in-memory paging).
+        let mut cursor = match after {
+            None => None,
+            Some(k) => {
+                let Some(row) = fetch(&[k]).pop().filter(|r| keep(r)) else {
+                    return Err(LayerError::Cursor(query::InvalidCursor { field: "after" }));
+                };
+                let (key, sort_value) = position(&row, &sort);
+                Some(Cursor {
+                    sort_value,
+                    key: key as i64,
+                })
+            }
+        };
+
+        // Count: key-only, capped.
+        let count_spec = QuerySpec {
+            predicates: predicates.clone(),
+            limit: TOTAL_CAP,
+            ..QuerySpec::default()
+        };
+        let (counted, mut stats) = store.select_keys(
+            resource,
+            &count_spec,
+            ReadOptions {
+                budget: RowBudget(TOTAL_CAP + 2),
+                explain: false,
+            },
+            &mut no_residual,
+        )?;
+
+        // Narrow: the page's keys, then fetch only their rows. Key selection
+        // and the fetch are separate reads, so a row can change in between.
+        // Every fetched row is re-checked against the request's filter and a
+        // row that no longer matches is dropped, never served in a state the
+        // filter excludes. When that leaves the page short while the selection
+        // had more rows, selection resumes after the last selected row
+        // (bounded refill reads), so a revalidation drop never ends paging
+        // early with a null cursor.
+        let mut rows: Vec<R> = Vec::new();
+        let mut refills = 0usize;
+        // The refill cap bounds reads for a short page, but never applies to
+        // an empty one: a page that ends empty has no row to carry the end
+        // cursor (a cursor must name a live matching row), so the client
+        // would stop paging while matching rows remain. Each refill resumes
+        // strictly after the previous selection, so this always terminates.
+        let mut exhausted = false;
+        while limit > 0 && rows.len() < limit && (refills < MAX_REFILLS || rows.is_empty()) {
+            if refills >= MAX_SELECTIONS {
+                exhausted = true;
+                break;
+            }
+            refills += 1;
+            let want = limit - rows.len();
+            let spec = QuerySpec {
+                predicates: predicates.clone(),
+                sort: sort.clone(),
+                cursor: cursor.clone(),
+                direction: PageDirection::After,
+                limit: want,
+            };
+            let (page, page_stats) = store.select_keys(
+                resource,
+                &spec,
+                ReadOptions {
+                    budget: RowBudget(want + 2),
+                    explain: false,
+                },
+                &mut no_residual,
+            )?;
+            stats.rows_scanned += page_stats.rows_scanned;
+            stats.statements += page_stats.statements;
+            let keys: Vec<u64> = page.items.into_iter().map(|k| k as u64).collect();
+            let fetched = fetch(&keys);
+            // Resume from the selection's own retained cursor (its last
+            // selected position), which survives rows changed or deleted
+            // between selection and fetch.
+            let next = page.last.clone();
+            stats.rows_scanned += fetched.len() as u64;
+            rows.extend(fetched.into_iter().filter(|r| keep(r)));
+            if !page.has_more || next.is_none() {
+                break;
+            }
+            cursor = next;
+        }
+        if exhausted && rows.is_empty() {
+            return Err(LayerError::Read(ReadModelError::RowBudgetExceeded {
+                budget: MAX_SELECTIONS,
+            }));
+        }
+        stats.rows_returned = rows.len() as u64;
+        Ok(Served {
+            rows,
+            total: counted.items.len() as i64,
+            has_more_total: counted.has_more,
+            stats,
+        })
+    }
+
+    /// The rows of `keys` read by `read` in chunks, returned in `keys` order
+    /// (a key whose row vanished since the narrow phase is skipped).
+    pub(crate) fn fetch_in_order<R>(
+        keys: &[u64],
+        key_of: fn(&R) -> u64,
+        read: impl Fn(Vec<u64>) -> Vec<R>,
+    ) -> Vec<R> {
+        let mut out = Vec::with_capacity(keys.len());
+        for chunk in keys.chunks(FETCH_CHUNK) {
+            let mut rows: std::collections::HashMap<u64, R> =
+                read(chunk.to_vec()).into_iter().map(|r| (key_of(&r), r)).collect();
+            out.extend(chunk.iter().filter_map(|k| rows.remove(k)));
+        }
+        out
+    }
+}
+
+/// `searchIncidents` on the read-model query layer (epic #3641): the filter is
+/// compiled to SQL (`WHERE` / `ORDER BY` / keyset `LIMIT n+1`) over the
+/// declared [`INCIDENTS`](nanobpmn_read_model::query::resources::remaining::INCIDENTS)
+/// fields, keys are narrowed first and only the returned page's rows are
+/// fetched (the shared [`layer`] driver). A request the layer cannot answer
+/// exactly (a filter operator or sort it does not declare, an offset past
+/// the first page) yields `None`, and the handler keeps the in-memory
+/// pipeline for it, so every response matches that pipeline (pinned by the
+/// differential tests below).
+pub(crate) mod incidents_layer {
+    use nanobpmn_read_model::query::resources::remaining::{
+        INCIDENT_STATE_ACTIVE, INCIDENT_STATE_RESOLVED, INCIDENTS,
+    };
+    use nanobpmn_read_model::query::{Predicate, QueryStats, Sort, Value};
+    use nanobpmn_read_model::{IncidentRow, RowPushdown};
+    use nanobpmn_search::source::ReadSource;
+    use nanobpmn_search::{incident, models, query};
+
+    #[cfg(test)]
+    pub(crate) use super::layer::{MAX_REFILLS, MAX_SELECTIONS, TOTAL_CAP};
+    pub(crate) use super::layer::LayerError;
+    use super::layer::{self, canonical_key, eq};
 
     /// The filter as layer predicates, or `None` when some part of it is not
     /// exactly expressible (the in-memory matcher then answers the request).
@@ -607,32 +790,13 @@ pub(crate) mod incidents_layer {
         Value::Int(v as i64)
     }
 
-    /// The rows of `keys`, in `keys` order (a key whose row vanished since
-    /// the narrow phase is skipped).
     fn fetch<S: ReadSource + ?Sized>(store: &S, keys: &[u64]) -> Vec<IncidentRow> {
-        let mut out = Vec::with_capacity(keys.len());
-        for chunk in keys.chunks(FETCH_CHUNK) {
-            let mut rows: std::collections::HashMap<u64, IncidentRow> = store
-                .incidents_matching(&RowPushdown {
-                    keys: Some(chunk.to_vec()),
-                    ..RowPushdown::default()
-                })
-                .into_iter()
-                .map(|r| (r.key, r))
-                .collect();
-            out.extend(chunk.iter().filter_map(|k| rows.remove(k)));
-        }
-        out
-    }
-
-    fn no_residual(
-        _: &nanobpmn_read_model::query::rusqlite::Connection,
-        _: i64,
-        _: &[Predicate],
-    ) -> Result<bool, ReadModelError> {
-        // Every predicate built by `predicates` is declared, so the compiler
-        // pushes all of them to SQL and never asks for a residual check.
-        Ok(true)
+        layer::fetch_in_order(keys, |r: &IncidentRow| r.key, |keys| {
+            store.incidents_matching(&RowPushdown {
+                keys: Some(keys),
+                ..RowPushdown::default()
+            })
+        })
     }
 
     /// Runs the search on the layer, or `None` for the in-memory pipeline.
@@ -654,120 +818,30 @@ pub(crate) mod incidents_layer {
         else {
             return Ok(None);
         };
-        let cursor_key = after.map(|k| (k, "after"));
-        let direction = PageDirection::After;
-
-        // A cursor resumes from its row's sort position; a cursor whose row is
-        // gone, or outside the filter, is rejected (as the in-memory paging).
-        let cursor = match cursor_key {
-            None => None,
-            Some((k, field)) => {
-                let row = fetch(store, &[k])
-                    .pop()
-                    .filter(|r| filter.is_none_or(|f| incident::match_incident_filter(r, f)));
-                let Some(row) = row else {
-                    return Err(LayerError::Cursor(query::InvalidCursor { field }));
-                };
-                Some(Cursor {
-                    sort_value: sort_value(&row, &sort),
-                    key: row.key as i64,
-                })
-            }
-        };
-
-        // Count: key-only, capped.
-        let count_spec = QuerySpec {
-            predicates: predicates.clone(),
-            limit: TOTAL_CAP,
-            ..QuerySpec::default()
-        };
-        let (counted, mut stats) = store.select_keys(
-            &INCIDENTS,
-            &count_spec,
-            ReadOptions {
-                budget: RowBudget(TOTAL_CAP + 2),
-                explain: false,
+        let served = layer::serve(
+            store,
+            layer::Request {
+                resource: &INCIDENTS,
+                predicates,
+                sort,
+                after,
+                limit,
+                fetch: &|keys| fetch(store, keys),
+                keep: &|r| filter.is_none_or(|f| incident::match_incident_filter(r, f)),
+                position: &|r, sort| (r.key, sort_value(r, sort)),
             },
-            &mut no_residual,
         )?;
-
-        // Narrow: the page's keys, then fetch only their rows. Key selection
-        // and the fetch are separate reads, so a row can change in between (an
-        // `ACTIVE` incident resolved meanwhile). Every fetched row is
-        // re-checked against the request's filter and a row that no longer
-        // matches is dropped, never served in a state the filter excludes.
-        // When that leaves the page short while the selection had more rows,
-        // selection resumes after the last selected row (bounded refill reads),
-        // so a revalidation drop never ends paging early with a null cursor.
-        let mut rows: Vec<IncidentRow> = Vec::new();
-        let mut cursor = cursor;
-        let mut refills = 0usize;
-        // The refill cap bounds reads for a short page, but never applies to
-        // an empty one: a page that ends empty has no row to carry the end
-        // cursor (a cursor must name a live matching row), so the client
-        // would stop paging while matching rows remain. Each refill resumes
-        // strictly after the previous selection, so this always terminates.
-        let mut exhausted = false;
-        while limit > 0 && rows.len() < limit && (refills < MAX_REFILLS || rows.is_empty()) {
-            if refills >= MAX_SELECTIONS {
-                exhausted = true;
-                break;
-            }
-            refills += 1;
-            let want = limit - rows.len();
-            let spec = QuerySpec {
-                predicates: predicates.clone(),
-                sort: sort.clone(),
-                cursor: cursor.clone(),
-                direction,
-                limit: want,
-            };
-            let (page, page_stats) = store.select_keys(
-                &INCIDENTS,
-                &spec,
-                ReadOptions {
-                    budget: RowBudget(want + 2),
-                    explain: false,
-                },
-                &mut no_residual,
-            )?;
-            stats.rows_scanned += page_stats.rows_scanned;
-            stats.statements += page_stats.statements;
-            let keys: Vec<u64> = page.items.into_iter().map(|k| k as u64).collect();
-            let fetched = fetch(store, &keys);
-            // Resume from the selection's own retained cursor (its last
-            // selected position), which survives rows resolved or deleted
-            // between selection and fetch: paging never ends early while
-            // the selection reports more rows.
-            let next = page.last.clone();
-            stats.rows_scanned += fetched.len() as u64;
-            rows.extend(
-                fetched
-                    .into_iter()
-                    .filter(|r| filter.is_none_or(|f| incident::match_incident_filter(r, f))),
-            );
-            if !page.has_more || next.is_none() {
-                break;
-            }
-            cursor = next;
-        }
-        if exhausted && rows.is_empty() {
-            return Err(LayerError::Read(ReadModelError::RowBudgetExceeded {
-                budget: MAX_SELECTIONS,
-            }));
-        }
-        stats.rows_returned = rows.len() as u64;
-
+        let rows = served.rows;
         let mut response = query::page_response(
-            counted.items.len() as i64,
+            served.total,
             rows.first().map(|r| r.key),
             rows.last().map(|r| r.key),
         );
-        response.has_more_total_items = counted.has_more;
+        response.has_more_total_items = served.has_more_total;
         let items = rows.iter().map(incident::incident_result).collect();
         Ok(Some((
             models::IncidentSearchQueryResult::new(response, items),
-            stats,
+            served.stats,
         )))
     }
 }
