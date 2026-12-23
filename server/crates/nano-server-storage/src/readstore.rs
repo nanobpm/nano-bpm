@@ -1683,6 +1683,17 @@ impl ReadModel {
             .collect()
     }
 
+    /// Routes [`ReadStore::user_tasks_matching`] over every shard.
+    pub fn user_tasks_matching(&self, pushdown: &RowPushdown) -> Vec<UserTaskRow> {
+        if pushdown.is_empty_result() {
+            return Vec::new();
+        }
+        self.shards
+            .iter()
+            .flat_map(|s| s.user_tasks_matching(pushdown))
+            .collect()
+    }
+
     /// Phase 1 of a declarative search (ADR 0073) over every shard: each
     /// shard yields at most one page of keys under the same row budget, and
     /// the pages merge as if the shards were one table.
