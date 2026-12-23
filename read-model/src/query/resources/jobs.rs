@@ -462,13 +462,61 @@ pub const fn state_code(s: JobState) -> i64 {
     crate::store::job_state_code(s)
 }
 
+/// The cold twin of [`JOBS`] (#3979): completed / canceled jobs that ended
+/// more than the retention window ago live in `jobs_cold`, which has the same
+/// columns. A search reads both tables and merges their keyset pages (a key
+/// lives in exactly one), so results are those of one `jobs` table.
+pub const JOBS_COLD: ResourceDecl = ResourceDecl {
+    name: "jobs_cold",
+    table: "jobs_cold",
+    ..JOBS
+};
+
+/// The tables holding job rows: hot first, then cold (#3979).
+pub const JOB_TABLES: &[&str] = &[JOBS.table, JOBS_COLD.table];
+
+/// [`INDEXES`] retargeted at `jobs_cold` (#3979), so a cold read is
+/// index-ordered exactly like a hot one. Derived, never declared twice: each
+/// is `(name, CREATE INDEX IF NOT EXISTS DDL, stored sqlite_master SQL)`.
+pub fn cold_indexes() -> Vec<(String, String, String)> {
+    INDEXES
+        .iter()
+        .map(|idx| {
+            let name = idx.name.replacen("qx_jobs_", "qx_jobs_cold_", 1);
+            let mut tail = format!(
+                "\"{name}\" ON \"{}\" ({})",
+                JOBS_COLD.table,
+                idx.columns.join(", ")
+            );
+            if let Some(w) = idx.where_clause {
+                tail.push_str(" WHERE ");
+                tail.push_str(w);
+            }
+            (
+                name,
+                format!("CREATE INDEX IF NOT EXISTS main.{tail}"),
+                format!("CREATE INDEX {tail}"),
+            )
+        })
+        .collect()
+}
+
 /// One job row read through `conn` (the residual matcher's row source: it
-/// runs on the connection the phase-1 read holds).
+/// runs on the connection the phase-1 read holds), hot or cold (#3979).
 pub fn job_on(conn: &Connection, key: i64) -> Result<Option<JobRow>, ReadModelError> {
-    let sql = format!("SELECT {} FROM jobs WHERE key = ?1", crate::store::JOB_COLS);
-    Ok(conn
-        .query_row(&sql, [key], crate::store::map_job)
-        .optional()?)
+    for table in JOB_TABLES {
+        let sql = format!(
+            "SELECT {} FROM {table} WHERE key = ?1",
+            crate::store::JOB_COLS
+        );
+        if let Some(row) = conn
+            .query_row(&sql, [key], crate::store::map_job)
+            .optional()?
+        {
+            return Ok(Some(row));
+        }
+    }
+    Ok(None)
 }
 
 /// The job rows for `keys` read through `conn`, in `keys` order (absent keys
@@ -480,10 +528,13 @@ pub fn jobs_on(conn: &Connection, keys: &[i64]) -> Result<Vec<JobRow>, ReadModel
         std::collections::HashMap::with_capacity(keys.len());
     for chunk in keys.chunks(crate::PUSHDOWN_MAX_IN) {
         let marks = vec!["?"; chunk.len()].join(",");
+        // Hot and cold (#3979); a key lives in exactly one of them.
         let sql = format!(
-            "SELECT {} FROM jobs WHERE key IN ({marks})",
-            crate::store::JOB_COLS
+            "SELECT {cols} FROM jobs WHERE key IN ({marks}) \
+             UNION ALL SELECT {cols} FROM jobs_cold WHERE key IN ({marks})",
+            cols = crate::store::JOB_COLS
         );
+        let chunk: Vec<i64> = chunk.iter().chain(chunk.iter()).copied().collect();
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(
             rusqlite::params_from_iter(chunk.iter()),

@@ -404,3 +404,32 @@ fn cost_guard_catches_the_pre_3978_jobs_state_filter() {
         })
         .unwrap();
 }
+
+/// Every family's declared index exists after each way the store gets a fresh
+/// schema: open, a replay reset and a below-floor reseed (#3933). The indexes
+/// live outside `SCHEMA`, so a rebuild that only recreated `SCHEMA` silently
+/// left every search to scan and sort until the next restart.
+#[test]
+fn every_declared_index_survives_reset_and_reseed() {
+    let missing = |s: &ReadStore| -> Vec<&'static str> {
+        let present: BTreeSet<String> = s
+            .with_read_conn(|c| {
+                let mut st = c.prepare("SELECT name FROM sqlite_master WHERE type = 'index'")?;
+                let rows = st.query_map([], |r| r.get(0))?;
+                Ok(rows.collect::<Result<_, _>>()?)
+            })
+            .unwrap();
+        FAMILIES
+            .iter()
+            .flat_map(|f| f.indexes.iter())
+            .map(|i| i.name)
+            .filter(|n| !present.contains(*n))
+            .collect()
+    };
+    let s = ReadStore::open(None).unwrap();
+    assert_eq!(missing(&s), Vec::<&str>::new(), "after open");
+    s.reset().unwrap();
+    assert_eq!(missing(&s), Vec::<&str>::new(), "after reset");
+    s.reset_for_reseed().unwrap();
+    assert_eq!(missing(&s), Vec::<&str>::new(), "after reseed");
+}

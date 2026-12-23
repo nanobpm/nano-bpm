@@ -558,10 +558,7 @@ mod tests {
 
     fn store() -> ReadStore {
         let s = ReadStore::open(None).unwrap();
-        for k in 1..=40u64 {
-            s.export(&[&raised(k, 100 + k % 3, 1000 + k, 10 * k)])
-                .unwrap();
-        }
+        seed(&s);
         s.export(&[&Event::IncidentResolved {
             incident_key: 7,
             instance_key: 101,
@@ -673,7 +670,55 @@ mod tests {
     /// column, so a sparse match never walks an ordering index (#3884).
     #[test]
     fn every_filter_and_sort_combination_reads_in_index_order() {
+        assert_every_combination_reads_in_index_order(&store());
+    }
+
+    /// Seeds `s` with the same incident history as [`store`].
+    fn seed(s: &ReadStore) {
+        for k in 1..=40u64 {
+            s.export(&[&raised(k, 100 + k % 3, 1000 + k, 10 * k)])
+                .unwrap();
+        }
+    }
+
+    /// Every declared `qx_incidents_*` index exists on `s`.
+    fn assert_indexes_present(s: &ReadStore, when: &str) {
+        let present: Vec<String> = s
+            .with_read_conn(|c| {
+                let mut st = c.prepare(
+                    "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'incidents'",
+                )?;
+                let rows = st.query_map([], |r| r.get(0))?;
+                Ok(rows.collect::<Result<_, _>>()?)
+            })
+            .unwrap();
+        for decl in INDEXES {
+            assert!(
+                present.iter().any(|n| n == decl.name),
+                "{when}: index {} missing; present: {present:?}",
+                decl.name
+            );
+        }
+    }
+
+    /// The query-layer indexes are recreated by a read-model reset (replay
+    /// rebuild) and by a below-floor reseed, so every filter and sort
+    /// combination stays index-backed afterwards (#3933).
+    #[test]
+    fn indexes_survive_reset_and_reseed() {
         let s = store();
+        assert_indexes_present(&s, "open");
+        s.reset().unwrap();
+        assert_indexes_present(&s, "reset");
+        seed(&s);
+        assert_every_combination_reads_in_index_order(&s);
+        s.reset_for_reseed().unwrap();
+        assert_indexes_present(&s, "reseed");
+        seed(&s);
+        assert_every_combination_reads_in_index_order(&s);
+    }
+
+    fn assert_every_combination_reads_in_index_order(s: &ReadStore) {
         let instance = || Predicate::new("processInstanceKey", Op::Eq, vec![Value::Int(101)]);
         let element = || Predicate::new("elementInstanceKey", Op::Eq, vec![Value::Int(1003)]);
         let scopes: Vec<Vec<Predicate>> = vec![

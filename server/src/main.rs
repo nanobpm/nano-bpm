@@ -65,6 +65,7 @@ mod provisioning;
 mod publication_gate;
 #[cfg(test)]
 mod publication_gate_retry_after_tests;
+mod read_model_maintenance;
 #[cfg(test)]
 mod request_field_guard;
 mod resource_deletion_disposition;
@@ -5352,7 +5353,7 @@ impl ReadExporterCfg {
         &self,
         pid: u64,
         shard: Arc<ReadStore>,
-        active_seed: std::collections::BTreeSet<Key>,
+        active_seed: remote_sink::BootSeed,
     ) -> (
         Arc<dyn ProjectionSink>,
         Option<Arc<remote_sink::InflightIndex>>,
@@ -5659,14 +5660,14 @@ fn build_server(
     // so the boot redelivery delta is not applied again (see
     // `boot_inflight_delta`): a remote transport that stalls mid-tail can no
     // longer leave the gauge stale.
-    let mut active_seeds: std::collections::HashMap<u64, std::collections::BTreeSet<Key>> =
+    let mut active_seeds: std::collections::HashMap<u64, remote_sink::BootSeed> =
         std::collections::HashMap::new();
     let mut live_total = 0usize;
     if remote_mode {
         for (pid, tail) in boot_tails.iter() {
             let live = live_by_pid.remove(pid).unwrap_or_default();
             live_total = live_total.saturating_add(live.len());
-            active_seeds.insert(*pid, remote_sink::active_at_watermark(&live, tail));
+            active_seeds.insert(*pid, remote_sink::BootSeed::new(live, tail));
         }
     }
     let gauge_plan = boot_gauge_plan(remote_mode, live_total);
@@ -5738,67 +5739,8 @@ fn build_server(
             server.trace_store.clone(),
         );
     }
-    spawn_correlation_orphan_gc(Arc::downgrade(&server.store));
+    read_model_maintenance::spawn(Arc::downgrade(&server.store));
     server
-}
-
-/// Archived instances examined per shard per GC page (#2291).
-const CORRELATION_GC_BATCH: usize = 512;
-
-/// Pages read per shard per GC pass (#2291 review): a pass stops early once
-/// the shard's sweep wraps, and otherwise keeps pace with archive growth of up
-/// to `CORRELATION_GC_BATCH * CORRELATION_GC_MAX_PAGES` instances per interval.
-const CORRELATION_GC_MAX_PAGES: usize = 64;
-
-/// How often the archived-correlation orphan GC runs (#2291):
-/// `NANOBPMN_CORRELATION_GC_INTERVAL_SECS` (default 300 s; `0` disables it).
-fn correlation_gc_interval() -> Option<std::time::Duration> {
-    let secs = std::env::var("NANOBPMN_CORRELATION_GC_INTERVAL_SECS")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(300);
-    (secs > 0).then(|| std::time::Duration::from_secs(secs))
-}
-
-/// Spawns the bounded archived-correlation orphan GC (#2291): every interval,
-/// up to [`CORRELATION_GC_MAX_PAGES`] pages of at most [`CORRELATION_GC_BATCH`]
-/// archived instances per shard are checked against its owning shard and provably orphaned rows are deleted
-/// ([`ReadModel::gc_orphaned_archived_correlations`]). The thread holds only a
-/// weak reference and exits once the read model is dropped.
-fn spawn_correlation_orphan_gc(store: std::sync::Weak<ReadModel>) {
-    let Some(interval) = correlation_gc_interval() else {
-        tracing::info!("archived-correlation orphan GC: disabled");
-        return;
-    };
-    // #2291: every boot path catches the read model up with the journal
-    // before `build_server`, so the GC floor fixed here covers any pre-upgrade
-    // correlation that catch-up archived.
-    if let Some(s) = store.upgrade() {
-        s.establish_correlation_gc_floors();
-    }
-    let spawned = std::thread::Builder::new()
-        .name("nanobpmn-corr-gc".into())
-        .spawn(move || {
-            let mut cursors = Vec::new();
-            loop {
-                std::thread::sleep(interval);
-                let Some(store) = store.upgrade() else { break };
-                let deleted = store.gc_orphaned_archived_correlations(
-                    &mut cursors,
-                    CORRELATION_GC_BATCH,
-                    CORRELATION_GC_MAX_PAGES,
-                );
-                if deleted > 0 {
-                    tracing::info!(
-                        deleted,
-                        "archived-correlation orphan GC removed orphaned history rows (#2291)"
-                    );
-                }
-            }
-        });
-    if let Err(e) = spawned {
-        tracing::warn!("archived-correlation orphan GC not started: {e}");
-    }
 }
 
 /// Ships partition `pid`'s boot-staged unacknowledged tail (#2634) through its

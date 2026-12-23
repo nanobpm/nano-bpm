@@ -208,6 +208,36 @@ pub struct InflightIndex {
     /// tail completes but the post-tail gauge seed already excludes, so the
     /// reconcile sweep must not see them as candidates.
     booting: std::sync::atomic::AtomicBool,
+    /// The engine's recovered live set, when seeded through [`BootSeed`]
+    /// (#2775). The boot tail can recreate keys a snapshot adopted before the
+    /// crash already dropped (no terminal ever follows); the gauge is seeded
+    /// with the live count and never counted them, so
+    /// [`finish_boot`](Self::finish_boot) moves every Active key outside this
+    /// set to `retired` WITHOUT a gauge decrement, leaving the index equal to
+    /// the gauge seed.
+    boot_live: Mutex<Option<BTreeSet<Key>>>,
+}
+
+/// Boot state for a remote sink's in-flight index (#2634, #2775): the Active
+/// set at the ack watermark plus the engine's recovered live set, derived from
+/// one `(live, tail)` pair so the two can never disagree.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BootSeed {
+    /// Active at the ack watermark (see [`active_at_watermark`]).
+    pub active: BTreeSet<Key>,
+    /// The engine's live set after full replay (the gauge seed).
+    pub live: BTreeSet<Key>,
+}
+
+impl BootSeed {
+    /// Derives the boot seed from the engine's recovered `live` set and the
+    /// unacknowledged `tail` about to be redelivered.
+    pub fn new(live: BTreeSet<Key>, tail: &[Event]) -> Self {
+        Self {
+            active: active_at_watermark(&live, tail),
+            live,
+        }
+    }
 }
 
 impl InflightIndex {
@@ -266,11 +296,39 @@ impl InflightIndex {
             retired: Mutex::new(BTreeSet::new()),
             booting: std::sync::atomic::AtomicBool::new(true),
             unpublished: std::sync::atomic::AtomicBool::new(false),
+            boot_live: Mutex::new(None),
         }
     }
 
+    /// An index seeded from a [`BootSeed`] (#2775): as [`seeded`](Self::seeded),
+    /// and [`finish_boot`](Self::finish_boot) then trims the Active set to the
+    /// recovered live set, so keys the boot tail recreated for instances the
+    /// engine already dropped are never decremented from the gauge.
+    pub fn seeded_for_boot(seed: BootSeed) -> Self {
+        let index = Self::seeded(seed.active);
+        *index.boot_live.lock().unwrap_or_else(|e| e.into_inner()) = Some(seed.live);
+        index
+    }
+
     /// Marks the boot tail as fully redelivered, enabling the reconcile sweep.
+    /// With a [`BootSeed`], every Active key absent from the recovered live
+    /// set is moved to `retired` (no gauge change: the gauge seed never
+    /// counted it; a terminal that still arrives is reported with zero delta).
     pub fn finish_boot(&self) {
+        if let Some(live) = self
+            .boot_live
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            let mut retired = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+            let gone: Vec<Key> = active.difference(&live).copied().collect();
+            for key in gone {
+                active.remove(&key);
+                retired.insert(key);
+            }
+        }
         self.booting
             .store(false, std::sync::atomic::Ordering::Release);
     }
@@ -824,8 +882,8 @@ impl RemoteSink {
     /// Seeds the in-flight index with the instances Active at the ack
     /// watermark (#2634, see [`active_at_watermark`]). Boot only: call before
     /// the first export.
-    pub fn with_active_seed(mut self, seed: BTreeSet<Key>) -> Self {
-        self.index = Arc::new(InflightIndex::seeded(seed));
+    pub fn with_active_seed(mut self, seed: BootSeed) -> Self {
+        self.index = Arc::new(InflightIndex::seeded_for_boot(seed));
         self
     }
 
@@ -1107,8 +1165,8 @@ mod tests {
     ) -> (RemoteSink, usize, ExportOutcome) {
         let live = engine_live(journal);
         let tail = &journal[store.exported_position() - base..];
-        let seed = active_at_watermark(&live, tail);
-        let gauge_base = seed.len();
+        let seed = BootSeed::new(live.clone(), tail);
+        let gauge_base = seed.active.len();
         let sink = RemoteSink::new(0, store.clone(), transport).with_active_seed(seed);
         let mut total = ExportOutcome {
             terminal_keys: Vec::new(),
@@ -1369,8 +1427,12 @@ mod tests {
     #[test]
     fn remote_sink_boot_redelivered_enables_reconcile() {
         let store = Arc::new(ReadStore::open(None).expect("open in-memory store"));
-        let sink = RemoteSink::new(0, store, Arc::new(NullTransport::default()))
-            .with_active_seed([1].into_iter().collect());
+        let sink = RemoteSink::new(0, store, Arc::new(NullTransport::default())).with_active_seed(
+            BootSeed {
+                active: [1].into_iter().collect(),
+                live: [1].into_iter().collect(),
+            },
+        );
         assert!(sink.index_handle().candidates().is_empty());
         sink.boot_redelivered();
         assert_eq!(sink.index_handle().candidates(), vec![1]);
@@ -2208,5 +2270,29 @@ mod tests {
         assert!(is_auth_rejection(reqwest::StatusCode::FORBIDDEN));
         assert!(!is_auth_rejection(reqwest::StatusCode::PAYLOAD_TOO_LARGE));
         assert!(!is_auth_rejection(reqwest::StatusCode::BAD_REQUEST));
+    }
+
+    /// #2775: the boot tail recreates a key a snapshot adopted before the
+    /// crash already dropped (no terminal follows). The gauge is seeded with
+    /// the live count and never counted it, so finishing boot must take it out
+    /// of the Active set without the sweep decrementing the gauge for it.
+    #[test]
+    fn boot_tail_recreating_a_dropped_key_is_not_decremented() {
+        let tail = vec![created(7), created(8)];
+        // Key 7 was dropped by an adopted snapshot: not live.
+        let live: BTreeSet<Key> = [8].into_iter().collect();
+        let index = InflightIndex::seeded_for_boot(BootSeed::new(live.clone(), &tail));
+        let refs: Vec<&Event> = tail.iter().collect();
+        index.apply(&refs);
+        index.outcome_published();
+        index.finish_boot();
+        assert_eq!(index.active_count(), live.len());
+        let candidates = index.candidates();
+        assert_eq!(
+            index.retire_absent(&candidates, &live, &live, true, &|_| true),
+            0,
+            "a dropped key replayed at boot was decremented from the gauge"
+        );
+        assert_eq!(index.active_count(), live.len());
     }
 }
