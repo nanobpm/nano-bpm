@@ -423,12 +423,10 @@ impl ServerImpl {
                     direction: layer::PageDirection::After,
                     limit: 1,
                 };
-                match self.store.select_keys(
-                    &DECISION_INSTANCES,
-                    &spec,
-                    opts,
-                    &mut |_, _, _| Ok(true),
-                ) {
+                match self
+                    .store
+                    .select_keys(&DECISION_INSTANCES, &spec, opts, &mut |_, _, _| Ok(true))
+                {
                     Ok((page, _)) if page.items.is_empty() => return bad_after(),
                     Ok(_) => {}
                     Err(_) => return InstanceLayerRead::Failed,

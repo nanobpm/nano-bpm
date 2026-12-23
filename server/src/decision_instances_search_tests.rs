@@ -14,7 +14,11 @@ use super::*;
 /// (or standalone), failing on every fifth.
 fn evaluated(i: u64) -> Event {
     let n = i % 3 + 1;
-    let instance_key = if i % 4 == 0 { 0 } else { 1_000 + i % 3 };
+    let instance_key = if i.is_multiple_of(4) {
+        0
+    } else {
+        1_000 + i % 3
+    };
     let evaluated_decisions = (0..n)
         .map(|d| EvaluatedDecision {
             decision_id: format!("dec-{}", (i + d) % 4),
@@ -33,11 +37,7 @@ fn evaluated(i: u64) -> Event {
         .collect();
     Event::DecisionEvaluated {
         instance_key,
-        element_instance_key: if instance_key == 0 {
-            0
-        } else {
-            2_000 + i % 5
-        },
+        element_instance_key: if instance_key == 0 { 0 } else { 2_000 + i % 5 },
         element_id: if instance_key == 0 {
             String::new()
         } else {
@@ -50,10 +50,12 @@ fn evaluated(i: u64) -> Event {
         evaluated_at: 1_700_000_000_000 + i % 6,
         // Evaluation keys deliberately not in projection order.
         decision_evaluation_key: 9_000 + (i * 7) % 23,
-        failure: (i % 5 == 0).then(|| nanobpmn_engine_core::dmn::EvaluationFailure {
-            message: format!("boom {}", i % 2),
-            failed_decision_id: format!("dec-{}", i % 4),
-        }),
+        failure: i
+            .is_multiple_of(5)
+            .then(|| nanobpmn_engine_core::dmn::EvaluationFailure {
+                message: format!("boom {}", i % 2),
+                failed_decision_id: format!("dec-{}", i % 4),
+            }),
         decision_requirements_key: 70 + i % 2,
         decision_requirements_id: format!("drg-{}", i % 2),
     }
@@ -96,7 +98,12 @@ async fn search(server: &ServerImpl, body: J) -> (u16, Vec<J>, J) {
 /// Merges the always-true advanced filter that forces the in-memory path.
 fn in_memory(filter: &J) -> J {
     let mut f = filter.clone();
-    f["evaluationDate"] = json!({ "$gte": "1970-01-01T00:00:00Z" });
+    // An exact `evaluationDate` keeps its meaning in the advanced `$eq` form,
+    // which the layer also leaves to the in-memory path; never drop it.
+    f["evaluationDate"] = match filter.get("evaluationDate") {
+        Some(J::String(d)) => json!({ "$eq": d }),
+        _ => json!({ "$gte": "1970-01-01T00:00:00Z" }),
+    };
     f
 }
 
@@ -106,7 +113,14 @@ async fn walk(server: &ServerImpl, filter: J) {
         let mut sql_after: Option<String> = None;
         let mut mem_after: Option<String> = None;
         let mut seen = 0usize;
+        let mut pages = 0usize;
         loop {
+            // Bounded: a cursor that does not advance must fail, never hang.
+            pages += 1;
+            assert!(
+                pages <= 200,
+                "{filter} limit {limit}: paging did not terminate"
+            );
             let page = |after: &Option<String>| match after {
                 None => json!({ "limit": limit }),
                 Some(a) => json!({ "limit": limit, "after": a }),
@@ -134,8 +148,17 @@ async fn walk(server: &ServerImpl, filter: J) {
                 );
                 break;
             }
-            sql_after = ap["endCursor"].as_str().map(str::to_owned);
-            mem_after = bp["endCursor"].as_str().map(str::to_owned);
+            let (sql_next, mem_next) = (
+                ap["endCursor"].as_str().map(str::to_owned),
+                bp["endCursor"].as_str().map(str::to_owned),
+            );
+            assert!(
+                mem_next.is_some(),
+                "{filter}: a non-final page needs a cursor"
+            );
+            assert_ne!(mem_next, mem_after, "{filter}: the cursor must advance");
+            sql_after = sql_next;
+            mem_after = mem_next;
         }
     }
 }
@@ -211,14 +234,27 @@ async fn vanished_cursor_is_rejected_on_every_path() {
 async fn multi_shard_default_search_returns_every_row_once() {
     let a = seeded_store();
     let b = readstore::ReadStore::open(None).expect("store");
-    let events: Vec<Event> = (100..110).map(evaluated).collect();
+    // Evaluation keys are partition-encoded, so unique across shards: shard
+    // 1's must not reuse shard 0's (a shared `(evaluation, idx)` cursor key
+    // would make the unique-key cursor ambiguous and the walk cycle).
+    let mut events: Vec<Event> = (100..110).map(evaluated).collect();
+    for e in &mut events {
+        if let Event::DecisionEvaluated {
+            decision_evaluation_key,
+            ..
+        } = e
+        {
+            *decision_evaluation_key += 100_000;
+        }
+    }
     let refs: Vec<&Event> = events.iter().collect();
     b.export(&refs).expect("export");
     let want = a.decision_instances().len() + b.decision_instances().len();
     let server = server_over(vec![(0, a), (1, std::sync::Arc::new(b))]);
     let mut keys = Vec::new();
     let mut after: Option<String> = None;
-    loop {
+    // Bounded: a cursor that does not advance must fail, never hang.
+    for _ in 0..=want {
         let page = match &after {
             None => json!({ "limit": 7 }),
             Some(c) => json!({ "limit": 7, "after": c }),
@@ -233,7 +269,12 @@ async fn multi_shard_default_search_returns_every_row_once() {
         if items.len() < 7 {
             break;
         }
-        after = p["endCursor"].as_str().map(str::to_owned);
+        let next = p["endCursor"].as_str().map(str::to_owned);
+        assert!(next.is_some(), "a full page must carry an endCursor");
+        assert_ne!(next, after, "the cursor must advance");
+        after = next;
     }
     assert_eq!(keys.len(), want);
+    let unique: std::collections::BTreeSet<String> = keys.iter().map(|k| k.to_string()).collect();
+    assert_eq!(unique.len(), want, "every row exactly once");
 }

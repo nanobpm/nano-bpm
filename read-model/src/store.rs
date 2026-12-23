@@ -28430,7 +28430,9 @@ mod decision_deletion_tests {
             "{plan:?}"
         );
         assert!(
-            !plan.iter().any(|l| l.starts_with("SCAN decision_instances")),
+            !plan
+                .iter()
+                .any(|l| l.starts_with("SCAN decision_instances")),
             "{plan:?}"
         );
     }
@@ -28507,10 +28509,7 @@ mod decision_deletion_tests {
             }
         }
         store.export(&[&evaluated_event(5, 300, 1)]).unwrap();
-        assert_eq!(
-            minted_keys(&store).last(),
-            Some(&("300-1".to_string(), 5))
-        );
+        assert_eq!(minted_keys(&store).last(), Some(&("300-1".to_string(), 5)));
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }
