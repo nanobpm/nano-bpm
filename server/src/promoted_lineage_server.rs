@@ -605,8 +605,13 @@ impl ServerImpl {
             .unwrap_or_else(|e| e.into_inner())
             .get(&p)
             .copied();
+        let already_pinned = self.receiver_adopted_for(p).is_some();
         if let Some(pin) = crate::adopted_lineage_guard::pin_before_publish(
-            observed != 0 || adopted_receiver,
+            crate::adopted_lineage_guard::pin_advances(
+                observed != 0,
+                adopted_receiver,
+                already_pinned,
+            ),
             register,
             me,
             crate::fence::NO_LEADER,

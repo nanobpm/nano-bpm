@@ -48,6 +48,22 @@ pub(crate) fn refuses(
     true
 }
 
+/// Whether an install advances `p`'s pin to the promotion register
+/// (#3704 review): an install that completes the adoption (`token_completes`,
+/// a non-zero adoption token, i.e. the register is durably recorded) always
+/// does. A fresh rebuild of an adopted receiver with a 0 token (its newer
+/// adoption is NOT recorded) pins the register only when nothing is pinned
+/// yet; an existing pin is the last COMPLETED adoption and must be kept, or a
+/// duplicate announcement of the unrecorded register would take the
+/// completed-adoption fast path and acknowledge without persisting it.
+pub(crate) fn pin_advances(
+    token_completes: bool,
+    adopted_receiver: bool,
+    already_pinned: bool,
+) -> bool {
+    token_completes || (adopted_receiver && !already_pinned)
+}
+
 /// The pin an installer sets BEFORE it publishes a receiver that completes
 /// a pending adoption (#3704 review): the promotion `register` `(epoch,
 /// leader)` when the install completes an adoption (`completes`: a non-zero
@@ -90,7 +106,7 @@ pub(crate) fn recovery_rebuild(
 
 #[cfg(test)]
 mod tests {
-    use super::{pin_before_publish, recovery_rebuild, refuses};
+    use super::{pin_advances, pin_before_publish, recovery_rebuild, refuses};
 
     const NL: u64 = u64::MAX;
 
@@ -103,6 +119,18 @@ mod tests {
         assert_eq!(pin_before_publish(true, Some((5, 1)), 1, NL), None);
         assert_eq!(pin_before_publish(true, Some((5, NL)), 1, NL), None);
         assert_eq!(pin_before_publish(true, None, 1, NL), None);
+    }
+
+    #[test]
+    fn unrecorded_adoption_never_replaces_a_completed_pin() {
+        // A completed install always advances the pin.
+        assert!(pin_advances(true, false, true));
+        assert!(pin_advances(true, true, true));
+        // An adopted receiver with nothing pinned pins the register (fencing).
+        assert!(pin_advances(false, true, false));
+        // A completed adoption A stays pinned when newer B is unrecorded.
+        assert!(!pin_advances(false, true, true));
+        assert!(!pin_advances(false, false, false));
     }
 
     /// An adopted receiver is rebuilt fresh even as a quorum voter that owns

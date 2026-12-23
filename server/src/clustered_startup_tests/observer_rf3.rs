@@ -2763,8 +2763,12 @@ async fn returned_voters_restart_as_receivers_and_never_reform_the_old_quorum() 
     nodes[1].peers.heal_node(0).await;
     let me = u64::from(OBSERVER);
     assert!(
-        eventually(|| (0..2).all(|i| (0..3u64)
-            .all(|p| nodes[i].receiver_adopted_for(p) == Some((epochs[p as usize], me)))))
+        eventually(|| (0..2).all(|i| (0..3u64).all(
+            |p| nodes[i].receiver_adopted_for(p) == Some((epochs[p as usize], me))
+                // The pin is published before the old log is discarded, so
+                // wait for the discard too before asserting it below.
+                && !crate::promoted_lineage::member_dir(roots[i].path(), p).exists()
+        )))
         .await,
         "the fence loop makes both returning voters step down on every partition"
     );
@@ -2912,6 +2916,61 @@ async fn shutdown_recovery_never_completes_an_unrecorded_adoption() {
             leader,
         })
     );
+    shutdown_cluster(&nodes, handles).await;
+}
+
+/// #3704 review: once lineage A is adopted, a failed record of a newer
+/// adoption B followed by shutdown recovery must keep A pinned, so a
+/// re-announcement of B persists it before acknowledging. Red before the
+/// fix: the recovery pinned the unrecorded B and the re-announcement took
+/// the completed-adoption fast path, acknowledging B with only A on disk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recovery_keeps_the_completed_pin_over_an_unrecorded_newer_adoption() {
+    let (nodes, _peers, handles) = boot_observer_cluster(ReplicationMode::LeaderDurable).await;
+    let node = &nodes[1];
+    let p = followed_partition(node);
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(node, root.path());
+    let leader = u64::from(OBSERVER);
+    assert!(node.handle_promotion(p, 99, leader).await, "A is adopted");
+    assert_eq!(node.receiver_adopted_for(p), Some((99, leader)));
+
+    // Make the record unwritable: swap the file for a directory.
+    let record = crate::adopted_lineage::record_path(root.path());
+    std::fs::remove_file(&record).expect("remove record");
+    std::fs::create_dir_all(&record).expect("unwritable record");
+    assert!(
+        !node.handle_promotion(p, 100, leader).await,
+        "an unrecorded adoption of B is not acknowledged"
+    );
+    assert!(node.promotion_adoption_pending(p));
+
+    node.raft_registry()
+        .get(p)
+        .expect("hosted")
+        .raft
+        .shutdown()
+        .await
+        .ok();
+    assert!(node.recover_shutdown_partition(p).await);
+    assert_eq!(
+        node.receiver_adopted_for(p),
+        Some((99, leader)),
+        "the recovery keeps the last completed adoption pinned"
+    );
+    assert!(
+        !node.handle_promotion(p, 100, leader).await,
+        "a re-announcement of B must not acknowledge it unrecorded"
+    );
+    assert!(node.promotion_adoption_pending(p));
+
+    std::fs::remove_dir(&record).expect("writable again");
+    assert!(node.handle_promotion(p, 100, leader).await);
+    assert!(!node.promotion_adoption_pending(p));
+    let saved = crate::adopted_lineage::read_record(root.path())
+        .expect("readable")
+        .expect("recorded");
+    assert_eq!(saved.of(p).map(|r| r.epoch), Some(100));
     shutdown_cluster(&nodes, handles).await;
 }
 

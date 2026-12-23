@@ -29116,8 +29116,12 @@ impl ServerImpl {
         _rebuild_guard: tokio::sync::OwnedMutexGuard<()>,
     ) -> bool {
         use crate::raft::RaftPartition;
+        // #3704 review: the fast path is only for a COMPLETED adoption; while
+        // one is still pending its record may be missing, so fall through and
+        // persist it before acknowledging.
         if let Some((epoch, _)) = expected
             && self.receiver_adopted_for(p) == Some((epoch, leader_node))
+            && !self.promotion_adoption_pending(p)
         {
             return true;
         }
