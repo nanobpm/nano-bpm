@@ -505,15 +505,26 @@ impl ServerImpl {
         use apis::decision_instance::SearchDecisionInstancesResponse as Resp;
 
         let filter = body.as_ref().and_then(|q| q.filter.as_ref());
+        // #2704: only instances of decisions the caller may read, inside the
+        // match so totals and pages count only visible rows. The query layer
+        // has no such restriction, so a restricted caller skips it.
+        let visible = self
+            .read_scope(crate::read_authz::ReadFamily::DecisionInstance)
+            .await;
         let sort_requested = body
             .as_ref()
             .and_then(|q| q.sort.as_ref())
             .is_some_and(|s| !s.is_empty());
-        match self.decision_instances_layer_page(
-            filter,
-            sort_requested,
-            body.as_ref().and_then(|q| q.page.as_ref()),
-        ) {
+        let layer = if visible.is_all() {
+            self.decision_instances_layer_page(
+                filter,
+                sort_requested,
+                body.as_ref().and_then(|q| q.page.as_ref()),
+            )
+        } else {
+            InstanceLayerRead::Fallback
+        };
+        match layer {
             InstanceLayerRead::Page(rows, response) => {
                 let items = rows.iter().map(decision_instance_result).collect();
                 return Ok(Resp::Status200_TheDecisionInstanceSearchResult(
@@ -532,6 +543,7 @@ impl ServerImpl {
 
         let mut matched: Vec<&readstore::DecisionInstanceRow> = rows
             .iter()
+            .filter(|row| visible.admits(&row.decision_id))
             .filter(|row| filter.is_none_or(|f| decision_instance_matches(f, row)))
             .collect();
 
@@ -609,14 +621,24 @@ impl ServerImpl {
             .as_ref()
             .and_then(|q| q.sort.as_ref())
             .is_some_and(|s| !s.is_empty());
-        match self.decisions_layer_page(
-            "searchDecisionDefinitions",
-            &DECISION_DEFINITIONS,
-            "decisionDefinitionKey",
-            decision_definition_predicates(filter),
-            sort_requested,
-            body.as_ref().and_then(|q| q.page.as_ref()),
-        ) {
+        // #2704: a caller restricted to some decisions is answered by the
+        // in-memory path with the restriction inside the match.
+        let visible = self
+            .read_scope(crate::read_authz::ReadFamily::DecisionDefinition)
+            .await;
+        let layer = if visible.is_all() {
+            self.decisions_layer_page(
+                "searchDecisionDefinitions",
+                &DECISION_DEFINITIONS,
+                "decisionDefinitionKey",
+                decision_definition_predicates(filter),
+                sort_requested,
+                body.as_ref().and_then(|q| q.page.as_ref()),
+            )
+        } else {
+            LayerRead::Fallback
+        };
+        match layer {
             LayerRead::Page(page) => {
                 // Phase 2: wide rows for the returned page only.
                 // A key replaced by a concurrent redeployment between the
@@ -647,6 +669,7 @@ impl ServerImpl {
 
         let mut matched: Vec<&readstore::DecisionDefinitionRow> = rows
             .iter()
+            .filter(|row| visible.admits(&row.decision_id))
             .filter(|row| match filter {
                 None => true,
                 Some(f) => {

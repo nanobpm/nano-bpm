@@ -1773,7 +1773,7 @@ pub const ADMITTED: &[(&str, &[crate::query::testing::QueryShape])] = &[
 pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[
     (
         "messageSubscriptions",
-        46,
+        43,
         "https://github.com/nanobpm/nano-bpm/issues/3995",
     ),
     (
@@ -1822,7 +1822,7 @@ pub const PAIR_COST_RATCHET: &[(&str, usize, &str)] = &[
     ),
     (
         "messageSubscriptions",
-        8,
+        7,
         "https://github.com/nanobpm/nano-bpm/issues/4182",
     ),
 ];

@@ -21,6 +21,23 @@ pub fn search_incidents<S: ReadSource + ?Sized>(
     search_incident_rows(&rows, body, |_| true)
 }
 
+/// [`search_incidents`] restricted to incidents of the process ids `visible`
+/// admits (#2704: `PROCESS_DEFINITION` `READ_PROCESS_INSTANCE`), inside the
+/// match so totals and pages count only visible incidents.
+pub fn search_incidents_visible<S: ReadSource + ?Sized>(
+    store: &S,
+    body: Option<&models::IncidentSearchQuery>,
+    visible: &nanobpmn_engine_core::identity::read_scope::ReadScope,
+) -> Result<models::IncidentSearchQueryResult, query::InvalidCursor> {
+    let rows = match body.and_then(|q| q.filter.as_ref()) {
+        Some(f) => store.incidents_matching(&crate::pushdown::incident_pushdown(f)),
+        None => store.incidents(),
+    };
+    search_incident_rows(&rows, body, |inc| {
+        visible.admits(&inc.process_definition_id)
+    })
+}
+
 /// Runs the incident search pipeline over `rows`, pre-restricted by `scope`
 /// (e.g. the element-instance subtree of `searchElementInstanceIncidents`).
 pub fn search_incident_rows(

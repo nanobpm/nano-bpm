@@ -35,6 +35,7 @@ pub mod authz;
 pub mod authz_kernel;
 mod permissions;
 mod policy_transition;
+pub mod read_scope;
 pub mod revision;
 mod validate;
 

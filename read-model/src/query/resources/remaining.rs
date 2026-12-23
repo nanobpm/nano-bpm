@@ -80,6 +80,7 @@ pub const USER_TASK_STATE_CANCELED: i64 = 2;
 /// ordering exactly as the in-memory projection
 /// (`nanobpmn_search::user_task::user_task_sort_val`): keys unsigned,
 /// `creationDate` by its (saturated, never negative) epoch milliseconds.
+/// `creationDate` is a sort key only, never a pushed filter (#4230).
 /// `assignee` is nullable; the handler pushes only a non-empty equality, which
 /// a `NULL` never satisfies in SQL or in the matcher.
 pub const USER_TASKS: ResourceDecl = ResourceDecl {
@@ -122,11 +123,16 @@ pub const USER_TASKS: ResourceDecl = ResourceDecl {
             ops: &[Op::Eq],
             sortable: false,
         },
+        // Sort only (#4230): the handler pushes no `creationDate` filter,
+        // and under key order no plan reads only a range of it whatever
+        // the history (a presence floor walks the key-order index past
+        // every row outside the range). A range filter stays with the
+        // in-memory matcher until a plan is flat in history.
         FieldDecl {
             name: "creationDate",
             column: "created_at_ms",
             ty: ColumnType::Integer,
-            ops: RANGE_OPS,
+            ops: &[],
             sortable: true,
         },
     ],
@@ -866,13 +872,7 @@ pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[(
 
 /// This family's entries of the cost-scaling allow-list (#3982); see
 /// [`Family::cost_gaps`](super::Family::cost_gaps).
-pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] =
-    &[crate::query::cost_scaling::CostGap {
-        resource: "user_tasks",
-        shape: "filter creationDate Gt",
-        reason: "under key order the range is filtered off the key-order index walk",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4230",
-    }];
+pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[];
 
 /// This family's entries of the two-field cost ratchet (#3982); see
 /// [`Family::pair_cost_ratchet`](super::Family::pair_cost_ratchet).

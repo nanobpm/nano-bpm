@@ -3,6 +3,7 @@
 //! gateway's process-instance batch operations share with it.
 
 use nanobpmn_engine_core::ProcessInstanceState;
+use nanobpmn_engine_core::identity::read_scope::ReadScope;
 use nanobpmn_read_model as readstore;
 
 use crate::{convert::epoch, models, query, source::ReadSource, types};
@@ -13,12 +14,27 @@ pub fn search_process_instances<S: ReadSource + ?Sized>(
     store: &S,
     body: Option<&models::ProcessInstanceSearchQuery>,
 ) -> Result<models::ProcessInstanceSearchQueryResult, query::InvalidCursor> {
+    search_process_instances_visible(store, body, &ReadScope::All)
+}
+
+/// [`search_process_instances`] restricted to the instances of the process
+/// ids `visible` admits (#2704: `PROCESS_DEFINITION` `READ_PROCESS_INSTANCE`).
+/// The restriction is part of the match, before sorting and paging, so the
+/// total and the pages count only visible instances.
+pub fn search_process_instances_visible<S: ReadSource + ?Sized>(
+    store: &S,
+    body: Option<&models::ProcessInstanceSearchQuery>,
+    visible: &ReadScope,
+) -> Result<models::ProcessInstanceSearchQueryResult, query::InvalidCursor> {
     let filter = body.and_then(|q| q.filter.as_ref());
-    if let Some(result) = unfiltered_store_page(store, body) {
+    if visible.is_all()
+        && let Some(result) = unfiltered_store_page(store, body)
+    {
         return Ok(result);
     }
     let instances = process_instance_candidates(store, filter);
     let mut matched = matched_process_instances(store, &instances, filter);
+    matched.retain(|inst| visible.admits(&inst.process_id));
 
     let sort = query::sort_keys(
         body.and_then(|q| q.sort.as_ref()),
