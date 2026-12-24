@@ -22620,17 +22620,16 @@ impl ServerImpl {
                     nano_falcon_protocol::cluster_join::FEATURE_AUTHZ_CALLER_RETENTION,
                 )
                 .await;
-        if self
-            .engine_enforcement
-            .observe_commands(engine_enforcement::commands_effective(
-                all_enforce,
-                retention,
-            ))
-        {
+        // The fence goes up BEFORE the bypass latches (#3519 review): a
+        // request racing the latch must never reuse a cached link to a peer
+        // that may strip callers while the gateway already skips its check.
+        let commands = engine_enforcement::commands_effective(all_enforce, retention);
+        if commands {
             self.peers
                 .require_feature(nano_falcon_protocol::cluster_join::FEATURE_AUTHZ_CALLER_RETENTION)
                 .await;
         }
+        self.engine_enforcement.observe_commands(commands);
         self.engine_enforcement
             .observe(engine_enforcement::all_enforce(&policies))
     }
