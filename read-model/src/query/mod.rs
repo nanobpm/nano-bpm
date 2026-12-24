@@ -23,6 +23,14 @@ pub mod resources;
 pub mod step_budget;
 pub mod testing;
 
+/// The maximum result window of an offset page (#3984): `page.from` plus
+/// the page's `limit` may not exceed it, as Camunda 8 search enforces. An
+/// offset page is served by reading `from + limit` keys and dropping the
+/// first `from`, so this bounds the deepest offset read; deeper pages use a
+/// cursor (`searchAfter` / `searchBefore`). The single source the REST
+/// gateway's guard and the cost-scaling guard share.
+pub const MAX_RESULT_WINDOW: usize = 10_000;
+
 pub use compiler::{
     CompiledQuery, Cursor, PageDirection, Predicate, QuerySpec, Sort, WhereClauses, compile,
     eval_predicate, like_matches, order_criteria, predicate_clauses, validate, value_cmp,
