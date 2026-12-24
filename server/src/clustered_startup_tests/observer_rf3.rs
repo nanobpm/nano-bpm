@@ -2874,6 +2874,141 @@ async fn returned_voters_restart_as_receivers_and_never_reform_the_old_quorum() 
     }
 }
 
+/// #3705: a returning voter whose engine state runs PAST the observer's
+/// recovery point converges to the promoted observer's state. The voter
+/// commits an instance the isolated observer never sees, every voter is lost,
+/// the observer is promoted and acknowledges a new command on its lineage.
+/// When the voter comes back it must install the promoted lineage's seed
+/// snapshot before it applies any new command (#3689): it ends with the
+/// observer's state, and its stale instance is gone. Red when the
+/// seed-snapshot gate is bypassed: the voter replays the promoted lineage
+/// from its fresh start over its stale state and keeps the stale instance.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_returning_voter_past_the_recovery_point_converges_to_the_promoted_observer() {
+    let p = 0u64;
+    let nodes = start_observer_cluster().await;
+    let observer = &nodes[OBSERVER as usize];
+    assert!(
+        eventually(|| leader_view(&nodes[0], p).is_some()).await,
+        "p{p} elects a leader"
+    );
+    let v = leader_view(&nodes[0], p).expect("p0 leader") as usize;
+    let voter = &nodes[v];
+    deploy_obs(voter).await;
+    assert!(
+        await_observer_learner(voter, p).await,
+        "observer learns p{p}"
+    );
+    create_obs_on(voter, p).await;
+    observer_catches_up(&nodes, voter, p).await;
+    let recovery_point = replica_state_fingerprint(observer, p).await;
+
+    // The voter's state moves past the observer's recovery point, by more
+    // instances than the promoted lineage creates below: keys are allocated
+    // per partition, so the lineage reuses the first stale key, never the
+    // last.
+    isolate_observer(&nodes).await;
+    create_obs_on(voter, p).await;
+    create_obs_on(voter, p).await;
+    let past = replica_state_fingerprint(voter, p).await;
+    let stale: Vec<u64> = past
+        .0
+        .iter()
+        .copied()
+        .filter(|k| !recovery_point.0.contains(k))
+        .collect();
+    assert!(
+        !stale.is_empty(),
+        "the voter holds an instance the observer never saw"
+    );
+
+    kill_every_voter(&nodes).await;
+    let report = observer
+        .promote_observer(1)
+        .await
+        .expect("promotion allowed once every voter is lost");
+    let epoch = report
+        .iter()
+        .find(|r| r.partition == p)
+        .expect("p0 promoted")
+        .epoch;
+    // A new command acknowledged on the promoted lineage.
+    create_obs_on(observer, p).await;
+
+    // The voter returns.
+    observer.peers.heal_node(v as u32).await;
+    voter.peers.heal_node(OBSERVER).await;
+    let me = u64::from(OBSERVER);
+    assert!(
+        eventually(|| voter.receiver_adopted_for(p) == Some((epoch, me))).await,
+        "the returning voter steps down to the promoted lineage"
+    );
+    let topology = observer.engine.topology().clone();
+    let mut admitted = false;
+    for _ in 0..200 {
+        observer
+            .reconcile_failover_learners(p, epoch, &topology)
+            .await;
+        let part = observer.raft_registry().get(p).expect("promoted group");
+        if part
+            .raft
+            .metrics()
+            .borrow()
+            .membership_config
+            .membership()
+            .learner_ids()
+            .any(|l| l == v as u64)
+        {
+            admitted = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(
+        admitted,
+        "the observer admits the returning voter as a learner"
+    );
+    let part = observer.raft_registry().get(p).expect("promoted group");
+    assert!(
+        part.raft.metrics().borrow().purged.is_some(),
+        "the promoted lineage published its seed snapshot before admitting a learner"
+    );
+    let idx = part.raft.metrics().borrow().last_log_index;
+    voter
+        .raft_registry()
+        .get(p)
+        .expect("the voter hosts p0's receiver")
+        .raft
+        .wait(Some(std::time::Duration::from_secs(30)))
+        .applied_index_at_least(idx, "the voter applies the promoted lineage")
+        .await
+        .unwrap_or_else(|e| panic!("voter p{p} up to {idx:?}: {e}"));
+    assert_replica_state_matches(observer, voter, p).await;
+    let promoted = replica_state_fingerprint(observer, p).await;
+    let stale: Vec<u64> = stale
+        .into_iter()
+        .filter(|k| !promoted.0.contains(k))
+        .collect();
+    assert!(
+        !stale.is_empty(),
+        "a stale instance key the promoted lineage never allocated"
+    );
+    let converged = replica_state_fingerprint(voter, p).await;
+    for k in &stale {
+        assert!(
+            !converged.0.contains(k),
+            "the voter's stale instance {k} survived: new commands were applied over its stale state"
+        );
+    }
+    for node in &nodes {
+        for q in 0..3u64 {
+            if let Some(part) = node.raft_registry().get(q) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+}
+
 /// A partition node `node` follows but does not statically own.
 fn followed_partition(node: &ServerImpl) -> u64 {
     let topology = node.engine.topology();
