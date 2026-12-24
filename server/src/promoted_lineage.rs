@@ -79,7 +79,7 @@ impl PromotionMarker {
     }
 }
 
-fn raft_dir(root: &Path) -> PathBuf {
+pub(crate) fn raft_dir(root: &Path) -> PathBuf {
     root.join("raft")
 }
 
@@ -100,7 +100,7 @@ fn staging_path(root: &Path) -> PathBuf {
 /// Fsyncs a directory so a rename or a new entry in it is durable. Reuses
 /// the crate's Windows-safe helper: opening a directory as a file fails on
 /// Windows, where the rename is already durable once it returns.
-fn sync_dir(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
     crate::sync_marker_parent_dir(Some(normalize_dir(dir)))
 }
 
@@ -117,7 +117,7 @@ fn normalize_dir(dir: &Path) -> &Path {
 
 /// Writes `bytes` to `path` atomically: temp file, fsync, rename, fsync of
 /// the parent directory.
-fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let dir = path
         .parent()
         .ok_or_else(|| std::io::Error::other(format!("{} has no parent", path.display())))?;
@@ -133,11 +133,11 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 /// Syncs `dir` when it exists; a never-created directory has nothing to
 /// make durable.
-fn sync_dir_if_present(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn sync_dir_if_present(dir: &Path) -> std::io::Result<()> {
     if dir.is_dir() { sync_dir(dir) } else { Ok(()) }
 }
 
-fn remove_dir_if_present(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn remove_dir_if_present(dir: &Path) -> std::io::Result<()> {
     match std::fs::remove_dir_all(dir) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -145,7 +145,7 @@ fn remove_dir_if_present(dir: &Path) -> std::io::Result<()> {
     }
 }
 
-fn remove_file_if_present(path: &Path) -> std::io::Result<()> {
+pub(crate) fn remove_file_if_present(path: &Path) -> std::io::Result<()> {
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),

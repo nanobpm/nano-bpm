@@ -521,6 +521,16 @@ pub trait RaftTransport: Send + Sync + 'static {
     }
 }
 
+/// The node an inbound RPC names as its leader or candidate (`None` when its
+/// vote names no node). The single source every inbound lineage guard reads.
+pub fn sender_of(req: &RaftRpcRequest) -> Option<NodeId> {
+    match req {
+        RaftRpcRequest::AppendEntries(r) => r.vote.leader_id().voted_for(),
+        RaftRpcRequest::Vote(r) => r.vote.leader_id().voted_for(),
+        RaftRpcRequest::InstallSnapshot(r) => r.vote.leader_id().voted_for(),
+    }
+}
+
 /// Feeds an inbound RPC into a local Raft instance and returns its response. The
 /// receiving half of any transport — the falcon server handler will call
 /// this with the partition's hosted Raft once leader routing mounts the groups.
@@ -532,11 +542,7 @@ pub async fn dispatch(
     raft: &openraft::Raft<RaftConfig>,
     req: RaftRpcRequest,
 ) -> anyhow::Result<RaftRpcResponse> {
-    let sender = match &req {
-        RaftRpcRequest::AppendEntries(r) => r.vote.leader_id().voted_for(),
-        RaftRpcRequest::Vote(r) => r.vote.leader_id().voted_for(),
-        RaftRpcRequest::InstallSnapshot(r) => r.vote.leader_id().voted_for(),
-    };
+    let sender = sender_of(&req);
     // Read the membership from the Raft core itself, not its metrics: right
     // after `initialize()` the metrics may not be published yet, and an
     // empty voter set would let a superseded lineage's RPC through.

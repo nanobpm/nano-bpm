@@ -24385,23 +24385,23 @@ async fn handoff_steps_past_a_lineage_the_requester_already_formed() {
 
 #[test]
 fn handoff_reservation_epoch_steps_past_formed_and_reuses_own_reservation() {
+    use crate::handoff_reservation::handoff_reservation_epoch;
     // Nothing formed, or formed below the offer: take the offer.
-    assert_eq!(crate::handoff_reservation_epoch(2, None, None), 2);
-    assert_eq!(crate::handoff_reservation_epoch(2, Some(1), None), 2);
+    assert_eq!(handoff_reservation_epoch(2, None, None), 2);
+    assert_eq!(handoff_reservation_epoch(2, Some(1), None), 2);
     // Formed at or above the offer (fresh promotion, then restart): step past.
-    assert_eq!(crate::handoff_reservation_epoch(2, Some(2), None), 3);
-    assert_eq!(crate::handoff_reservation_epoch(2, Some(5), Some(4)), 6);
+    assert_eq!(handoff_reservation_epoch(2, Some(2), None), 3);
+    assert_eq!(handoff_reservation_epoch(2, Some(5), Some(4)), 6);
     // An idempotent retry of our own reservation reuses it.
-    assert_eq!(crate::handoff_reservation_epoch(2, Some(3), Some(3)), 3);
-    assert_eq!(
-        crate::handoff_reservation_epoch(2, Some(u64::MAX), None),
-        u64::MAX
-    );
+    assert_eq!(handoff_reservation_epoch(2, Some(3), Some(3)), 3);
+    assert_eq!(handoff_reservation_epoch(2, Some(u64::MAX), None), u64::MAX);
 }
 
 #[test]
 fn handoff_reservation_is_reused_only_by_the_same_unfinished_handoff() {
-    use crate::{HandoffReservation as R, same_handoff_reservation as same};
+    use crate::handoff_reservation::{
+        HandoffReservation as R, handoff_reservation_epoch, same_handoff_reservation as same,
+    };
     let cur = |inc| R {
         offered: 3,
         incumbent_node: inc,
@@ -24440,7 +24440,7 @@ fn handoff_reservation_is_reused_only_by_the_same_unfinished_handoff() {
     assert_eq!(same(None, cur(Some(1))), None);
     // Successive hand-offs from different incumbents: the second steps past.
     let own = same(Some(prior), cur(Some(2)));
-    assert_eq!(crate::handoff_reservation_epoch(3, Some(3), own), 4);
+    assert_eq!(handoff_reservation_epoch(3, Some(3), own), 4);
 }
 
 /// #3479 review: a requester that does not advertise
@@ -29648,6 +29648,17 @@ fn recovery_resuming_a_durable_log_keeps_the_adoption_mark() {
     assert_eq!(recovery_install_adoption_token(false, 42), 0);
     assert_eq!(recovery_install_adoption_token(true, 42), 42);
     assert_eq!(recovery_install_adoption_token(true, 0), 0);
+}
+
+/// #3704 review: a stale announcement that beat boot recovery leaves an
+/// adoption mark; installing the recovered receiver clears it when the
+/// register names the recovered lineage, but never a newer adoption's mark.
+#[test]
+fn recovered_receiver_clears_only_a_mark_its_lineage_satisfies() {
+    assert!(crate::promoted_lineage_server::recovered_receiver_clears_mark(Some((9, 3)), 9, 3));
+    assert!(!crate::promoted_lineage_server::recovered_receiver_clears_mark(Some((10, 2)), 9, 3));
+    assert!(!crate::promoted_lineage_server::recovered_receiver_clears_mark(Some((9, 2)), 9, 3));
+    assert!(!crate::promoted_lineage_server::recovered_receiver_clears_mark(None, 9, 3));
 }
 
 /// #3479 review: a peer's promotion adopted while this owner still LEADS its
