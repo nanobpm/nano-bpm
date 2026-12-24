@@ -17,7 +17,15 @@ use crate::*;
 /// the read pool (at least one), so slow `value` searches always leave
 /// read-pool connections free for other routes.
 fn variable_search_concurrency() -> usize {
-    (nanobpmn_read_model::query::conn::read_pool_size() / 2).max(1)
+    variable_search_concurrency_for(nanobpmn_read_model::query::conn::read_pool_size())
+}
+
+/// [`variable_search_concurrency`] for a read pool of `pool` connections.
+/// The pool is never smaller than
+/// [`MIN_READ_POOL_SIZE`](nanobpmn_read_model::query::conn::MIN_READ_POOL_SIZE)
+/// (two), so at least one reader always stays free for other searches.
+fn variable_search_concurrency_for(pool: usize) -> usize {
+    (pool / 2).max(1)
 }
 
 /// The 400 for a variable search that would read more than `budget` rows.
@@ -1317,15 +1325,17 @@ pub(crate) mod variables_layer {
         Predicate::new("value", Op::IsNotNull, Vec::new())
     }
 
-    /// The `value` filter as SQL predicates: a plain value, or an advanced
-    /// filter with only `$eq` or only a non-empty `$in`, is pushed. Any other
-    /// form pushes nothing; the residual (always added for a `value`
-    /// filter) decides it.
-    fn value_predicates(v: &models::StringFilterProperty) -> Vec<Predicate> {
+    /// The `value` filter as SQL predicates, and whether SQL decides it
+    /// exactly: a plain value, `$eq` alone, or `$in` alone with at most
+    /// [`PUSHDOWN_MAX_IN`](nanobpmn_read_model::PUSHDOWN_MAX_IN) entries
+    /// (an empty list compiles to SQL `0`) is exact and needs no residual.
+    /// Any other form pushes nothing and is left to the residual matcher, so
+    /// an oversized list never exceeds SQLite's bind limit.
+    fn value_predicates(v: &models::StringFilterProperty) -> (Vec<Predicate>, bool) {
         let text = |s: &String| Value::Text(s.clone());
         match v {
             models::StringFilterProperty::String(s) => {
-                vec![Predicate::new("value", Op::Eq, vec![text(s)])]
+                (vec![Predicate::new("value", Op::Eq, vec![text(s)])], true)
             }
             models::StringFilterProperty::AdvancedStringFilter(a) => {
                 let models::AdvancedStringFilter {
@@ -1341,24 +1351,27 @@ pub(crate) mod variables_layer {
                     || dollar_not_in.is_some()
                     || dollar_like.is_some()
                 {
-                    return Vec::new();
+                    return (Vec::new(), false);
                 }
                 match (dollar_eq, dollar_in) {
-                    (Some(e), None) => vec![Predicate::new("value", Op::Eq, vec![text(e)])],
-                    (None, Some(list)) if !list.is_empty() => vec![Predicate::new(
-                        "value",
-                        Op::In,
-                        list.iter().map(text).collect(),
-                    )],
-                    _ => Vec::new(),
+                    (Some(e), None) => (vec![Predicate::new("value", Op::Eq, vec![text(e)])], true),
+                    (None, Some(list)) if list.len() <= nanobpmn_read_model::PUSHDOWN_MAX_IN => (
+                        vec![Predicate::new(
+                            "value",
+                            Op::In,
+                            list.iter().map(text).collect(),
+                        )],
+                        true,
+                    ),
+                    _ => (Vec::new(), false),
                 }
             }
         }
     }
 
     /// The filter as layer predicates, or `None` when some part of it is not
-    /// exactly expressible. A `value` or `isTruncated` filter adds the
-    /// [`residual_marker`]. Destructured without `..`: a new filter field
+    /// exactly expressible. A `value` filter SQL cannot decide exactly, or an
+    /// `isTruncated` filter, adds the [`residual_marker`]. Destructured without `..`: a new filter field
     /// must be classified here.
     pub(crate) fn predicates(f: &models::VariableFilter) -> Option<Vec<Predicate>> {
         let models::VariableFilter {
@@ -1374,10 +1387,13 @@ pub(crate) mod variables_layer {
             return None;
         }
         let mut preds = Vec::new();
+        let mut value_exact = true;
         if let Some(v) = value {
-            preds.extend(value_predicates(v));
+            let (pushed, exact) = value_predicates(v);
+            preds.extend(pushed);
+            value_exact = exact;
         }
-        if value.is_some() || is_truncated.is_some() {
+        if !value_exact || is_truncated.is_some() {
             preds.push(residual_marker());
         }
         match variable_key {
@@ -3161,6 +3177,62 @@ mod variables_layer_tests {
         }
     }
 
+    /// SQL-exact `value` forms (plain, `$eq`, `$in` up to the bind limit,
+    /// including an empty list) need no residual, so they never spend the
+    /// residual budget; an oversized `$in` pushes nothing to SQL (no bind
+    /// overflow) and is decided by the residual (#4342).
+    #[test]
+    fn value_filters_are_residual_only_when_sql_cannot_decide_them() {
+        let pred = |v: Value| {
+            let f: models::VariableFilter = serde_json::from_value(json!({ "value": v })).unwrap();
+            variables_layer::predicates(&f).unwrap()
+        };
+        let marker = variables_layer::residual_marker();
+        let max = nanobpmn_read_model::PUSHDOWN_MAX_IN;
+        let list = |n: usize| (0..n).map(|i| json!(format!("{i}"))).collect::<Vec<_>>();
+        for exact in [
+            json!("1"),
+            json!({ "$eq": "1" }),
+            json!({ "$in": [] }),
+            json!({ "$in": list(max) }),
+        ] {
+            let p = pred(exact.clone());
+            assert!(!p.contains(&marker), "{exact}");
+            assert_eq!(p.len(), 1, "{exact}");
+        }
+        for residual in [json!({ "$in": list(max + 1) }), json!({ "$like": "1*" })] {
+            assert_eq!(pred(residual.clone()), vec![marker.clone()], "{residual}");
+        }
+        // Exact forms run without a residual budget at all: a budget of
+        // one row cannot fail them.
+        let s = store();
+        for v in [
+            json!({ "$in": [] }),
+            json!({ "$in": list(max) }),
+            json!("1"),
+        ] {
+            let q = body(&json!({ "value": v }), &Value::Null, json!({ "limit": 2 }));
+            variables_layer::search_with_budget(
+                &s,
+                true,
+                Some(&q),
+                &nanobpmn_engine_core::identity::read_scope::ReadScope::All,
+                1,
+            )
+            .unwrap_or_else(|e| panic!("{v}: {e:?}"))
+            .unwrap();
+        }
+        // An oversized list is served (by the residual), never a bind error.
+        let q = body(
+            &json!({ "value": { "$in": list(40_000) } }),
+            &Value::Null,
+            json!({ "limit": 2 }),
+        );
+        variables_layer::search(&s, true, Some(&q))
+            .unwrap()
+            .unwrap();
+    }
+
     /// A residual search that would read more candidates than its budget
     /// fails with the budget error (the handler's 400), never a full scan.
     #[test]
@@ -4410,3 +4482,18 @@ mod resources_layer_tests {
 #[cfg(test)]
 #[path = "tests/variables.rs"]
 mod variable_search_tests;
+
+#[cfg(test)]
+mod variable_search_concurrency_tests {
+    use nanobpmn_read_model::query::conn::MIN_READ_POOL_SIZE;
+
+    /// Every configurable pool leaves at least one reader free of variable
+    /// searches, and admits at least one (#4342).
+    #[test]
+    fn variable_searches_always_leave_a_reader_free() {
+        for pool in MIN_READ_POOL_SIZE..=64 {
+            let n = super::variable_search_concurrency_for(pool);
+            assert!(n >= 1 && n < pool, "pool {pool}: {n}");
+        }
+    }
+}

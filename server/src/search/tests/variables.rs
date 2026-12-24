@@ -101,9 +101,11 @@ fn file_backed_server(n: usize) -> (ServerImpl, tempfile::TempDir) {
     (server, dir)
 }
 
+/// A value search with a residual (`isTruncated` is decided in memory), so
+/// it reaches the residual hook; a bare `$in` is decided by SQL alone.
 fn value_query(limit: u64) -> models::VariableSearchQuery {
     serde_json::from_value(json!({
-        "filter": { "value": { "$in": ["\"0042\"", "42"] } },
+        "filter": { "value": { "$in": ["\"0042\"", "42"] }, "isTruncated": false },
         "page": { "limit": limit }
     }))
     .expect("query")
