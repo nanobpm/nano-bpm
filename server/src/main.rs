@@ -79,6 +79,7 @@ mod mcp;
 mod optional_body_guard;
 mod promoted_lineage;
 mod promoted_lineage_server;
+mod promoted_projection;
 #[cfg(feature = "console")]
 mod provisioning;
 mod publication_gate;
@@ -11926,6 +11927,29 @@ impl ServerImpl {
                 },
             });
         }
+        // #3732: a promoted observer's backfill holds no cold-spilled
+        // instance, so a local miss on a partition it projects is answered
+        // from its engine before reporting 404.
+        if result.is_none()
+            && self.projects_promoted_partition(partition_of(key))
+            && let Some(chain) = self.process_instance_from_replica(key).await
+        {
+            if !visible.admits(&chain[0].process_definition_id) {
+                return Ok(forbidden());
+            }
+            return Ok(Resp::Status200_TheProcessInstanceIsSuccessfullyReturned(
+                process_instance_result(
+                    &chain[0],
+                    &readstore::RootResolver::new(|k| {
+                        chain
+                            .iter()
+                            .find(|r| r.key == k)
+                            .cloned()
+                            .or_else(|| self.store.process_instance(k))
+                    }),
+                ),
+            ));
+        }
         match result {
             Some(instance) if !visible.admits(&instance.process_id) => Ok(forbidden()),
             Some(instance) => Ok(Resp::Status200_TheProcessInstanceIsSuccessfullyReturned(
@@ -15650,10 +15674,18 @@ impl ServerImpl {
     /// re-elected (#2130). A follower owner keeps projecting the committed
     /// entries it applies, so its read model stays current; while the owner
     /// is down the forward fails rather than claiming the instance is absent.
+    /// The one exception is a manually promoted observer (#3732), which
+    /// projects every partition it leads into its own shard
+    /// ([`Self::projects_promoted_partition`]).
     /// Callers consult this only AFTER missing their local store, so `None`
     /// yields a genuine 404 from local state. With Raft off this is exactly
     /// `remote_owner_of` either way.
     pub(crate) fn read_route(&self, key: u64) -> Option<u32> {
+        // A manually promoted observer projects the partitions it leads
+        // (#3732): the lost static owners cannot answer for them.
+        if self.projects_promoted_partition(partition_of(key)) {
+            return None;
+        }
         self.remote_owner_of(key)
     }
 
@@ -27310,6 +27342,10 @@ impl ServerImpl {
         // #4280 review: the marker committed; only now retire the adoptions.
         self.retire_adoptions_after_promotion_commit(&promoted_parts)
             .await;
+        // #3732: project every promoted partition locally before it accepts
+        // a write, so recovered and new instances are readable here.
+        let promoted: Vec<u64> = promoted_parts.iter().map(|(p, _, _)| *p).collect();
+        self.project_promoted_partitions(&promoted).await;
         // Phase 2: every partition is promoted. Publish them (unstage), then
         // announce each and re-add the members as learners, then fence
         // returning voters.
