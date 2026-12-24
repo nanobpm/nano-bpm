@@ -1404,12 +1404,8 @@ pub(crate) fn search_resources_in_memory(
         .map(|row| (row.resource_key, row))
         .collect();
     let page = query::paginate(sorted, body.and_then(|q| q.page.as_ref()))?;
-    let items: Vec<models::ResourceResult> =
-        page.items.into_iter().map(resource_result).collect();
-    Ok(models::ResourceSearchQueryResult::new(
-        page.response,
-        items,
-    ))
+    let items: Vec<models::ResourceResult> = page.items.into_iter().map(resource_result).collect();
+    Ok(models::ResourceSearchQueryResult::new(page.response, items))
 }
 
 /// `searchResources` on the read-model query layer (#4139): the same shape
@@ -1563,9 +1559,8 @@ pub(crate) mod resources_layer {
         };
         // Forward keyset paging (and the first positional page); backward or
         // offset paging stays on the in-memory pipeline.
-        let Some((after, limit)) =
-            query::keyset_window::<u64>(body.and_then(|q| q.page.as_ref()))
-                .map_err(LayerError::Cursor)?
+        let Some((after, limit)) = query::keyset_window::<u64>(body.and_then(|q| q.page.as_ref()))
+            .map_err(LayerError::Cursor)?
         else {
             return Ok(None);
         };
@@ -3527,7 +3522,11 @@ mod resources_layer_tests {
                         NAMES[(k % 3) as usize],
                         1 + (k / 4) as i64,
                         (!k.is_multiple_of(5)).then(|| format!("v{}", k % 2)),
-                        if k.is_multiple_of(2) { "<default>" } else { "t1" },
+                        if k.is_multiple_of(2) {
+                            "<default>"
+                        } else {
+                            "t1"
+                        },
                         (k / 3) as i64,
                     ],
                 )?;
@@ -3631,11 +3630,7 @@ mod resources_layer_tests {
     }
 
     fn sorts() -> Vec<Value> {
-        let mut out = vec![
-            Value::Null,
-            json!([]),
-            json!([{ "field": "resourceKey" }]),
-        ];
+        let mut out = vec![Value::Null, json!([]), json!([{ "field": "resourceKey" }])];
         for f in ["resourceId", "resourceName", "version", "tenantId"] {
             out.push(json!([{ "field": f }]));
             out.push(json!([{ "field": f, "order": "DESC" }]));

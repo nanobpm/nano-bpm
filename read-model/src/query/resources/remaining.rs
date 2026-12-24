@@ -313,13 +313,8 @@ pub fn has_shard_local_keys(resource: &ResourceDecl) -> bool {
 }
 
 /// The family's searchable resources.
-pub const RESOURCES: &[ResourceDecl] = &[
-    INCIDENTS,
-    USER_TASKS,
-    VARIABLES,
-    AUDIT_LOGS,
-    RESOURCE_META,
-];
+pub const RESOURCES: &[ResourceDecl] =
+    &[INCIDENTS, USER_TASKS, VARIABLES, AUDIT_LOGS, RESOURCE_META];
 
 /// Indexes the family's fields need; applied idempotently at store open.
 /// `processInstanceKey` equality is served by the schema's
@@ -818,13 +813,23 @@ pub const INDEXES: &[IndexDecl] = &[
     IndexDecl {
         name: "qx_resources_id_version_key",
         table: "resources",
-        columns: &["resource_id", "version", "(resource_key < 0)", "resource_key"],
+        columns: &[
+            "resource_id",
+            "version",
+            "(resource_key < 0)",
+            "resource_key",
+        ],
         where_clause: None,
     },
     IndexDecl {
         name: "qx_resources_id_version_desc_key",
         table: "resources",
-        columns: &["resource_id", "version DESC", "(resource_key < 0)", "resource_key"],
+        columns: &[
+            "resource_id",
+            "version DESC",
+            "(resource_key < 0)",
+            "resource_key",
+        ],
         where_clause: None,
     },
     // The audit-log searches (#4138): unsigned key order and `timestamp`
@@ -1124,11 +1129,10 @@ pub const INDEXES: &[IndexDecl] = &[
 
 /// This family's resources with an explicitly declared admitted filter ×
 /// sort shape list (#3887); see [`Family::admitted`](super::Family::admitted).
-pub const ADMITTED: &[(&str, &[crate::query::testing::QueryShape])] =
-    &[
-        ("incidents", INCIDENTS_ADMITTED_SHAPES),
-        ("resources", RESOURCE_META_ADMITTED_SHAPES),
-    ];
+pub const ADMITTED: &[(&str, &[crate::query::testing::QueryShape])] = &[
+    ("incidents", INCIDENTS_ADMITTED_SHAPES),
+    ("resources", RESOURCE_META_ADMITTED_SHAPES),
+];
 
 /// The filter × sort shapes `searchResources` admits (#4139): every sort
 /// unfiltered (both directions), each sortable column's equality under its
