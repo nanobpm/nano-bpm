@@ -434,3 +434,22 @@ policy only rolls forward.
 4. Set the key (or variable) on every node and restart them. The policy is
    cluster state, so after it commits the setting on other nodes no longer
    matters; keep it set so a restart reports any mismatch.
+
+## Upgrading an enforcing cluster from v0.29.0 (#3519)
+
+On a multi-node cluster that already enforces engine grants, a member still
+running v0.29.0 that leads a partition can skip the engine check for a
+command while another member is restarting or not yet linked: that release
+drops the caller from the replicated batch in that state, so its engine has
+no caller to check. The gateway check on the member that received the
+request still applies. This behaviour is in the released v0.29.0 binary and
+cannot be changed from a newer one. Partitions led by a member on the new
+version keep the caller and check it.
+
+The exposure ends once every node runs the new version. Until then:
+
+- finish the rolling upgrade promptly, one member after another, without
+  leaving members on v0.29.0 longer than needed;
+- keep the gateway file grants (`[security.authorizations]`) no wider than the
+  engine grants until the roll is done, so the gateway check refuses what the
+  engine would refuse.
