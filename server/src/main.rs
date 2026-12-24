@@ -22559,61 +22559,6 @@ impl ServerImpl {
         .ok_or_else(|| "partition 0 did not answer".to_string())
     }
 
-    /// Re-reads whether engine enforcement is in force on every partition
-    /// this node hosts (#4092) and latches it into the status; returns the
-    /// latched value. A partition that does not answer, or that this node is
-    /// configured to host but has not registered yet, counts as not in force.
-    pub(crate) async fn refresh_engine_enforcement_effective(&self) -> bool {
-        if self.engine_enforcement.effective() && self.engine_enforcement.commands_effective() {
-            return true;
-        }
-        let mut policies = Vec::new();
-        // #3519: every partition of the cluster, `None` where this node has no
-        // replica to read; only all `Some(true)` lets the gateway leave
-        // commands to the engine.
-        let mut cluster = Vec::new();
-        // Without Raft, `spawn_raft_bootstrap` builds no follower actors, so
-        // only partitions that already have an actor are expected; with Raft a
-        // hosted replica whose actor has not registered yet is still pending.
-        let hosted = if raft_enabled() {
-            self.engine.topology().hosted_partitions()
-        } else {
-            Default::default()
-        };
-        for p in 0..self.engine.partition_count() as u64 {
-            let Some(handle) = self.engine_handle_for(p) else {
-                // A configured member whose actor `raft_bootstrap` has not
-                // registered yet is unknown, never skipped: skipping it would
-                // latch `effective` before that partition is ready.
-                if let Some(missing) = engine_enforcement::unregistered_policy(hosted.contains(&p))
-                {
-                    policies.push(missing);
-                }
-                cluster.push(None);
-                continue;
-            };
-            let on = tokio::time::timeout(
-                ENGINE_HEALTH_PROBE_BOUND,
-                handle.try_with(|journal| {
-                    journal
-                        .engine()
-                        .state()
-                        .identity
-                        .enforcement
-                        .authorizations_enabled
-                }),
-            )
-            .await
-            .ok()
-            .flatten();
-            policies.push(on);
-            cluster.push(on);
-        }
-        self.latch_engine_commands(&cluster).await;
-        self.engine_enforcement
-            .observe(engine_enforcement::all_enforce(&policies))
-    }
-
     /// Re-checks until enforcement is in force on every hosted partition
     /// (strict mode, #4092: held client writes resume) and then on every
     /// partition of the cluster (#3519: the gateway leaves engine-checked
