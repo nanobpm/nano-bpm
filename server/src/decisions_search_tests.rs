@@ -560,3 +560,30 @@ async fn unmatchable_filter_with_cursor_answers_alike_on_every_path() {
         assert_eq!(layer.0, 400, "{filter} defs_route={defs_route}");
     }
 }
+
+/// #4310: a matching read that exhausts its row budget is a 400 (narrow the
+/// filter), never a storage failure (500); other read errors stay failures.
+#[test]
+fn fallback_rows_classifies_budget_exhaustion_apart_from_failure() {
+    use readstore::query::ReadModelError;
+    let budget: Result<(Vec<u8>, bool), ReadModelError> =
+        Err(ReadModelError::RowBudgetExceeded { budget: 7 });
+    assert!(matches!(
+        super::fallback_rows(budget),
+        super::FallbackRows::BudgetExceeded(7)
+    ));
+    assert!(matches!(
+        super::fallback_rows(Ok((vec![1u8], true))),
+        super::FallbackRows::TooMany
+    ));
+    assert!(matches!(
+        super::fallback_rows(Ok((vec![1u8], false))),
+        super::FallbackRows::Rows(_)
+    ));
+    let other: Result<(Vec<u8>, bool), ReadModelError> =
+        Err(ReadModelError::UnsupportedColumnValue { column: "x" });
+    assert!(matches!(
+        super::fallback_rows(other),
+        super::FallbackRows::Failed
+    ));
+}

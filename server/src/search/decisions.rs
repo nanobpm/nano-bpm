@@ -31,6 +31,10 @@ enum FallbackRows<T> {
     Rows(Vec<T>),
     /// More than [`DECISION_FALLBACK_MAX_ROWS`] rows match (400).
     TooMany,
+    /// The filter's evaluation exhausted the read's row budget before it
+    /// finished, however few rows match (400: a narrower filter, not a
+    /// storage failure).
+    BudgetExceeded(usize),
     /// The read failed (500).
     Failed,
 }
@@ -42,6 +46,9 @@ fn fallback_rows<T>(
     match read {
         Ok((_, true)) => FallbackRows::TooMany,
         Ok((rows, false)) => FallbackRows::Rows(rows),
+        Err(readstore::query::ReadModelError::RowBudgetExceeded { budget }) => {
+            FallbackRows::BudgetExceeded(budget)
+        }
         Err(_) => FallbackRows::Failed,
     }
 }
@@ -57,6 +64,14 @@ fn too_many_rows_detail(what: &str) -> String {
     format!(
         "more than {DECISION_FALLBACK_MAX_ROWS} {what} match; sorting or offset-paging them \
          needs a narrower filter (the default order with cursor paging pages any number)"
+    )
+}
+
+/// The 400 detail when a fallback's filter exhausts the read's row budget.
+fn budget_exceeded_detail(what: &str, budget: usize) -> String {
+    format!(
+        "this {what} search reads more than {budget} rows to evaluate its filter; narrow the \
+         filter"
     )
 }
 
@@ -631,6 +646,12 @@ impl ServerImpl {
                     too_many_rows_detail("decision instances"),
                 )));
             }
+            FallbackRows::BudgetExceeded(budget) => {
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(crate::rejection(
+                    crate::ProblemKind::InvalidArgument,
+                    budget_exceeded_detail("decision instance", budget),
+                )));
+            }
             FallbackRows::Failed => return Err(()),
         };
 
@@ -774,6 +795,12 @@ impl ServerImpl {
                 return Ok(Resp::Status400_TheProvidedDataIsNotValid(crate::rejection(
                     crate::ProblemKind::InvalidArgument,
                     too_many_rows_detail("decision definitions"),
+                )));
+            }
+            FallbackRows::BudgetExceeded(budget) => {
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(crate::rejection(
+                    crate::ProblemKind::InvalidArgument,
+                    budget_exceeded_detail("decision definition", budget),
                 )));
             }
             FallbackRows::Failed => return Err(()),
@@ -921,6 +948,12 @@ impl ServerImpl {
                 return Ok(Resp::Status400_TheProvidedDataIsNotValid(crate::rejection(
                     crate::ProblemKind::InvalidArgument,
                     too_many_rows_detail("decision requirements"),
+                )));
+            }
+            FallbackRows::BudgetExceeded(budget) => {
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(crate::rejection(
+                    crate::ProblemKind::InvalidArgument,
+                    budget_exceeded_detail("decision requirement", budget),
                 )));
             }
             FallbackRows::Failed => return Err(()),
