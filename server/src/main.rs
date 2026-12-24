@@ -66,6 +66,7 @@ mod definition_catalogue;
 mod deploy_leader_probe;
 mod documents;
 mod engine_forbidden;
+mod handoff_reservation;
 use engine_forbidden::{correlate_rejection, engine_problem, forwarded_problem};
 mod error_parity;
 mod falcon;
@@ -2798,10 +2799,12 @@ pub struct ServerImpl {
     handoff_reserved: Arc<std::sync::Mutex<std::collections::HashMap<u64, (u64, u64)>>>,
     /// Requester side (#3479 review): the hand-off epoch this node last
     /// reserved per partition, keyed by the hand-off it belongs to (see
-    /// [`HandoffReservation`]), so a retry of the SAME unfinished hand-off
+    /// [`handoff_reservation::HandoffReservation`]), so a retry of the SAME unfinished hand-off
     /// reuses it instead of stepping past its own reservation. Retired when
     /// the hand-off completes or cleanly fails.
-    handoff_reservation: Arc<std::sync::Mutex<std::collections::HashMap<u64, HandoffReservation>>>,
+    handoff_reservation: Arc<
+        std::sync::Mutex<std::collections::HashMap<u64, handoff_reservation::HandoffReservation>>,
+    >,
     /// Test hook: make the requester's durable hand-off reservation fail.
     #[cfg(test)]
     fail_handoff_reservation: Arc<std::sync::atomic::AtomicBool>,
@@ -27912,48 +27915,6 @@ impl ServerImpl {
         }
     }
 
-    /// Requester side: durably reserve the hand-off promotion epoch, at least
-    /// `offered` but above any lineage this node already formed (#3479 review;
-    /// see [`handoff_reservation_epoch`]), and return it (a test hook can force
-    /// the failure path).
-    fn reserve_handoff_epoch(
-        &self,
-        partition: u64,
-        offered: u64,
-        incumbent_node: Option<u64>,
-    ) -> std::io::Result<u64> {
-        #[cfg(test)]
-        if self
-            .fail_handoff_reservation
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            return Err(std::io::Error::other("injected reservation failure"));
-        }
-        let mut prior = self
-            .handoff_reservation
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let mut formed = self
-            .promotion_formed_epoch
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let marker = self.formed_epoch_marker(partition);
-        let retained =
-            restart_safe_formed_epoch(formed.get(&partition).copied(), marker.as_deref())?;
-        let key = HandoffReservation {
-            offered,
-            incumbent_node,
-            epoch: 0,
-        };
-        let own = same_handoff_reservation(prior.get(&partition).copied(), key);
-        let epoch = handoff_reservation_epoch(offered, retained, own);
-        record_assigned_promotion_epoch(&mut formed, partition, epoch, marker.as_deref())?;
-        // #4280: supersede the adoption only once the reservation is durable.
-        self.supersede_adoption_for_handoff(partition, offered, incumbent_node)?;
-        prior.insert(partition, HandoffReservation { epoch, ..key });
-        Ok(epoch)
-    }
-
     /// Incumbent side: the returning owner `requester_node` confirmed it
     /// durably reserved hand-off epoch `epoch` of `partition` (#3479 review).
     /// Recorded only while a hand-off of `partition` is in flight; the
@@ -45713,54 +45674,6 @@ fn record_assigned_promotion_epoch(
     match marker {
         Some(marker) => persist_promotion_formed_epoch(marker, target),
         None => Ok(()),
-    }
-}
-
-/// The hand-off epoch a requester reserves (#3479 review): the incumbent's
-/// `offered` epoch (`incumbent + 1`), unless the requester's retained
-/// formed-epoch watermark already reaches it. Then the requester formed that
-/// lineage itself (a fresh promotion before a restart), so it steps past it,
-/// except when the watermark is its own earlier reservation for this hand-off
-/// (an idempotent retry reuses it).
-fn handoff_reservation_epoch(offered: u64, retained: Option<u64>, prior: Option<u64>) -> u64 {
-    match retained {
-        Some(w) if w >= offered => {
-            if prior == Some(w) {
-                w
-            } else {
-                w.saturating_add(1)
-            }
-        }
-        _ => offered,
-    }
-}
-
-/// A requester's durable hand-off reservation (#3479 review), tagged with the
-/// hand-off it belongs to: the incumbent's `offered` epoch and node.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct HandoffReservation {
-    offered: u64,
-    incumbent_node: Option<u64>,
-    epoch: u64,
-}
-
-/// The epoch of `prior` if it was reserved for the SAME hand-off as `current`
-/// (same offer from the same incumbent), else `None` (#3479 review). Only an
-/// idempotent retry may reuse a reservation; a different incumbent offering
-/// the same epoch is a different inherited log and must step past it.
-fn same_handoff_reservation(
-    prior: Option<HandoffReservation>,
-    current: HandoffReservation,
-) -> Option<u64> {
-    match prior {
-        Some(p)
-            if p.offered == current.offered
-                && p.incumbent_node.is_some()
-                && p.incumbent_node == current.incumbent_node =>
-        {
-            Some(p.epoch)
-        }
-        _ => None,
     }
 }
 

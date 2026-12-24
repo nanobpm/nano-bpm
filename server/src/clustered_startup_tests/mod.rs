@@ -24385,23 +24385,23 @@ async fn handoff_steps_past_a_lineage_the_requester_already_formed() {
 
 #[test]
 fn handoff_reservation_epoch_steps_past_formed_and_reuses_own_reservation() {
+    use crate::handoff_reservation::handoff_reservation_epoch;
     // Nothing formed, or formed below the offer: take the offer.
-    assert_eq!(crate::handoff_reservation_epoch(2, None, None), 2);
-    assert_eq!(crate::handoff_reservation_epoch(2, Some(1), None), 2);
+    assert_eq!(handoff_reservation_epoch(2, None, None), 2);
+    assert_eq!(handoff_reservation_epoch(2, Some(1), None), 2);
     // Formed at or above the offer (fresh promotion, then restart): step past.
-    assert_eq!(crate::handoff_reservation_epoch(2, Some(2), None), 3);
-    assert_eq!(crate::handoff_reservation_epoch(2, Some(5), Some(4)), 6);
+    assert_eq!(handoff_reservation_epoch(2, Some(2), None), 3);
+    assert_eq!(handoff_reservation_epoch(2, Some(5), Some(4)), 6);
     // An idempotent retry of our own reservation reuses it.
-    assert_eq!(crate::handoff_reservation_epoch(2, Some(3), Some(3)), 3);
-    assert_eq!(
-        crate::handoff_reservation_epoch(2, Some(u64::MAX), None),
-        u64::MAX
-    );
+    assert_eq!(handoff_reservation_epoch(2, Some(3), Some(3)), 3);
+    assert_eq!(handoff_reservation_epoch(2, Some(u64::MAX), None), u64::MAX);
 }
 
 #[test]
 fn handoff_reservation_is_reused_only_by_the_same_unfinished_handoff() {
-    use crate::{HandoffReservation as R, same_handoff_reservation as same};
+    use crate::handoff_reservation::{
+        HandoffReservation as R, handoff_reservation_epoch, same_handoff_reservation as same,
+    };
     let cur = |inc| R {
         offered: 3,
         incumbent_node: inc,
@@ -24440,7 +24440,7 @@ fn handoff_reservation_is_reused_only_by_the_same_unfinished_handoff() {
     assert_eq!(same(None, cur(Some(1))), None);
     // Successive hand-offs from different incumbents: the second steps past.
     let own = same(Some(prior), cur(Some(2)));
-    assert_eq!(crate::handoff_reservation_epoch(3, Some(3), own), 4);
+    assert_eq!(handoff_reservation_epoch(3, Some(3), own), 4);
 }
 
 /// #3479 review: a requester that does not advertise
