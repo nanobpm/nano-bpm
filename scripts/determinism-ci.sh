@@ -8,7 +8,9 @@
 #     both the pre-latch corpus and the post-latch (#2004) corpus;
 #   * build profiles and platforms      — `cell` per matrix entry, then
 #     `compare` over the per-cell digests;
-#   * the previous release              — `prev-release`;
+#   * the previous release              — `prev-release` (re-execution, a
+#     mixed-binary split, and HEAD applying the previous release's events,
+#     ADR 0074 / #4334);
 # and proves the gate can fail:
 #   * `canary` — a seeded HashMap-iteration non-determinism MUST be detected.
 #
@@ -41,13 +43,13 @@ RANDOM_INSTANCES="${DET_RANDOM:-400}"
 
 sha() { if command -v sha256sum >/dev/null; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
 
-# build PROFILE — builds both examples in ENGINE (cwd-independent).
+# build PROFILE — builds the examples in ENGINE (cwd-independent).
 build() {
   # Test seam: DET_TEST_BIN points at stub examples, skipping cargo.
   if [ -n "${DET_TEST_BIN:-}" ]; then BIN="$DET_TEST_BIN"; return 0; fi
   local flag=()
   [ "$1" = release ] && flag=(--release)
-  (cd "$ENGINE" && cargo build --features serde ${flag[@]+"${flag[@]}"} --example determinism_corpus --example determinism_replay)
+  (cd "$ENGINE" && cargo build --features serde ${flag[@]+"${flag[@]}"} --example determinism_corpus --example determinism_replay --example event_replay_check)
   # Same cwd ($ENGINE) and manifest as the build above, so a relative
   # CARGO_TARGET_DIR and config discovery resolve exactly as they did for it.
   local target; target=$(cd "$ENGINE" && cargo_target_dir Cargo.toml cargo) || {
@@ -250,6 +252,31 @@ cmd_prev_release() {
     --allowlist "$ENGINE/examples/determinism/divergence-allowlist.json" "${golden[@]}"
 
   mixed_binary_split "$out" "$prev_bin" "$tag" "${golden[@]}"
+  event_replay "$out" "$prev_bin"
+}
+
+# mixed_split OUT — the corpus index where the previous release hands over
+# (its snapshot prev-snap.json covers entries [0, split)).
+mixed_split() {
+  local total; total=$(grep -c . "$1/compat.jsonl")
+  echo $((total / 2))
+}
+
+# event_replay OUT PREV_BIN — the standby's cross-release property (ADR 0074
+# section 1, #4334). HEAD never re-executes the previous release's commands
+# here: it loads the previous release's snapshot and APPLIES its recorded
+# events (snapshot + tail, and a full replay), then compares with the
+# previous release's live state. A change to what `state::apply` does with an
+# event (its meaning), even with its serde shape unchanged, fails it.
+event_replay() {
+  local out="$1" prev_bin="$2"
+  local split; split=$(mixed_split "$out")
+  # prev.jsonl (the previous release's full run) and prev-snap.json (its
+  # snapshot at the mixed-binary split) are reused; only its final live
+  # snapshot is new.
+  "$prev_bin" "$out/compat.jsonl" --out "$out/prev-final.jsonl" --snapshot-out "$out/prev-final.json"
+  "$BIN/event_replay_check" --records "$out/prev.jsonl" --base "$out/prev-snap.json" \
+    --base-at "$split" --live "$out/prev-final.json"
 }
 
 # mixed_binary_split OUT PREV_BIN TAG GOLDEN_FLAGS... — mixed-binary rollout
@@ -273,7 +300,7 @@ mixed_binary_split() {
   local out="$1" prev_bin="$2" tag="$3"; shift 3
   local allow="$ENGINE/examples/determinism/divergence-allowlist.json"
   local total; total=$(grep -c . "$out/compat.jsonl")
-  local split=$((total / 2))
+  local split; split=$(mixed_split "$out")
   "$prev_bin" "$out/compat.jsonl" --out "$out/mixed-a.jsonl" --state-every "$STATE_EVERY" \
     --stop-after "$split" --snapshot-out "$out/prev-snap.json"
   "$BIN/determinism_replay" "$out/compat.jsonl" --out "$out/mixed-b.jsonl" --state-every "$STATE_EVERY" \
