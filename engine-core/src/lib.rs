@@ -175,7 +175,7 @@ pub use engine::{
     MAX_FANOUT_PER_COMMAND, MAX_JOB_TYPE_LENGTH, MAX_MULTI_INSTANCE_CARDINALITY,
     UNBOUNDED_FANOUT_BYTE_BUDGET,
 };
-pub use engine::{BreakCondition, DebugSession};
+pub use engine::{BreakCondition, DebugSession, Replay};
 pub use engine::{ColdTopology, NoColdTopology};
 #[cfg(feature = "serde")]
 pub use event::decode_event_json;

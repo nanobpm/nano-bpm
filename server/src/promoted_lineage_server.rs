@@ -8,8 +8,8 @@ use std::sync::Arc;
 use crate::deepthi::DeepthiHandle;
 use crate::{
     CompletedObserverPromotion, ObserverPromotion, ObserverPromotionError, ServerImpl,
-    promoted_lineage, promotion_formed_epoch_marker, raft_log_dir_for, refuse_to_start,
-    restart_safe_formed_epoch,
+    adopted_lineage, promoted_lineage, promotion_formed_epoch_marker, raft_log_dir_for,
+    refuse_to_start, restart_safe_formed_epoch,
 };
 
 impl ServerImpl {
@@ -520,5 +520,825 @@ pub(crate) fn fmt_promotion_error(
              an observer; retry the promotion"
         ),
         _ => Ok(()),
+    }
+}
+
+impl ServerImpl {
+    /// Persists this node's step-down to `leader_node`'s lineage of `p` at
+    /// `epoch` (#3704), when [`adopted_lineage::must_persist`] says so.
+    /// `false` when the record could not be written: the step-down must not
+    /// be acknowledged.
+    pub(crate) fn persist_adopted_lineage(&self, p: u64, epoch: u64, leader_node: u64) -> bool {
+        let Some(root) = self.observer_promotion_root() else {
+            return true;
+        };
+        let topology = self.engine.topology();
+        let leader_is_observer = u32::try_from(leader_node).is_ok_and(|n| topology.is_observer(n));
+        if !adopted_lineage::must_persist(
+            leader_is_observer,
+            adopted_lineage::is_recorded(&root, p),
+        ) {
+            return true;
+        }
+        let me = u64::from(topology.node_id);
+        match adopted_lineage::record_adoption(&root, me, p, epoch, leader_node) {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::error!(
+                    "node {me} cannot record its adoption of node {leader_node}'s lineage of \
+                     partition {p} (epoch {epoch}); not acknowledging the step-down: {e}"
+                );
+                false
+            }
+        }
+    }
+
+    /// Whether an installer may complete the adoption pending on `p` (#3704
+    /// review): the register's adoption of another leader's lineage must be
+    /// recorded durably first, exactly as the pinned rebuild does. `false`
+    /// when the record could not be written: the installer then leaves the
+    /// adoption pending, so it stays fenced and a duplicate announcement
+    /// retries the write instead of acknowledging it.
+    pub(crate) fn pending_adoption_persisted(&self, p: u64) -> bool {
+        let me = u64::from(self.engine.topology().node_id);
+        let register = self
+            .promotion_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&p)
+            .copied();
+        match register {
+            Some((epoch, leader)) if leader != me && leader != crate::fence::NO_LEADER => {
+                self.persist_adopted_lineage(p, epoch, leader)
+            }
+            _ => true,
+        }
+    }
+
+    /// The adoption token an installer passes to `install_raft_group` for
+    /// `p` (#3704 review): `observed` only when the pending adoption is
+    /// durably recorded (see [`Self::pending_adoption_persisted`]), else 0,
+    /// which leaves the adoption pending.
+    pub(crate) fn adoption_token_if_persisted(&self, p: u64, observed: u64) -> u64 {
+        adopted_lineage::completion_token(
+            observed,
+            observed == 0 || self.pending_adoption_persisted(p),
+        )
+    }
+
+    /// Pins `p` to the adoption an install with token `observed` completes,
+    /// BEFORE the receiver is published (#3704 review), so the inbound
+    /// sender guard holds from the receiver's first RPC on. Call it after
+    /// [`Self::adoption_token_if_persisted`]: a 0 token pins nothing unless
+    /// `adopted_receiver` (a fresh rebuild of a node that already adopted the
+    /// lineage, which must stay pinned to it).
+    pub(crate) fn pin_adoption_before_publish(
+        &self,
+        p: u64,
+        observed: u64,
+        adopted_receiver: bool,
+    ) {
+        let me = u64::from(self.engine.topology().node_id);
+        let register = self
+            .promotion_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&p)
+            .copied();
+        let already_pinned = self.receiver_adopted_for(p).is_some();
+        if let Some(pin) = crate::adopted_lineage_guard::pin_before_publish(
+            crate::adopted_lineage_guard::pin_advances(
+                observed != 0,
+                adopted_receiver,
+                already_pinned,
+            ),
+            register,
+            me,
+            crate::fence::NO_LEADER,
+        ) {
+            self.receiver_adopted
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(p, pin);
+        }
+    }
+
+    /// Whether this node follows another node's adopted lineage of `p`
+    /// (#3704 review): a completed adoption, or a durable adoption record
+    /// covering `p`. Such a node is a receiver, never a voter of the old group.
+    pub(crate) fn is_adopted_receiver(&self, p: u64) -> bool {
+        if self.receiver_adopted_for(p).is_some() {
+            return true;
+        }
+        let Some(root) = self.observer_promotion_root() else {
+            return false;
+        };
+        matches!(adopted_lineage::read_record(&root), Ok(Some(r)) if r.of(p).is_some())
+    }
+
+    /// Refuses an inbound Raft RPC to `part` (partition `p`) whose leader or
+    /// candidate is outside the adopted lineage `p` follows (#3704 review; see
+    /// [`crate::adopted_lineage_guard`]). The pin is seeded with the promotion
+    /// register at boot, before the receiver is published, so it holds while
+    /// the receiver's membership is still empty.
+    pub(crate) async fn refuse_unadopted_raft_sender(
+        &self,
+        p: u64,
+        part: &crate::raft::RaftPartition,
+        req: &crate::raft_net::RaftRpcRequest,
+    ) -> Result<(), String> {
+        self.release_adoption_pin_once_voter(p, part).await;
+        let pinned = self.receiver_adopted_for(p).is_some();
+        if !pinned {
+            return Ok(());
+        }
+        let sender = crate::raft_net::sender_of(req);
+        let register_leader = self
+            .promotion_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&p)
+            .map(|(_, leader)| *leader);
+        let members: Vec<u64> = part
+            .raft
+            .with_raft_state(|s| {
+                let ms = &s.membership_state;
+                let mut v: Vec<u64> = ms.effective().membership().voter_ids().collect();
+                v.extend(ms.committed().membership().voter_ids());
+                v
+            })
+            .await
+            .map_err(|e| format!("cannot read the membership of partition {p}: {e}"))?;
+        if crate::adopted_lineage_guard::refuses(pinned, register_leader, &members, sender) {
+            return Err(format!(
+                "raft rpc from node {sender:?} refused: partition {p} follows the adopted \
+                 lineage of node {register_leader:?}, and the sender is outside it (#3704)"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Discards the old voting log of `p` once its member retired (#3704),
+    /// when an adoption record covers `p`. Best effort: boot finishes it.
+    pub(crate) fn discard_adopted_voting_log(&self, p: u64) {
+        let Some(root) = self.observer_promotion_root() else {
+            return;
+        };
+        if !matches!(adopted_lineage::read_record(&root), Ok(Some(r)) if r.of(p).is_some()) {
+            return;
+        }
+        if let Err(e) = adopted_lineage::discard_voting_log(&root, p) {
+            tracing::warn!(
+                "cannot discard the superseded voting log of partition {p} ({e}); it is \
+                 discarded at the next boot"
+            );
+        }
+    }
+
+    /// Retires this node's adoption of `p` durably because it is about to
+    /// lead, or be the sole voter of, a new lineage of `p` (a leader-durable
+    /// failover self-promotion or a reclaim hand-off,
+    /// https://github.com/nanobpm/nano-bpm/issues/4280). Call it before the
+    /// new lineage can accept a write. `false` (the record cannot be
+    /// updated) means this node must NOT take leadership. Without a data
+    /// root there is no record. The in-memory pin is cleared by the caller
+    /// once the new lineage is installed ([`Self::clear_adoption_pin`]).
+    ///
+    /// `handoff_from` names the incumbent `(leader, epoch)` of a hand-off: a
+    /// stale one (not the adopted lineage, or older than it) is refused and
+    /// the adoption kept ([`adopted_lineage::supersede_adoption`]).
+    pub(crate) fn supersede_adoption_before_leading(
+        &self,
+        p: u64,
+        handoff_from: Option<(u64, u64)>,
+    ) -> bool {
+        let Some(root) = self.observer_promotion_root() else {
+            return true;
+        };
+        let me = u64::from(self.engine.topology().node_id);
+        match adopted_lineage::supersede_adoption(&root, me, p, handoff_from) {
+            Ok(retired) => {
+                if retired {
+                    tracing::info!(
+                        "partition {p}: node {me} leads a new lineage; its adoption record is \
+                         superseded (#4280)"
+                    );
+                }
+                true
+            }
+            Err(e) => {
+                tracing::error!(
+                    "partition {p}: cannot supersede the adoption record ({e}); refusing to \
+                     take leadership (#4280)"
+                );
+                false
+            }
+        }
+    }
+
+    /// Requester side of a hand-off reservation (#4280): the vote moves on
+    /// its confirmation. Called only AFTER the reservation is durable (a
+    /// reservation failure keeps the record and the pin) and only for the
+    /// incumbent whose lineage was adopted at an epoch below `offered` (a
+    /// delayed ack from an earlier incumbent is refused). The caller holds
+    /// the rebuild lock of `p`, which serializes this with a newer adoption.
+    ///
+    /// The adoption is NOT removed here (#4280 review): it is durably marked
+    /// hand-off-reserved, so a crash before the vote transfer restarts this
+    /// node as a pinned receiver of the adopted lineage, and the pin stays.
+    /// Both are retired once the transfer establishes this node's voting role
+    /// ([`Self::release_adoption_pin_locked`]).
+    pub(crate) fn supersede_adoption_for_handoff(
+        &self,
+        p: u64,
+        offered: u64,
+        incumbent_node: Option<u64>,
+    ) -> std::io::Result<()> {
+        let Some(root) = self.observer_promotion_root() else {
+            return Ok(());
+        };
+        let me = u64::from(self.engine.topology().node_id);
+        let from = (
+            incumbent_node.unwrap_or(u64::MAX),
+            offered.saturating_sub(1),
+        );
+        adopted_lineage::reserve_adoption_for_handoff(&root, me, p, from)
+            .map(|reserved| {
+                // #4280 review: hold proposals BEFORE the vote moves, so an
+                // automatic election cannot accept a write while the record
+                // still names this node a receiver; released only after the
+                // durable retirement ([`Self::release_adoption_pin_locked`]).
+                if reserved && let Some(part) = self.raft.get(p) {
+                    part.hold_proposals();
+                }
+            })
+            .inspect_err(|e| {
+                tracing::error!(
+                    "partition {p}: cannot fence the adoption for the hand-off ({e}); refusing \
+                     it (#4280)"
+                );
+            })
+    }
+
+    /// Leader-durable sole-voter election (#4280 review): `observed` is the
+    /// live core of `p` whose committed membership named this node the sole
+    /// voter. Under the rebuild lock of `p` (so a concurrent adoption cannot
+    /// install a newer receiver in between) it revalidates that `observed`
+    /// is still the installed core and still the sole voter, supersedes the
+    /// adoption durably, clears the pin and triggers the election.
+    ///
+    /// `Some(true)`: elected. `Some(false)`: the core changed meanwhile, so
+    /// nothing was retired; the next tick re-evaluates. `None`: the adoption
+    /// could not be superseded; the caller falls through (and never leads).
+    pub(crate) async fn elect_sole_voter_core(
+        &self,
+        p: u64,
+        observed: &Arc<crate::raft::RaftPartition>,
+    ) -> Option<bool> {
+        let me = u64::from(self.engine.topology().node_id);
+        let _rebuild_guard = self.partition_rebuild_lock(p).lock_owned().await;
+        let installed = self.raft.get(p);
+        if !sole_voter_core_unchanged(installed.as_ref(), observed, me) {
+            return Some(false);
+        }
+        if !self.supersede_adoption_before_leading(p, None) {
+            return None;
+        }
+        self.clear_adoption_pin(p);
+        observed.release_proposals();
+        if let Err(e) = observed.raft.trigger().elect().await {
+            tracing::warn!(
+                partition = p,
+                "leader-durable: could not trigger election: {e}"
+            );
+        }
+        Some(true)
+    }
+
+    /// Inbound-RPC entry of [`Self::release_adoption_pin_locked`]: takes the
+    /// rebuild lock of `p` WITHOUT waiting (a busy lock keeps the pin; the
+    /// next RPC re-evaluates) and acts only while `part` is still the
+    /// installed core of `p`, so a concurrent adoption that replaced it
+    /// never has its fresh pin cleared from a stale read (#4280 review).
+    pub(crate) async fn release_adoption_pin_once_voter(
+        &self,
+        p: u64,
+        part: &crate::raft::RaftPartition,
+    ) {
+        if self.receiver_adopted_for(p).is_none() {
+            return;
+        }
+        let Ok(_rebuild_guard) = self.partition_rebuild_lock(p).try_lock_owned() else {
+            return;
+        };
+        if !self
+            .raft
+            .get(p)
+            .is_some_and(|cur| std::ptr::eq(Arc::as_ptr(&cur), part))
+        {
+            return;
+        }
+        self.release_adoption_pin_locked(p, part).await;
+    }
+
+    /// Whether a replacement receiver of `p` must hold proposals (#4280
+    /// review): the record holds a hand-off reservation for `p`, or cannot
+    /// be read (fail closed). Released only by the durable retirement
+    /// ([`Self::release_adoption_pin_locked`]).
+    pub(crate) fn replacement_must_hold_proposals(&self, p: u64) -> bool {
+        let Some(root) = self.observer_promotion_root() else {
+            return false;
+        };
+        match adopted_lineage::read_record(&root) {
+            Ok(None) => false,
+            Ok(Some(r)) => r.of(p).is_some_and(|e| e.handoff_reserved),
+            Err(_) => true,
+        }
+    }
+
+    /// The single proposal-hold gate for every published replacement
+    /// receiver (#4246 review): each receiver publisher (boot recovery's
+    /// `install_recovered_receiver`, and `publish_rebuilt_receiver` /
+    /// `publish_recovered_group`, the only callers of `install_raft_group`)
+    /// calls this before publishing, so no path can publish a receiver that
+    /// may acknowledge writes while a reserved adoption is still recorded.
+    pub(crate) fn hold_proposals_if_reserved(&self, p: u64, part: &crate::raft::RaftPartition) {
+        if self.replacement_must_hold_proposals(p) {
+            part.hold_proposals();
+        }
+    }
+
+    /// Requester side of a completed hand-off (#4280 review): the transfer
+    /// established this node's voting role, so retire a reserved adoption
+    /// durably and clear its pin NOW (no later inbound RPC is guaranteed).
+    /// A voting role not committed locally yet keeps the pin; the next
+    /// inbound RPC or the shutdown recovery releases it. `false`: the
+    /// record could not be updated, so this node must not campaign.
+    pub(crate) async fn release_adoption_after_handoff(&self, p: u64) -> bool {
+        let Some(part) = self.raft.get(p) else {
+            return true;
+        };
+        let _rebuild_guard = self.partition_rebuild_lock(p).lock_owned().await;
+        let still_installed = self.raft.get(p).is_some_and(|cur| Arc::ptr_eq(&cur, &part));
+        if still_installed && !self.release_adoption_pin_locked(p, &part).await {
+            // #4280 review: OpenRaft would still elect the sole voter on its
+            // own. Keep proposals held and shut the core down: the shutdown
+            // supervisor retries the retirement independently of inbound
+            // RPCs and leaves the partition down while it fails.
+            part.hold_proposals();
+            if let Err(e) = part.raft.shutdown().await {
+                tracing::warn!(partition = p, "hand-off: core shutdown failed: {e}");
+            }
+            tracing::error!(
+                partition = p,
+                "hand-off: the adoption fence of this partition remains; not campaigning, core \
+                 shut down for the recovery supervisor to retry (#4280)"
+            );
+            return false;
+        }
+        true
+    }
+
+    /// Shutdown recovery of `p`, under its rebuild lock (#4280 review): a
+    /// hand-off that established this node's voting role retires its
+    /// reserved adoption before the core is classified, so a shutdown never
+    /// rebuilds the new sole voter as an empty adopted receiver.
+    ///
+    /// `false`: the record could not be updated; the caller leaves `p` down
+    /// (no rebuild, no discard) and the supervisor retries.
+    pub(crate) async fn reconcile_adoption_pin_before_recovery(&self, p: u64) -> bool {
+        match self.raft.get(p) {
+            Some(old) => self.release_adoption_pin_locked(p, &old).await,
+            None => true,
+        }
+    }
+
+    /// Releases the adopted-lineage pin of `p` once the receiver `part`'s
+    /// membership names this node a voter (#4280 review): the incumbent's
+    /// vote transfer established this node's own voting role, so the generic
+    /// lineage guard takes over. A reserved hand-off entry is retired
+    /// durably FIRST; a standing adoption or an unreadable record keeps the
+    /// pin ([`crate::adopted_lineage_guard::pin_release`]). The caller holds
+    /// the rebuild lock of `p` and `part` is its installed (or just shut
+    /// down) core. Returns `false` only when a reserved entry could not be
+    /// retired durably: this node must then not take leadership of `p`.
+    pub(crate) async fn release_adoption_pin_locked(
+        &self,
+        p: u64,
+        part: &crate::raft::RaftPartition,
+    ) -> bool {
+        use crate::adopted_lineage_guard::{PinRelease, RecordState, pin_release};
+        if self.receiver_adopted_for(p).is_none() {
+            return true;
+        }
+        let me = u64::from(self.engine.topology().node_id);
+        let root = self.observer_promotion_root();
+        let record = match root.as_deref().map(adopted_lineage::read_record) {
+            None | Some(Ok(None)) => RecordState::Absent,
+            Some(Ok(Some(r))) => match r.of(p) {
+                None => RecordState::Absent,
+                Some(e) if e.handoff_reserved => RecordState::HandoffReserved,
+                Some(_) => RecordState::Adopted,
+            },
+            Some(Err(_)) => RecordState::Unreadable,
+        };
+        // #4280 review: a shut-down core whose membership is not provably
+        // committed gives no evidence; a reserved hand-off then stays fenced
+        // and the partition stays down rather than retire on an uncommitted
+        // joint configuration or rebuild a possible voter as a receiver.
+        let Some(voter) = voting_role_evidence(part, me).await else {
+            if record == RecordState::HandoffReserved {
+                tracing::error!(
+                    "partition {p}: the committed membership of the shut-down core is unknown; \
+                     keeping the hand-off fence and refusing to recover (#4280)"
+                );
+                return false;
+            }
+            return true;
+        };
+        match pin_release(record, voter, self.observer_lineage_staged(p)) {
+            PinRelease::Keep => true,
+            PinRelease::Refuse => {
+                tracing::error!(
+                    "partition {p}: the adoption record is unreadable; keeping the fence and \
+                     refusing to lead (#4280)"
+                );
+                false
+            }
+            PinRelease::RetireThenRelease => {
+                if !self.supersede_adoption_before_leading(p, None) {
+                    return false;
+                }
+                self.clear_adoption_pin(p);
+                // The proposals held since the hand-off reservation may flow
+                // now that no record can restore the receiver role.
+                part.release_proposals();
+                true
+            }
+        }
+    }
+
+    /// After a staged observer promotion COMMITTED its marker (#4280
+    /// review): retires every adoption entry the marker supersedes and clears
+    /// those pins. Never before the commit, so a failed or crashed staging
+    /// keeps the previous adoption (record and pin) intact. A failure to
+    /// rewrite the record is safe: boot drops entries the committed marker
+    /// supersedes ([`adopted_lineage::reconcile_with_promotion`]) without
+    /// discarding the promoted lineage's log.
+    pub(crate) async fn retire_adoptions_after_promotion_commit(
+        &self,
+        committed: &[(u64, u64, Arc<crate::raft::RaftPartition>)],
+    ) {
+        let me = u64::from(self.engine.topology().node_id);
+        if let Some(root) = self.observer_promotion_root()
+            && let Err(e) = adopted_lineage::retire_superseded_by_marker(&root, me)
+        {
+            tracing::warn!(
+                "observer promotion: cannot retire the superseded adoption record ({e}); \
+                 boot retires it (#4280)"
+            );
+        }
+        // Under each partition's rebuild lock, clear only a pin the committed
+        // `(epoch, me)` supersedes: a newer adoption installed meanwhile keeps
+        // its sender fence (#4280 review).
+        for &(p, epoch, _) in committed {
+            let _rebuild_guard = self.partition_rebuild_lock(p).lock_owned().await;
+            let pin = self.receiver_adopted_for(p);
+            if pin.is_some_and(|(e, l)| promotion_supersedes_pin(e, l, epoch, me)) {
+                self.clear_adoption_pin(p);
+            }
+        }
+    }
+
+    /// Clears the adopted-lineage pin of `p` (#4280): this node now leads,
+    /// or is the sole voter of, a lineage of its own.
+    pub(crate) fn clear_adoption_pin(&self, p: u64) {
+        self.receiver_adopted
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&p);
+    }
+
+    /// The receiver lineages this node recorded before a restart (#3704).
+    /// Seeds the promotion register and the completed-adoption record of
+    /// each, so the node follows the recorded leader and never forms or
+    /// resumes the old group. Refuses to start on an unreadable or foreign
+    /// record. Empty without a data root.
+    pub(crate) fn recover_adopted_lineages_at_boot(
+        &self,
+        topology: &crate::cluster::Topology,
+    ) -> std::collections::HashMap<u64, adopted_lineage::AdoptedPartition> {
+        let Some(root) = self.observer_promotion_root() else {
+            return std::collections::HashMap::new();
+        };
+        let me = u64::from(topology.node_id);
+        let record = match adopted_lineage::recover_at_boot(&root, me, topology.num_partitions) {
+            Ok(Some(record)) => record,
+            Ok(None) => return std::collections::HashMap::new(),
+            Err(e) => refuse_to_start(&e),
+        };
+        let mut map = self
+            .promotion_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut adopted = self
+            .receiver_adopted
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut out = std::collections::HashMap::new();
+        for e in &record.partitions {
+            let (cur_epoch, cur_leader) = map
+                .get(&e.partition)
+                .copied()
+                .unwrap_or((0, crate::fence::NO_LEADER));
+            if crate::fence::wins(cur_epoch, cur_leader, e.epoch, e.leader) {
+                map.insert(e.partition, (e.epoch, e.leader));
+            }
+            adopted.insert(e.partition, (e.epoch, e.leader));
+            out.insert(e.partition, *e);
+        }
+        out
+    }
+
+    /// Hosts partition `p` at boot as a fresh receiver of the lineage this
+    /// node recorded adopting (#3704), never on its old voting log. Skips a
+    /// partition already hosted.
+    pub(crate) async fn host_adopted_receiver(
+        &self,
+        p: u64,
+        adopted: adopted_lineage::AdoptedPartition,
+        engine: DeepthiHandle,
+        transport: Arc<dyn crate::raft_net::RaftTransport>,
+        evict_terminal: bool,
+    ) {
+        let me = u64::from(self.engine.topology().node_id);
+        let _rebuild_guard = self.partition_rebuild_lock(p).lock_owned().await;
+        if self.raft_registry().get(p).is_some() {
+            return;
+        }
+        match crate::raft::RaftPartition::bootstrap_receiver_healing(
+            me,
+            p,
+            engine,
+            transport,
+            evict_terminal,
+        )
+        .await
+        {
+            Ok(part) => {
+                // #4280 review: a reserved hand-off may complete on this
+                // replacement; it accepts no proposal until the durable
+                // retirement ([`Self::release_adoption_pin_locked`]).
+                self.install_recovered_receiver(p, Arc::new(part), adopted.epoch, adopted.leader);
+                tracing::warn!(
+                    "node {me} hosts partition {p} as a receiver of node {}'s lineage (epoch \
+                     {}) it adopted before the restart; it does not resume its old voting \
+                     log (#3704)",
+                    adopted.leader,
+                    adopted.epoch
+                );
+            }
+            Err(e) => refuse_to_start(&format!(
+                "partition {p}: cannot host the adopted receiver lineage: {e}"
+            )),
+        }
+    }
+
+    /// Registers the fresh receiver boot recovery built for `p`'s adopted
+    /// lineage `(epoch, leader)` (#3704 review). A stale announcement that beat
+    /// recovery may have left an adoption mark; when the register still names
+    /// exactly the recovered lineage, no newer adoption is pending, so the mark
+    /// is cleared atomically with the install. A newer adoption (the register
+    /// moved past the record) keeps its mark until its own rebuild installs.
+    fn install_recovered_receiver(
+        &self,
+        p: u64,
+        part: Arc<crate::raft::RaftPartition>,
+        epoch: u64,
+        leader: u64,
+    ) {
+        self.hold_proposals_if_reserved(p, &part);
+        let map = self
+            .promotion_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.raft.insert(part);
+        if recovered_receiver_clears_mark(map.get(&p).copied(), epoch, leader) {
+            self.promotion_adoption_pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&p);
+        }
+    }
+}
+
+/// Pure decision (#3704 review): whether installing the fresh receiver boot
+/// recovery built for the recorded adoption `(epoch, leader)` clears `p`'s
+/// adoption mark, given the promotion `register` read under its lock. Only
+/// when the register names exactly the recovered lineage: a stale mark is then
+/// satisfied by this receiver, while a newer (unpersisted) adoption has moved
+/// the register and keeps its mark.
+pub(crate) fn recovered_receiver_clears_mark(
+    register: Option<(u64, u64)>,
+    epoch: u64,
+    leader: u64,
+) -> bool {
+    register == Some((epoch, leader))
+}
+
+/// Whether the committed `(epoch, me)` of this node's own promotion
+/// supersedes the adopted-lineage pin `(pin_epoch, pin_leader)` (#4280
+/// review): equal, or the promotion wins the fence. Pure.
+pub(crate) fn promotion_supersedes_pin(
+    pin_epoch: u64,
+    pin_leader: u64,
+    epoch: u64,
+    me: u64,
+) -> bool {
+    (pin_epoch, pin_leader) == (epoch, me) || crate::fence::wins(pin_epoch, pin_leader, epoch, me)
+}
+
+/// Whether `me` holds a voting role in `part`'s committed membership; a
+/// shut-down core answers from its last published membership only when
+/// that membership is provably committed, else `false`
+/// ([`voting_role_evidence`]).
+pub(crate) async fn holds_voting_role(part: &crate::raft::RaftPartition, me: u64) -> bool {
+    voting_role_evidence(part, me).await.unwrap_or(false)
+}
+
+/// This node's voting role in `part`'s COMMITTED membership (#4280 review).
+/// A live core answers from its committed membership state. A shut-down
+/// core only publishes its EFFECTIVE membership, which may be an appended
+/// but uncommitted joint configuration: it answers only when that
+/// membership's log index is at or below the last applied index (applied
+/// implies committed), and `None` (unknown) otherwise.
+pub(crate) async fn voting_role_evidence(
+    part: &crate::raft::RaftPartition,
+    me: u64,
+) -> Option<bool> {
+    match part
+        .raft
+        .with_raft_state(move |s| {
+            s.membership_state
+                .committed()
+                .membership()
+                .voter_ids()
+                .any(|v| v == me)
+        })
+        .await
+    {
+        Ok(v) => Some(v),
+        Err(_) => {
+            let metrics = part.raft.metrics();
+            let m = metrics.borrow();
+            let committed = membership_provably_committed(
+                m.membership_config.log_id().as_ref().map(|l| l.index),
+                m.last_applied.as_ref().map(|l| l.index),
+            );
+            committed.then(|| {
+                m.membership_config
+                    .membership()
+                    .voter_ids()
+                    .any(|v| v == me)
+            })
+        }
+    }
+}
+
+/// Whether a membership logged at `membership_index` is provably committed
+/// given the `last_applied` index (#4280 review): only an applied entry is
+/// known committed; the never-logged initial membership is empty. Pure.
+pub(crate) fn membership_provably_committed(
+    membership_index: Option<u64>,
+    last_applied: Option<u64>,
+) -> bool {
+    match (membership_index, last_applied) {
+        // The initial membership (never logged) is empty and trivially
+        // committed: it names no voter.
+        (None, _) => true,
+        (Some(m), Some(a)) => m <= a,
+        (Some(_), None) => false,
+    }
+}
+
+/// Whether `part` is a live core whose committed membership names `me` the
+/// sole voter (the leader-durable sole-voter election, #4280).
+pub(crate) fn is_live_sole_voter(part: &crate::raft::RaftPartition, me: u64) -> bool {
+    if part.is_shutdown() {
+        return false;
+    }
+    let metrics = part.raft.metrics();
+    let m = metrics.borrow();
+    let voters: Vec<u64> = m.membership_config.membership().voter_ids().collect();
+    voters == [me]
+}
+
+/// Whether the core `installed` for a partition is still the `observed`
+/// live sole-voter core (#4280 review): a concurrent adoption replaces it.
+pub(crate) fn sole_voter_core_unchanged(
+    installed: Option<&Arc<crate::raft::RaftPartition>>,
+    observed: &Arc<crate::raft::RaftPartition>,
+    me: u64,
+) -> bool {
+    installed.is_some_and(|cur| Arc::ptr_eq(cur, observed)) && is_live_sole_voter(observed, me)
+}
+
+impl ServerImpl {
+    /// Recovery gate for an adopted lineage (#3704, #4280), kept out of
+    /// `main.rs`: `None` leaves `p` down untouched; otherwise returns
+    /// `(adopted_receiver, disposable)` for the rebuild decision.
+    pub(crate) async fn adopted_recovery_gate(&self, p: u64, me: u64) -> Option<(bool, bool)> {
+        let topology = self.engine.topology().clone();
+        // #3704 review: a node that adopted another lineage is a receiver of
+        // it in every mode, never a voter resuming the old membership.
+        // #4280 review: a retirement that fails leaves `p` down untouched.
+        if !self.reconcile_adoption_pin_before_recovery(p).await {
+            return None;
+        }
+        let adopted_receiver = self.is_adopted_receiver(p);
+        let disposable = crate::follower_is_disposable_learner(
+            self.replication_mode == crate::ReplicationMode::LeaderDurable,
+            topology.is_local_observer(),
+        );
+        let (voter, volatile) = match self.raft.get(p) {
+            Some(old) => (
+                crate::promoted_lineage_server::holds_voting_role(&old, me).await,
+                !old.has_durable_log(),
+            ),
+            None => (false, false),
+        };
+        if crate::adopted_lineage_guard::volatile_voter_refuses_recovery(
+            adopted_receiver,
+            disposable,
+            volatile,
+            voter,
+        ) {
+            tracing::error!(
+                partition = p,
+                "raft partition core is SHUTDOWN on this node's voting role, whose lineage is \
+                 on a volatile log: rebuilding it as an empty receiver would drop the group's \
+                 voter and resuming the durable member directory would resume an empty or \
+                 older lineage — NOT auto-recovering (restart the node) (#4280)"
+            );
+            return None;
+        }
+        Some((adopted_receiver, disposable))
+    }
+}
+
+impl ServerImpl {
+    /// Publishes a receiver rebuilt by `rebuild_as_receiver_locked` (#3704
+    /// review). An unpinned rebuild completes a pending adoption only once it
+    /// is recorded (a pinned one persisted it before). The adopted lineage is
+    /// pinned BEFORE the empty receiver is published, so the old lineage can
+    /// never populate it; a pinned rebuild then discards the retired member's
+    /// voting log (boot finishes a discard that fails here).
+    pub(crate) fn publish_rebuilt_receiver(
+        &self,
+        p: u64,
+        part: &Arc<crate::raft::RaftPartition>,
+        leader_node: u64,
+        expected: Option<(u64, u64)>,
+        adoption_token: u64,
+    ) {
+        let observed = if expected.is_some() {
+            adoption_token
+        } else {
+            self.adoption_token_if_persisted(p, adoption_token)
+        };
+        if let Some((epoch, _)) = expected {
+            self.receiver_adopted
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(p, (epoch, leader_node));
+        } else {
+            self.pin_adoption_before_publish(p, observed, false);
+        }
+        self.hold_proposals_if_reserved(p, part);
+        self.install_raft_group(p, part.clone(), observed);
+        self.bind_unseeded_generation(p, part);
+        if expected.is_some() {
+            self.discard_adopted_voting_log(p);
+        }
+    }
+
+    /// Publishes a group rebuilt by shutdown auto-recovery: pins the adoption
+    /// before publishing (#3704 review), holds proposals while a reserved
+    /// hand-off may complete on this replacement (#4280 review), and discards
+    /// the old voting log of an adopted fresh receiver.
+    pub(crate) fn publish_recovered_group(
+        &self,
+        p: u64,
+        part: &Arc<crate::raft::RaftPartition>,
+        observed: u64,
+        adopted_fresh: bool,
+    ) {
+        self.pin_adoption_before_publish(p, observed, adopted_fresh);
+        self.hold_proposals_if_reserved(p, part);
+        self.install_raft_group(p, part.clone(), observed);
+        self.bind_unseeded_generation(p, part);
+        if adopted_fresh {
+            self.discard_adopted_voting_log(p);
+        }
     }
 }

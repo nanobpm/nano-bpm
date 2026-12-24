@@ -32,7 +32,7 @@
 //! `searchVariables`) are the cluster server's own [`Tool`]s, shared via
 //! [`shared_cluster_tools`] — not copies.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use nano_data_envelope::json_schema::{EnvelopeSchema, SchemaError, start_event_input_schema};
@@ -286,16 +286,37 @@ pub(crate) fn envelope_warnings(
 /// With `only` set, just the tool of that full name is resolved — its
 /// envelope is the only one derived (issue #1748).
 fn open_tools(server: &ServerImpl, only: Option<&str>) -> Vec<ProcessTool> {
-    let latest: HashMap<u64, ProcessDefinitionRow> = server
+    let open: Vec<_> = server
         .store
-        .process_definitions()
+        .message_start_subscriptions()
+        .into_iter()
+        .filter(|s| s.tool_name.as_deref().is_some_and(|n| !n.is_empty()))
+        .collect();
+    // Only the definitions of processes that declare a tool start, read keyed
+    // by process id (#4309); every version of each id is read, so the
+    // cross-shard `is_latest` is exact.
+    let process_ids: Vec<String> = open
+        .iter()
+        .map(|s| s.process_id.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let definitions = match server
+        .store
+        .process_definitions_by_process_ids(&process_ids)
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!(error = %e, "mcp: reading tool process definitions failed");
+            return Vec::new();
+        }
+    };
+    let latest: HashMap<u64, ProcessDefinitionRow> = definitions
         .into_iter()
         .filter(|d| d.is_latest)
         .map(|d| (d.key, d))
         .collect();
-    let subscriptions: Vec<_> = server
-        .store
-        .message_start_subscriptions()
+    let subscriptions: Vec<_> = open
         .into_iter()
         .filter_map(|s| {
             latest.get(&s.process_definition_key)?;

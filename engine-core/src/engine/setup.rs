@@ -1302,26 +1302,21 @@ impl Engine {
             "partition id {partition_id} exceeds MAX_PARTITION_ID {}",
             state::MAX_PARTITION_ID
         );
-        let mut state = State::new();
-        let mut next_local: u64 = 0;
-        let mut raft_applied: Option<(u64, String)> = None;
-        let mut start_dispatch_rr: u64 = 0;
+        let mut acc = Replay::new(partition_id);
         for event in events {
-            // A Raft applied-entry record (#1405) carries no keys and mutates no
-            // state; it only reseeds `raft_applied`.
-            if let Event::RaftEntryApplied {
-                index,
-                raft_state,
-                start_dispatch_rr: rr,
-            } = event
-            {
-                raft_applied = Some((index, raft_state));
-                start_dispatch_rr = rr;
-                continue;
-            }
-            event.advance_allocator(partition_id, &mut next_local);
-            state::apply(&mut state, &event);
+            acc.push(&event);
         }
+        acc.into_engine()
+    }
+
+    /// Builds the engine a replay produced (see [`Replay`]).
+    fn from_replay(
+        partition_id: u64,
+        state: State,
+        next_local: u64,
+        raft_applied: Option<(u64, String)>,
+        start_dispatch_rr: u64,
+    ) -> Self {
         Self {
             state,
             spill_index: Default::default(),
@@ -1499,5 +1494,70 @@ impl PendingDistribution {
             target: self.target.clone(),
             revision: self.revision,
         }
+    }
+}
+
+/// An incremental [`Engine::replay`]: applies events one at a time, so a
+/// caller can inspect the rebuilt engine after any prefix without
+/// re-applying the prefix. [`Engine::replay_partition`] is this accumulator
+/// run over the whole log, so the two cannot drift.
+#[derive(Clone, Debug)]
+pub struct Replay {
+    partition_id: u64,
+    state: State,
+    next_local: u64,
+    raft_applied: Option<(u64, String)>,
+    start_dispatch_rr: u64,
+}
+
+impl Replay {
+    /// An empty replay of partition `partition_id`.
+    pub fn new(partition_id: u64) -> Self {
+        assert!(
+            partition_id <= state::MAX_PARTITION_ID,
+            "partition id {partition_id} exceeds MAX_PARTITION_ID {}",
+            state::MAX_PARTITION_ID
+        );
+        Self {
+            partition_id,
+            state: State::new(),
+            next_local: 0,
+            raft_applied: None,
+            start_dispatch_rr: 0,
+        }
+    }
+
+    /// Applies one recorded event.
+    pub fn push(&mut self, event: &Event) {
+        // A Raft applied-entry record (#1405) carries no keys and mutates no
+        // state; it only reseeds `raft_applied`.
+        if let Event::RaftEntryApplied {
+            index,
+            raft_state,
+            start_dispatch_rr,
+        } = event
+        {
+            self.raft_applied = Some((*index, raft_state.clone()));
+            self.start_dispatch_rr = *start_dispatch_rr;
+            return;
+        }
+        event.advance_allocator(self.partition_id, &mut self.next_local);
+        state::apply(&mut self.state, event);
+    }
+
+    /// The engine the events pushed so far rebuild (clones the state).
+    pub fn engine(&self) -> Engine {
+        self.clone().into_engine()
+    }
+
+    /// The engine the events pushed so far rebuild.
+    pub fn into_engine(self) -> Engine {
+        Engine::from_replay(
+            self.partition_id,
+            self.state,
+            self.next_local,
+            self.raft_applied,
+            self.start_dispatch_rr,
+        )
     }
 }
