@@ -304,7 +304,7 @@ fn an_incomplete_or_corrupt_copy_is_refused() {
         Err(BaseCopyError::Incomplete)
     ));
     fs::remove_file(dest.join(IN_PROGRESS_NAME)).unwrap();
-    startup_check(&dest).unwrap();
+    verify_base_copy(&dest).unwrap();
 
     // Incomplete: no manifest (the copy was cut off before its last step).
     fs::remove_file(dest.join(MANIFEST_NAME)).unwrap();
@@ -433,7 +433,7 @@ fn sqlite_copies_hold_every_job_once_while_the_archiver_moves_them() {
         let dest = dir.join(format!("copy-{copies}.sqlite"));
         PinnedDb::open(&db)
             .unwrap()
-            .backup_to(&dest, u64::MAX)
+            .backup_to(&dest, u64::MAX, &[])
             .unwrap();
         let conn = Connection::open(&dest).unwrap();
         let keys = |table: &str| -> Vec<u64> {
@@ -586,23 +586,166 @@ fn a_copy_cut_off_midway_is_refused_at_startup() {
     assert_eq!(classify(IN_PROGRESS_NAME), Some(Disposition::Refused));
 }
 
-/// ADR 0074 (e): a complete copy passes the startup check until its first
-/// start retires it; an ordinary directory always passes.
+/// ADR 0074 (e): a complete copy is verified once, and the check retires
+/// itself before any store opens: a start that crashes after opening (and so
+/// changing) a copied store does not make every later start refuse the copy.
 #[test]
-fn the_startup_check_is_retired_after_the_first_start() {
+fn the_startup_check_retires_itself_before_the_stores_open() {
     let node = Node::loaded("retire", 0);
     startup_check(&node.dir).unwrap();
     let dest = temp_dir("retire-dest");
     node.copy(&dest).unwrap();
-    startup_check(&dest).unwrap();
+    // A corrupt copy is refused, and keeps its manifest.
+    let saved = fs::read(dest.join(ACTIVE_NAME)).unwrap();
     fs::write(dest.join(ACTIVE_NAME), b"tampered\n").unwrap();
     assert!(matches!(
         startup_check(&dest),
         Err(BaseCopyError::Corrupt(_))
     ));
-    retire_startup_check(&dest).unwrap();
+    assert!(dest.join(MANIFEST_NAME).exists());
+    fs::write(dest.join(ACTIVE_NAME), saved).unwrap();
     startup_check(&dest).unwrap();
-    retire_startup_check(&dest).unwrap();
+    assert!(!dest.join(MANIFEST_NAME).exists());
+    // The first start opens a store (switching it to WAL) and crashes.
+    let conn = Connection::open(dest.join("read-model.sqlite")).unwrap();
+    conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+    drop(conn);
+    startup_check(&dest).unwrap();
+}
+
+/// ADR 0074 (a): the budget covers every store still pinned, not only the one
+/// being backed up: a store whose turn has not come yet aborts the copy.
+#[test]
+fn a_wal_past_the_budget_on_a_waiting_store_aborts_the_copy() {
+    let node = Node::loaded("wal-waiting", 0);
+    let first = node.dir.join("var-store.sqlite");
+    let big = Connection::open(&first).unwrap();
+    big.execute_batch("CREATE TABLE t(v BLOB);").unwrap();
+    for _ in 0..256 {
+        big.execute("INSERT INTO t VALUES (zeroblob(16384))", [])
+            .unwrap();
+    }
+    drop(big);
+    let spill = node.dir.join("var-spill.sqlite");
+    let writer = Connection::open(&spill).unwrap();
+    writer
+        .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t(v BLOB);")
+        .unwrap();
+    let dest = temp_dir("wal-waiting-dest");
+    let sources = BaseCopySources {
+        sqlite: vec![
+            ("var-store.sqlite".into(), first.clone()),
+            ("var-spill.sqlite".into(), spill.clone()),
+        ],
+        wal_budget_bytes: 256 * 1024,
+        ..node.sources()
+    };
+    let err = node
+        .copy_with(&dest, &sources, &|stage| {
+            if stage == CopyStage::Copying {
+                for _ in 0..64 {
+                    writer
+                        .execute("INSERT INTO t VALUES (zeroblob(16384))", [])
+                        .unwrap();
+                }
+            }
+        })
+        .unwrap_err();
+    assert!(err.to_string().contains("budget"), "{err}");
+    // Aborted while backing up the first store, before the spill's turn.
+    assert!(!dest.join("var-spill.sqlite").exists());
+}
+
+/// A store configured under a custom basename in the journal directory is
+/// classified with its sidecars, not refused as an unknown file.
+#[test]
+fn a_configured_store_with_a_custom_basename_is_copied() {
+    let node = Node::loaded("custom-name", 0);
+    let custom = node.dir.join("history-spill.sqlite");
+    let w = Connection::open(&custom).unwrap();
+    w.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t(v); INSERT INTO t VALUES (1);")
+        .unwrap();
+    let dest = temp_dir("custom-name-dest");
+    let sources = BaseCopySources {
+        sqlite: vec![("var-spill.sqlite".into(), custom.clone())],
+        ..node.sources()
+    };
+    node.copy_with(&dest, &sources, &|_| {}).unwrap();
+    drop(w);
+    verify_base_copy(&dest).unwrap();
+    assert_eq!(
+        classify_configured("history-spill.sqlite-wal", &["history-spill.sqlite".into()]),
+        Some(Disposition::Transient)
+    );
+    assert_eq!(
+        classify_configured("other.sqlite", &["history-spill.sqlite".into()]),
+        None
+    );
+}
+
+/// B on a sealed-segment boundary while the journal has sealed further: the
+/// segment starting at B supplies the empty tail, no false journal gap.
+#[test]
+fn a_base_on_a_sealed_boundary_with_later_seals_is_copied() {
+    let mut node = Node::loaded("seal-at-b", 0);
+    let boundary = node.shared.active_start.load(Ordering::Acquire) as usize;
+    drop(std::mem::replace(
+        &mut node.store,
+        ReadStore::open(None).unwrap(),
+    ));
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = fs::remove_file(node.dir.join(format!("read-model.sqlite{suffix}")));
+    }
+    node.store = ReadStore::open(Some(&node.dir.join("read-model.sqlite"))).unwrap();
+    node.exported = 0;
+    node.export_up_to(boundary);
+    // Seal the segment starting at B, and write past it.
+    let _ = node.journal.snapshot_and_rotate().expect("rotate");
+    node.instances(3);
+    let dest = temp_dir("seal-at-b-dest");
+    let manifest = node.copy(&dest).unwrap();
+    assert_eq!(manifest.base_position as usize, boundary);
+    let (engine, recovery, _) = recover_base_copy(&dest).unwrap();
+    assert_eq!(recovery.total_events as usize, boundary);
+    let reference = Engine::replay(node.events[..boundary].iter().cloned());
+    assert_eq!(engine_json(&engine), engine_json(&reference));
+}
+
+/// A history-archive append still in flight at the barrier (one that outlived
+/// its timeout) is waited out before the archive is pinned.
+#[test]
+fn an_in_flight_archive_append_is_waited_out_before_pinning() {
+    let node = Node::loaded("ext-inflight", 0);
+    let ext = temp_dir("ext-inflight-src");
+    fs::create_dir_all(ext.join("p0")).unwrap();
+    fs::write(ext.join("p0/manifest.ndjson"), b"{\"seg\":1}\n").unwrap();
+    let key = crate::history_archive::in_flight_key(&ext);
+    assert!(crate::history_archive::in_flight_try_register(&key));
+    let sources = BaseCopySources {
+        external: vec![("history-archive".into(), ext.clone())],
+        ..node.sources()
+    };
+    let dest = temp_dir("ext-inflight-dest");
+    let finished = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            // The late append completes its write, then deregisters.
+            fs::write(ext.join("p0/seg-1.ndjson.gz"), b"segment").unwrap();
+            finished.store(true, Ordering::SeqCst);
+            crate::history_archive::in_flight_release(&key);
+        });
+        node.copy_with(&dest, &sources, &|stage| {
+            if stage == CopyStage::Pinned {
+                assert!(finished.load(Ordering::SeqCst), "pinned mid-append");
+            }
+        })
+        .unwrap();
+    });
+    assert!(
+        dest.join("external/history-archive/p0/seg-1.ndjson.gz")
+            .exists()
+    );
 }
 
 /// ADR 0074 (a): a pinned store whose WAL grows past the budget aborts the

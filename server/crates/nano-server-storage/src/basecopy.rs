@@ -154,6 +154,29 @@ fn is_sqlite_store(name: &str) -> bool {
     )
 }
 
+/// The disposition of `name` when it is one of the `configured` SQLite store
+/// basenames, or one of their WAL, shared-memory or rollback-journal files.
+fn classify_configured(name: &str, configured: &[String]) -> Option<Disposition> {
+    if configured.iter().any(|c| c == name) {
+        return Some(Disposition::Sqlite);
+    }
+    for suffix in ["-wal", "-shm", "-journal"] {
+        if let Some(db) = name.strip_suffix(suffix)
+            && configured.iter().any(|c| c == db)
+        {
+            return Some(Disposition::Transient);
+        }
+    }
+    None
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
 /// Every name in `dir` the inventory does not classify, sorted.
 pub fn unclassified(dir: &Path) -> io::Result<Vec<String>> {
     let mut out = Vec::new();
@@ -284,14 +307,59 @@ pub fn create_base_copy(
             format!("base copy destination {} is not empty", dest.display()),
         ));
     }
-    let pinned = {
-        let _barrier = store.copy_barrier();
-        let pinned = pin(shared, sources)?;
-        stage(CopyStage::Pinned);
-        pinned
+    // A history-archive append that outlived its timeout can still be writing
+    // after the barrier; pinning then would capture a torn archive. Under the
+    // barrier, pin only when no append to a copied directory is in flight,
+    // else release it (so the append can finish) and retry, within a bound.
+    let deadline = std::time::Instant::now() + ARCHIVE_SETTLE_TIMEOUT;
+    let pinned = loop {
+        {
+            let _barrier = store.copy_barrier();
+            let busy = sources
+                .external
+                .iter()
+                .find(|(_, d)| crate::history_archive::in_flight_appends(d) > 0);
+            match busy {
+                None => {
+                    let pinned = pin(shared, sources)?;
+                    stage(CopyStage::Pinned);
+                    break pinned;
+                }
+                Some((label, _)) if std::time::Instant::now() >= deadline => {
+                    return Err(io::Error::other(format!(
+                        "base copy refused: an append to the {label} archive is still in flight; \
+                         retry later"
+                    )));
+                }
+                Some(_) => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
     };
     drop(permit);
     write(pinned, dest, sources, stage)
+}
+
+/// How long the copy waits for in-flight history-archive appends to finish.
+const ARCHIVE_SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Fails when the WAL of any store still pinned grew past `budget`.
+fn check_wals(wals: &[PathBuf], budget: u64) -> io::Result<()> {
+    for wal in wals {
+        let wal_bytes = fs::metadata(wal).map_or(0, |m| m.len());
+        if wal_bytes > budget {
+            return Err(io::Error::other(format!(
+                "base copy aborted: the WAL {} grew to {wal_bytes} bytes while the copy held it, \
+                 past the budget of {budget} bytes",
+                wal.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn wal_path(db: &Path) -> PathBuf {
+    PathBuf::from(format!("{}-wal", db.display()))
 }
 
 /// A SQLite store held at one committed state by an open read transaction.
@@ -333,12 +401,11 @@ impl PinnedDb {
     }
 
     /// Writes the pinned state to `dst`, a page batch at a time, aborting when
-    /// the source WAL grows past `budget` bytes: the pinned read keeps every
-    /// later commit in the WAL until the copy ends.
-    fn backup_to(&self, dst: &Path, budget: u64) -> io::Result<()> {
+    /// the WAL of any still-pinned store (`wals`) grows past `budget` bytes: a
+    /// pinned read keeps every later commit in its WAL until it is released.
+    fn backup_to(&self, dst: &Path, budget: u64, wals: &[PathBuf]) -> io::Result<()> {
         let src = &self.src;
         let to_io = |e: rusqlite::Error| io::Error::other(format!("{}: {e}", src.display()));
-        let wal = PathBuf::from(format!("{}-wal", src.display()));
         let mut to = Connection::open(dst).map_err(to_io)?;
         {
             let backup = rusqlite::backup::Backup::new(&self.conn, &mut to).map_err(to_io)?;
@@ -346,14 +413,7 @@ impl PinnedDb {
                 // The pinned read transaction stays open across steps, so every
                 // step reads the same committed state (no backup restart).
                 let step = backup.step(BACKUP_PAGES_PER_STEP).map_err(to_io)?;
-                let wal_bytes = fs::metadata(&wal).map_or(0, |m| m.len());
-                if wal_bytes > budget {
-                    return Err(io::Error::other(format!(
-                        "base copy aborted: the WAL of {} grew to {wal_bytes} bytes while the copy \
-                         held it, past the budget of {budget} bytes",
-                        src.display()
-                    )));
-                }
+                check_wals(wals, budget)?;
                 match step {
                     rusqlite::backup::StepResult::Done => break,
                     rusqlite::backup::StepResult::More => {}
@@ -424,8 +484,16 @@ fn pin(shared: &SegShared, sources: &BaseCopySources) -> io::Result<Pinned> {
     names.sort();
     let mut unknown = Vec::new();
     let mut small = Vec::new();
+    // The stores configured in this directory under a custom basename
+    // (`NANOBPMN_READ_DB=<journal-dir>/history.sqlite`) and their sidecars.
+    let configured: Vec<String> = std::iter::once(&sources.read_model)
+        .chain(sources.sqlite.iter().map(|(_, p)| p))
+        .filter(|p| p.parent().is_some_and(|d| same_dir(d, src)))
+        .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .collect();
     for name in &names {
-        match classify(name) {
+        let kind = classify(name).or_else(|| classify_configured(name, &configured));
+        match kind {
             None => unknown.push(name.clone()),
             Some(Disposition::Refused) => {
                 return Err(io::Error::other(format!(
@@ -487,7 +555,7 @@ fn pin(shared: &SegShared, sources: &BaseCopySources) -> io::Result<Pinned> {
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     let mut sealed = Vec::new();
-    for seg in listed.iter().filter(|s| s.start < base) {
+    for seg in listed.iter().filter(|s| s.start <= base) {
         sealed.push(PinnedSeg {
             start: seg.start,
             end: seg.end,
@@ -584,14 +652,23 @@ fn write(
     seglog::fsync_dir(dest);
 
     let mut files = Vec::new();
-    let rm = "read-model.sqlite";
-    read_model.backup_to(&dest.join(rm), budget)?;
-    drop(read_model);
-    files.push(manifest_entry(dest, rm)?);
-    stage(CopyStage::Copying);
-    for (name, db) in sqlite {
-        db.backup_to(&dest.join(&name), budget)?;
+    // The read model first; every store stays pinned until its own backup is
+    // done, and the budget is checked on every still-pinned WAL throughout
+    // (an early error drops, and so releases, every remaining pin).
+    let mut dbs = vec![("read-model.sqlite".to_string(), read_model)];
+    dbs.extend(sqlite);
+    let wals: Vec<PathBuf> = dbs.iter().map(|(_, db)| wal_path(&db.src)).collect();
+    for (i, (name, db)) in dbs.into_iter().enumerate() {
+        let pinned_wals = wals.get(i..).unwrap_or(&[]);
+        db.backup_to(&dest.join(&name), budget, pinned_wals)?;
+        drop(db);
+        let still_pinned = wals.get(i + 1..).unwrap_or(&[]);
+        check_wals(still_pinned, budget)?;
         files.push(manifest_entry(dest, &name)?);
+        check_wals(still_pinned, budget)?;
+        if i == 0 {
+            stage(CopyStage::Copying);
+        }
     }
 
     for file in snapshot.into_iter().chain(cold) {
@@ -952,8 +1029,9 @@ pub fn reference_copy(src: &Path, dst: &Path) -> io::Result<()> {
 /// The startup check (#4329): run before any store in `dir` is opened. A
 /// directory holding the in-progress marker is a cut-off copy and is refused;
 /// one holding a manifest is a base copy that has not started yet and must
-/// match it. Any other directory passes (an ordinary node directory, or a copy
-/// whose check [`retire_startup_check`] retired after its first start).
+/// match it, and is then retired (its manifest removed) before any store is
+/// opened. Any other directory passes (an ordinary node directory, or a copy
+/// already adopted by an earlier start, even one that crashed).
 pub fn startup_check(dir: &Path) -> Result<(), BaseCopyError> {
     if dir.join(IN_PROGRESS_NAME).exists() {
         return Err(BaseCopyError::Incomplete);
@@ -961,12 +1039,16 @@ pub fn startup_check(dir: &Path) -> Result<(), BaseCopyError> {
     if !dir.join(MANIFEST_NAME).exists() {
         return Ok(());
     }
-    verify_base_copy(dir).map(|_| ())
+    verify_base_copy(dir)?;
+    // Verified: retire the check now, before any store is opened. Opening a
+    // copied store changes its bytes, so a crash later in this start must not
+    // leave a manifest that every following start would refuse.
+    retire_startup_check(dir).map_err(BaseCopyError::Io)
 }
 
-/// Retires the startup check of a base copy once the node has started on it:
-/// from then on its files change, so the manifest no longer describes them.
-pub fn retire_startup_check(dir: &Path) -> io::Result<()> {
+/// Retires the startup check of a verified base copy: from then on its files
+/// change, so the manifest no longer describes them.
+fn retire_startup_check(dir: &Path) -> io::Result<()> {
     match fs::remove_file(dir.join(MANIFEST_NAME)) {
         Ok(()) => {
             seglog::fsync_dir(dir);

@@ -42986,8 +42986,8 @@ async fn main() {
     // Resolve where the journal (durable event log) and read-model database live.
     let (journal_path, db_path) = resolve_data_paths();
     // A base copy cut off mid-way, or one that fails its checksums, is refused
-    // before any store is opened or changed (#4329). The check is retired after
-    // the first successful start.
+    // before any store is opened or changed (#4329). A verified copy's check is
+    // retired by the check itself, so a crash later in this start is harmless.
     let copy_dirs = base_copy_dirs(journal_path.as_deref(), db_path.as_deref());
     for dir in &copy_dirs {
         if let Err(e) = nano_server_storage::basecopy::startup_check(dir) {
@@ -43446,12 +43446,6 @@ async fn main() {
                 tracing::info!("started a fresh journal at {}", journal_path.display());
             }
 
-            // The node recovered the copy: its startup check is retired.
-            for dir in &copy_dirs {
-                if let Err(e) = nano_server_storage::basecopy::retire_startup_check(dir) {
-                    tracing::warn!("retiring the base-copy check in {}: {e}", dir.display());
-                }
-            }
             if let Some(shared) = seg_shared.clone() {
                 base_copy_trigger::register(Arc::clone(&shared), server.store.clone());
                 spawn_storage_usage_sampler(shared, server.engine.all().to_vec());
