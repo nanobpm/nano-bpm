@@ -1536,7 +1536,11 @@ pub(crate) mod variables_layer {
             return Ok(None);
         };
         let scoped = !visible.is_all();
-        if scoped && !predicates.contains(&residual_marker()) {
+        // Whether the filter itself needs the residual (a `value` or
+        // `isTruncated` form SQL cannot decide); a scope-only residual must
+        // not turn a search that answered before into a budget 400.
+        let filter_residual = predicates.contains(&residual_marker());
+        if scoped && !filter_residual {
             predicates.push(residual_marker());
         }
         let has_residual = predicates.contains(&residual_marker());
@@ -1557,7 +1561,16 @@ pub(crate) mod variables_layer {
         else {
             return Ok(None);
         };
-        let served = layer::serve(
+        // A scope that admits nothing answers an empty page without
+        // reading a row.
+        if matches!(visible, ReadScope::Only(ids) if ids.is_empty()) {
+            let response = query::page_response::<u64>(0, None, None);
+            return Ok(Some((
+                models::VariableSearchQueryResult::new(response, Vec::new()),
+                QueryStats::default(),
+            )));
+        }
+        let served = match layer::serve(
             store,
             layer::Request {
                 resource: &VARIABLES,
@@ -1571,7 +1584,16 @@ pub(crate) mod variables_layer {
                 residual: has_residual.then_some(&residual as &layer::Residual<'_>),
                 scan_budget: Some(budget),
             },
-        )?;
+        ) {
+            // Over the budget only because of the read scope: the in-memory
+            // path answers it, as before the scope moved to the layer.
+            Err(LayerError::Read(
+                nanobpmn_read_model::query::ReadModelError::RowBudgetExceeded { .. },
+            )) if scoped && !filter_residual => {
+                return Ok(None);
+            }
+            other => other?,
+        };
         let rows = served.rows;
         let mut response = query::page_response(
             served.total,
@@ -3255,6 +3277,59 @@ mod variables_layer_tests {
         );
         assert!(matches!(
             variables_layer::search_with_budget(&s, true, Some(&q), &ReadScope::All, 5),
+            Err(layer::LayerError::Read(
+                ReadModelError::RowBudgetExceeded { .. }
+            ))
+        ));
+    }
+
+    /// A scope that admits nothing answers an empty page, never the budget
+    /// error, whatever the budget.
+    #[test]
+    fn an_empty_scope_answers_an_empty_page_within_any_budget() {
+        use nanobpmn_engine_core::identity::read_scope::ReadScope;
+        let s = store();
+        let q = body(&json!({}), &Value::Null, json!({ "limit": 2 }));
+        let (r, _) = variables_layer::search_with_budget(&s, true, Some(&q), &ReadScope::none(), 5)
+            .unwrap()
+            .unwrap();
+        assert!(r.items.is_empty());
+        assert_eq!(r.page.total_items, 0);
+        assert!(!r.page.has_more_total_items);
+    }
+
+    /// A search whose residual comes only from the read scope falls back
+    /// to the in-memory pipeline past the budget instead of failing.
+    #[test]
+    fn a_scope_only_residual_past_its_budget_falls_back() {
+        use nanobpmn_engine_core::identity::read_scope::ReadScope;
+        let s = store();
+        let visible = ReadScope::Only(["zzz".to_string()].into());
+        let q = body(&json!({}), &Value::Null, json!({ "limit": 2 }));
+        assert!(
+            variables_layer::search_with_budget(&s, true, Some(&q), &visible, 5)
+                .unwrap()
+                .is_none()
+        );
+        let r = nanobpmn_search::variable::search_variables_visible(&s, true, Some(&q), &visible)
+            .unwrap();
+        assert!(r.items.is_empty());
+    }
+
+    /// A scoped search whose filter itself needs the residual keeps the
+    /// budget error (the handler's 400).
+    #[test]
+    fn a_scoped_value_search_past_its_budget_fails() {
+        use nanobpmn_engine_core::identity::read_scope::ReadScope;
+        let s = store();
+        let visible = ReadScope::Only(["zzz".to_string()].into());
+        let q = body(
+            &json!({ "value": { "$like": "nothing*" } }),
+            &Value::Null,
+            json!({ "limit": 2 }),
+        );
+        assert!(matches!(
+            variables_layer::search_with_budget(&s, true, Some(&q), &visible, 5),
             Err(layer::LayerError::Read(
                 ReadModelError::RowBudgetExceeded { .. }
             ))
