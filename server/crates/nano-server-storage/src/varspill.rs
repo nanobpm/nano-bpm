@@ -1633,7 +1633,8 @@ impl VarSpillStore {
         Ok(())
     }
 
-    /// Counts `bytes` of written payload toward the write-driven checkpoint
+    /// Charges a write of `bytes` payload (as the WAL pages it appends, see
+    /// [`wal_bytes_charged`]) toward the write-driven checkpoint
     /// budget and, once it is reached, asks the forget worker for a `PASSIVE`
     /// checkpoint (#3188). Never blocks: if the worker's queue is full the
     /// budget stays spent and the next write asks again.
@@ -1641,6 +1642,7 @@ impl VarSpillStore {
         let Some(tx) = self.forget.as_ref().and_then(|w| w.tx.as_ref()) else {
             return;
         };
+        let bytes = wal_bytes_charged(bytes);
         let prev = self.written_since_ckpt.fetch_add(bytes, Ordering::Relaxed);
         if prev.saturating_add(bytes) < self.ckpt_write_bytes {
             return;
@@ -2172,6 +2174,20 @@ impl VarSpillStore {
     }
 }
 
+/// The SQLite page size the store runs with (the default; the store never
+/// sets `page_size`).
+const WAL_PAGE_BYTES: u64 = 4096;
+
+/// The `-wal` bytes a write of `payload` bytes is charged toward the
+/// write-driven checkpoint budget (#4047): its payload rounded up to whole
+/// pages, plus a leaf/interior page and a pointer-map page, since WAL frames
+/// are whole pages. Charging raw payload let small writes append many times
+/// their budget before a checkpoint was asked for. Total (saturating).
+fn wal_bytes_charged(payload: u64) -> u64 {
+    let pages = payload.div_ceil(WAL_PAGE_BYTES).saturating_add(2);
+    pages.saturating_mul(WAL_PAGE_BYTES)
+}
+
 /// How many write-driven checkpoint budgets the `-wal` file may reach before
 /// the forget worker resets it with a `TRUNCATE` checkpoint (#4047).
 const WAL_RESET_BUDGETS: u64 = 4;
@@ -2254,6 +2270,15 @@ fn locked_catch_up_allowed(frames: i64, backfilled: i64) -> bool {
 mod tests {
     /// A bulk gap left by a reader that capped the unlocked passes is never
     /// copied under the actor mutex; a short writer tail is (#3188).
+    #[test]
+    fn a_write_is_charged_whole_pages_plus_its_tree_pages() {
+        assert_eq!(wal_bytes_charged(0), 2 * WAL_PAGE_BYTES);
+        assert_eq!(wal_bytes_charged(100), 3 * WAL_PAGE_BYTES);
+        assert_eq!(wal_bytes_charged(WAL_PAGE_BYTES), 3 * WAL_PAGE_BYTES);
+        assert_eq!(wal_bytes_charged(WAL_PAGE_BYTES + 1), 4 * WAL_PAGE_BYTES);
+        assert_eq!(wal_bytes_charged(u64::MAX), u64::MAX);
+    }
+
     #[test]
     fn wal_reset_due_at_the_reset_point_and_never_when_disabled() {
         assert!(!super::wal_reset_due(0, 1024));
@@ -3647,6 +3672,82 @@ mod tests {
         assert!(
             peak <= 16 * 1024 * 1024,
             "WAL peaked at {peak} bytes after {writes} rewrites beside a near-constant reader"
+        );
+    }
+
+    #[test]
+    fn small_rewrites_are_charged_for_the_wal_pages_they_append() {
+        // #4047 (PR 4345 head run): the budget counted payload bytes, but each
+        // write appends whole pages (leaf, interior, pointer-map), so small
+        // payloads sent checkpoint requests far too rarely and the WAL still
+        // peaked at 1.4 GiB. Same busy reader, 100-byte payloads.
+        // Original context (0.29.0 diag run): all 274 PASSIVE checkpoints backfilled the
+        // whole WAL (busy=0, done==frames) while it grew to 11.2 GiB. SQLite
+        // only restarts a WAL opportunistically, on a write that finds no
+        // reader holding a read mark, so readers that are almost always
+        // mid-read starve the restart forever. The bound must not depend on
+        // that luck. Here the store's capture reader is inside a read
+        // transaction ~95% of the time, as captures are in a drain. (CI on
+        // Linux: a reset that only waited on a busy handler still reached
+        // 51 MB, so the reset must exclude the reader, not race it.)
+        let path =
+            std::env::temp_dir().join(format!("varspill-walsmall-{}.sqlite", std::process::id()));
+        let wal = path.with_extension("sqlite-wal");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&wal);
+        let mut store = VarSpillStore::open_with_params(Some(&path), 1, 100).unwrap();
+        store.ckpt_write_bytes = 256 * 1024;
+        let mut vars = BTreeMap::new();
+        vars.insert("payload".to_string(), Value::Str("x".repeat(100)));
+        for key in 0..500u64 {
+            store.put(key, &vars).unwrap();
+        }
+        let store = Arc::new(store);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader = {
+            let stop = Arc::clone(&stop);
+            let store = Arc::clone(&store);
+            std::thread::spawn(move || {
+                let reader = store.reader.as_ref().unwrap();
+                let mut key = 0i64;
+                while !stop.load(Ordering::Relaxed) {
+                    {
+                        // A capture read held open, as `read_live` does under
+                        // the reader mutex, but stretched to 2 ms.
+                        let conn = reader.lock().unwrap();
+                        conn.execute_batch("BEGIN").unwrap();
+                        let _: Option<String> = conn
+                            .query_row("SELECT vars FROM spill WHERE key = ?1", [key % 500], |r| {
+                                r.get(0)
+                            })
+                            .optional()
+                            .unwrap();
+                        std::thread::sleep(Duration::from_millis(2));
+                        conn.execute_batch("COMMIT").unwrap();
+                    }
+                    std::thread::sleep(Duration::from_micros(100));
+                    key += 1;
+                }
+            })
+        };
+        let writes: u64 = 20_000;
+        let mut peak = 0u64;
+        for i in 0..writes {
+            store.put(i % 500, &vars).unwrap();
+            if i % 50 == 0 {
+                peak = peak.max(std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0));
+            }
+        }
+        peak = peak.max(std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0));
+        stop.store(true, Ordering::Relaxed);
+        reader.join().unwrap();
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&wal);
+        assert!(peak > 0, "the WAL was never written: the test is vacuous");
+        assert!(
+            peak <= 4 * 1024 * 1024,
+            "WAL peaked at {peak} bytes after {writes} rewrites of 100-byte payloads beside a near-constant reader"
         );
     }
 
