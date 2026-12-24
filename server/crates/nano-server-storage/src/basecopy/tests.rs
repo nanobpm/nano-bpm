@@ -1241,3 +1241,36 @@ fn the_destination_is_private_to_its_owner() {
     let mode = fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o700);
 }
+
+/// A configured external directory that is missing is refused, not copied as
+/// an empty archive.
+#[test]
+fn a_missing_external_directory_refuses_the_copy() {
+    let node = Node::loaded("ext-missing", 0);
+    let ext = temp_dir("ext-missing-src").join("gone");
+    let sources = BaseCopySources {
+        external: vec![(HISTORY_ARCHIVE_LABEL.into(), ext)],
+        ..node.sources()
+    };
+    let dest = temp_dir("ext-missing-dest");
+    assert!(node.copy_with(&dest, &sources, &|_| {}).is_err());
+}
+
+/// A symlinked entry in an external directory is refused, not silently
+/// omitted while the manifest naming it is copied.
+#[cfg(unix)]
+#[test]
+fn a_symlinked_external_entry_refuses_the_copy() {
+    let node = Node::loaded("ext-symlink", 0);
+    let ext = temp_dir("ext-symlink-src");
+    fs::create_dir_all(ext.join("p0")).unwrap();
+    let target = temp_dir("ext-symlink-target").join("seg");
+    fs::write(&target, b"segment").unwrap();
+    std::os::unix::fs::symlink(&target, ext.join("p0/seg-1.ndjson.gz")).unwrap();
+    let sources = BaseCopySources {
+        external: vec![(HISTORY_ARCHIVE_LABEL.into(), ext)],
+        ..node.sources()
+    };
+    let dest = temp_dir("ext-symlink-dest");
+    assert!(node.copy_with(&dest, &sources, &|_| {}).is_err());
+}

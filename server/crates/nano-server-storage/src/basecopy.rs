@@ -650,12 +650,14 @@ fn pin(shared: &SegShared, sources: &BaseCopySources) -> io::Result<Pinned> {
 }
 
 /// Opens every regular file under `dir` (staging files excepted).
+///
+/// Fails closed: a configured directory that is missing or unreadable, and
+/// any entry that is neither a directory nor a regular file (a symlink, a
+/// socket, ...), refuse the copy rather than silently publishing a copy
+/// without the data a reader on the source can reach.
 fn pin_tree(dir: &Path, prefix: &str, out: &mut Vec<PinnedFile>) -> io::Result<()> {
     let mut stack = vec![(dir.to_path_buf(), prefix.to_string())];
     while let Some((at, rel)) = stack.pop() {
-        if !at.exists() {
-            continue;
-        }
         let mut entries: Vec<_> = fs::read_dir(&at)?.collect::<Result<_, _>>()?;
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
@@ -669,6 +671,14 @@ fn pin_tree(dir: &Path, prefix: &str, out: &mut Vec<PinnedFile>) -> io::Result<(
                 stack.push((entry.path(), child_rel));
             } else if ty.is_file() {
                 out.push(PinnedFile::open(&entry.path(), child_rel)?);
+            } else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "base copy refused: {} is neither a directory nor a regular file",
+                        entry.path().display()
+                    ),
+                ));
             }
         }
     }
