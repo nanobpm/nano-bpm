@@ -382,3 +382,28 @@ fn sqlite_copies_hold_every_job_once_while_the_archiver_moves_them() {
     stop.store(true, Ordering::Relaxed);
     assert!(archiver.join().unwrap() > 0, "the archiver moved jobs");
 }
+
+/// Settles the ADR 0074 open point "whether the rebase floor must carry
+/// over": it is copied. A floor says the journal before it lacks an adopted
+/// base, so a copy without it could replay that incomplete history; the copy
+/// keeps the floor and the newest snapshot that satisfies it, and the normal
+/// recovery accepts the copy.
+#[test]
+fn the_rebase_floor_is_copied_and_recovery_accepts_the_copy() {
+    let node = Node::loaded("rebase-floor", 0);
+    crate::seglog::write_rebase_floor(&node.dir, None, 1).unwrap();
+    let dest = temp_dir("rebase-floor-dest");
+    let manifest = create_base_copy(
+        &node.shared,
+        &node.permit(),
+        &dest,
+        &BaseCopyOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read(dest.join("journal.rebase-floor")).unwrap(),
+        std::fs::read(node.dir.join("journal.rebase-floor")).unwrap()
+    );
+    let (_, recovery, _) = recover_base_copy(&dest).unwrap();
+    assert_eq!(recovery.total_events, manifest.base_position);
+}
