@@ -323,16 +323,39 @@ cmd_tls_run() {
 # `downgrade-run` is pinned to the fence: the scenario writes exactly that
 # record, so a lookup for any other variant would test a record never written.
 DOWNGRADE_VARIANT=EnforcementPolicyFenced
+# Prints `yes` when `pub enum Event` in REF's engine-core/src/event.rs
+# declares exactly VARIANT, else `no`. Only declarations inside that enum count
+# (a name in another enum, a comment or a match arm does not), and a source that
+# cannot be read, or holds no `Event` enum, is an error, never proof of absence.
+event_has_variant() {
+  local ref="$1" variant="$2" src names
+  if ! src=$(git -C "$ROOT" show "$ref:engine-core/src/event.rs" 2>/dev/null); then
+    echo "::error::cannot read engine-core/src/event.rs at $ref" >&2
+    return 1
+  fi
+  names=$(awk '
+    /^pub enum Event \{/ { inside = 1; found = 1; next }
+    inside && /^}/ { inside = 0; exit }
+    inside && /^    [A-Z][A-Za-z0-9_]*([ ({,]|$)/ {
+      name = $0; sub(/^    /, "", name); sub(/[ ({,].*/, "", name); print name
+    }
+    END { if (!found) exit 2 }
+  ' <<<"$src") || { echo "::error::no 'pub enum Event' in engine-core/src/event.rs at $ref" >&2; return 1; }
+  if printf '%s\n' "$names" | grep -qxF "$variant"; then echo yes; else echo no; fi
+}
 cmd_downgrade_ref() {
   local variant="${1:-$DOWNGRADE_VARIANT}" tag
   git -C "$ROOT" fetch --quiet --tags origin 2>/dev/null || true
-  if ! git -C "$ROOT" grep -qw "$variant" HEAD -- engine-core/src/event.rs; then
+  local has
+  has=$(event_has_variant HEAD "$variant") || return 1
+  if [ "$has" != yes ]; then
     echo "::error::HEAD's Event enum has no '$variant' variant" >&2
     return 1
   fi
   for tag in $(git -C "$ROOT" tag --list 'v[0-9]*' --sort=-v:refname); do
     git -C "$ROOT" merge-base --is-ancestor "$tag" HEAD 2>/dev/null || continue
-    if ! git -C "$ROOT" grep -qw "$variant" "$tag" -- engine-core/src/event.rs; then
+    has=$(event_has_variant "$tag" "$variant") || return 1
+    if [ "$has" = no ]; then
       echo "$tag"
       return 0
     fi

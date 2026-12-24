@@ -41,8 +41,6 @@ use std::{
 const VARIANT: &str = "EnforcementPolicyFenced";
 /// From spawn until this build reports its port and answers HTTP.
 const READY: Duration = Duration::from_secs(60);
-/// Until this build's storage holds a snapshot.
-const SNAPSHOT: Duration = Duration::from_secs(60);
 /// Until the previous release exits over the fenced storage.
 const REFUSAL: Duration = Duration::from_secs(120);
 
@@ -65,9 +63,12 @@ fn spawn(mut cmd: Command, data: &Path, log: &Path) -> Child {
     cmd.env("NANOBPMN_DATA_DIR", data)
         .env("PORT", "0")
         .env("NANOBPMN_ENGINE_AUTHORIZATION_ENFORCEMENT", "true")
-        // Snapshot (and compact) promptly, so the storage holds a snapshot,
-        // not only a journal.
-        .env("NANOBPMN_SNAPSHOT_INTERVAL_MS", "250")
+        // No periodic maintenance: a periodic snapshot prunes the cold
+        // archive, which could drop the fence from replayable history. The
+        // test snapshots and compacts once itself, without pruning.
+        .env("NANOBPMN_SNAPSHOT_INTERVAL_MS", "0")
+        // The harness waits for an INFO line; never inherit a quieter filter.
+        .env("RUST_LOG", "info")
         .stdout(file.try_clone().unwrap())
         .stderr(file);
     cmd.spawn().expect("spawn server")
@@ -139,22 +140,43 @@ fn post(port: u16, path: &str, body: &str) -> Option<u16> {
     head.split_whitespace().nth(1)?.parse().ok()
 }
 
-/// The highest event count a finalized `snapshot.<covered>.bin` in `dir`
-/// covers. Reads names only (never bytes), so a file compaction or snapshot
-/// publication removes mid-scan cannot fail it.
-fn snapshot_covered(dir: &Path) -> Option<u64> {
-    fs::read_dir(dir)
-        .ok()?
-        .flatten()
-        .filter_map(|e| {
-            e.file_name()
-                .to_str()?
-                .strip_prefix("snapshot.")?
-                .strip_suffix(".bin")?
-                .parse::<u64>()
-                .ok()
-        })
-        .max()
+/// The directory holding this build's segmented journal under `data`.
+fn journal_dir(data: &Path) -> PathBuf {
+    fn find(dir: &Path) -> Option<PathBuf> {
+        let mut subdirs = Vec::new();
+        for entry in fs::read_dir(dir).ok()?.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                subdirs.push(path);
+            } else if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("journal."))
+            {
+                return Some(dir.to_path_buf());
+            }
+        }
+        subdirs.iter().find_map(|d| find(d))
+    }
+    find(data).unwrap_or_else(|| panic!("no journal under {}", data.display()))
+}
+
+/// Takes one snapshot of the stopped node's journal in `dir` and compacts the
+/// covered prefix into the cold archive, never pruning it.
+fn snapshot_and_compact(dir: &Path) {
+    use nano_server_storage::{
+        journal::Journal,
+        seglog::{compact, write_snapshot},
+    };
+    let (mut journal, recovery) = Journal::open_segmented(dir).expect("open segmented");
+    assert!(
+        journal.engine().enforcement_policy_fenced(),
+        "this build's journal holds no fence"
+    );
+    let shared = std::sync::Arc::clone(&recovery.shared);
+    let (snap, covered) = journal.snapshot_and_rotate().expect("snapshot");
+    write_snapshot(dir, snap, covered).expect("write snapshot");
+    assert!(compact(&shared, covered) >= 1, "nothing compacted");
 }
 
 /// Whether the journal files in `files` (the storage inventory) hold the whole
@@ -442,40 +464,12 @@ fn previous_release_binary_refuses_this_builds_storage_fail_closed() {
         );
         std::thread::sleep(Duration::from_millis(200));
     }
-    // Wait for a snapshot covering an event committed after the fence. An
-    // idle snapshot reuses its covered count, so keep committing a fresh grant
-    // until the covered count passes the one seen after the last commit.
-    let started = Instant::now();
-    let mut grants = 0u32;
-    loop {
-        grants += 1;
-        let grant = admin.replace(
-            r#""resourceId":"*""#,
-            &format!(r#""resourceId":"downgrade-{grants}""#),
-        );
-        assert!(
-            post(port, "/v2/authorizations", &grant).is_some_and(|s| (200..300).contains(&s)),
-            "a grant after the fence did not commit"
-        );
-        let mark = snapshot_covered(&data).unwrap_or(0);
-        let tick = Instant::now();
-        while tick.elapsed() < Duration::from_secs(2) {
-            if snapshot_covered(&data).is_some_and(|c| c > mark) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        if snapshot_covered(&data).is_some_and(|c| c > mark) {
-            break;
-        }
-        assert!(
-            started.elapsed() < SNAPSHOT,
-            "this build wrote no snapshot after the fence"
-        );
-    }
-    // Stop the node, then take the inventory: the files no longer change.
+    // Stop the node, then snapshot and compact its storage once, without
+    // pruning the cold archive (as `cross_release_recovery.rs` does), so the
+    // storage holds a snapshot and the fence stays in replayable history.
     kill(&mut new.0);
     drop(new);
+    snapshot_and_compact(&journal_dir(&data));
     let before = inventory(&data);
     eprintln!(
         "[downgrade] this build's storage: {:?}",
@@ -483,7 +477,8 @@ fn previous_release_binary_refuses_this_builds_storage_fail_closed() {
     );
 
     // (2) The previous release must refuse it, fail closed.
-    let old_log = root.join(format!("old-{old_tag}.log"));
+    // A fixed name: a ref may contain `/`; the verdict names the ref.
+    let old_log = root.join("old.log");
     let mut old = Guard(spawn(common::server_command_for(&old_bin), &data, &old_log));
     let started = Instant::now();
     let mut served = false;
