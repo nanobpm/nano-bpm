@@ -304,18 +304,22 @@ fn a_base_copy_taken_under_load_recovers_the_source_at_b() {
     assert!(ops > 0, "the load ran");
     let b: u64 = fields["base_position"].parse().unwrap();
 
-    // A node configured to open another read model beside the copied one is
-    // refused, and the copy stays adoptable (the recovery below adopts it).
+    // A node configured to open another read model beside the copied one, or
+    // to run the legacy journal, is refused, and the copy stays adoptable (the
+    // recovery below adopts it).
     let listing_before = listing(&dest);
-    let status = common::server_command()
-        .env("NANOBPMN_JOURNAL", dest.join("journal.jsonl"))
-        .env("NANOBPMN_READ_DB", dest.join("history.sqlite"))
-        .env("PORT", "0")
-        .stdout(std::process::Stdio::null())
-        .status()
-        .expect("run a node with another read model");
-    assert_eq!(status.code(), Some(2), "another read model is refused");
-    assert_eq!(listing(&dest), listing_before, "and nothing is changed");
+    for (read_model, segmented) in [("history.sqlite", "1"), ("read-model.sqlite", "0")] {
+        let status = common::server_command()
+            .env("NANOBPMN_JOURNAL", dest.join("journal.jsonl"))
+            .env("NANOBPMN_READ_DB", dest.join(read_model))
+            .env("NANOBPMN_JOURNAL_SEGMENTED", segmented)
+            .env("PORT", "0")
+            .stdout(std::process::Stdio::null())
+            .status()
+            .expect("run a node with another configuration");
+        assert_eq!(status.code(), Some(2), "{read_model} {segmented}: refused");
+        assert_eq!(listing(&dest), listing_before, "and nothing is changed");
+    }
 
     // The copy is verified and recovers to exactly B.
     let (engine, recovery, manifest) = basecopy::recover_base_copy(&dest, None).unwrap();

@@ -259,8 +259,9 @@ fn copy_dirs(journal: Option<&Path>, db: Option<&Path>) -> Vec<PathBuf> {
 pub(crate) fn check_restored_copies(journal: Option<&Path>, db: Option<&Path>) {
     let archive = archive_binding(crate::archive_target_from_env().as_ref());
     for dir in copy_dirs(journal, db) {
-        let checked = basecopy::check_store_paths(&dir, journal, db)
-            .and_then(|()| basecopy::startup_check(&dir, archive.as_ref()));
+        let checked =
+            basecopy::check_store_paths(&dir, journal, db, crate::seglog::segmented_enabled())
+                .and_then(|()| basecopy::startup_check(&dir, archive.as_ref()));
         if let Err(e) = checked {
             tracing::error!("{}: {e}", dir.display());
             eprintln!("nanobpm: refusing to start on {}: {e}", dir.display());

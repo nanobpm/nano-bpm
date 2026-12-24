@@ -1469,16 +1469,27 @@ pub fn startup_check(dir: &Path, archive: Option<&ArchiveBinding>) -> Result<(),
 /// copy's own stores (#4329): the journal in `dir`, and `dir`'s
 /// `read-model.sqlite`. Any other read-model path would open an empty store
 /// and leave the copied one, and the terminal archive beside it, unread, so
-/// completed history would be gone without an error. Run before
+/// completed history would be gone without an error. The node must also run
+/// the segmented journal: the legacy one reads neither the copied snapshot nor
+/// the sealed segments, so it would start an emptier engine and reset the
+/// copied projection to match. Run before
 /// [`startup_check`], which retires the manifest; a directory holding no copy
 /// awaiting adoption passes.
 pub fn check_store_paths(
     dir: &Path,
     journal: Option<&Path>,
     read_model: Option<&Path>,
+    segmented: bool,
 ) -> Result<(), BaseCopyError> {
     if !dir.join(MANIFEST_NAME).exists() && !dir.join(ADOPTING_NAME).exists() {
         return Ok(());
+    }
+    if !segmented {
+        return Err(BaseCopyError::Adoption(
+            "NANOBPMN_JOURNAL_SEGMENTED=0 selects the legacy journal, which cannot read the \
+             copy's snapshot and segments; unset it (or set it to 1)"
+                .to_string(),
+        ));
     }
     let in_copy = |path: &Path| same_dir(parent_dir(path), dir);
     if !journal.is_some_and(in_copy) {

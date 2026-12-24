@@ -1547,21 +1547,27 @@ fn a_copy_is_refused_unless_the_node_opens_its_stores() {
     ] {
         assert!(
             matches!(
-                check_store_paths(&dest, j.as_deref(), d.as_deref()),
+                check_store_paths(&dest, j.as_deref(), d.as_deref(), true),
                 Err(BaseCopyError::Adoption(_))
             ),
             "{j:?} {d:?}"
         );
         assert!(dest.join(MANIFEST_NAME).exists());
     }
+    // The legacy journal would ignore the copied snapshot and segments.
+    assert!(matches!(
+        check_store_paths(&dest, Some(&journal), Some(&db), false),
+        Err(BaseCopyError::Adoption(_))
+    ));
+    assert!(dest.join(MANIFEST_NAME).exists());
     // The same directory under another spelling is still the copy.
     let spelled = dest.join(".").join("read-model.sqlite");
-    check_store_paths(&dest, Some(&journal), Some(&spelled)).unwrap();
+    check_store_paths(&dest, Some(&journal), Some(&spelled), true).unwrap();
     startup_check(&dest, None).unwrap();
     // An adopted copy, like any ordinary node directory, is not restricted.
     let renamed = dest.join("history.sqlite");
-    check_store_paths(&dest, Some(&journal), Some(&renamed)).unwrap();
+    check_store_paths(&dest, Some(&journal), Some(&renamed), true).unwrap();
     // A crash part-way through adoption keeps the restriction.
     fs::write(dest.join(ADOPTING_NAME), b"{}").unwrap();
-    assert!(check_store_paths(&dest, Some(&journal), Some(&renamed)).is_err());
+    assert!(check_store_paths(&dest, Some(&journal), Some(&renamed), true).is_err());
 }
