@@ -217,13 +217,63 @@ fn history_row(key: u64, def: &str, state: ProcessInstanceState) -> readstore::P
     }
 }
 
+/// A read over `rows` that honours the pushdown exactly, and refuses an
+/// unconstrained one: the selection must never read the whole table (#4311).
+fn pushed_read(
+    rows: &[readstore::ProcessInstanceRow],
+) -> impl Fn(&readstore::RowPushdown) -> Result<Vec<readstore::ProcessInstanceRow>, String> + '_ {
+    |p| {
+        if p.keys.is_none() && p.definition_keys.is_none() {
+            return Err("unconstrained read".to_string());
+        }
+        Ok(rows
+            .iter()
+            .filter(|r| p.keys.as_ref().is_none_or(|k| k.contains(&r.key)))
+            .filter(|r| {
+                p.definition_keys
+                    .as_ref()
+                    .is_none_or(|d| d.contains(&r.process_definition_key))
+            })
+            .filter(|r| p.states.as_ref().is_none_or(|s| s.contains(&r.state)))
+            .cloned()
+            .collect())
+    }
+}
+
+/// A corrupt parent cycle through another definition ends the ancestor walk.
+#[test]
+fn ended_history_selection_survives_a_parent_cycle() {
+    let mut a = history_row(1, "7", ProcessInstanceState::Completed);
+    a.parent_process_instance_key = Some(2);
+    let mut b = history_row(2, "9", ProcessInstanceState::Completed);
+    b.parent_process_instance_key = Some(3);
+    let mut c = history_row(3, "9", ProcessInstanceState::Completed);
+    c.parent_process_instance_key = Some(2);
+    let rows = vec![a, b, c];
+    assert_eq!(
+        ended_definition_instance_keys(pushed_read(&rows), &[7]),
+        Ok(vec![1])
+    );
+}
+
 /// #2281: a failed live+archive enumeration FAILS the `deleteHistory`
 /// selection — it must never degrade to the live store alone, which left
 /// archived history behind while the batch reported completed.
 #[test]
 fn ended_history_selection_fails_when_the_archive_is_unreadable() {
-    let rows: Result<Vec<readstore::ProcessInstanceRow>, &str> = Err("archive unreadable");
-    let err = ended_definition_instance_keys(rows, &[7]).unwrap_err();
+    let err = ended_definition_instance_keys(|_| Err("archive unreadable"), &[7]).unwrap_err();
+    assert!(err.contains("archive unreadable"), "got {err}");
+    // A failed ANCESTOR read fails the selection too.
+    let mut child = history_row(2, "7", ProcessInstanceState::Completed);
+    child.parent_process_instance_key = Some(1);
+    let err = ended_definition_instance_keys(
+        |p| match p.keys {
+            Some(_) => Err("archive unreadable"),
+            None => Ok(vec![child.clone()]),
+        },
+        &[7],
+    )
+    .unwrap_err();
     assert!(err.contains("archive unreadable"), "got {err}");
 }
 
@@ -231,14 +281,14 @@ fn ended_history_selection_fails_when_the_archive_is_unreadable() {
 /// definitions, sorted and deduplicated.
 #[test]
 fn ended_history_selection_keeps_only_ended_instances_of_the_definition() {
-    let rows: Result<_, &str> = Ok(vec![
+    let rows = vec![
         history_row(5, "7", ProcessInstanceState::Terminated),
         history_row(1, "7", ProcessInstanceState::Completed),
         history_row(2, "7", ProcessInstanceState::Active),
         history_row(3, "8", ProcessInstanceState::Completed),
         history_row(4, "7", ProcessInstanceState::Suspended),
-    ]);
-    assert_eq!(ended_definition_instance_keys(rows, &[7]), Ok(vec![1, 5]));
+    ];
+    assert_eq!(ended_definition_instance_keys(pushed_read(&rows), &[7]), Ok(vec![1, 5]));
 }
 
 /// #2281 review: each node dedupes its own selection from the parent
@@ -255,15 +305,15 @@ fn ended_history_selection_drops_descendants_of_selected_ancestors() {
     great.parent_process_instance_key = Some(3);
     let mut orphan = history_row(6, "7", ProcessInstanceState::Completed);
     orphan.parent_process_instance_key = Some(5);
-    let rows: Result<_, &str> = Ok(vec![
+    let rows = vec![
         history_row(1, "7", ProcessInstanceState::Completed),
         child,
         grandchild,
         great,
         history_row(5, "9", ProcessInstanceState::Active),
         orphan,
-    ]);
-    assert_eq!(ended_definition_instance_keys(rows, &[7]), Ok(vec![1, 6]));
+    ];
+    assert_eq!(ended_definition_instance_keys(pushed_read(&rows), &[7]), Ok(vec![1, 6]));
 }
 
 /// #1948 review: an ended instance that retention pruned into the

@@ -13,6 +13,19 @@ fn candidates_of_uncollected_partitions_are_never_retire_candidates() {
 }
 
 #[test]
+fn only_collected_keys_absent_from_the_live_set_are_suspects() {
+    let k = |p: u64, l: u64| nanobpmn_engine_core::compose_key(p, l);
+    let collected: std::collections::BTreeSet<u64> = [0].into_iter().collect();
+    let live: std::collections::BTreeSet<Key> = [k(0, 5)].into_iter().collect();
+    assert!(!is_orphan_suspect(k(0, 5), &live, &collected), "running");
+    assert!(is_orphan_suspect(k(0, 6), &live, &collected), "orphan");
+    assert!(
+        !is_orphan_suspect(k(1, 7), &live, &collected),
+        "uncollected partition"
+    );
+}
+
+#[test]
 fn sweep_is_barred_until_recovery_is_authoritative() {
     // Raft bootstrap still pending (delayed): not authoritative yet.
     assert!(!orphan_sweep_admitted(false, false, 0));

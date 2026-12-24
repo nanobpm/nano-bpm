@@ -8237,6 +8237,39 @@ impl ReadStore {
             .collect()
     }
 
+    /// Keys of the `Active` rows `suspect` accepts, read in keyset pages of
+    /// [`ACTIVE_KEY_PAGE`] so the scan never holds the whole active backlog
+    /// nor the store lock across it (#4311). The orphan sweep passes "absent
+    /// from the live set", so it keeps only the few keys worth judging. Like
+    /// [`Self::active_instance_candidates`], capture this BEFORE the live set
+    /// that decides the retire (#3106). Empty on a read error (retires
+    /// nothing).
+    pub fn active_instance_keys_where(&self, suspect: &dyn Fn(Key) -> bool) -> Vec<Key> {
+        let mut out = Vec::new();
+        let mut after = i64::MIN;
+        loop {
+            let page: rusqlite::Result<Vec<i64>> = {
+                let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+                conn.prepare_cached(
+                    "SELECT key FROM process_instances \
+                     WHERE state = 0 AND key > ?1 ORDER BY key LIMIT ?2",
+                )
+                .and_then(|mut stmt| {
+                    stmt.query_map(params![after, ACTIVE_KEY_PAGE], |r| r.get(0))?
+                        .collect()
+                })
+            };
+            let Ok(page) = page else {
+                return Vec::new();
+            };
+            let Some(&last) = page.last() else {
+                return out;
+            };
+            after = last;
+            out.extend(page.into_iter().map(|k| k as Key).filter(|k| suspect(*k)));
+        }
+    }
+
     /// Reconciles orphaned `Active` rows against authoritative engine state.
     ///
     /// A read row can be stranded in `Active` (`state = 0`) when its CREATE was
@@ -10260,6 +10293,9 @@ impl ReadStore {
         self.rows_matching(PushdownTable::UserTasks, pushdown, map_user_task)
     }
 }
+
+/// Page size of [`ReadStore::active_instance_keys_where`].
+const ACTIVE_KEY_PAGE: i64 = 1_000;
 
 /// Above this many `$in` values a pushdown predicate is skipped (left to the
 /// in-memory matcher) so the statement stays well inside SQLite's bound-
@@ -23455,6 +23491,40 @@ mod definition_xml_tests {
 
         // Net gauge over the whole life is zero, and the row is terminal.
         assert_eq!(store.active_instance_count(), 0);
+    }
+
+    #[test]
+    fn active_instance_keys_where_pages_the_whole_backlog_and_keeps_only_suspects() {
+        use super::ACTIVE_KEY_PAGE;
+        let store = ReadStore::open(None).expect("open");
+        let last = ACTIVE_KEY_PAGE as u64 * 2 + 1;
+        let events: Vec<Event> = (1..=last)
+            .map(|k| Event::ProcessInstanceCreated {
+                instance_key: k,
+                process_id: "p".to_string(),
+                variables: std::collections::BTreeMap::new(),
+                created_at: 0,
+                tags: Vec::new(),
+                business_id: None,
+                process_definition_key: 0,
+                version: 0,
+                parent_process_instance_key: None,
+                parent_element_instance_key: None,
+            })
+            .chain([Event::ProcessInstanceCompleted { instance_key: 2 }])
+            .collect();
+        store.export(&events.iter().collect::<Vec<_>>()).unwrap();
+        assert_eq!(
+            store.active_instance_keys_where(&|_| true),
+            store.active_instance_candidates()
+        );
+        // One suspect per page, page edges included; the ended row never.
+        let page = ACTIVE_KEY_PAGE as u64;
+        let suspects = [1, 2, page + 1, last];
+        assert_eq!(
+            store.active_instance_keys_where(&|k| suspects.contains(&k)),
+            vec![1, page + 1, last]
+        );
     }
 
     #[test]

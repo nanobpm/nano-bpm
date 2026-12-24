@@ -2634,9 +2634,22 @@ impl ReadModel {
         (restored, complete)
     }
 
-    /// Every shard's `Active` row keys, grouped by owning shard — the retire
-    /// candidates for [`Self::reconcile_orphaned_active`]; capture BEFORE the
-    /// live set (#3106).
+    /// Every shard's `Active` row keys `suspect` accepts, grouped by owning
+    /// shard — the retire candidates for
+    /// [`Self::reconcile_orphaned_active_scoped`], read in bounded pages
+    /// (#4311). Capture BEFORE the live set that decides the retire (#3106).
+    pub fn orphan_suspects(&self, suspect: &dyn Fn(Key) -> bool) -> OrphanCandidates {
+        OrphanCandidates {
+            per_shard: self
+                .shards
+                .iter()
+                .map(|s| s.active_instance_keys_where(suspect))
+                .collect(),
+        }
+    }
+
+    /// Every shard's `Active` row keys, grouped by owning shard: the
+    /// unfiltered [`Self::orphan_suspects`].
     pub fn active_instance_candidates(&self) -> OrphanCandidates {
         OrphanCandidates {
             per_shard: self
