@@ -427,7 +427,7 @@ impl ServerImpl {
                     probe.push(eq_int("decisionInstanceKey", key));
                     let spec = QuerySpec {
                         predicates: probe,
-                        sort: None,
+                        sort: Vec::new(),
                         cursor: None,
                         direction: layer::PageDirection::After,
                         limit: 1,
@@ -444,14 +444,14 @@ impl ServerImpl {
                         return Ok(None);
                     }
                     Some(layer::Cursor {
-                        sort_value: Value::Int(key),
+                        sort_values: vec![Value::Int(key)],
                         key,
                     })
                 }
             };
             let spec = QuerySpec {
                 predicates,
-                sort: None,
+                sort: Vec::new(),
                 cursor,
                 direction: layer::PageDirection::After,
                 limit,
