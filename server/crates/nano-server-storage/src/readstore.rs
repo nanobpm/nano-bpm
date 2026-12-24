@@ -3577,6 +3577,83 @@ mod tests {
         assert_eq!(groups[0].version_count, 3);
     }
 
+    /// #4325 review: the bounded definition window is enforced on the
+    /// key-deduplicated union across shards, not per shard. Replicated rows fit
+    /// at the cap after dedup, a union of non-nested shards past the cap is
+    /// rejected even though each shard fits, and `is_latest` is re-derived
+    /// when a lagging shard is read first.
+    #[test]
+    fn definition_window_is_enforced_on_the_deduplicated_union() {
+        use nanobpmn_engine_core::ProcessBuilder;
+        let pd = |key: u64, version: i32| Event::ProcessDeployed {
+            deployment_key: key,
+            process_definition_key: key,
+            version,
+            process: ProcessBuilder::new("p")
+                .start_event("s")
+                .end_event("e")
+                .connect("s", "e")
+                .build()
+                .unwrap(),
+        };
+        // Lagging shard first: {v1, v2} vs {v1, v2, v3}; 3 distinct rows.
+        let lagging = shard();
+        let current = shard();
+        lagging.export(&[&pd(10, 1), &pd(11, 2)]).unwrap();
+        current
+            .export(&[&pd(10, 1), &pd(11, 2), &pd(12, 3)])
+            .unwrap();
+        let model = ReadModel::from_shards(vec![(0, lagging), (1, current)]);
+        let mut got: Vec<(u64, bool)> = model
+            .process_definitions_within(3)
+            .unwrap()
+            .expect("3 distinct rows fit a window of 3 after dedup")
+            .iter()
+            .map(|r| (r.key, r.is_latest))
+            .collect();
+        got.sort();
+        assert_eq!(got, vec![(10, false), (11, false), (12, true)]);
+        assert!(model.process_definitions_within(2).unwrap().is_none());
+
+        // Non-nested shards: each holds 2 (fits a window of 2), the union 3.
+        let a = shard();
+        let b = shard();
+        a.export(&[&pd(10, 1), &pd(11, 2)]).unwrap();
+        b.export(&[&pd(11, 2), &pd(12, 3)]).unwrap();
+        let model = ReadModel::from_shards(vec![(0, a), (1, b)]);
+        assert!(model.process_definitions_within(2).unwrap().is_none());
+        assert_eq!(
+            model.process_definitions_within(3).unwrap().unwrap().len(),
+            3
+        );
+    }
+
+    /// #4325 review: a shard-less observer serves the window from its
+    /// definition mirror, at the cap and rejecting past it.
+    #[test]
+    fn definition_window_reads_the_shardless_mirror() {
+        use nanobpmn_engine_core::ProcessBuilder;
+        let pd = |key: u64, version: i32| Event::ProcessDeployed {
+            deployment_key: key,
+            process_definition_key: key,
+            version,
+            process: ProcessBuilder::new("p")
+                .start_event("s")
+                .end_event("e")
+                .connect("s", "e")
+                .build()
+                .unwrap(),
+        };
+        let model = ReadModel::from_shards(Vec::new());
+        model
+            .replace_definition_mirror(&[pd(10, 1), pd(11, 2)])
+            .unwrap();
+        let rows = model.process_definitions_within(2).unwrap().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.iter().filter(|r| r.is_latest).count(), 1);
+        assert!(model.process_definitions_within(1).unwrap().is_none());
+    }
+
     /// #2284 shard lag: one shard holds p v1, another p v1+v2 (and likewise a
     /// DMN v1 vs v2). The merged listings must mark exactly one process version
     /// latest and return only the newest decision/DRG per id.

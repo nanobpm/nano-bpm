@@ -719,8 +719,10 @@ fn definition_window_exceeded(window: usize) -> String {
     format!(
         "more than {window} process definitions are deployed; this search \
          (offset paging, isLatestVersion, or a filter or sort the query layer does not \
-         support) cannot be served over them. Filter by processDefinitionId, \
-         processDefinitionKey, version or state with cursor paging instead"
+         support) cannot be served over them. Send the request to a node that owns \
+         partitions, using cursor paging and only the filters and sorts the query \
+         layer supports (processDefinitionId, processDefinitionKey, version or state); \
+         a shard-less observer always serves this search from the bounded window"
     )
 }
 
