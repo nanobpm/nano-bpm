@@ -3154,9 +3154,6 @@ mod tests {
         (addr, rx)
     }
 
-    /// Serves one connection per `(status_line, body)`, in order; an epoch
-    /// reservation that is not scripted first (`404` scripted for it) is
-    /// skipped. Sends each raw request on `tx`.
     /// Read one whole HTTP/1.1 request: the head up to `\r\n\r\n`, then
     /// `content-length` body bytes (or a chunked body up to its last chunk).
     /// Framed, never timer-based (#4296): answering after a read timeout
@@ -3184,7 +3181,7 @@ mod tests {
                 }
                 let body = &req[body_start..];
                 let done = if chunked {
-                    body.windows(5).any(|w| w == b"0\r\n\r\n")
+                    chunked_body_complete(body)
                 } else {
                     body.len() >= content_length.unwrap_or(0)
                 };
@@ -3197,6 +3194,74 @@ mod tests {
                 Ok(n) => req.extend_from_slice(&buf[..n]),
             }
         }
+    }
+
+    /// Whether `body` holds a whole chunked body: every chunk's declared
+    /// payload, then the zero-size last chunk and its (possibly empty)
+    /// trailers. Walks the framing, so bytes that merely look like a
+    /// terminator inside an incomplete chunk payload never end the read.
+    fn chunked_body_complete(body: &[u8]) -> bool {
+        let mut pos = 0;
+        loop {
+            let Some(rest) = body.get(pos..) else {
+                return false;
+            };
+            let Some(eol) = rest.windows(2).position(|w| w == b"\r\n") else {
+                return false;
+            };
+            let line = String::from_utf8_lossy(&rest[..eol]);
+            let hex = line.split(';').next().unwrap_or("").trim();
+            let Ok(size) = usize::from_str_radix(hex, 16) else {
+                // Malformed framing: stop reading; the test fails on content.
+                return true;
+            };
+            pos += eol + 2;
+            if size == 0 {
+                // Trailers end at an empty line.
+                let tail = body.get(pos..).unwrap_or_default();
+                return tail.starts_with(b"\r\n") || tail.windows(4).any(|w| w == b"\r\n\r\n");
+            }
+            pos += size + 2;
+            if body.len() < pos {
+                return false;
+            }
+        }
+    }
+
+    /// #4296: a chunk payload that arrives in pieces is read whole, even
+    /// when a piece ends in bytes that look like the last chunk.
+    #[test]
+    fn chunked_body_complete_follows_chunk_framing() {
+        assert!(!chunked_body_complete(b"10\r\n\r\n"));
+        assert!(!chunked_body_complete(b"10\r\n0\r\n\r\n"));
+        assert!(!chunked_body_complete(b"5\r\nhello\r\n"));
+        assert!(!chunked_body_complete(b"5\r\nhello\r\n0\r\n"));
+        assert!(chunked_body_complete(b"5\r\nhello\r\n0\r\n\r\n"));
+        assert!(chunked_body_complete(b"3;x=y\r\nabc\r\n0\r\nT: v\r\n\r\n"));
+        assert!(!chunked_body_complete(b"3\r\nabc\r\n0\r\nT: v\r\n"));
+        assert!(chunked_body_complete(
+            b"10\r\n0\r\n\r\n0123456789a\r\n0\r\n\r\n"
+        ));
+    }
+
+    /// #4296: a fragmented chunked request is read up to its last chunk.
+    #[test]
+    fn read_http_request_waits_for_fragmented_chunks() {
+        use std::io::Write as _;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = std::thread::spawn(move || {
+            let mut c = std::net::TcpStream::connect(addr).unwrap();
+            c.write_all(b"POST /x HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n10\r\n\r\n")
+                .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            c.write_all(b"0123456789ab\r\n\r\n0\r\n\r\n").unwrap();
+            c
+        });
+        let (mut sock, _) = listener.accept().unwrap();
+        let req = read_http_request(&mut sock);
+        assert!(String::from_utf8_lossy(&req).ends_with("0123456789ab\r\n\r\n0\r\n\r\n"));
+        drop(client.join().unwrap());
     }
 
     /// #4296: a request whose body arrives long after its head (a starved
@@ -3220,6 +3285,9 @@ mod tests {
         drop(client.join().unwrap());
     }
 
+    /// Serves one connection per `(status_line, body)`, in order; an epoch
+    /// reservation that is not scripted first (`404` scripted for it) is
+    /// skipped. Sends each raw request on `tx`.
     fn scripted(
         listener: &std::net::TcpListener,
         script: &[(&str, &str)],
