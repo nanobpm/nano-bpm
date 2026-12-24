@@ -2082,8 +2082,9 @@ impl ReadModel {
     /// to a newer version after collection contributes its newer row when
     /// that row still matches `predicates` and `keep` (#4357 review), so a
     /// concurrent redeploy never drops an id. The versions are probed in
-    /// batches of [`LATEST_PROBE_CHUNK`] ids per shard (two `IN` queries on
-    /// one snapshot), and only with several definition shards (a single
+    /// batches of [`LATEST_PROBE_CHUNK`] ids per shard on one snapshot: an
+    /// id/version metadata query, then full rows only for ids whose version
+    /// advanced (#4357 review), and only with several definition shards (a single
     /// store holds one version per id).
     fn latest_matching<T>(
         &self,
@@ -2142,11 +2143,6 @@ impl ReadModel {
                 budget: RowBudget(batch.len().saturating_add(1).saturating_mul(2)),
                 explain: false,
             };
-            let id_pred = Predicate::new(
-                id_field,
-                Op::In,
-                batch.iter().cloned().map(Value::Text).collect(),
-            );
             let spec_of = |preds: Vec<Predicate>| QuerySpec {
                 predicates: preds,
                 sort: Vec::new(),
@@ -2154,32 +2150,63 @@ impl ReadModel {
                 direction: PageDirection::After,
                 limit: batch.len(),
             };
-            let version_spec = spec_of(vec![id_pred.clone()]);
-            let mut matching_preds = predicates.to_vec();
-            matching_preds.push(id_pred);
-            let matching_spec = spec_of(matching_preds);
+            let column_of = |name: &str| {
+                resource
+                    .fields
+                    .iter()
+                    .find(|f| f.name == name)
+                    .map(|f| f.column)
+                    .ok_or_else(|| {
+                        nanobpmn_read_model::query::ReadModelError::from(
+                            rusqlite::Error::InvalidColumnName(name.to_string()),
+                        )
+                    })
+            };
+            let id_col = column_of(id_field)?;
+            let version_col = column_of("version")?;
+            let placeholders = vec!["?"; batch.len()].join(",");
+            let version_sql = format!(
+                "SELECT {id_col}, {version_col} FROM {} WHERE {id_col} IN ({placeholders})",
+                resource.table
+            );
             for shard in &shards {
+                // One snapshot per shard: a cheap id/version probe, then the
+                // full matching rows only for ids whose version advanced past
+                // the newest seen so far (#4357 review) — an unchanged shard
+                // costs one metadata query per batch, no row fetches.
+                let known = newest.clone();
                 let (versions, matching) = shard.with_read_conn(|conn| {
-                    let (versions, _) = select_page(
-                        conn,
-                        resource,
-                        &version_spec,
-                        opts,
-                        |_, _, _| Ok(true),
-                        |c, keys| fetch(c, keys).map_err(Into::into),
-                    )?;
+                    let mut stmt = conn.prepare_cached(&version_sql)?;
+                    let versions: Vec<(String, i32)> = stmt
+                        .query_map(rusqlite::params_from_iter(batch.iter()), |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, i32>(1)?))
+                        })?
+                        .collect::<rusqlite::Result<_>>()?;
+                    let advanced: Vec<String> = versions
+                        .iter()
+                        .filter(|(id, v)| known.get(id).is_none_or(|k| v > k))
+                        .map(|(id, _)| id.clone())
+                        .collect();
+                    if advanced.is_empty() {
+                        return Ok((versions, Vec::new()));
+                    }
+                    let mut preds = predicates.to_vec();
+                    preds.push(Predicate::new(
+                        id_field,
+                        Op::In,
+                        advanced.iter().cloned().map(Value::Text).collect(),
+                    ));
                     let (matching, _) = select_page(
                         conn,
                         resource,
-                        &matching_spec,
+                        &spec_of(preds),
                         opts,
                         |_, _, _| Ok(true),
                         |c, keys| fetch(c, keys).map_err(Into::into),
                     )?;
-                    Ok((versions.items, matching.items))
+                    Ok((versions, matching.items))
                 })?;
-                for row in &versions {
-                    let (id, version) = id_version(row);
+                for (id, version) in versions {
                     let v = newest.entry(id).or_insert(version);
                     if version > *v {
                         *v = version;
