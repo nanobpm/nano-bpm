@@ -73,11 +73,14 @@ fn scope_is_empty(scope: &nanobpmn_engine_core::identity::read_scope::ReadScope)
     matches!(scope, nanobpmn_engine_core::identity::read_scope::ReadScope::Only(ids) if ids.is_empty())
 }
 
-/// The 400 detail when a fallback matches more rows than it may sort.
+/// The 400 detail when a fallback matches more rows than it may sort, or
+/// reaches its scan bound before it finishes (the read reports both as
+/// truncated, so the detail must not claim the match count alone).
 fn too_many_rows_detail(what: &str) -> String {
     format!(
-        "more than {DECISION_FALLBACK_MAX_ROWS} {what} match; sorting or offset-paging them \
-         needs a narrower filter (the default order with cursor paging pages any number)"
+        "this {what} search matches more than {DECISION_FALLBACK_MAX_ROWS} rows or reaches its \
+         scan bound; sorting or offset-paging it needs a narrower filter (the default order \
+         with cursor paging pages any number)"
     )
 }
 
