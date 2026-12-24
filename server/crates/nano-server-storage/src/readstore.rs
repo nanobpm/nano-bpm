@@ -273,6 +273,13 @@ impl ProjectionSink for ReadStore {
 }
 
 /// How many times the deferred deletion reconcile is tried at boot (#3448).
+/// Rows one chunk of a bounded matching read fetches (#4310).
+const MATCHING_CHUNK: usize = 1024;
+/// A bounded matching read scans at most this many times its cap per shard
+/// (#4310): a residual that rejects most SQL-selected rows ends there.
+const MATCHING_SCAN_FACTOR: usize = 4;
+/// Ids per batched latest-version probe (#4310), under SQLite's bind cap.
+const LATEST_PROBE_CHUNK: usize = 500;
 const DEFERRED_RECONCILE_ATTEMPTS: u32 = 6;
 /// The first retry delay; each further retry doubles it (~3 s total).
 const DEFERRED_RECONCILE_BASE_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
@@ -1847,20 +1854,27 @@ impl ReadModel {
         Ok(())
     }
 
-    /// The rows of `resource` matching `predicates` (#4310): a query-layer
-    /// read (ADR 0073) of each shard — or, with `definitions`, of each
-    /// definition shard, which on a shard-less observer is its definition
-    /// mirror — in key order, phase 2 `fetch`ing only the matched keys.
-    /// At most `cap` rows are returned over all shards; the flag reports
-    /// that more match. It backs the in-memory search fallbacks (a sort the
-    /// layer does not page, an offset, a restricted caller), so they read
-    /// what the filter selects, bounded, never a whole table.
+    /// The rows of `resource` matching `predicates` and `keep` (#4310): a
+    /// query-layer read (ADR 0073) of each shard — or, with `definitions`,
+    /// of each definition shard, which on a shard-less observer is its
+    /// definition mirror — in key order and in chunks, phase 2 `fetch`ing
+    /// only the matched keys. `keep` is the caller's residual (its full
+    /// matcher and read scope): only rows it keeps count toward `cap`, so a
+    /// filter form SQL does not express, or a restricted caller, never
+    /// exhausts the cap on rows it then discards. Each shard keeps at most
+    /// `cap` rows and scans at most [`MATCHING_SCAN_FACTOR`]` × cap`; the
+    /// flag reports that more match (or the scan bound was hit). The kept
+    /// rows of all shards are returned: the caller reconciles and counts
+    /// them. It backs the in-memory search fallbacks (a sort the layer does
+    /// not page, an offset, a restricted caller), so they read what the
+    /// filter selects, bounded, never a whole table.
     fn select_matching_rows<T>(
         &self,
         definitions: bool,
         resource: &nanobpmn_read_model::query::ResourceDecl,
         predicates: &[nanobpmn_read_model::query::Predicate],
         cap: usize,
+        keep: &dyn Fn(&T) -> bool,
         fetch: impl Fn(&rusqlite::Connection, &[i64]) -> rusqlite::Result<Vec<T>>,
     ) -> Result<(Vec<T>, bool), nanobpmn_read_model::query::ReadModelError> {
         use nanobpmn_read_model::query::{
@@ -1871,65 +1885,95 @@ impl ReadModel {
         } else {
             self.shards.clone()
         };
-        // Every predicate the decision handlers push is SQL (no residual),
-        // so a shard scans at most `limit + 1` rows; the budget is a guard.
+        let chunk = MATCHING_CHUNK.min(cap.saturating_add(1)).max(1);
+        // Every predicate is SQL (no residual), so a chunk scans at most
+        // `chunk + 1` rows; the budget is a guard.
         let opts = ReadOptions {
-            budget: RowBudget(cap.saturating_add(1).saturating_mul(2)),
+            budget: RowBudget(chunk.saturating_add(1).saturating_mul(2)),
             explain: false,
         };
+        let max_scan = cap.saturating_mul(MATCHING_SCAN_FACTOR).max(chunk);
         let mut rows: Vec<T> = Vec::new();
         let mut more = false;
         for shard in &shards {
-            let spec = QuerySpec {
-                predicates: predicates.to_vec(),
-                sort: Vec::new(),
-                cursor: None,
-                direction: PageDirection::After,
-                limit: cap.saturating_sub(rows.len()),
-            };
-            let (page, _) = shard.with_read_conn(|conn| {
-                select_page(
-                    conn,
-                    resource,
-                    &spec,
-                    opts,
-                    |_, _, _| Ok(true),
-                    |c, keys| fetch(c, keys).map_err(Into::into),
-                )
-            })?;
-            more |= page.has_more;
-            rows.extend(page.items);
+            let mut kept = 0usize;
+            let mut scanned = 0usize;
+            let mut cursor = None;
+            loop {
+                let spec = QuerySpec {
+                    predicates: predicates.to_vec(),
+                    sort: Vec::new(),
+                    cursor: cursor.take(),
+                    direction: PageDirection::After,
+                    limit: chunk,
+                };
+                let (page, _) = shard.with_read_conn(|conn| {
+                    select_page(
+                        conn,
+                        resource,
+                        &spec,
+                        opts,
+                        |_, _, _| Ok(true),
+                        |c, keys| fetch(c, keys).map_err(Into::into),
+                    )
+                })?;
+                scanned = scanned.saturating_add(page.items.len());
+                for row in page.items {
+                    if keep(&row) {
+                        kept = kept.saturating_add(1);
+                        rows.push(row);
+                    }
+                }
+                if kept > cap {
+                    more = true;
+                    break;
+                }
+                if !page.has_more {
+                    break;
+                }
+                if scanned >= max_scan {
+                    more = true;
+                    break;
+                }
+                cursor = page.last;
+            }
         }
         Ok((rows, more))
     }
 
-    /// The decision-instance rows matching `predicates` over every shard,
-    /// at most `cap`, plus whether more match (#4310). See
+    /// The decision-instance rows matching `predicates` and `keep` over
+    /// every shard, at most `cap`, plus whether more match (#4310). See
     /// [`Self::select_matching_rows`].
     pub fn decision_instances_matching(
         &self,
         predicates: &[nanobpmn_read_model::query::Predicate],
         cap: usize,
+        keep: &dyn Fn(&DecisionInstanceRow) -> bool,
     ) -> Result<(Vec<DecisionInstanceRow>, bool), nanobpmn_read_model::query::ReadModelError> {
-        self.select_matching_rows(
+        let (rows, more) = self.select_matching_rows(
             false,
             &nanobpmn_read_model::query::resources::decisions::DECISION_INSTANCES,
             predicates,
             cap,
+            keep,
             nanobpmn_read_model::fetch_decision_instances,
-        )
+        )?;
+        let more = more || rows.len() > cap;
+        Ok((rows, more))
     }
 
-    /// The latest-version decision definitions matching `predicates`, at
-    /// most `cap`, plus whether more match (#4310) — the same rows
-    /// [`Self::decision_definitions`] holds and the filter selects. With
-    /// several definition shards a lagging shard may still hold an older
-    /// version of an id: that row is dropped when any shard holds a newer
-    /// one, exactly as the loader reconciles before it filters.
+    /// The latest-version decision definitions matching `predicates` and
+    /// `keep`, at most `cap`, plus whether more match (#4310) — the same
+    /// rows [`Self::decision_definitions`] holds and the filter selects.
+    /// With several definition shards a lagging shard may still hold an
+    /// older version of an id: that row is dropped when any shard holds a
+    /// newer one, exactly as the loader reconciles before it filters. The
+    /// cap counts the reconciled rows, never a duplicate or stale one.
     pub fn decision_definitions_matching(
         &self,
         predicates: &[nanobpmn_read_model::query::Predicate],
         cap: usize,
+        keep: &dyn Fn(&DecisionDefinitionRow) -> bool,
     ) -> Result<(Vec<DecisionDefinitionRow>, bool), nanobpmn_read_model::query::ReadModelError>
     {
         let (rows, more) = self.select_matching_rows(
@@ -1937,15 +1981,17 @@ impl ReadModel {
             &nanobpmn_read_model::query::resources::decisions::DECISION_DEFINITIONS,
             predicates,
             cap,
+            keep,
             nanobpmn_read_model::fetch_decision_definitions,
         )?;
         let rows = self.latest_matching(
             rows,
             &nanobpmn_read_model::query::resources::decisions::DECISION_DEFINITIONS,
             "decisionDefinitionId",
-            "version",
             |r| (r.decision_id.clone(), r.version),
+            nanobpmn_read_model::fetch_decision_definitions,
         )?;
+        let more = more || rows.len() > cap;
         Ok((rows, more))
     }
 
@@ -1955,6 +2001,7 @@ impl ReadModel {
         &self,
         predicates: &[nanobpmn_read_model::query::Predicate],
         cap: usize,
+        keep: &dyn Fn(&DecisionRequirementsRow) -> bool,
     ) -> Result<(Vec<DecisionRequirementsRow>, bool), nanobpmn_read_model::query::ReadModelError>
     {
         let (rows, more) = self.select_matching_rows(
@@ -1962,15 +2009,17 @@ impl ReadModel {
             &nanobpmn_read_model::query::resources::decisions::DECISION_REQUIREMENTS,
             predicates,
             cap,
+            keep,
             nanobpmn_read_model::fetch_decision_requirements,
         )?;
         let rows = self.latest_matching(
             rows,
             &nanobpmn_read_model::query::resources::decisions::DECISION_REQUIREMENTS,
             "decisionRequirementsId",
-            "version",
             |r| (r.drg_id.clone(), r.version),
+            nanobpmn_read_model::fetch_decision_requirements,
         )?;
+        let more = more || rows.len() > cap;
         Ok((rows, more))
     }
 
@@ -1978,19 +2027,20 @@ impl ReadModel {
     /// matched definition rows (#4310): one row per id (the first of the
     /// highest version seen), and none for an id some definition shard holds
     /// at a newer version — that newer row did not match the filter, and the
-    /// loader would have filtered it, not the stale one. One indexed probe per
-    /// id, and only with several definition shards (a single store holds one
-    /// version per id).
+    /// loader would have filtered it, not the stale one. The versions are
+    /// probed in batches of [`LATEST_PROBE_CHUNK`] ids per shard (one `IN`
+    /// query each), and only with several definition shards (a single store
+    /// holds one version per id).
     fn latest_matching<T>(
         &self,
         rows: Vec<T>,
         resource: &nanobpmn_read_model::query::ResourceDecl,
         id_field: &str,
-        version_field: &str,
         id_version: impl Fn(&T) -> (String, i32),
+        fetch: impl Fn(&rusqlite::Connection, &[i64]) -> rusqlite::Result<Vec<T>>,
     ) -> Result<Vec<T>, nanobpmn_read_model::query::ReadModelError> {
         use nanobpmn_read_model::query::{
-            Op, PageDirection, Predicate, QuerySpec, ReadOptions, RowBudget, Value,
+            Op, PageDirection, Predicate, QuerySpec, ReadOptions, RowBudget, Value, select_page,
         };
         let shards = self.definition_shards();
         if shards.len() <= 1 {
@@ -2014,37 +2064,54 @@ impl ReadModel {
                 }
             }
         }
-        let opts = ReadOptions {
-            budget: RowBudget(4),
-            explain: false,
-        };
-        let mut kept = Vec::with_capacity(out.len());
-        for row in out {
-            let (id, version) = id_version(&row);
+        // The highest version any definition shard holds per matched id.
+        let ids: Vec<String> = slot.into_keys().collect();
+        let mut newest: BTreeMap<String, i32> = BTreeMap::new();
+        for batch in ids.chunks(LATEST_PROBE_CHUNK) {
+            // A shard holds one version per id, so a batch selects at most
+            // `batch.len()` rows; the budget is a guard.
+            let opts = ReadOptions {
+                budget: RowBudget(batch.len().saturating_add(1).saturating_mul(2)),
+                explain: false,
+            };
             let spec = QuerySpec {
-                predicates: vec![
-                    Predicate::new(id_field, Op::Eq, vec![Value::Text(id)]),
-                    Predicate::new(version_field, Op::Gt, vec![Value::Int(i64::from(version))]),
-                ],
+                predicates: vec![Predicate::new(
+                    id_field,
+                    Op::In,
+                    batch.iter().cloned().map(Value::Text).collect(),
+                )],
                 sort: Vec::new(),
                 cursor: None,
                 direction: PageDirection::After,
-                limit: 1,
+                limit: batch.len(),
             };
-            let mut newer = false;
             for shard in &shards {
-                let (page, _) =
-                    shard.select_keys(resource, &spec, opts, &mut |_, _, _| Ok(true))?;
-                if !page.items.is_empty() {
-                    newer = true;
-                    break;
+                let (page, _) = shard.with_read_conn(|conn| {
+                    select_page(
+                        conn,
+                        resource,
+                        &spec,
+                        opts,
+                        |_, _, _| Ok(true),
+                        |c, keys| fetch(c, keys).map_err(Into::into),
+                    )
+                })?;
+                for row in &page.items {
+                    let (id, version) = id_version(row);
+                    let v = newest.entry(id).or_insert(version);
+                    if version > *v {
+                        *v = version;
+                    }
                 }
             }
-            if !newer {
-                kept.push(row);
-            }
         }
-        Ok(kept)
+        Ok(out
+            .into_iter()
+            .filter(|row| {
+                let (id, version) = id_version(row);
+                newest.get(&id).is_none_or(|v| *v <= version)
+            })
+            .collect())
     }
 
     /// Archive-aware [`Self::decision_evaluation_keys_by_requirements`]
@@ -3852,7 +3919,9 @@ mod tests {
         use nanobpmn_read_model::query::{Op, Predicate, Value};
         let eq = |field: &str, v: Value| vec![Predicate::new(field, Op::Eq, vec![v])];
         let dec = |p: &[Predicate]| {
-            let (rows, more) = model.decision_definitions_matching(p, 100).unwrap();
+            let (rows, more) = model
+                .decision_definitions_matching(p, 100, &|_| true)
+                .unwrap();
             assert!(!more);
             rows.iter()
                 .map(|r| (r.decision_id.clone(), r.version))
@@ -3865,7 +3934,9 @@ mod tests {
         );
         assert!(dec(&eq("version", Value::Int(1))).is_empty());
         let drg = |p: &[Predicate]| {
-            let (rows, more) = model.decision_requirements_matching(p, 100).unwrap();
+            let (rows, more) = model
+                .decision_requirements_matching(p, 100, &|_| true)
+                .unwrap();
             assert!(!more);
             rows.iter()
                 .map(|r| (r.drg_id.clone(), r.version))
@@ -3874,9 +3945,31 @@ mod tests {
         assert_eq!(drg(&[]), vec![("drg".to_string(), 2)]);
         assert!(drg(&eq("version", Value::Int(1))).is_empty());
         // The cap bounds the read and reports that more rows match.
-        let (rows, more) = model.decision_definitions_matching(&[], 0).unwrap();
-        assert!(rows.is_empty());
+        let (rows, more) = model
+            .decision_definitions_matching(&[], 0, &|_| true)
+            .unwrap();
+        assert_eq!(rows.len(), 1);
         assert!(more);
+        // #4357 review: the cap counts reconciled rows — the id both shards
+        // hold (and the lagging shard's stale version) is one match, so a
+        // cap of one is not exceeded.
+        let (rows, more) = model
+            .decision_definitions_matching(&[], 1, &|_| true)
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(!more);
+        let (rows, more) = model
+            .decision_requirements_matching(&[], 1, &|_| true)
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(!more);
+        // #4357 review: the caller's residual (scope, advanced matcher)
+        // runs before the cap, so rows it rejects never exhaust it.
+        let (rows, more) = model
+            .decision_definitions_matching(&[], 0, &|_| false)
+            .unwrap();
+        assert!(rows.is_empty());
+        assert!(!more);
     }
 
     /// The bounded newest-first page merges shards exactly like a full

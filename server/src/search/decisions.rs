@@ -46,6 +46,12 @@ fn fallback_rows<T>(
     }
 }
 
+/// A restricted caller who may read no decision: the fallback answers an
+/// empty page without reading (#4310).
+fn scope_is_empty(scope: &nanobpmn_engine_core::identity::read_scope::ReadScope) -> bool {
+    matches!(scope, nanobpmn_engine_core::identity::read_scope::ReadScope::Only(ids) if ids.is_empty())
+}
+
 /// The 400 detail when a fallback matches more rows than it may sort.
 fn too_many_rows_detail(what: &str) -> String {
     format!(
@@ -283,6 +289,25 @@ pub(crate) fn decision_requirements_predicates(
 pub(crate) fn decision_instance_predicates(
     f: Option<&models::DecisionInstanceFilter>,
 ) -> Result<Option<Vec<Predicate>>, ()> {
+    instance_predicates(f, false)
+}
+
+/// The predicates of [`decision_instance_predicates`] for the forms SQL
+/// expresses, the advanced forms dropped (#4310): a superset of the
+/// filter's rows, which the fallback's residual matcher then narrows, so a
+/// filter mixing an exact key with an advanced date still reads one row.
+pub(crate) fn decision_instance_pushdown(
+    f: Option<&models::DecisionInstanceFilter>,
+) -> Option<Vec<Predicate>> {
+    instance_predicates(f, true).unwrap_or(None)
+}
+
+/// [`decision_instance_predicates`]; with `partial`, an advanced form is
+/// skipped (left to the residual matcher) instead of `Err(())`.
+fn instance_predicates(
+    f: Option<&models::DecisionInstanceFilter>,
+    partial: bool,
+) -> Result<Option<Vec<Predicate>>, ()> {
     let mut p = Vec::new();
     let Some(f) = f else {
         return Ok(Some(p));
@@ -304,11 +329,13 @@ pub(crate) fn decision_instance_predicates(
     match &f.decision_evaluation_instance_key {
         None => {}
         Some(EvalInstance::String(v)) => p.push(eq_text("decisionEvaluationInstanceKey", v)),
+        Some(_) if partial => {}
         Some(_) => return Err(()),
     }
     match &f.state {
         None => {}
         Some(State::DecisionInstanceStateEnum(e)) => p.push(eq_text("state", &e.to_string())),
+        Some(_) if partial => {}
         Some(_) => return Err(()),
     }
     if let Some(v) = &f.evaluation_failure {
@@ -319,6 +346,7 @@ pub(crate) fn decision_instance_predicates(
         Some(models::DateTimeFilterProperty::DateTimeUtc(dt)) => {
             p.push(eq_int("evaluationDate", dt.timestamp_millis()));
         }
+        Some(_) if partial => {}
         Some(_) => return Err(()),
     }
     if let Some(v) = &f.decision_definition_id {
@@ -349,26 +377,31 @@ pub(crate) fn decision_instance_predicates(
     match &f.business_id {
         None => {}
         Some(models::StringFilterProperty::String(v)) => p.push(eq_text("businessId", v)),
+        Some(_) if partial => {}
         Some(_) => return Err(()),
     }
     match &f.decision_definition_key {
         None => {}
         Some(DefKey::DecisionDefinitionKey(k)) => key!("decisionDefinitionKey", &k.0),
+        Some(_) if partial => {}
         Some(_) => return Err(()),
     }
     match &f.element_instance_key {
         None => {}
         Some(ElementKey::ElementInstanceKey(k)) => key!("elementInstanceKey", &k.0),
+        Some(_) if partial => {}
         Some(_) => return Err(()),
     }
     match &f.root_decision_definition_key {
         None => {}
         Some(DefKey::DecisionDefinitionKey(k)) => key!("rootDecisionDefinitionKey", &k.0),
+        Some(_) if partial => {}
         Some(_) => return Err(()),
     }
     match &f.decision_requirements_key {
         None => {}
         Some(DrgKey::DecisionRequirementsKey(k)) => key!("decisionRequirementsKey", &k.0),
+        Some(_) if partial => {}
         Some(_) => return Err(()),
     }
     Ok(Some(p))
@@ -574,18 +607,21 @@ impl ServerImpl {
             InstanceLayerRead::Fallback => {}
         }
         // Fallback (#4310): only the rows the pushed filter selects, bounded.
-        // An advanced filter form pushes nothing; the matcher below applies
-        // every form either way.
-        let rows = match decision_instance_predicates(filter) {
-            Ok(None) => FallbackRows::Rows(Vec::new()),
-            Ok(Some(p)) => fallback_rows(
-                self.store
-                    .decision_instances_matching(&p, DECISION_FALLBACK_MAX_ROWS),
-            ),
-            Err(()) => fallback_rows(
-                self.store
-                    .decision_instances_matching(&[], DECISION_FALLBACK_MAX_ROWS),
-            ),
+        // An advanced form is left out of the SQL; the full matcher and the
+        // caller's scope run as the read's residual, so only rows the page
+        // could hold count toward the cap.
+        let keep = |row: &readstore::DecisionInstanceRow| {
+            visible.admits(&row.decision_id)
+                && filter.is_none_or(|f| decision_instance_matches(f, row))
+        };
+        let rows = match decision_instance_pushdown(filter) {
+            _ if scope_is_empty(&visible) => FallbackRows::Rows(Vec::new()),
+            None => FallbackRows::Rows(Vec::new()),
+            Some(p) => fallback_rows(self.store.decision_instances_matching(
+                &p,
+                DECISION_FALLBACK_MAX_ROWS,
+                &keep,
+            )),
         };
         let rows = match rows {
             FallbackRows::Rows(rows) => rows,
@@ -598,11 +634,8 @@ impl ServerImpl {
             FallbackRows::Failed => return Err(()),
         };
 
-        let mut matched: Vec<&readstore::DecisionInstanceRow> = rows
-            .iter()
-            .filter(|row| visible.admits(&row.decision_id))
-            .filter(|row| filter.is_none_or(|f| decision_instance_matches(f, row)))
-            .collect();
+        // The read kept only visible, matching rows.
+        let mut matched: Vec<&readstore::DecisionInstanceRow> = rows.iter().collect();
 
         // A unique cursor key for stable sort tiebreak + cursors. The decision
         // count within one evaluation is unbounded, so a synthetic
@@ -723,12 +756,17 @@ impl ServerImpl {
         }
         // In-memory path: a requested sort, a backward cursor or an offset.
         // Fallback (#4310): only the rows the filter selects, bounded.
+        // The caller's scope is the read's residual, so only rows it may
+        // see count toward the cap.
+        let keep = |row: &readstore::DecisionDefinitionRow| visible.admits(&row.decision_id);
         let rows = match decision_definition_predicates(filter) {
+            _ if scope_is_empty(&visible) => FallbackRows::Rows(Vec::new()),
             None => FallbackRows::Rows(Vec::new()),
-            Some(p) => fallback_rows(
-                self.store
-                    .decision_definitions_matching(&p, DECISION_FALLBACK_MAX_ROWS),
-            ),
+            Some(p) => fallback_rows(self.store.decision_definitions_matching(
+                &p,
+                DECISION_FALLBACK_MAX_ROWS,
+                &keep,
+            )),
         };
         let rows = match rows {
             FallbackRows::Rows(rows) => rows,
@@ -871,10 +909,11 @@ impl ServerImpl {
         // Fallback (#4310): only the rows the filter selects, bounded.
         let rows = match decision_requirements_predicates(filter) {
             None => FallbackRows::Rows(Vec::new()),
-            Some(p) => fallback_rows(
-                self.store
-                    .decision_requirements_matching(&p, DECISION_FALLBACK_MAX_ROWS),
-            ),
+            Some(p) => fallback_rows(self.store.decision_requirements_matching(
+                &p,
+                DECISION_FALLBACK_MAX_ROWS,
+                &|_: &readstore::DecisionRequirementsRow| true,
+            )),
         };
         let rows = match rows {
             FallbackRows::Rows(rows) => rows,
