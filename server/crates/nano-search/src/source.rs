@@ -40,6 +40,10 @@ pub trait ReadSource {
     /// them), in no particular order; a key without an entry is skipped. The
     /// fetch phase of the audit-log searches on the query layer (#4138).
     fn audit_logs_by_keys(&self, keys: &[Key]) -> Vec<AuditLogRow>;
+    /// The generic-resource metadata of `keys`, in no particular order; a
+    /// key without a row is skipped. The fetch phase of `searchResources` on
+    /// the query layer (#4139).
+    fn resources_meta_by_keys(&self, keys: &[Key]) -> Vec<ResourceMetaRow>;
     fn form_by_key(&self, key: Key) -> Option<FormRow>;
     fn resource_by_key_meta(&self, key: Key) -> Option<ResourceMetaRow>;
     /// Phase 1 of a declarative search (ADR 0073): the page's keys in sort
@@ -155,6 +159,13 @@ macro_rules! impl_read_source {
             fn audit_logs_by_keys(&self, keys: &[u64]) -> Vec<$crate::readstore::AuditLogRow> {
                 let $s = self;
                 $inner.audit_logs_by_keys(keys)
+            }
+            fn resources_meta_by_keys(
+                &self,
+                keys: &[u64],
+            ) -> Vec<$crate::readstore::ResourceMetaRow> {
+                let $s = self;
+                $inner.resources_meta_by_keys(keys)
             }
             fn form_by_key(&self, key: u64) -> Option<$crate::readstore::FormRow> {
                 let $s = self;
