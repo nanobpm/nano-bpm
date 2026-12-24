@@ -3275,3 +3275,48 @@ async fn a_reclaim_supersedes_the_adoption_before_a_core_shutdown() {
     assert_eq!(node.receiver_adopted_for(p), None, "no adopted pin returns");
     shutdown_cluster(&nodes, handles).await;
 }
+
+/// #4280 review: a delayed accepted hand-off ack from an earlier incumbent
+/// (another node, or an epoch older than the adoption) never retires the
+/// newer adoption: the record and the sender-fencing pin stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stale_handoff_ack_keeps_the_newer_adoption() {
+    let (nodes, _peers, handles) = boot_observer_cluster(ReplicationMode::LeaderDurable).await;
+    let node = &nodes[1];
+    let p = followed_partition(node);
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(node, root.path());
+    let observer = u64::from(OBSERVER);
+    assert!(node.handle_promotion(p, 99, observer).await, "adopted");
+
+    let other = (0..4u64).find(|n| *n != observer && *n != 1).expect("peer");
+    assert!(node.reserve_handoff_epoch(p, 100, Some(other)).is_err());
+    assert!(node.reserve_handoff_epoch(p, 50, Some(observer)).is_err());
+    assert!(node.reserve_handoff_epoch(p, 100, None).is_err());
+    assert!(crate::adopted_lineage::is_recorded(root.path(), p));
+    assert_eq!(node.receiver_adopted_for(p), Some((99, observer)));
+    shutdown_cluster(&nodes, handles).await;
+}
+
+/// #4280 review: a reservation that cannot be made durable (an unreadable
+/// formed-epoch marker) fails before the adoption is retired, so the node
+/// keeps its durable receiver role and its inbound lineage fence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_reservation_keeps_the_adoption() {
+    let (nodes, _peers, handles) = boot_observer_cluster(ReplicationMode::LeaderDurable).await;
+    let node = &nodes[1];
+    let p = followed_partition(node);
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(node, root.path());
+    let observer = u64::from(OBSERVER);
+    assert!(node.handle_promotion(p, 99, observer).await, "adopted");
+    let marker = node.formed_epoch_marker(p).expect("marker path");
+    std::fs::create_dir_all(marker.parent().expect("parent")).expect("member dir");
+    std::fs::write(&marker, b"not an epoch").expect("unreadable marker");
+
+    assert!(node.reserve_handoff_epoch(p, 100, Some(observer)).is_err());
+    assert!(crate::adopted_lineage::is_recorded(root.path(), p));
+    assert_eq!(node.receiver_adopted_for(p), Some((99, observer)));
+    assert!(node.is_adopted_receiver(p));
+    shutdown_cluster(&nodes, handles).await;
+}

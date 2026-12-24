@@ -702,12 +702,20 @@ impl ServerImpl {
     /// updated) means this node must NOT take leadership. Without a data
     /// root there is no record. The in-memory pin is cleared by the caller
     /// once the new lineage is installed ([`Self::clear_adoption_pin`]).
-    pub(crate) fn supersede_adoption_before_leading(&self, p: u64) -> bool {
+    ///
+    /// `handoff_from` names the incumbent `(leader, epoch)` of a hand-off: a
+    /// stale one (not the adopted lineage, or older than it) is refused and
+    /// the adoption kept ([`adopted_lineage::supersede_adoption`]).
+    pub(crate) fn supersede_adoption_before_leading(
+        &self,
+        p: u64,
+        handoff_from: Option<(u64, u64)>,
+    ) -> bool {
         let Some(root) = self.observer_promotion_root() else {
             return true;
         };
         let me = u64::from(self.engine.topology().node_id);
-        match adopted_lineage::supersede_adoption(&root, me, p) {
+        match adopted_lineage::supersede_adoption(&root, me, p, handoff_from) {
             Ok(retired) => {
                 if retired {
                     tracing::info!(
@@ -725,6 +733,32 @@ impl ServerImpl {
                 false
             }
         }
+    }
+
+    /// Requester side of a hand-off reservation (#4280): the vote moves on
+    /// its confirmation, so supersede the adoption of `p` durably first and
+    /// clear the pin. Called only AFTER the reservation is durable (a
+    /// reservation failure keeps the record and the pin) and only for the
+    /// incumbent whose lineage was adopted at an epoch below `offered` (a
+    /// delayed ack from an earlier incumbent keeps them). The caller holds
+    /// the rebuild lock of `p`, which serializes this with a newer adoption.
+    pub(crate) fn supersede_adoption_for_handoff(
+        &self,
+        p: u64,
+        offered: u64,
+        incumbent_node: Option<u64>,
+    ) -> std::io::Result<()> {
+        let from = (
+            incumbent_node.unwrap_or(u64::MAX),
+            offered.saturating_sub(1),
+        );
+        if !self.supersede_adoption_before_leading(p, Some(from)) {
+            return Err(std::io::Error::other(
+                "cannot supersede the adoption record (#4280)",
+            ));
+        }
+        self.clear_adoption_pin(p);
+        Ok(())
     }
 
     /// Clears the adopted-lineage pin of `p` (#4280): this node now leads,

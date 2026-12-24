@@ -31,7 +31,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::promoted_lineage::{
-    member_dir, raft_dir, remove_dir_if_present, sync_dir, write_atomic,
+    member_dir, raft_dir, remove_dir_if_present, sync_dir, sync_dir_if_present, write_atomic,
 };
 
 /// File name of the adoption record under `<data_dir>/raft`.
@@ -187,9 +187,25 @@ pub(crate) fn without_partition(mut record: AdoptionRecord, p: u64) -> (Adoption
 /// discard; nothing was acknowledged on the new lineage), THEN the entry is
 /// removed atomically. Once the entry is gone there is no old voting log
 /// left to resume, and boot never discards the new lineage's log.
-pub(crate) fn supersede_adoption(root: &Path, me: u64, p: u64) -> std::io::Result<bool> {
+///
+/// `handoff_from`: when the new lineage is a hand-off from incumbent
+/// `(leader, epoch)`, the entry is retired only if it adopted THAT
+/// incumbent's lineage at an epoch no newer than `epoch`; otherwise (a
+/// delayed acknowledgement from an earlier incumbent) it is kept and `Err`
+/// refuses the hand-off. The check runs under the record lock.
+///
+/// Every `Ok` return has made the directory durable, including the
+/// no-entry paths: a retry after a failed directory fsync must not report
+/// success before the earlier unlink or rename is durable.
+pub(crate) fn supersede_adoption(
+    root: &Path,
+    me: u64,
+    p: u64,
+    handoff_from: Option<(u64, u64)>,
+) -> std::io::Result<bool> {
     let _guard = RECORD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some(record) = read_record(root).map_err(std::io::Error::other)? else {
+        retire_barrier(root)?;
         return Ok(false);
     };
     if record.node != me {
@@ -199,8 +215,18 @@ pub(crate) fn supersede_adoption(root: &Path, me: u64, p: u64) -> std::io::Resul
             record.node
         )));
     }
+    if let (Some(entry), Some((leader, epoch))) = (record.of(p), handoff_from)
+        && (entry.leader != leader || entry.epoch > epoch)
+    {
+        return Err(std::io::Error::other(format!(
+            "partition {p}: the hand-off from node {leader} at epoch {epoch} does not \
+             supersede the adoption of node {}'s lineage at epoch {}",
+            entry.leader, entry.epoch
+        )));
+    }
     let (record, had) = without_partition(record, p);
     if !had {
+        retire_barrier(root)?;
         return Ok(false);
     }
     discard_voting_log(root, p)?;
@@ -218,8 +244,19 @@ pub(crate) fn supersede_adoption(root: &Path, me: u64, p: u64) -> std::io::Resul
     Ok(true)
 }
 
+/// The directory barrier every no-op [`supersede_adoption`] return runs, so
+/// a retry after a failed fsync never reports success before the earlier
+/// unlink or rename is durable.
+fn retire_barrier(root: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    NOOP_BARRIERS.with(|c| c.set(c.get() + 1));
+    sync_dir_if_present(&raft_dir(root))
+}
+
 #[cfg(test)]
 thread_local! {
+    /// Test-only count of [`retire_barrier`] calls on this thread.
+    pub(crate) static NOOP_BARRIERS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// Test-only crash point: the next [`supersede_adoption`] on this thread
     /// stops after the durable discard, before the record is rewritten.
     pub(crate) static SUPERSEDE_CRASH_AFTER_DISCARD: std::cell::Cell<bool> =
@@ -492,14 +529,20 @@ mod tests {
         record_adoption(root.path(), 0, 1, 9, 3).expect("record p1");
         let leftover = member_dir(root.path(), 0);
         std::fs::create_dir_all(&leftover).expect("leftover old log");
-        assert_eq!(supersede_adoption(root.path(), 0, 0).ok(), Some(true));
+        assert_eq!(supersede_adoption(root.path(), 0, 0, None).ok(), Some(true));
         assert!(!leftover.exists(), "the old voting log can never resume");
         assert!(!is_recorded(root.path(), 0));
         assert!(is_recorded(root.path(), 1));
-        assert_eq!(supersede_adoption(root.path(), 0, 0).ok(), Some(false));
-        assert_eq!(supersede_adoption(root.path(), 0, 1).ok(), Some(true));
+        assert_eq!(
+            supersede_adoption(root.path(), 0, 0, None).ok(),
+            Some(false)
+        );
+        assert_eq!(supersede_adoption(root.path(), 0, 1, None).ok(), Some(true));
         assert!(!record_path(root.path()).exists());
-        assert_eq!(supersede_adoption(root.path(), 0, 1).ok(), Some(false));
+        assert_eq!(
+            supersede_adoption(root.path(), 0, 1, None).ok(),
+            Some(false)
+        );
     }
 
     /// #4280: a record that cannot be read or names another node refuses
@@ -508,9 +551,15 @@ mod tests {
     fn an_unupdatable_record_refuses_the_supersede() {
         let root = tempfile::tempdir().expect("tempdir");
         record_adoption(root.path(), 1, 0, 9, 3).expect("record");
-        assert!(supersede_adoption(root.path(), 0, 0).is_err(), "foreign");
+        assert!(
+            supersede_adoption(root.path(), 0, 0, None).is_err(),
+            "foreign"
+        );
         std::fs::write(record_path(root.path()), b"{torn").expect("torn");
-        assert!(supersede_adoption(root.path(), 1, 0).is_err(), "unreadable");
+        assert!(
+            supersede_adoption(root.path(), 1, 0, None).is_err(),
+            "unreadable"
+        );
     }
 
     /// #4280: a crash between the discard and the record update leaves the
@@ -522,12 +571,12 @@ mod tests {
         record_adoption(root.path(), 0, 0, 9, 3).expect("record");
         std::fs::create_dir_all(member_dir(root.path(), 0)).expect("leftover");
         SUPERSEDE_CRASH_AFTER_DISCARD.with(|c| c.set(true));
-        assert!(supersede_adoption(root.path(), 0, 0).is_err());
+        assert!(supersede_adoption(root.path(), 0, 0, None).is_err());
         assert!(!member_dir(root.path(), 0).exists());
         let boot = recover_at_boot(root.path(), 0, 1).expect("boot");
         assert_eq!(boot.and_then(|r| r.of(0)).map(|e| e.epoch), Some(9));
 
-        assert_eq!(supersede_adoption(root.path(), 0, 0).ok(), Some(true));
+        assert_eq!(supersede_adoption(root.path(), 0, 0, None).ok(), Some(true));
         // The new lineage writes its log after the supersede.
         let new_log = member_dir(root.path(), 0);
         std::fs::create_dir_all(&new_log).expect("new lineage log");
@@ -536,5 +585,50 @@ mod tests {
             new_log.exists(),
             "boot never deletes the newer lineage's log"
         );
+    }
+
+    /// #4280 review: a delayed hand-off acknowledgement from an earlier
+    /// incumbent (another leader, or an older epoch than the adoption)
+    /// never retires the newer adoption; the matching incumbent does.
+    #[test]
+    fn a_stale_handoff_never_retires_a_newer_adoption() {
+        let root = tempfile::tempdir().expect("tempdir");
+        record_adoption(root.path(), 0, 0, 9, 3).expect("record");
+        assert!(supersede_adoption(root.path(), 0, 0, Some((2, 20))).is_err());
+        assert!(supersede_adoption(root.path(), 0, 0, Some((3, 8))).is_err());
+        assert!(is_recorded(root.path(), 0), "the newer adoption stands");
+        assert_eq!(
+            supersede_adoption(root.path(), 0, 0, Some((3, 9))).ok(),
+            Some(true)
+        );
+    }
+
+    /// #4280 review: a retry after the entry or file is already gone still
+    /// makes the directory durable before it reports success.
+    #[test]
+    fn a_retry_with_nothing_to_retire_still_syncs_the_directory() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let barriers = || NOOP_BARRIERS.with(std::cell::Cell::get);
+        // No raft directory at all (a fresh node): nothing to sync.
+        assert_eq!(
+            supersede_adoption(root.path(), 0, 0, None).ok(),
+            Some(false)
+        );
+        record_adoption(root.path(), 0, 1, 9, 3).expect("record p1");
+        let before = barriers();
+        // Entry absent, record present.
+        assert_eq!(
+            supersede_adoption(root.path(), 0, 0, None).ok(),
+            Some(false)
+        );
+        assert_eq!(barriers(), before + 1);
+        assert_eq!(supersede_adoption(root.path(), 0, 1, None).ok(), Some(true));
+        // File absent (a retry after the unlink).
+        let before = barriers();
+        assert_eq!(
+            supersede_adoption(root.path(), 0, 1, None).ok(),
+            Some(false)
+        );
+        assert_eq!(barriers(), before + 1);
     }
 }

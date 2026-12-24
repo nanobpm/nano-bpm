@@ -26664,7 +26664,7 @@ impl ServerImpl {
                     voters == [me]
                 }
                 // #4280: never lead while the adoption record stands.
-                && self.supersede_adoption_before_leading(p)
+                && self.supersede_adoption_before_leading(p, None)
             {
                 self.clear_adoption_pin(p);
                 if let Err(e) = part.raft.trigger().elect().await {
@@ -26976,7 +26976,7 @@ impl ServerImpl {
         let topology = self.engine.topology().clone();
         let me = topology.node_id as u64;
         // #4280: supersede an adoption durably before the new group exists.
-        if !self.supersede_adoption_before_leading(p) {
+        if !self.supersede_adoption_before_leading(p, None) {
             return None;
         }
 
@@ -27871,6 +27871,8 @@ impl ServerImpl {
         // and the vote is never transferred to a node whose watermark a
         // restart could lose.
         let reserved_epoch = if accepted {
+            // #4280 review: serialize with an adoption of `partition`.
+            let _rebuild_guard = self.partition_rebuild_lock(partition).lock_owned().await;
             self.reserve_handoff_epoch(partition, incumbent_epoch.saturating_add(1), incumbent_node)
                 .ok()
         } else {
@@ -27941,13 +27943,6 @@ impl ServerImpl {
         {
             return Err(std::io::Error::other("injected reservation failure"));
         }
-        // #4280: the vote moves on this confirmation; supersede first.
-        if !self.supersede_adoption_before_leading(partition) {
-            return Err(std::io::Error::other(
-                "cannot supersede the adoption record (#4280)",
-            ));
-        }
-        self.clear_adoption_pin(partition);
         let mut prior = self
             .handoff_reservation
             .lock()
@@ -27967,6 +27962,8 @@ impl ServerImpl {
         let own = same_handoff_reservation(prior.get(&partition).copied(), key);
         let epoch = handoff_reservation_epoch(offered, retained, own);
         record_assigned_promotion_epoch(&mut formed, partition, epoch, marker.as_deref())?;
+        // #4280: supersede the adoption only once the reservation is durable.
+        self.supersede_adoption_for_handoff(partition, offered, incumbent_node)?;
         prior.insert(partition, HandoffReservation { epoch, ..key });
         Ok(epoch)
     }

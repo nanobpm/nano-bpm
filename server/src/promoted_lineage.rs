@@ -133,7 +133,7 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 /// Syncs `dir` when it exists; a never-created directory has nothing to
 /// make durable.
-fn sync_dir_if_present(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn sync_dir_if_present(dir: &Path) -> std::io::Result<()> {
     if dir.is_dir() { sync_dir(dir) } else { Ok(()) }
 }
 

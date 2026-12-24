@@ -194,7 +194,10 @@ never promotes itself.
     in-memory pin once the new group is installed; a crash in between leaves either the old
     adoption with nothing acknowledged on the new lineage, or no adoption and no old log to
     resume, so boot never deletes the log of a newer lineage. A record that cannot be updated
-    refuses the leadership. Otherwise voting stays with the promoted lineage until the operator
+    refuses the leadership. A hand-off supersedes only after its epoch reservation is durable,
+    under the partition's rebuild lock, and only when the incumbent is the adopted lineage's
+    leader at an epoch no older than the adoption, so a delayed acknowledgement from an earlier
+    incumbent keeps a newer adoption. Otherwise voting stays with the promoted lineage until the operator
     re-forms the cluster (https://github.com/nanobpm/nano-bpm/issues/4104).
   - **One promotion at a time, per observer.** A node-wide guard serializes requests on one
     observer, and each partition is staged under its own rebuild lock. There is no single lock
