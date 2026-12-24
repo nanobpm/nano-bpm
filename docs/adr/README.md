@@ -82,6 +82,7 @@ New ADRs take the next free number and follow the house shape: a `# ADR NNNN —
 | [0071](0071-engine-identity-authorization-parity.md) | Engine-level identity and authorization with Camunda 8.8/8.9 parity | Proposed | 2026-12-08 |
 | [0072](0072-observer-nodes.md) | Non-voting observer nodes | Accepted | 2026-12-18 |
 | [0073](0073-declarative-read-model-query-layer.md) | Declarative, pushdown-first read-model query layer | Accepted | 2026-12-18 |
+| [0074](0074-standby-catch-up-and-planned-go-live.md) | Standby catch-up with history, and planned go-live | Accepted | 2026-12-24 |
 
 ## Reading paths
 
