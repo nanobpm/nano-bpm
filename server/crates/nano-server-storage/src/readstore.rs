@@ -1004,9 +1004,9 @@ impl ReadModel {
 
     /// One summary per deployed process id (latest version's key, version and
     /// name, and the version count), aggregated in SQL on each definition
-    /// shard and merged by `process_id`, ordered by `process_id`. A lagging
-    /// shard holds a prefix of the deployments, so the merge keeps the highest
-    /// latest version and the largest count.
+    /// shard and merged by `process_id`, ordered by `process_id`. The merge
+    /// keeps the highest latest version; the version count is the distinct
+    /// definition keys across shards.
     pub fn process_definition_groups(
         &self,
     ) -> Result<
@@ -1016,15 +1016,15 @@ impl ReadModel {
         use nanobpmn_read_model::query::resources::process::{
             ProcessDefinitionGroupRow, process_definition_groups,
         };
+        let shards = self.definition_shards();
         let mut merged: BTreeMap<String, ProcessDefinitionGroupRow> = BTreeMap::new();
-        for shard in self.definition_shards() {
+        for shard in &shards {
             for row in shard.with_read_conn(process_definition_groups)? {
                 match merged.get_mut(&row.process_id) {
                     None => {
                         merged.insert(row.process_id.clone(), row);
                     }
                     Some(g) => {
-                        g.version_count = g.version_count.max(row.version_count);
                         if row.latest_version > g.latest_version {
                             g.latest_version = row.latest_version;
                             g.latest_key = row.latest_key;
@@ -1032,6 +1032,23 @@ impl ReadModel {
                         }
                     }
                 }
+            }
+        }
+        // Shard version sets are not nested once a version is deleted while
+        // another shard lags ({v1,v2} vs {v2,v3}), so with several shards the
+        // count is the distinct keys across all of them, as the key-deduplicated
+        // versions listing reports.
+        if shards.len() > 1 {
+            let mut keys: BTreeMap<String, std::collections::BTreeSet<Key>> = BTreeMap::new();
+            for shard in &shards {
+                for (id, key) in shard.with_read_conn(
+                    nanobpmn_read_model::query::resources::process::process_definition_id_keys,
+                )? {
+                    keys.entry(id).or_default().insert(key);
+                }
+            }
+            for (id, g) in merged.iter_mut() {
+                g.version_count = keys.get(id).map_or(0, |k| k.len() as u64);
             }
         }
         Ok(merged.into_values().collect())
@@ -3374,6 +3391,38 @@ mod tests {
             groups,
             vec![("p".to_string(), 20, 2, 2), ("q".to_string(), 11, 1, 1)]
         );
+    }
+
+    /// #4326 review: after v1 is deleted and v3 deployed, a lagging shard can
+    /// hold {v1, v2} while another holds {v2, v3}. The group count must be the
+    /// distinct versions across shards (3), as the versions listing reports.
+    #[test]
+    fn definition_group_count_is_distinct_versions_across_non_nested_shards() {
+        use nanobpmn_engine_core::ProcessBuilder;
+        let pd = |key: u64, version: i32| Event::ProcessDeployed {
+            deployment_key: key,
+            process_definition_key: key,
+            version,
+            process: ProcessBuilder::new("p")
+                .start_event("s")
+                .end_event("e")
+                .connect("s", "e")
+                .build()
+                .unwrap(),
+        };
+        let lagging = shard();
+        let current = shard();
+        lagging.export(&[&pd(10, 1), &pd(12, 2)]).unwrap();
+        current.export(&[&pd(12, 2), &pd(20, 3)]).unwrap();
+        let model = ReadModel::from_shards(vec![(0, lagging), (1, current)]);
+        let versions = model
+            .process_definitions_by_process_ids(&["p".to_string()])
+            .unwrap();
+        let groups = model.process_definition_groups().unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].latest_key, 20);
+        assert_eq!(groups[0].version_count, versions.len() as u64);
+        assert_eq!(groups[0].version_count, 3);
     }
 
     /// #2284 shard lag: one shard holds p v1, another p v1+v2 (and likewise a

@@ -689,6 +689,23 @@ pub fn process_definition_groups(
     Ok(out)
 }
 
+/// Every `(process_id, key)` pair, key columns only (no XML or model), for
+/// counting distinct versions across definition shards whose version sets are
+/// not nested (a deletion on one shard while another lags, #4326 review).
+pub fn process_definition_id_keys(
+    conn: &rusqlite::Connection,
+) -> Result<Vec<(String, u64)>, crate::query::ReadModelError> {
+    let mut stmt = conn.prepare("SELECT process_id, key FROM process_definitions")?;
+    let rows = stmt.query_map([], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod definition_reads_tests {
     use super::*;
