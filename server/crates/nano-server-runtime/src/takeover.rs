@@ -354,8 +354,10 @@ pub(crate) mod model {
                 n.applied_msg = 0;
                 n.fenced_msg = 0;
             }
-            // A draining source re-announces its `F`.
-            12 if s.source == SourcePhase::Draining => n.drain_msg = s.attempt,
+            // A draining or fenced source re-announces its `F`: after a
+            // standby restart past the fence, the standby re-applies through
+            // `F` and re-asks for the fence proof.
+            12 if s.source != SourcePhase::Serving => n.drain_msg = s.attempt,
             _ => {}
         }
         if n.standby == StandbyPhase::Tailing {
@@ -615,6 +617,64 @@ mod tests {
             s = step(s, k);
         }
         assert_eq!(s.standby, StandbyPhase::Leading);
+    }
+
+    /// Copilot's trace `[0, 5, 1, 10]`: drain, apply, fence, then the standby
+    /// restarts before recording the proof. The fenced source re-announces
+    /// `F`, so the standby re-applies and the go-live still completes.
+    #[test]
+    fn standby_restart_after_fence_completes() {
+        let mut s = INITIAL;
+        for k in [0u8, 5, 1, 10] {
+            s = step(s, k);
+        }
+        assert_eq!(s.source, SourcePhase::Fenced);
+        assert_eq!(s.standby, StandbyPhase::Tailing);
+        for k in [11u8, 12, 5, 4, 7, 8] {
+            s = step(s, k);
+        }
+        assert_eq!(s.standby, StandbyPhase::Leading);
+    }
+
+    /// Liveness over the whole model: from every reachable state whose
+    /// source is draining or fenced, some continuation reaches `Leading`. A
+    /// state from which the go-live is stuck (no crash window may wedge it)
+    /// fails here.
+    #[test]
+    fn every_draining_or_fenced_state_can_complete() {
+        let mut seen: HashSet<System> = HashSet::new();
+        let mut frontier = vec![INITIAL];
+        seen.insert(INITIAL);
+        while let Some(s) = frontier.pop() {
+            for k in 0..STEPS {
+                let n = step(s, k);
+                if seen.insert(n) {
+                    frontier.push(n);
+                }
+            }
+        }
+        for s0 in seen.iter().copied() {
+            if s0.source == SourcePhase::Serving {
+                continue;
+            }
+            let mut reach: HashSet<System> = HashSet::new();
+            let mut stack = vec![s0];
+            reach.insert(s0);
+            let mut done = false;
+            while let Some(s) = stack.pop() {
+                if s.standby == StandbyPhase::Leading {
+                    done = true;
+                    break;
+                }
+                for k in 0..STEPS {
+                    let n = step(s, k);
+                    if reach.insert(n) {
+                        stack.push(n);
+                    }
+                }
+            }
+            assert!(done, "go-live cannot complete from {s0:?}");
+        }
     }
 
     /// Exhaustive search of every reachable state of the go-live model
