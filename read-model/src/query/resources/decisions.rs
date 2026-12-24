@@ -4,11 +4,10 @@
 //! sortability) and, next to them, the indexes that serve every declared
 //! filter, so a filter is an index seek and never a table scan.
 //!
-//! `decision_definitions` and `decision_requirements` have a unique integer
-//! key (`decision_key`, `drg_key`) and are declared here. `decision_instances`
-//! is not yet: its rows are unique only by the composite
-//! `(decision_evaluation_key, idx)` (the TEXT `eval_instance_key`), while the
-//! layer's keyset tie-breaker is a single unique INTEGER column.
+//! Each resource has a unique integer key for the layer's keyset
+//! tie-breaker: `decision_key`, `drg_key` and, for decision instances (whose
+//! natural identity is the TEXT `eval_instance_key`), the store-minted
+//! `decision_instance_key` (#3871).
 
 use crate::query::testing::QueryShape;
 use crate::query::{ColumnType, FieldDecl, IndexDecl, Op, ResourceDecl};
@@ -51,6 +50,7 @@ pub const DECISION_DEFINITIONS: ResourceDecl = ResourceDecl {
     name: "decision_definitions",
     table: "decision_definitions",
     key_column: "decision_key",
+    identity: &[],
     fields: &[
         field(
             "decisionDefinitionKey",
@@ -101,6 +101,7 @@ pub const DECISION_REQUIREMENTS: ResourceDecl = ResourceDecl {
     name: "decision_requirements",
     table: "decision_requirements",
     key_column: "drg_key",
+    identity: &[],
     fields: &[
         field(
             "decisionRequirementsKey",
@@ -127,8 +128,139 @@ pub const DECISION_REQUIREMENTS: ResourceDecl = ResourceDecl {
     guards: &[],
 };
 
+/// A decision-instance field: filterable, never a layer sort key. The
+/// handler serves only the default (key) order through the layer; a
+/// requested sort takes the in-memory path (#3871).
+const fn di_field(
+    name: &'static str,
+    column: &'static str,
+    ty: ColumnType,
+    ops: &'static [Op],
+) -> FieldDecl {
+    FieldDecl {
+        name,
+        column,
+        ty,
+        ops,
+        sortable: false,
+    }
+}
+
+/// `POST /decision-instances/search`: one row per evaluated decision, keyed
+/// by the store-minted `decision_instance_key` (#3871). The default order is
+/// that key: projection order, `(decision_evaluation_key, idx)` within an
+/// evaluation.
+pub const DECISION_INSTANCES: ResourceDecl = ResourceDecl {
+    name: "decision_instances",
+    table: "decision_instances",
+    key_column: "decision_instance_key",
+    identity: &[],
+    fields: &[
+        di_field(
+            "decisionInstanceKey",
+            "decision_instance_key",
+            ColumnType::Key,
+            EQ_OPS,
+        ),
+        di_field(
+            "decisionEvaluationInstanceKey",
+            "eval_instance_key",
+            ColumnType::Text,
+            EQ_OPS,
+        ),
+        di_field(
+            "decisionEvaluationKey",
+            "decision_evaluation_key",
+            ColumnType::Key,
+            EQ_OPS,
+        ),
+        di_field("state", "state", ColumnType::Text, TEXT_OPS),
+        di_field(
+            "evaluationFailure",
+            "evaluation_failure",
+            ColumnType::Text,
+            TEXT_OPS,
+        ),
+        di_field(
+            "evaluationDate",
+            "evaluation_date_ms",
+            ColumnType::Integer,
+            ORD_OPS,
+        ),
+        di_field(
+            "decisionDefinitionId",
+            "decision_id",
+            ColumnType::Text,
+            TEXT_OPS,
+        ),
+        di_field(
+            "decisionDefinitionName",
+            "decision_name",
+            ColumnType::Text,
+            TEXT_OPS,
+        ),
+        di_field(
+            "decisionDefinitionVersion",
+            "version",
+            ColumnType::Integer,
+            ORD_OPS,
+        ),
+        di_field(
+            "decisionDefinitionType",
+            "decision_type",
+            ColumnType::Text,
+            TEXT_OPS,
+        ),
+        di_field("tenantId", "tenant_id", ColumnType::Text, TEXT_OPS),
+        di_field(
+            "decisionDefinitionKey",
+            "decision_key",
+            ColumnType::Key,
+            EQ_OPS,
+        ),
+        di_field(
+            "rootDecisionDefinitionKey",
+            "root_decision_key",
+            ColumnType::Key,
+            EQ_OPS,
+        ),
+        di_field(
+            "decisionRequirementsKey",
+            "decision_requirements_key",
+            ColumnType::Key,
+            EQ_OPS,
+        ),
+        // Stored as the decimal string (empty when not colocated).
+        di_field(
+            "processDefinitionKey",
+            "process_definition_key",
+            ColumnType::Text,
+            EQ_OPS,
+        ),
+        di_field(
+            "processInstanceKey",
+            "instance_key",
+            ColumnType::Key,
+            EQ_OPS,
+        ),
+        di_field(
+            "elementInstanceKey",
+            "element_instance_key",
+            ColumnType::Key,
+            EQ_OPS,
+        ),
+        di_field("businessId", "business_id", ColumnType::Text, TEXT_OPS),
+    ],
+    seeds: &[],
+    guards: &[],
+};
+
 /// The family's searchable resources.
-pub const RESOURCES: &[ResourceDecl] = &[DECISION_DEFINITIONS, DECISION_REQUIREMENTS];
+pub const RESOURCES: &[ResourceDecl] = &[
+    DECISION_DEFINITIONS,
+    DECISION_REQUIREMENTS,
+    DECISION_INSTANCES,
+];
 
 /// A shape admitted for decision definitions (#3997) and requirements (#3998): `filter` `$eq`, sorted
 /// by `sort` in one direction.
@@ -197,6 +329,20 @@ const fn idx(
 }
 
 const DD: &str = "decision_definitions";
+const DI: &str = "decision_instances";
+
+/// A decision-instance index on `lead` followed by the unsigned key order
+/// the compiler breaks ties by, so a filtered default page is one index
+/// range walk with no temporary sort (#3871).
+macro_rules! di_index {
+    ($name:literal $(, $lead:literal)*) => {
+        idx(
+            $name,
+            DI,
+            &[$($lead,)* "(decision_instance_key < 0)", "decision_instance_key"],
+        )
+    };
+}
 const DR: &str = "decision_requirements";
 
 /// The filter × sort shapes decision requirements admit beyond the ones the
@@ -543,6 +689,39 @@ pub const INDEXES: &[IndexDecl] = &[
         "resource_name",
         "version DESC"
     ),
+    // `decision_instances` (#3871): the point read and minting `MAX` of the
+    // key, the unfiltered key order, and one per filter column. Not
+    // `UNIQUE`: the terminal archive shares these indexes and its
+    // `INSERT OR REPLACE` capture would delete a colliding archived row; the
+    // live table's keys are unique by construction (minted past the max).
+    // Leading with the bare key serves `MAX` and a key `$eq`; the trailing
+    // sign term lets that `$eq` page skip the tie-breaker sort.
+    idx(
+        "qx_decision_instances_key",
+        DI,
+        &["decision_instance_key", "(decision_instance_key < 0)"],
+    ),
+    di_index!("qx_decision_instances_key_order"),
+    di_index!("qx_decision_instances_eval_instance", "eval_instance_key"),
+    di_index!(
+        "qx_decision_instances_evaluation",
+        "decision_evaluation_key"
+    ),
+    di_index!("qx_decision_instances_state", "state"),
+    di_index!("qx_decision_instances_failure", "evaluation_failure"),
+    di_index!("qx_decision_instances_date", "evaluation_date_ms"),
+    di_index!("qx_decision_instances_decision_id", "decision_id"),
+    di_index!("qx_decision_instances_decision_name", "decision_name"),
+    di_index!("qx_decision_instances_version", "version"),
+    di_index!("qx_decision_instances_type", "decision_type"),
+    di_index!("qx_decision_instances_tenant", "tenant_id"),
+    di_index!("qx_decision_instances_decision_key", "decision_key"),
+    di_index!("qx_decision_instances_root", "root_decision_key"),
+    di_index!("qx_decision_instances_drg_key", "decision_requirements_key"),
+    di_index!("qx_decision_instances_definition", "process_definition_key"),
+    di_index!("qx_decision_instances_instance", "instance_key"),
+    di_index!("qx_decision_instances_element", "element_instance_key"),
+    di_index!("qx_decision_instances_business_id", "business_id"),
 ];
 
 /// This family's resources with an explicitly declared admitted filter ×
@@ -768,6 +947,276 @@ pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[
         reason: "a residual predicate is decided in memory: paging traverses non-matching history",
         issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
     },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_instances",
+        shape: "filter decisionInstanceKey Neq",
+        reason: "only one row of a unique column can fail `!=`: the match set is the table",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_instances",
+        shape: "filter decisionInstanceKey NotIn",
+        reason: "only one row of a unique column can fail `!=`: the match set is the table",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_instances",
+        shape: "filter decisionEvaluationInstanceKey Neq",
+        reason: "only one row of a unique column can fail `!=`: the match set is the table",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_instances",
+        shape: "filter decisionEvaluationInstanceKey NotIn",
+        reason: "only one row of a unique column can fail `!=`: the match set is the table",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_instances",
+        shape: "filter decisionEvaluationKey Neq",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_instances",
+        shape: "filter decisionEvaluationKey NotIn",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_instances",
+        shape: "filter state Neq",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_instances",
+        shape: "filter state NotIn",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_instances",
+        shape: "filter state Like",
+        reason: "a residual predicate is decided in memory: paging traverses non-matching history",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_instances",
+        shape: "filter evaluationFailure Neq",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_instances",
+        shape: "filter evaluationFailure NotIn",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_instances",
+        shape: "filter evaluationFailure Like",
+        reason: "a residual predicate is decided in memory: paging traverses non-matching history",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_instances",
+        shape: "filter evaluationDate Neq",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_instances",
+        shape: "filter evaluationDate NotIn",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_instances",
+        shape: "filter evaluationDate Gt",
+        reason: "an open range in the key order walks the history below the first match",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_instances",
+        shape: "filter decisionDefinitionId Neq",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_instances",
+        shape: "filter decisionDefinitionId NotIn",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_instances",
+        shape: "filter decisionDefinitionId Like",
+        reason: "a residual predicate is decided in memory: paging traverses non-matching history",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_instances",
+        shape: "filter decisionDefinitionName Neq",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_instances",
+        shape: "filter decisionDefinitionName NotIn",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_instances",
+        shape: "filter decisionDefinitionName Like",
+        reason: "a residual predicate is decided in memory: paging traverses non-matching history",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_instances",
+        shape: "filter decisionDefinitionVersion Neq",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_instances",
+        shape: "filter decisionDefinitionVersion NotIn",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_instances",
+        shape: "filter decisionDefinitionVersion Gt",
+        reason: "an open range in the key order walks the history below the first match",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_instances",
+        shape: "filter decisionDefinitionType Neq",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_instances",
+        shape: "filter decisionDefinitionType NotIn",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_instances",
+        shape: "filter decisionDefinitionType Like",
+        reason: "a residual predicate is decided in memory: paging traverses non-matching history",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_instances",
+        shape: "filter tenantId Neq",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_instances",
+        shape: "filter tenantId NotIn",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_instances",
+        shape: "filter tenantId Like",
+        reason: "a residual predicate is decided in memory: paging traverses non-matching history",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_instances",
+        shape: "filter decisionDefinitionKey Neq",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_instances",
+        shape: "filter decisionDefinitionKey NotIn",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_instances",
+        shape: "filter rootDecisionDefinitionKey Neq",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_instances",
+        shape: "filter rootDecisionDefinitionKey NotIn",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_instances",
+        shape: "filter decisionRequirementsKey Neq",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_instances",
+        shape: "filter decisionRequirementsKey NotIn",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_instances",
+        shape: "filter processDefinitionKey Neq",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_instances",
+        shape: "filter processDefinitionKey NotIn",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_instances",
+        shape: "filter processInstanceKey Neq",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_instances",
+        shape: "filter processInstanceKey NotIn",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_instances",
+        shape: "filter elementInstanceKey Neq",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_instances",
+        shape: "filter elementInstanceKey NotIn",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_instances",
+        shape: "filter businessId Neq",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_instances",
+        shape: "filter businessId NotIn",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "decision_instances",
+        shape: "filter businessId Like",
+        reason: "a residual predicate is decided in memory: paging traverses non-matching history",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
 ];
 
 /// This family's entries of the two-field cost ratchet (#3982); see
@@ -781,6 +1230,11 @@ pub const PAIR_COST_RATCHET: &[(&str, usize, &str)] = &[
     (
         "decision_requirements",
         3,
+        "https://github.com/nanobpm/nano-bpm/issues/4182",
+    ),
+    (
+        "decision_instances",
+        136,
         "https://github.com/nanobpm/nano-bpm/issues/4182",
     ),
 ];
@@ -817,8 +1271,13 @@ mod tests {
                     .unwrap();
                 // A unique column (the key, the id primary key) selects at
                 // most one row, so its sort is trivial.
-                let unique =
-                    f.column == res.key_column || matches!(f.column, "decision_id" | "drg_id");
+                let unique = f.column == res.key_column
+                    || matches!(
+                        (res.name, f.column),
+                        ("decision_definitions", "decision_id")
+                            | ("decision_requirements", "drg_id")
+                            | ("decision_instances", "eval_instance_key")
+                    );
                 assert!(
                     unique || !plan.iter().any(|l| l.contains("TEMP B-TREE")),
                     "{} {}: default page must not sort: {plan:?}",
@@ -884,7 +1343,7 @@ mod tests {
     /// Seeds both tables with rows whose values repeat (so equality,
     /// ranges and `$in` select several rows and sort ties exercise the key
     /// tie-break) and returns them in insertion order.
-    fn seed(store: &ReadStore) -> (Vec<Row>, Vec<Row>) {
+    fn seed(store: &ReadStore) -> (Vec<Row>, Vec<Row>, Vec<Row>) {
         let conn = store.conn.lock().unwrap();
         let mut defs = Vec::new();
         let mut drgs = Vec::new();
@@ -947,14 +1406,102 @@ mod tests {
                 ],
             });
         }
-        (defs, drgs)
+        let mut dis = Vec::new();
+        for i in 0..29i64 {
+            // Keys deliberately not in evaluation order.
+            let key = 3_000 + (i * 11) % 29;
+            let evaluation = 9_000 + i / 3;
+            let idx = i % 3 + 1;
+            let eval_instance = format!("{evaluation}-{idx}");
+            let state = if i % 4 == 0 { "FAILED" } else { "EVALUATED" };
+            let failure = (i % 4 == 0).then(|| format!("boom {}", i % 3));
+            let business = (i % 2 == 0).then(|| format!("biz-{}", i % 5));
+            let decision_id = format!("dec-{}", i % 5);
+            let decision_name = format!("name {}", i % 4);
+            let decision_type = if i % 3 == 0 {
+                "LITERAL_EXPRESSION"
+            } else {
+                "DECISION_TABLE"
+            };
+            let pdk = if i % 5 == 0 {
+                String::new()
+            } else {
+                format!("{}", 700 + i % 3)
+            };
+            conn.execute(
+                "INSERT INTO decision_instances (eval_instance_key, decision_evaluation_key, idx, \
+                 decision_id, decision_key, decision_name, decision_type, version, \
+                 decision_requirements_id, decision_requirements_key, root_decision_key, \
+                 instance_key, element_instance_key, process_definition_key, state, \
+                 evaluation_failure, evaluation_date_ms, result_json, inputs_json, rules_json, \
+                 tenant_id, business_id, decision_instance_key) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'drg', ?9, ?10, ?11, ?12, ?13, ?14, \
+                 ?15, ?16, 'null', '[]', '[]', ?17, ?18, ?19)",
+                rusqlite::params![
+                    eval_instance,
+                    evaluation,
+                    idx,
+                    decision_id,
+                    100 + i % 5,
+                    decision_name,
+                    decision_type,
+                    i % 3 + 1,
+                    50 + i % 2,
+                    100 + i % 4,
+                    400 + i % 6,
+                    800 + i % 7,
+                    pdk,
+                    state,
+                    failure,
+                    1_000 + i % 6,
+                    if i % 7 == 0 { "tenant-b" } else { "<default>" },
+                    business,
+                    key
+                ],
+            )
+            .unwrap();
+            let opt_text = |v: &Option<String>| v.clone().map_or(Value::Null, Value::Text);
+            dis.push(Row {
+                key,
+                vals: vec![
+                    ("decisionInstanceKey", Value::Int(key)),
+                    ("decisionEvaluationInstanceKey", Value::Text(eval_instance)),
+                    ("decisionEvaluationKey", Value::Int(evaluation)),
+                    ("state", Value::Text(state.into())),
+                    ("evaluationFailure", opt_text(&failure)),
+                    ("evaluationDate", Value::Int(1_000 + i % 6)),
+                    ("decisionDefinitionId", Value::Text(decision_id)),
+                    ("decisionDefinitionName", Value::Text(decision_name)),
+                    ("decisionDefinitionVersion", Value::Int(i % 3 + 1)),
+                    ("decisionDefinitionType", Value::Text(decision_type.into())),
+                    (
+                        "tenantId",
+                        Value::Text(if i % 7 == 0 { "tenant-b" } else { "<default>" }.into()),
+                    ),
+                    ("decisionDefinitionKey", Value::Int(100 + i % 5)),
+                    ("rootDecisionDefinitionKey", Value::Int(100 + i % 4)),
+                    ("decisionRequirementsKey", Value::Int(50 + i % 2)),
+                    ("processDefinitionKey", Value::Text(pdk)),
+                    ("processInstanceKey", Value::Int(400 + i % 6)),
+                    ("elementInstanceKey", Value::Int(800 + i % 7)),
+                    ("businessId", opt_text(&business)),
+                ],
+            });
+        }
+        (defs, drgs, dis)
     }
 
     /// Operand(s) for `op` on `field`, taken from the seeded rows so every
     /// operator selects a non-trivial subset.
     fn operands(rows: &[Row], field: &str, op: Op) -> Vec<Value> {
-        let a = value_of(&rows[1], field);
-        let b = value_of(&rows[2], field);
+        // The first two non-null values from the second row on (a nullable
+        // column is NULL on some rows).
+        let mut present = rows[1..]
+            .iter()
+            .map(|r| value_of(r, field))
+            .filter(|v| !matches!(v, Value::Null));
+        let a = present.next().unwrap_or(Value::Null);
+        let b = present.next().unwrap_or(Value::Null);
         match op {
             Op::In | Op::NotIn => vec![a, b],
             Op::Like => match a {
@@ -972,10 +1519,11 @@ mod tests {
     #[test]
     fn layer_matches_in_memory_reference_for_every_operator_sort_and_page() {
         let store = ReadStore::open(None).unwrap();
-        let (defs, drgs) = seed(&store);
+        let (defs, drgs, dis) = seed(&store);
         for (res, rows) in [
             (&DECISION_DEFINITIONS, &defs),
             (&DECISION_REQUIREMENTS, &drgs),
+            (&DECISION_INSTANCES, &dis),
         ] {
             let mut sorts: Vec<Option<Sort>> = vec![None];
             for f in res.fields.iter().filter(|f| f.sortable) {
@@ -1001,11 +1549,10 @@ mod tests {
                     for limit in [1, 4, 50] {
                         let spec = QuerySpec {
                             predicates: preds.clone(),
-                            sort: sort.clone(),
+                            sort: sort.clone().into_iter().collect(),
                             limit,
                             ..QuerySpec::default()
                         };
-                        let sort_field = sort.as_ref().map(|s| s.field.clone());
                         let outcome = store
                             .with_read_conn(|c| {
                                 Ok(differential_walk(
@@ -1014,11 +1561,7 @@ mod tests {
                                     &spec,
                                     rows,
                                     |r| r.key,
-                                    |r| {
-                                        sort_field
-                                            .as_deref()
-                                            .map_or(Value::Int(r.key), |f| value_of(r, f))
-                                    },
+                                    value_of,
                                     |r| spec_matches(res, r, preds, value_of),
                                     // `$like` is residual (ADR 0073): the
                                     // matcher decides it for the candidate.

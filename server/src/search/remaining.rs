@@ -94,11 +94,27 @@ impl ServerImpl {
         body: &Option<models::AuditLogSearchQueryRequest>,
     ) -> Result<apis::audit_log::SearchAuditLogsResponse, ()> {
         use apis::audit_log::SearchAuditLogsResponse as Resp;
-        let rows = self.store.audit_logs();
-        Ok(Resp::Status200_TheAuditLogsSearchResult(page_or_400!(
-            nanobpmn_search::audit_log::search_audit_logs(&rows, body.as_ref()),
-            Resp
-        )))
+        let started = std::time::Instant::now();
+        match audit_logs_layer::search(&self.read_source(), body.as_ref()) {
+            Ok(Some((result, stats))) => {
+                super::observe_query("searchAuditLogs", &stats, started.elapsed());
+                Ok(Resp::Status200_TheAuditLogsSearchResult(result))
+            }
+            Ok(None) => {
+                let rows = self.store.audit_logs();
+                Ok(Resp::Status200_TheAuditLogsSearchResult(page_or_400!(
+                    nanobpmn_search::audit_log::search_audit_logs(&rows, body.as_ref()),
+                    Resp
+                )))
+            }
+            Err(layer::LayerError::Cursor(e)) => Ok(Resp::Status400_TheProvidedDataIsNotValid(
+                crate::invalid_cursor_problem(&e),
+            )),
+            Err(layer::LayerError::Read(e)) => {
+                tracing::error!(route = "searchAuditLogs", "audit-log search failed: {e}");
+                Err(())
+            }
+        }
     }
 
     /// `POST /v2/user-tasks/{userTaskKey}/audit-logs/search` (#2705): the
@@ -116,13 +132,35 @@ impl ServerImpl {
                 format!("User task key '{raw}' is not a valid key."),
             )));
         };
-        let rows = self.store.audit_logs_for_user_task(key);
-        Ok(Resp::Status200_TheUserTaskAuditLogSearchResult(
-            page_or_400!(
-                nanobpmn_search::audit_log::search_user_task_audit_logs(&rows, body.as_ref()),
-                Resp
-            ),
-        ))
+        let started = std::time::Instant::now();
+        match audit_logs_layer::search_user_task(&self.read_source(), key, body.as_ref()) {
+            Ok(Some((result, stats))) => {
+                super::observe_query("searchUserTaskAuditLogs", &stats, started.elapsed());
+                Ok(Resp::Status200_TheUserTaskAuditLogSearchResult(result))
+            }
+            Ok(None) => {
+                let rows = self.store.audit_logs_for_user_task(key);
+                Ok(Resp::Status200_TheUserTaskAuditLogSearchResult(
+                    page_or_400!(
+                        nanobpmn_search::audit_log::search_user_task_audit_logs(
+                            &rows,
+                            body.as_ref()
+                        ),
+                        Resp
+                    ),
+                ))
+            }
+            Err(layer::LayerError::Cursor(e)) => Ok(Resp::Status400_TheProvidedDataIsNotValid(
+                crate::invalid_cursor_problem(&e),
+            )),
+            Err(layer::LayerError::Read(e)) => {
+                tracing::error!(
+                    route = "searchUserTaskAuditLogs",
+                    "user-task audit-log search failed: {e}"
+                );
+                Err(())
+            }
+        }
     }
 
     pub(crate) async fn search_incidents_impl(
@@ -619,7 +657,7 @@ pub(crate) mod layer {
                 };
                 let (key, sort_value) = position(&row, &sort);
                 Some(Cursor {
-                    sort_value,
+                    sort_values: vec![sort_value],
                     key: key as i64,
                 })
             }
@@ -666,7 +704,7 @@ pub(crate) mod layer {
             let want = limit - rows.len();
             let spec = QuerySpec {
                 predicates: predicates.clone(),
-                sort: sort.clone(),
+                sort: sort.clone().into_iter().collect(),
                 cursor: cursor.clone(),
                 direction: PageDirection::After,
                 limit: want,
@@ -682,6 +720,8 @@ pub(crate) mod layer {
             )?;
             stats.rows_scanned += page_stats.rows_scanned;
             stats.statements += page_stats.statements;
+            stats.vm_steps += page_stats.vm_steps;
+            stats.fullscan_steps += page_stats.fullscan_steps;
             let keys: Vec<u64> = page.items.into_iter().map(|k| k as u64).collect();
             let fetched = fetch(&keys);
             // Resume from the selection's own retained cursor (its last
@@ -1336,6 +1376,299 @@ pub(crate) mod variables_layer {
             models::VariableSearchQueryResult::new(response, items),
             served.stats,
         )))
+    }
+}
+
+/// `searchAuditLogs` and `searchUserTaskAuditLogs` on the read-model query
+/// layer (#4138): the same shape as [`incidents_layer`] over the declared
+/// [`AUDIT_LOGS`](nanobpmn_read_model::query::resources::remaining::AUDIT_LOGS)
+/// fields. Pushed: plain or `$eq` equality on `auditLogKey` and
+/// `processInstanceKey`, a plain `userTaskKey` (and the user-task route's
+/// path key), sorted by key or `timestamp`. Everything else (the other
+/// filters, other operators and sorts, offset or backward paging) yields
+/// `None` and the in-memory pipeline answers it.
+pub(crate) mod audit_logs_layer {
+    use nanobpmn_read_model::AuditLogRow;
+    use nanobpmn_read_model::query::resources::remaining::AUDIT_LOGS;
+    use nanobpmn_read_model::query::{Predicate, QueryStats, Sort, Value};
+    use nanobpmn_search::audit_log::{
+        audit_log_result, match_audit_log_filter, match_user_task_audit_log_filter,
+    };
+    use nanobpmn_search::source::ReadSource;
+    use nanobpmn_search::{models, query};
+
+    use super::layer::{self, LayerError, canonical_key, eq};
+
+    /// The canonical key an advanced key filter pins with `$eq` alone (any
+    /// other operator defers). Destructured without `..`: a new operator
+    /// must be classified here.
+    macro_rules! key_eq_only {
+        ($a:expr, $ty:path) => {{
+            let $ty {
+                dollar_eq,
+                dollar_neq,
+                dollar_exists,
+                dollar_in,
+                dollar_not_in,
+            } = $a;
+            if dollar_neq.is_some()
+                || dollar_exists.is_some()
+                || dollar_in.is_some()
+                || dollar_not_in.is_some()
+            {
+                return None;
+            }
+            canonical_key(&dollar_eq.as_ref()?.0)?
+        }};
+    }
+
+    /// The `searchAuditLogs` filter as layer predicates, or `None` when some
+    /// part of it is not exactly expressible. Destructured without `..`: a
+    /// new filter field must be classified here.
+    pub(crate) fn predicates(f: &models::AuditLogFilter) -> Option<Vec<Predicate>> {
+        let models::AuditLogFilter {
+            audit_log_key,
+            process_definition_key,
+            process_instance_key,
+            element_instance_key,
+            operation_type,
+            result,
+            timestamp,
+            actor_id,
+            actor_type,
+            agent_element_id,
+            entity_key,
+            entity_type,
+            tenant_id,
+            category,
+            deployment_key,
+            form_key,
+            resource_key,
+            batch_operation_type,
+            process_definition_id,
+            job_key,
+            user_task_key,
+            decision_requirements_id,
+            decision_requirements_key,
+            decision_definition_id,
+            decision_definition_key,
+            decision_evaluation_key,
+            related_entity_key,
+            related_entity_type,
+            entity_description,
+            inbound_channel_type,
+            inbound_channel_tool_name,
+        } = f;
+        if process_definition_key.is_some()
+            || element_instance_key.is_some()
+            || operation_type.is_some()
+            || result.is_some()
+            || timestamp.is_some()
+            || actor_id.is_some()
+            || actor_type.is_some()
+            || agent_element_id.is_some()
+            || entity_key.is_some()
+            || entity_type.is_some()
+            || category.is_some()
+            || deployment_key.is_some()
+            || form_key.is_some()
+            || resource_key.is_some()
+            || batch_operation_type.is_some()
+            || process_definition_id.is_some()
+            || job_key.is_some()
+            || decision_requirements_id.is_some()
+            || decision_requirements_key.is_some()
+            || decision_definition_id.is_some()
+            || decision_definition_key.is_some()
+            || decision_evaluation_key.is_some()
+            || related_entity_key.is_some()
+            || related_entity_type.is_some()
+            || entity_description.is_some()
+            || inbound_channel_type.is_some()
+            || inbound_channel_tool_name.is_some()
+        {
+            return None;
+        }
+        let mut preds = Vec::new();
+        match tenant_id {
+            None => {}
+            // Every Nano entry belongs to the default tenant.
+            Some(models::StringFilterProperty::String(t)) if t == "<default>" => {}
+            Some(_) => return None,
+        }
+        match audit_log_key {
+            None => {}
+            Some(models::AuditLogKeyFilterProperty::AuditLogKey(k)) => {
+                preds.push(eq("auditLogKey", canonical_key(&k.0)?))
+            }
+            Some(models::AuditLogKeyFilterProperty::AdvancedAuditLogKeyFilter(a)) => {
+                preds.push(eq(
+                    "auditLogKey",
+                    key_eq_only!(a, models::AdvancedAuditLogKeyFilter),
+                ))
+            }
+        }
+        match process_instance_key {
+            None => {}
+            Some(models::ProcessInstanceKeyFilterProperty::ProcessInstanceKey(k)) => {
+                preds.push(eq("processInstanceKey", canonical_key(&k.0)?))
+            }
+            Some(models::ProcessInstanceKeyFilterProperty::AdvancedProcessInstanceKeyFilter(a)) => {
+                preds.push(eq(
+                    "processInstanceKey",
+                    key_eq_only!(a, models::AdvancedProcessInstanceKeyFilter),
+                ))
+            }
+        }
+        match user_task_key {
+            None => {}
+            Some(models::BasicStringFilterProperty::String(k)) => {
+                preds.push(eq("userTaskKey", canonical_key(k)?))
+            }
+            Some(_) => return None,
+        }
+        Some(preds)
+    }
+
+    /// The `searchUserTaskAuditLogs` filter: the layer serves only an empty
+    /// one (the path's user task is the pushed predicate). Destructured
+    /// without `..`: a new filter field must be classified here.
+    fn user_task_filter_is_empty(f: &models::UserTaskAuditLogFilter) -> bool {
+        let models::UserTaskAuditLogFilter {
+            operation_type,
+            result,
+            timestamp,
+            actor_type,
+            actor_id,
+        } = f;
+        operation_type.is_none()
+            && result.is_none()
+            && timestamp.is_none()
+            && actor_type.is_none()
+            && actor_id.is_none()
+    }
+
+    /// The single sort, if the layer serves it exactly: none (key order),
+    /// `auditLogKey` ascending (the same), or `timestamp` either way.
+    fn sort(sort: Option<&Vec<models::AuditLogSearchQuerySortRequest>>) -> Option<Option<Sort>> {
+        let keys = query::sort_keys(sort, |r: &models::AuditLogSearchQuerySortRequest| {
+            (r.field.clone(), r.order)
+        });
+        match keys.as_slice() {
+            [] => Some(None),
+            [k] if k.field == "auditLogKey" && !k.descending => Some(None),
+            [k] if k.field == "timestamp" => Some(Some(Sort {
+                field: k.field.clone(),
+                descending: k.descending,
+            })),
+            // Honoured by the in-memory pipeline (`audit_log_sort_val`).
+            _ => None,
+        }
+    }
+
+    fn sort_value(row: &AuditLogRow, sort: &Option<Sort>) -> Value {
+        match sort.as_ref().map(|s| s.field.as_str()) {
+            Some("timestamp") => Value::Int(row.timestamp_ms as i64),
+            _ => Value::Int(row.key as i64),
+        }
+    }
+
+    fn fetch<S: ReadSource + ?Sized>(store: &S, keys: &[u64]) -> Vec<AuditLogRow> {
+        layer::fetch_in_order(
+            keys,
+            |r: &AuditLogRow| r.key,
+            |keys| store.audit_logs_by_keys(&keys),
+        )
+    }
+
+    /// Serves `predicates` sorted by `sort` over `page`, keeping only rows
+    /// `keep` still admits.
+    fn serve<S: ReadSource + ?Sized>(
+        store: &S,
+        predicates: Vec<Predicate>,
+        sort: Option<Sort>,
+        page: Option<&models::SearchQueryPageRequest>,
+        keep: &dyn Fn(&AuditLogRow) -> bool,
+    ) -> Result<Option<(models::AuditLogSearchQueryResult, QueryStats)>, LayerError> {
+        // Forward keyset paging (and the first positional page); backward or
+        // offset paging stays on the in-memory pipeline.
+        let Some((after, limit)) = query::keyset_window::<u64>(page).map_err(LayerError::Cursor)?
+        else {
+            return Ok(None);
+        };
+        let served = layer::serve(
+            store,
+            layer::Request {
+                resource: &AUDIT_LOGS,
+                predicates,
+                sort,
+                after,
+                limit,
+                fetch: &|keys| fetch(store, keys),
+                keep,
+                position: &|r, sort| (r.key, sort_value(r, sort)),
+            },
+        )?;
+        let rows = served.rows;
+        let mut response = query::page_response(
+            served.total,
+            rows.first().map(|r| r.key),
+            rows.last().map(|r| r.key),
+        );
+        response.has_more_total_items = served.has_more_total;
+        let items = rows.iter().map(audit_log_result).collect();
+        Ok(Some((
+            models::AuditLogSearchQueryResult::new(response, items),
+            served.stats,
+        )))
+    }
+
+    /// Runs `searchAuditLogs` on the layer, or `None` for the in-memory
+    /// pipeline.
+    pub(crate) fn search<S: ReadSource + ?Sized>(
+        store: &S,
+        body: Option<&models::AuditLogSearchQueryRequest>,
+    ) -> Result<Option<(models::AuditLogSearchQueryResult, QueryStats)>, LayerError> {
+        let filter = body.and_then(|q| q.filter.as_ref());
+        let Some(predicates) = filter.map_or(Some(Vec::new()), predicates) else {
+            return Ok(None);
+        };
+        let Some(sort) = sort(body.and_then(|q| q.sort.as_ref())) else {
+            return Ok(None);
+        };
+        serve(
+            store,
+            predicates,
+            sort,
+            body.and_then(|q| q.page.as_ref()),
+            &|r| filter.is_none_or(|f| match_audit_log_filter(r, f)),
+        )
+    }
+
+    /// Runs `searchUserTaskAuditLogs` for user task `user_task_key` on the
+    /// layer, or `None` for the in-memory pipeline.
+    pub(crate) fn search_user_task<S: ReadSource + ?Sized>(
+        store: &S,
+        user_task_key: u64,
+        body: Option<&models::UserTaskAuditLogSearchQueryRequest>,
+    ) -> Result<Option<(models::AuditLogSearchQueryResult, QueryStats)>, LayerError> {
+        let filter = body.and_then(|q| q.filter.as_ref());
+        if !filter.is_none_or(user_task_filter_is_empty) {
+            return Ok(None);
+        }
+        let Some(sort) = sort(body.and_then(|q| q.sort.as_ref())) else {
+            return Ok(None);
+        };
+        serve(
+            store,
+            vec![eq("userTaskKey", user_task_key as i64)],
+            sort,
+            body.and_then(|q| q.page.as_ref()),
+            &|r| {
+                r.facts.user_task_key == Some(user_task_key)
+                    && filter.is_none_or(|f| match_user_task_audit_log_filter(r, f))
+            },
+        )
     }
 }
 
@@ -2483,6 +2816,451 @@ mod variables_layer_tests {
         let r = racy(usize::MAX / 2);
         let q = body(&Value::Null, &Value::Null, json!({ "limit": 1 }));
         match variables_layer::search(&r, true, Some(&q)) {
+            Ok(Some((res, _))) => {
+                let v = serde_json::to_value(res).unwrap();
+                assert_eq!(v["items"], json!([]), "{v}");
+                assert!(v["page"]["endCursor"].is_null(), "{v}");
+            }
+            Err(layer::LayerError::Read(ReadModelError::RowBudgetExceeded { budget })) => {
+                assert_eq!(budget, layer::MAX_SELECTIONS)
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(
+            r.calls.get() <= layer::MAX_SELECTIONS + 2,
+            "{}",
+            r.calls.get()
+        );
+    }
+}
+
+#[cfg(test)]
+mod audit_logs_layer_tests {
+    use nano_server_storage::readstore::ReadModel;
+    use nanobpmn_read_model::query::ReadModelError;
+    use nanobpmn_read_model::{ReadStore, audit_log::AUDIT_FAIL_KEY_BASE};
+    use nanobpmn_search::models;
+    use serde_json::{Value, json};
+
+    use super::{audit_logs_layer, layer};
+    use crate::ServerReadSource;
+
+    /// Inserts entry `key` (shard-local) straight into `store`'s
+    /// `audit_logs`: timestamps collide (`k % 5`), and some entries carry no
+    /// instance (`k % 7 == 0`) or no user task (`k % 5 == 0`).
+    fn insert(store: &ReadStore, key: u64, k: u64) {
+        let instance = (!k.is_multiple_of(7)).then_some(100 + (k % 3) as i64);
+        let task = (!k.is_multiple_of(5)).then_some(200 + (k % 4) as i64);
+        store
+            .with_read_conn(|c| {
+                c.execute(
+                    "INSERT INTO audit_logs (key, operation_type, entity_type, category, \
+                     result, actor_type, tenant_id, timestamp_ms, process_instance_key, \
+                     user_task_key) VALUES (?1, 'COMPLETE', 'USER_TASK', 'USER_TASKS', \
+                     ?2, 'USER', '<default>', ?3, ?4, ?5)",
+                    nanobpmn_read_model::query::rusqlite::params![
+                        key as i64,
+                        if k.is_multiple_of(6) {
+                            "FAIL"
+                        } else {
+                            "SUCCESS"
+                        },
+                        1_000 + (k % 5) as i64,
+                        instance,
+                        task,
+                    ],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn seed(store: &ReadStore, offset: u64) {
+        for k in 1..=24u64 {
+            insert(store, k, k + offset);
+        }
+        insert(store, AUDIT_FAIL_KEY_BASE + 1, 3 + offset);
+    }
+
+    fn store() -> ReadStore {
+        let s = ReadStore::open(None).unwrap();
+        seed(&s, 0);
+        s
+    }
+
+    /// Three shards whose local keys overlap, so a merge over raw keys would
+    /// collide and misorder.
+    fn sharded() -> ReadModel {
+        let m = ReadModel::in_memory_partitions(&[0, 1, 2]);
+        for (pid, shard) in m.shards() {
+            seed(&shard, pid);
+        }
+        m
+    }
+
+    fn body(filter: &Value, sort: &Value, page: Value) -> models::AuditLogSearchQueryRequest {
+        let mut q = json!({ "page": page });
+        if !filter.is_null() {
+            q["filter"] = filter.clone();
+        }
+        if !sort.is_null() {
+            q["sort"] = sort.clone();
+        }
+        serde_json::from_value(q).unwrap()
+    }
+
+    fn task_body(sort: &Value, page: Value) -> models::UserTaskAuditLogSearchQueryRequest {
+        let mut q = json!({ "page": page });
+        if !sort.is_null() {
+            q["sort"] = sort.clone();
+        }
+        serde_json::from_value(q).unwrap()
+    }
+
+    type Outcome = Result<
+        Option<(
+            models::AuditLogSearchQueryResult,
+            nanobpmn_read_model::query::QueryStats,
+        )>,
+        layer::LayerError,
+    >;
+
+    fn compare(
+        layer: Outcome,
+        legacy: Result<models::AuditLogSearchQueryResult, nanobpmn_search::query::InvalidCursor>,
+    ) -> Option<(Value, Value)> {
+        match (layer, legacy) {
+            (Ok(None), _) => None,
+            (Ok(Some((l, _))), Ok(r)) => Some((
+                serde_json::to_value(l).unwrap(),
+                serde_json::to_value(r).unwrap(),
+            )),
+            (Err(layer::LayerError::Cursor(a)), Err(b)) => {
+                assert_eq!(a.field, b.field);
+                Some((Value::Null, Value::Null))
+            }
+            (l, r) => panic!("layer {l:?} vs in-memory {:?}", r.map(|_| ())),
+        }
+    }
+
+    fn filters() -> Vec<Value> {
+        vec![
+            Value::Null,
+            json!({}),
+            json!({ "auditLogKey": "3" }),
+            json!({ "auditLogKey": { "$eq": "7" } }),
+            json!({ "auditLogKey": (AUDIT_FAIL_KEY_BASE + 1).to_string() }),
+            json!({ "auditLogKey": "999" }),
+            json!({ "processInstanceKey": "101" }),
+            json!({ "processInstanceKey": { "$eq": "102" } }),
+            json!({ "userTaskKey": "201" }),
+            json!({ "userTaskKey": "299" }),
+            json!({ "tenantId": "<default>" }),
+            json!({ "processInstanceKey": "100", "userTaskKey": "202" }),
+            json!({ "auditLogKey": "4", "processInstanceKey": "101" }),
+        ]
+    }
+
+    fn sorts() -> Vec<Value> {
+        vec![
+            Value::Null,
+            json!([]),
+            json!([{ "field": "auditLogKey" }]),
+            json!([{ "field": "timestamp" }]),
+            json!([{ "field": "timestamp", "order": "DESC" }]),
+        ]
+    }
+
+    /// Follows every page of `run(page)` comparing layer and in-memory.
+    fn follow(what: &str, limit: u64, run: &dyn Fn(Value) -> Option<(Value, Value)>) {
+        let (l, r) =
+            run(json!({ "limit": limit })).unwrap_or_else(|| panic!("layer deferred {what}"));
+        assert_eq!(l, r, "{what} limit {limit}");
+        let mut end = l["page"]["endCursor"].clone();
+        let mut pages = 0;
+        while let Some(after) = end.as_str().map(str::to_owned) {
+            let (l, r) =
+                run(json!({ "limit": limit, "after": after })).expect("cursor page deferred");
+            assert_eq!(l, r, "{what} limit {limit} after {after}");
+            end = l["page"]["endCursor"].clone();
+            pages += 1;
+            assert!(pages <= 80, "paging does not terminate");
+        }
+    }
+
+    /// Every pushed filter, sort and page size: identical results, order and
+    /// pagination (cursors, totals) to the in-memory pipeline, on a single
+    /// store and on a sharded read model (global keys composed per shard).
+    #[test]
+    fn layer_matches_the_in_memory_pipeline() {
+        let single = store();
+        let model = sharded();
+        let src = ServerReadSource(&model);
+        for filter in filters() {
+            for sort in sorts() {
+                for limit in [1u64, 4, 7, 100] {
+                    let what = format!("{filter} {sort}");
+                    follow(&what, limit, &|page| {
+                        let q = body(&filter, &sort, page);
+                        compare(
+                            audit_logs_layer::search(&single, Some(&q)),
+                            nanobpmn_search::audit_log::search_audit_logs(
+                                &single.audit_logs(),
+                                Some(&q),
+                            ),
+                        )
+                    });
+                    follow(&format!("sharded {what}"), limit, &|page| {
+                        let q = body(&filter, &sort, page);
+                        compare(
+                            audit_logs_layer::search(&src, Some(&q)),
+                            nanobpmn_search::audit_log::search_audit_logs(
+                                &model.audit_logs(),
+                                Some(&q),
+                            ),
+                        )
+                    });
+                }
+            }
+        }
+    }
+
+    /// A global key filter reaches its own shard only.
+    #[test]
+    fn sharded_key_filter_finds_the_composed_key() {
+        let model = sharded();
+        let key = nanobpmn_engine_core::compose_key(2, 5);
+        let q = body(
+            &json!({ "auditLogKey": key.to_string() }),
+            &Value::Null,
+            json!({}),
+        );
+        let (r, _) = audit_logs_layer::search(&ServerReadSource(&model), Some(&q))
+            .unwrap()
+            .unwrap();
+        assert_eq!(r.items.len(), 1);
+        assert_eq!(r.items[0].audit_log_key.0, key.to_string());
+    }
+
+    #[test]
+    fn user_task_route_matches_the_in_memory_pipeline() {
+        let single = store();
+        let model = sharded();
+        let src = ServerReadSource(&model);
+        for task in [200u64, 201, 203, 299] {
+            for sort in sorts() {
+                for limit in [1u64, 3, 100] {
+                    let what = format!("task {task} {sort}");
+                    follow(&what, limit, &|page| {
+                        let q = task_body(&sort, page);
+                        compare(
+                            audit_logs_layer::search_user_task(&single, task, Some(&q)),
+                            nanobpmn_search::audit_log::search_user_task_audit_logs(
+                                &single.audit_logs_for_user_task(task),
+                                Some(&q),
+                            ),
+                        )
+                    });
+                    follow(&format!("sharded {what}"), limit, &|page| {
+                        let q = task_body(&sort, page);
+                        compare(
+                            audit_logs_layer::search_user_task(&src, task, Some(&q)),
+                            nanobpmn_search::audit_log::search_user_task_audit_logs(
+                                &model.audit_logs_for_user_task(task),
+                                Some(&q),
+                            ),
+                        )
+                    });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_cursor_outside_the_result_is_rejected_like_the_in_memory_pipeline() {
+        let s = store();
+        // Key 999 does not exist; key 1 belongs to instance 101, not 100.
+        for (filter, key) in [
+            (json!({}), 999u64),
+            (json!({ "processInstanceKey": "100" }), 1),
+        ] {
+            let after = nanobpmn_search::query::encode_cursor(key);
+            let q = body(&filter, &Value::Null, json!({ "limit": 2, "after": after }));
+            assert_eq!(
+                compare(
+                    audit_logs_layer::search(&s, Some(&q)),
+                    nanobpmn_search::audit_log::search_audit_logs(&s.audit_logs(), Some(&q)),
+                ),
+                Some((Value::Null, Value::Null))
+            );
+        }
+        // A cursor naming another task's entry, on the user-task route.
+        let after = nanobpmn_search::query::encode_cursor(1u64);
+        let q = task_body(&Value::Null, json!({ "limit": 2, "after": after }));
+        assert_eq!(
+            compare(
+                audit_logs_layer::search_user_task(&s, 200, Some(&q)),
+                nanobpmn_search::audit_log::search_user_task_audit_logs(
+                    &s.audit_logs_for_user_task(200),
+                    Some(&q),
+                ),
+            ),
+            Some((Value::Null, Value::Null))
+        );
+    }
+
+    /// What the layer cannot express exactly defers to the in-memory pipeline.
+    #[test]
+    fn inexpressible_requests_defer() {
+        let s = store();
+        let page = || json!({ "limit": 2 });
+        for (filter, sort) in [
+            (json!({ "auditLogKey": "03" }), Value::Null),
+            (json!({ "auditLogKey": { "$in": ["3"] } }), Value::Null),
+            (json!({ "auditLogKey": { "$neq": "3" } }), Value::Null),
+            (
+                json!({ "processInstanceKey": { "$eq": "101", "$exists": true } }),
+                Value::Null,
+            ),
+            (json!({ "userTaskKey": { "$eq": "201" } }), Value::Null),
+            (json!({ "result": "FAIL" }), Value::Null),
+            (json!({ "operationType": "COMPLETE" }), Value::Null),
+            (json!({ "actorId": "a" }), Value::Null),
+            (json!({ "jobKey": "1" }), Value::Null),
+            (json!({ "tenantId": "other" }), Value::Null),
+            (Value::Null, json!([{ "field": "actorType" }])),
+            (
+                Value::Null,
+                json!([{ "field": "auditLogKey", "order": "DESC" }]),
+            ),
+            (
+                Value::Null,
+                json!([{ "field": "timestamp" }, { "field": "result" }]),
+            ),
+        ] {
+            let q = body(&filter, &sort, page());
+            assert!(
+                matches!(audit_logs_layer::search(&s, Some(&q)), Ok(None)),
+                "{filter} {sort}"
+            );
+        }
+        let q = body(&Value::Null, &Value::Null, json!({ "from": 2, "limit": 2 }));
+        assert!(matches!(audit_logs_layer::search(&s, Some(&q)), Ok(None)));
+        let q: models::UserTaskAuditLogSearchQueryRequest =
+            serde_json::from_value(json!({ "filter": { "result": "FAIL" } })).unwrap();
+        assert!(matches!(
+            audit_logs_layer::search_user_task(&s, 201, Some(&q)),
+            Ok(None)
+        ));
+    }
+
+    #[test]
+    fn total_is_capped_with_has_more_total_items() {
+        let s = ReadStore::open(None).unwrap();
+        for k in 1..=(layer::TOTAL_CAP as u64 + 3) {
+            insert(&s, k, k);
+        }
+        let q = body(&Value::Null, &Value::Null, json!({ "limit": 1 }));
+        let (r, stats) = audit_logs_layer::search(&s, Some(&q)).unwrap().unwrap();
+        assert_eq!(r.page.total_items, layer::TOTAL_CAP as i64);
+        assert!(r.page.has_more_total_items);
+        assert_eq!(stats.rows_returned, 1);
+    }
+
+    /// A store that deletes the entries of page key selections (the count
+    /// is the first `select_keys`) right after them, i.e. between selection
+    /// and fetch (as retention or an instance-history deletion would).
+    struct DeleteAfterSelect {
+        store: ReadStore,
+        /// Page selections whose selected entries are deleted.
+        delete_selected: usize,
+        calls: std::cell::Cell<usize>,
+    }
+
+    struct Hooked<'a>(&'a DeleteAfterSelect);
+
+    impl std::ops::Deref for Hooked<'_> {
+        type Target = ReadStore;
+        fn deref(&self) -> &ReadStore {
+            &self.0.store
+        }
+    }
+
+    impl Hooked<'_> {
+        fn select_keys(
+            &self,
+            resource: &nanobpmn_read_model::query::ResourceDecl,
+            spec: &nanobpmn_read_model::query::QuerySpec,
+            opts: nanobpmn_read_model::query::ReadOptions,
+            residual: &mut nanobpmn_read_model::query::conn::ResidualFn<'_>,
+        ) -> Result<
+            (
+                nanobpmn_read_model::query::Page<i64>,
+                nanobpmn_read_model::query::QueryStats,
+            ),
+            ReadModelError,
+        > {
+            let this = self.0;
+            let out = this.store.select_keys(resource, spec, opts, residual);
+            this.calls.set(this.calls.get() + 1);
+            if this.calls.get() >= 2
+                && this.calls.get() < 2 + this.delete_selected
+                && let Ok((page, _)) = &out
+            {
+                for k in &page.items {
+                    this.store
+                        .with_read_conn(|c| {
+                            c.execute("DELETE FROM audit_logs WHERE key = ?1", [k])?;
+                            Ok(())
+                        })
+                        .unwrap();
+                }
+            }
+            out
+        }
+    }
+
+    nanobpmn_search::impl_read_source!(DeleteAfterSelect, |s| Hooked(s));
+
+    fn racy(delete_selected: usize) -> DeleteAfterSelect {
+        DeleteAfterSelect {
+            store: store(),
+            delete_selected,
+            calls: std::cell::Cell::new(0),
+        }
+    }
+
+    /// The first selection's entries vanish before the fetch: the page
+    /// refills from the rest and keeps a cursor, serving only live entries.
+    #[test]
+    fn page_refills_when_its_selected_entries_are_deleted() {
+        let r = racy(1);
+        let q = body(
+            &json!({ "processInstanceKey": "101" }),
+            &json!([{ "field": "timestamp", "order": "DESC" }]),
+            json!({ "limit": 2 }),
+        );
+        let (res, _) = audit_logs_layer::search(&r, Some(&q)).unwrap().unwrap();
+        assert!(r.calls.get() >= 3, "count + selection + refill");
+        let v = serde_json::to_value(res).unwrap();
+        let items = v["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2, "{v}");
+        assert!(!v["page"]["endCursor"].is_null(), "{v}");
+        for item in items {
+            let key: u64 = item["auditLogKey"].as_str().unwrap().parse().unwrap();
+            assert_eq!(r.store.audit_logs_by_keys(&[key]).len(), 1, "{v}");
+            assert_eq!(item["processInstanceKey"], "101", "{v}");
+        }
+    }
+
+    /// Every selection deleted: the request ends with an honest empty page
+    /// or stops at the selection budget, never looping or serving a deleted
+    /// entry.
+    #[test]
+    fn page_never_serves_a_deleted_entry_and_terminates() {
+        let r = racy(usize::MAX / 2);
+        let q = body(&Value::Null, &Value::Null, json!({ "limit": 1 }));
+        match audit_logs_layer::search(&r, Some(&q)) {
             Ok(Some((res, _))) => {
                 let v = serde_json::to_value(res).unwrap();
                 assert_eq!(v["items"], json!([]), "{v}");

@@ -1538,6 +1538,7 @@ pub fn multi_snapshot_format_version<'a>(
         .max()
         .unwrap_or(nanobpmn_engine_core::snapshot_format_version(
             false, false, false, false, false, false, false, false, false, false, false, false,
+            false,
         ))
 }
 
@@ -5023,6 +5024,7 @@ mod tests {
         Command, PRE_ADHOC_CONTAINER_OUTPUTS_SNAPSHOT_FORMAT_VERSION,
         PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION,
         PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION,
+        PRE_CAPABILITY_ACTIVATION_SNAPSHOT_FORMAT_VERSION,
         PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION,
         PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION,
         PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION,
@@ -10624,7 +10626,7 @@ mod tests {
             );
         };
         type Latch = fn(&mut EngineSnapshot);
-        let cases: [(&str, Latch, u32); 21] = [
+        let cases: [(&str, Latch, u32); 23] = [
             (
                 "start-dispatch",
                 |s| s.state.start_dispatch_ack_latched = true,
@@ -10781,13 +10783,35 @@ mod tests {
             (
                 "adhoc-container-outputs",
                 |s| s.state.adhoc_container_outputs_latched = true,
-                SNAPSHOT_FORMAT_VERSION,
+                PRE_CAPABILITY_ACTIVATION_SNAPSHOT_FORMAT_VERSION,
             ),
             (
                 "adhoc-container-outputs-and-signal",
                 |s| {
                     s.state.signal_output_staging_latched = true;
                     s.state.adhoc_container_outputs_latched = true;
+                },
+                PRE_CAPABILITY_ACTIVATION_SNAPSHOT_FORMAT_VERSION,
+            ),
+            // #4237: a capability activated through the generic latch
+            // selects the current format, which a pre-#4237 build refuses
+            // instead of dropping the activated set.
+            (
+                "capability-activation",
+                |s| {
+                    s.state
+                        .activated_capabilities
+                        .insert("terminal-deadlines-v1".to_string());
+                },
+                SNAPSHOT_FORMAT_VERSION,
+            ),
+            (
+                "capability-activation-and-adhoc",
+                |s| {
+                    s.state.adhoc_container_outputs_latched = true;
+                    s.state
+                        .activated_capabilities
+                        .insert("terminal-deadlines-v1".to_string());
                 },
                 SNAPSHOT_FORMAT_VERSION,
             ),

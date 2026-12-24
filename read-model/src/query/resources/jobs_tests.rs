@@ -122,14 +122,13 @@ fn all_rows(c: &Connection) -> Vec<JobRow> {
 
 fn walk(c: &Connection, rows: &[JobRow], spec: &QuerySpec) {
     let by_key: BTreeMap<i64, u64> = rows.iter().map(|r| (r.key as i64, r.key)).collect();
-    let sort = spec.sort.as_ref().map_or("jobKey", |s| s.field.as_str());
     differential_walk(
         c,
         &JOBS,
         spec,
         rows,
         |r| r.key as i64,
-        |r| value_of(r, sort),
+        value_of,
         |r| spec_matches(&JOBS, r, &spec.predicates, value_of),
         |conn: &Connection, k, preds: &[Predicate]| {
             // The production residual reads the row through `job_on`.
@@ -173,7 +172,7 @@ fn every_declared_operator_and_sort_matches_the_reference() {
                                     op,
                                     values: values.clone(),
                                 }],
-                                sort: sort.clone(),
+                                sort: sort.clone().into_iter().collect(),
                                 cursor: None,
                                 direction: PageDirection::After,
                                 limit,
@@ -208,7 +207,7 @@ fn every_declared_filter_uses_an_index() {
                             op,
                             values: if op == Op::In { v } else { v[..1].to_vec() },
                         }],
-                        sort: None,
+                        sort: Vec::new(),
                         cursor: None,
                         direction: PageDirection::After,
                         limit: 50,
@@ -267,10 +266,10 @@ fn every_sortable_field_is_index_ordered() {
                     for direction in [PageDirection::After, PageDirection::Before] {
                         let spec = QuerySpec {
                             predicates: vec![],
-                            sort: Some(Sort {
+                            sort: vec![Sort {
                                 field: f.name.to_owned(),
                                 descending,
-                            }),
+                            }],
                             cursor: None,
                             direction,
                             limit: 50,
@@ -381,7 +380,7 @@ fn open_specs() -> Vec<QuerySpec> {
         .into_iter()
         .map(|predicates| QuerySpec {
             predicates,
-            sort: None,
+            sort: Vec::new(),
             cursor: None,
             direction: PageDirection::After,
             limit: 50,
@@ -507,7 +506,7 @@ fn closed_specs() -> Vec<QuerySpec> {
                 op: Op::Eq,
                 values: vec![Value::Int(state_code(s))],
             }],
-            sort: None,
+            sort: Vec::new(),
             cursor: None,
             direction: PageDirection::After,
             limit: 50,
@@ -577,7 +576,7 @@ fn the_open_guard_is_emitted_only_when_implied() {
                 op,
                 values,
             }],
-            sort: None,
+            sort: Vec::new(),
             cursor: None,
             direction: PageDirection::After,
             limit: 10,
@@ -637,10 +636,10 @@ fn batched_residual_pages_like_the_per_key_residual() {
                     for direction in [PageDirection::After, PageDirection::Before] {
                         let spec = QuerySpec {
                             predicates: vec![residual.clone()],
-                            sort: Some(Sort {
+                            sort: vec![Sort {
                                 field: "type".to_owned(),
                                 descending,
-                            }),
+                            }],
                             cursor: None,
                             direction,
                             limit,
