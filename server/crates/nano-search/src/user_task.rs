@@ -2,6 +2,7 @@
 //! and `engine-wasm` call.
 
 use nanobpmn_engine_core::ProcessInstanceState;
+use nanobpmn_engine_core::identity::read_scope::UserTaskReadScope;
 use nanobpmn_read_model as readstore;
 
 use crate::{
@@ -17,7 +18,28 @@ use crate::{
 pub fn search_user_tasks<S: ReadSource + ?Sized>(
     store: &S,
     body: Option<&models::UserTaskSearchQuery>,
-) -> models::UserTaskSearchQueryResult {
+) -> Result<models::UserTaskSearchQueryResult, query::InvalidCursor> {
+    search_user_tasks_visible(store, body, &UserTaskReadScope::all())
+}
+
+/// Whether `visible` admits `task` (#2704).
+pub fn user_task_visible(visible: &UserTaskReadScope, task: &readstore::UserTaskRow) -> bool {
+    visible.admits(
+        task.key,
+        &task.process_definition_id,
+        task.assignee.as_deref(),
+        &task.candidate_users,
+        &task.candidate_groups,
+    )
+}
+
+/// [`search_user_tasks`] restricted to the tasks `visible` admits (#2704),
+/// inside the match so totals and pages count only visible tasks.
+pub fn search_user_tasks_visible<S: ReadSource + ?Sized>(
+    store: &S,
+    body: Option<&models::UserTaskSearchQuery>,
+    visible: &UserTaskReadScope,
+) -> Result<models::UserTaskSearchQueryResult, query::InvalidCursor> {
     let filter = body.and_then(|q| q.filter.as_ref());
     let tasks = store.user_tasks();
     // Variable-store join for `processInstanceVariables` / `localVariables`
@@ -28,6 +50,7 @@ pub fn search_user_tasks<S: ReadSource + ?Sized>(
 
     let mut matched: Vec<&readstore::UserTaskRow> = tasks
         .iter()
+        .filter(|task| user_task_visible(visible, task))
         .filter(|task| filter.is_none_or(|f| match_user_task_filter(task, f, &variables)))
         .collect();
 
@@ -44,7 +67,7 @@ pub fn search_user_tasks<S: ReadSource + ?Sized>(
 
     let sorted: Vec<(u64, &readstore::UserTaskRow)> =
         matched.into_iter().map(|task| (task.key, task)).collect();
-    let page = query::paginate(sorted, body.and_then(|q| q.page.as_ref()));
+    let page = query::paginate(sorted, body.and_then(|q| q.page.as_ref()))?;
     // One resolver spans the whole page so tasks sharing a parent chain walk
     // it once (mirrors the process-instance search; issue #1095).
     let roots = readstore::RootResolver::new(|k| store.process_instance(k));
@@ -53,7 +76,7 @@ pub fn search_user_tasks<S: ReadSource + ?Sized>(
         .into_iter()
         .map(|task| user_task_result(task, &roots))
         .collect();
-    models::UserTaskSearchQueryResult::new(page.response, items)
+    Ok(models::UserTaskSearchQueryResult::new(page.response, items))
 }
 
 /// The `searchUserTasks` sort projection.
@@ -576,15 +599,24 @@ mod completion_date_tests {
             serde_json::from_value(serde_json::json!({"completionDate": {"$exists": true}}))
                 .unwrap();
         let vars = super::UserTaskVariableIndex::default();
-        for (key, state) in [
-            (1, models::UserTaskStateEnum::Completed),
-            (2, models::UserTaskStateEnum::Canceled),
+        let mut dates = Vec::new();
+        for (key, state, at) in [
+            (1, models::UserTaskStateEnum::Completed, 5_000),
+            (2, models::UserTaskStateEnum::Canceled, 6_000),
         ] {
             let row = store.user_task(key).unwrap();
+            assert_eq!(
+                row.completion_date_ms,
+                Some(at),
+                "task {key} carries its event instant"
+            );
             let r = super::user_task_result(&row, &roots);
             assert_eq!(r.state, state);
             match r.completion_date {
-                types::Nullable::Present(d) => assert!(d >= r.creation_date),
+                types::Nullable::Present(d) => {
+                    assert!(d >= r.creation_date);
+                    dates.push(d);
+                }
                 types::Nullable::Null => panic!("terminal task {key} has null completionDate"),
             }
             assert!(super::match_user_task_fields(&row, &exists, &vars));
@@ -593,11 +625,105 @@ mod completion_date_tests {
                 query::SortVal::Num(_)
             ));
         }
+        // #2960: the earlier completion sorts first (chronological order).
+        assert_eq!(dates.len(), 2);
+        assert!(
+            dates[0] < dates[1],
+            "completed (5000) precedes canceled (6000)"
+        );
+        let sort = |k| super::user_task_sort_val(&store.user_task(k).unwrap(), "completionDate");
+        assert!(matches!(
+            (sort(1), sort(2)),
+            (query::SortVal::Num(a), query::SortVal::Num(b)) if a < b
+        ));
         let open = store.user_task(3).unwrap();
         assert!(matches!(
             super::user_task_result(&open, &roots).completion_date,
             types::Nullable::Null
         ));
         assert!(!super::match_user_task_fields(&open, &exists, &vars));
+    }
+
+    /// #2960 review: `completionDate` searches (ASC and DESC) return tasks in
+    /// completion order even when key order matches neither direction, with
+    /// the exact projected instants on the results — at millisecond precision.
+    #[test]
+    fn search_sorts_by_completion_date_not_key() {
+        let store = readstore::ReadStore::open(None).unwrap();
+        store
+            .export(&[
+                &created(1, 10),
+                &created(2, 20),
+                &created(3, 30),
+                &created(4, 40),
+            ])
+            .unwrap();
+        store
+            .export(&[
+                &Event::UserTaskCompleted {
+                    user_task_key: 4,
+                    instance_key: 40,
+                    completed_at: 43_200_500,
+                },
+                &Event::UserTaskCompleted {
+                    user_task_key: 1,
+                    instance_key: 10,
+                    completed_at: 43_200_900,
+                },
+                &Event::UserTaskCanceled {
+                    user_task_key: 2,
+                    instance_key: 20,
+                    canceled_at: 43_200_600,
+                },
+                &Event::UserTaskCompleted {
+                    user_task_key: 3,
+                    instance_key: 30,
+                    completed_at: 43_200_100,
+                },
+            ])
+            .unwrap();
+        // Built from the fixture's millisecond constants, not the result
+        // mapper, so a unit-conversion bug that preserves order still fails.
+        // All four instants fall in the same whole second (1970-01-01T12:00:00)
+        // and differ only in milliseconds, so a sort truncated to seconds fails.
+        // Key order (1, 2, 3, 4) gives .900, .600, .100, .500: neither the
+        // ascending nor the descending order, so ignoring the sort fails both.
+        let expected: Vec<_> = [43_200_100_i64, 43_200_500, 43_200_600, 43_200_900]
+            .into_iter()
+            .map(|ms| {
+                types::Nullable::Present(
+                    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms).unwrap(),
+                )
+            })
+            .collect();
+        for (k, at) in [
+            (3, 43_200_100),
+            (4, 43_200_500),
+            (2, 43_200_600),
+            (1, 43_200_900),
+        ] {
+            assert_eq!(store.user_task(k).unwrap().completion_date_ms, Some(at));
+        }
+        for order in ["ASC", "DESC"] {
+            let body: models::UserTaskSearchQuery = serde_json::from_value(serde_json::json!({
+                "sort": [{"field": "completionDate", "order": order}]
+            }))
+            .unwrap();
+            let res = super::search_user_tasks(&store, Some(&body)).unwrap();
+            let got: Vec<_> = res.items.iter().map(|t| t.completion_date).collect();
+            let keys: Vec<_> = res
+                .items
+                .iter()
+                .map(|t| t.user_task_key.0.clone())
+                .collect();
+            let mut want = expected.clone();
+            let mut want_keys = vec!["3", "4", "2", "1"];
+            if order == "DESC" {
+                want.reverse();
+                want_keys.reverse();
+            }
+            assert_eq!(got, want, "{order} completionDate order");
+            assert_eq!(keys, want_keys, "{order} completionDate key order");
+        }
     }
 }

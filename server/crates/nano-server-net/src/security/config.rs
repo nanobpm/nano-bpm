@@ -155,6 +155,8 @@ pub struct SecurityConfig {
     #[serde(default)]
     pub authorizations: AuthorizationsSection,
     #[serde(default)]
+    pub engine_enforcement: EngineEnforcementSection,
+    #[serde(default)]
     pub metrics: MetricsSection,
     #[serde(default)]
     pub initialization: InitializationSection,
@@ -173,6 +175,19 @@ pub struct ConsoleSection {
     /// token's `exp`, or after this, whichever is first.
     #[serde(default)]
     pub session_ttl_secs: Option<u64>,
+    /// A separate origin (`https://apps.example.com`) that embedded app UIs
+    /// are served from (#2854), so app JavaScript never runs with the
+    /// console session. Unset: app UIs share the console origin.
+    #[serde(default)]
+    pub app_origin: Option<String>,
+    /// The one console origin (`https://console.example.com`) allowed to
+    /// open app UIs on `app-origin` (#3747). The app origin holds one
+    /// credential cookie per browser, so only one console hostname may hand
+    /// off to it; a handoff started from any other console hostname is
+    /// refused. Unset: the first console hostname to complete a handoff
+    /// start is pinned until the gateway restarts. Needs `app-origin`.
+    #[serde(default)]
+    pub console_origin: Option<String>,
 }
 
 /// `[security.oidc.console-login]` (#2706): marks its issuer as the
@@ -312,6 +327,29 @@ pub struct AuthorizationsSection {
     pub multi_tenancy_checks_enabled: bool,
     #[serde(default)]
     pub grants: Vec<GrantSection>,
+}
+
+/// `[security.engine-enforcement]` (#4083): turns on authorization
+/// enforcement in the engine (the replicated policy of #2827), separately
+/// from `[security.authorizations] enabled`, which controls the gateway.
+/// The engine policy only rolls forward: once enabled it cannot be switched
+/// off, so it is never enabled implicitly (an upgrade alone changes
+/// nothing). `NANOBPMN_ENGINE_AUTHORIZATION_ENFORCEMENT` overrides it.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct EngineEnforcementSection {
+    /// Absent (the default): the policy is left as it is. `true`: the
+    /// partition 0 leader enables enforcement at start-up. `false`: an
+    /// already-enforcing cluster is reported, since it cannot be undone.
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    /// Strict mode (#4092), off by default: until the policy is in force on
+    /// every partition this node hosts, refuse ordinary client writes `503`
+    /// (identity set-up, reads, operator and cluster traffic still pass).
+    /// Requires `enabled = true`.
+    /// `NANOBPMN_ENGINE_AUTHORIZATION_ENFORCEMENT_STRICT` overrides it.
+    #[serde(default)]
+    pub strict: Option<bool>,
 }
 
 /// Who a grant is given to.
@@ -585,6 +623,15 @@ impl FileConfig {
             return Err(ConfigError::Invalid(
                 "`security.console.session-ttl-secs` must be greater than zero".into(),
             ));
+        }
+        if let Some(o) = &self.security.console.app_origin {
+            super::app_origin::AppOrigin::parse(o)?;
+        }
+        if let Some(c) = &self.security.console.console_origin {
+            super::app_origin::validate_console_origin(
+                self.security.console.app_origin.as_deref(),
+                c,
+            )?;
         }
         for g in &self.security.authorizations.grants {
             if g.owner_type == OwnerType::Principal {

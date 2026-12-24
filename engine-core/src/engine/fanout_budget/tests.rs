@@ -1,6 +1,6 @@
 use super::{
-    admit_listener_start, admit_recipient, admit_record, admit_registration, plan_chunk,
-    share_tick_budget, truncate, Chunk, TICK_SOURCES,
+    admit_listener_start, admit_recipient, admit_record, admit_registration, admit_teardown_start,
+    plan_chunk, share_tick_budget, truncate, Chunk, TICK_SOURCES,
 };
 
 /// Reference: the chunk spelled out with iterator adaptors, over the same
@@ -256,4 +256,70 @@ fn teardown_admission_kernels() {
     assert!(admit_listener_start(14, Some(15), 3));
     assert!(!admit_listener_start(15, Some(15), 3));
     assert!(admit_listener_start(15, Some(15), 0));
+}
+
+#[test]
+fn plan_scope_teardown_chunk_takes_the_fitting_prefix_and_always_one() {
+    use super::plan_scope_teardown_chunk as plan;
+    assert_eq!(plan(&[], 10), 0);
+    assert_eq!(plan(&[11], 10), 1);
+    assert_eq!(plan(&[4, 6, 1], 10), 2);
+    assert_eq!(plan(&[4, 6, 0], 10), 3);
+    assert_eq!(plan(&[11, 1], 10), 1);
+    assert_eq!(plan(&[u64::MAX, u64::MAX], u64::MAX), 1);
+    // Exhaustive over a small domain: the prefix is maximal and fits.
+    let values = [0u64, 1, 5, 10, 11];
+    for a in values {
+        for b in values {
+            for c in values {
+                for budget in values {
+                    let bytes = [a, b, c];
+                    let taken = plan(&bytes, budget);
+                    assert!(taken >= 1);
+                    let sum = |n: usize| bytes[..n].iter().sum::<u64>();
+                    if taken > 1 {
+                        assert!(sum(taken) <= budget);
+                    }
+                    if taken < 3 {
+                        assert!(sum(taken + 1) > budget);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// #3698: an announcement stage admits containers while they fit, always
+/// the first of a chunk that must progress, never one past the budget
+/// otherwise, and treats an overflowing total as not fitting.
+#[test]
+fn admit_announcement_fits_or_progresses() {
+    use super::admit_announcement as admit;
+    assert!(admit(0, 11, 10, 0, true));
+    assert!(!admit(0, 11, 10, 0, false));
+    assert!(admit(4, 6, 10, 1, true));
+    assert!(!admit(5, 6, 10, 1, true));
+    assert!(!admit(u64::MAX, 1, u64::MAX, 1, false));
+    let values = [0u64, 1, 5, 10, 11, u64::MAX];
+    for spent in values {
+        for cost in values {
+            for budget in values {
+                for taken in [0usize, 1, 2] {
+                    for must in [false, true] {
+                        let fits = u128::from(spent) + u128::from(cost) <= u128::from(budget);
+                        let expected = (taken == 0 && must) || fits;
+                        assert_eq!(admit(spent, cost, budget, taken, must), expected);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn admit_teardown_start_lets_the_first_recipient_go_and_bounds_later_ones() {
+    assert!(admit_teardown_start(0, u64::MAX, 10, 0));
+    assert!(admit_teardown_start(4, 6, 10, 1));
+    assert!(!admit_teardown_start(5, 6, 10, 1));
+    assert!(!admit_teardown_start(u64::MAX, 1, u64::MAX, 2));
 }

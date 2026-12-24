@@ -5336,8 +5336,7 @@ pub async fn run_data_op(
 
 /// The error an Urban app's data op returns when its toolkit has `urban data`
 /// but not `--serve` (#1836): the console has no single-shot fallback.
-const UPGRADE_URBAN_FOR_SERVE: &str =
-    "this console requires @nanobpm/urban >= 0.100.0 (`urban data --serve`); upgrade urban";
+const UPGRADE_URBAN_FOR_SERVE: &str = "this console requires @nanobpm/urban >= 0.107.6 (`urban data --serve` with the hardened SQLite datasource); upgrade urban";
 
 async fn run_data_op_inner(
     project: &str,
@@ -5504,13 +5503,16 @@ async fn run_data_op_inner(
                         .to_string(),
                 )
             })?;
-            // #1836: the console requires @nanobpm/urban >= 0.100.0, whose
+            // #1836/#3585: the console requires @nanobpm/urban >= 0.107.6
+            // (URBAN_DATA_MIN_VERSION: hardened SQLite datasource), whose
             // `urban data --serve` answers every op from the project's one
             // long-lived worker (NDJSON over stdin/stdout, CWD = the project
             // dir), so a warm worker starts no new Node process. There is no
             // spawn-per-op fallback: a `data`-capable toolkit that predates
             // `--serve` is rejected with an upgrade instruction.
-            if !super::urban::urban_supports_data_serve(&urban).await {
+            if !super::urban::urban_meets_data_min_version(&urban)
+                || !super::urban::urban_supports_data_serve(&urban).await
+            {
                 return Err(DataError::Gateway(UPGRADE_URBAN_FOR_SERVE.to_string()));
             }
             // A second probe is another async gap (#1881): revalidate.
@@ -15501,7 +15503,9 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
     #[cfg(unix)]
     #[tokio::test]
     async fn pipe_data_gateway_times_out_hung_child_and_frees_slot() {
-        let limiter = DataGatewayLimiter::with_timeout(1, 0, std::time::Duration::from_millis(200));
+        // The timeout must leave the child time to fork and record the
+        // descendant pid even on a loaded CI runner.
+        let limiter = DataGatewayLimiter::with_timeout(1, 0, std::time::Duration::from_secs(1));
         let req = serde_json::json!({ "op": "schema" });
         // The hung "wrapper" forks a descendant (like `urban data` → Node) and
         // records its pid; the timeout must reap the descendant too.
@@ -15515,8 +15519,11 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
         ));
         let mut hung = Command::new("sh");
         hung.arg("-c").arg(format!(
-            "cat >/dev/null; sleep 30 & echo $! > '{}'; wait",
-            pidfile.display()
+            // Record the pid atomically (write a temp file, then rename) and
+            // before blocking on stdin: a `> file` redirect truncates first,
+            // so a kill mid-write would leave an empty pidfile.
+            "sleep 30 & echo $! > '{p}.tmp' && mv '{p}.tmp' '{p}'; cat >/dev/null; wait",
+            p = pidfile.display()
         ));
         let r = pipe_data_gateway_limited(&limiter, hung, &req, || Some(())).await;
         assert!(

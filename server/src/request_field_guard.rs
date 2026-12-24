@@ -390,27 +390,71 @@ fn sort_dispatcher_sources(main_rs: &str, schema: &str) -> Vec<String> {
             let rest = &main_rs[at..];
             let end = rest.find("query::paginate(").unwrap_or(rest.len());
             let mut window = rest[..end].to_string();
-            // Follow named `*_sort_val(` accessors the closure delegates to.
-            let accessors: BTreeSet<String> = window
-                .match_indices("_sort_val(")
-                .map(|(i, _)| {
-                    let head = &window[..i];
-                    let start = head
-                        .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                        .map_or(0, |p| p + 1);
-                    format!("{}_sort_val", &head[start..])
-                })
-                .collect();
-            for accessor in accessors {
-                if let Some(start) = main_rs.find(&format!("fn {accessor}(")) {
-                    let body = &main_rs[start..];
-                    let stop = body.find("\n}\n").unwrap_or(body.len());
-                    window.push_str(&body[..stop]);
+            // Follow, transitively, the named `*_sort_val` accessors the
+            // window calls or passes as a fn pointer (e.g. `job_sort_val`),
+            // and the shared-crate search fn it falls back to
+            // (`nanobpmn_search::<module>::<fn>(`), whose own dispatcher then
+            // supplies the arms a layer-only front window does not spell.
+            let mut followed = BTreeSet::new();
+            loop {
+                let pending: Vec<String> = delegated_fns(&window)
+                    .into_iter()
+                    .filter(|name| !followed.contains(name))
+                    .collect();
+                if pending.is_empty() {
+                    break;
+                }
+                for name in pending {
+                    let start = main_rs
+                        .find(&format!("fn {name}("))
+                        .or_else(|| main_rs.find(&format!("fn {name}<")));
+                    if let Some(start) = start {
+                        let body = &main_rs[start..];
+                        let stop = body.find("\n}\n").unwrap_or(body.len());
+                        window.push_str(&body[..stop]);
+                    }
+                    followed.insert(name);
                 }
             }
             window
         })
         .collect()
+}
+
+/// The fns a sort dispatcher window delegates to: every `*_sort_val`
+/// identifier (called or passed as a fn pointer) and every
+/// `nanobpmn_search::<module>::<fn>` it calls.
+fn delegated_fns(window: &str) -> BTreeSet<String> {
+    let is_ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let ident_before = |i: usize| {
+        let head = &window[..i];
+        let start = head.rfind(|c: char| !is_ident(c)).map_or(0, |p| p + 1);
+        head[start..].to_string()
+    };
+    let ident_after = |i: usize| {
+        let tail = &window[i..];
+        let end = tail.find(|c: char| !is_ident(c)).unwrap_or(tail.len());
+        tail[..end].to_string()
+    };
+    let mut names = BTreeSet::new();
+    for (i, _) in window.match_indices("_sort_val") {
+        let next = window[i + "_sort_val".len()..].chars().next();
+        if next.is_none_or(|c| !is_ident(c)) {
+            names.insert(format!("{}_sort_val", ident_before(i)));
+        }
+    }
+    for (i, m) in window.match_indices("nanobpmn_search::") {
+        let module = ident_after(i + m.len());
+        let after_module = i + m.len() + module.len();
+        if window[after_module..].starts_with("::") {
+            let name = ident_after(after_module + 2);
+            if window[after_module + 2 + name.len()..].starts_with('(') {
+                names.insert(name);
+            }
+        }
+    }
+    names.retain(|n| !n.is_empty() && n != "_sort_val");
+    names
 }
 
 /// Defect-class guard (#1298): a sort `field` value that the manifest marks as
@@ -432,6 +476,15 @@ fn honoured_sort_field_values_have_an_explicit_dispatcher_arm() {
         .map(|e| e.expect("nano-search entry").path())
         .filter(|p| p.extension().is_some_and(|x| x == "rs"))
         .collect();
+    // The per-family search handler modules (ADR 0073), also listed from
+    // disk so a family's dispatcher is scanned wherever it lives.
+    let family_dir = repo_root().join("server/src/search");
+    sources.extend(
+        std::fs::read_dir(&family_dir)
+            .expect("read server/src/search")
+            .map(|e| e.expect("server/src/search entry").path())
+            .filter(|p| p.extension().is_some_and(|x| x == "rs")),
+    );
     sources.sort();
     sources.insert(0, repo_root().join("server/src/main.rs"));
     // Handler modules that own their own sort dispatcher.
@@ -513,13 +566,23 @@ fn delegation_forwards_body_rejects_dropped_bodies() {
 /// The source of `fn <name>(` (through its closing `}` at the definition's
 /// indentation) in any `server/src/*.rs` file.
 fn fn_source(name: &str) -> Option<String> {
-    let dir = repo_root().join("server/src");
-    let mut files: Vec<_> = std::fs::read_dir(&dir)
-        .expect("read server/src")
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x == "rs"))
-        .collect();
+    // Recursive: handlers moved out of `main.rs` into area modules
+    // (`rest/`, `search/`, #3380) must stay visible to the guards.
+    let mut files = Vec::new();
+    let mut dirs = vec![repo_root().join("server/src")];
+    while let Some(dir) = dirs.pop() {
+        for path in std::fs::read_dir(&dir)
+            .expect("read server/src")
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+        {
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|x| x == "rs") {
+                files.push(path);
+            }
+        }
+    }
     files.sort();
     let needle = format!("fn {name}(");
     for file in files {

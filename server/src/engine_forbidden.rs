@@ -19,6 +19,9 @@
 //! catch-all that re-derives a status from an engine error or a `(status,
 //! detail)` outcome goes through [`or_forbidden`] / [`engine_status`] (#3440),
 //! the one place that carries the engine's `403` and problem kind through.
+//!
+//! The same holds for the shared
+//! retryable `UNAVAILABLE` problem, answered `503` (#4165).
 
 use axum::body::Body;
 use axum::extract::Request;
@@ -72,12 +75,16 @@ fn is_problem_json(res: &Response) -> bool {
 
 /// Whether `body` is the engine's `FORBIDDEN` problem.
 pub(crate) fn is_forbidden_problem(body: &[u8]) -> bool {
+    is_problem_of(body, ProblemKind::Forbidden)
+}
+
+/// Whether `body` is the shared problem of `kind` (its status and title).
+fn is_problem_of(body: &[u8], kind: ProblemKind) -> bool {
     let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) else {
         return false;
     };
-    let forbidden = ProblemKind::Forbidden;
-    v.get("status").and_then(serde_json::Value::as_u64) == Some(u64::from(forbidden.status()))
-        && v.get("title").and_then(serde_json::Value::as_str) == Some(forbidden.title())
+    v.get("status").and_then(serde_json::Value::as_u64) == Some(u64::from(kind.status()))
+        && v.get("title").and_then(serde_json::Value::as_str) == Some(kind.title())
 }
 
 /// Whether `status` is the engine's authorization-rejection status (`403`).
@@ -150,6 +157,11 @@ pub(crate) async fn guard(req: Request, next: Next) -> Response {
     };
     if is_forbidden_problem(&bytes) {
         parts.status = StatusCode::FORBIDDEN;
+    } else if is_problem_of(&bytes, ProblemKind::Unavailable) {
+        // A handler whose generated response enum declares no `503` answers a
+        // retryable unavailability (e.g. a by-key read whose owner is down,
+        // #4165) through its `500` variant with the `UNAVAILABLE` problem.
+        parts.status = StatusCode::SERVICE_UNAVAILABLE;
     }
     Response::from_parts(parts, Body::from(bytes))
 }
@@ -188,6 +200,10 @@ mod tests {
                 get(|| async { problem_500(403, "FORBIDDEN") }),
             )
             .route("/internal", get(|| async { problem_500(500, "INTERNAL") }))
+            .route(
+                "/unavailable",
+                get(|| async { problem_500(503, "UNAVAILABLE") }),
+            )
     }
 
     async fn call(path: &str) -> Response {
@@ -204,6 +220,16 @@ mod tests {
     #[tokio::test]
     async fn an_engine_forbidden_problem_is_a_403() {
         assert_eq!(call("/forbidden").await.status(), StatusCode::FORBIDDEN);
+    }
+
+    /// A retryable `UNAVAILABLE` problem a handler could only answer through
+    /// its `500` variant is a `503` (#4165).
+    #[tokio::test]
+    async fn an_unavailable_problem_is_a_503() {
+        assert_eq!(
+            call("/unavailable").await.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
     }
 
     /// An oversized JSON 500 is forwarded byte-identical, with its length.

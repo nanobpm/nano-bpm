@@ -68,7 +68,6 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
-      processos: ${{ steps.filter.outputs.processos }}
       console: ${{ steps.filter.outputs.console }}
       specapp: ${{ steps.filter.outputs.specapp }}
       docs: ${{ steps.filter.outputs.docs }}
@@ -76,7 +75,10 @@ jobs:
       formal: ${{ steps.filter.outputs.formal }}
       parityruntime: ${{ steps.filter.outputs.parityruntime }}
       paritycoverage: ${{ steps.filter.outputs.paritycoverage }}
-      code: ${{ steps.filter.outputs.code }}
+      # `code` also fires on docs/camunda-compatibility.md: `code` excludes
+      # docs markdown, but engine-core's `compatibility_doc` test reads that file
+      # (#3608), so an edit to it must run the engine-core job.
+      code: ${{ steps.filter.outputs.code == 'true' || steps.filter.outputs.enginedocs == 'true' }}
       consoletls: ${{ steps.filter.outputs.consoletls }}
       site: ${{ steps.filter.outputs.site }}
     steps:
@@ -96,31 +98,6 @@ jobs:
           # floating `dorny/paths-filter@v3` tag resolves to a pre-feature SHA.
           predicate-quantifier: 'some-with-excludes'
           filters: |
-            processos:
-              - 'processos/**'
-              - 'docs/camunda-compatibility.md'  # read by ir_spec.rs element-kind index guard (#2712)
-              - '.github/actions/libduckdb/**'
-              - 'scripts/libduckdb-version.mjs'
-              - 'engine-core/**'
-              # processos/Cargo.toml path-depends on (and re-exports) the
-              # worker-scaling advisor crate, so a change confined to it must
-              # still validate ProcessOS — without this it would skip the
-              # processos job entirely (see #1294).
-              - 'server/crates/nano-provisioning-advisor/**'
-              # processos/Cargo.toml also path-depends on the shared TLS crate
-              # (rustls provider + reqwest client), so changes to it must re-run
-              # ProcessOS's independently resolved build.
-              - 'server/crates/nano-tls/**'
-              # The pinned Rust toolchain: a bump can change compile/clippy.
-              - 'rust-toolchain.toml'
-              # The fail-open sccache wiring the processos job uses (#1325).
-              - '.github/actions/sccache/**'
-              # The clippy matrix this job runs its Clippy step from (#1368).
-              - 'scripts/clippy-matrix.json'
-              - 'scripts/clippy-matrix.mjs'
-              # The fail-closed aggregate gate of `server (clippy + test)` (#2422).
-              - 'scripts/ci-needs-gate.mjs'
-              - '.github/workflows/ci.yml'
             console:
               - 'console/**'
               # The shared Process Explorer package the console builds from source
@@ -133,6 +110,10 @@ jobs:
               # The CI cache-budget guard and what it checks (#3087).
               - 'scripts/ci-cache-budget.test.mjs'
               - 'scripts/cache-usage.mjs'
+              # The zeebe-traces bootstrap guard and what it checks (#3749).
+              - 'scripts/zeebe-traces-bootstrap.test.mjs'
+              - 'formal/traces/capture.sh'
+              - 'formal/traces/maven-bootstrap.sh'
               - 'formal/feel-scala/fetch-feel-scala.sh'
               # The merge-gate tests compare these with CI job names.
               - 'AGENTS.md'
@@ -216,7 +197,6 @@ jobs:
             formal:
               - 'formal/**'
               - 'engine-core/src/engine/join_guard.rs'  # extracted by formal/lean/Refinement/extract.sh (#2010)
-              - 'processos/assets/bpmn/nano-moddle.json'  # canonical descriptor read by formal/parity/extensions.test.mjs (#1261)
               - 'engine-core/src/**'
               - 'engine-core/tests/**'
               - 'engine-core/examples/**'
@@ -332,6 +312,9 @@ jobs:
               - '!spec-app/**'
               - '!docs/**/*.md'
               - '!USERGUIDE.md'
+            # Docs an engine-core test reads (see the `code` output above).
+            enginedocs:
+              - 'docs/camunda-compatibility.md'
             # The console login TLS e2e suite (#2855): `code` excludes console/**,
             # so this filter re-adds the suite's own files to its gate (and to
             # server-build's, which produces the binary it runs).
@@ -446,6 +429,13 @@ jobs:
       # Makefile for unquoted path-derived shell words; with
       # NANOBPMN_SPACED_PROBE=1 it also copies the formatted crates into a
       # directory whose path contains a space and runs `make fmt-check` there.
+      # #3380: server/src/main.rs may not grow. REST handlers move out to
+      # server/src/rest/<area>.rs one area per PR; the ceiling in the script
+      # only goes down (a move lowers it in the same PR).
+      - name: server/src/main.rs line-count ratchet (#3380)
+        run: |
+          node --test scripts/main-rs-line-ratchet.test.mjs
+          node scripts/main-rs-line-ratchet.mjs
       - name: Spaced checkout path guard (#1716)
         run: ./scripts/spaced-path-guard.sh
         env:
@@ -457,7 +447,7 @@ jobs:
     needs: changes
     if: *code_gate
     # sccache gives a content-addressed rustc cache shared across CI runs (and
-    # across the engine-core/server/processos jobs that all compile this crate as
+    # across the engine-core/server jobs that all compile this crate as
     # a path dep). Unlike Swatinem's all-or-nothing target restore, sccache still
     # hits per-crate when a cache key is busted (e.g. the mold rustflag), so a
     # flag change no longer forces a full cold rebuild. ./.github/actions/sccache
@@ -555,6 +545,14 @@ jobs:
         uses: ./.github/actions/build-tools
         with:
           mold: 'true'
+      - name: Use bash >= 4.4 on macOS (#3847)
+        # macOS ships bash 3.2; determinism-ci.sh requires >= 4.4 for
+        # inherit_errexit and refuses older bash. $GITHUB_PATH prepends, so the
+        # script's `#!/usr/bin/env bash` resolves to Homebrew's bash.
+        if: runner.os == 'macOS'
+        run: |
+          brew list bash > /dev/null 2>&1 || brew install bash
+          echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
       - name: Seed/restart cell
         run: scripts/determinism-ci.sh cell "$RUNNER_TEMP/det" ${{ matrix.profile }}
       - name: Name the cell digest
@@ -625,6 +623,8 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
+      - name: Install scripts/ dependencies (release pre-flight parses workflows with `yaml`, #2559)
+        run: npm ci --prefix scripts --no-audit --no-fund --ignore-scripts
       - name: Release-tagging script (one tag per push, derived tags, workflow drift)
         # scripts/release-tags.mjs is the canonical way to cut release tags
         # (RELEASE.md, #1289). Its tests pin the one-tag-per-push rule (GitHub
@@ -638,6 +638,10 @@ jobs:
         # docs/releases/v<version>.md plus the ledger's UPGRADE BOUNDARY lines;
         # its tests pin the render, the boundary-line wording and the guard.
         run: node --test scripts/release-notes.test.mjs
+      - name: Release build cap + cancelled-leg gate (#3742)
+        # A timed-out/cancelled build leg must fail the tag release loudly and
+        # the build cap must keep headroom over the slowest (darwin) leg.
+        run: node --test scripts/release-build-gate.test.mjs
       - name: Release pre-flight derives every credential (#2522)
         # scripts/release-preflight.mjs derives the variables/secrets the
         # release workflows need from the workflow files and checks they exist
@@ -672,6 +676,9 @@ jobs:
         # A failing emit/replay inside a `cell` command substitution must fail
         # the cell, not be masked by the digest printf.
         run: node --test scripts/determinism-ci.test.mjs
+      - name: Scripts require bash >= 4.4 explicitly (#3847)
+        # No silent inherit_errexit fallback; the gate rejects old bash.
+        run: node --test scripts/require-bash.test.mjs
       - name: deploy.sh validates node preconditions before the wipe (#2299)
         # A missing/short API token or missing cluster secret must exit before
         # any ssh stop+wipe, never after every node's journal is gone.
@@ -684,10 +691,12 @@ jobs:
         # CANCELLED check. Pins both and their workflow wiring.
         run: node --test scripts/darwin-dry-run-gate.test.mjs
       - name: Operator docs name only env vars the code reads (#2438)
-        # README.md, docs/upgrading.md and docs/releases/*.md document
+        # README.md, docs/upgrading*.md and docs/releases/*.md document
         # settings; a renamed or misspelled variable there is silently ignored
         # by a deployment that follows the docs.
         run: node --test scripts/docs-env-drift.test.mjs
+      - name: Upgrade notes index links every page (#3924)
+        run: node --test scripts/docs-upgrading-index.test.mjs
       - name: Nano response extensions are an explicit, documented allowance (#3212)
         # Derived from spec-patches/patches.yaml; strict schema validators get
         # it from scripts/nano-response-extensions.mjs (--apply-to-spec, #3232).
@@ -711,6 +720,8 @@ jobs:
         run: node --test scripts/rust-toolchain-pin.test.mjs
       - name: CI cache budget (main-only big caches, dependency keepalive, #3087)
         run: node --test scripts/ci-cache-budget.test.mjs
+      - name: Zeebe traces warm survives Maven Central bootstrap hiccups (#3749)
+        run: node --test scripts/zeebe-traces-bootstrap.test.mjs
       - name: Cargo build-dir layout (no pre-1.100-only globs, #2540)
         run: node --test scripts/cargo-build-dir-layout.test.mjs
       - name: Codegen postprocess fails closed on infallible FromStr
@@ -746,8 +757,8 @@ jobs:
         # logic and the no-workflow_run-on-schedule rule are tested here.
         run: node --test scripts/schedule-liveness.test.mjs
       - name: No uncached GitHub Releases downloads in gates (#1461)
-        # binaryen/wasm-bindgen (wasm-pack) and libduckdb must come through the
-        # cached composites (.github/actions/wasm-pack-cache, libduckdb), so a
+        # binaryen/wasm-bindgen (wasm-pack) must come through the cached
+        # composite (.github/actions/wasm-pack-cache), so a
         # Releases outage cannot fail a required gate on a warm cache.
         run: node --test scripts/release-download-cache.test.mjs
       - name: Release fetch and re-run verification survive transient failures (#2860)
@@ -1240,17 +1251,11 @@ jobs:
         # Runs in this unconditional job so website-only PRs are checked too.
         run: node --test scripts/dependabot-coverage.test.mjs
       - name: Build publish site and test install copy controls
-        # Near-zero-dep build (only markdown-it, for /nano-coder/docs/): fails if any tracked file still references the legacy
-        # schema domain, or if a published $id/uri no longer resolves to
-        # nanobpm.io. This is the same build pages.yml deploys on merge, so a
-        # green PR here guarantees the site publishes cleanly. The integration
-        # tests each build into a private temp dir (website/test-build.mjs), so
-        # parallel test files never race on the shared, wiped-first _site; the
-        # shared console *.gen.html artifacts are published atomically
-        # (website/atomic-write.mjs) so concurrent builds never expose a partial file.
+        # Astro integration tests share one immutable offline build per input.
+        # Different fixtures use independent staging and output directories.
         run: |
           npm ci --prefix website
-          node --test website/*.test.mjs
+          npm test --prefix website
       - name: Build publish site with live nano-coder docs
         # The tests above build offline (NANO_CODER_DOCS_OFFLINE=1, fixture
         # docs). This is the same live fetch pages.yml deploys with: CI=true
@@ -1708,89 +1713,6 @@ jobs:
           path: ${{ runner.temp }}/nano-coverage-report.json
           if-no-files-found: ignore
 
-  processos:
-    name: processos (clippy + test)
-    runs-on: ubuntu-24.04
-    # processos compiles engine-core as a path dep, so it must re-run when either
-    # crate changes (or when this workflow changes). It still pulls a large Rust
-    # dep tree (DuckDB/arrow), so skipping it on unrelated PRs — docs, scripts,
-    # other crates — remains a worthwhile CI-minute saver.
-    needs: changes
-    # In the merge queue, ALWAYS run (a batch may combine PRs touching processos
-    # even when change-detection's per-event base misses it): a skipped required
-    # check counts as passing, which must never hide an unvalidated change at the
-    # final gate. PR/push runs keep the change-detection minute-saving, which is
-    # where the bulk of runs happen.
-    if: ${{ github.event_name == 'merge_group' || needs.changes.outputs.processos == 'true' }}
-    env:
-      # Link a PREBUILT DuckDB instead of compiling the bundled C++ amalgamation
-      # from source (~20 min cold, ~590 translation units). libduckdb-sys downloads
-      # the DuckDB release matching its crate version and uses pregenerated bindings
-      # (no libclang needed), so this job no longer needs the disk-reclaim + bespoke
-      # sccache-for-DuckDB machinery it used to. The clippy/test steps build
-      # `--no-default-features` so `duckdb/bundled` is off; release binaries keep the
-      # default `duckdb-bundled` feature and stay self-contained (see
-      # publish-processos-binaries.yml + processos/Cargo.toml).
-      DUCKDB_DOWNLOAD_LIB: '1'
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/sccache
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: 1.100.1
-          components: clippy
-          # The Windows clippy-matrix entries (#1372) cross-check the MSVC target.
-          targets: x86_64-pc-windows-msvc
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          # Save only on main (#3087): PR-branch caches are restorable only by
-          # that PR and evict main's shared caches; PRs restore main's.
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          workspaces: processos
-      - name: Install mold linker
-        uses: ./.github/actions/build-tools
-        with:
-          mold: 'true'
-          # `llvm` supplies llvm-lib: cargo-xwin points cc-rs's MSVC archiver
-          # (AR_x86_64_pc_windows_msvc) at it, and the runner image ships only
-          # clang, so the xwin entries fail "failed to find tool llvm-lib"
-          # without it (#1372).
-          apt: llvm
-      - uses: ./.github/actions/cargo-tool
-        with:
-          tool: cargo-nextest
-          version: 0.9.152
-      - name: Install cargo-xwin (Windows clippy cross-check, #1372)
-        # The `xwin` clippy-matrix entries lint the cfg(windows) / not(unix) code
-        # from this Linux runner; cargo-xwin supplies the MSVC CRT/SDK headers
-        # the C build scripts (ring, …) need. Check only, nothing links.
-        uses: ./.github/actions/cargo-tool
-        with:
-          tool: cargo-xwin
-          version: 0.24.2
-      # Restore cargo-xwin's ~1.5 GB CRT/SDK download from the Actions cache so
-      # a Microsoft aka.ms outage cannot fail this required gate on a cold cache
-      # (the same defect class as the uncached libduckdb #1461 / openapi-generator
-      # #1684 downloads). Must run AFTER the install: the key derives from the
-      # resolved cargo-xwin version.
-      - name: cargo-xwin CRT/SDK (cached)
-        uses: ./.github/actions/xwin-cache
-      # Link the prebuilt DuckDB from the Actions cache via DUCKDB_LIB_DIR
-      # (which libduckdb-sys prefers over DUCKDB_DOWNLOAD_LIB), so a GitHub
-      # Releases outage cannot fail this gate on a warm cache (#1461). The lib
-      # lives outside target/, so rust-cache can no longer prune it out from
-      # under a cached build-script fingerprint.
-      - name: Prebuilt libduckdb (cached)
-        uses: ./.github/actions/libduckdb
-      - name: Clippy (scripts/clippy-matrix.json, job processos)
-        # `--no-default-features` (prebuilt DuckDB) — see the matrix entry.
-        run: node scripts/clippy-matrix.mjs run --job processos
-      - name: Test
-        working-directory: processos
-        # processos is a binary crate (no lib target) => no doctests, so nextest
-        # loses no coverage and gains process isolation.
-        run: cargo nextest run --no-default-features
-
   # The server gate is split into three jobs (#2422) so a lost runner names the
   # phase that lost it: `server-clippy`, `server-build` (compiles the test
   # binaries into a nextest archive) and `server-test` (runs the archive, no
@@ -1876,6 +1798,13 @@ jobs:
           set -euo pipefail
           uv sync
           make generate
+      - name: No new unbounded read-model loader calls in server code (#3641)
+        # Ratchet: full-table loaders (store.jobs(), store.incidents(), ...)
+        # are O(table) on a request path. The baseline in the script may only
+        # shrink; a new non-test call site fails here.
+        run: |
+          node --test scripts/unbounded-loader-guard.test.mjs
+          node scripts/unbounded-loader-guard.mjs
       - name: Every committed Cargo.lock is in sync with its manifests (#2418)
         # A manifest change merged without regenerating a lockfile breaks every
         # later `--locked` build (cargo deny (engine-wasm), #2418). Runs here, in

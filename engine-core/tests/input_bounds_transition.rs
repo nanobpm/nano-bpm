@@ -295,6 +295,7 @@ fn distributed_cluster_variable_copies_keep_payloads_accepted_before_the_upgrade
         kind: Default::default(),
         metadata: BTreeMap::new(),
         distributed,
+        revision: 0,
     };
     assert!(create(true).is_routed_continuation());
     assert!(!create(true).payload_value_too_deep());
@@ -334,6 +335,7 @@ fn keyed_fanout_continuations_keep_payloads_accepted_before_the_upgrade() {
         signal_key,
     };
     let publish = |message_key| Command::CorrelateMessage {
+        synchronous_correlation: false,
         message_name: "m".to_string(),
         correlation_key: "k".to_string(),
         variables: deep(),

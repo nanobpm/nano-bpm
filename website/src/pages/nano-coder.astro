@@ -1,0 +1,6 @@
+---
+import Site from '../layouts/Site.astro';
+import {nanoCoderHtml} from '../../presentation.mjs';
+const {title,body} = nanoCoderHtml();
+---
+<Site title={title}><Fragment set:html={body} /></Site>

@@ -68,8 +68,15 @@ if [ ! -d "$src/.git" ]; then
 fi
 # `-e`: a failed cold Maven run (e.g. an unresolvable core extension, #2286)
 # must print its full cause chain, not just "Failed to read artifact descriptor".
+# Transport retries (#3749): Zeebe's `.mvn/extensions.xml` core extension is
+# fetched from Central at Maven bootstrap, before any dependency cache helps, so
+# one HTTP hiccup failed the warm job. Retrying a network fetch is not a test
+# retry. Passed on the command line so they also cover extension resolution.
+mvn_net_retry=(-Daether.connector.http.retryHandler.count=5
+  -Daether.connector.http.retryHandler.interval=10000
+  -Dmaven.wagon.http.retryHandler.count=5)
 if [ ! -f "$src/.nano-traces-built" ]; then
-  (cd "$src" && ./mvnw -q -e -B install -Dquickly -T1C -pl zeebe/engine -am)
+  (cd "$src" && ./mvnw -q -e -B "${mvn_net_retry[@]}" install -Dquickly -T1C -pl zeebe/engine -am)
   touch "$src/.nano-traces-built"
 fi
 cp_file="$src/.nano-traces-classpath"
@@ -111,16 +118,9 @@ jvm_flags=(-XX:+EnableDynamicAgentLoading -Djdk.attach.allowAttachSelf=true
 if [ "${1:-}" = "harvest" ]; then
   # Dynamic harvest (#1391 step 2): run the pinned Zeebe engine tests of the
   # packages in harvest/harvest.json and turn each passing test's deployment +
-  # client commands into scenarios/h-*/. processos lays out models whose
-  # builder output lacks DI.
+  # client commands into scenarios/h-*/. Layout.java adds DI to models whose
+  # builder output lacks it.
   shift
-  if [ -z "${PROCESSOS_BIN:-}" ]; then
-    # Offline: Cargo must not fetch from the registry either (#2693).
-    cargo_offline=()
-    [ "${NANO_TRACES_OFFLINE:-}" = "1" ] && cargo_offline=(--offline)
-    (cd "$here/../../processos" && cargo build -q ${cargo_offline[@]+"${cargo_offline[@]}"} --bin processos)
-    export PROCESSOS_BIN="$here/../../processos/target/debug/processos"
-  fi
   "$java" "${jvm_flags[@]}" -cp "$classes:$cp" io.nanobpm.traces.Harvest \
     "$here" "$src/zeebe/engine/target/test-classes" "$@"
   # Capture every scenario (hand-written + harvested) from the committed XML.

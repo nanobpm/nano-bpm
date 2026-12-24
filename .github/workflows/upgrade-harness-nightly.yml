@@ -28,6 +28,7 @@ on:
       - '.github/workflows/upgrade-harness-nightly.yml'
       - 'scripts/upgrade-harness.sh'
       - 'server/tests/upgrade_e2e.rs'
+      - 'server/src/engine_enforcement.rs'
       - 'server/crates/nano-falcon-protocol/src/cluster_join.rs'
       - 'server/crates/nano-server-raft/src/**'
       - 'server/src/main.rs'
@@ -58,7 +59,7 @@ concurrency:
 
 jobs:
   upgrade:
-    name: upgrade-harness (previous release <-> HEAD, 3-node raft, ${{ matrix.feature }})
+    name: upgrade-harness (previous release <-> HEAD, 3-node raft, ${{ matrix.feature }}${{ matrix.tag && format(' @ {0}', matrix.tag) || '' }})
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -75,6 +76,46 @@ jobs:
           # #3177: ad-hoc script tools (#2906) across the upgrade.
           - feature: adhoc-script-tools-v1
             allow-unreleased: '1'
+          # #4063: staged scope-teardown announcements (#3698, cluster
+          # version 20), the RELEASE.md 1e2 check against the previous release.
+          - feature: scope-teardown-stages-v1
+            allow-unreleased: ''
+          # #4103 (RELEASE.md section 1e2): staged signal recipient output
+          # (#3611 / #4052, cluster version 21) across the upgrade, with a
+          # really oversized recipient, restart replay, a snapshot install
+          # and rollback refusal.
+          - feature: signal-output-staging-v1
+            allow-unreleased: ''
+          # #4222 (RELEASE.md section 1e2): ad-hoc sub-process output
+          # mappings (cluster version 22) across the upgrade.
+          - feature: adhoc-container-outputs-v1
+            allow-unreleased: '1'
+          # #3954: the engine enforcement setting (#4083) turned on across a
+          # rolling upgrade. The setting is not a cluster capability, so
+          # `old-ref` cannot derive the release: pin the newest one that has
+          # the replicated policy (authz-enforcement-policy-v3) but not the
+          # setting. The test checks both properties of the binary itself.
+          - feature: engine-authorization-enforcement
+            allow-unreleased: ''
+            tag: v0.27.0
+          # #3954 case 2 (#3519): a cluster that already enforces engine
+          # grants, rolled onto HEAD, which leaves engine-checked commands to
+          # the engine. Not a capability `old-ref` can derive either: pin the
+          # newest release that ships the enforcement setting but not
+          # authz-caller-retention-v1. The test checks both on the binary.
+          - feature: engine-authorization-delegation
+            allow-unreleased: ''
+            tag: v0.29.0
+          # #4128: sequence-flow ids across a rolling upgrade. Not a
+          # capability: v0.24.0 started writing them without a new one.
+          # HEAD must match a release that drops them (before v0.24.0) and
+          # one that writes them (v0.24.0 to v0.27.0), so both are pinned.
+          - feature: sequence-flow-ids
+            allow-unreleased: ''
+            tag: v0.21.0
+          - feature: sequence-flow-ids
+            allow-unreleased: ''
+            tag: v0.27.0
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -92,7 +133,7 @@ jobs:
       - name: Resolve the old release tag
         id: old
         env:
-          INPUT_TAG: ${{ github.event.inputs.tag }}
+          INPUT_TAG: ${{ github.event.inputs.tag || matrix.tag }}
           NANO_UPGRADE_FEATURE: ${{ matrix.feature }}
           NANO_UPGRADE_ALLOW_UNRELEASED: ${{ matrix.allow-unreleased }}
         run: |
@@ -124,7 +165,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: upgrade-harness-logs-${{ matrix.feature }}
+          name: upgrade-harness-logs-${{ matrix.feature }}${{ matrix.tag && format('-{0}', matrix.tag) || '' }}
           path: ${{ runner.temp }}/upgrade/runs/**/*.log
           if-no-files-found: ignore
 

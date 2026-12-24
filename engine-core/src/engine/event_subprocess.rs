@@ -85,7 +85,7 @@ impl Engine {
     /// The event sub-processes directly contained in scope element
     /// `scope_element` (`None` = the process root) of `instance_key`'s
     /// definition.
-    fn armable_event_subprocesses(
+    pub(super) fn armable_event_subprocesses(
         &self,
         instance_key: Key,
         scope_element: Option<&str>,

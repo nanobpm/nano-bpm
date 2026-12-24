@@ -9,15 +9,20 @@ use crate::ActivateElementInstruction;
 // Per-concern test submodules (slice 7 of #1201): each test moved verbatim
 // into the file matching its concern; shared helpers stay here.
 mod adhoc;
+mod adhoc_container_outputs;
+mod adhoc_drain_scaling;
 mod agent_scan_guard;
 mod boundary;
+mod boundary_canceling_listeners;
 mod bounds_fuzz;
 mod call_activity;
+mod capability_activation;
 mod cluster_variables;
 mod compensation_activity_ref;
 mod compensation_escalation;
 mod completion_variables;
 mod conditional_start;
+mod config_distribution_mark;
 mod definition_suspension;
 mod element_resource_index;
 mod error_end_event;
@@ -28,6 +33,7 @@ mod event_gateway_runtime_latch;
 mod event_gateway_teardown;
 mod event_subprocess;
 mod execution_order;
+mod exporting_phase;
 mod expression_failures;
 mod fanout;
 mod fanout_bytes;
@@ -66,15 +72,18 @@ mod retry_phases;
 mod scoped_conditions;
 mod secret_provenance;
 mod sequence_flow_ids;
+mod signal_output_stage;
 mod spill_index;
 mod start_admission;
 mod start_dispatch_redelivery;
 mod step_budget;
+mod subscription_process_id;
 mod terminal_timing;
 mod timer_cycle_bounds;
 mod timer_cycle_parity;
 mod timer_due_index;
 mod timers_catch;
+mod usage_ledger;
 mod user_task;
 
 fn linear_with_task() -> ProcessDefinition {
@@ -627,7 +636,7 @@ fn assert_job_index_consistent(engine: &Engine) {
         expected
             .into_iter()
             .map(|(k, v)| (k, v.into()))
-            .collect::<BTreeMap<_, crate::shared_map::SharedSet<_>>>(),
+            .collect::<crate::shared_map::SharedMap<_, crate::shared_map::SharedSet<_>>>(),
         "activatable index drifted from jobs"
     );
     assert_eq!(
@@ -2534,7 +2543,7 @@ fn adhoc_agent_with_chained_flow_call_activity_tool() -> Vec<ProcessDefinition> 
 /// A parent process whose ad-hoc agent has an UNBOUND `bpmn:callActivity` tool —
 /// a `callActivity` with no `calledElement`/`zeebe:calledElement processId`
 /// (issue #1159). The ad-hoc catalog deliberately supports this shape
-/// (`process_id: None`, round-tripped as `UnboundCall` by `processos`); it names
+/// (`process_id: None`, round-tripped as an unbound call); it names
 /// no callee, so it must pass straight through to completion (its pre-#1159
 /// behaviour), NOT be handed an empty callee that raises a spurious
 /// `CalledElementError`.

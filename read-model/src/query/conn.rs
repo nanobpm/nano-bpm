@@ -1,0 +1,400 @@
+//! The connection seam of the query layer (ADR 0073, seam (a)).
+//!
+//! The query layer executes ONLY through [`ReadStore::with_read_conn`]. Nothing
+//! in `query/` takes the store's writer lock or touches its connection field
+//! directly.
+//!
+//! # Backing: a pool of read-only WAL connections
+//!
+//! A file-backed store serves `with_read_conn` from a [`ReadPool`] of
+//! read-only connections to the same WAL database, so a search never holds the
+//! writer connection (`ReadStore::conn`) and one slow query stalls neither the
+//! exporter nor any other search. Writes stay on the writer connection.
+//!
+//! * **Consistency.** Each call runs `f` inside one deferred read transaction,
+//!   so every statement `f` issues sees the same committed snapshot (WAL gives
+//!   readers the last commit that preceded their first read and never a
+//!   partial write). The transaction is rolled back on return, also when `f`
+//!   errors or panics, so a pooled connection never pins an old snapshot.
+//! * **Checkpointing.** A reader holding a snapshot only stops a checkpoint
+//!   from copying frames past its read mark; the writer keeps appending to the
+//!   WAL and the next checkpoint after the read finishes catches up. Readers
+//!   never block the writer and the writer never blocks readers.
+//! * **Size.** At most [`read_pool_size`] connections are open per store
+//!   (`NANOBPMN_READ_POOL_SIZE`, default [`DEFAULT_READ_POOL_SIZE`], minimum 1).
+//!   They open lazily on demand; a caller that finds every connection busy
+//!   waits for one to be returned (it never falls back to the writer lock).
+//! * **In-memory stores** (no path, `:memory:`, `file:` URIs — see
+//!   `search_file_for` in `store.rs`) cannot be reopened as the same database,
+//!   so they keep reading through the single shared connection. That is the
+//!   engine-wasm path, which is unchanged.
+
+use std::sync::{Condvar, Mutex};
+
+use rusqlite::Connection;
+
+use super::ReadModelError;
+use crate::ReadStore;
+
+/// Pool size used when `NANOBPMN_READ_POOL_SIZE` is unset or invalid.
+pub const DEFAULT_READ_POOL_SIZE: usize = 4;
+
+/// The configured read-pool size: `NANOBPMN_READ_POOL_SIZE` (a positive
+/// integer) or [`DEFAULT_READ_POOL_SIZE`].
+pub fn read_pool_size() -> usize {
+    parse_pool_size(std::env::var("NANOBPMN_READ_POOL_SIZE").ok().as_deref())
+}
+
+fn parse_pool_size(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|n| *n >= 1)
+        .unwrap_or(DEFAULT_READ_POOL_SIZE)
+}
+
+#[derive(Default)]
+struct PoolState {
+    idle: Vec<Connection>,
+    opened: usize,
+}
+
+/// A bounded pool of read-only connections to one WAL database file.
+pub(crate) struct ReadPool {
+    file: String,
+    size: usize,
+    state: Mutex<PoolState>,
+    returned: Condvar,
+}
+
+impl ReadPool {
+    pub(crate) fn new(file: String, size: usize) -> Self {
+        Self {
+            file,
+            size: size.max(1),
+            state: Mutex::new(PoolState::default()),
+            returned: Condvar::new(),
+        }
+    }
+
+    fn open(&self) -> rusqlite::Result<Connection> {
+        let mut conn = Connection::open_with_flags(
+            &self.file,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        super::step_budget::install(&mut conn)?;
+        Ok(conn)
+    }
+
+    /// Takes an idle connection, opens a new one under the bound, or waits for
+    /// one to be returned.
+    fn acquire(&self) -> rusqlite::Result<PooledConn<'_>> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(conn) = state.idle.pop() {
+                return Ok(PooledConn {
+                    pool: self,
+                    conn: Some(conn),
+                });
+            }
+            if state.opened < self.size {
+                state.opened += 1;
+                drop(state);
+                return match self.open() {
+                    Ok(conn) => Ok(PooledConn {
+                        pool: self,
+                        conn: Some(conn),
+                    }),
+                    Err(e) => {
+                        self.forget_one();
+                        Err(e)
+                    }
+                };
+            }
+            state = self.returned.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn forget_one(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.opened = state.opened.saturating_sub(1);
+        drop(state);
+        self.returned.notify_one();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn opened(&self) -> usize {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).opened
+    }
+}
+
+/// A connection checked out of a [`ReadPool`]; returned on drop.
+struct PooledConn<'p> {
+    pool: &'p ReadPool,
+    conn: Option<Connection>,
+}
+
+impl Drop for PooledConn<'_> {
+    fn drop(&mut self) {
+        let Some(conn) = self.conn.take() else {
+            return;
+        };
+        // A connection left inside a transaction (the rollback itself failed)
+        // would pin a stale snapshot: close it instead of reusing it.
+        if !conn.is_autocommit() {
+            drop(conn);
+            self.pool.forget_one();
+            return;
+        }
+        let mut state = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.idle.push(conn);
+        drop(state);
+        self.pool.returned.notify_one();
+    }
+}
+
+impl ReadStore {
+    /// Runs `f` against a connection suitable for read-only queries.
+    ///
+    /// `f` must not write: on a file-backed store the connection is a pooled
+    /// read-only one (see the module docs). All of `f` sees one snapshot.
+    pub fn with_read_conn<R>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<R, ReadModelError>,
+    ) -> Result<R, ReadModelError> {
+        let Some(pool) = self.read_pool.as_ref() else {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            return f(&conn);
+        };
+        let pooled = pool.acquire().map_err(ReadModelError::Sqlite)?;
+        let conn = pooled
+            .conn
+            .as_ref()
+            .ok_or(ReadModelError::Sqlite(rusqlite::Error::InvalidQuery))?;
+        // Dropped (rolled back) before `pooled` returns the connection.
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(ReadModelError::Sqlite)?;
+        let out = f(&tx);
+        drop(tx);
+        out
+    }
+}
+
+/// Residual-predicate callback for [`ReadStore::select_keys`]: decides the
+/// predicates SQL could not express for one candidate key, reading whatever it
+/// needs through the same connection.
+pub type ResidualFn<'a> =
+    dyn FnMut(&Connection, i64, &[super::Predicate]) -> Result<bool, ReadModelError> + 'a;
+
+/// Batched residual callback for [`super::select_page_batched`]: decides the
+/// residual predicates for a batch of candidate keys, one verdict per key in
+/// key-slice order.
+pub type BatchResidualFn<'a> =
+    dyn FnMut(&Connection, &[i64], &[super::Predicate]) -> Result<Vec<bool>, ReadModelError> + 'a;
+
+impl ReadStore {
+    /// Phase 1 of a search (ADR 0073) on this store: the page's keys, in sort
+    /// order, under `opts`' row budget. The shared search pipelines reach it
+    /// through `nanobpmn_search::source::ReadSource::select_keys`, so the
+    /// gateway's sharded read model and engine-wasm's in-memory store run one
+    /// pipeline; phase 2 fetches the wide rows for the returned keys only.
+    pub fn select_keys(
+        &self,
+        resource: &super::ResourceDecl,
+        spec: &super::QuerySpec,
+        opts: super::ReadOptions,
+        residual: &mut ResidualFn<'_>,
+    ) -> Result<(super::Page<i64>, super::QueryStats), ReadModelError> {
+        self.with_read_conn(|conn| {
+            super::select_page(conn, resource, spec, opts, residual, |_, keys| {
+                Ok(keys.to_vec())
+            })
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use nanobpmn_engine_core::Event;
+
+    use super::{DEFAULT_READ_POOL_SIZE, ReadPool, parse_pool_size};
+    use crate::ReadStore;
+
+    /// Bound on how long a step that must NOT block may take before the test
+    /// declares it blocked. It is a hang detector, not a synchronisation
+    /// point: every ordering below is fixed by channels.
+    const HANG: Duration = Duration::from_secs(20);
+
+    fn created(instance_key: u64) -> Event {
+        Event::ProcessInstanceCreated {
+            instance_key,
+            process_id: "p".to_string(),
+            variables: std::collections::BTreeMap::new(),
+            created_at: 0,
+            tags: Vec::new(),
+            business_id: None,
+            process_definition_key: 42,
+            version: 1,
+            parent_process_instance_key: None,
+            parent_element_instance_key: None,
+        }
+    }
+
+    fn count(c: &rusqlite::Connection) -> Result<i64, super::ReadModelError> {
+        Ok(c.query_row("SELECT count(*) FROM process_instances", [], |r| r.get(0))?)
+    }
+
+    fn scratch() -> std::path::PathBuf {
+        crate::store::writability_tests::scratch_db()
+    }
+
+    fn cleanup(path: &std::path::Path) {
+        let archive = path.with_file_name(format!(
+            "{}.terminal-archive.sqlite",
+            path.file_stem().unwrap().to_string_lossy()
+        ));
+        for base in [path, archive.as_path()] {
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{suffix}", base.display()));
+            }
+        }
+    }
+
+    /// A long-running read (parked mid-query on a channel) blocks neither a
+    /// concurrent read nor the writer, and keeps one consistent snapshot
+    /// while the writer commits underneath it.
+    #[test]
+    fn a_long_read_blocks_neither_a_concurrent_read_nor_the_writer() {
+        let path = scratch();
+        let mut store = ReadStore::open(Some(&path)).unwrap();
+        // Pin two readers: the test needs a second concurrent read, so it
+        // must not inherit `NANOBPMN_READ_POOL_SIZE` (which may be 1).
+        let file = path.to_string_lossy().into_owned();
+        store.read_pool = Some(ReadPool::new(file, 2));
+        store.export(&[&created(1)]).unwrap();
+
+        let (started_tx, started_rx) = mpsc::channel::<i64>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let store = &store;
+        std::thread::scope(|s| {
+            let long = s.spawn(move || {
+                store
+                    .with_read_conn(|c| {
+                        let before = count(c)?;
+                        started_tx.send(before).unwrap();
+                        release_rx.recv().unwrap();
+                        Ok((before, count(c)?))
+                    })
+                    .unwrap()
+            });
+            assert_eq!(started_rx.recv().unwrap(), 1);
+
+            // While the long read is parked: a second read and a write, on
+            // another thread so a regression shows up as a failure, not a hang.
+            s.spawn(move || {
+                let concurrent = store.with_read_conn(count).unwrap();
+                assert_eq!(concurrent, 1);
+                store.export(&[&created(2)]).unwrap();
+                let after_write = store.with_read_conn(count).unwrap();
+                assert_eq!(after_write, 2, "a new read sees the committed write");
+                done_tx.send(()).unwrap();
+            });
+            let unblocked = done_rx.recv_timeout(HANG);
+            // Release first, so a failure ends the test instead of deadlocking
+            // the scope on the parked threads.
+            release_tx.send(()).unwrap();
+            assert!(
+                unblocked.is_ok(),
+                "a concurrent read or the writer blocked behind the long read"
+            );
+            let (before, after) = long.join().unwrap();
+            assert_eq!((before, after), (1, 1), "the long read kept its snapshot");
+        });
+        assert_eq!(store.with_read_conn(count).unwrap(), 2);
+        cleanup(&path);
+    }
+
+    /// The pool never opens more than its size: with one connection, a
+    /// second reader waits for the first to return it, then reuses it.
+    #[test]
+    fn the_pool_is_bounded_and_reuses_connections() {
+        let path = scratch();
+        let store = ReadStore::open(Some(&path)).unwrap();
+        let file = path.to_string_lossy().into_owned();
+        drop(store);
+        let pool = &ReadPool::new(file, 1);
+        let (held_tx, held_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                let _c = pool.acquire().unwrap();
+                held_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+            held_rx.recv().unwrap();
+            let waiter = s.spawn(|| pool.acquire().map(|_| ()).unwrap());
+            assert_eq!(pool.opened(), 1);
+            release_tx.send(()).unwrap();
+            waiter.join().unwrap();
+        });
+        assert_eq!(pool.opened(), 1);
+        cleanup(&path);
+    }
+
+    /// A failing or panicking callback rolls back its read transaction, so
+    /// the returned connection sees later commits.
+    #[test]
+    fn a_failed_read_does_not_pin_a_stale_snapshot() {
+        let path = scratch();
+        let store = ReadStore::open(Some(&path)).unwrap();
+        let err = store.with_read_conn(|c| {
+            count(c)?;
+            Err::<(), _>(super::ReadModelError::RowBudgetExceeded { budget: 0 })
+        });
+        assert!(err.is_err());
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            store.with_read_conn(|c| -> Result<(), _> {
+                count(c)?;
+                panic!("callback panicked")
+            })
+        }));
+        assert!(panicked.is_err());
+        store.export(&[&created(7)]).unwrap();
+        assert_eq!(store.with_read_conn(count).unwrap(), 1);
+        drop(store);
+        cleanup(&path);
+    }
+
+    /// Pooled connections are read-only: a write through the seam fails.
+    #[test]
+    fn pooled_connections_reject_writes() {
+        let path = scratch();
+        let store = ReadStore::open(Some(&path)).unwrap();
+        let res = store.with_read_conn(|c| Ok(c.execute("DELETE FROM process_instances", [])?));
+        assert!(res.is_err());
+        drop(store);
+        cleanup(&path);
+    }
+
+    /// An in-memory store (the engine-wasm path) has no pool and reads
+    /// through its single connection.
+    #[test]
+    fn in_memory_stores_read_through_the_shared_connection() {
+        let store = ReadStore::open(None).unwrap();
+        assert!(store.read_pool.is_none());
+        store.export(&[&created(3)]).unwrap();
+        assert_eq!(store.with_read_conn(count).unwrap(), 1);
+    }
+
+    #[test]
+    fn pool_size_parses_positive_integers_only() {
+        assert_eq!(parse_pool_size(None), DEFAULT_READ_POOL_SIZE);
+        assert_eq!(parse_pool_size(Some(" 8 ")), 8);
+        assert_eq!(parse_pool_size(Some("0")), DEFAULT_READ_POOL_SIZE);
+        assert_eq!(parse_pool_size(Some("x")), DEFAULT_READ_POOL_SIZE);
+    }
+}

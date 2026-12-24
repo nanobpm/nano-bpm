@@ -315,3 +315,154 @@ fn an_engine_authorization_denial_keeps_the_forbidden_problem() {
     let body = serde_json::to_vec(&p).expect("serialize");
     assert!(!crate::engine_forbidden::is_forbidden_problem(&body));
 }
+
+/// #3607: cursors encode the listener id + sort values, not an ordinal, so a
+/// create or delete between pages neither skips nor repeats rows — forward and
+/// backward, under the default order and a custom sort.
+#[tokio::test]
+async fn cursor_paging_is_stable_across_mutations() {
+    use apis::global_listener::SearchGlobalTaskListenersResponse as S;
+    let s = ServerImpl::default();
+    for (id, prio) in [("a", 40), ("b", 30), ("c", 20), ("d", 10)] {
+        let mut body = create_body(id, "job", vec![Ev::All]);
+        body.priority = Some(prio);
+        create_ok(&s, body).await;
+    }
+    let search = |page: models::SearchQueryPageRequest, by_prio: bool| {
+        let s = &s;
+        async move {
+            let q = Some(models::GlobalTaskListenerSearchQueryRequest {
+                page: Some(page),
+                sort: by_prio.then(|| {
+                    vec![models::GlobalTaskListenerSearchQuerySortRequest {
+                        field: "priority".to_string(),
+                        order: Some(models::SortOrderEnum::Asc),
+                    }]
+                }),
+                filter: None,
+            });
+            match s.search_global_task_listeners_impl(&q).await.unwrap() {
+                S::Status200_TheGlobalUserTaskListenerSearchResult(r) => {
+                    let cur = |c: &nanobpm_gateway_rest::types::Nullable<String>| match c {
+                        nanobpm_gateway_rest::types::Nullable::Present(c) => c.clone(),
+                        nanobpm_gateway_rest::types::Nullable::Null => String::new(),
+                    };
+                    (
+                        r.items.iter().map(|i| i.id.clone()).collect::<Vec<_>>(),
+                        cur(&r.page.start_cursor),
+                        cur(&r.page.end_cursor),
+                    )
+                }
+                other => panic!("expected 200, got {other:?}"),
+            }
+        }
+    };
+    let fwd = |after: Option<String>| {
+        models::SearchQueryPageRequest::CursorForwardPagination(models::CursorForwardPagination {
+            after,
+            limit: Some(2),
+        })
+    };
+    let back = |before: String| {
+        models::SearchQueryPageRequest::CursorBackwardPagination(models::CursorBackwardPagination {
+            before: Some(before),
+            limit: Some(2),
+        })
+    };
+    let delete = |id: &str| {
+        let s = &s;
+        let del = models::DeleteGlobalTaskListenerPathParams { id: id.to_string() };
+        async move { s.delete_global_task_listener_impl(&del).await.unwrap() }
+    };
+
+    // Default (id) order: page 1 = a,b; delete `a` (before the cursor) and the
+    // cursor row `b` itself; page 2 must still be c,d.
+    let (items, _, end) = search(fwd(None), false).await;
+    assert_eq!(items, vec!["a", "b"]);
+    assert!(matches!(
+        delete("a").await,
+        apis::global_listener::DeleteGlobalTaskListenerResponse::Status204_TheGlobalListenerWasDeletedSuccessfully
+    ));
+    assert!(matches!(
+        delete("b").await,
+        apis::global_listener::DeleteGlobalTaskListenerResponse::Status204_TheGlobalListenerWasDeletedSuccessfully
+    ));
+    let (items, start, _) = search(fwd(Some(end)), false).await;
+    assert_eq!(items, vec!["c", "d"], "no row skipped after deletes");
+
+    // Backward from c after inserting `bb` before it: the row just before c.
+    let mut bb = create_body("bb", "job", vec![Ev::All]);
+    bb.priority = Some(50);
+    create_ok(&s, bb).await;
+    let (items, _, _) = search(back(start), false).await;
+    assert_eq!(items, vec!["bb"]);
+
+    // Custom sort (priority asc: d=10, c=20, bb=50): page 1 = d,c; insert a
+    // row sorting before the cursor; page 2 must be bb only, nothing repeated.
+    let (items, _, end) = search(fwd(None), true).await;
+    assert_eq!(items, vec!["d", "c"]);
+    let mut early = create_body("z", "job", vec![Ev::All]);
+    early.priority = Some(1);
+    create_ok(&s, early).await;
+    let (items, _, _) = search(fwd(Some(end)), true).await;
+    assert_eq!(items, vec!["bb"], "no row repeated after an insert");
+}
+
+/// #3606: a listener write committed on partition 0 whose fan-out never ran
+/// stays pending there, and the resumer's distributor converges partition 1
+/// (and a stale copy delivered afterwards does not undo it).
+#[tokio::test]
+async fn an_interrupted_listener_distribution_is_resumed() {
+    let s = build_server_in_memory(
+        vec![
+            Journal::in_memory_partition(0),
+            Journal::in_memory_partition(1),
+        ],
+        cluster::Topology::single(2),
+    );
+    let listener = |job: &str| GlobalTaskListener {
+        id: "g".to_string(),
+        job_type: job.to_string(),
+        event_types: vec![GlobalTaskListenerEventType::All],
+        retries: 3,
+        after_non_global: false,
+        priority: 0,
+        source: GlobalListenerSource::Api,
+    };
+    s.commit_global_task_listener_local(
+        0,
+        Command::CreateGlobalTaskListener {
+            listener: listener("job"),
+            distributed: false,
+            revision: 0,
+        },
+    )
+    .await
+    .expect("commit on partition 0");
+    let on_p1 = |s: &ServerImpl| {
+        let h = s.engine_handle_for(1).expect("hosted");
+        async move {
+            h.with(|j| {
+                j.engine()
+                    .global_task_listeners()
+                    .get("g")
+                    .map(|l| l.job_type.clone())
+            })
+            .await
+        }
+    };
+    assert_eq!(on_p1(&s).await, None);
+    assert_eq!(s.distribute_pending().await, Ok(1));
+    assert_eq!(on_p1(&s).await.as_deref(), Some("job"));
+    s.apply_global_task_listener_on(
+        1,
+        Command::CreateGlobalTaskListener {
+            listener: listener("stale"),
+            distributed: true,
+            revision: 0,
+        },
+    )
+    .await
+    .expect("stale copy is a no-op");
+    assert_eq!(on_p1(&s).await.as_deref(), Some("job"));
+}

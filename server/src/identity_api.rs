@@ -126,13 +126,12 @@ impl ServerImpl {
 
     /// Runs `f` over the replicated identity state inside the engine actor
     /// turn, cloning only its answer.
-    async fn identity_read<T: Send + 'static>(
+    pub(crate) async fn identity_read<T: Send + 'static>(
         &self,
         f: impl FnOnce(&IdentityState) -> T + Send + 'static,
     ) -> T {
-        self.engine
-            .local_for_partition(0)
-            .unwrap_or_else(|| &self.engine.all()[0])
+        self.state_read_handle()
+            .await
             .with(move |j| f(&j.engine().state().identity))
             .await
     }
@@ -264,7 +263,7 @@ macro_rules! searches {
         impl ServerImpl {$(
             pub(crate) async fn $name(&self, _claims: &RestCaller, q: &Option<models::$query>) -> Answer<models::$out> {
                 let q = q.clone();
-                Ok(self.identity_read(move |s| search::$search(s, q.as_ref())).await)
+                shared(self.identity_read(move |s| search::$search(s, q.as_ref())).await)
             }
         )*}
     };
@@ -498,9 +497,12 @@ impl ServerImpl {
         q: &Option<models::AuthorizationSearchQuery>,
     ) -> Answer<models::OwnAuthorizationSearchResult> {
         let (caller, q) = (claims.clone(), q.clone());
-        Ok(self
-            .identity_read(move |s| me::search_own_authorizations(s, caller.as_ref(), q.as_ref()))
-            .await)
+        shared(
+            self.identity_read(move |s| {
+                me::search_own_authorizations(s, caller.as_ref(), q.as_ref())
+            })
+            .await,
+        )
     }
 }
 

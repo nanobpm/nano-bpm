@@ -51,9 +51,23 @@ impl Engine {
                 correlation_key,
                 kind,
                 start_message_key,
+                // The instance is local: authorization resolves it directly.
+                process_id: None,
             }
         } else {
             let delivery_key = self.mint_key();
+            // #3927: the id rides only under the leader's replicated
+            // decision (or the sticky latch it left), so every replica of a
+            // mixed-version group journals the same opening bytes.
+            let process_id = (self.subscription_process_id_envelope
+                || self.state.subscription_process_id_latched)
+                .then(|| {
+                    self.state
+                        .instances
+                        .get(&instance_key)
+                        .map(|i| i.process_id.clone())
+                })
+                .flatten();
             Event::MessageSubscriptionOpening {
                 subscription_key,
                 instance_key,
@@ -64,6 +78,7 @@ impl Engine {
                 kind,
                 delivery_key,
                 start_message_key,
+                process_id,
             }
         }
     }
@@ -118,19 +133,27 @@ impl Engine {
             state::TimerKind::InterruptingBoundary {
                 boundary_element_id,
             } => {
-                let scope = self.scope_of(instance_key, element_instance_key);
-                self.interrupt_activity_via_boundary(
-                    log,
+                // A resting user task with `canceling` listeners runs that
+                // chain first; its drain takes the boundary (#3277).
+                if let Some(events) = self.defer_boundary_for_canceling_listeners(
                     instance_key,
                     element_instance_key,
                     &element_id,
-                );
-                queue.push_back(Step::Activate {
-                    instance_key,
-                    element_id: boundary_element_id,
-                    scope,
-                    via: None,
-                });
+                    &boundary_element_id,
+                ) {
+                    for event in events {
+                        self.emit(log, event);
+                    }
+                } else {
+                    self.take_interrupting_boundary(
+                        log,
+                        queue,
+                        instance_key,
+                        element_instance_key,
+                        &element_id,
+                        boundary_element_id,
+                    );
+                }
             }
             // Non-interrupting boundary timer: leave the activity (and
             // its job) running and spawn a parallel token along the
@@ -294,7 +317,21 @@ impl Engine {
         let mut changed: BTreeMap<Key, BTreeMap<String, std::collections::BTreeSet<Key>>> =
             BTreeMap::new();
         let mut opened: std::collections::BTreeSet<Key> = std::collections::BTreeSet::new();
+        // #3611: a `SignalOutputCommitted` writes the variable records it
+        // staged, so they count as written where it is journaled.
+        let mut expanded: Vec<&Event> = Vec::new();
         for event in &log[cursor..scan_end] {
+            if let Event::SignalOutputCommitted {
+                subscription_key, ..
+            } = event
+            {
+                if let Some(records) = self.committed_signal_outputs.get(subscription_key) {
+                    expanded.extend(records.iter());
+                }
+            }
+            expanded.push(event);
+        }
+        for event in expanded {
             match event {
                 Event::VariablesUpdated {
                     instance_key,
@@ -382,6 +419,9 @@ impl Engine {
                 #[cfg(test)]
                 super::resolve::note_conditional_candidate_visit();
                 s.state == state::MessageSubscriptionState::Open
+                    // #3559: a scope halted by a pending teardown does not
+                    // fire its conditions between chunks.
+                    && !self.scope_teardown_halts(s.instance_key, s.element_instance_key)
                     && (opened.contains(&s.key)
                         || changed.get(&s.instance_key).is_some_and(|writes| {
                             s.referenced_vars.iter().any(|v| {
@@ -614,6 +654,7 @@ impl Engine {
         for &entry in set.range((lower, Bound::Unbounded)) {
             #[cfg(test)]
             self.buffer_scan_count.set(self.buffer_scan_count.get() + 1);
+            self.count_entries_examined(1);
             if self.state.buffered_messages.get(&entry.1).is_some_and(|m| {
                 m.is_live_at(now)
                     && !m.correlated_instances.contains(&instance_key)
@@ -852,7 +893,8 @@ impl Engine {
         let message_key = message.key;
         let variables = message.variables.clone();
         if local
-            && (self.instance_is_halted(instance_key)
+            && (self.element_is_halted(instance_key, element_instance_key)
+                || self.subscription_frozen(instance_key, element_instance_key)
                 || self
                     .state
                     .instances

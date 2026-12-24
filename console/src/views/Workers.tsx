@@ -45,6 +45,7 @@ import type { ExtraModel } from "../components/CodeEditor";
 import { Button, PageHeader, SectionLabel } from "@nanobpm/process-explorer/ui";
 import { IS_STUDIO } from "../lib/profile";
 import { lazyImport } from "../lib/lazyWithReload";
+import { openLogTail } from "../lib/logTail";
 
 type CodeEditorProps = {
   value: string;
@@ -1333,21 +1334,19 @@ function LogPanel({ worker }: { worker: string }) {
 
   useEffect(() => {
     setLines([]);
-    const src = new EventSource(
+    const tail = openLogTail<WorkerLogLine>(
       `/console/api/workers/${encodeURIComponent(worker)}/logs`,
+      {
+        // Each (re)connect replays history: start the buffer afresh.
+        onReset: () => setLines([]),
+        onLine: (line) =>
+          setLines((prev) => {
+            const next = prev.length > 400 ? prev.slice(-400) : prev;
+            return [...next, line];
+          }),
+      },
     );
-    src.addEventListener("log", (ev) => {
-      try {
-        const line = JSON.parse((ev as MessageEvent).data) as WorkerLogLine;
-        setLines((prev) => {
-          const next = prev.length > 400 ? prev.slice(-400) : prev;
-          return [...next, line];
-        });
-      } catch {
-        /* ignore malformed */
-      }
-    });
-    return () => src.close();
+    return () => tail.close();
   }, [worker]);
 
   useEffect(() => {

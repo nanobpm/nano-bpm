@@ -1,0 +1,16 @@
+---
+import Site from '../layouts/Site.astro';
+import { intro, actions, sequence } from '../../factory.mjs';
+
+---
+<Site title="Nano Engine — Executable BPMN" factory>
+<section><Fragment set:html={intro('Nano Engine','Run the process behind the diagram.',
+    'Coordinate code, people and agents with an executable BPMN model. Try the WebAssembly engine in your browser. The workers are scripted stand-ins; the engine really runs the process.',
+    actions('/demo/','Run the browser demo','/architecture/','Explore the architecture'))} /></section>
+  <section><h2>Choose where the process runs.</h2><Fragment set:html={sequence([
+    ['In the browser','Embed a model in a tutorial or test a path through a process without provisioning a server.'],
+    ['On a laptop','Use the local Agent Graph Engine to turn TypeScript flows into diagrams and keep state across sessions.'],
+    ['Across machines','Run the server to coordinate external workers. Inspect its API and supported behaviour before migrating an existing application.'],
+  ])} /><Fragment set:html={actions('https://github.com/nanobpm/nano-bpm','Read the engine guide','/schemas/','Published schemas')} /></section>
+
+</Site>

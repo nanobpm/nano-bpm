@@ -283,15 +283,28 @@ pub const STATE_FIELD_RULES: &[(&str, FieldRule)] = &[
     ("message_correlation_ack_used", FieldRule::Exact),
     ("remote_buffered_delivery_latched", FieldRule::Exact),
     ("event_gateway_runtime_latched", FieldRule::Exact),
+    ("boundary_canceling_listeners_latched", FieldRule::Exact),
     ("message_correlation_ack_v2_latched", FieldRule::Exact),
+    ("subscription_process_id_latched", FieldRule::Exact),
     ("start_dispatch_ack_latched", FieldRule::Exact),
     ("start_dispatch_watermarks", FieldRule::Exact),
     ("pending_fanouts", FieldRule::Exact),
+    ("staged_signal_outputs", FieldRule::Exact),
     ("fanout_continuations_latched", FieldRule::Exact),
     ("enforcement_policy_latched", FieldRule::Exact),
     ("adhoc_script_tools_latched", FieldRule::Exact),
+    ("fanout_teardown_latched", FieldRule::Exact),
+    ("fanout_teardown_fenced", FieldRule::Exact),
+    ("scope_teardown_staged", FieldRule::Exact),
+    ("signal_output_staging_latched", FieldRule::Exact),
+    ("adhoc_container_outputs_latched", FieldRule::Exact),
+    ("activated_capabilities", FieldRule::Exact),
+    ("enforcement_policy_fenced", FieldRule::Exact),
     ("identity_revision_latched", FieldRule::Exact),
     ("receive_task_latched", FieldRule::Exact),
+    ("exporting_control_latched", FieldRule::Exact),
+    ("exporting_soft_pause_latched", FieldRule::Exact),
+    ("usage", FieldRule::Exact),
     ("signal_subscriptions", FieldRule::EntityMap),
     ("conditional_subscriptions", FieldRule::EntityMap),
     ("message_start_subscriptions", FieldRule::Exact),
@@ -350,6 +363,8 @@ pub const STATE_FIELD_RULES: &[(&str, FieldRule)] = &[
     ("recently_terminated", FieldRule::KeyList),
     ("terminal_epoch", FieldRule::TerminalEpoch),
     ("lenient_completion", FieldRule::Exact),
+    ("exporting_phase", FieldRule::Exact),
+    ("exporting_revision", FieldRule::Exact),
     ("pending_call_releases", FieldRule::EntityMap),
 ];
 
@@ -1465,6 +1480,8 @@ pub const ENGINE_TYPE_SOURCES: &[&str] = &[
     include_str!("../../src/caller.rs"),
     include_str!("../../src/model.rs"),
     include_str!("../../src/state/types.rs"),
+    // `UsageLedger::buckets` (#3278), the usage ledger carried by `State`.
+    include_str!("../../src/state/usage.rs"),
     include_str!("../../src/engine/mod.rs"),
     include_str!("../../src/engine/memory.rs"),
     // `EventGatewayRaceIndex::owners` (moved out of mod.rs, #2265); not
@@ -1485,6 +1502,7 @@ pub const ENGINE_TYPE_SOURCES: &[&str] = &[
     include_str!("../../src/engine/adhoc.rs"),
     include_str!("../../src/engine/command.rs"),
     include_str!("../../src/engine/install_stage.rs"),
+    include_str!("../../src/engine/signal_output_stage.rs"),
     include_str!("../../src/engine/boundary.rs"),
     include_str!("../../src/bpmn/build.rs"),
     // `NsScopes::by_prefix` (#2794), parser-transient; not serialized, listed
@@ -1500,6 +1518,12 @@ pub const ENGINE_TYPE_SOURCES: &[&str] = &[
     // `ScopeChildren::counts` (#3075), per-command scratch; not serialized,
     // listed so the map-field coverage guard stays a superset.
     include_str!("../../src/engine/drain_watch.rs"),
+    // `SharedSet::map` / `SharedQueue::items` (#3220, #3376): internal
+    // backing maps of the shared collections, which serialize as sequences;
+    // listed so the map-field coverage guard stays a superset.
+    include_str!("../../src/shared_map.rs"),
+    // `ExportingPhase` kernel decisions (#3276).
+    include_str!("../../src/engine/exporting_phase.rs"),
 ];
 
 /// The map field names (`name: BTreeMap<K, _>`, also `HashMap`/`IndexMap`,
@@ -1524,10 +1548,12 @@ pub fn map_fields_in(source: &str) -> BTreeSet<String> {
         let ty = ty.trim_start();
         let ty = ty.strip_prefix("Option<").unwrap_or(ty);
         let ty = ty.strip_prefix("std::collections::").unwrap_or(ty);
+        let ty = ty.strip_prefix("crate::shared_map::").unwrap_or(ty);
         // ANY key type, not just a literal `String`: a key-type alias
         // (`BTreeMap<ElementId, Element>`, `ElementId = String`) or a
         // numeric key still serializes as a JSON object whose keys are DATA.
-        if ["BTreeMap<", "HashMap<", "IndexMap<"]
+        // `SharedMap` (#3220, #3376) serializes exactly as a `BTreeMap`.
+        if ["BTreeMap<", "SharedMap<", "HashMap<", "IndexMap<"]
             .iter()
             .any(|p| ty.starts_with(p))
         {

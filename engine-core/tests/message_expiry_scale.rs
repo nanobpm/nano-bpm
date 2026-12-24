@@ -25,6 +25,7 @@ const SWEEPS: u64 = 200;
 
 fn publish(name: &str, key: &str, ttl: u64) -> Command {
     Command::CorrelateMessage {
+        synchronous_correlation: false,
         message_name: name.into(),
         correlation_key: key.into(),
         variables: BTreeMap::new(),

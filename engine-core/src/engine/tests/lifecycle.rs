@@ -332,6 +332,44 @@ fn inflight_by_process_tracks_create_and_terminal_transitions() {
     assert_eq!(*created, 2, "created is monotonic across completion");
 }
 
+/// #3080 rolling-upgrade boundary: an entry NOT marked
+/// `deployment-reused-definition-v1` journals an identical redeployment's
+/// `DeploymentCreated` exactly as the previous release did (no reused key),
+/// so a mixed-version group never diverges; a marked one names the reused
+/// definition.
+#[test]
+fn an_unmarked_identical_redeployment_journals_the_previous_record() {
+    for marked in [false, true] {
+        let mut engine = Engine::new();
+        let first = engine
+            .apply_command(Command::DeployProcess(linear_with_task()))
+            .unwrap();
+        let key = first
+            .iter()
+            .find_map(|e| match e {
+                Event::ProcessDeployed {
+                    process_definition_key,
+                    ..
+                } => Some(*process_definition_key),
+                _ => None,
+            })
+            .unwrap();
+        engine.set_deployment_reused_definition(marked);
+        let again = engine
+            .apply_command(Command::DeployProcess(linear_with_task()))
+            .unwrap();
+        let expected = if marked { key } else { 0 };
+        assert!(
+            matches!(
+                again.as_slice(),
+                [Event::DeploymentCreated { reused_process_definition_key, .. }]
+                    if *reused_process_definition_key == expected
+            ),
+            "marked={marked}: {again:?}"
+        );
+    }
+}
+
 #[test]
 fn redeploying_an_identical_definition_is_idempotent() {
     // A byte-for-byte identical redeploy of the latest version reuses its
@@ -376,7 +414,31 @@ fn redeploying_an_identical_definition_is_idempotent() {
             matches!(events[0], Event::DeploymentCreated { .. }),
             "the sole event on an identical redeploy is DeploymentCreated",
         );
+        // #3080: it names the reused definition, so the audit entry answers
+        // definition filters.
+        assert!(
+            matches!(
+                events[0],
+                Event::DeploymentCreated { reused_process_definition_key, .. }
+                    if reused_process_definition_key == first_key
+            ),
+            "{events:?}"
+        );
     }
+    // A first deployment reuses nothing.
+    let fresh = engine
+        .apply_command(Command::DeployProcess(task_with_priority("fresh", "1")))
+        .unwrap();
+    assert!(
+        matches!(
+            fresh[0],
+            Event::DeploymentCreated {
+                reused_process_definition_key: 0,
+                ..
+            }
+        ),
+        "{fresh:?}"
+    );
 
     // State still holds exactly the original version and key.
     let current = engine.state().processes.get("order").unwrap();
@@ -1322,6 +1384,7 @@ fn close_before_open_leaves_the_subscription_closed() {
             kind,
             delivery_key: open_delivery,
             start_message_key: None,
+            process_id: None,
         })
         .unwrap();
     assert!(
@@ -1399,6 +1462,7 @@ fn redriven_open_after_a_lost_ack_is_applied_exactly_once() {
         kind,
         delivery_key: delivery,
         start_message_key: None,
+        process_id: None,
     };
 
     // First delivery applies and records the ledger entry.
@@ -1545,6 +1609,7 @@ fn redriven_non_interrupting_boundary_correlation_fires_exactly_once() {
             },
             delivery_key: delivery_open,
             start_message_key: None,
+            process_id: None,
         })
         .unwrap();
 
@@ -8215,6 +8280,7 @@ fn message_start_correlation_is_recorded() {
     let def_key = engine.state().processes["order-flow"].key;
     let events = engine
         .apply_command(Command::CorrelateMessage {
+            synchronous_correlation: false,
             message_name: "order-placed".into(),
             correlation_key: "c-1".into(),
             variables: BTreeMap::new(),

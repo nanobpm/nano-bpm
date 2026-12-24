@@ -64,6 +64,14 @@ calling `deployDecision`), so a `businessRuleTask` carrying a
 `zeebe:calledDecision` can resolve its decision. `evaluateDecision(decisionId,
 variablesJson)` evaluates a deployed decision standalone.
 
+To deploy the same BPMN or DMN into many engines without re-parsing it, parse
+it once with `ParsedDefinitions.parse(xml)` and pass the handle to
+`engine.deployParsed(handle)` on each engine; it returns the same JSON as
+`deploy` of that document. `handle.processIds()` / `handle.decisionIds()` list
+what the document defines. Parses are also memoised by
+content hash, so parsing identical XML again reuses the cached parse
+(`ParsedDefinitions.clearCache()` drops it).
+
 ### Optional job leasing and agent history
 
 `activateJobs(type, maxJobs, timeoutMs, worker, withLease?)` defaults to nonleasing
@@ -212,6 +220,7 @@ subpath they are deprecated and name the replacing route.
 | Method | Returns | REST operation | REST request schema | REST response schema | Description |
 | --- | --- | --- | --- | --- | --- |
 | `new TestEngine()` | TestEngine | — | — | — | Create a fresh, empty simulated engine. |
+| `deployParsed(parsed: &ParsedDefinitions)` | string (throws) | — | — | — | Deploy definitions parsed once by `ParsedDefinitions.parse` (#3827), so many engines can share one parse. |
 | `now` | property: number | — | — | — | The current virtual clock (milliseconds). |
 | `reset()` | void | — | — | — | Discard all engine state (deployed definitions, instances, jobs, timers, the event log and the virtual clock), returning the engine to the same pristine state as a freshly constructed one. |
 | `debugCreateInstance(processId: string, variablesJson: string, breakpointsJson: string)` | string (throws) | — | — | — | Begin a **debug** run of a `CreateInstance` command: deploy first (as usual), then call this to start the instance under the stepping executor, pausing at the first breakpoint (or running to completion if none match). |

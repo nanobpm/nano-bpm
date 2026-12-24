@@ -4,12 +4,13 @@ use super::*;
 /// is local and the host pump can route subscription open/correlate across
 /// them without a peer hop. This exercises the cross-partition placement
 /// machinery end-to-end inside one process.
-fn single_node_multi_partition() -> ServerImpl {
+pub(super) fn single_node_multi_partition() -> ServerImpl {
     let topology = cluster::Topology {
         node_id: 0,
         peers: vec!["http://n0".into()],
         num_partitions: 4,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let journals: Vec<Journal> = topology
         .local_partitions()
@@ -1189,6 +1190,7 @@ async fn cross_shard_correlation_is_searchable_after_a_message_shard_reseed() {
         peers: vec!["http://n0".into()],
         num_partitions: 4,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let journals: Vec<Journal> = topology
         .local_partitions()
@@ -1512,6 +1514,7 @@ async fn rest_create_stamps_operation_reference_on_every_record() {
         peers: vec!["http://n0".into()],
         num_partitions: 4,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let owned = topology.local_partitions();
     let varstore = Arc::new(varstore::VarStore::open(None).unwrap());
@@ -1626,6 +1629,7 @@ async fn batch_operations_execute_and_stamp_operation_reference() {
         peers: vec!["http://n0".into()],
         num_partitions: 4,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let owned = topology.local_partitions();
     let varstore = Arc::new(varstore::VarStore::open(None).unwrap());
@@ -2086,6 +2090,7 @@ async fn rest_instance_mutations_stamp_operation_reference_on_every_record() {
         peers: vec!["http://n0".into()],
         num_partitions: 4,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let owned = topology.local_partitions();
     let varstore = Arc::new(varstore::VarStore::open(None).unwrap());
@@ -2407,6 +2412,7 @@ async fn cross_partition_publish_stamps_operation_reference_on_every_partition()
         peers: vec!["http://n0".into()],
         num_partitions: 4,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let owned = topology.local_partitions();
     let varstore = Arc::new(varstore::VarStore::open(None).unwrap());
@@ -3272,6 +3278,7 @@ async fn multi_node_create_routes_before_answering() {
         peers: vec!["http://n0".into(), "http://n1".into()],
         num_partitions: 4,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let local = topology.local_partitions();
     assert!(
@@ -3531,6 +3538,7 @@ async fn failed_routing_pump_releases_the_gated_publish_and_queues_the_open() {
             correlation_key: order.clone(),
             kind: nanobpmn_engine_core::MessageSubscriptionKind::IntermediateCatch,
             delivery_key: 4,
+            process_id: None,
         }])
         .expect("probe registered");
     server
@@ -3688,6 +3696,7 @@ async fn stage_lost_buffered_delivery(server: &ServerImpl) -> (u64, u64) {
         .apply_routed_command(
             message_partition,
             Command::CorrelateMessage {
+                synchronous_correlation: false,
                 message_name: "payment-received".into(),
                 correlation_key: order.clone(),
                 variables: Default::default(),
@@ -3794,6 +3803,7 @@ async fn in_flight_scan_exposes_nothing_before_its_journal_write_is_durable() {
         peers: vec!["http://n0".into()],
         num_partitions: 4,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let journals: Vec<Journal> = topology
         .local_partitions()
@@ -3983,6 +3993,7 @@ async fn cancelled_routing_caller_still_queues_the_failed_open() {
         correlation_key: order,
         kind: nanobpmn_engine_core::MessageSubscriptionKind::IntermediateCatch,
         delivery_key: 14,
+        process_id: None,
     };
     // Poll the routing exactly once (spawning its detached work), then
     // drop the caller's future before that work has run.
@@ -4029,6 +4040,7 @@ async fn redrive_of_a_stalled_partition_does_not_starve_a_healthy_one() {
         correlation_key: key.into(),
         kind: nanobpmn_engine_core::MessageSubscriptionKind::IntermediateCatch,
         delivery_key: sk + 3,
+        process_id: None,
     };
     // The stalled target's open is queued first, so a serial pass would
     // block on it before reaching the healthy one.
@@ -4386,6 +4398,7 @@ async fn drain_buffered_backlog_remotely(
             .apply_routed_command(
                 sub_partition,
                 Command::CorrelateMessage {
+                    synchronous_correlation: false,
                     message_name: "drain".into(),
                     correlation_key: order.clone(),
                     variables,
@@ -4556,6 +4569,7 @@ async fn restart_after_create_before_subscription_open_recovers_and_gates_publis
         peers: vec!["http://n0".into()],
         num_partitions: 4,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let owned = topology.local_partitions();
 
@@ -4829,6 +4843,7 @@ fn broadcast_signal_proposal_observation_is_bounded() {
     assert!(!ServerImpl::routed_command_is_idempotent(&signal));
     assert!(ServerImpl::routed_observation_is_bounded(&signal));
     let publish = Command::CorrelateMessage {
+        synchronous_correlation: false,
         message_name: "m".into(),
         correlation_key: "k".into(),
         variables: Default::default(),
@@ -4847,6 +4862,7 @@ fn broadcast_signal_proposal_observation_is_bounded() {
 #[test]
 fn only_keyed_routed_commands_are_observation_bounded() {
     let publish = Command::CorrelateMessage {
+        synchronous_correlation: false,
         message_name: "m".into(),
         correlation_key: "k".into(),
         variables: Default::default(),
@@ -4868,6 +4884,7 @@ fn only_keyed_routed_commands_are_observation_bounded() {
         correlation_key: "k".into(),
         kind: nanobpmn_engine_core::MessageSubscriptionKind::IntermediateCatch,
         delivery_key: Default::default(),
+        process_id: None,
     };
     let (_, routed) =
         ServerImpl::route_event(&opening, num_partitions).expect("opening is routable");
@@ -4895,6 +4912,7 @@ fn only_keyed_routed_commands_are_observation_bounded() {
             correlation_key,
             kind,
             delivery_key: 7,
+            process_id: None,
         },
         other => other,
     };
@@ -4922,6 +4940,7 @@ fn observed_proposal_result_excludes_routable_follow_ups() {
         correlation_key: "k".into(),
         kind: nanobpmn_engine_core::MessageSubscriptionKind::IntermediateCatch,
         delivery_key: 9,
+        process_id: None,
     };
     let other = Event::DecisionInstanceDeleted {
         instance_key: 2,
@@ -5624,6 +5643,7 @@ async fn unrouted_start_dispatch_is_redriven_from_durable_state() {
             .apply_routed_command(
                 0,
                 Command::CorrelateMessage {
+                    synchronous_correlation: false,
                     message_name: "order-placed".into(),
                     correlation_key: format!("k{i}"),
                     variables: Default::default(),
@@ -5876,6 +5896,7 @@ pub(super) async fn n_node_cluster(count: u32) -> Vec<ServerImpl> {
             peers: urls.clone(),
             num_partitions: 4,
             replication_factor: 1,
+            observers: Vec::new(),
         };
         let journals: Vec<Journal> = topology
             .local_partitions()
@@ -6049,6 +6070,7 @@ async fn delete_history_collection_fails_closed_on_an_unreachable_peer() {
         ],
         num_partitions: 2,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let journals: Vec<Journal> = topology
         .local_partitions()
@@ -7282,6 +7304,7 @@ async fn decision_requirements_history_collection_fails_closed() {
         ],
         num_partitions: 2,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let journals: Vec<Journal> = topology
         .local_partitions()

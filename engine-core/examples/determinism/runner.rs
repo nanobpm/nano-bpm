@@ -181,6 +181,15 @@ pub fn run(
                                                                   // The post-latch corpus also runs under the `start-dispatch-ack-v1`
                                                                   // envelope (#2404), so the acknowledgement protocol is determinism-checked.
     engine.set_start_dispatch_ack(opts.event_gateway_runtime); // determinism:head-only(set_start_dispatch_ack)
+                                                               // #3080: the post-latch corpus also names an identical redeployment's
+                                                               // reused definition; the pre-latch one journals the previous record.
+    engine.set_deployment_reused_definition(opts.event_gateway_runtime); // determinism:head-only(set_deployment_reused_definition)
+                                                                         // #3464: likewise the boundary `canceling`-listener deferral runs only
+                                                                         // post-latch, so pre-latch interrupts exactly as the previous release.
+    engine.set_boundary_canceling_listeners(opts.event_gateway_runtime); // determinism:head-only(set_boundary_canceling_listeners)
+                                                                         // #4222: likewise an ad-hoc sub-process applies its own output mappings
+                                                                         // only post-latch.
+    engine.set_adhoc_container_outputs(opts.event_gateway_runtime); // determinism:head-only(set_adhoc_container_outputs)
     if opts.canary {
         canary_permute(&mut entries);
     }

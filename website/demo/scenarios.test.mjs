@@ -29,6 +29,7 @@ const wasm = readFileSync(join(dirname(require.resolve("@nanobpm/engine-wasm")),
 
 const vite = await createServer({ root: here, logLevel: "silent", server: { middlewareMode: true }, appType: "custom" });
 const { SCENARIOS } = await vite.ssrLoadModule("/src/scenarios.ts");
+const { delivery } = await vite.ssrLoadModule("/src/delivery.ts");
 
 test.after(() => vite.close());
 
@@ -66,5 +67,59 @@ for (const scenario of SCENARIOS) {
       "done",
       `${scenario.id} stalled. Its last log lines:\n${logs.slice(-6).map((l) => `  ${l.kind}: ${l.text}`).join("\n")}`,
     );
+  });
+}
+
+for (const project of ['ship', 'review']) {
+  for (const answer of ['fix', 'ship']) {
+    test(`visitor delivers ${project} with decision ${answer}`, async () => {
+      const session = await createBojtosSession({ wasm });
+      try {
+        const run = delivery(session, project);
+        let frame = run.state();
+        assert.deepEqual(frame.jobs.map(j => j.elementId).sort(),
+          project === 'ship' ? ['fix-parser', 'fix-renderer'] : ['changeset']);
+        let asked = 0;
+        while (!frame.done) {
+          if (frame.waiting || frame.active.some(id => id.endsWith('-published'))) {
+            assert.equal(frame.jobs.length, 0);
+          }
+          if (frame.active.includes('review-lens')) assert.equal(frame.jobs.length, 4);
+          if (frame.waiting) asked++;
+          frame = await run.advance(frame.waiting ? answer : undefined);
+        }
+        assert.equal(asked, 1);
+        assert.equal(frame.accepted, answer === 'ship');
+        const repeated = project === 'ship' ? 'within 2%' : 'nothing left to fix';
+        assert.equal(frame.events.some(e => e.includes(repeated)), answer === 'fix');
+      } finally { session.free(); }
+    });
+  }
+}
+
+for (const decision of ['upload', 'save']) {
+  test(`video review: revise, then ${decision} on the same instance`, async () => {
+    const session = await createBojtosSession({ wasm });
+    try {
+      const run = delivery(session, 'publish-video');
+      let frame = run.state();
+      const reachReview = async () => {
+        while (!frame.waiting && !frame.done) frame = await run.advance();
+        assert.ok(frame.waiting);
+        assert.ok(frame.active.includes('review'));
+      };
+      await reachReview();
+      assert.ok(frame.events.some(e => e.includes('Check failed')));
+      const first = frame.draft.title;
+      frame = await run.advance({decision:'redo', feedback:'Lead with the live demo', thumbnail:'none'});
+      assert.ok(frame.active.includes('describe'));
+      await reachReview();
+      assert.notEqual(frame.draft.title, first);
+      frame = await run.advance({decision, thumbnail:'3'});
+      assert.ok(frame.active.includes(decision));
+      frame = await run.advance();
+      assert.equal(frame.done, true);
+      assert.equal(frame.seen.includes(decision === 'save' ? 'upload' : 'save'), false);
+    } finally { session.free(); }
   });
 }

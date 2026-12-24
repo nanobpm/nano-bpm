@@ -375,8 +375,6 @@ fn every_reqwest_client_is_built_through_nano_tls() {
         // Integration tests build clients too; without a provider they
         // panic at runtime exactly like production code would.
         "server/tests",
-        "processos/src",
-        "processos/tests",
     ] {
         sources(&root.join(dir), &mut paths);
     }

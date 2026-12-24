@@ -42,7 +42,7 @@ async fn later_targets_continue_unattributed_after_the_first_accepts() {
             vec![3, 1, 0, 2],
             Some(7),
             message_key_of,
-            is_definite_message_rejection,
+            false,
             |target, _| {
                 let seen = &seen;
                 async move {

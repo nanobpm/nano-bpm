@@ -109,8 +109,8 @@ event) — are rejected at deploy.
 | `subProcess` (embedded) | **executed** | `ElementKind::SubProcess`; scope tree helpers in `engine/flow_scope.rs`. |
 | `subProcess triggeredByEvent="true"` (event sub-process) | **executed** | `ElementKind::EventSubProcess { trigger, interrupting }` (`engine/event_subprocess.rs`). Triggers: message, timer, signal, conditional, escalation (interrupting or non-interrupting) and error (interrupting only, as in BPMN). The start must carry exactly one trigger (`build.rs` `resolve_esp_trigger`). A compensation event sub-process is rejected (see above). |
 | `multiInstanceLoopCharacteristics` (sequential + parallel) | **executed** | `engine/multi_instance.rs`, `engine/mi_start.rs`; driven by `zeebe:loopCharacteristics inputCollection` (without one the activity runs once). `completionCondition`, `outputCollection` / `outputElement` honoured. |
-| `callActivity` | **executed (native child instance)** | A token reaching a call activity spawns a distinct **child process instance** of its `calledElement` / `zeebe:calledElement processId`, linked back via `parentProcessInstanceKey` / `parentElementInstanceKey`, and completes when the child finishes (`engine/call_activity.rs`, #808/#868). Variables cross the boundary per Zeebe parity (#1057): `propagateAllParentVariables` / `propagateAllChildVariables` both default to `true` (child wins on collision); `="false"` narrows each direction, and `zeebe:ioMapping` input/output mappings apply on top. A missing/misdeployed callee raises a recoverable `CalledElementError` incident. Legacy inline expansion (`ProcessDefinition::inline_call_activities`) is used only by the `processos` replay harness. |
-| `adHocSubProcess` | **executed** (see the gaps below) | Container parsed by the `walk.rs` `adHocSubProcess` arm; runtime in `engine/adhoc.rs` ([ADR 0023](adr/0023-adhoc-subprocess-execution-parity.md)). Two modes, as in Camunda: **declarative** — `zeebe:adHoc activeElementsCollection` selects the tools to activate (`eval_adhoc_active_elements`); and **job-worker / AI Agent** — the container carries a `zeebe:taskDefinition`, and its worker completes the container job with `activateElements`, `completionConditionFulfilled` and `cancelRemainingInstances`, so the loop runs turn by turn (`enqueue_adhoc_turn`, `activate_adhoc_tool`, `adhoc_completion_after_tool`). Tools can also be activated over REST with `POST /v2/element-instances/ad-hoc-activities/{adHocSubProcessInstanceKey}/activation` (`activateAdHocSubProcessActivities`). `completionCondition` and `cancelRemainingInstances` (default `true`) are honoured; `outputCollection` / `outputElement` collect each tool's result; tools may be tasks, embedded sub-processes (run by token flow), call activities or **nested ad-hoc sub-processes**. Boundary events on tools (service/user task, call activity and embedded sub-process tools; timer, message, signal, conditional and error, interrupting or not) arm on tool activation; an interrupting boundary releases the tool with no output and continues its execution path through the boundary's inner flows, a non-interrupting one spawns its targets as additional tools (#632; an escalation boundary, or one carrying listeners, on a tool is still rejected at deploy; script, send and business-rule task tools are classified as job-based service-task tools, so their boundaries are armed too; a boundary on any other leaf tool, such as a manual task, is a gap: it is not armed and is dropped at deploy). **Deviation:** a script or business-rule task tool always runs as a job (its job type is the `zeebe:taskDefinition` type, or the element id), so an inline `zeebe:script` or a `zeebe:calledDecision` on a tool is not evaluated in-engine. Pinned by `adhoc_script_send_and_rule_tools_are_job_tools_whose_boundaries_are_kept` (`bpmn/tests.rs`). Deploy rules: at least one activity, no start/end events, `outputCollection` and `outputElement` set together. |
+| `callActivity` | **executed (native child instance)** | A token reaching a call activity spawns a distinct **child process instance** of its `calledElement` / `zeebe:calledElement processId`, linked back via `parentProcessInstanceKey` / `parentElementInstanceKey`, and completes when the child finishes (`engine/call_activity.rs`, #808/#868). Variables cross the boundary per Zeebe parity (#1057): `propagateAllParentVariables` / `propagateAllChildVariables` both default to `true` (child wins on collision); `="false"` narrows each direction, and `zeebe:ioMapping` input/output mappings apply on top. A missing/misdeployed callee raises a recoverable `CalledElementError` incident. Legacy inline expansion (`ProcessDefinition::inline_call_activities`) is kept only for external replay tooling. |
+| `adHocSubProcess` | **executed** (see the gaps below) | Container parsed by the `walk.rs` `adHocSubProcess` arm; runtime in `engine/adhoc.rs` ([ADR 0023](adr/0023-adhoc-subprocess-execution-parity.md)). Two modes, as in Camunda: **declarative** — `zeebe:adHoc activeElementsCollection` selects the tools to activate (`eval_adhoc_active_elements`); and **job-worker / AI Agent** — the container carries a `zeebe:taskDefinition`, and its worker completes the container job with `activateElements`, `completionConditionFulfilled` and `cancelRemainingInstances`, so the loop runs turn by turn (`enqueue_adhoc_turn`, `activate_adhoc_tool`, `adhoc_completion_after_tool`). Tools can also be activated over REST with `POST /v2/element-instances/ad-hoc-activities/{adHocSubProcessInstanceKey}/activation` (`activateAdHocSubProcessActivities`). `completionCondition` and `cancelRemainingInstances` (default `true`) are honoured; `outputCollection` / `outputElement` collect each tool's result; on completion the container propagates its `outputCollection` and then applies its own `zeebe:output` mappings, as Camunda does (#4222; a failing mapping raises `IO_MAPPING_ERROR` on the container); tools may be tasks, embedded sub-processes (run by token flow), call activities or **nested ad-hoc sub-processes**. Boundary events on tools (service/user task, call activity and embedded sub-process tools; timer, message, signal, conditional and error, interrupting or not) arm on tool activation; an interrupting boundary releases the tool with no output and continues its execution path through the boundary's inner flows, a non-interrupting one spawns its targets as additional tools (#632; an escalation boundary, or one carrying listeners, on a tool is still rejected at deploy; script, send and business-rule task tools are classified as job-based service-task tools, so their boundaries are armed too; a boundary on any other leaf tool, such as a manual task, is a gap: it is not armed and is dropped at deploy). **Deviation:** a script or business-rule task tool always runs as a job (its job type is the `zeebe:taskDefinition` type, or the element id), so an inline `zeebe:script` or a `zeebe:calledDecision` on a tool is not evaluated in-engine. Pinned by `adhoc_script_send_and_rule_tools_are_job_tools_whose_boundaries_are_kept` (`bpmn/tests.rs`). Deploy rules: at least one activity, no start/end events, `outputCollection` and `outputElement` set together. |
 
 Ad-hoc sub-process gaps (real, still open):
 
@@ -130,10 +130,10 @@ Ad-hoc sub-process gaps (real, still open):
 
 ### Engine element-kind index (drift-guarded)
 
-Every executable element kind in the canonical registry (`ELEMENT_KIND_SPECS`
-in `processos/src/ir_spec.rs`, one entry per `ElementKind` variant) appears
+Every executable element kind in the canonical registry (`ElementKind` in
+`engine-core/src/model.rs`, one entry per variant) appears
 below, mapped to the BPMN construct this section documents it under. The test
-`compatibility_doc_lists_every_element_kind` in `processos/src/ir_spec.rs`
+`compatibility_doc_lists_every_element_kind` in `engine-core/tests/compatibility_doc.rs`
 fails when this list and the registry disagree, so a new element kind cannot
 land without this document being updated.
 
@@ -361,8 +361,12 @@ the overlay in sync.
 |---|---|---|---|
 | `CreateProcessInstanceResult` | `processCompleted` | `createProcessInstance` | Tells the caller whether the instance completed (an `awaitCompletion` timeout returns `200` + `false`, not `504`). |
 | `AgentInstanceHistoryItemResult` | `jobLease` | `searchAgentInstanceHistory` | Deprecated alias of `jobLeaseToken`, kept for workers that still read it. (The `activateJobs` `leaseToken` alias was retired in https://github.com/nanobpm/nano-bpm/issues/3230.) |
+| `BrokerInfo` | `nanoObserver` | `getTopology` | Optional; `true` on a non-voting observer broker ([ADR 0072](adr/0072-observer-nodes.md)), which lists every partition as `follower`. |
+| `Partition` | `nanoReplicationLag` | `getTopology` | Optional; an observer replica's Raft lag in log entries ([ADR 0072](adr/0072-observer-nodes.md)), reported by the partition leader. |
 | `TopologyResponse` | `nano` | `getTopology` | Optional; its presence tells an SDK it talks to a nanobpmn gateway (Falcon upgrade). |
 | `JobSearchResult` | `fetchedVariables` | `searchJobs` | The worker's declared read-set (#986), engine-native read provenance. |
+| `UsageMetricsResponse` | `incomplete` | `getUsageMetrics` | Optional; `true` when the window starts before the usage ledger's coverage, so counts may omit older usage (https://github.com/nanobpm/nano-bpm/issues/3278). |
+| `UsageMetricsResponse` | `coverageStartTime` | `getUsageMetrics` | Optional; with `incomplete`, the earliest instant from which every node's usage ledger is complete. |
 
 ---
 
@@ -427,6 +431,18 @@ sections cover the trade in depth.
 The search/read endpoints are served from a read model that is **eventually
 consistent** with the write path; a create followed immediately by a search may not
 yet reflect the new instance. See [README "Read model and consistency"](../README.md#read-model-and-consistency).
+
+### Offset paging is capped at a maximum result window
+
+Like Camunda 8 search, offset paging has a maximum result window: on every
+`POST /v2/**/search` route, a request whose `page.from + page.limit` exceeds
+**10000** (`limit` defaults to 100) is refused with `400` and a problem detail
+pointing to cursor paging. Page past the window with `page.after` /
+`page.before` (the `endCursor` / `startCursor` of the previous page), whose
+cost does not grow with depth. The limit is one constant
+(`MAX_RESULT_WINDOW` in `read-model/src/query/mod.rs`), shared by the gateway
+guard (`server/src/search_window.rs`) and the read model's cost-scaling guard,
+which measures a page at the deepest allowed offset (#3984).
 
 ### `operationReference` on cross-partition records — Nano is correct where Zeebe is not
 
@@ -503,6 +519,19 @@ cannot be updated or deleted nor their authorizations deleted
   refuses unauthenticated requests first); deletion of a non-process
   resource checks `RESOURCE` `DELETE_RESOURCE` on `*`; and, with no tenancy
   model for process execution, no command carries a tenant check yet.
+- **Read filtering: sequence flows after a migration (#2704).** Searches and
+  gets return only what the caller may read, as Camunda's search client does
+  (see *Read filtering of searches and gets* in
+  `docs/security/authorizations.md`). Each taken sequence flow is authorized
+  by the process it was taken under, as Camunda filters on the flow row's own
+  process id. Nano never re-stamps a flow on migration; Camunda re-stamps the
+  flows still waiting at a parallel or inclusive gateway with the target
+  process, so after a migration from `A` to `B` a reader of `B` only does not
+  see those waiting flows in Nano but does in Camunda
+  (https://github.com/nanobpm/nano-bpm/issues/4207). A flow whose origin is
+  unknown (taken before read-model schema 52, or replayed from a journal tail
+  that cannot name its process) is shown only to a caller who may read every
+  process.
 
 ### The command caller — a lead record, not a record-envelope field
 

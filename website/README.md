@@ -23,7 +23,10 @@ served files can only ever agree.
 
 | Path | Content | Source |
 |---|---|---|
-| `/` | Marketing landing page ("The load-bearing runtime for agent systems") | `homeHtml()` in [`build.mjs`](build.mjs) — always generated (pure static HTML, no toolchain) |
+| `/`, `/built-with-nano/` | Software factory overview and dated delivery record | `src/pages/` and `factory.css`; historical observations, no live operator requests |
+| `/workforce/`, `/engine/`, `/studio/` | Product guides | `src/pages/` plus generated install controls in `presentation.mjs` |
+| `/agent-graph-engine/` | Local installation, typed examples, comparison | `agentGraphHtml()` in `presentation.mjs`; former home fragments forward to their product pages |
+| `/nano-coder/` | Coding agent | `nanoCoderHtml()` in `presentation.mjs` |
 | `/demo/` | The in-browser Bojtos demo (ADR 0043), a live wasm-engine run | [`website/demo/`](demo) Vite app (`base: "/demo/"`); copied in when its `dist/` has been built |
 | `/schemas/` | The published-schema registry (the table of the URLs above) | `schemasHtml()` in [`build.mjs`](build.mjs) |
 | `/nano-coder/docs/` | nano-coder usage docs (website-only; never in the gateway's `/docs/`) | nanobpm/nano-coder's `docs/` at its **latest release**, rendered by [`nano-coder-docs.mjs`](nano-coder-docs.mjs) with the shared [`console/scripts/docs-render.mjs`](../console/scripts/docs-render.mjs) |
@@ -36,9 +39,24 @@ in the table above own their own paths and are unaffected by this layout.
 ## Build
 
 ```sh
-npm ci --prefix website  # markdown-it, for /nano-coder/docs/ (pinned to the console's)
-node website/build.mjs   # Node >= 23.6 / 24 (imports the .ts descriptor directly)
+# Node 24, from the repository root
+npm ci --prefix website
+npm test --prefix website
+npm ci --prefix website/demo && npm run build --prefix website/demo  # standalone /demo/
+node website/build.mjs
 ```
+
+Astro renders static marketing pages using `src/layouts/Site.astro`. The homepage
+hydrates the React DeliveryPanel directly; the standalone demo reuses its source.
+Edit a route in `src/pages/`, article metadata and body in `src/articles/`, or
+shared HTML fragments in `presentation.mjs`. `npm run dev --prefix website`
+previews Astro pages only, not the separately published assets and docs.
+
+The publisher stages Astro in a private directory, then copies to `_site` alongside
+canonical assets. `node website/build.mjs --artifacts-only` skips Astro for schema
+and Console regeneration. Both commands **clear the output first**; set `SITE_OUT_DIR`
+to keep a previous build. Tests cache an immutable offline build per input within
+the test process, including separate paths for release docs fixtures.
 
 `/nano-coder/docs/` is fetched live from nano-coder's latest release
 (`GITHUB_TOKEN` used when set). If the fetch fails, the build falls back to the

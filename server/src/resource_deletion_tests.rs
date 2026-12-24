@@ -111,6 +111,7 @@ async fn deletion_drains_a_live_instance_on_another_partition_until_it_ends() {
         peers: vec!["http://n0".into()],
         num_partitions: 4,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let journals: Vec<Journal> = topology
         .local_partitions()
@@ -267,6 +268,7 @@ async fn deletion_funnels_fail_when_the_journal_write_is_not_durable() {
         peers: vec!["http://n0".into()],
         num_partitions: 2,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let owned = topology.local_partitions();
     let varstore = Arc::new(varstore::VarStore::open(None).unwrap());
@@ -362,6 +364,7 @@ async fn draining_repeat_fails_retryably_when_the_drain_is_not_durable() {
         peers: vec!["http://n0".into()],
         num_partitions: 1,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let owned = topology.local_partitions();
     let varstore = Arc::new(varstore::VarStore::open(None).unwrap());
@@ -448,6 +451,7 @@ async fn resource_deletion_stamps_operation_reference() {
         peers: vec!["http://n0".into()],
         num_partitions: 4,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let owned = topology.local_partitions();
     let varstore = Arc::new(varstore::VarStore::open(None).unwrap());
@@ -765,6 +769,7 @@ async fn deferred_history_cleanup_stamps_operation_reference() {
         peers: vec!["http://n0".into()],
         num_partitions: 4,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let owned = topology.local_partitions();
     let varstore = Arc::new(varstore::VarStore::open(None).unwrap());
@@ -1023,6 +1028,7 @@ async fn deletion_via_a_gateway_without_partition_0_fails_closed_without_panicki
         ],
         num_partitions: 2,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     assert!(!topology.is_local(0), "node 1 does not host partition 0");
     let journals: Vec<Journal> = topology
@@ -1804,6 +1810,7 @@ async fn stalled_deployment_reconcile_does_not_delay_drained_deletion_finalize()
         peers: vec!["http://n0".into()],
         num_partitions: 2,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let journals: Vec<Journal> = topology
         .local_partitions()

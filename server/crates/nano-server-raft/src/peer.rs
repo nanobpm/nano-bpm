@@ -57,6 +57,17 @@ const DEFAULT_BREAKER_COOLDOWN_MS: u64 = 500;
 pub enum PeerError {
     /// The WebSocket to the peer could not be established.
     Connect(String),
+    /// A LOCAL setup failure before any peer was contacted (#3590): an
+    /// invalid outbound header (cluster secret, API token), an underivable
+    /// peer URL or address, or an unloadable cluster TLS client config. It
+    /// says nothing about the peer's liveness, so a fail-closed liveness
+    /// probe must not read it as "unreachable".
+    Local(String),
+    /// The peer ANSWERED the handshake but the link was refused: an HTTP
+    /// rejection (cluster secret, upgrade boundary), or a partition-count,
+    /// version, required-feature or observer-set mismatch (#3590). Unlike
+    /// [`PeerError::Connect`], the peer is alive.
+    Refused(String),
     /// The link closed (peer down, network drop) before the response arrived.
     Closed,
     /// No response within the request timeout.
@@ -72,6 +83,8 @@ impl std::fmt::Display for PeerError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             PeerError::Connect(e) => write!(f, "peer connect failed: {e}"),
+            PeerError::Local(e) => write!(f, "peer link setup failed locally: {e}"),
+            PeerError::Refused(e) => write!(f, "peer refused the link: {e}"),
             PeerError::Closed => write!(f, "peer link closed before response"),
             PeerError::Timeout => write!(f, "peer request timed out"),
             PeerError::NotSent => {
@@ -94,9 +107,12 @@ impl PeerError {
     /// purpose: a new variant must make an explicit retryability decision.
     pub fn is_retryable(&self) -> bool {
         match self {
-            PeerError::Connect(_) | PeerError::Closed | PeerError::Timeout | PeerError::NotSent => {
-                true
-            }
+            PeerError::Connect(_)
+            | PeerError::Local(_)
+            | PeerError::Refused(_)
+            | PeerError::Closed
+            | PeerError::Timeout
+            | PeerError::NotSent => true,
         }
     }
 
@@ -116,8 +132,41 @@ impl PeerError {
     /// pre-send. Exhaustive on purpose.
     pub fn outcome_unknown(&self) -> bool {
         match self {
-            PeerError::Connect(_) | PeerError::NotSent => false,
+            PeerError::Connect(_)
+            | PeerError::Local(_)
+            | PeerError::Refused(_)
+            | PeerError::NotSent => false,
             PeerError::Closed | PeerError::Timeout => true,
+        }
+    }
+
+    /// Whether the failure proves the peer is ALIVE: it answered the
+    /// handshake and refused the link (#3590). Exhaustive on purpose: a
+    /// liveness probe that must fail closed (a manual observer promotion)
+    /// treats only a definite non-answer as unreachable.
+    pub fn peer_answered(&self) -> bool {
+        match self {
+            PeerError::Refused(_) => true,
+            PeerError::Connect(_)
+            | PeerError::Local(_)
+            | PeerError::Closed
+            | PeerError::Timeout
+            | PeerError::NotSent => false,
+        }
+    }
+
+    /// Whether the failure PROVES the peer did not answer (#3590): a
+    /// transport non-answer. Neither a peer that answered
+    /// ([`PeerError::Refused`]) nor a local setup failure that never dialled
+    /// ([`PeerError::Local`]) proves it; a fail-closed liveness probe (the
+    /// manual observer promotion) counts a voter as lost only on this.
+    /// Exhaustive on purpose.
+    pub fn proves_unreachable(&self) -> bool {
+        match self {
+            PeerError::Connect(_) | PeerError::Closed | PeerError::Timeout | PeerError::NotSent => {
+                true
+            }
+            PeerError::Refused(_) | PeerError::Local(_) => false,
         }
     }
 
@@ -168,14 +217,30 @@ fn connect_error(e: tokio_tungstenite::tungstenite::Error) -> PeerError {
                 .as_deref()
                 .map(|b| String::from_utf8_lossy(b).into_owned())
                 .unwrap_or_default();
+            // The peer answered (with an HTTP rejection): it is alive.
             if body.is_empty() {
-                PeerError::Connect(format!("HTTP error: {status}"))
+                PeerError::Refused(format!("HTTP error: {status}"))
             } else {
-                PeerError::Connect(format!("HTTP error: {status}: {body}"))
+                PeerError::Refused(format!("HTTP error: {status}: {body}"))
             }
+        }
+        // A TLS handshake rejection (#3590 review): the peer accepted the
+        // TCP connection and answered the handshake, so it is ALIVE even
+        // though the link is refused (e.g. a CA mismatch). Counting it as
+        // unreachable would let an observer promote beside a live quorum.
+        Error::Tls(e) => PeerError::Refused(format!("TLS handshake rejected: {e}")),
+        Error::Io(io) if is_tls_rejection(&io) => {
+            PeerError::Refused(format!("TLS handshake rejected: {io}"))
         }
         other => PeerError::Connect(other.to_string()),
     }
+}
+
+/// Whether an I/O error carries a rustls protocol/certificate error, i.e. the
+/// peer answered the TLS handshake (tokio-rustls surfaces those as `Io`).
+fn is_tls_rejection(io: &std::io::Error) -> bool {
+    io.get_ref()
+        .is_some_and(|inner| inner.is::<nano_server_net::cluster_tls::rustls::Error>())
 }
 
 /// A peer's answer to a forwarded unary command — the `status`/`body` of its
@@ -379,10 +444,23 @@ impl PeerLink {
         num_partitions: Option<u64>,
         required_features: &[&'static str],
     ) -> Result<Self, PeerError> {
+        Self::connect_member(base_url, num_partitions, None, required_features).await
+    }
+
+    /// [`connect_requiring`](Self::connect_requiring), additionally presenting
+    /// this node's canonical observer set (ADR 0072) so both sides refuse a
+    /// link whose `NANOBPMN_OBSERVERS` differs. `None` skips the check.
+    pub async fn connect_member(
+        base_url: &str,
+        num_partitions: Option<u64>,
+        observers: Option<&str>,
+        required_features: &[&'static str],
+    ) -> Result<Self, PeerError> {
         let transport = nano_server_net::cluster_tls::ClusterTls::effective();
         // The internal listener is TLS exactly when cluster TLS is enabled.
         let tls = transport.is_enabled();
-        let linked = Self::connect_over(base_url, tls, num_partitions, required_features).await;
+        let linked =
+            Self::connect_over(base_url, tls, num_partitions, observers, required_features).await;
         match linked {
             // Enabled but not enforced (#3045): TLS first, then plaintext for
             // a peer that has not enabled cluster TLS yet (rolling rollout).
@@ -391,7 +469,15 @@ impl PeerLink {
                     peer = %nano_server_runtime::secret_env::redact_value(base_url),
                     "cluster TLS not enforced: TLS link failed ({e}); falling back to a PLAINTEXT peer link"
                 );
-                Self::connect_over(base_url, false, num_partitions, required_features).await
+                let fallback = Self::connect_over(
+                    base_url,
+                    false,
+                    num_partitions,
+                    observers,
+                    required_features,
+                )
+                .await;
+                Self::keep_answered(e, fallback)
             }
             other => other,
         }
@@ -402,6 +488,7 @@ impl PeerLink {
         base_url: &str,
         tls: bool,
         num_partitions: Option<u64>,
+        observers: Option<&str>,
         required_features: &[&'static str],
     ) -> Result<Self, PeerError> {
         let app_connected = Arc::new(AtomicBool::new(true));
@@ -420,6 +507,7 @@ impl PeerLink {
             app_connected.clone(),
             secret.as_deref(),
             num_partitions,
+            observers,
             required_features,
         )
         .await?;
@@ -436,9 +524,11 @@ impl PeerLink {
             raft_connected.clone(),
             secret.as_deref(),
             num_partitions,
+            observers,
             required_features,
         )
-        .await?;
+        .await
+        .map_err(Self::after_app_handshake)?;
 
         Ok(Self {
             out_app,
@@ -451,6 +541,31 @@ impl PeerLink {
             app_tasks: Arc::new(std::sync::Mutex::new(app_guard.disarm())),
             remote_features: Arc::new(remote_features),
         })
+    }
+
+    /// Classifies a Raft-lane dial failure that follows a SUCCESSFUL app-lane
+    /// handshake (#3590): the peer already answered, so a later transport
+    /// failure must not erase that proof of liveness. A liveness probe (the
+    /// manual observer promotion) would otherwise read a live voter as lost.
+    fn after_app_handshake(e: PeerError) -> PeerError {
+        match e {
+            PeerError::Connect(m) => {
+                PeerError::Refused(format!("app handshake answered, raft lane failed: {m}"))
+            }
+            other => other,
+        }
+    }
+
+    /// Keeps the TLS attempt's proof that the peer answered when the
+    /// plaintext fallback then fails without an answer (#3590).
+    fn keep_answered(
+        first: PeerError,
+        fallback: Result<Self, PeerError>,
+    ) -> Result<Self, PeerError> {
+        match fallback {
+            Err(e) if first.peer_answered() && !e.peer_answered() => Err(first),
+            other => other,
+        }
     }
 
     /// Whether the peer advertised replicated-command `feature` on its
@@ -470,6 +585,7 @@ impl PeerLink {
         connected: Arc<AtomicBool>,
         secret: Option<&str>,
         num_partitions: Option<u64>,
+        observers: Option<&str>,
         required_features: &[&'static str],
     ) -> Result<
         (
@@ -483,10 +599,10 @@ impl PeerLink {
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
         let mut request = ws_url
             .into_client_request()
-            .map_err(|e| PeerError::Connect(e.to_string()))?;
+            .map_err(|e| PeerError::Local(e.to_string()))?;
         if let Some(secret) = secret {
             let value = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(secret)
-                .map_err(|e| PeerError::Connect(format!("invalid cluster secret: {e}")))?;
+                .map_err(|e| PeerError::Local(format!("invalid cluster secret: {e}")))?;
             request.headers_mut().insert(
                 tokio_tungstenite::tungstenite::http::HeaderName::from_static(
                     nano_falcon_protocol::CLUSTER_SECRET_HEADER,
@@ -498,7 +614,7 @@ impl PeerLink {
         // or the cluster secret (issue #2299); present the token when set.
         if let Some(authz) = nano_server_net::remote_auth::outbound_authorization() {
             let value = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(&authz)
-                .map_err(|_| PeerError::Connect("invalid NANOBPM_API_TOKEN value".to_string()))?;
+                .map_err(|_| PeerError::Local("invalid NANOBPM_API_TOKEN value".to_string()))?;
             request.headers_mut().insert(
                 tokio_tungstenite::tungstenite::http::header::AUTHORIZATION,
                 value,
@@ -526,6 +642,14 @@ impl PeerLink {
                 headers.insert(
                     HeaderName::from_static(cluster_join::CLUSTER_PARTITIONS_HEADER),
                     HeaderValue::from(n),
+                );
+            }
+            if let Some(o) = observers
+                && let Ok(value) = HeaderValue::from_str(o)
+            {
+                headers.insert(
+                    HeaderName::from_static(cluster_join::CLUSTER_OBSERVERS_HEADER),
+                    value,
                 );
             }
         }
@@ -566,7 +690,18 @@ impl PeerLink {
             &cluster_join::local_version_header(),
             header(cluster_join::CLUSTER_VERSION_HEADER).as_deref(),
         )
-        .map_err(|e| PeerError::Connect(e.to_string()))?;
+        .map_err(|e| PeerError::Refused(e.to_string()))?;
+        // ADR 0072: refuse a peer whose observer set differs (only when it is
+        // topology-aware, i.e. answered with its partition count).
+        if let Some(local) = observers
+            && header(cluster_join::CLUSTER_PARTITIONS_HEADER).is_some()
+        {
+            cluster_join::check_observers(
+                local,
+                header(cluster_join::CLUSTER_OBSERVERS_HEADER).as_deref(),
+            )
+            .map_err(|e| PeerError::Refused(e.to_string()))?;
+        }
         // Disable Nagle on the peer socket: the Falcon protocol carries small,
         // latency-sensitive request/response frames (notably Raft AppendEntries),
         // and Nagle + delayed-ACK adds ~40ms per round-trip, collapsing Raft
@@ -593,16 +728,18 @@ impl PeerLink {
         let reader_pending = pending.clone();
         let reader_connected = connected.clone();
         let reader = tokio::spawn(async move {
+            // Sliced committed replies in flight on this link (#3690).
+            let mut slices = reply_reassembly();
             while let Some(frame) = stream.next().await {
                 match frame {
                     Ok(Message::Text(txt)) => {
                         if let Ok(sf) = serde_json::from_str::<ServerFrame>(&txt) {
-                            route_server_frame(sf, &reader_pending).await;
+                            route_server_frame(sf, &reader_pending, &mut slices).await;
                         }
                     }
                     Ok(Message::Binary(bin)) => {
                         if let Ok(sf) = serde_json::from_slice::<ServerFrame>(&bin) {
-                            route_server_frame(sf, &reader_pending).await;
+                            route_server_frame(sf, &reader_pending, &mut slices).await;
                         }
                     }
                     Ok(Message::Close(_)) | Err(_) => break,
@@ -713,11 +850,14 @@ impl PeerLink {
         // node's identity. Every forward funnels through here, so the caller
         // of the task forwarding it rides on every request frame.
         let caller = crate::caller::current();
+        // #4092: a trusted operator action keeps its strict-mode exemption
+        // on the owner it is forwarded to.
+        let operator = crate::caller::is_operator_origin();
         #[allow(
             clippy::expect_used,
             reason = "ClientFrame and CallerClaims are derived-Serialize wire types with no fallible fields; serialization cannot fail"
         )]
-        let txt = nano_falcon_protocol::encode_attributed_frame(&frame, caller.as_ref())
+        let txt = nano_falcon_protocol::encode_forwarded_frame(&frame, caller.as_ref(), operator)
             .expect("ClientFrame serializes");
 
         let (tx, rx) = oneshot::channel();
@@ -775,6 +915,25 @@ impl PeerLink {
             .map_err(|_| PeerError::Closed)
     }
 
+    /// Nonblocking variant of [`send_oneway`](Self::send_oneway) for the
+    /// best-effort digest broadcasts (#3620): enqueues the frame only when the
+    /// app lane's writer queue has room, else drops it with `Err(Closed)`. A
+    /// slow or stalled peer (e.g. an observer on a slow link) then costs the
+    /// broadcasting leader's clock loop nothing — the next round resends.
+    pub fn try_send_oneway(&self, frame: ClientFrame) -> Result<(), PeerError> {
+        if !self.is_app_connected() {
+            return Err(PeerError::Closed);
+        }
+        #[allow(
+            clippy::expect_used,
+            reason = "ClientFrame is a derived-Serialize wire type with no fallible fields; serialization cannot fail"
+        )]
+        let txt = serde_json::to_string(&frame).expect("ClientFrame serializes");
+        self.out_app
+            .try_send(Message::Text(txt.into()))
+            .map_err(|_| PeerError::Closed)
+    }
+
     /// Broadcasts a best-effort lease digest for `partition` to this follower.
     pub async fn send_lease_digest(
         &self,
@@ -783,13 +942,12 @@ impl PeerLink {
         workers: Vec<(u64, String)>,
         sent_at: u64,
     ) -> Result<(), PeerError> {
-        self.send_oneway(ClientFrame::LeaseDigest {
+        self.try_send_oneway(ClientFrame::LeaseDigest {
             partition,
             leases,
             sent_at,
             workers,
         })
-        .await
     }
 
     /// Fire-and-forget a best-effort retirement digest for `partition` to this
@@ -801,8 +959,7 @@ impl PeerLink {
         partition: u64,
         keys: Vec<u64>,
     ) -> Result<(), PeerError> {
-        self.send_oneway(ClientFrame::RetirementDigest { partition, keys })
-            .await
+        self.try_send_oneway(ClientFrame::RetirementDigest { partition, keys })
     }
 
     /// Fire-and-forget the retirement low-water mark to this peer (a follower
@@ -814,11 +971,10 @@ impl PeerLink {
         partition: u64,
         low_water: u64,
     ) -> Result<(), PeerError> {
-        self.send_oneway(ClientFrame::RetirementWatermark {
+        self.try_send_oneway(ClientFrame::RetirementWatermark {
             partition,
             low_water,
         })
-        .await
     }
 
     /// Fire-and-forget a leader-durable promotion announcement to this peer (ADR
@@ -848,6 +1004,10 @@ impl PeerLink {
     /// (where two committed `idx-1` entries would collide). `Ok` iff the peer
     /// confirmed the step-down within `timeout`; on timeout/link failure the caller
     /// defers the learner add to the recovery tick's reconcile.
+    ///
+    /// `Ok(false)` when the peer answered but REFUSED the promotion (it holds
+    /// a lineage that wins the fence, #3590): it did not step down, so the
+    /// caller must not treat it as a receiver of the fresh lineage.
     pub async fn promote_sync(
         &self,
         partition: u64,
@@ -855,7 +1015,7 @@ impl PeerLink {
         leader_node: u64,
         leader_addr: String,
         timeout: Duration,
-    ) -> Result<(), PeerError> {
+    ) -> Result<bool, PeerError> {
         self.request_within(timeout, |corr| ClientFrame::PromoteSync {
             corr,
             partition,
@@ -864,7 +1024,7 @@ impl PeerLink {
             leader_addr,
         })
         .await
-        .map(|_| ())
+        .map(|r| r.status == 200)
     }
 
     /// Fire-and-forget the runtime SLA-mode switch to this peer, so the cluster
@@ -916,11 +1076,29 @@ impl PeerLink {
         partition: u64,
         incumbent_epoch: u64,
         accepted: bool,
+        incumbent_node: u64,
     ) -> Result<(), PeerError> {
         self.send_oneway(ClientFrame::HandoffAck {
             partition,
             incumbent_epoch,
             accepted,
+            incumbent_node: Some(incumbent_node),
+        })
+        .await
+    }
+
+    /// Fire-and-forget the owner's confirmation that it durably reserved the
+    /// hand-off epoch. See [`ClientFrame::HandoffReserved`].
+    pub async fn send_handoff_reserved(
+        &self,
+        partition: u64,
+        epoch: u64,
+        requester_node: u64,
+    ) -> Result<(), PeerError> {
+        self.send_oneway(ClientFrame::HandoffReserved {
+            partition,
+            epoch,
+            requester_node,
         })
         .await
     }
@@ -1166,6 +1344,7 @@ impl PeerLink {
         suspended: bool,
         terminating: bool,
         ended: bool,
+        page: Option<nano_falcon_protocol::collection_page::CollectionPageRequest>,
     ) -> Result<PeerResult, PeerError> {
         self.request(|corr| ClientFrame::ListDefinitionInstances {
             corr,
@@ -1173,6 +1352,7 @@ impl PeerLink {
             suspended,
             terminating,
             ended,
+            page,
         })
         .await
     }
@@ -1184,10 +1364,12 @@ impl PeerLink {
     pub async fn list_decision_requirements_evaluations(
         &self,
         decision_requirements_key: u64,
+        page: Option<nano_falcon_protocol::collection_page::CollectionPageRequest>,
     ) -> Result<PeerResult, PeerError> {
         self.request(|corr| ClientFrame::ListDecisionRequirementsEvaluations {
             corr,
             decision_requirements_key,
+            page,
         })
         .await
     }
@@ -1199,20 +1381,47 @@ impl PeerLink {
     pub async fn list_decision_evaluations(
         &self,
         filter: serde_json::Value,
+        page: Option<nano_falcon_protocol::collection_page::CollectionPageRequest>,
     ) -> Result<PeerResult, PeerError> {
-        self.request(|corr| ClientFrame::ListDecisionEvaluations { corr, filter })
+        self.request(|corr| ClientFrame::ListDecisionEvaluations { corr, filter, page })
             .await
     }
 
     /// Asks this peer for the instance facts its owned shards hold for
     /// `query` (#3282), behind its Raft fence. A 200 reply carries the facts
-    /// as a JSON array.
+    /// as a JSON array, or — with a `page` request (#3411) — one
+    /// byte-bounded `FactPage`.
     pub async fn collect_instance_facts(
         &self,
         query: serde_json::Value,
+        page: Option<nano_falcon_protocol::collection_page::CollectionPageRequest>,
     ) -> Result<PeerResult, PeerError> {
-        self.request(|corr| ClientFrame::CollectInstanceFacts { corr, query })
+        self.request(|corr| ClientFrame::CollectInstanceFacts { corr, query, page })
             .await
+    }
+
+    /// Asks this peer for the usage-ledger totals of the partitions it owns
+    /// over the inclusive `[start_time, end_time]` window (#3278). A 200 reply
+    /// carries one page (`{"totals": …, "next": …}`): the first page
+    /// (`assignee_after: None`) the counts, every page a byte-bounded slice of
+    /// the assignees after `assignee_after`, and `next` the cursor of the
+    /// following page (`None` on the last one). Continuations pass the
+    /// `snapshot` id the first page's reply carried.
+    pub async fn query_usage_metrics(
+        &self,
+        start_time: u64,
+        end_time: u64,
+        assignee_after: Option<(String, String)>,
+        snapshot: Option<u64>,
+    ) -> Result<PeerResult, PeerError> {
+        self.request(|corr| ClientFrame::QueryUsageMetrics {
+            corr,
+            start_time,
+            end_time,
+            assignee_after,
+            snapshot,
+        })
+        .await
     }
 
     /// Broadcasts an already-minted deployment's `ProcessDeployed` events to this
@@ -1358,7 +1567,16 @@ impl PeerLink {
         time_to_live: Option<u64>,
         message_id: Option<String>,
         deadline: Option<u64>,
+        synchronous_correlation: bool,
     ) -> Result<PeerResult, PeerError> {
+        // #3454 rolling upgrade: a peer without correlation authorization
+        // would authorize the correlation as a publication. Refuse pre-send
+        // (definitely not applied; the partitions stay owed).
+        if synchronous_correlation
+            && !self.supports(nano_falcon_protocol::cluster_join::FEATURE_MESSAGE_CORRELATION_AUTHZ)
+        {
+            return Err(PeerError::NotSent);
+        }
         self.request(|corr| ClientFrame::PublishMessage {
             corr,
             name,
@@ -1371,6 +1589,7 @@ impl PeerLink {
             time_to_live,
             message_id,
             deadline,
+            synchronous_correlation,
         })
         .await
     }
@@ -1519,6 +1738,29 @@ impl PeerLink {
         .await
     }
 
+    /// Forwards an instance-less create command (a decision evaluation or a
+    /// conditional start evaluation, #3680) to a partition leader; the reply
+    /// carries the journaled events. `deadline` bounds the whole exchange: the
+    /// caller derives it from the command (a conditional start also waits for
+    /// its subscription routing on the leader). `forward_id` / `recover_only`
+    /// drive the leader's dedupe (#3692).
+    pub async fn forward_instance_less_create(
+        &self,
+        command: nanobpmn_engine_core::Command,
+        forward_id: Option<String>,
+        recover_only: bool,
+        deadline: Duration,
+    ) -> Result<PeerResult, PeerError> {
+        self.request_within(deadline, |corr| ClientFrame::ForwardInstanceLessCreate {
+            corr,
+            command,
+            max_reply_bytes: Some(own_reply_limit()),
+            forward_id,
+            recover_only,
+        })
+        .await
+    }
+
     /// Forwards a `resumeProcessInstance` to the peer that owns the instance.
     pub async fn resume_instance(
         &self,
@@ -1631,6 +1873,38 @@ impl PeerLink {
                 deadline_ms,
             }
         })
+        .await
+    }
+
+    /// Follower read index (#3529): asks this peer, the leader of Raft
+    /// `partition`, for a leader-confirmed read index within `deadline`. The
+    /// request is bounded by `deadline` plus the fast write-forward margin.
+    /// Answered 200 with `{"readIndex": n}`, or 503 when the peer does not
+    /// lead with a live majority.
+    ///
+    /// Sent on the dedicated RAFT lane, never the app lane: the probe is
+    /// issued while serving a forwarded request (a `deleteHistory` cleanup
+    /// enumerating history), and the leader may be the very node whose app
+    /// socket reader is awaiting that forwarded request inline. On the app
+    /// lane the probe would queue behind its own caller and time out; the
+    /// Raft lane's reader spawns every request, so it is always served.
+    pub async fn raft_read_index(
+        &self,
+        partition: u64,
+        deadline: Duration,
+    ) -> Result<PeerResult, PeerError> {
+        let deadline_ms = u64::try_from(deadline.as_millis()).unwrap_or(u64::MAX);
+        self.request_on(
+            &self.out_raft,
+            &self.pending_raft,
+            &self.raft_connected,
+            await_pending_opens_budget(deadline),
+            |corr| ClientFrame::RaftReadIndex {
+                corr,
+                partition,
+                deadline_ms,
+            },
+        )
         .await
     }
 
@@ -1751,12 +2025,53 @@ impl PeerLink {
         partition: u64,
         command: nanobpmn_engine_core::Command,
     ) -> Result<PeerResult, PeerError> {
-        self.request_within(fast_forward_timeout(), |corr| {
-            ClientFrame::ApplyClusterVariable {
+        self.apply_cluster_variable_within(partition, command, fast_forward_timeout())
+            .await
+    }
+
+    /// [`Self::apply_cluster_variable`] under an explicit `deadline`, for a
+    /// forward whose reply waits on more than one commit (an authoritative
+    /// configuration write also drains its cross-partition distribution
+    /// before answering, #3606).
+    pub async fn apply_cluster_variable_within(
+        &self,
+        partition: u64,
+        command: nanobpmn_engine_core::Command,
+        deadline: Duration,
+    ) -> Result<PeerResult, PeerError> {
+        self.request_within(deadline, |corr| ClientFrame::ApplyClusterVariable {
+            corr,
+            partition,
+            command,
+        })
+        .await
+    }
+
+    /// Sets (`Some`) and/or reads the replicated exporting phase (#3276) of
+    /// global `partition`, which the peer leads.
+    pub async fn exporting_phase(
+        &self,
+        partition: u64,
+        phase: Option<nanobpmn_engine_core::ExportingPhase>,
+        revision: u64,
+    ) -> Result<PeerResult, PeerError> {
+        self.request_within(exporting_phase_timeout(phase), |corr| {
+            ClientFrame::ExportingPhase {
                 corr,
                 partition,
-                command,
+                phase,
+                revision,
             }
+        })
+        .await
+    }
+
+    /// Reads the peer's own APPLIED exporting phase (#3740) of global
+    /// `partition`, which it hosts as a leader or a follower (no leader read
+    /// barrier).
+    pub async fn exporting_replica_phase(&self, partition: u64) -> Result<PeerResult, PeerError> {
+        self.request_within(exporting_phase_timeout(None), |corr| {
+            ClientFrame::ExportingReplicaPhase { corr, partition }
         })
         .await
     }
@@ -1858,6 +2173,7 @@ impl PeerLink {
             request_timeout,
             origin_protocol: Some(origin_protocol.to_string()),
             operation_reference,
+            max_reply_bytes: Some(own_reply_limit()),
         })
         .await
     }
@@ -1895,18 +2211,72 @@ impl PeerLink {
             request_timeout,
             origin_protocol: Some(origin_protocol.to_string()),
             operation_reference,
+            max_reply_bytes: Some(own_reply_limit()),
         })
         .await
     }
 }
 
-/// Resolves a `CommandResult`/`InstanceCompleted` to its waiting request; other
-/// frames (job pushes, credits, heartbeats) are not used by the unary uplink.
-async fn route_server_frame(frame: ServerFrame, pending: &Pending) {
+/// This node's peer-link receive limit, advertised on a forwarded create so
+/// the owner slices the committed reply to fit it (#3690 review).
+fn own_reply_limit() -> u64 {
+    u64::try_from(crate::raft_net::max_cluster_ws_message_bytes()).unwrap_or(u64::MAX)
+}
+
+/// A link's reassembly of sliced committed replies (#3690), bounded per reply
+/// by the largest atomic frame a node commits.
+fn reply_reassembly() -> nano_falcon_protocol::reply_transfer::ReplyReassembly {
+    nano_falcon_protocol::reply_transfer::ReplyReassembly::new(
+        usize::try_from(nanobpmn_engine_core::MAX_ATOMIC_FRAME_BYTES)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(2),
+    )
+}
+
+/// Resolves a `CommandResult`/`InstanceCompleted` (or the last slice of a
+/// sliced `CommandResult`, #3690) to its waiting request; other frames (job
+/// pushes, credits, heartbeats) are not used by the unary uplink.
+async fn route_server_frame(
+    frame: ServerFrame,
+    pending: &Pending,
+    slices: &mut nano_falcon_protocol::reply_transfer::ReplyReassembly,
+) {
+    // Forget sliced replies whose request is gone (timed out, cancelled) on
+    // EVERY frame the link reads (heartbeats included), not only on further
+    // slices, so an abandoned transfer never outlives its waiter.
+    if slices.pending() > 0 {
+        let map = pending.lock().await;
+        slices.retain(|c| map.contains_key(&c));
+    }
     match frame {
         ServerFrame::CommandResult { corr, status, body } => {
             if let Some(tx) = pending.lock().await.remove(&corr) {
                 let _ = tx.send(PeerResult { status, body });
+            }
+        }
+        ServerFrame::CommandResultSlice {
+            corr,
+            seq,
+            bytes,
+            last,
+        } => {
+            let mut map = pending.lock().await;
+            if !map.contains_key(&corr) {
+                return;
+            }
+            let result = match slices.accept(corr, seq, &bytes, last) {
+                Ok(None) => return,
+                Ok(Some((status, body))) => PeerResult { status, body },
+                // The peer committed but its reply is lost: the outcome is
+                // unknown, exactly like a link that closed mid-request, so a
+                // non-idempotent caller must not blindly retry it.
+                Err(e) => {
+                    tracing::warn!(error = %e, "dropping a sliced peer reply");
+                    link_closed_result()
+                }
+            };
+            if let Some(tx) = map.remove(&corr) {
+                let _ = tx.send(result);
             }
         }
         // Async await-completion: surfaces as a 200 with the completion payload.
@@ -2052,6 +2422,23 @@ impl PeerSet {
             .is_some_and(|link| link.supports(feature))
     }
 
+    /// The per-member capability verdict every envelope gate consults
+    /// ([`RaftTransport::peer_supports`](crate::raft_net::RaftTransport::peer_supports)).
+    /// Observers (ADR 0072, #3620) always answer `true`, exactly as
+    /// [`all_peers_support`](Self::all_peers_support) skips them: an
+    /// unreachable or unlinked observer must neither block gateway writes nor
+    /// make the batcher strip envelope fields (caller attribution, deadlines,
+    /// …) the gateway already admitted. Their compatibility is enforced
+    /// outbound instead: every AppendEntries records its required features
+    /// before the link is chosen, so an observer that lacks one is refused,
+    /// never streamed an entry it cannot decode.
+    pub async fn member_gate_supports(&self, peer: u32, feature: &str) -> bool {
+        if self.topology.is_observer(peer) {
+            return true;
+        }
+        self.peer_advertises(peer, feature).await
+    }
+
     /// Whether some peer's CURRENT cached link is known NOT to advertise
     /// `feature` (#3209). Never dials: a peer without a link is unknown and
     /// does not count, unlike [`all_peers_support`](Self::all_peers_support),
@@ -2093,9 +2480,16 @@ impl PeerSet {
     /// Conservative by construction — it checks the whole static topology (a
     /// superset of every partition's voters and learners), and an unreachable
     /// peer counts as unsupported. Trivially `true` on a single node.
+    ///
+    /// Observers (ADR 0072, #3620) are excluded: an unreachable observer must
+    /// never block gateway writes. Their compatibility is enforced on rejoin
+    /// instead: once the leader replicates a feature-bearing entry it records
+    /// the requirement ([`require_feature`](Self::require_feature)), and every
+    /// later dial to an observer that does not advertise it is refused, so it
+    /// is never streamed an entry it cannot decode.
     pub async fn all_peers_support(&self, feature: &str) -> bool {
         for node_id in 0..self.topology.num_nodes() {
-            if node_id == self.topology.node_id {
+            if node_id == self.topology.node_id || self.topology.is_observer(node_id) {
                 continue;
             }
             match self.link(node_id).await {
@@ -2122,7 +2516,10 @@ impl PeerSet {
             app_connected: Arc::new(AtomicBool::new(true)),
             raft_connected: Arc::new(AtomicBool::new(true)),
             app_tasks: Arc::new(std::sync::Mutex::new(Vec::new())),
-            remote_features: Arc::new(features.iter().map(|f| f.to_string()).collect()),
+            // Through the handshake parser, so implied tokens (#3597) apply.
+            remote_features: Arc::new(nano_falcon_protocol::cluster_join::parse_features(Some(
+                &features.join(","),
+            ))),
         };
         self.links.lock().await.insert(node_id, link);
     }
@@ -2181,9 +2578,54 @@ impl PeerSet {
     /// share the single in-flight dial (serialized by the map lock).
     pub async fn link(&self, node_id: u32) -> Result<PeerLink, PeerError> {
         let link_start = std::time::Instant::now();
-        let result = self.link_inner(node_id).await;
+        let result = self.link_inner(node_id, true).await;
         crate::metrics::record_peer_link(link_start.elapsed());
         result
+    }
+
+    /// Like [`link`](Self::link), but never short-circuits on the circuit
+    /// breaker: with no cached live link it always dials (#3590). For a
+    /// liveness probe that must not read a cooldown as "peer down" — a manual
+    /// observer promotion must contact every voter, because an open breaker
+    /// (opened by an earlier refusal) says nothing about the voter now.
+    ///
+    /// It also never answers from the link cache: a cached link's connected
+    /// flags can stay set after a voter host loses power without a FIN/RST, so
+    /// a cached link proves nothing about the voter now. Every call performs a
+    /// fresh, bounded dial + handshake; the probe link is torn down afterwards
+    /// and never published, so it cannot displace the cached link.
+    pub async fn link_fresh_probe(&self, node_id: u32) -> Result<PeerLink, PeerError> {
+        if self.unreachable.lock().await.contains(&node_id) {
+            return Err(PeerError::Connect(format!(
+                "node {node_id} marked unreachable (fault injection)"
+            )));
+        }
+        let addr = self
+            .topology
+            .peer_addr(node_id)
+            .ok_or_else(|| PeerError::Local(format!("no address for node {node_id}")))?;
+        let required = self
+            .required_features
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let dial = PeerLink::connect_member(
+            addr,
+            Some(self.topology.num_partitions),
+            Some(&crate::cluster::observers_header(&self.topology.observers)),
+            &required,
+        )
+        .await;
+        crate::metrics::record_peer_connect_attempt(node_id, dial.is_ok());
+        let link = dial?;
+        let answered_ok = self.meets_requirements(&link);
+        link.retire_app_lane().await;
+        if !answered_ok {
+            return Err(PeerError::Refused(format!(
+                "node {node_id} does not advertise a required cluster feature"
+            )));
+        }
+        Ok(link)
     }
 
     /// Returns a link whose RAFT lane is live, for replication RPCs. Prefers the
@@ -2220,7 +2662,7 @@ impl PeerSet {
         self.link(node_id).await
     }
 
-    async fn link_inner(&self, node_id: u32) -> Result<PeerLink, PeerError> {
+    async fn link_inner(&self, node_id: u32, honour_breaker: bool) -> Result<PeerLink, PeerError> {
         if self.unreachable.lock().await.contains(&node_id) {
             return Err(PeerError::Connect(format!(
                 "node {node_id} marked unreachable (fault injection)"
@@ -2252,7 +2694,7 @@ impl PeerSet {
         // queues on the lock; the first to acquire it dials and — on failure —
         // marks the peer down, so every subsequent caller in the burst re-checks
         // here, finds the breaker open, and fast-fails instead of redialing.
-        if !self.breaker_admit_dial(node_id).await {
+        if honour_breaker && !self.breaker_admit_dial(node_id).await {
             return Err(PeerError::Connect(format!(
                 "node {node_id} circuit-open (unreachable, cooling down)"
             )));
@@ -2260,7 +2702,7 @@ impl PeerSet {
         let addr = self
             .topology
             .peer_addr(node_id)
-            .ok_or_else(|| PeerError::Connect(format!("no address for node {node_id}")))?;
+            .ok_or_else(|| PeerError::Local(format!("no address for node {node_id}")))?;
         // Onset-diagnosis instrument: count every dial to a peer, split by outcome.
         // A survivor's redial rate to a *dead* peer is the "wasted send work" signal.
         let required = self
@@ -2268,8 +2710,13 @@ impl PeerSet {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let dial =
-            PeerLink::connect_requiring(addr, Some(self.topology.num_partitions), &required).await;
+        let dial = PeerLink::connect_member(
+            addr,
+            Some(self.topology.num_partitions),
+            Some(&crate::cluster::observers_header(&self.topology.observers)),
+            &required,
+        )
+        .await;
         crate::metrics::record_peer_connect_attempt(node_id, dial.is_ok());
         match dial {
             Ok(link) => {
@@ -2284,7 +2731,7 @@ impl PeerSet {
                     if !self.meets_requirements(&link) {
                         drop(links);
                         link.retire_app_lane().await;
-                        return Err(PeerError::Connect(format!(
+                        return Err(PeerError::Refused(format!(
                             "node {node_id} does not advertise a required cluster feature"
                         )));
                     }
@@ -2405,7 +2852,7 @@ fn cluster_tls_connector(ws_url: &str) -> Result<tokio_tungstenite::Connector, P
     {
         return select_connector(ws_url, None);
     }
-    let tls = cluster_tls_client().map_err(PeerError::Connect)?;
+    let tls = cluster_tls_client().map_err(PeerError::Local)?;
     select_connector(ws_url, tls)
 }
 
@@ -2421,9 +2868,9 @@ fn select_connector(
             let paths = nano_server_net::cluster_tls::ClusterTlsPaths::default();
             nano_server_net::cluster_tls::client_config(&paths)
                 .map(tokio_tungstenite::Connector::Rustls)
-                .map_err(|e| PeerError::Connect(e.to_string()))
+                .map_err(|e| PeerError::Local(e.to_string()))
         }
-        (false, Some(_)) => Err(PeerError::Connect(
+        (false, Some(_)) => Err(PeerError::Local(
             nano_server_net::cluster_tls::refuse_plaintext_peer(false, true)
                 .err()
                 .unwrap_or_default(),
@@ -2496,7 +2943,7 @@ pub async fn connect_cluster_ws(
 /// than dialled on its public port.
 fn ws_url(base_url: &str, tls: bool) -> Result<String, PeerError> {
     let internal = nano_server_net::cluster_addr::internal_base_url(base_url).ok_or_else(|| {
-        PeerError::Connect(format!(
+        PeerError::Local(format!(
             "peer {}: cannot derive its internal cluster port (#2674)",
             nano_server_runtime::secret_env::redact_value(base_url)
         ))
@@ -2566,6 +3013,48 @@ pub fn await_pending_opens_budget(deadline: Duration) -> Duration {
 /// of pinning the caller for the 30s general [`request_timeout`]. The only forward
 /// that keeps the long timeout is an `await_completion` create, which legitimately
 /// blocks until the instance finishes.
+/// How long the leader of a partition waits for its exporter to acknowledge
+/// a hard pause (#3448) before failing the request retryably.
+pub const EXPORTER_PAUSE_ACK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The deadline of a forwarded `ExportingPhase` frame (#3448 review): a hard
+/// pause waits on the leader for the exporter's acknowledgement, so its
+/// forward covers that wait on top of the usual forward budget.
+pub fn exporting_phase_timeout(phase: Option<nanobpmn_engine_core::ExportingPhase>) -> Duration {
+    exporting_phase_timeout_with(phase, fast_forward_timeout())
+}
+
+fn exporting_phase_timeout_with(
+    phase: Option<nanobpmn_engine_core::ExportingPhase>,
+    base: Duration,
+) -> Duration {
+    if phase == Some(nanobpmn_engine_core::ExportingPhase::Paused) {
+        base.saturating_add(EXPORTER_PAUSE_ACK_TIMEOUT)
+    } else {
+        base
+    }
+}
+
+#[cfg(test)]
+mod exporting_phase_timeout_tests {
+    use super::*;
+
+    #[test]
+    fn hard_pause_forward_outlasts_the_ack_wait() {
+        let base = Duration::from_millis(2500);
+        let paused =
+            exporting_phase_timeout_with(Some(nanobpmn_engine_core::ExportingPhase::Paused), base);
+        assert!(paused > EXPORTER_PAUSE_ACK_TIMEOUT);
+        for other in [
+            None,
+            Some(nanobpmn_engine_core::ExportingPhase::Exporting),
+            Some(nanobpmn_engine_core::ExportingPhase::SoftPaused),
+        ] {
+            assert_eq!(exporting_phase_timeout_with(other, base), base);
+        }
+    }
+}
+
 pub fn fast_forward_timeout() -> Duration {
     parse_forward_timeout(
         std::env::var("NANOBPMN_WRITE_FORWARD_TIMEOUT_MS")
@@ -2664,6 +3153,70 @@ mod tests {
     }
 
     use super::*;
+
+    /// #3690: a committed reply larger than the peer message cap arrives as
+    /// in-order slices and resolves its waiter with exactly the reply; a
+    /// broken transfer fails the waiter as an unknown outcome (never hangs it
+    /// until the timeout, never reports a fabricated result).
+    #[tokio::test]
+    async fn sliced_reply_resolves_its_waiter_exactly() {
+        let body = serde_json::json!({"output": "é\"x".repeat(5000)});
+        let frames =
+            nano_falcon_protocol::reply_transfer::slice_reply(11, 200, Some(body.clone()), 4096)
+                .unwrap();
+        assert!(frames.len() > 1, "the reply must actually be sliced");
+        let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+        let (tx, rx) = oneshot::channel();
+        pending.lock().await.insert(11, tx);
+        let mut slices = reply_reassembly();
+        for f in frames {
+            route_server_frame(f, &pending, &mut slices).await;
+        }
+        let got = rx.await.unwrap();
+        assert_eq!((got.status, got.body), (200, Some(body)));
+        assert_eq!(slices.pending(), 0);
+
+        // A gap in the transfer: the waiter fails as link-closed (unknown).
+        let (tx, rx) = oneshot::channel();
+        pending.lock().await.insert(12, tx);
+        for (seq, last) in [(0, false), (2, true)] {
+            let f = ServerFrame::CommandResultSlice {
+                corr: 12,
+                seq,
+                bytes: "{".into(),
+                last,
+            };
+            route_server_frame(f, &pending, &mut slices).await;
+        }
+        assert!(is_link_closed_result(&rx.await.unwrap()));
+
+        // A slice for a request that is gone is not retained.
+        let f = ServerFrame::CommandResultSlice {
+            corr: 13,
+            seq: 0,
+            bytes: "{".into(),
+            last: false,
+        };
+        route_server_frame(f, &pending, &mut slices).await;
+        assert_eq!(slices.pending(), 0);
+
+        // A transfer abandoned mid-way (its waiter timed out) is released by
+        // the next frame of any kind, e.g. a heartbeat.
+        let (tx, rx) = oneshot::channel();
+        pending.lock().await.insert(14, tx);
+        let f = ServerFrame::CommandResultSlice {
+            corr: 14,
+            seq: 0,
+            bytes: "{".into(),
+            last: false,
+        };
+        route_server_frame(f, &pending, &mut slices).await;
+        assert_eq!(slices.pending(), 1);
+        pending.lock().await.remove(&14);
+        drop(rx);
+        route_server_frame(ServerFrame::Heartbeat, &pending, &mut slices).await;
+        assert_eq!(slices.pending(), 0);
+    }
 
     /// #1931: every `PeerError` variant is classified as a class — transport
     /// failures are retryable and surface as 503, never 500/502 (which SDKs
@@ -2870,14 +3423,14 @@ mod tests {
             nano_server_net::cluster_tls::client_config(&cluster_tls_paths("client")).unwrap();
         assert!(matches!(
             select_connector("ws://10.0.0.2:8080/cluster", Some(tls.clone())),
-            Err(PeerError::Connect(_))
+            Err(PeerError::Local(_))
         ));
         // The refusal never echoes the URL, which may carry credentials.
         match select_connector(
             "ws://user:pw@10.0.0.2:8080/cluster?token=s3cret",
             Some(tls.clone()),
         ) {
-            Err(PeerError::Connect(msg)) => {
+            Err(PeerError::Local(msg)) => {
                 assert!(
                     !msg.contains("pw") && !msg.contains("s3cret") && !msg.contains("10.0.0.2"),
                     "{msg}"
@@ -2989,6 +3542,38 @@ mod tests {
         assert!(err.contains("host:65000"), "{err}");
     }
 
+    /// #3590 review: every local setup failure (never dialled) is
+    /// [`PeerError::Local`], which neither proves the peer answered nor that
+    /// it is unreachable, so a fail-closed liveness probe refuses on it.
+    #[test]
+    fn local_setup_failures_never_prove_a_peer_unreachable() {
+        let underivable = ws_url("http://host:65000", false).unwrap_err();
+        assert!(matches!(underivable, PeerError::Local(_)), "{underivable}");
+        let tls =
+            nano_server_net::cluster_tls::client_config(&cluster_tls_paths("client")).unwrap();
+        let plaintext = select_connector("ws://10.0.0.2:8080/cluster", Some(tls))
+            .err()
+            .expect("plaintext refused");
+        assert!(matches!(plaintext, PeerError::Local(_)), "{plaintext}");
+        for e in [
+            underivable,
+            plaintext,
+            PeerError::Local("bad header".into()),
+        ] {
+            assert!(!e.proves_unreachable(), "{e}");
+            assert!(!e.peer_answered(), "{e}");
+        }
+        assert!(!PeerError::Refused("x".into()).proves_unreachable());
+        for e in [
+            PeerError::Connect("x".into()),
+            PeerError::Closed,
+            PeerError::Timeout,
+            PeerError::NotSent,
+        ] {
+            assert!(e.proves_unreachable(), "{e}");
+        }
+    }
+
     #[test]
     fn ws_url_maps_scheme_and_appends_path() {
         let url = |u: &str| ws_url(u, false).unwrap();
@@ -3030,6 +3615,32 @@ mod tests {
         }
     }
 
+    /// #3590 review: an app handshake that succeeded followed by a failed
+    /// Raft-lane dial (or a failed plaintext fallback after an answered TLS
+    /// attempt) must keep the proof that the peer answered.
+    #[test]
+    fn answered_evidence_survives_a_later_dial_failure() {
+        let raft_failed = PeerLink::after_app_handshake(PeerError::Connect("refused".into()));
+        assert!(raft_failed.peer_answered(), "{raft_failed}");
+        let refused = PeerLink::after_app_handshake(PeerError::Refused("x".into()));
+        assert!(refused.peer_answered());
+        let kept = PeerLink::keep_answered(
+            PeerError::Refused("tls answered".into()),
+            Err(PeerError::Connect("plaintext dead".into())),
+        );
+        assert!(matches!(kept, Err(ref e) if e.peer_answered()));
+        let dead = PeerLink::keep_answered(
+            PeerError::Connect("tls dead".into()),
+            Err(PeerError::Connect("plaintext dead".into())),
+        );
+        assert!(matches!(dead, Err(ref e) if !e.peer_answered()));
+        let answered_later = PeerLink::keep_answered(
+            PeerError::Connect("tls dead".into()),
+            Err(PeerError::Refused("plaintext answered".into())),
+        );
+        assert!(matches!(answered_later, Err(ref e) if e.peer_answered()));
+    }
+
     /// A forwarded request to an unreachable peer fails cleanly (connect error),
     /// never hangs.
     #[tokio::test]
@@ -3037,6 +3648,78 @@ mod tests {
         // Port 1 is privileged/unused — connect must fail, not hang.
         let err = PeerLink::connect("http://127.0.0.1:1").await;
         assert!(matches!(err, Err(PeerError::Connect(_))));
+    }
+
+    /// #3590 review: a peer that ANSWERS the handshake with an HTTP rejection
+    /// is alive ([`PeerError::Refused`], `peer_answered`), unlike a peer
+    /// that cannot be reached at all, so a fail-closed liveness probe never
+    /// mistakes a refusing voter for a lost one.
+    #[tokio::test]
+    async fn an_http_refusal_is_an_answer_and_a_dead_port_is_not() {
+        let resp = tokio_tungstenite::tungstenite::http::Response::builder()
+            .status(409)
+            .body(Some(b"version boundary".to_vec()))
+            .expect("response");
+        let refused = connect_error(tokio_tungstenite::tungstenite::Error::Http(Box::new(resp)));
+        let tls_io = connect_error(tokio_tungstenite::tungstenite::Error::Io(
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                nano_server_net::cluster_tls::rustls::Error::InvalidCertificate(
+                    nano_server_net::cluster_tls::rustls::CertificateError::UnknownIssuer,
+                ),
+            ),
+        ));
+        assert!(
+            tls_io.peer_answered(),
+            "a TLS cert rejection proves the voter answered: {tls_io:?}"
+        );
+        let plain_io = connect_error(tokio_tungstenite::tungstenite::Error::Io(
+            std::io::ErrorKind::ConnectionRefused.into(),
+        ));
+        assert!(
+            !plain_io.peer_answered(),
+            "a TCP refusal is unreachability: {plain_io:?}"
+        );
+        assert!(matches!(&refused, PeerError::Refused(m) if m.contains("version boundary")));
+        assert!(refused.peer_answered());
+        let dead = PeerLink::connect("http://127.0.0.1:1")
+            .await
+            .err()
+            .expect("port 1 refuses");
+        assert!(!dead.peer_answered(), "{dead}");
+        for e in [PeerError::Closed, PeerError::Timeout, PeerError::NotSent] {
+            assert!(!e.peer_answered());
+        }
+    }
+
+    /// #3529 review: the follower read-index probe rides the RAFT lane, so
+    /// it is served even while the leader's app socket reader is awaiting
+    /// the forwarded `deleteHistory` that issued it (a self-deadlock on the
+    /// app lane). It must work with the app lane down and never touch it.
+    #[tokio::test]
+    async fn raft_read_index_rides_the_raft_lane() {
+        let (out_app, mut rx_app) = mpsc::channel::<Message>(4);
+        let (out_raft, mut rx_raft) = mpsc::channel::<Message>(4);
+        let mut link = stalled_link();
+        link.out_app = out_app;
+        link.out_raft = out_raft;
+        link.app_connected.store(false, Ordering::Relaxed);
+
+        let probe =
+            tokio::spawn(async move { link.raft_read_index(3, Duration::from_millis(20)).await });
+        let queued = tokio::time::timeout(Duration::from_secs(5), rx_raft.recv())
+            .await
+            .expect("the probe must be queued on the raft lane promptly");
+        probe.abort();
+        let Some(Message::Text(txt)) = queued else {
+            panic!("the probe must be a text frame on the raft lane");
+        };
+        let frame: ClientFrame = serde_json::from_str(&txt).expect("decodes");
+        assert!(matches!(
+            frame,
+            ClientFrame::RaftReadIndex { partition: 3, .. }
+        ));
+        assert!(rx_app.try_recv().is_err(), "the app lane is never used");
     }
 
     fn stalled_link() -> PeerLink {
@@ -3304,6 +3987,117 @@ mod tests {
         assert!(link.supports(F));
     }
 
+    /// #3620 item 1: an unreachable OBSERVER never blocks the per-request
+    /// capability admission (`all_peers_support`), while an unreachable voter
+    /// still does. Red before the fix: node 2 (the observer) was dialed and
+    /// counted as unsupported.
+    #[tokio::test]
+    async fn unreachable_observer_does_not_block_capability_admission() {
+        const F: &str = "some-feature";
+        let topology = |observers: Vec<u32>| crate::cluster::Topology {
+            node_id: 0,
+            peers: vec![
+                "http://self-unused".to_string(),
+                "http://127.0.0.1:1".to_string(),
+                "http://127.0.0.1:1".to_string(),
+            ],
+            num_partitions: 4,
+            replication_factor: 2,
+            observers,
+        };
+        // Voter 1 supports F; observer 2 is unreachable (dead port).
+        let peers = PeerSet::new(topology(vec![2]));
+        peers.seed_link_with_features(1, &[F]).await;
+        peers.fail_node(2).await;
+        assert!(
+            peers.all_peers_support(F).await,
+            "an unreachable observer must not gate gateway writes"
+        );
+        // The same node as a VOTER still gates.
+        let peers = PeerSet::new(topology(Vec::new()));
+        peers.seed_link_with_features(1, &[F]).await;
+        peers.fail_node(2).await;
+        assert!(!peers.all_peers_support(F).await);
+        // Compatibility is enforced on the observer's rejoin instead: once
+        // required, a cached observer link lacking F is never handed out.
+        let peers = PeerSet::new(topology(vec![2]));
+        peers.seed_link_with_features(1, &[F]).await;
+        peers.seed_link_with_features(2, &[]).await;
+        peers.require_feature(F).await;
+        assert!(peers.link(2).await.is_err());
+    }
+
+    /// #3620 review: the per-member envelope gate (the batcher's
+    /// `peer_supports`, which decides whether caller attribution, deadlines,
+    /// … stay in an entry) must treat observers exactly as the gateway's
+    /// admission (`all_peers_support`) does. Red before the fix: an unlinked
+    /// observer answered `false` there, so a write the gateway admitted was
+    /// stripped of its caller — and the engine then skipped the permission
+    /// check as internal work.
+    #[tokio::test]
+    async fn envelope_gate_agrees_with_admission_on_observers() {
+        const F: &str = "some-feature";
+        let topology = |observers: Vec<u32>| crate::cluster::Topology {
+            node_id: 0,
+            peers: vec![
+                "http://self-unused".to_string(),
+                "http://127.0.0.1:1".to_string(),
+                "http://127.0.0.1:1".to_string(),
+            ],
+            num_partitions: 4,
+            replication_factor: 2,
+            observers,
+        };
+        // Observer 2: unlinked, or linked without F — never gates.
+        for linked in [false, true] {
+            let peers = PeerSet::new(topology(vec![2]));
+            peers.seed_link_with_features(1, &[F]).await;
+            if linked {
+                peers.seed_link_with_features(2, &[]).await;
+            }
+            assert!(peers.all_peers_support(F).await);
+            for id in [1, 2] {
+                assert!(
+                    peers.member_gate_supports(id, F).await,
+                    "member {id} (observer linked={linked}) must not gate envelopes"
+                );
+            }
+        }
+        // The same node as a VOTER without a link still gates.
+        let peers = PeerSet::new(topology(Vec::new()));
+        peers.seed_link_with_features(1, &[F]).await;
+        assert!(!peers.member_gate_supports(2, F).await);
+        assert!(peers.member_gate_supports(1, F).await);
+    }
+
+    /// #3620 item 3: the best-effort digest sends never await writer-queue
+    /// capacity, so a stalled observer app lane (full queue, nobody draining)
+    /// cannot stall the voters' clock loop.
+    #[tokio::test]
+    async fn digest_send_to_a_stalled_app_lane_does_not_block() {
+        let (out_app, _rx_kept_undrained) = mpsc::channel::<Message>(1);
+        let mut link = fake_link(&[]);
+        link.out_app = out_app;
+        // Fill the queue: the first frame fits, the lane is now stalled.
+        assert!(
+            link.send_lease_digest(0, vec![(1, 2)], Vec::new(), 0)
+                .await
+                .is_ok()
+        );
+        let sends = async {
+            let a = link.send_lease_digest(0, vec![(1, 2)], Vec::new(), 0).await;
+            let b = link.send_retirement_digest(0, vec![1]).await;
+            let c = link.send_retirement_watermark(0, 1).await;
+            (a, b, c)
+        };
+        let (a, b, c) = tokio::time::timeout(std::time::Duration::from_secs(5), sends)
+            .await
+            .expect("digest sends to a stalled lane must not block");
+        assert!(matches!(a, Err(PeerError::Closed)));
+        assert!(matches!(b, Err(PeerError::Closed)));
+        assert!(matches!(c, Err(PeerError::Closed)));
+    }
+
     /// Two-node topology whose peer node 1 points at a dead port, for exercising
     /// the reachability circuit-breaker without a live peer.
     fn peers_with_dead_peer() -> PeerSet {
@@ -3316,6 +4110,7 @@ mod tests {
             ],
             num_partitions: 4,
             replication_factor: 1,
+            observers: Vec::new(),
         })
     }
 
@@ -3344,6 +4139,47 @@ mod tests {
             second_msg.contains("circuit-open"),
             "second call within cooldown must short-circuit, got: {second_msg}"
         );
+    }
+
+    /// #3590: a promotion liveness probe never reads the breaker's cooldown as
+    /// a verdict. With the circuit open, `link` short-circuits but
+    /// `link_fresh_probe` dials again on every consecutive call.
+    #[tokio::test]
+    async fn fresh_probe_dials_through_an_open_breaker() {
+        let peers = peers_with_dead_peer();
+        assert!(peers.link(1).await.is_err(), "arm the breaker");
+        for _ in 0..3 {
+            let msg = match peers.link_fresh_probe(1).await {
+                Ok(_) => panic!("dead peer: probe must fail"),
+                Err(e) => e.to_string(),
+            };
+            assert!(
+                !msg.contains("circuit-open"),
+                "a fresh probe must really dial, got: {msg}"
+            );
+        }
+        let gated = match peers.link(1).await {
+            Ok(_) => panic!("dead peer: link must fail"),
+            Err(e) => e.to_string(),
+        };
+        assert!(gated.contains("circuit-open"), "breaker still gates link");
+    }
+
+    /// #3590: a promotion liveness probe never answers from the link cache. A
+    /// cached link whose flags still read connected (a voter host that lost
+    /// power without a FIN/RST) must not count as a current answer: the probe
+    /// dials the now-unreachable voter and fails, and leaves the cache alone.
+    #[tokio::test]
+    async fn fresh_probe_ignores_a_cached_stalled_link() {
+        let peers = peers_with_dead_peer();
+        let stalled = stalled_link();
+        peers.links.lock().await.insert(1, stalled.clone());
+        match peers.link_fresh_probe(1).await {
+            Ok(_) => panic!("unreachable voter: the cached link must not answer the probe"),
+            Err(e) => assert!(e.proves_unreachable(), "{e}"),
+        }
+        let kept = peers.cached_live_link(1).await.expect("cache untouched");
+        assert!(kept.same_connection(&stalled));
     }
 
     /// After the cooldown elapses, exactly one probe dial is admitted again (so a

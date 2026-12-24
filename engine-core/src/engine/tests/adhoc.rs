@@ -7631,7 +7631,7 @@ fn script_tool_deploy_requires_the_script_tools_mark() {
         assert!(engine.adhoc_script_tools_required(), "the latch is set");
         assert_eq!(
             engine.state().snapshot_format_version(),
-            crate::SNAPSHOT_FORMAT_VERSION
+            crate::PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION
         );
     }
     let plain_cmd = Command::DeployProcess(plain);
@@ -7640,7 +7640,10 @@ fn script_tool_deploy_requires_the_script_tools_mark() {
     engine.set_adhoc_script_tools(false);
     engine.apply_command(plain_cmd).unwrap();
     assert!(!engine.adhoc_script_tools_required());
-    assert!(engine.state().snapshot_format_version() < crate::SNAPSHOT_FORMAT_VERSION);
+    assert!(
+        engine.state().snapshot_format_version()
+            < crate::PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION
+    );
 }
 
 /// Review of #2911: a seeded chain `head -> JobB`. `head` captures its result
@@ -7867,7 +7870,7 @@ fn adhoc_seeded_service_only_activation_latches_the_fence() {
     engine.apply_command(Command::DeployProcess(def)).unwrap();
     create_instance_key(&mut engine, "p");
     let before = engine.state().snapshot_format_version();
-    assert!(before < crate::SNAPSHOT_FORMAT_VERSION);
+    assert!(before < crate::PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION);
     assert!(!engine.adhoc_script_tools_required());
     let agent = engine
         .activate_jobs("agent", "W", 10, 1_000, 0)
@@ -7900,7 +7903,7 @@ fn adhoc_seeded_service_only_activation_latches_the_fence() {
     assert!(engine.adhoc_script_tools_required(), "seeded state latches");
     assert_eq!(
         engine.state().snapshot_format_version(),
-        crate::SNAPSHOT_FORMAT_VERSION
+        crate::PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION
     );
     // An empty seed (unmarked engine, legacy record) does not latch.
     let empty = Event::AdHocToolActivated {
@@ -9071,6 +9074,66 @@ fn adhoc_parked_boundary_handler_sees_the_deferred_chained_hosts_updated_seed() 
     parked_boundary_handler_sees_updated_seed(true, true);
 }
 
+/// #2981: a seeded chain `Head (callActivity, no outputs) -> Next (job)` with
+/// `r = ""` seeded. The child returns `r = 24`. `propagate` sets the call
+/// activity's `propagateAllChildVariables`; returns the `r` the follow-up sees.
+fn seeded_call_activity_chain_follow_up_r(propagate: bool) -> Option<Value> {
+    let mut engine = Engine::new();
+    let head = format!(
+        r#"<bpmn:callActivity id="Head"><bpmn:extensionElements>
+             <zeebe:calledElement processId="child" propagateAllChildVariables="{propagate}" />
+           </bpmn:extensionElements></bpmn:callActivity>
+           <bpmn:serviceTask id="Next"><bpmn:extensionElements>
+             <zeebe:taskDefinition type="next" /></bpmn:extensionElements></bpmn:serviceTask>
+           <bpmn:sequenceFlow id="inner" sourceRef="Head" targetRef="Next" />"#
+    );
+    let defs = leaf_r_processes(
+        &head,
+        r#"<bpmn:process id="child">
+             <bpmn:startEvent id="cs" />
+             <bpmn:serviceTask id="cw"><bpmn:extensionElements>
+               <zeebe:taskDefinition type="child-work" /></bpmn:extensionElements></bpmn:serviceTask>
+             <bpmn:endEvent id="ce" />
+             <bpmn:sequenceFlow id="c1" sourceRef="cs" targetRef="cw" />
+             <bpmn:sequenceFlow id="c2" sourceRef="cw" targetRef="ce" />
+           </bpmn:process>"#,
+    );
+    start_seeded_r_turn(&mut engine, defs, "Head");
+    let job = engine
+        .activate_jobs("child-work", "W", 10, 1_000, 0)
+        .pop()
+        .expect("child job");
+    engine
+        .apply_command(Command::complete_job_with(
+            job.key,
+            vars(&[("r", Value::Int(24))]),
+        ))
+        .unwrap();
+    let next = engine
+        .activate_jobs("next", "W", 10, 1_000, 0)
+        .pop()
+        .expect("Next chained from Head");
+    next.variables.get("r").cloned()
+}
+
+#[test]
+fn adhoc_seeded_call_activity_chain_propagates_child_value_to_follow_up() {
+    assert_eq!(
+        seeded_call_activity_chain_follow_up_r(true),
+        Some(Value::Int(24)),
+        "propagateAllChildVariables=true: the child's value replaces the seed"
+    );
+}
+
+#[test]
+fn adhoc_seeded_call_activity_chain_without_propagation_keeps_the_seed() {
+    assert_eq!(
+        seeded_call_activity_chain_follow_up_r(false),
+        Some(Value::Str(String::new())),
+        "propagateAllChildVariables=false: nothing crosses back, the seed stays"
+    );
+}
+
 /// The observable outcome of a `Head -> JobB` chain: what JobB sees and the
 /// `toolCallResults` the re-emitted agent job reads.
 fn seeded_chain_outcome(
@@ -9161,4 +9224,135 @@ fn adhoc_unmarked_activation_marked_completion_keeps_legacy_routing() {
             assert_eq!(mixed, legacy, "recover={recover}: {head}");
         }
     }
+}
+
+/// #3383: a user-task ad-hoc TOOL lives only in its container's catalog (it
+/// is pruned from the executable graph), so listener resolution through
+/// `ProcessDefinition.elements` never saw it and global task listeners
+/// silently skipped it — the tool's `UserTaskCreated` ran no creating chain.
+/// A global listener must fire on it exactly as on an ordinary user task:
+/// the creating chain gates the task, the initial assignee is routed through
+/// the assigning chain, and completing still drains the tool.
+#[test]
+fn global_task_listeners_fire_on_user_task_tools() {
+    use crate::global_listeners::{
+        GlobalListenerSource, GlobalTaskListener, GlobalTaskListenerEventType as G,
+    };
+    let mut engine = Engine::new();
+    engine
+        .apply_command(Command::CreateGlobalTaskListener {
+            listener: GlobalTaskListener {
+                id: "audit".to_string(),
+                job_type: "global-audit".to_string(),
+                event_types: vec![G::Creating, G::Assigning, G::Completing],
+                retries: 3,
+                after_non_global: false,
+                priority: 0,
+                source: GlobalListenerSource::Api,
+            },
+            distributed: false,
+            revision: 0,
+        })
+        .unwrap();
+    engine
+        .apply_command(Command::DeployProcess(adhoc_agent_with_user_task_tool()))
+        .unwrap();
+    let inst = create_instance_key(&mut engine, "p");
+    let agent = engine
+        .activate_jobs("agent-worker", "W", 10, 1_000, 0)
+        .into_iter()
+        .find(|j| j.element_id == "agent")
+        .expect("agent job");
+    let activated = engine
+        .apply_command(Command::complete_job_with_result(
+            agent.key,
+            BTreeMap::new(),
+            crate::model::AdHocJobResult {
+                activate_elements: vec![activate_element("ask")],
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    let (user_task_key, created_assignee) = activated
+        .iter()
+        .find_map(|e| match e {
+            Event::UserTaskCreated {
+                user_task_key,
+                element_id,
+                assignee,
+                ..
+            } if element_id == "ask" => Some((*user_task_key, assignee.clone())),
+            _ => None,
+        })
+        .expect("user task created");
+    assert_eq!(
+        created_assignee, None,
+        "the initial assignee is deferred to the assigning chain"
+    );
+    let creating: Vec<_> = activated
+        .iter()
+        .filter_map(|e| match e {
+            Event::TaskListenerJobCreated {
+                job_type,
+                event_type,
+                user_task_key: k,
+                ..
+            } if *k == user_task_key => Some((job_type.clone(), *event_type)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        creating,
+        vec![(
+            "global-audit".to_string(),
+            crate::model::TaskListenerEventType::Creating
+        )],
+        "the global creating listener fires on the tool's user task"
+    );
+    // Creating drains → assigning chain for the initial assignee.
+    let after_creating = complete_one(&mut engine, "global-audit");
+    assert!(
+        after_creating.iter().any(|e| matches!(
+            e,
+            Event::TaskListenerJobCreated {
+                event_type: crate::model::TaskListenerEventType::Assigning,
+                ..
+            }
+        )),
+        "the initial assignee routes through the global assigning listener"
+    );
+    complete_one(&mut engine, "global-audit");
+    assert_eq!(
+        engine
+            .state
+            .user_tasks
+            .get(&user_task_key)
+            .and_then(|t| t.assignee.clone())
+            .as_deref(),
+        Some("alice")
+    );
+    // Completing fires the global completing listener, then drains the tool.
+    let completing = engine
+        .apply_command(Command::complete_user_task_with(
+            user_task_key,
+            BTreeMap::from([("result".to_string(), Value::Str("ok".to_string()))]),
+        ))
+        .unwrap();
+    assert!(completing.iter().any(|e| matches!(
+        e,
+        Event::TaskListenerJobCreated {
+            event_type: crate::model::TaskListenerEventType::Completing,
+            ..
+        }
+    )));
+    complete_one(&mut engine, "global-audit");
+    assert!(
+        engine
+            .instance(inst)
+            .unwrap()
+            .adhoc_instances
+            .values()
+            .all(|a| a.active.is_empty()),
+        "the tool drains after the completing chain"
+    );
 }

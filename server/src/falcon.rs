@@ -86,6 +86,22 @@ const REAPER_INTERVAL_MS: u64 = 5_000;
 const DEFAULT_JOB_LOCK_MS: u64 = 60_000;
 /// Bound on the per-connection outbound frame buffer (slow-consumer guard).
 const OUTBOUND_CHANNEL_CAP: usize = 1024;
+
+/// Bound on correlated replies parked waiting for writer room on one
+/// connection (#3899). A reader that keeps writing commands but stops reading
+/// replies is closed past this bound, never answered by a dropped result.
+const REPLY_OVERFLOW_CAP: usize = 4096;
+
+/// Whether `frame` answers a caller's correlated request (#3899) and so must
+/// never be dropped by the slow-consumer guard.
+fn is_correlated_reply(frame: &ServerFrame) -> bool {
+    match frame {
+        ServerFrame::CommandResult { corr, .. } => *corr != 0,
+        ServerFrame::CommandResultSlice { .. } => true,
+        ServerFrame::InstanceCompleted { corr, .. } => *corr != 0,
+        _ => false,
+    }
+}
 /// Default global cap on concurrently open public `/falcon` connections
 /// (#2302). Overridable via `NANOBPMN_FALCON_MAX_CONNECTIONS`.
 const DEFAULT_MAX_CONNECTIONS: usize = 4096;
@@ -299,16 +315,84 @@ struct Connection {
     last_seen_ms: AtomicU64,
     /// Fired to break the reader loop when the connection is reaped as a phantom.
     shutdown: Notify,
+    /// Correlated replies currently waiting for writer room because the
+    /// outbound buffer was full when they were sent (#3899). Bounded by
+    /// [`REPLY_OVERFLOW_CAP`]; past it the connection is closed rather than a
+    /// result dropped.
+    reply_overflow: Arc<AtomicUsize>,
 }
 
 impl Connection {
-    /// Enqueues a server frame, dropping it if the socket buffer is full (a slow
-    /// consumer) or the connection is gone. Returns whether it was enqueued.
+    /// Enqueues a server frame. An uncorrelated frame (a push, heartbeat or
+    /// credit grant) is dropped if the socket buffer is full (a slow consumer)
+    /// or the connection is gone; it is re-sent or self-heals later.
+    ///
+    /// A correlated reply (`CommandResult` / `CommandResultSlice` /
+    /// `InstanceCompleted` with a
+    /// non-zero `corr`) is NEVER silently dropped (#3899): the caller is
+    /// waiting on it and cannot tell "applied" from "not applied" without it.
+    /// On a full buffer it waits for writer room on a detached task; if more
+    /// than [`REPLY_OVERFLOW_CAP`] replies are already waiting (a client that
+    /// stopped reading), the connection is closed so the client observes a
+    /// disconnect instead of a missing result. Returns whether the frame was
+    /// enqueued or handed to the overflow task.
     fn send(&self, frame: ServerFrame) -> bool {
         if self.closed.load(Ordering::Relaxed) {
             return false;
         }
-        self.tx.try_send(frame).is_ok()
+        let frame = match self.tx.try_send(frame) {
+            Ok(()) => return true,
+            Err(mpsc::error::TrySendError::Closed(_)) => return false,
+            Err(mpsc::error::TrySendError::Full(frame)) => frame,
+        };
+        if !is_correlated_reply(&frame) {
+            return false;
+        }
+        self.send_reply_overflow(frame)
+    }
+
+    /// The full-buffer path of a correlated reply (see [`send`](Self::send)).
+    fn send_reply_overflow(&self, frame: ServerFrame) -> bool {
+        let pending = self.reply_overflow.fetch_add(1, Ordering::AcqRel);
+        let runtime = tokio::runtime::Handle::try_current();
+        let (true, Ok(runtime)) = (pending < REPLY_OVERFLOW_CAP, runtime) else {
+            self.reply_overflow.fetch_sub(1, Ordering::AcqRel);
+            crate::metrics::record_stream_frame("reply_overflow_close");
+            tracing::warn!(
+                conn = self.id,
+                pending,
+                "falcon: correlated replies backed up past the overflow bound; closing the connection rather than dropping a command result"
+            );
+            self.closed.store(true, Ordering::Relaxed);
+            // Wake the writer too: the reader may be parked in
+            // `send_committed` behind a stalled writer and never reach its
+            // `shutdown` check; the writer drops its receiver on disconnect,
+            // releasing every blocked send so the client sees the close.
+            self.disconnected.send_replace(true);
+            self.shutdown.notify_one();
+            return false;
+        };
+        crate::metrics::record_stream_frame("reply_overflow");
+        let tx = self.tx.clone();
+        let overflow = self.reply_overflow.clone();
+        runtime.spawn(async move {
+            let _ = tx.send(frame).await;
+            overflow.fetch_sub(1, Ordering::AcqRel);
+        });
+        true
+    }
+
+    /// Delivers the reply to an already-committed write (#3690): waits for
+    /// writer capacity instead of dropping the frame like
+    /// [`send`](Self::send), so a committed result is lost only when the
+    /// connection itself is gone. No capacity is reserved while the write is
+    /// in flight, so a long awaited write (an awaited create) never holds
+    /// writer slots that activation or control replies on the same link need.
+    async fn send_committed(&self, frame: ServerFrame) -> bool {
+        if self.closed.load(Ordering::Relaxed) {
+            return false;
+        }
+        self.tx.send(frame).await.is_ok()
     }
 
     /// Grants `n` submission credits, accounting them in `submission_outstanding`
@@ -967,6 +1051,21 @@ async fn cluster_ws_handler(
         tracing::warn!("refusing /cluster join: {rejection}");
         return (axum::http::StatusCode::CONFLICT, rejection.to_string()).into_response();
     }
+    // ADR 0072: every member must agree on the observer set, since placement
+    // round-robins over the voting nodes only. Checked only for a topology-aware
+    // dialer (one that sent its partition count), like the partition check.
+    let local_observers =
+        crate::cluster::observers_header(&state.server.engine.topology().observers);
+    if header(cluster_join::CLUSTER_PARTITIONS_HEADER).is_some()
+        && let Err(rejection) = cluster_join::check_observers(
+            &local_observers,
+            header(cluster_join::CLUSTER_OBSERVERS_HEADER),
+        )
+    {
+        use axum::response::IntoResponse as _;
+        tracing::warn!("refusing /cluster join: {rejection}");
+        return (axum::http::StatusCode::CONFLICT, rejection.to_string()).into_response();
+    }
     let advertise_features = state
         .server
         .advertise_cluster_features
@@ -1005,6 +1104,9 @@ async fn cluster_ws_handler(
         cluster_join::CLUSTER_PARTITIONS_HEADER,
         axum::http::HeaderValue::from(local_partitions),
     );
+    if let Ok(value) = axum::http::HeaderValue::from_str(&local_observers) {
+        response_headers.insert(cluster_join::CLUSTER_OBSERVERS_HEADER, value);
+    }
     response
 }
 
@@ -1050,6 +1152,7 @@ async fn handle_socket(
         disconnected: tokio::sync::watch::channel(false).0,
         wants_redispatch: Arc::new(AtomicBool::new(false)),
         last_seen_ms: AtomicU64::new(now_millis()),
+        reply_overflow: Arc::new(AtomicUsize::new(0)),
         shutdown: Notify::new(),
     });
     registry.register(conn.clone());
@@ -1179,9 +1282,14 @@ async fn session_watchdog(
 /// correlation id so the caller can match the denial to its pending request
 /// (`0` is reserved for uncorrelated frames and unparseable input).
 fn reject_frame(frame: &ClientFrame, reason: &str) -> ServerFrame {
+    reject_frame_with(frame, 403, reason)
+}
+
+/// [`reject_frame`] with an explicit status.
+fn reject_frame_with(frame: &ClientFrame, status: u16, reason: &str) -> ServerFrame {
     ServerFrame::CommandResult {
         corr: frame.corr(),
-        status: 403,
+        status,
         body: Some(Value::String(reason.to_string())),
     }
 }
@@ -1263,6 +1371,17 @@ async fn reader_loop(
                     refuse_forbidden_frame(server, conn, &frame);
                     continue;
                 }
+                // #4092: strict engine enforcement holds a client's ordinary
+                // write frames until the policy is in force on this node.
+                // Checked on both channels: a peer forwarding a client's
+                // create or cancellation reaches this node on `/cluster`, and
+                // this node may not have the policy yet even when the
+                // forwarding node does. Intra-cluster frames classify as
+                // `ClusterPeer`, which strict mode never holds.
+                if !strict_admits_on(server, channel, &text, &frame) {
+                    refuse_frame(server, conn, &frame, Refusal::EnforcementPending);
+                    continue;
+                }
                 // #2700: the frame's command records its caller. On the
                 // client channel that is the session's admitted principal; a
                 // `caller` member a client sends is never read. On the
@@ -1278,7 +1397,9 @@ async fn reader_loop(
                         }
                     },
                 };
-                nano_server_raft::caller::scope(
+                // #4020: a frame is a client's inbound command, so every
+                // queue in front of the engine bounds its wait.
+                nano_server_raft::caller::ingress(
                     caller,
                     handle_client_frame(server, registry, conn, default_worker, frame, channel),
                 )
@@ -1335,7 +1456,6 @@ async fn create_via_rest_path(
     rest: CreateInstanceRestFields,
     placement: crate::CreatePlacement,
 ) -> Result<(nanobpmn_engine_core::Key, bool), (u16, String)> {
-    use crate::apis::process_instance::CreateProcessInstanceResponse as Resp;
     let instruction = rest_create_instruction(
         process_definition_id,
         process_definition_key,
@@ -1347,6 +1467,17 @@ async fn create_via_rest_path(
         .create_process_instance_impl_placed(&instruction, placement, "stream")
         .await
         .map_err(|()| (500, "process instance creation failed".to_string()))?;
+    stream_create_outcome(resp)
+}
+
+/// The stream outcome for a typed REST create response: the single mapping
+/// shared by the local REST-backed create and the leader-forward fallback
+/// (`forward_create_to_leader`), so a FORBIDDEN problem riding the 500
+/// variant answers 403 on every stream create path (#2828).
+pub(crate) fn stream_create_outcome(
+    resp: crate::apis::process_instance::CreateProcessInstanceResponse,
+) -> Result<(nanobpmn_engine_core::Key, bool), (u16, String)> {
+    use crate::apis::process_instance::CreateProcessInstanceResponse as Resp;
     let problem = rest_create_problem;
     match resp {
         Resp::Status200_TheProcessInstanceWasCreated(r) => r
@@ -1549,6 +1680,7 @@ async fn handle_client_frame_body(
         ClientFrame::ResumeInstance { .. } => "resume_instance",
         ClientFrame::DeleteInstanceHistory { .. } => "delete_instance_history",
         ClientFrame::DeleteDecisionInstance { .. } => "delete_decision_instance",
+        ClientFrame::ForwardInstanceLessCreate { .. } => "forward_instance_less_create",
         ClientFrame::SetProcessDefinitionSuspension { .. } => "set_process_definition_suspension",
         ClientFrame::ListDefinitionInstances { .. } => "list_definition_instances",
         ClientFrame::ListDecisionRequirementsEvaluations { .. } => {
@@ -1556,18 +1688,22 @@ async fn handle_client_frame_body(
         }
         ClientFrame::ListDecisionEvaluations { .. } => "list_decision_evaluations",
         ClientFrame::CollectInstanceFacts { .. } => "collect_instance_facts",
+        ClientFrame::QueryUsageMetrics { .. } => "query_usage_metrics",
         ClientFrame::DeleteResource { .. } => "delete_resource",
         ClientFrame::MigrateInstance { .. } => "migrate_instance",
         ClientFrame::ModifyInstance { .. } => "modify_instance",
         ClientFrame::RouteSubscription { .. } => "route_subscription",
         ClientFrame::AwaitPendingOpens { .. } => "await_pending_opens",
         ClientFrame::ConfirmLeaderQuorum { .. } => "confirm_leader_quorum",
+        ClientFrame::RaftReadIndex { .. } => "raft_read_index",
         ClientFrame::UpdateJobRetries { .. } => "update_job_retries",
         ClientFrame::UpdateJobTimeout { .. } => "update_job_timeout",
         ClientFrame::UpdateJob { .. } => "update_job",
         ClientFrame::ForwardAgentInstance { .. } => "forward_agent_instance",
         ClientFrame::ResolveIncident { .. } => "resolve_incident",
         ClientFrame::ApplyClusterVariable { .. } => "apply_cluster_variable",
+        ClientFrame::ExportingPhase { .. } => "exporting_phase",
+        ClientFrame::ExportingReplicaPhase { .. } => "exporting_replica_phase",
         ClientFrame::ApplyIdentityCommand { .. } => "apply_identity_command",
         ClientFrame::ApplyResourceDeletion { .. } => "apply_resource_deletion",
         ClientFrame::ApplyResourceDeletionFence { .. } => "apply_resource_deletion_fence",
@@ -1588,6 +1724,7 @@ async fn handle_client_frame_body(
         ClientFrame::SolicitPromotions { .. } => "solicit_promotions",
         ClientFrame::RequestHandoff { .. } => "request_handoff",
         ClientFrame::HandoffAck { .. } => "handoff_ack",
+        ClientFrame::HandoffReserved { .. } => "handoff_reserved",
         ClientFrame::HandoffComplete { .. } => "handoff_complete",
         ClientFrame::HandoffFailed { .. } => "handoff_failed",
     };
@@ -2066,6 +2203,7 @@ async fn handle_client_frame_body(
             } else {
                 crate::metrics::record_complete_outcome("route_local");
                 let vars = to_engine_vars(variables);
+                let started = Instant::now();
                 if !server.raft_replicated() {
                     pipeline_job_command(
                         conn,
@@ -2080,6 +2218,7 @@ async fn handle_client_frame_body(
                                 business_id,
                             )
                             .await,
+                        started,
                     );
                 } else {
                     // Under Raft, `complete_job_for_stream` awaits the full quorum
@@ -2098,7 +2237,7 @@ async fn handle_client_frame_body(
                                 business_id,
                             )
                             .await;
-                        pipeline_job_command(&conn, corr, outcome);
+                        pipeline_job_command(&conn, corr, outcome, started);
                     });
                 }
             }
@@ -2143,6 +2282,7 @@ async fn handle_client_frame_body(
                 let retries = retries.unwrap_or(0);
                 let error_message = error_message.unwrap_or_default();
                 let vars = to_engine_vars(variables);
+                let started = Instant::now();
                 if !server.raft_replicated() {
                     let outcome = server
                         .fail_job_for_stream_with_lease(
@@ -2154,7 +2294,7 @@ async fn handle_client_frame_body(
                             vars,
                         )
                         .await;
-                    pipeline_job_command(conn, corr, outcome);
+                    pipeline_job_command(conn, corr, outcome, started);
                 } else {
                     let server = server.clone();
                     let conn = conn.clone();
@@ -2169,7 +2309,7 @@ async fn handle_client_frame_body(
                                 vars,
                             )
                             .await;
-                        pipeline_job_command(&conn, corr, outcome);
+                        pipeline_job_command(&conn, corr, outcome, started);
                     });
                 }
             }
@@ -2210,6 +2350,7 @@ async fn handle_client_frame_body(
             } else {
                 let error_message = error_message.unwrap_or_default();
                 let vars = to_engine_vars(variables);
+                let started = Instant::now();
                 if !server.raft_replicated() {
                     let outcome = server
                         .throw_error_for_stream_with_lease(
@@ -2220,7 +2361,7 @@ async fn handle_client_frame_body(
                             vars,
                         )
                         .await;
-                    pipeline_job_command(conn, corr, outcome);
+                    pipeline_job_command(conn, corr, outcome, started);
                 } else {
                     let server = server.clone();
                     let conn = conn.clone();
@@ -2234,7 +2375,7 @@ async fn handle_client_frame_body(
                                 vars,
                             )
                             .await;
-                        pipeline_job_command(&conn, corr, outcome);
+                        pipeline_job_command(&conn, corr, outcome, started);
                     });
                 }
             }
@@ -2338,59 +2479,122 @@ async fn handle_client_frame_body(
         ClientFrame::ListDecisionRequirementsEvaluations {
             corr,
             decision_requirements_key,
+            page,
         } => {
             // A gateway collecting a DRD `deleteHistory` batch (#2478
             // review): this node's evaluations, live and archived, behind its
             // own Raft fence — or a non-200, never a partial list.
-            let frame = match server
-                .local_decision_requirements_history_keys(decision_requirements_key)
-                .await
-            {
-                Ok(keys) => ServerFrame::CommandResult {
-                    corr,
-                    status: 200,
-                    body: Some(Value::from(keys)),
-                },
-                Err((status, message)) => ServerFrame::CommandResult {
-                    corr,
-                    status,
-                    body: Some(Value::String(message)),
-                },
-            };
-            conn.send(frame);
+            // Spawned (#3479 review): its fence may probe a peer's Raft
+            // leader whose reader awaits a reciprocal collection on this link.
+            let server = server.clone();
+            let conn = conn.clone();
+            nano_server_raft::caller::spawn(async move {
+                let keys = server
+                    .local_decision_requirements_history_keys(decision_requirements_key)
+                    .await;
+                conn.send(key_listing_reply(corr, page, keys));
+            });
         }
-        ClientFrame::ListDecisionEvaluations { corr, filter } => {
+        ClientFrame::ForwardInstanceLessCreate {
+            corr,
+            command,
+            max_reply_bytes,
+            forward_id,
+            recover_only,
+        } => {
+            // A gateway leading no partition (#3680) forwards a decision or
+            // conditional evaluation here; apply it on a partition this node
+            // leads (never forwarded on) and answer with its events.
+            //
+            // Spawned, like `ForwardCreate` (#3680 review): the apply drives a
+            // Raft commit and, for a conditional start, the subscription
+            // routing, so awaiting it inline would stall every other frame on
+            // this peer connection (job completions included). The reply is
+            // tagged with `corr`, so its relaxed ordering is safe.
+            //
+            // The reply is a committed result: delivered through a slot
+            // reserved before the apply and sliced to the peer's message cap
+            // (#3690), against the smaller of both ends' receive limits.
+            //
+            // The forward id is claimed HERE, before the spawn (#3692), so a
+            // gateway's recovery frame that races this one on a new
+            // connection waits for it instead of reporting an unknown outcome.
+            // A recovery without an id is never applied (#3692 review).
+            let claim = server.forwarded_evaluations.claim_frame(
+                forward_id.as_deref(),
+                recover_only,
+                std::time::Instant::now(),
+            );
+            let cap = reply_slice_cap(server.cluster_ws_cap(), max_reply_bytes);
+            let server = server.clone();
+            spawn_committed_reply(conn, corr, Some(cap), async move {
+                match server
+                    .apply_forwarded_instance_less_create_deduped(command, claim)
+                    .await
+                {
+                    Ok(reply) => match serde_json::to_value(&reply) {
+                        Ok(body) => (200, Some(body)),
+                        Err(e) => (
+                            500,
+                            Some(Value::String(format!("events not encodable: {e}"))),
+                        ),
+                    },
+                    Err((status, message)) => (status, Some(Value::String(message))),
+                }
+            });
+        }
+        ClientFrame::ListDecisionEvaluations { corr, filter, page } => {
             // A gateway collecting a filtered decision-deletion batch (#3206
             // review): this node's matching evaluations, live and archived,
             // behind its own Raft fence — or a non-200, never a partial list.
-            let frame = match server.local_decision_evaluation_keys_json(filter).await {
-                Ok(keys) => ServerFrame::CommandResult {
-                    corr,
-                    status: 200,
-                    body: Some(Value::from(keys)),
-                },
-                Err((status, message)) => ServerFrame::CommandResult {
-                    corr,
-                    status,
-                    body: Some(Value::String(message)),
-                },
-            };
-            conn.send(frame);
+            // Spawned (#3479 review), like the listing above.
+            let server = server.clone();
+            let conn = conn.clone();
+            nano_server_raft::caller::spawn(async move {
+                let keys = server.local_decision_evaluation_keys_json(filter).await;
+                conn.send(key_listing_reply(corr, page, keys));
+            });
         }
-        ClientFrame::CollectInstanceFacts { corr, query } => {
+        ClientFrame::CollectInstanceFacts { corr, query, page } => {
             // A gateway collecting statistics or a batch selection across
             // every owner (#3282): this node's facts, behind its own Raft
             // fence — or a non-200, never a partial list.
-            let frame = match server.local_instance_facts_json(query).await {
-                Ok(facts) => ServerFrame::CommandResult {
+            // With a `page` request (#3411), one byte-bounded fact page.
+            // Spawned (#3479 review): reciprocal collections after leadership
+            // transfers would otherwise park both readers behind each other's
+            // leader probe.
+            let server = server.clone();
+            let conn = conn.clone();
+            nano_server_raft::caller::spawn(async move {
+                let facts = server.local_instance_facts_json(query).await;
+                conn.send(fact_listing_reply(corr, page, facts));
+            });
+        }
+        ClientFrame::QueryUsageMetrics {
+            corr,
+            start_time,
+            end_time,
+            assignee_after,
+            snapshot,
+        } => {
+            // A gateway serving `getUsageMetrics` (#3278): one page of the
+            // usage ledger of this node's own partitions, after its Raft fence
+            // (#3357 review), never fanned out again.
+            let page = server
+                .local_usage_page(start_time, end_time, assignee_after, snapshot)
+                .await;
+            let frame = match page
+                .and_then(|p| serde_json::to_value(&p).map_err(|e| (500, e.to_string())))
+            {
+                Ok(body) => ServerFrame::CommandResult {
                     corr,
                     status: 200,
-                    body: Some(facts),
+                    body: Some(body),
                 },
-                Err((status, message)) => ServerFrame::CommandResult {
+                Err((status, e)) => ServerFrame::CommandResult {
                     corr,
                     status,
-                    body: Some(Value::String(message)),
+                    body: Some(Value::String(e)),
                 },
             };
             conn.send(frame);
@@ -2401,27 +2605,24 @@ async fn handle_client_frame_body(
             suspended,
             terminating,
             ended,
+            page,
         } => {
             if ended {
                 // A gateway collecting a `deleteHistory` batch (#2281): this
                 // node's ended instances, live and archived, after its own
                 // projection barrier — or a non-200, never a partial list.
-                let frame = match server
-                    .local_definition_history_keys(&process_definition_keys)
-                    .await
-                {
-                    Ok(keys) => ServerFrame::CommandResult {
-                        corr,
-                        status: 200,
-                        body: Some(Value::from(keys)),
-                    },
-                    Err((status, message)) => ServerFrame::CommandResult {
-                        corr,
-                        status,
-                        body: Some(Value::String(message)),
-                    },
-                };
-                conn.send(frame);
+                // Spawned (#3479 review): the barrier may probe a peer's
+                // Raft leader over a link whose reader is itself awaiting
+                // this answer (a forwarded deletion's preflight), so the
+                // reader loop must keep serving frames meanwhile.
+                let server = server.clone();
+                let conn = conn.clone();
+                nano_server_raft::caller::spawn(async move {
+                    let keys = server
+                        .local_definition_history_keys(&process_definition_keys)
+                        .await;
+                    conn.send(key_listing_reply(corr, page, keys));
+                });
                 return;
             }
             // A gateway collecting a definition suspend/resume batch (#2205)
@@ -2435,11 +2636,7 @@ async fn handle_client_frame_body(
                 nanobpmn_engine_core::ProcessInstanceState::Active
             };
             let keys = server.local_definition_instance_keys(&process_definition_keys, from);
-            conn.send(ServerFrame::CommandResult {
-                corr,
-                status: 200,
-                body: Some(Value::from(keys)),
-            });
+            conn.send(key_listing_reply(corr, page, Ok(keys)));
         }
         ClientFrame::DeleteResource {
             corr,
@@ -2448,29 +2645,37 @@ async fn handle_client_frame_body(
             delete_history,
             history_disposition,
         } => {
-            // A non-owner gateway forwarded this to the deploy-partition owner
-            // (#1954). Apply it locally only: a node that no longer owns
-            // partition 0 answers 503 and never forwards again. The owner's
-            // cleanup disposition rides the reply when asked (#3476).
-            let frame = match server
-                .delete_resource_owned(resource_key, operation_reference, delete_history)
-                .await
-            {
-                Ok(outcome) => ServerFrame::CommandResult {
-                    corr,
-                    status: 200,
-                    body: crate::resource_deletion_disposition::encode_forwarded_deletion(
-                        outcome,
-                        history_disposition,
-                    ),
-                },
-                Err((status, message)) => ServerFrame::CommandResult {
-                    corr,
-                    status,
-                    body: Some(Value::String(message)),
-                },
-            };
-            conn.send(frame);
+            // Spawned (#3479 review): the owner's history preflight asks the
+            // forwarding peer for its history, whose fence may probe THIS
+            // node's Raft leader over this very connection; serving the
+            // deletion inline would leave that probe unread until timeout.
+            let server = server.clone();
+            let conn = conn.clone();
+            nano_server_raft::caller::spawn(async move {
+                // A non-owner gateway forwarded this to the deploy-partition owner
+                // (#1954). Apply it locally only: a node that no longer owns
+                // partition 0 answers 503 and never forwards again. The owner's
+                // cleanup disposition rides the reply when asked (#3476).
+                let frame = match server
+                    .delete_resource_owned(resource_key, operation_reference, delete_history)
+                    .await
+                {
+                    Ok(outcome) => ServerFrame::CommandResult {
+                        corr,
+                        status: 200,
+                        body: crate::resource_deletion_disposition::encode_forwarded_deletion(
+                            outcome,
+                            history_disposition,
+                        ),
+                    },
+                    Err((status, message)) => ServerFrame::CommandResult {
+                        corr,
+                        status,
+                        body: Some(Value::String(message)),
+                    },
+                };
+                conn.send(frame);
+            });
         }
         ClientFrame::InstallDeploymentIntoPartition {
             corr,
@@ -2553,6 +2758,7 @@ async fn handle_client_frame_body(
             time_to_live,
             message_id,
             deadline,
+            synchronous_correlation,
         } => {
             // Only an OMITTED key selects the minting path: a present but
             // unparseable key is a corrupt publication identity and must be
@@ -2572,6 +2778,7 @@ async fn handle_client_frame_body(
             let crate::LocalPublish {
                 message_key,
                 instance,
+                correlated,
                 deadline: message_deadline,
                 failed: local_failed,
                 rejected,
@@ -2590,6 +2797,7 @@ async fn handle_client_frame_body(
                         time_to_live,
                         message_id,
                         deadline,
+                        synchronous_correlation,
                     },
                 )
                 .await
@@ -2636,6 +2844,9 @@ async fn handle_client_frame_body(
                     // The buffered publication's absolute deadline (#1943
                     // review), so the originator's partition-0 delivery keeps it.
                     (crate::PEER_MESSAGE_DEADLINE_FIELD): message_deadline.map(|d| d.to_string()),
+                    // Delivery including a dispatched start (#3454), so the
+                    // originator never reports a later refusal as definite.
+                    (crate::PEER_MESSAGE_CORRELATED_FIELD): correlated,
                 })),
             });
         }
@@ -2886,6 +3097,36 @@ async fn handle_client_frame_body(
                 });
             });
         }
+        ClientFrame::RaftReadIndex {
+            corr,
+            partition,
+            deadline_ms,
+        } => {
+            // Follower read index (#3529): answered from THIS node's Raft
+            // group only (never re-forwarded), and only while it leads with
+            // a live majority. Spawned so the bounded quorum round-trip never
+            // stalls the reader loop; the deadline is capped by this node's
+            // own forward budget.
+            let server = server.clone();
+            let conn = conn.clone();
+            nano_server_raft::caller::spawn(async move {
+                let deadline = std::time::Duration::from_millis(deadline_ms)
+                    .min(crate::write_forward_timeout());
+                let frame = match server.local_leader_read_index(partition, deadline).await {
+                    Ok((read_index, lineage)) => ServerFrame::CommandResult {
+                        corr,
+                        status: 200,
+                        body: Some(crate::read_index_body(read_index, lineage)),
+                    },
+                    Err(message) => ServerFrame::CommandResult {
+                        corr,
+                        status: 503,
+                        body: Some(Value::String(message)),
+                    },
+                };
+                conn.send(frame);
+            });
+        }
         ClientFrame::UpdateJobRetries {
             corr,
             job_key,
@@ -3008,6 +3249,48 @@ async fn handle_client_frame_body(
             };
             conn.send(reply);
         }
+        ClientFrame::ExportingPhase {
+            corr,
+            partition,
+            phase,
+            revision,
+        } => {
+            // Spawned, like `ForwardCreate`: a hard pause waits for a Raft
+            // commit and then for the exporter's acknowledgement (up to
+            // `EXPORTER_PAUSE_ACK_TIMEOUT`, #3448), so awaiting it inline would
+            // stall every other frame multiplexed on this peer connection.
+            // A committed phase change: the reply waits for writer room and is
+            // never dropped (a dropped one turns a successful pause into a 503).
+            let server = server.clone();
+            spawn_committed_reply(conn, corr, None, async move {
+                match server
+                    .exporting_phase_local(partition, phase, revision)
+                    .await
+                {
+                    Ok(phase) => (
+                        200,
+                        Some(serde_json::to_value(phase).unwrap_or(Value::Null)),
+                    ),
+                    Err((status, message)) => (status, Some(Value::String(message))),
+                }
+            });
+        }
+        ClientFrame::ExportingReplicaPhase { corr, partition } => {
+            // #3740: this replica's own applied phase, read off its engine
+            // actor. Spawned like `ExportingPhase`: a stalled engine actor has
+            // no timeout here, so awaiting inline would block every other frame
+            // multiplexed on this peer connection.
+            let server = server.clone();
+            spawn_committed_reply(conn, corr, None, async move {
+                match server.exporting_replica_phase_local(partition).await {
+                    Ok(phase) => (
+                        200,
+                        Some(serde_json::to_value(phase).unwrap_or(Value::Null)),
+                    ),
+                    Err((status, message)) => (status, Some(Value::String(message))),
+                }
+            });
+        }
         ClientFrame::ApplyResourceDeletion {
             corr,
             partition,
@@ -3099,6 +3382,7 @@ async fn handle_client_frame_body(
             request_timeout,
             origin_protocol,
             operation_reference,
+            max_reply_bytes,
         } => {
             // Local-only: create on one of THIS peer's own partitions and answer
             // with the full result JSON. The peer never re-forwards, so there is
@@ -3112,10 +3396,14 @@ async fn handle_client_frame_body(
             // tagged with `corr`, so relaxed reply ordering is safe (same rationale
             // as `pipeline_job_command` / `spawn_forward_stream_reply`). Spawning
             // lets concurrent forwarded creates batch through the partition Batcher.
+            //
+            // The reply is a committed result: delivered through a slot
+            // reserved before the create and sliced to the peer's message cap
+            // (#3690), against the smaller of both ends' receive limits.
             let vars = to_engine_vars(variables);
+            let cap = reply_slice_cap(server.cluster_ws_cap(), max_reply_bytes);
             let server = server.clone();
-            let conn = conn.clone();
-            nano_server_raft::caller::spawn(async move {
+            spawn_committed_reply(conn, corr, Some(cap), async move {
                 match server
                     .create_forwarded(
                         process_definition_id,
@@ -3131,17 +3419,9 @@ async fn handle_client_frame_body(
                     )
                     .await
                 {
-                    Ok(body) => conn.send(ServerFrame::CommandResult {
-                        corr,
-                        status: 200,
-                        body: Some(body),
-                    }),
-                    Err((status, message)) => conn.send(ServerFrame::CommandResult {
-                        corr,
-                        status,
-                        body: Some(Value::String(message)),
-                    }),
-                };
+                    Ok(body) => (200, Some(body)),
+                    Err((status, message)) => (status, Some(Value::String(message))),
+                }
             });
         }
         ClientFrame::UpdateJob {
@@ -3379,10 +3659,14 @@ async fn handle_client_frame_body(
             // then land in the clean receiver instead of colliding with our
             // still-live prior-epoch committed log. Handled inline on this lane, so
             // the ack is sent only after the rebuild has completed.
-            server.handle_promotion(partition, epoch, leader_node).await;
+            // 200 only when we now follow `leader_node`'s lineage: a refused
+            // (fence-losing) or failed adoption answers 409, so the promoter
+            // never mistakes a voter that kept its lineage for one that
+            // stepped down (#3590).
+            let adopted = server.handle_promotion(partition, epoch, leader_node).await;
             conn.send(ServerFrame::CommandResult {
                 corr,
-                status: 200,
+                status: if adopted { 200 } else { 409 },
                 body: None,
             });
         }
@@ -3438,12 +3722,22 @@ async fn handle_client_frame_body(
             partition,
             incumbent_epoch,
             accepted,
+            incumbent_node,
         } => {
             // The incumbent acknowledged (or declined) our hand-off request.
             // (Requester side — Phase D.)
             server
-                .handle_handoff_ack(partition, incumbent_epoch, accepted)
+                .handle_handoff_ack(partition, incumbent_epoch, accepted, incumbent_node)
                 .await;
+        }
+        ClientFrame::HandoffReserved {
+            partition,
+            epoch,
+            requester_node,
+        } => {
+            // The owner durably reserved the hand-off epoch (#3479 review);
+            // the incumbent's hand-off may now transfer the vote.
+            server.handle_handoff_reserved(partition, epoch, requester_node);
         }
         ClientFrame::HandoffComplete {
             partition,
@@ -3505,7 +3799,12 @@ async fn handle_client_frame_body(
 ///   and are replied inline (synchronous failure, no durability concern).
 ///
 /// See README.md "Stream durability: pipelined group commit".
-fn pipeline_job_command(conn: &Arc<Connection>, corr: u64, outcome: crate::JobStreamOutcome) {
+fn pipeline_job_command(
+    conn: &Arc<Connection>,
+    corr: u64,
+    outcome: crate::JobStreamOutcome,
+    started: Instant,
+) {
     match outcome {
         Ok((_events, commit)) => {
             // Settlement accounting and poller wakes are NOT run here: they ride
@@ -3513,9 +3812,15 @@ fn pipeline_job_command(conn: &Arc<Connection>, corr: u64, outcome: crate::JobSt
             // (`ServerImpl::stream_job_effects`, #3270), so a write that turns
             // durable after this reply timed out still settles exactly once.
             let conn = conn.clone();
+            // Time already spent before the durability wait (the actor
+            // round-trip or Raft proposal), so a timeout WARN shows both
+            // stages of a 60 s burst separately (#3806).
+            let before_durable = started.elapsed();
             nano_server_raft::caller::spawn(async move {
-                let (status, body) = job_command_reply(commit).await;
-                conn.send(ServerFrame::CommandResult { corr, status, body });
+                let (status, body) = job_command_reply(commit, before_durable).await;
+                // Committed: wait for writer room, never drop (#3690).
+                conn.send_committed(ServerFrame::CommandResult { corr, status, body })
+                    .await;
             });
         }
         Err((status, message)) => {
@@ -3539,8 +3844,11 @@ pub(crate) const JOB_COMMAND_NOT_DURABLE: &str =
 /// retryable `503`, so a success reply always implies a journaled event (an
 /// at-least-once retry of an applied command is answered by the idempotent
 /// settlement replay, #1181).
-pub(crate) async fn job_command_reply(commit: Commit) -> (u16, Option<Value>) {
-    match await_job_ack(commit, job_ack_timeout()).await {
+pub(crate) async fn job_command_reply(
+    commit: Commit,
+    before_durable: Duration,
+) -> (u16, Option<Value>) {
+    match await_job_ack(commit, job_ack_timeout(), before_durable).await {
         Ok(()) => (200, None),
         Err(detail) => (503, Some(Value::String(detail.to_string()))),
     }
@@ -3581,27 +3889,103 @@ fn parse_job_ack_timeout(raw: Option<&str>) -> Duration {
 /// otherwise the retryable `503` detail. Bounded by `limit`, so a writer that
 /// stops answering yields a visible WARN (naming the writer's stage) and a
 /// retryable error instead of a waiter that hangs forever.
-pub(crate) async fn await_job_ack(commit: Commit, limit: Duration) -> Result<(), &'static str> {
+pub(crate) async fn await_job_ack(
+    commit: Commit,
+    limit: Duration,
+    before_durable: Duration,
+) -> Result<(), &'static str> {
+    let waited = Instant::now();
     match commit.wait_durable_within(limit).await {
         DurableWait::Durable => Ok(()),
         DurableWait::NotDurable => Err(JOB_COMMAND_NOT_DURABLE),
-        DurableWait::TimedOut => Err(note_job_ack_timeout(limit)),
+        DurableWait::TimedOut => Err(note_job_ack_timeout(
+            JobAckStage::DurableWrite,
+            limit,
+            waited.elapsed(),
+            before_durable,
+        )),
     }
 }
 
+/// Which bounded wait of a job command timed out (#3806). One limit
+/// ([`job_ack_timeout`]) covers several distinct waits; the timeout WARN names
+/// the one that expired so it never points at the journal writer when no write
+/// had reached it yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum JobAckStage {
+    /// The direct-path (non-Raft) engine actor round-trip: no write has been
+    /// handed to the journal writer yet.
+    ActorRoundTrip,
+    /// The Raft proposal (commit + apply): no local journal write is pending
+    /// on the caller's behalf yet.
+    RaftProposal,
+    /// The journal writer's durability ack for an applied write.
+    DurableWrite,
+}
+
+impl JobAckStage {
+    /// The `stage` label logged on the timeout WARN.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::ActorRoundTrip => "actor_round_trip",
+            Self::RaftProposal => "raft_proposal",
+            Self::DurableWrite => "durable_write",
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The stage of the last ack timeout noted on this thread (test probe).
+    static LAST_ACK_TIMEOUT_STAGE: std::cell::Cell<Option<JobAckStage>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The stage of the last ack timeout noted on this thread, clearing it.
+#[cfg(test)]
+pub(crate) fn take_last_ack_timeout_stage() -> Option<JobAckStage> {
+    LAST_ACK_TIMEOUT_STAGE.with(std::cell::Cell::take)
+}
+
+fn millis(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
 /// Records one job-command ack timeout (#3270) — the counter plus a WARN naming
-/// the writer's stage — and returns the retryable `503` detail. Shared by the
-/// direct-path durability wait ([`await_job_ack`]) and the Raft proposal wait
-/// (`propose_job_command_bounded`), so both timeouts are equally visible.
-pub(crate) fn note_job_ack_timeout(limit: Duration) -> &'static str {
-    let (stage, for_) = crate::journal::writer_stage();
+/// the wait that expired (#3806) — and returns the retryable `503` detail.
+/// `elapsed` is the time spent in that wait; `before_durable` the time spent
+/// before a durability wait started (zero for the other stages). The journal
+/// writer's stage is logged only for [`JobAckStage::DurableWrite`]: in the
+/// other stages no write has reached the writer, so its (`Idle`) stage would
+/// point away from the real stall.
+pub(crate) fn note_job_ack_timeout(
+    stage: JobAckStage,
+    limit: Duration,
+    elapsed: Duration,
+    before_durable: Duration,
+) -> &'static str {
     crate::metrics::record_job_ack_timeout();
-    tracing::warn!(
-        limit_ms = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX),
-        writer_stage = ?stage,
-        writer_stage_ms = u64::try_from(for_.as_millis()).unwrap_or(u64::MAX),
-        "job command durability ack timed out; answering 503 (retryable) (#3270)"
-    );
+    #[cfg(test)]
+    LAST_ACK_TIMEOUT_STAGE.with(|last| last.set(Some(stage)));
+    if stage == JobAckStage::DurableWrite {
+        let (writer_stage, for_) = crate::journal::writer_stage();
+        tracing::warn!(
+            stage = stage.as_str(),
+            limit_ms = millis(limit),
+            elapsed_ms = millis(elapsed),
+            before_durable_ms = millis(before_durable),
+            writer_stage = ?writer_stage,
+            writer_stage_ms = millis(for_),
+            "job command ack timed out; answering 503 (retryable) (#3270)"
+        );
+    } else {
+        tracing::warn!(
+            stage = stage.as_str(),
+            limit_ms = millis(limit),
+            elapsed_ms = millis(elapsed),
+            "job command ack timed out; answering 503 (retryable) (#3270)"
+        );
+    }
     JOB_COMMAND_ACK_TIMED_OUT
 }
 
@@ -3667,11 +4051,66 @@ fn spawn_forward_stream_reply<F>(conn: &Arc<Connection>, corr: u64, fut: F)
 where
     F: std::future::Future<Output = (u16, Option<Value>)> + Send + 'static,
 {
+    spawn_committed_reply(conn, corr, None, fut);
+}
+
+/// Spawns `fut` (a write that commits) and delivers its `{status, body}` as
+/// the reply to `corr` with guaranteed delivery (#3690): once committed, the
+/// reply waits for writer capacity rather than being dropped by a full queue
+/// (see [`Connection::send_committed`]), and with `slice_cap` (the requesting
+/// peer's message cap, on the cluster channel) a result too large for one
+/// message goes out as [`ServerFrame::CommandResultSlice`]s of the
+/// already-committed result, never re-evaluated. If the connection is
+/// already gone, `fut` never runs.
+/// The slice cap for a committed reply: the smaller of this node's own
+/// peer-link limit and the requesting gateway's advertised receive limit
+/// (`None` from a peer predating the field), so every slice fits both ends.
+fn reply_slice_cap(own_ws_message_bytes: usize, gateway_max_reply_bytes: Option<u64>) -> usize {
+    let gateway =
+        gateway_max_reply_bytes.map_or(usize::MAX, |b| usize::try_from(b).unwrap_or(usize::MAX));
+    own_ws_message_bytes.min(gateway)
+}
+
+fn spawn_committed_reply<F>(conn: &Arc<Connection>, corr: u64, slice_cap: Option<usize>, fut: F)
+where
+    F: std::future::Future<Output = (u16, Option<Value>)> + Send + 'static,
+{
     let conn = conn.clone();
     nano_server_raft::caller::spawn(async move {
+        if conn.closed.load(Ordering::Relaxed) || conn.tx.is_closed() {
+            return;
+        }
         let (status, body) = fut.await;
-        conn.send(ServerFrame::CommandResult { corr, status, body });
+        deliver_committed_reply(&conn, corr, status, body, slice_cap).await;
     });
+}
+
+/// Sends a committed reply (see [`spawn_committed_reply`]); every frame,
+/// including each slice of a sliced reply, waits for writer capacity (never
+/// dropped). Only a closed connection loses them.
+async fn deliver_committed_reply(
+    conn: &Connection,
+    corr: u64,
+    status: u16,
+    body: Option<Value>,
+    slice_cap: Option<usize>,
+) {
+    let frames = match slice_cap {
+        None => vec![ServerFrame::CommandResult { corr, status, body }],
+        Some(cap) => nano_falcon_protocol::reply_transfer::slice_reply(corr, status, body, cap)
+            .unwrap_or_else(|e| {
+                vec![ServerFrame::CommandResult {
+                    corr,
+                    status: 500,
+                    body: Some(Value::String(e)),
+                }]
+            }),
+    };
+    for frame in frames {
+        if !conn.send_committed(frame).await {
+            return;
+        }
+    }
 }
 
 /// Peer-side handler for a forwarded by-key mutation (cancel / update-retries /
@@ -3696,18 +4135,16 @@ where
             return;
         }
     };
-    match apply(key).await {
-        Ok(()) => conn.send(ServerFrame::CommandResult {
-            corr,
-            status: 204,
-            body: None,
-        }),
-        Err((status, message)) => conn.send(ServerFrame::CommandResult {
-            corr,
-            status,
-            body: Some(Value::String(message)),
-        }),
+    // A committed reply (#3690): reserve its outbound slot before applying,
+    // so a full writer queue delays the apply instead of dropping the result.
+    if conn.closed.load(Ordering::Relaxed) || conn.tx.is_closed() {
+        return;
+    }
+    let (status, body) = match apply(key).await {
+        Ok(()) => (204, None),
+        Err((status, message)) => (status, Some(Value::String(message))),
     };
+    deliver_committed_reply(conn, corr, status, body, None).await;
 }
 
 pub(crate) fn to_engine_vars(
@@ -3786,7 +4223,88 @@ fn reserve_await_slot(conn: &Connection, corr: u64) -> Option<tokio::sync::Owned
 /// the client's window with denied creates, and its later creates would hang
 /// waiting for credits instead of getting their `403`.
 fn refuse_forbidden_frame(server: &ServerImpl, conn: &Arc<Connection>, frame: &ClientFrame) {
-    crate::metrics::record_stream_frame("rejected_forbidden");
+    refuse_frame(server, conn, frame, Refusal::Forbidden);
+}
+
+/// Why a frame is refused before it runs: each reason carries its own status,
+/// so a temporary hold is never reported as an authorization denial.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Refusal {
+    /// The principal is not authorized: `403`.
+    Forbidden,
+    /// Strict mode holds the write until enforcement is in force (#4092):
+    /// `503`, retryable.
+    EnforcementPending,
+}
+
+impl Refusal {
+    fn status(self) -> u16 {
+        match self {
+            Refusal::Forbidden => 403,
+            Refusal::EnforcementPending => 503,
+        }
+    }
+
+    fn metric(self) -> &'static str {
+        match self {
+            Refusal::Forbidden => "rejected_forbidden",
+            Refusal::EnforcementPending => "rejected_enforcement_pending",
+        }
+    }
+
+    fn reason(self) -> &'static str {
+        match self {
+            Refusal::Forbidden => "forbidden",
+            Refusal::EnforcementPending => crate::engine_enforcement::STRICT_REFUSAL,
+        }
+    }
+
+    fn frame(self, frame: &ClientFrame) -> ServerFrame {
+        reject_frame_with(frame, self.status(), self.reason())
+    }
+}
+
+/// Whether strict engine enforcement (#4092) admits this client frame.
+pub(crate) fn strict_admits(server: &ServerImpl, frame: &ClientFrame) -> bool {
+    let status = &server.engine_enforcement;
+    if !status.strict() || status.effective() {
+        return true;
+    }
+    let (action, resource) = crate::security_mapping::falcon(frame);
+    status.admits(action, resource.kind)
+}
+
+/// [`strict_admits`] for a frame received on `channel` (#4092): a frame a
+/// peer forwarded on the authenticated cluster channel as a trusted operator
+/// action ([`nano_falcon_protocol::OPERATOR_MEMBER`]) keeps the exemption it
+/// had on the forwarding node. The member is ignored on the client channel,
+/// so a client can never claim it.
+pub(crate) fn strict_admits_on(
+    server: &ServerImpl,
+    channel: Channel,
+    text: &str,
+    frame: &ClientFrame,
+) -> bool {
+    // Strict off (the default) or policy in force: admit without re-parsing
+    // the frame text, so the hot forwarding path pays no second parse.
+    let status = &server.engine_enforcement;
+    if !status.strict() || status.effective() {
+        return true;
+    }
+    let operator =
+        matches!(channel, Channel::Cluster) && nano_falcon_protocol::decode_frame_operator(text);
+    operator || strict_admits(server, frame)
+}
+
+/// Refuses a frame before it runs, handing back a create's submission credit
+/// (see [`refuse_forbidden_frame`]).
+fn refuse_frame(
+    server: &ServerImpl,
+    conn: &Arc<Connection>,
+    frame: &ClientFrame,
+    refusal: Refusal,
+) {
+    crate::metrics::record_stream_frame(refusal.metric());
     if matches!(frame, ClientFrame::CreateInstance { .. })
         && consume_submission_credit(
             &conn.submission_outstanding,
@@ -3796,7 +4314,7 @@ fn refuse_forbidden_frame(server: &ServerImpl, conn: &Arc<Connection>, frame: &C
     {
         grant_submission_credit_if_clear(server, conn, 1);
     }
-    conn.send(reject_frame(frame, "forbidden"));
+    conn.send(refusal.frame(frame));
 }
 
 /// Grants `n` submission credits to a connection unless intake is hard-blocked,
@@ -4657,6 +5175,158 @@ mod registry_tests {
         assert!(!should_spawn_fire_and_forget(false, false, true));
     }
 
+    fn reply_test_connection(queue: usize) -> (Arc<Connection>, mpsc::Receiver<ServerFrame>) {
+        let (tx, rx) = mpsc::channel::<ServerFrame>(queue);
+        let conn = Arc::new(Connection {
+            id: 1,
+            tx,
+            subs: Mutex::new(HashMap::new()),
+            submission_outstanding: AtomicI64::new(0),
+            submission_window: 0,
+            create_slots: Arc::new(tokio::sync::Semaphore::new(0)),
+            await_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            limits: FalconLimits::client_from_env(),
+            closed: AtomicBool::new(false),
+            disconnected: tokio::sync::watch::channel(false).0,
+            wants_redispatch: Arc::new(AtomicBool::new(false)),
+            last_seen_ms: AtomicU64::new(0),
+            reply_overflow: Arc::new(AtomicUsize::new(0)),
+            shutdown: Notify::new(),
+        });
+        (conn, rx)
+    }
+
+    /// #3690: a committed reply must not be dropped by a full writer queue;
+    /// it waits for writer room and is delivered once the queue drains.
+    #[tokio::test]
+    async fn committed_reply_waits_for_a_full_writer_queue() {
+        let (conn, mut rx) = reply_test_connection(1);
+        assert!(conn.send(ServerFrame::Heartbeat), "fill the queue");
+        assert!(!conn.send(ServerFrame::Heartbeat), "the queue is full");
+        spawn_committed_reply(&conn, 5, Some(64 * 1024), async move {
+            (200, Some(serde_json::json!({"ok": true})))
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(matches!(rx.recv().await, Some(ServerFrame::Heartbeat)));
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap();
+        assert!(matches!(
+            reply,
+            Some(ServerFrame::CommandResult {
+                corr: 5,
+                status: 200,
+                body: Some(_)
+            })
+        ));
+    }
+
+    /// #3690: the owning peer's pipelined job completion (complete / fail /
+    /// throwError) is committed too, so a full writer queue must delay its
+    /// reply, never drop it.
+    #[tokio::test]
+    async fn owner_side_job_reply_waits_for_a_full_writer_queue() {
+        let (conn, mut rx) = reply_test_connection(1);
+        assert!(conn.send(ServerFrame::Heartbeat), "fill the queue");
+        pipeline_job_command(
+            &conn,
+            11,
+            Ok((Arc::new(Vec::new()), Commit::ready())),
+            Instant::now(),
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(matches!(rx.recv().await, Some(ServerFrame::Heartbeat)));
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap();
+        assert!(matches!(
+            reply,
+            Some(ServerFrame::CommandResult {
+                corr: 11,
+                status: 200,
+                ..
+            })
+        ));
+    }
+
+    /// #3690: in-flight committing writes (e.g. awaited creates waiting for
+    /// process completion) must not hold writer capacity, so activation and
+    /// control replies on the same link still go out meanwhile.
+    #[tokio::test]
+    async fn pending_committed_writes_hold_no_writer_capacity() {
+        let (conn, mut rx) = reply_test_connection(2);
+        for corr in 0..8 {
+            spawn_committed_reply(&conn, corr, None, std::future::pending());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(conn.send(ServerFrame::Heartbeat));
+        assert!(conn.send(ServerFrame::Heartbeat));
+        assert!(matches!(rx.recv().await, Some(ServerFrame::Heartbeat)));
+    }
+
+    /// #3690: a write on a connection that is already gone never applies, so
+    /// it never commits a result nobody can receive.
+    #[tokio::test]
+    async fn committed_reply_does_not_apply_on_a_closed_connection() {
+        let (conn, rx) = reply_test_connection(4);
+        drop(rx);
+        let applied = Arc::new(AtomicBool::new(false));
+        let flag = applied.clone();
+        spawn_committed_reply(&conn, 5, None, async move {
+            flag.store(true, Ordering::SeqCst);
+            (204, None)
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!applied.load(Ordering::SeqCst));
+    }
+
+    /// #3690: with a reduced peer message limit, a committed reply larger
+    /// than one message goes out as slices, each within the limit, through a
+    /// writer queue too small to hold them all (later slices wait for room,
+    /// never dropped), and reassembles to exactly the committed result.
+    #[tokio::test]
+    async fn oversized_committed_reply_is_sliced_within_the_peer_limit() {
+        let cap = 4096;
+        let (conn, mut rx) = reply_test_connection(1);
+        let body = serde_json::json!({
+            "evaluatedDecisions": (0..400)
+                .map(|i| serde_json::json!({"i": i, "output": "é\"x\n".repeat(8)}))
+                .collect::<Vec<_>>(),
+        });
+        assert!(serde_json::to_string(&body).unwrap().len() > 4 * cap);
+        let expected = body.clone();
+        spawn_committed_reply(&conn, 9, Some(cap), async move { (200, Some(body)) });
+        let mut slices = nano_falcon_protocol::reply_transfer::ReplyReassembly::new(usize::MAX);
+        let mut count = 0;
+        let done = loop {
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let len = serde_json::to_string(&frame).unwrap().len();
+            assert!(
+                len <= cap,
+                "a {len}-byte frame exceeds the {cap}-byte peer limit"
+            );
+            count += 1;
+            let ServerFrame::CommandResultSlice {
+                corr,
+                seq,
+                bytes,
+                last,
+            } = frame
+            else {
+                panic!("expected a slice, got {frame:?}");
+            };
+            assert_eq!(corr, 9);
+            if let Some(done) = slices.accept(corr, seq, &bytes, last).unwrap() {
+                break done;
+            }
+        };
+        assert!(count > 4);
+        assert_eq!(done, (200, Some(expected)));
+    }
+
     fn test_connection(id: ConnId) -> Arc<Connection> {
         let (tx, _rx) = mpsc::channel::<ServerFrame>(1);
         Arc::new(Connection {
@@ -4672,6 +5342,7 @@ mod registry_tests {
             disconnected: tokio::sync::watch::channel(false).0,
             wants_redispatch: Arc::new(AtomicBool::new(false)),
             last_seen_ms: AtomicU64::new(0),
+            reply_overflow: Arc::new(AtomicUsize::new(0)),
             shutdown: Notify::new(),
         })
     }
@@ -4700,6 +5371,7 @@ mod registry_tests {
             disconnected: tokio::sync::watch::channel(false).0,
             wants_redispatch: Arc::new(AtomicBool::new(false)),
             last_seen_ms: AtomicU64::new(0),
+            reply_overflow: Arc::new(AtomicUsize::new(0)),
             shutdown: Notify::new(),
         });
 
@@ -4764,6 +5436,24 @@ mod registry_tests {
             rx.try_recv().is_err(),
             "the intra-cluster peer wire is never reconciled or rejected"
         );
+    }
+
+    /// #4092 review: with strict mode off the gate admits a cluster frame
+    /// before reading its text, so a forwarded frame is never parsed twice.
+    #[test]
+    fn strict_off_admits_a_cluster_frame_without_parsing_it() {
+        let server = crate::ServerImpl::default();
+        assert!(!server.engine_enforcement.strict());
+        let cancel: ClientFrame = serde_json::from_value(serde_json::json!({
+            "type": "cancelInstance", "corr": 1, "instanceKey": "1"
+        }))
+        .expect("a cancel frame");
+        assert!(strict_admits_on(
+            &server,
+            Channel::Cluster,
+            "not json {",
+            &cancel
+        ));
     }
 
     /// Review on #2841: a halted dispatcher sweep counts a withheld create only
@@ -5030,9 +5720,155 @@ mod registry_tests {
             disconnected: tokio::sync::watch::channel(false).0,
             wants_redispatch: Arc::new(AtomicBool::new(false)),
             last_seen_ms: AtomicU64::new(0),
+            reply_overflow: Arc::new(AtomicUsize::new(0)),
             shutdown: Notify::new(),
         });
         (conn, rx)
+    }
+
+    /// #3899: a correlated `CommandResult` is never dropped by a full outbound
+    /// buffer. Under a large drain the dispatcher keeps the buffer full of
+    /// activations, so a reply that went through the drop-on-full path (e.g. a
+    /// timed-out job command's 503 for a command that applied later) was lost
+    /// and the worker saw "no commandResult; outcome unknown".
+    #[tokio::test]
+    async fn correlated_command_result_survives_a_full_outbound_buffer() {
+        let (conn, mut rx) = test_connection_with_rx(77, 2);
+        assert!(conn.send(ServerFrame::Heartbeat));
+        assert!(conn.send(ServerFrame::Heartbeat));
+        // Buffer full: an uncorrelated frame is shed (slow-consumer guard)...
+        assert!(!conn.send(ServerFrame::Heartbeat));
+        // ...but a correlated command result is still delivered.
+        conn.send(ServerFrame::CommandResult {
+            corr: 9,
+            status: 503,
+            body: None,
+        });
+        let mut got = false;
+        for _ in 0..3 {
+            match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
+                Ok(Some(ServerFrame::CommandResult { corr: 9, .. })) => {
+                    got = true;
+                    break;
+                }
+                Ok(Some(_)) => {}
+                _ => break,
+            }
+        }
+        assert!(got, "the correlated reply was dropped by a full buffer");
+        assert!(!conn.closed.load(Ordering::Relaxed));
+    }
+
+    /// #3899: when a client stops reading so long that overflowed replies pile
+    /// up past the bound, the connection is closed (the client sees the
+    /// disconnect) instead of silently dropping a result.
+    #[tokio::test]
+    async fn reply_overflow_past_the_bound_closes_the_connection() {
+        let (conn, _rx) = test_connection_with_rx(78, 1);
+        assert!(conn.send(ServerFrame::Heartbeat));
+        for corr in 1..=(REPLY_OVERFLOW_CAP as u64) {
+            assert!(conn.send(ServerFrame::CommandResult {
+                corr,
+                status: 200,
+                body: None,
+            }));
+        }
+        assert!(!conn.closed.load(Ordering::Relaxed));
+        assert!(!conn.send(ServerFrame::CommandResult {
+            corr: u64::MAX,
+            status: 200,
+            body: None,
+        }));
+        assert!(
+            conn.closed.load(Ordering::Relaxed),
+            "overflow must close, not drop"
+        );
+        assert!(
+            *conn.disconnected.subscribe().borrow(),
+            "overflow close must signal the writer so a stalled send is released"
+        );
+    }
+
+    /// #3899: an awaited instance's `InstanceCompleted` is a correlated reply
+    /// sent exactly once, so a full buffer must not drop it either.
+    #[tokio::test]
+    async fn correlated_instance_completed_survives_a_full_outbound_buffer() {
+        let (conn, mut rx) = test_connection_with_rx(79, 1);
+        assert!(conn.send(ServerFrame::Heartbeat));
+        assert!(!conn.send(ServerFrame::Heartbeat));
+        assert!(conn.send(ServerFrame::InstanceCompleted {
+            corr: 5,
+            process_instance_key: "1".into(),
+            process_completed: true,
+            variables: serde_json::Value::Null,
+        }));
+        let mut got = false;
+        for _ in 0..2 {
+            match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
+                Ok(Some(ServerFrame::InstanceCompleted { corr: 5, .. })) => {
+                    got = true;
+                    break;
+                }
+                Ok(Some(_)) => {}
+                _ => break,
+            }
+        }
+        assert!(got, "the awaited completion was dropped by a full buffer");
+    }
+
+    /// #3899: the overflow-close path ends a writer stalled on a peer that
+    /// stopped reading, releasing a reader blocked in `send_committed`.
+    #[tokio::test(start_paused = true)]
+    async fn reply_overflow_close_releases_a_send_blocked_behind_a_stalled_writer() {
+        let (conn, rx) = test_connection_with_rx(80, 1);
+        let sink = Box::pin(futures_util::sink::unfold((), |(), _m: Message| {
+            std::future::pending::<Result<(), ()>>()
+        }));
+        let writer = tokio::spawn(writer_task(
+            Arc::new(AtomicBool::new(false)),
+            sink,
+            rx,
+            Arc::new(Notify::new()),
+            conn.disconnected.subscribe(),
+        ));
+        // Fill the buffer behind the stalled writer.
+        for _ in 0..8 {
+            conn.send(ServerFrame::Heartbeat);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!conn.send(ServerFrame::Heartbeat), "buffer is full");
+        let blocked = {
+            let conn = conn.clone();
+            tokio::spawn(async move {
+                conn.send_committed(ServerFrame::CommandResult {
+                    corr: 1,
+                    status: 200,
+                    body: None,
+                })
+                .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(!blocked.is_finished(), "the inline reply is blocked");
+        conn.reply_overflow
+            .store(REPLY_OVERFLOW_CAP, Ordering::Release);
+        assert!(!conn.send(ServerFrame::CommandResult {
+            corr: 2,
+            status: 200,
+            body: None,
+        }));
+        tokio::time::timeout(Duration::from_secs(1), writer)
+            .await
+            .expect("writer stops on overflow close")
+            .unwrap();
+        let delivered = tokio::time::timeout(Duration::from_secs(1), blocked)
+            .await
+            .expect("blocked send released")
+            .unwrap();
+        assert!(
+            !delivered,
+            "the blocked send fails: the client sees a disconnect"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -5101,6 +5937,7 @@ mod registry_tests {
         let registry = Registry::new();
         let (conn, mut rx) = test_connection_with_rx(7, 8);
         let publish = |corr: u64, business_id: String| ClientFrame::PublishMessage {
+            synchronous_correlation: false,
             corr,
             name: "m".into(),
             correlation_key: "k".into(),
@@ -5151,6 +5988,7 @@ mod registry_tests {
         let registry = Registry::new();
         let (conn, mut rx) = test_connection_with_rx(7, 8);
         let publish = |corr: u64, message_key: Option<String>| ClientFrame::PublishMessage {
+            synchronous_correlation: false,
             corr,
             name: "m".into(),
             correlation_key: "k".into(),
@@ -5197,6 +6035,7 @@ mod registry_tests {
         let (conn, mut rx) = test_connection_with_rx(7, 8);
         let publish = |corr: u64, time_to_live: Option<u64>, message_id: Option<&str>| {
             ClientFrame::PublishMessage {
+                synchronous_correlation: false,
                 corr,
                 name: "m".into(),
                 correlation_key: "k".into(),
@@ -5861,8 +6700,9 @@ mod asyncapi_spec_guard {
         "heartbeat",
     ];
 
-    /// Every server→client frame — `ServerFrame` has no internal-only variants,
-    /// so this is the full enum and the guard below derives it from the type.
+    /// The public server→client frames: every `ServerFrame` variant except the
+    /// intra-cluster ones in `INTERNAL_SERVER`; the guard below derives both
+    /// from the type.
     const PUBLIC_SERVER: &[&str] = &[
         "welcome",
         "job",
@@ -5873,6 +6713,10 @@ mod asyncapi_spec_guard {
         "workerAdvice",
         "heartbeat",
     ];
+
+    /// Server frames sent only on the authenticated `/cluster` channel, never
+    /// to a public `/falcon` client, and therefore absent from the spec.
+    const INTERNAL_SERVER: &[&str] = &["commandResultSlice"];
 
     /// Compile-time tripwire: an exhaustive match (no `_` arm) over every
     /// `ServerFrame` variant. Adding a variant breaks the build *here*, forcing
@@ -5890,6 +6734,9 @@ mod asyncapi_spec_guard {
             | ServerFrame::Pressure { .. }
             | ServerFrame::WorkerAdvice { .. }
             | ServerFrame::Heartbeat => {}
+            // Intra-cluster only (#3690): never sent on `/falcon`, so not in
+            // the public spec — listed in `INTERNAL_SERVER` instead.
+            ServerFrame::CommandResultSlice { .. } => {}
         }
     }
 
@@ -5950,6 +6797,12 @@ mod asyncapi_spec_guard {
                 recommended_concurrency: 1,
             },
             ServerFrame::Heartbeat,
+            ServerFrame::CommandResultSlice {
+                corr: 1,
+                seq: 0,
+                bytes: String::new(),
+                last: true,
+            },
         ];
         let tags: BTreeSet<String> = all
             .iter()
@@ -5961,7 +6814,11 @@ mod asyncapi_spec_guard {
                     .to_string()
             })
             .collect();
-        let expected: BTreeSet<String> = PUBLIC_SERVER.iter().map(|s| s.to_string()).collect();
+        let expected: BTreeSet<String> = PUBLIC_SERVER
+            .iter()
+            .chain(INTERNAL_SERVER)
+            .map(|s| s.to_string())
+            .collect();
         assert_eq!(
             tags, expected,
             "ServerFrame's serialized `type` tags drifted from the documented server frames."
@@ -6766,6 +7623,11 @@ mod asyncapi_spec_guard {
             "applyResourceDeletion" => json!({
                 "type": tag, "corr": 1, "partition": 1, "resourceKey": 1, "kind": "Process"
             }),
+            "forwardInstanceLessCreate" => json!({
+                "type": tag, "corr": 1,
+                "command": {"EvaluateConditionalStartEvents": {"variables": {}}},
+                "forwardId": "f", "recoverOnly": true
+            }),
             "installDeployment" => json!({"type": tag, "corr": 1, "events": []}),
             "installDeploymentIntoPartition" => json!({
                 "type": tag, "corr": 1, "partition": 1, "version": 1, "events": []
@@ -6957,8 +7819,15 @@ mod asyncapi_spec_guard {
             .expect("x-nano-limits is a map");
         let mut out = Vec::new();
         let envs: BTreeSet<&str> = limits.values().filter_map(|l| l["env"].as_str()).collect();
-        let text = spec.to_string();
-        for word in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+        // Scan the decoded strings, not `spec.to_string()`: serialized JSON
+        // escapes a newline as `\\n`, gluing an `n` onto the next word
+        // (`nNANOBPMN_...`) so a misspelled env var there escaped the check.
+        let mut strings = Vec::new();
+        collect_strings(spec, &mut strings);
+        for word in strings
+            .iter()
+            .flat_map(|t| t.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')))
+        {
             if (word.starts_with("NANOBPMN_") || word.starts_with("NANOBPM_"))
                 && !envs.contains(word)
             {
@@ -7007,6 +7876,39 @@ mod asyncapi_spec_guard {
             }
         }
         out
+    }
+
+    /// Every string in the spec, keys and values, decoded (no JSON escapes).
+    fn collect_strings<'a>(node: &'a Value, out: &mut Vec<&'a str>) {
+        match node {
+            Value::Object(map) => {
+                for (k, v) in map {
+                    out.push(k);
+                    collect_strings(v, out);
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|v| collect_strings(v, out)),
+            Value::String(s) => out.push(s),
+            _ => {}
+        }
+    }
+
+    /// #3599: an env var right after a newline must still be checked, and
+    /// so must one after any other character JSON escapes.
+    #[test]
+    fn misspelled_env_after_escaped_char_is_caught() {
+        let base = spec_json();
+        for sep in ["\n", "\t", "\"", "\\"] {
+            let mut spec = base.clone();
+            let desc = spec["info"]["description"].as_str().unwrap().to_string();
+            spec["info"]["description"] = json!(format!("{desc}{sep}NANOBPMN_FALCON_MAX_AWAIT"));
+            assert!(
+                stale_limit_prose(&spec)
+                    .iter()
+                    .any(|e| e.starts_with("NANOBPMN_FALCON_MAX_AWAIT:")),
+                "misspelling after {sep:?} passed"
+            );
+        }
     }
 
     #[test]
@@ -7455,6 +8357,7 @@ mod limits_tests {
             disconnected: tokio::sync::watch::channel(false).0,
             wants_redispatch: Arc::new(AtomicBool::new(false)),
             last_seen_ms: AtomicU64::new(0),
+            reply_overflow: Arc::new(AtomicUsize::new(0)),
             shutdown: Notify::new(),
         });
         (conn, rx)
@@ -7526,6 +8429,63 @@ mod limits_tests {
         let l = FalconLimits::cluster();
         assert!(!l.enforce_submission_window);
         assert_eq!(l.max_subscriptions, usize::MAX);
+    }
+
+    /// A forwarded hard pause waits for a commit and then for the exporter's
+    /// acknowledgement (#3448); it must not stall the peer read loop: a frame
+    /// sent after it on the same connection is answered while it is pending.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pending_exporting_pause_does_not_block_the_peer_read_loop() {
+        let server = ServerImpl::default();
+        let registry = Registry::new();
+        let (conn, mut rx) = conn_with(limits(0), 1);
+        // Hold the partition worker so the pause stays pending (neither
+        // committed nor acknowledged by the exporter) until released.
+        let (release, hold) = std::sync::mpsc::channel::<()>();
+        let only = server.engine.all().first().cloned().expect("partition 0");
+        only.spawn_job(move |_journal| {
+            let _ = hold.recv();
+        });
+        let pause = ClientFrame::ExportingPhase {
+            corr: 7,
+            partition: 0,
+            phase: Some(nanobpmn_engine_core::ExportingPhase::Paused),
+            revision: 1,
+        };
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            handle_client_frame(&server, &registry, &conn, "w", pause, Channel::Client),
+        )
+        .await
+        .expect("the pending pause must not block the read loop");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            handle_client_frame(
+                &server,
+                &registry,
+                &conn,
+                "w",
+                subscribe("a"),
+                Channel::Client,
+            ),
+        )
+        .await
+        .expect("the second frame is handled");
+        let first = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("a reply arrives");
+        assert_eq!(status(first), 429, "the second frame is answered first");
+        release.send(()).expect("release the partition worker");
+        let paused = tokio::time::timeout(std::time::Duration::from_secs(30), rx.recv())
+            .await
+            .expect("the pause reply arrives once released");
+        match paused {
+            Some(ServerFrame::CommandResult { corr, status, .. }) => {
+                assert_eq!(corr, 7);
+                assert_eq!(status, 200);
+            }
+            other => panic!("expected the pause CommandResult, got {other:?}"),
+        }
     }
 
     #[tokio::test]
@@ -8095,6 +9055,30 @@ mod reject_frame_tests {
         assert_eq!(rest_create_problem(400, p(400, "INVALID_ARGUMENT")).0, 400);
     }
 
+    /// The leader-forward fallback and the local REST create share
+    /// `stream_create_outcome`, so a FORBIDDEN problem on the 500 variant
+    /// is 403 on both (the fallback used to hard-code 500).
+    #[test]
+    fn stream_create_outcome_keeps_forbidden_on_the_500_variant() {
+        use crate::apis::process_instance::CreateProcessInstanceResponse as Resp;
+        let p = |status: u16, title: &str| crate::models::ProblemDetail {
+            r_type: "about:blank".into(),
+            title: title.into(),
+            status,
+            detail: "d".into(),
+            instance: String::new(),
+        };
+        let forbidden =
+            Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p(403, "FORBIDDEN"));
+        assert_eq!(
+            stream_create_outcome(forbidden),
+            Err((403, "d".to_string()))
+        );
+        let internal =
+            Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p(500, "INTERNAL"));
+        assert_eq!(stream_create_outcome(internal), Err((500, "d".to_string())));
+    }
+
     /// A denied, correlated frame keeps its correlation id on the 403; only an
     /// uncorrelated frame gets `0`.
     #[test]
@@ -8113,6 +9097,29 @@ mod reject_frame_tests {
         match reject_frame(&ClientFrame::Heartbeat, "forbidden") {
             ServerFrame::CommandResult { corr, .. } => assert_eq!(corr, 0),
             other => panic!("unexpected frame {other:?}"),
+        }
+    }
+
+    /// #4092: a strict-mode hold is a retryable `503`, a denial a `403`; both
+    /// keep the correlation id.
+    #[test]
+    fn refusals_carry_their_own_status() {
+        let frame = ClientFrame::GetByKey {
+            corr: 9,
+            kind: ReadKind::Incident,
+            key: 7,
+        };
+        for (refusal, want) in [
+            (Refusal::Forbidden, 403),
+            (Refusal::EnforcementPending, 503),
+        ] {
+            match refusal.frame(&frame) {
+                ServerFrame::CommandResult { corr, status, body } => {
+                    assert_eq!((corr, status), (9, want));
+                    assert_eq!(body, Some(Value::String(refusal.reason().to_string())));
+                }
+                other => panic!("unexpected frame {other:?}"),
+            }
         }
     }
 }
@@ -8529,6 +9536,7 @@ mod subscription_caller_tests {
             disconnected: tokio::sync::watch::channel(false).0,
             wants_redispatch: Arc::new(AtomicBool::new(false)),
             last_seen_ms: AtomicU64::new(0),
+            reply_overflow: Arc::new(AtomicUsize::new(0)),
             shutdown: Notify::new(),
         });
         (conn, rx)
@@ -8548,8 +9556,14 @@ mod job_command_reply_tests {
     async fn acked_write_replies_200() {
         let (tx, rx) = oneshot::channel();
         tx.send(()).unwrap();
-        assert_eq!(job_command_reply(Commit::from_ack(rx)).await, (200, None));
-        assert_eq!(job_command_reply(Commit::ready()).await, (200, None));
+        assert_eq!(
+            job_command_reply(Commit::from_ack(rx), std::time::Duration::ZERO).await,
+            (200, None)
+        );
+        assert_eq!(
+            job_command_reply(Commit::ready(), std::time::Duration::ZERO).await,
+            (200, None)
+        );
     }
 
     /// The defect class: `Commit::wait` resolves when the writer vanishes
@@ -8563,8 +9577,14 @@ mod job_command_reply_tests {
             503,
             Some(Value::String(JOB_COMMAND_NOT_DURABLE.to_string())),
         );
-        assert_eq!(job_command_reply(Commit::from_ack(rx)).await, expected);
-        assert_eq!(job_command_reply(Commit::failed()).await, expected);
+        assert_eq!(
+            job_command_reply(Commit::from_ack(rx), std::time::Duration::ZERO).await,
+            expected
+        );
+        assert_eq!(
+            job_command_reply(Commit::failed(), std::time::Duration::ZERO).await,
+            expected
+        );
     }
 
     /// #3270 defect class: a write the writer never answers (neither acked nor
@@ -8576,8 +9596,13 @@ mod job_command_reply_tests {
         let (_held_tx, rx) = oneshot::channel::<()>();
         let before = crate::metrics::job_ack_timeouts();
         let limit = std::time::Duration::from_secs(30);
-        let result = super::await_job_ack(Commit::from_ack(rx), limit).await;
+        let result =
+            super::await_job_ack(Commit::from_ack(rx), limit, std::time::Duration::ZERO).await;
         assert_eq!(result, Err(super::JOB_COMMAND_ACK_TIMED_OUT));
+        assert_eq!(
+            super::take_last_ack_timeout_stage(),
+            Some(super::JobAckStage::DurableWrite)
+        );
         assert!(crate::metrics::job_ack_timeouts() > before);
     }
 
@@ -8586,7 +9611,8 @@ mod job_command_reply_tests {
     #[tokio::test(start_paused = true)]
     async fn stream_reply_for_an_unanswered_write_is_bounded() {
         let (_held_tx, rx) = oneshot::channel::<()>();
-        let (status, body) = job_command_reply(Commit::from_ack(rx)).await;
+        let (status, body) =
+            job_command_reply(Commit::from_ack(rx), std::time::Duration::ZERO).await;
         assert_eq!(status, 503);
         assert_eq!(
             body,
@@ -8615,5 +9641,404 @@ mod job_command_reply_tests {
             super::parse_job_ack_timeout(Some("10")),
             Duration::from_secs(1)
         );
+    }
+}
+
+/// The `CommandResult` answering a collection frame (#3374): with a `page`
+/// request, one byte-bounded [`nano_falcon_protocol::collection_page::CollectionPage`]
+/// sized to the peer WebSocket message limit; without one (an older gateway),
+/// the legacy whole key array. A listing error answers its non-200 — never a
+/// partial list.
+fn key_listing_reply(
+    corr: u64,
+    page: Option<nano_falcon_protocol::collection_page::CollectionPageRequest>,
+    keys: Result<Vec<u64>, (u16, String)>,
+) -> ServerFrame {
+    key_listing_reply_within(corr, page, keys, own_page_budget(page.as_ref()))
+}
+
+/// The `CommandResult` answering `CollectInstanceFacts` (#3411): with a `page`
+/// request, one byte-bounded [`nano_falcon_protocol::collection_page::FactPage`];
+/// without one (an older gateway), the legacy whole fact array. An error
+/// answers its non-200 — never a partial list.
+fn fact_listing_reply(
+    corr: u64,
+    page: Option<nano_falcon_protocol::collection_page::CollectionPageRequest>,
+    facts: Result<Vec<nano_falcon_protocol::collection_page::KeyedFact>, (u16, String)>,
+) -> ServerFrame {
+    fact_listing_reply_within(corr, page, facts, own_page_budget(page.as_ref()))
+}
+
+/// The page byte budget for a reply from this node: its own peer WebSocket
+/// limit, clamped to the requesting gateway's.
+fn own_page_budget(
+    page: Option<&nano_falcon_protocol::collection_page::CollectionPageRequest>,
+) -> usize {
+    let own = nano_server_raft::raft_net::max_cluster_ws_message_bytes();
+    page.map_or_else(
+        || nano_falcon_protocol::collection_page::collection_page_budget(own),
+        |req| nano_falcon_protocol::collection_page::request_page_budget(own, req),
+    )
+}
+
+/// [`key_listing_reply`] with an explicit page byte budget.
+fn key_listing_reply_within(
+    corr: u64,
+    page: Option<nano_falcon_protocol::collection_page::CollectionPageRequest>,
+    keys: Result<Vec<u64>, (u16, String)>,
+    budget_bytes: usize,
+) -> ServerFrame {
+    listing_reply(corr, page, keys, |keys, req| match req {
+        None => Ok(Value::from(keys)),
+        Some(req) => serde_json::to_value(nano_falcon_protocol::collection_page::page_keys(
+            keys,
+            req.after,
+            budget_bytes,
+        ))
+        .map_err(encode_failed),
+    })
+}
+
+/// [`fact_listing_reply`] with an explicit page byte budget.
+fn fact_listing_reply_within(
+    corr: u64,
+    page: Option<nano_falcon_protocol::collection_page::CollectionPageRequest>,
+    facts: Result<Vec<nano_falcon_protocol::collection_page::KeyedFact>, (u16, String)>,
+    budget_bytes: usize,
+) -> ServerFrame {
+    listing_reply(corr, page, facts, |facts, req| match req {
+        None => Ok(Value::Array(facts.into_iter().map(|f| f.fact).collect())),
+        Some(req) => {
+            // A single fact over the page budget cannot be sent within the
+            // peer message limit: answer a bounded 413, never an oversized
+            // frame that disconnects the peer (#3411 review).
+            let page =
+                nano_falcon_protocol::collection_page::page_facts(facts, req.after, budget_bytes)
+                    .map_err(|e| (413, e.to_string()))?;
+            serde_json::to_value(page).map_err(encode_failed)
+        }
+    })
+}
+
+/// A page that failed to encode answers 500.
+fn encode_failed(e: serde_json::Error) -> (u16, String) {
+    (500, format!("collection page encode failed: {e}"))
+}
+
+/// The ONE reply shape behind every collection frame: a listing error answers
+/// its non-200, else `encode` (given the page request, if any) is the 200 body;
+/// an encode failure answers 500 — never a partial list.
+fn listing_reply<T>(
+    corr: u64,
+    page: Option<nano_falcon_protocol::collection_page::CollectionPageRequest>,
+    listing: Result<T, (u16, String)>,
+    encode: impl FnOnce(
+        T,
+        Option<nano_falcon_protocol::collection_page::CollectionPageRequest>,
+    ) -> Result<Value, (u16, String)>,
+) -> ServerFrame {
+    match listing.and_then(|items| encode(items, page)) {
+        Ok(body) => ServerFrame::CommandResult {
+            corr,
+            status: 200,
+            body: Some(body),
+        },
+        Err((status, message)) => ServerFrame::CommandResult {
+            corr,
+            status,
+            body: Some(Value::String(message)),
+        },
+    }
+}
+
+#[cfg(test)]
+mod collection_paging_tests {
+    use nano_falcon_protocol::collection_page::{
+        CollectionPage, CollectionPageRequest, collect_paged, collection_page_budget,
+        request_page_budget,
+    };
+    use nano_server_raft::raft_net::{rpc_cap_from_config, ws_message_bytes_for_rpc_cap};
+
+    use super::*;
+
+    /// #3374: under the smallest `NANOBPMN_RAFT_MAX_RPC_BYTES`, an owner's
+    /// whole answer overflows the peer WebSocket message limit, but every
+    /// paged reply frame fits it and the gateway's walk collects every key
+    /// exactly once.
+    #[test]
+    fn paged_replies_fit_the_peer_message_limit_under_a_small_rpc_cap() {
+        let ws_cap = ws_message_bytes_for_rpc_cap(rpc_cap_from_config(Some(1)));
+        let keys: Vec<u64> = (0..60_000u64)
+            .map(|i| 2_251_799_813_685_248 + i * 3)
+            .collect();
+        let whole = serde_json::to_string(&key_listing_reply_within(
+            1,
+            None,
+            Ok(keys.clone()),
+            collection_page_budget(ws_cap),
+        ))
+        .unwrap();
+        assert!(whole.len() > ws_cap, "the fixture must overflow the limit");
+
+        let mut pages = 0usize;
+        let got = {
+            let mut walk = std::pin::pin!(collect_paged(ws_cap, |req: CollectionPageRequest| {
+                pages += 1;
+                let frame = key_listing_reply_within(
+                    7,
+                    Some(req),
+                    Ok(keys.clone()),
+                    collection_page_budget(ws_cap),
+                );
+                let wire = serde_json::to_string(&frame).unwrap();
+                assert!(
+                    wire.len() <= ws_cap,
+                    "page frame {} > limit {ws_cap}",
+                    wire.len()
+                );
+                let ServerFrame::CommandResult {
+                    status: 200,
+                    body: Some(body),
+                    ..
+                } = frame
+                else {
+                    panic!("a 200 page");
+                };
+                std::future::ready(serde_json::from_value::<CollectionPage>(body).map_err(|_| ()))
+            }));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            let std::task::Poll::Ready(got) = walk.as_mut().poll(&mut cx) else {
+                panic!("ready fetches complete in one poll");
+            };
+            got
+        };
+        assert_eq!(got.unwrap(), keys);
+        assert!(pages > 1, "the walk paged");
+    }
+
+    /// #3690 review: a committed forwarded-create reply from an owner on the
+    /// default RPC cap to a gateway on the smallest is sliced against the
+    /// gateway's advertised limit, so every frame fits the gateway; a frame
+    /// from an older gateway (no advertised limit) falls back to the owner's.
+    #[test]
+    fn committed_replies_fit_a_gateway_with_a_smaller_cap_than_the_owner() {
+        let owner_cap = ws_message_bytes_for_rpc_cap(rpc_cap_from_config(None));
+        let gateway_cap = ws_message_bytes_for_rpc_cap(rpc_cap_from_config(Some(1)));
+        assert!(gateway_cap < owner_cap, "the fixture needs unequal caps");
+        let cap = reply_slice_cap(owner_cap, Some(gateway_cap as u64));
+        assert_eq!(cap, gateway_cap);
+        assert_eq!(reply_slice_cap(owner_cap, None), owner_cap);
+        assert_eq!(
+            reply_slice_cap(gateway_cap, Some(owner_cap as u64)),
+            gateway_cap
+        );
+        // A reply between the two limits: unsliced under the owner's cap alone.
+        let body = Value::String("x".repeat(gateway_cap + (owner_cap - gateway_cap) / 2));
+        let frames =
+            nano_falcon_protocol::reply_transfer::slice_reply(7, 200, Some(body), cap).unwrap();
+        assert!(frames.len() > 1, "the reply was sliced");
+        for frame in &frames {
+            let wire = serde_json::to_string(frame).unwrap();
+            assert!(
+                wire.len() <= gateway_cap,
+                "frame {} > gateway limit {gateway_cap}",
+                wire.len()
+            );
+        }
+    }
+
+    /// Both forwarded-create frames carry the gateway's receive limit, and
+    /// decode without it from an older peer.
+    #[test]
+    fn forwarded_creates_carry_the_gateway_reply_limit_wire_compatibly() {
+        let with = serde_json::json!({"type":"forwardCreate","corr":1,"maxReplyBytes":4096});
+        let without = serde_json::json!({"type":"forwardCreate","corr":1});
+        match serde_json::from_value::<ClientFrame>(with).unwrap() {
+            ClientFrame::ForwardCreate {
+                max_reply_bytes, ..
+            } => {
+                assert_eq!(max_reply_bytes, Some(4096))
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match serde_json::from_value::<ClientFrame>(without).unwrap() {
+            ClientFrame::ForwardCreate {
+                max_reply_bytes, ..
+            } => assert_eq!(max_reply_bytes, None),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    /// A gateway with a SMALLER receive cap than the owner (owner on the
+    /// default RPC cap, gateway on the smallest): every page frame the owner
+    /// builds for the gateway's advertised limit fits the gateway's limit.
+    #[test]
+    fn pages_fit_a_gateway_with_a_smaller_cap_than_the_owner() {
+        let owner_cap = ws_message_bytes_for_rpc_cap(rpc_cap_from_config(None));
+        let gateway_cap = ws_message_bytes_for_rpc_cap(rpc_cap_from_config(Some(1)));
+        assert!(gateway_cap < owner_cap, "the fixture needs unequal caps");
+        let keys: Vec<u64> = (0..60_000u64)
+            .map(|i| 2_251_799_813_685_248 + i * 3)
+            .collect();
+        let mut pages = 0usize;
+        let got = {
+            let mut walk =
+                std::pin::pin!(collect_paged(gateway_cap, |req: CollectionPageRequest| {
+                    pages += 1;
+                    let frame = key_listing_reply_within(
+                        7,
+                        Some(req),
+                        Ok(keys.clone()),
+                        request_page_budget(owner_cap, &req),
+                    );
+                    let wire = serde_json::to_string(&frame).unwrap();
+                    assert!(
+                        wire.len() <= gateway_cap,
+                        "page frame {} > gateway limit {gateway_cap}",
+                        wire.len()
+                    );
+                    let ServerFrame::CommandResult {
+                        body: Some(body), ..
+                    } = frame
+                    else {
+                        panic!("a page");
+                    };
+                    std::future::ready(
+                        serde_json::from_value::<CollectionPage>(body).map_err(|_| ()),
+                    )
+                }));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            let std::task::Poll::Ready(got) = walk.as_mut().poll(&mut cx) else {
+                panic!("ready fetches complete in one poll");
+            };
+            got
+        };
+        assert_eq!(got.unwrap(), keys);
+        assert!(pages > 1);
+    }
+
+    /// Without a page request (an older gateway) the reply keeps the legacy
+    /// bare-array shape; a listing error answers its non-200 either way.
+    #[test]
+    fn legacy_and_error_replies_are_unchanged() {
+        let ServerFrame::CommandResult { body, .. } =
+            key_listing_reply_within(1, None, Ok(vec![3, 1]), 64)
+        else {
+            panic!("a command result");
+        };
+        assert_eq!(body, Some(serde_json::json!([3, 1])));
+        for page in [None, Some(CollectionPageRequest::default())] {
+            let ServerFrame::CommandResult { status, body, .. } =
+                key_listing_reply_within(1, page, Err((503, "lagging".into())), 64)
+            else {
+                panic!("a command result");
+            };
+            assert_eq!((status, body), (503, Some(serde_json::json!("lagging"))));
+        }
+    }
+
+    /// #3411: an owner's whole `CollectInstanceFacts` answer overflows the
+    /// peer WebSocket message limit under the smallest RPC cap, but every
+    /// paged fact frame fits it and the walk collects every fact exactly once.
+    /// Without a page request the reply keeps the legacy bare fact array.
+    #[test]
+    fn paged_fact_replies_fit_the_peer_message_limit() {
+        use nano_falcon_protocol::collection_page::{FactPage, KeyedFact, collect_paged_facts};
+        let ws_cap = ws_message_bytes_for_rpc_cap(rpc_cap_from_config(Some(1)));
+        let facts: Vec<KeyedFact> = (0..20_000u64)
+            .map(|i| {
+                let key = 2_251_799_813_685_248 + i * 3;
+                KeyedFact {
+                    key,
+                    fact: serde_json::json!({"key": key, "ancestorKeys": [], "activeIncidentKeys": []}),
+                }
+            })
+            .collect();
+        let budget = collection_page_budget(ws_cap);
+        let whole = serde_json::to_string(&fact_listing_reply_within(
+            1,
+            None,
+            Ok(facts.clone()),
+            budget,
+        ))
+        .unwrap();
+        assert!(whole.len() > ws_cap, "the fixture must overflow the limit");
+        let ServerFrame::CommandResult { body, .. } =
+            fact_listing_reply_within(1, None, Ok(facts[..2].to_vec()), budget)
+        else {
+            panic!("a command result");
+        };
+        assert_eq!(
+            body,
+            Some(serde_json::json!([facts[0].fact, facts[1].fact]))
+        );
+
+        let mut pages = 0usize;
+        let got = {
+            let mut walk =
+                std::pin::pin!(collect_paged_facts(ws_cap, |req: CollectionPageRequest| {
+                    pages += 1;
+                    let frame = fact_listing_reply_within(
+                        7,
+                        Some(req),
+                        Ok(facts.clone()),
+                        request_page_budget(ws_cap, &req),
+                    );
+                    let wire = serde_json::to_string(&frame).unwrap();
+                    assert!(
+                        wire.len() <= ws_cap,
+                        "page frame {} > limit {ws_cap}",
+                        wire.len()
+                    );
+                    let ServerFrame::CommandResult {
+                        status: 200,
+                        body: Some(body),
+                        ..
+                    } = frame
+                    else {
+                        panic!("a 200 page");
+                    };
+                    std::future::ready(serde_json::from_value::<FactPage>(body).map_err(|_| ()))
+                }));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            let std::task::Poll::Ready(got) = walk.as_mut().poll(&mut cx) else {
+                panic!("ready fetches complete in one poll");
+            };
+            got
+        };
+        assert_eq!(got.unwrap(), facts);
+        assert!(pages > 1, "the walk paged");
+        let ServerFrame::CommandResult { status, .. } = fact_listing_reply_within(
+            1,
+            Some(CollectionPageRequest::default()),
+            Err((503, "lagging".into())),
+            64,
+        ) else {
+            panic!("a command result");
+        };
+        assert_eq!(status, 503);
+    }
+
+    /// #3411 review: one fact larger than the page budget answers a bounded
+    /// 413 — a small frame — instead of an oversized page that would
+    /// disconnect the peer on every attempt.
+    #[test]
+    fn oversized_single_fact_answers_bounded_413() {
+        let big = nano_falcon_protocol::collection_page::KeyedFact {
+            key: 1,
+            fact: serde_json::json!({"activeIncidentKeys": (0..5000u64).collect::<Vec<_>>()}),
+        };
+        let budget = 4096;
+        let frame = fact_listing_reply_within(
+            1,
+            Some(CollectionPageRequest::default()),
+            Ok(vec![big]),
+            budget,
+        );
+        assert!(serde_json::to_string(&frame).unwrap().len() <= budget);
+        let ServerFrame::CommandResult { status, .. } = frame else {
+            panic!("a command result");
+        };
+        assert_eq!(status, 413);
     }
 }

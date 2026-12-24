@@ -1,0 +1,902 @@
+//! `jobs` family declarations (ADR 0073, seam (b)).
+//!
+//! `POST /v2/jobs/search` reads through [`JOBS`]: the gateway translates the
+//! request filter into predicates on the declared fields (each one implied by
+//! the filter, so SQL only ever narrows to a superset), decides whatever SQL
+//! cannot express with the shared in-memory matcher as a residual over
+//! [`job_on`], and fetches the wide rows of the returned page only.
+//!
+//! Every filterable field is served by an index below (or by the rowid /
+//! `idx_jobs_instance`); every sortable field is a `NOT NULL` column whose
+//! SQLite order is the reference `sort_items` order.
+
+use nanobpmn_engine_core::JobState;
+use rusqlite::{Connection, OptionalExtension};
+
+use crate::JobRow;
+use crate::query::{
+    ColumnType, FieldDecl, IndexDecl, LiteralGuard, Op, ReadModelError, ResourceDecl,
+};
+
+/// Operators on an engine-key or exact-text field.
+const EXACT: &[Op] = &[Op::Eq, Op::Neq, Op::In, Op::NotIn];
+
+/// [`EXACT`] plus the range a `$like` literal prefix narrows to (#3983).
+const EXACT_PREFIX: &[Op] = &[Op::Eq, Op::Neq, Op::In, Op::NotIn, Op::Gte, Op::Lt];
+
+/// The `jobs` table as a searchable resource. Field names are the REST
+/// filter / sort field names.
+pub const JOBS: ResourceDecl = ResourceDecl {
+    name: "jobs",
+    table: "jobs",
+    key_column: "key",
+    identity: &[],
+    fields: &[
+        FieldDecl {
+            name: "jobKey",
+            column: "key",
+            ty: ColumnType::Key,
+            ops: EXACT,
+            sortable: true,
+        },
+        FieldDecl {
+            name: "processInstanceKey",
+            column: "instance_key",
+            ty: ColumnType::Key,
+            ops: EXACT,
+            sortable: true,
+        },
+        FieldDecl {
+            name: "elementInstanceKey",
+            column: "element_instance_key",
+            ty: ColumnType::Key,
+            ops: EXACT,
+            sortable: true,
+        },
+        FieldDecl {
+            name: "processDefinitionKey",
+            column: "process_definition_key",
+            ty: ColumnType::Text,
+            ops: EXACT,
+            sortable: false,
+        },
+        FieldDecl {
+            name: "type",
+            column: "job_type",
+            ty: ColumnType::Text,
+            ops: EXACT_PREFIX,
+            sortable: true,
+        },
+        FieldDecl {
+            name: "elementId",
+            column: "element_id",
+            ty: ColumnType::Text,
+            ops: EXACT_PREFIX,
+            sortable: true,
+        },
+        FieldDecl {
+            name: "processDefinitionId",
+            column: "process_definition_id",
+            ty: ColumnType::Text,
+            ops: EXACT,
+            sortable: true,
+        },
+        // Stored state code (see [`state_code`]); not sortable: REST sorts
+        // by the state's NAME, which orders differently from the code.
+        FieldDecl {
+            name: "state",
+            column: "state",
+            ty: ColumnType::Integer,
+            ops: EXACT,
+            sortable: false,
+        },
+        // The REST filter treats `0` as "absent": the gateway adds a
+        // `> 0` term to every value operator and spells `$exists` as
+        // `= 0` / `> 0` (#3983), so no null test is declared here (and
+        // `IsNotNull` stays residual: the gateway's forced-residual marker).
+        FieldDecl {
+            name: "creationTime",
+            // Clamped as `map_job` reads it, so the SQL order, the index and
+            // a cursor's position (taken from the mapped row) all agree.
+            column: CREATED_AT_SORT,
+            ty: ColumnType::Integer,
+            ops: RANGE,
+            sortable: true,
+        },
+        // Nullable timestamps (#3983), clamped as `map_job` reads them
+        // (`MAX(NULL, 0)` is NULL, so absent stays absent). Filter only:
+        // a sort key must be NOT NULL.
+        FieldDecl {
+            name: "lastUpdateTime",
+            column: "MAX(last_update_ms, 0)",
+            ty: ColumnType::Integer,
+            ops: NULLABLE_RANGE,
+            sortable: false,
+        },
+        FieldDecl {
+            name: "endTime",
+            column: "MAX(end_ms, 0)",
+            ty: ColumnType::Integer,
+            ops: NULLABLE_RANGE,
+            sortable: false,
+        },
+        // `map_job` reads `deadline_ms` unclamped.
+        FieldDecl {
+            name: "deadline",
+            column: "deadline_ms",
+            ty: ColumnType::Integer,
+            ops: NULLABLE_RANGE,
+            sortable: false,
+        },
+        // Nullable texts (#3983). `Gte`/`Lt` carry a `$like` literal
+        // prefix as a range (the matcher still decides the pattern).
+        FieldDecl {
+            name: "errorCode",
+            column: "error_code",
+            ty: ColumnType::Text,
+            ops: NULLABLE_TEXT,
+            sortable: false,
+        },
+        FieldDecl {
+            name: "errorMessage",
+            column: "error_message",
+            ty: ColumnType::Text,
+            ops: NULLABLE_TEXT,
+            sortable: false,
+        },
+        // Stored 0/1. `= 1` emits [`RETRIES_LEFT_GUARD`], so it reads the
+        // partial index of the (few) jobs that failed with retries left.
+        FieldDecl {
+            name: "hasFailedWithRetriesLeft",
+            column: "has_failed_with_retries_left",
+            ty: ColumnType::Integer,
+            ops: &[Op::Eq],
+            sortable: false,
+        },
+    ],
+    seeds: &[],
+    guards: &[OPEN_GUARD, CLOSED_GUARD, RETRIES_LEFT_GUARD],
+};
+
+/// Operators on a NOT NULL time field.
+const RANGE: &[Op] = &[Op::Eq, Op::Neq, Op::Gt, Op::Gte, Op::Lt, Op::Lte, Op::In];
+
+/// Operators on a nullable time field.
+const NULLABLE_RANGE: &[Op] = &[
+    Op::Eq,
+    Op::Neq,
+    Op::Gt,
+    Op::Gte,
+    Op::Lt,
+    Op::Lte,
+    Op::In,
+    Op::IsNull,
+    Op::IsNotNull,
+];
+
+/// Operators on a nullable text field (`Gte`/`Lt`: a `$like` prefix range).
+const NULLABLE_TEXT: &[Op] = &[
+    Op::Eq,
+    Op::Neq,
+    Op::In,
+    Op::NotIn,
+    Op::Gte,
+    Op::Lt,
+    Op::IsNull,
+    Op::IsNotNull,
+];
+
+/// `hasFailedWithRetriesLeft = true` also emits the literal
+/// `has_failed_with_retries_left IN (1)`, so it reads
+/// [`RETRIES_LEFT_WHERE`]'s partial index (#3983).
+pub const RETRIES_LEFT_GUARD: LiteralGuard = LiteralGuard {
+    field: "hasFailedWithRetriesLeft",
+    values: &[1],
+};
+
+/// The retries-left partial-index predicate: exactly
+/// `RETRIES_LEFT_GUARD.sql(..)` (pinned by `partial_indexes_match_a_guard`).
+pub const RETRIES_LEFT_WHERE: &str = "has_failed_with_retries_left IN (1)";
+
+/// Stored codes of the open job states (REST `CREATED`, which covers
+/// created and activated jobs).
+pub const OPEN_STATES: &[i64] = &[
+    state_code(JobState::Created),
+    state_code(JobState::Activated),
+];
+
+/// An open-state filter (`state` = / IN only open codes) also emits the
+/// literal `state IN (0, 1)`, so it reads [`OPEN_WHERE`]'s partial indexes:
+/// its cost is O(open jobs), not O(every job ever completed) (#3978).
+pub const OPEN_GUARD: LiteralGuard = LiteralGuard {
+    field: "state",
+    values: OPEN_STATES,
+};
+
+/// The open-jobs partial-index predicate: exactly `OPEN_GUARD.sql("state")`
+/// (pinned by a test, since a partial index is only usable when the query
+/// carries the same predicate).
+pub const OPEN_WHERE: &str = "state IN (0, 1)";
+
+/// The one spelling of the clamped creation-time expression.
+macro_rules! created_at_sort {
+    () => {
+        "MAX(created_at_ms, 0)"
+    };
+}
+
+/// Stored codes of the closed job states: every state not in
+/// [`OPEN_STATES`] (pinned by a test, so a new state lands in one or the
+/// other).
+pub const CLOSED_STATES: &[i64] = &[
+    state_code(JobState::Failed),
+    state_code(JobState::Errored),
+    state_code(JobState::Completed),
+    state_code(JobState::Canceled),
+];
+
+/// A closed-state filter (`state` = / IN only closed codes) also emits the
+/// literal `state IN (2, 3, 4, 5)`, so it reads [`CLOSED_WHERE`]'s
+/// state-leading partial index: `state = FAILED` seeks its own rows instead
+/// of walking the key order past every other job (#3880). Partial, so the
+/// open-wait readers' `state IN (0, 1)` scans can never pick it.
+pub const CLOSED_GUARD: LiteralGuard = LiteralGuard {
+    field: "state",
+    values: CLOSED_STATES,
+};
+
+/// The closed-jobs partial-index predicate: exactly
+/// `CLOSED_GUARD.sql("state")` (pinned by a test).
+pub const CLOSED_WHERE: &str = "state IN (2, 3, 4, 5)";
+
+/// `created_at_ms` as `crate::store::map_job` reads it: a negative stored
+/// value is clamped to 0.
+const CREATED_AT_SORT: &str = created_at_sort!();
+
+/// [`CREATED_AT_SORT`] as a descending index term (derived, so the two can
+/// never drift apart).
+const CREATED_AT_SORT_DESC: &str = concat!(created_at_sort!(), " DESC");
+
+/// The family's searchable resources.
+pub const RESOURCES: &[ResourceDecl] = &[JOBS];
+
+/// Indexes the family's fields need; applied idempotently at store open.
+///
+/// The layer orders by unsigned key, `(key < 0), key`, so every index ends in
+/// those two terms: an equality filter (or a text / time sort) then reads its
+/// rows already in page order and stops after `limit + 1`, instead of sorting
+/// every match in a temp B-tree. Engine-key sorts order the same way, so they
+/// get a fully unsigned-ordered index each.
+///
+/// `state` has no full index of its own: a leading `state` index wins the
+/// planner's (statistics-free) choice for the open-wait readers' `state IN
+/// (0, 1)` scans and makes them sort (pinned by their plan tests). Open
+/// states read the open partial indexes; closed states seek the
+/// state-leading closed partial index (`qx_jobs_closed_state`), which those
+/// readers cannot use. A mixed open/closed `state` filter walks the
+/// key-order index, which covers `state`, so it is decided from index
+/// entries alone, without touching a table row.
+pub const INDEXES: &[IndexDecl] = &[
+    IndexDecl {
+        name: "qx_jobs_key_order",
+        table: "jobs",
+        columns: &["(key < 0)", "key", "state"],
+        where_clause: None,
+    },
+    // Open jobs only (#3978): an open-state search walks these, O(open jobs)
+    // whatever the completed history. Partial, so the open-wait readers'
+    // instance-keyed scans keep `idx_jobs_open`.
+    IndexDecl {
+        name: "qx_jobs_open_key_order",
+        table: "jobs",
+        // Covers `state` too, like `qx_jobs_key_order`, so the bound
+        // `state IN (?, ?)` is decided from index entries.
+        columns: &["(key < 0)", "key", "state"],
+        where_clause: Some(OPEN_WHERE),
+    },
+    IndexDecl {
+        name: "qx_jobs_open_type",
+        table: "jobs",
+        columns: &["job_type", "(key < 0)", "key", "state"],
+        where_clause: Some(OPEN_WHERE),
+    },
+    // Closed jobs only, state-leading (#3880): `state = <closed>` seeks its
+    // rows in key order.
+    IndexDecl {
+        name: "qx_jobs_closed_state",
+        table: "jobs",
+        columns: &["state", "(key < 0)", "key"],
+        where_clause: Some(CLOSED_WHERE),
+    },
+    IndexDecl {
+        name: "qx_jobs_instance",
+        table: "jobs",
+        columns: &["instance_key", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_jobs_element_instance",
+        table: "jobs",
+        columns: &["element_instance_key", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_jobs_definition_key",
+        table: "jobs",
+        columns: &["process_definition_key", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_jobs_type",
+        table: "jobs",
+        columns: &["job_type", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_jobs_element_id",
+        table: "jobs",
+        columns: &["element_id", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_jobs_definition_id",
+        table: "jobs",
+        columns: &["process_definition_id", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_jobs_created",
+        table: "jobs",
+        columns: &[CREATED_AT_SORT, "(key < 0)", "key"],
+        where_clause: None,
+    },
+    // Residual job filters pushed into SQL (#3983). The nullable texts are
+    // partial (`IS NOT NULL`, implied by every value comparison), so they
+    // cost nothing for the jobs that never failed.
+    IndexDecl {
+        name: "qx_jobs_last_update",
+        table: "jobs",
+        columns: &["MAX(last_update_ms, 0)", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_jobs_end",
+        table: "jobs",
+        columns: &["MAX(end_ms, 0)", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_jobs_deadline",
+        table: "jobs",
+        columns: &["deadline_ms", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_jobs_error_code",
+        table: "jobs",
+        columns: &["error_code", "(key < 0)", "key"],
+        where_clause: Some("error_code IS NOT NULL"),
+    },
+    IndexDecl {
+        name: "qx_jobs_error_message",
+        table: "jobs",
+        columns: &["error_message", "(key < 0)", "key"],
+        where_clause: Some("error_message IS NOT NULL"),
+    },
+    IndexDecl {
+        name: "qx_jobs_retries_left",
+        table: "jobs",
+        // Flag-leading (#3994), so `= 1` is a seek on the flag; a store
+        // with the older `(key < 0), key` shape rebuilds it at open.
+        columns: &["has_failed_with_retries_left", "(key < 0)", "key"],
+        where_clause: Some(RETRIES_LEFT_WHERE),
+    },
+    IndexDecl {
+        name: "qx_jobs_instance_order",
+        table: "jobs",
+        columns: &["(instance_key < 0)", "instance_key", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_jobs_element_instance_order",
+        table: "jobs",
+        columns: &[
+            "(element_instance_key < 0)",
+            "element_instance_key",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
+    // Mixed-direction twins (#3880): a `DESC` sort breaks ties by ASCENDING
+    // key, which the ascending indexes above cannot give without a temp
+    // B-tree over every tie. Each twin serves the `DESC` sort forwards and
+    // its `searchBefore` backwards (pinned by
+    // `every_sortable_field_is_index_ordered`).
+    IndexDecl {
+        name: "qx_jobs_type_desc",
+        table: "jobs",
+        columns: &["job_type DESC", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_jobs_element_id_desc",
+        table: "jobs",
+        columns: &["element_id DESC", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_jobs_definition_id_desc",
+        table: "jobs",
+        columns: &["process_definition_id DESC", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_jobs_created_desc",
+        table: "jobs",
+        columns: &[CREATED_AT_SORT_DESC, "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_jobs_instance_order_desc",
+        table: "jobs",
+        columns: &[
+            "(instance_key < 0) DESC",
+            "instance_key DESC",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_jobs_element_instance_order_desc",
+        table: "jobs",
+        columns: &[
+            "(element_instance_key < 0) DESC",
+            "element_instance_key DESC",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
+    // `ADMITTED_SHAPES` (#3994): a low-cardinality `$eq` filter under its
+    // admitted sorts. Ties stay by ascending key (the `DESC` twins put the
+    // direction on the sort term only).
+    IndexDecl {
+        name: "qx_jobs_type_created",
+        table: "jobs",
+        columns: &["job_type", CREATED_AT_SORT, "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_jobs_type_created_desc",
+        table: "jobs",
+        columns: &["job_type", CREATED_AT_SORT_DESC, "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_jobs_element_id_created",
+        table: "jobs",
+        columns: &["element_id", CREATED_AT_SORT, "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_jobs_element_id_created_desc",
+        table: "jobs",
+        columns: &["element_id", CREATED_AT_SORT_DESC, "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_jobs_definition_id_created",
+        table: "jobs",
+        columns: &["process_definition_id", CREATED_AT_SORT, "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_jobs_definition_id_created_desc",
+        table: "jobs",
+        columns: &[
+            "process_definition_id",
+            CREATED_AT_SORT_DESC,
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_jobs_retries_left_created",
+        table: "jobs",
+        columns: &[
+            "has_failed_with_retries_left",
+            CREATED_AT_SORT,
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: Some(RETRIES_LEFT_WHERE),
+    },
+    IndexDecl {
+        name: "qx_jobs_retries_left_created_desc",
+        table: "jobs",
+        columns: &[
+            "has_failed_with_retries_left",
+            CREATED_AT_SORT_DESC,
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: Some(RETRIES_LEFT_WHERE),
+    },
+];
+
+/// The stored code of a job state: the value the `state` field compares.
+pub const fn state_code(s: JobState) -> i64 {
+    crate::store::job_state_code(s)
+}
+
+/// The cold twin of [`JOBS`] (#3979): completed / canceled jobs that ended
+/// more than the retention window ago live in `jobs_cold`, which has the same
+/// columns. A search reads both tables and merges their keyset pages (a key
+/// lives in exactly one), so results are those of one `jobs` table.
+pub const JOBS_COLD: ResourceDecl = ResourceDecl {
+    name: "jobs_cold",
+    table: "jobs_cold",
+    ..JOBS
+};
+
+/// The cost guard's twins of this family (#3982): search pages and counts
+/// read `jobs_cold` too, so it is measured with [`JOBS`]' gaps and ratchet.
+pub const COST_TWINS: &[(&str, ResourceDecl)] = &[(JOBS.name, JOBS_COLD)];
+
+/// The tables holding job rows: hot first, then cold (#3979).
+pub const JOB_TABLES: &[&str] = &[JOBS.table, JOBS_COLD.table];
+
+/// [`INDEXES`] retargeted at `jobs_cold` (#3979), so a cold read is
+/// index-ordered exactly like a hot one. Derived, never declared twice: each
+/// is `(name, CREATE INDEX IF NOT EXISTS DDL, stored sqlite_master SQL)`.
+pub fn cold_indexes() -> Vec<(String, String, String)> {
+    INDEXES
+        .iter()
+        .map(|idx| {
+            let name = idx.name.replacen("qx_jobs_", "qx_jobs_cold_", 1);
+            let mut tail = format!(
+                "\"{name}\" ON \"{}\" ({})",
+                JOBS_COLD.table,
+                idx.columns.join(", ")
+            );
+            if let Some(w) = idx.where_clause {
+                tail.push_str(" WHERE ");
+                tail.push_str(w);
+            }
+            (
+                name,
+                format!("CREATE INDEX IF NOT EXISTS main.{tail}"),
+                format!("CREATE INDEX {tail}"),
+            )
+        })
+        .collect()
+}
+
+/// One job row read through `conn` (the residual matcher's row source: it
+/// runs on the connection the phase-1 read holds), hot or cold (#3979).
+pub fn job_on(conn: &Connection, key: i64) -> Result<Option<JobRow>, ReadModelError> {
+    for table in JOB_TABLES {
+        let sql = format!(
+            "SELECT {} FROM {table} WHERE key = ?1",
+            crate::store::JOB_COLS
+        );
+        if let Some(row) = conn
+            .query_row(&sql, [key], crate::store::map_job)
+            .optional()?
+        {
+            return Ok(Some(row));
+        }
+    }
+    Ok(None)
+}
+
+/// The job rows for `keys` read through `conn`, in `keys` order (absent keys
+/// are skipped). Keys bind in chunks of at most [`crate::PUSHDOWN_MAX_IN`], so
+/// every statement stays key-constrained and under SQLite's bind-parameter
+/// limit however many keys a page carries.
+pub fn jobs_on(conn: &Connection, keys: &[i64]) -> Result<Vec<JobRow>, ReadModelError> {
+    let mut by_key: std::collections::HashMap<i64, JobRow> =
+        std::collections::HashMap::with_capacity(keys.len());
+    for chunk in keys.chunks(crate::PUSHDOWN_MAX_IN) {
+        let marks = vec!["?"; chunk.len()].join(",");
+        // Hot and cold (#3979); a key lives in exactly one of them.
+        let sql = format!(
+            "SELECT {cols} FROM jobs WHERE key IN ({marks}) \
+             UNION ALL SELECT {cols} FROM jobs_cold WHERE key IN ({marks})",
+            cols = crate::store::JOB_COLS
+        );
+        let chunk: Vec<i64> = chunk.iter().chain(chunk.iter()).copied().collect();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(
+            rusqlite::params_from_iter(chunk.iter()),
+            crate::store::map_job,
+        )?;
+        for row in rows {
+            let row = row?;
+            by_key.insert(row.key as i64, row);
+        }
+    }
+    Ok(keys.iter().filter_map(|k| by_key.remove(k)).collect())
+}
+
+/// This family's resources with an explicitly declared admitted filter ×
+/// sort shape list (#3887); see [`Family::admitted`](super::Family::admitted).
+pub const ADMITTED: &[(&str, &[crate::query::testing::QueryShape])] = &[("jobs", ADMITTED_SHAPES)];
+
+/// A shape admitted for jobs (#3994): `filter` `$eq`, sorted by `sort`
+/// (`None`: the default key order) in `descending`.
+const fn admit(
+    filter: &'static str,
+    sort: Option<&'static str>,
+    descending: bool,
+) -> crate::query::testing::QueryShape {
+    crate::query::testing::QueryShape {
+        filter: Some(filter),
+        sort,
+        descending,
+    }
+}
+
+/// The filter × sort shapes jobs admit beyond the ones every `INDEXES`
+/// entry already serves (#3994). Every unfiltered sort is already bounded,
+/// in both directions. Admitted: the retries-left flag in key order and by
+/// creation time, and a `$eq` on a low-cardinality text (`type`,
+/// `elementId`, `processDefinitionId`: one worker type or task can own most
+/// jobs) by creation time, each in both directions. Each is served by an
+/// index with no temp sort; the plan guard in `resources/mod.rs` pins it.
+/// High-cardinality filters (instance keys, times, error texts) match few
+/// rows, and text / key sorts under a filter are rare, so those shapes stay
+/// in the guard's ratchet. `state` is not admitted: open states read the
+/// open partial indexes (O(open jobs)), and a state-leading open index would
+/// take the open-wait readers' `state IN (0, 1)` plans (pinned by their
+/// plan tests) and make them sort.
+pub const ADMITTED_SHAPES: &[crate::query::testing::QueryShape] = &[
+    admit("hasFailedWithRetriesLeft", None, false),
+    admit("hasFailedWithRetriesLeft", Some("jobKey"), false),
+    admit("hasFailedWithRetriesLeft", Some("jobKey"), true),
+    admit("hasFailedWithRetriesLeft", Some("creationTime"), false),
+    admit("hasFailedWithRetriesLeft", Some("creationTime"), true),
+    admit("type", Some("creationTime"), false),
+    admit("type", Some("creationTime"), true),
+    admit("elementId", Some("creationTime"), false),
+    admit("elementId", Some("creationTime"), true),
+    admit("processDefinitionId", Some("creationTime"), false),
+    admit("processDefinitionId", Some("creationTime"), true),
+];
+
+/// This family's entries of the plan-guard ratchet (#3887); see
+/// [`Family::unbounded_ratchet`](super::Family::unbounded_ratchet).
+///
+/// #3983 raised it from 81 to 168: the error, time and retries-left fields
+/// it pushed into SQL add `$eq` shapes that walk a sort index and filter
+/// (each was a full residual scan before, so none is a regression).
+/// #3994 lowered it to 157 with [`ADMITTED_SHAPES`].
+pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[(
+    "jobs",
+    157,
+    "https://github.com/nanobpm/nano-bpm/issues/3994",
+)];
+
+/// This family's entries of the cost-scaling allow-list (#3982); see
+/// [`Family::cost_gaps`](super::Family::cost_gaps).
+pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[
+    crate::query::cost_scaling::CostGap {
+        resource: "jobs",
+        shape: "filter hasFailedWithRetriesLeft Eq",
+        reason: "`= 0` is outside the `IN (1)` partial index: it scans the history",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4218",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "jobs",
+        shape: "filter jobKey Neq",
+        reason: "only one row of a unique column can fail `!=`: the match set is the table",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "jobs",
+        shape: "filter jobKey NotIn",
+        reason: "only one row of a unique column can fail `!=`: the match set is the table",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "jobs",
+        shape: "filter processInstanceKey Neq",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "jobs",
+        shape: "filter processInstanceKey NotIn",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "jobs",
+        shape: "filter elementInstanceKey Neq",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "jobs",
+        shape: "filter elementInstanceKey NotIn",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "jobs",
+        shape: "filter processDefinitionKey Neq",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "jobs",
+        shape: "filter processDefinitionKey NotIn",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "jobs",
+        shape: "filter type Neq",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "jobs",
+        shape: "filter type NotIn",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "jobs",
+        shape: "filter elementId Neq",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "jobs",
+        shape: "filter elementId NotIn",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "jobs",
+        shape: "filter processDefinitionId Neq",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "jobs",
+        shape: "filter processDefinitionId NotIn",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "jobs",
+        shape: "filter state Neq",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "jobs",
+        shape: "filter state NotIn",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "jobs",
+        shape: "filter creationTime Neq",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "jobs",
+        shape: "filter lastUpdateTime Neq",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "jobs",
+        shape: "filter lastUpdateTime IsNotNull",
+        reason: "no index seeks the predicate: the page and the count walk every job",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4194",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "jobs",
+        shape: "filter endTime Neq",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "jobs",
+        shape: "filter endTime IsNotNull",
+        reason: "no index seeks the predicate: the page and the count walk every job",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4194",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "jobs",
+        shape: "filter deadline Neq",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "jobs",
+        shape: "filter deadline IsNotNull",
+        reason: "no index seeks the predicate: the page and the count walk every job",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4194",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "jobs",
+        shape: "filter errorCode Neq",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "jobs",
+        shape: "filter errorCode NotIn",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "jobs",
+        shape: "filter errorCode IsNull",
+        reason: "no index seeks the predicate: the page and the count walk every job",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4194",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "jobs",
+        shape: "filter errorCode IsNotNull",
+        reason: "no index seeks the predicate: the page and the count walk every job",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4194",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "jobs",
+        shape: "filter errorMessage Neq",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "jobs",
+        shape: "filter errorMessage NotIn",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "jobs",
+        shape: "filter errorMessage IsNull",
+        reason: "no index seeks the predicate: the page and the count walk every job",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4194",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "jobs",
+        shape: "filter errorMessage IsNotNull",
+        reason: "no index seeks the predicate: the page and the count walk every job",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4194",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "jobs",
+        shape: "filter state Eq",
+        reason: "the other open state's rows sit inside the open-jobs partial index: the walk grows with them",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "jobs",
+        shape: "filter state In",
+        reason: "the other open state's rows sit inside the open-jobs partial index: the walk grows with them",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
+    },
+];
+
+/// This family's entries of the two-field cost ratchet (#3982); see
+/// [`Family::pair_cost_ratchet`](super::Family::pair_cost_ratchet).
+pub const PAIR_COST_RATCHET: &[(&str, usize, &str)] = &[(
+    "jobs",
+    87,
+    "https://github.com/nanobpm/nano-bpm/issues/4182",
+)];
+
+#[cfg(test)]
+#[path = "jobs_tests.rs"]
+mod tests;

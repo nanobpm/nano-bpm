@@ -74,6 +74,9 @@ pub struct SecurityGate {
     /// `console-login` can sign a browser in. Its routes are mounted by the
     /// console listener and exempt from the chain.
     pub console_login: Option<Arc<ConsoleLogin>>,
+    /// The node's engine enforcement status (#3519). Unattached = never in
+    /// force, so every command keeps its gateway check (fail closed).
+    pub engine_enforcement: OnceLock<Arc<crate::engine_enforcement::Status>>,
 }
 
 impl std::fmt::Debug for SecurityGate {
@@ -118,7 +121,9 @@ impl SecurityGate {
                 if !cert_identity {
                     seen.client_cert = None;
                 }
-                exempt(&seen) || (login && console_login::is_auth_path(req.path))
+                exempt(&seen)
+                    || (login && console_login::is_auth_path(req.path))
+                    || (!login && is_login_off_config_read(req))
             }),
         })];
         if let Some(secrets) = inputs.cluster_secrets {
@@ -134,7 +139,28 @@ impl SecurityGate {
             authorizer: build_authorizer(&file.security.authorizations, files)?,
             metrics_exempt: file.security.metrics.exempt,
             console_login: built.console_login,
+            engine_enforcement: OnceLock::new(),
         })
+    }
+
+    /// Attaches the node's engine enforcement status (once, at startup).
+    pub fn attach_engine_enforcement(&self, status: Arc<crate::engine_enforcement::Status>) {
+        let _ = self.engine_enforcement.set(status);
+    }
+
+    /// Whether the gateway leaves this command's authorization to the engine
+    /// (#3519). The one decision REST and Falcon share:
+    /// [`crate::engine_enforcement::engine_decides_command`]. `engine_checked`
+    /// comes from `security_mapping::rest_engine_checked` /
+    /// `falcon_engine_checked`.
+    pub fn engine_decides_command(&self, principal: &Principal, engine_checked: bool) -> bool {
+        crate::engine_enforcement::engine_decides_command(
+            engine_checked,
+            caller_of(principal).is_some(),
+            self.engine_enforcement
+                .get()
+                .is_some_and(|s| s.commands_effective()),
+        )
     }
 
     /// Fail closed: a non-loopback bind needs a provider that can admit a
@@ -155,6 +181,15 @@ impl SecurityGate {
             ))
         }
     }
+}
+
+/// With console login OFF, the console reads `GET /console/auth/config`
+/// (answered `{"loginEnabled":false}` by the disabled router) before it holds
+/// a gateway credential (#2854). Exactly that read is exempt: any other method
+/// (or an unknown one, failing closed) and any other `/console/auth/` path
+/// stays gated.
+fn is_login_off_config_read(req: &RequestParts<'_>) -> bool {
+    req.method == Some(&Method::GET) && req.path == "/console/auth/config"
 }
 
 impl SecurityGate {
@@ -198,6 +233,15 @@ impl RequestGate for SecurityGate {
         // Self-service routes (`x-required-permissions: []`) need no grant:
         // any authenticated caller reads who it is and its own authorizations.
         if crate::security_mapping::grant_free(method, req.path) {
+            return GateVerdict::Allow(principal);
+        }
+        // Once engine enforcement is in force on every partition, a command
+        // the engine authorizes is checked there against the engine grants,
+        // not here against the file grants (#3519).
+        if self.engine_decides_command(
+            &principal,
+            crate::security_mapping::rest_engine_checked(method, req.path),
+        ) {
             return GateVerdict::Allow(principal);
         }
         let (action, resource) = crate::security_mapping::rest(method, req.path).unwrap_or((
@@ -347,6 +391,21 @@ pub fn install_token_claims(names: Vec<String>) -> bool {
         .is_ok()
 }
 
+/// Whether the token claim `name` is forwarded to the engine
+/// (`[security.caller-claims] token-claims`; none before installation).
+/// The token claims forwarded to the engine, carried by the guarded
+/// enforcement-policy command (#4091) so every replica decides alike.
+pub fn forwarded_token_claims() -> Vec<String> {
+    TOKEN_CLAIMS
+        .get()
+        .map(|a| a.names().to_vec())
+        .unwrap_or_default()
+}
+
+pub fn token_claim_forwarded(name: &str) -> bool {
+    TOKEN_CLAIMS.get().is_some_and(|a| a.forwards(name))
+}
+
 /// The engine caller claims of an admitted principal (#2700, ADR 0071).
 pub fn caller_of(principal: &Principal) -> Option<nanobpmn_engine_core::CallerClaims> {
     let empty = nano_server_raft::caller::TokenClaimAllowList::default();
@@ -356,13 +415,58 @@ pub fn caller_of(principal: &Principal) -> Option<nanobpmn_engine_core::CallerCl
 /// REST middleware, inside the security gate: runs the rest of the request as
 /// the principal the gate admitted, so every command it reaches records that
 /// caller (#2700). A request without an admitted principal (no gate
-/// installed) runs with no caller, exactly as before.
+/// installed) runs with no caller, exactly as before. The request is a
+/// client's inbound command, so every queue in front of the engine bounds its
+/// wait (#4020, `command_admission`).
 pub async fn scope_rest_caller(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     let caller = req.extensions().get::<Principal>().and_then(caller_of);
-    nano_server_raft::caller::scope(caller, next.run(req)).await
+    nano_server_raft::caller::ingress(caller, next.run(req)).await
+}
+
+/// REST middleware for engine enforcement strict mode (#4092): while the
+/// policy is not in force on this node, an ordinary client write (see
+/// [`crate::engine_enforcement::is_ordinary_client_write`]) is refused `503`
+/// with `Retry-After`; everything else, and every request outside strict
+/// mode, passes untouched.
+pub async fn strict_engine_enforcement(
+    axum::extract::State(status): axum::extract::State<
+        std::sync::Arc<crate::engine_enforcement::Status>,
+    >,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if !status.strict() || status.effective() {
+        return next.run(req).await;
+    }
+    let admitted = crate::security_mapping::rest(req.method(), req.uri().path())
+        .is_none_or(|(action, resource)| status.admits(action, resource.kind));
+    if admitted {
+        return next.run(req).await;
+    }
+    strict_refusal_response()
+}
+
+/// The `503` problem a strict-mode refusal answers (#4092).
+pub fn strict_refusal_response() -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let body = serde_json::json!({
+        "type": "about:blank",
+        "title": "Service Unavailable",
+        "status": 503,
+        "detail": crate::engine_enforcement::STRICT_REFUSAL,
+    });
+    (
+        http::StatusCode::SERVICE_UNAVAILABLE,
+        [
+            (http::header::CONTENT_TYPE, "application/problem+json"),
+            (http::header::RETRY_AFTER, "5"),
+        ],
+        body.to_string(),
+    )
+        .into_response()
 }
 
 /// Authorizes one Falcon frame for the session's principal. With no installed
@@ -395,6 +499,12 @@ impl SecurityGate {
     /// Authorizes one Falcon frame against this gate's authorizer (the
     /// per-frame check [`authorize_frame`] runs for every admitted session).
     pub fn authorize_frame(&self, principal: &Principal, frame: &ClientFrame) -> bool {
+        if self.engine_decides_command(
+            principal,
+            crate::security_mapping::falcon_engine_checked(frame),
+        ) {
+            return true;
+        }
         let (action, resource) = crate::security_mapping::falcon(frame);
         match self.authorizer.authorize(principal, &action, &resource) {
             Decision::Allow => true,
@@ -475,6 +585,52 @@ mod tests {
             .body(axum::body::Body::empty())
             .unwrap();
         assert_eq!(body(app().oneshot(req).await.unwrap()).await, "None");
+    }
+
+    /// #2854 review: with console login OFF the console still reads
+    /// `GET /console/auth/config` (answered `{"loginEnabled":false}`) before
+    /// it holds any gateway credential. The gate must admit exactly that
+    /// request without one, or the app view reads a `401` as an outage and
+    /// retries forever. Every other `/console/auth/` path and method stays
+    /// gated.
+    #[test]
+    fn login_off_admits_only_the_auth_config_read_without_a_credential() {
+        use axum::http::HeaderMap;
+        let headers = HeaderMap::new();
+        let remote: IpAddr = [203, 0, 113, 7].into();
+        let gate = SecurityGate::build(
+            &parse("[security]\nproviders = [\"static-tokens\"]\n"),
+            &WatchedFileFactory::default(),
+            inputs(Some(TOKEN)),
+        )
+        .unwrap();
+        let verdict = |method: &Method, path: &str| {
+            let req = RequestParts::new(&headers, Some(remote), path, None).with_method(method);
+            gate.check(method, &req)
+        };
+        assert!(matches!(
+            verdict(&Method::GET, "/console/auth/config"),
+            GateVerdict::Allow(_)
+        ));
+        for (m, p) in [
+            (Method::POST, "/console/auth/config"),
+            (Method::HEAD, "/console/auth/config"),
+            (Method::GET, "/console/auth/config/x"),
+            (Method::GET, "/console/auth/session"),
+            (Method::POST, "/console/auth/logout"),
+            (Method::GET, "/console/api/x"),
+        ] {
+            assert!(
+                matches!(verdict(&m, p), GateVerdict::Unauthorized(_)),
+                "{m} {p} must stay gated"
+            );
+        }
+        // A request with no known method fails closed.
+        let req = RequestParts::new(&headers, Some(remote), "/console/auth/config", None);
+        assert!(matches!(
+            gate.check(&Method::GET, &req),
+            GateVerdict::Unauthorized(_)
+        ));
     }
 
     const TOKEN: &str = "0123456789abcdef0123456789abcdef";

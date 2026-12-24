@@ -27,6 +27,7 @@
 //! config loader call those constructors unchanged; a feature is switched on by
 //! filling in its module's constructor, nowhere else.
 
+pub mod app_origin;
 pub mod authorizer;
 pub mod authorizer_kernel;
 pub mod authz;
@@ -75,6 +76,12 @@ pub struct RequestParts<'a> {
     /// The DER leaf of the client certificate verified at this connection's
     /// TLS handshake (#2630), `None` on plaintext or when none was presented.
     pub client_cert: Option<&'a [u8]>,
+    /// The console session the login layer captured for this request (the
+    /// key of its [`session::SessionHandle`], the connection's revocation
+    /// handle), `None` when none was captured. A session-derived provider
+    /// admits only under this exact session, so the principal it admits and
+    /// the handle that revokes the connection always name one session.
+    pub pinned_session: Option<session::SessionKey>,
 }
 
 impl<'a> RequestParts<'a> {
@@ -93,12 +100,19 @@ impl<'a> RequestParts<'a> {
             uri_authority,
             method: None,
             client_cert: None,
+            pinned_session: None,
         }
     }
 
     /// The same parts, carrying the connection's verified client certificate.
     pub fn with_client_cert(mut self, der: &'a [u8]) -> Self {
         self.client_cert = Some(der);
+        self
+    }
+
+    /// The same parts, pinned to the captured console session `key`.
+    pub fn with_pinned_session(mut self, key: Option<session::SessionKey>) -> Self {
+        self.pinned_session = key;
         self
     }
 

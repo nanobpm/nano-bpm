@@ -32,3 +32,10 @@ warnings = "deny"
 [lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
+
+# #2704: cost of the in-query read-authorization filter (`ReadScope`) for a
+# restricted and an unrestricted caller. `harness = false`: a plain `main`
+# printing per-iteration timings (`cargo bench -p nanobpmn-search`).
+[[bench]]
+name = "read_scope_filter"
+harness = false

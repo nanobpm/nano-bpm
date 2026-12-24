@@ -786,7 +786,7 @@ fn signal_broadcast_watermark_ignores_non_matching_subscriptions() {
     assert_eq!(hot, run(false), "watermark must not depend on residency");
 }
 
-/// In-process drivers with no tick loop (wasm `TestEngine`, processos
+/// In-process drivers with no tick loop (wasm `TestEngine`,
 /// simulators/replay) must never chunk a fan-out (#2578 review).
 #[test]
 fn unbounded_fanout_engine_never_chunks() {
@@ -1634,27 +1634,64 @@ fn snapshot_without_latch_field_relatches_from_pending_fanouts() {
 }
 
 /// #2660: the format selection is total over the latches and monotonic in
-/// them; the script-tool latch (#2906) alone reaches the current format,
-/// the enforcement-policy latch (#2827) alone the one before it,
-/// the fan-out latch alone the one before that.
+/// them; the configuration-distribution latch (#3606) alone reaches the
+/// current format whatever else is set, the boundary `canceling`-listener
+/// latch (#3464) alone the one before it, the enforcement-policy latch (#3455)
+/// alone the one before that, the forced-teardown latch (#3558) alone the one
+/// before that, the script-tool latch (#2906) alone the one before that, the
+/// fan-out latch alone the one before the identity revisions. #3597: the
+/// policy alone (unfenced, as during a rolling upgrade from v0.24.1) keeps
+/// the pre-#3455 v8 slot; only the downgrade fence selects v12.
 #[test]
 fn snapshot_format_version_orders_the_latches() {
+    use crate::PRE_CAPABILITY_ACTIVATION_SNAPSHOT_FORMAT_VERSION as V17;
     use crate::{
-        snapshot_format_version as v, PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION as V9,
+        snapshot_format_version as v, PRE_ADHOC_CONTAINER_OUTPUTS_SNAPSHOT_FORMAT_VERSION as V16,
+        PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION as V9,
+        PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION as V12,
+        PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION as V13,
         PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION as V7,
+        PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION as V11,
         PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION as V6,
+        PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION as V10,
         PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION as V8,
-        PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION as V5, SNAPSHOT_FORMAT_VERSION as V10,
+        PRE_SCOPE_TEARDOWN_STAGES_SNAPSHOT_FORMAT_VERSION as V14,
+        PRE_SIGNAL_OUTPUT_STAGING_SNAPSHOT_FORMAT_VERSION as V15,
+        PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION as V5, SNAPSHOT_FORMAT_VERSION as V18,
     };
-    for mask in 0u8..32 {
-        let (sda, fanout, policy, revision, script) = (
+    for mask in 0u16..8192 {
+        let activated = mask & 4096 != 0;
+        let staged = mask & 512 != 0;
+        let output = mask & 1024 != 0;
+        let adhoc = mask & 2048 != 0;
+        let (sda, fanout, policy, revision, script, teardown, boundary, fenced, config) = (
             mask & 1 != 0,
             mask & 2 != 0,
             mask & 4 != 0,
             mask & 8 != 0,
             mask & 16 != 0,
+            mask & 32 != 0,
+            mask & 64 != 0,
+            mask & 128 != 0,
+            mask & 256 != 0,
         );
-        let expected = if script {
+        let expected = if activated {
+            V18
+        } else if adhoc {
+            V17
+        } else if output {
+            V16
+        } else if staged {
+            V15
+        } else if config {
+            V14
+        } else if boundary {
+            V13
+        } else if fenced {
+            V12
+        } else if teardown {
+            V11
+        } else if script {
             V10
         } else if revision {
             V9
@@ -1667,13 +1704,71 @@ fn snapshot_format_version_orders_the_latches() {
         } else {
             V5
         };
-        assert_eq!(
-            v(sda, fanout, policy, revision, script),
-            expected,
-            "{mask:05b}"
+        let got = v(
+            sda, fanout, policy, revision, script, teardown, boundary, fenced, config, staged,
+            output, adhoc, activated,
         );
+        assert_eq!(got, expected, "{mask:013b}");
     }
-    const { assert!(V5 < V6 && V6 < V7 && V7 < V8 && V8 < V9 && V9 < V10) };
+    const {
+        assert!(
+            V5 < V6
+                && V6 < V7
+                && V7 < V8
+                && V8 < V9
+                && V9 < V10
+                && V10 < V11
+                && V11 < V12
+                && V12 < V13
+                && V13 < V14
+                && V14 < V15
+                && V15 < V16
+                && V16 < V17
+                && V17 < V18
+        )
+    };
+}
+
+/// #3558 red/green: recording a forced `CancelInstance` continuation latches
+/// the one-way teardown fence (current snapshot format, peer requirement),
+/// which survives the continuation being cleared; an unforced cancel
+/// continuation and any other continuation leave it unset.
+#[test]
+fn forced_teardown_continuation_latches_the_snapshot_fence() {
+    use crate::state::{apply, FanoutContinuation, State};
+    let record = |forced: bool| Event::FanoutContinuationRecorded {
+        partition: 0,
+        key: 77,
+        continuation: FanoutContinuation::CancelInstance {
+            instance_key: 5,
+            operation_reference: None,
+            forced,
+        },
+    };
+    let mut unforced = State::default();
+    apply(&mut unforced, &record(false));
+    assert!(!unforced.fanout_teardown_latched);
+    assert!(
+        unforced.snapshot_format_version()
+            < crate::PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION
+    );
+
+    let mut forced = State::default();
+    apply(&mut forced, &record(true));
+    assert!(forced.fanout_teardown_latched);
+    apply(
+        &mut forced,
+        &Event::FanoutContinuationCleared {
+            partition: 0,
+            key: 77,
+        },
+    );
+    assert!(forced.pending_fanouts.is_empty());
+    assert!(forced.fanout_teardown_latched, "the fence is one-way");
+    assert_eq!(
+        forced.snapshot_format_version(),
+        crate::PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION
+    );
 }
 
 /// #2663: the capped cancel collectors read each phase in key order and stop
@@ -1874,6 +1969,7 @@ fn drain_four_source_backlog(cap: usize) {
         ))
         .unwrap();
     let publish_go = |ttl: u64| Command::CorrelateMessage {
+        synchronous_correlation: false,
         message_name: "go".into(),
         correlation_key: "g".into(),
         variables: BTreeMap::new(),
@@ -1897,6 +1993,7 @@ fn drain_four_source_backlog(cap: usize) {
     for i in 0..8 {
         engine
             .apply_command(Command::CorrelateMessage {
+                synchronous_correlation: false,
                 message_name: "nobody-listens".into(),
                 correlation_key: format!("k{i}"),
                 variables: BTreeMap::new(),
@@ -2027,6 +2124,7 @@ fn cap_one_ticks_serve_every_backlogged_source_each_tick() {
         engine.now = base + 10 * i;
         engine
             .apply_command(Command::CorrelateMessage {
+                synchronous_correlation: false,
                 message_name: "nobody-listens".into(),
                 correlation_key: format!("k{i}"),
                 variables: BTreeMap::new(),
@@ -2133,4 +2231,699 @@ fn chunked_cancel_traversal_is_bounded_per_chunk() {
         let live_timers = engine.state().element_resources.live.timers.len();
         assert_eq!(live_timers, bystanders);
     }
+    // #3583: a large `canceling` listener backlog (chains still to start,
+    // then retained with their listener jobs running) must not be re-walked
+    // by every chunk: the per-chunk bound is independent of the backlog.
+    for backlog in [8, 80] {
+        canceling_backlog_traversal_is_bounded(backlog, per_command);
+    }
+}
+
+fn canceling_backlog_traversal_is_bounded(n: i64, per_command: usize) {
+    use crate::state::element_index::{live_visits, reset_live_visits};
+    let def = ProcessBuilder::new("approvals")
+        .start_event("start")
+        .user_task("review")
+        .with_multi_instance(
+            "review",
+            crate::model::MultiInstance {
+                input_collection: "=items".to_string(),
+                input_element: Some("item".to_string()),
+                output_collection: None,
+                output_element: None,
+                completion_condition: None,
+                cancel_remaining_instances: true,
+                sequential: false,
+            },
+        )
+        .end_event("end")
+        .connect("start", "review")
+        .connect("review", "end")
+        .with_task_listeners(
+            "review",
+            vec![TaskListener {
+                event_type: TaskListenerEventType::Canceling,
+                job_type: "onCancel".to_string(),
+                retries: None,
+            }],
+        )
+        .build()
+        .unwrap();
+    let mut engine = Engine::new();
+    engine.set_fanout_cap(CAP);
+    engine.apply_command(Command::DeployProcess(def)).unwrap();
+    let items = Value::List((0..n).map(Value::Int).collect());
+    let inst = engine
+        .apply_command(Command::create_instance_with(
+            "approvals",
+            vars(&[("items", items)]),
+        ))
+        .unwrap()
+        .iter()
+        .find_map(|e| e.instance_key())
+        .unwrap();
+    reset_live_visits();
+    engine
+        .apply_command(Command::cancel_instance(inst))
+        .unwrap();
+    assert!(
+        live_visits() <= per_command,
+        "the initial cancel visited {} live records for a canceling backlog of {n}: \
+         its sizing pass walks the listening tasks it does not cancel",
+        live_visits()
+    );
+    let mut chunks = 1;
+    while let Some(key) = engine.pending_fanout_keys().first().copied() {
+        reset_live_visits();
+        engine
+            .apply_command(Command::ContinueFanout { key })
+            .unwrap();
+        assert!(
+            live_visits() <= per_command,
+            "chunk {chunks} visited {} live records for a canceling backlog of {n}: \
+             the walk re-visits retained or still-to-start chains",
+            live_visits()
+        );
+        chunks += 1;
+    }
+    let backlog = usize::try_from(n).unwrap();
+    assert!(chunks >= backlog / CAP, "the cancel ran chunked");
+    // Every chain started and is retained, its listener job still running.
+    assert_eq!(
+        engine.state().live_jobs_of(inst).count(),
+        backlog,
+        "one running listener job per chain"
+    );
+    assert_eq!(
+        engine.state().live_user_tasks_of(inst).count(),
+        backlog,
+        "every task is retained by its chain"
+    );
+    assert_eq!(
+        engine.state().instances[&inst].state,
+        ProcessInstanceState::Terminating
+    );
+}
+
+/// #3583 review: a chunked cancel's schedule is replicated-command output,
+/// so the bounded walks must not change it. Pins the pre-#3583 order:
+/// phase 5 cancels the listener-free tasks BEFORE phase 6 resolves the
+/// incidents, and the `canceling` chains start last. With cap `C`, a failed
+/// job (phase 0) and `C + 1` listener-free tasks, the first chunk is the job
+/// and `C - 1` tasks, never the incident.
+#[test]
+fn chunked_cancel_keeps_phase_order_tasks_incidents_then_chains() {
+    let mi = |items: &str| crate::model::MultiInstance {
+        input_collection: format!("={items}"),
+        input_element: Some("item".to_string()),
+        output_collection: None,
+        output_element: None,
+        completion_condition: None,
+        cancel_remaining_instances: true,
+        sequential: false,
+    };
+    let def = ProcessBuilder::new("mixed")
+        .start_event("start")
+        .parallel_gateway("fork")
+        .user_task("plain")
+        .with_multi_instance("plain", mi("plain_items"))
+        .user_task("gated")
+        .with_multi_instance("gated", mi("gated_items"))
+        .with_task_listeners(
+            "gated",
+            vec![TaskListener {
+                event_type: TaskListenerEventType::Canceling,
+                job_type: "onCancel".to_string(),
+                retries: None,
+            }],
+        )
+        .service_task("svc", "svc-job")
+        .connect("start", "fork")
+        .connect("fork", "plain")
+        .connect("fork", "gated")
+        .connect("fork", "svc")
+        .build()
+        .unwrap();
+    let mut engine = Engine::new();
+    engine.set_fanout_cap(CAP);
+    engine.apply_command(Command::DeployProcess(def)).unwrap();
+    let list = |n: i64| Value::List((0..n).map(Value::Int).collect());
+    let plain_n = CAP + 1;
+    let inst = engine
+        .apply_command(Command::create_instance_with(
+            "mixed",
+            vars(&[
+                ("plain_items", list(i64::try_from(plain_n).unwrap())),
+                ("gated_items", list(2)),
+            ]),
+        ))
+        .unwrap()
+        .iter()
+        .find_map(|e| e.instance_key())
+        .unwrap();
+    let job_key = engine.activate_jobs("svc-job", "w", 1, 60_000, 1_000)[0].key;
+    engine
+        .apply_command(Command::fail_job(job_key, 0, "boom"))
+        .unwrap();
+    assert_eq!(engine.active_incidents().len(), 1);
+    let plain: BTreeSet<Key> = engine
+        .state()
+        .user_tasks
+        .values()
+        .filter(|t| t.element_id == "plain")
+        .map(|t| t.key)
+        .collect();
+    assert_eq!(plain.len(), plain_n);
+
+    let first = engine
+        .apply_command(Command::cancel_instance(inst))
+        .unwrap();
+    assert_eq!(recorded(&first), 1, "chunked");
+    let plain_canceled = |events: &[Event]| {
+        count(events, |e| {
+            matches!(e, Event::UserTaskCanceled { user_task_key, .. }
+                if plain.contains(user_task_key))
+        })
+    };
+    assert_eq!(
+        count(
+            &first,
+            |e| matches!(e, Event::JobCanceled { job_key: k, .. } if *k == job_key)
+        ),
+        1,
+        "phase 0 first"
+    );
+    assert_eq!(plain_canceled(&first), CAP - 1, "phase 5 fills the chunk");
+    assert_eq!(
+        count(&first, |e| matches!(e, Event::IncidentResolved { .. })),
+        0,
+        "the incident waits for phase 5 to drain"
+    );
+    let mut all = first;
+    while let Some(key) = engine.pending_fanout_keys().first().copied() {
+        all.extend(
+            engine
+                .apply_command(Command::ContinueFanout { key })
+                .unwrap(),
+        );
+    }
+    let pos = |pred: &dyn Fn(&Event) -> bool| -> Vec<usize> {
+        all.iter()
+            .enumerate()
+            .filter(|(_, e)| pred(e))
+            .map(|(i, _)| i)
+            .collect()
+    };
+    let tasks = pos(
+        &|e| matches!(e, Event::UserTaskCanceled { user_task_key, .. } if plain.contains(user_task_key)),
+    );
+    let incidents = pos(&|e| matches!(e, Event::IncidentResolved { .. }));
+    let chains = pos(&|e| matches!(e, Event::UserTaskTransitionDeferred { .. }));
+    assert_eq!(tasks.len(), plain_n);
+    assert_eq!(incidents.len(), 1);
+    assert_eq!(chains.len(), 2, "both gated tasks start their chain");
+    assert!(
+        tasks.iter().all(|t| *t < incidents[0]),
+        "listener-free tasks are cancelled before the incident: {all:?}"
+    );
+    assert!(
+        chains.iter().all(|c| *c > incidents[0]),
+        "chains start after the incident: {all:?}"
+    );
+}
+
+/// #3583 review: a user task entering its `canceling` chain re-reads only
+/// its LIVE listener jobs, never the element's completed job history.
+#[test]
+fn canceling_listener_job_lookup_skips_completed_history() {
+    let def = ProcessBuilder::new("hist")
+        .start_event("start")
+        .user_task("review")
+        .with_task_listeners(
+            "review",
+            vec![TaskListener {
+                event_type: TaskListenerEventType::Canceling,
+                job_type: "onCancel".to_string(),
+                retries: None,
+            }],
+        )
+        .end_event("end")
+        .connect("start", "review")
+        .connect("review", "end")
+        .build()
+        .unwrap();
+    let mut engine = Engine::new();
+    engine.apply_command(Command::DeployProcess(def)).unwrap();
+    let inst = engine
+        .apply_command(Command::create_instance("hist"))
+        .unwrap()
+        .iter()
+        .find_map(|e| e.instance_key())
+        .unwrap();
+    engine
+        .apply_command(Command::cancel_instance(inst))
+        .unwrap();
+    let task = engine
+        .state()
+        .user_tasks
+        .values()
+        .find(|t| t.instance_key == inst)
+        .unwrap()
+        .key;
+    let ix = &engine.state().element_resources.live;
+    assert_eq!(
+        ix.canceling_listener_jobs
+            .range((task, Key::MIN)..=(task, Key::MAX))
+            .count(),
+        1,
+        "the running chain's live listener job is indexed by its task"
+    );
+    let job = engine.activate_jobs("onCancel", "w", 1, 60_000, 1_000)[0].key;
+    engine.apply_command(Command::complete_job(job)).unwrap();
+    let ix = &engine.state().element_resources.live;
+    assert_eq!(
+        ix.canceling_listener_jobs
+            .range((task, Key::MIN)..=(task, Key::MAX))
+            .count(),
+        0,
+        "a completed listener job leaves the lookup"
+    );
+    assert_eq!(
+        engine.state().instances[&inst].state,
+        ProcessInstanceState::Terminated
+    );
+}
+
+/// #3583 review: a legacy unpinned instance resolves its definition through
+/// the latest-by-id index, so redeploying the process with a model
+/// `canceling` listener must re-read its tasks' cached cancel slots: the
+/// cancel then runs the new listener (as an index rebuilt from a snapshot
+/// would), never cancels the task outright from a stale slot.
+/// #3583 review: installing a HISTORICAL version (older than the latest)
+/// that an instance is pinned to, after the instance fell back to the
+/// latest-by-id definition, re-reads its cancel slots: the restored version's
+/// `canceling` listener must run, not the stale fallback `Plain` slot.
+#[test]
+fn historical_install_resyncs_cancel_slots_of_pinned_instances() {
+    let build = |listening: bool| {
+        let b = ProcessBuilder::new("hist")
+            .start_event("start")
+            .user_task("review");
+        let b = if listening {
+            b.with_task_listeners(
+                "review",
+                vec![crate::model::TaskListener {
+                    event_type: crate::model::TaskListenerEventType::Canceling,
+                    job_type: "on-cancel".to_string(),
+                    retries: None,
+                }],
+            )
+        } else {
+            b
+        };
+        b.end_event("end")
+            .connect("start", "review")
+            .connect("review", "end")
+            .build()
+            .unwrap()
+    };
+    let mut engine = Engine::new();
+    let v1 = engine
+        .apply_command(Command::DeployProcess(build(true)))
+        .unwrap();
+    let (v1_event, v1_key) = v1
+        .iter()
+        .find_map(|e| match e {
+            Event::ProcessDeployed {
+                process_definition_key,
+                ..
+            } => Some((e.clone(), *process_definition_key)),
+            _ => None,
+        })
+        .unwrap();
+    let inst = engine
+        .apply_command(Command::create_instance("hist"))
+        .unwrap()
+        .iter()
+        .find_map(|e| e.instance_key())
+        .unwrap();
+    engine
+        .apply_command(Command::DeployProcess(build(false)))
+        .unwrap();
+    // The pinned version is missing (an out-of-order durable copy): the
+    // instance resolves the listener-free latest.
+    engine.state_mut().process_versions.remove(&v1_key);
+    engine.state_mut().rebuild_element_resource_index();
+    // The older version arrives after the newer one.
+    crate::state::apply(engine.state_mut(), &v1_event);
+    engine.state().assert_element_resource_index_consistent();
+    let events = engine
+        .apply_command(Command::cancel_instance(inst))
+        .unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::UserTaskCanceled { .. })),
+        "the restored version's canceling listener runs first"
+    );
+    assert!(engine
+        .state()
+        .jobs
+        .values()
+        .any(|j| j.job_type == "on-cancel"));
+}
+
+#[test]
+fn redeploy_resyncs_cancel_slots_of_legacy_unpinned_instances() {
+    let build = |listening: bool| {
+        let b = ProcessBuilder::new("legacy")
+            .start_event("start")
+            .user_task("review");
+        let b = if listening {
+            b.with_task_listeners(
+                "review",
+                vec![crate::model::TaskListener {
+                    event_type: crate::model::TaskListenerEventType::Canceling,
+                    job_type: "on-cancel".to_string(),
+                    retries: None,
+                }],
+            )
+        } else {
+            b
+        };
+        b.end_event("end")
+            .connect("start", "review")
+            .connect("review", "end")
+            .build()
+            .unwrap()
+    };
+    let mut engine = Engine::new();
+    engine
+        .apply_command(Command::DeployProcess(build(false)))
+        .unwrap();
+    let created = engine
+        .apply_command(Command::create_instance("legacy"))
+        .unwrap();
+    let inst = created.iter().find_map(|e| e.instance_key()).unwrap();
+    // The pre-pinning snapshot shape, restored with a rebuilt index.
+    engine
+        .state_mut()
+        .instances
+        .get_mut(&inst)
+        .unwrap()
+        .process_definition_key = 0;
+    engine.state_mut().rebuild_element_resource_index();
+    engine
+        .apply_command(Command::DeployProcess(build(true)))
+        .unwrap();
+    engine.state().assert_element_resource_index_consistent();
+    let events = engine
+        .apply_command(Command::cancel_instance(inst))
+        .unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::UserTaskCanceled { .. })),
+        "the task runs its canceling listener first"
+    );
+    assert!(engine
+        .state()
+        .jobs
+        .values()
+        .any(|j| j.job_type == "on-cancel"));
+}
+
+/// #3583 review r4981461122: an at-once cancel's capped phase-5 read streams
+/// the running `canceling` chains lazily in key order, so sizing a chunk
+/// over a backlog of incident-backed chains visits a bounded prefix, never
+/// collects and sorts the whole backlog.
+#[test]
+fn at_once_cancel_tasks_stream_running_chains_lazily() {
+    use crate::state::element_index::{live_visits, reset_live_visits};
+    let n = 40;
+    let def = ProcessBuilder::new("approvals")
+        .start_event("start")
+        .user_task("review")
+        .with_multi_instance(
+            "review",
+            crate::model::MultiInstance {
+                input_collection: "=items".to_string(),
+                input_element: Some("item".to_string()),
+                output_collection: None,
+                output_element: None,
+                completion_condition: None,
+                cancel_remaining_instances: true,
+                sequential: false,
+            },
+        )
+        .end_event("end")
+        .connect("start", "review")
+        .connect("review", "end")
+        .with_task_listeners(
+            "review",
+            vec![TaskListener {
+                event_type: TaskListenerEventType::Canceling,
+                job_type: "onCancel".to_string(),
+                retries: Some("=count(missing)".to_string()),
+            }],
+        )
+        .build()
+        .unwrap();
+    let mut engine = Engine::new();
+    engine.apply_command(Command::DeployProcess(def)).unwrap();
+    let items = Value::List((0..n).map(Value::Int).collect());
+    let inst = engine
+        .apply_command(Command::create_instance_with(
+            "approvals",
+            vars(&[("items", items)]),
+        ))
+        .unwrap()
+        .iter()
+        .find_map(|e| e.instance_key())
+        .unwrap();
+    engine
+        .apply_command(Command::cancel_instance(inst))
+        .unwrap();
+    let st = engine.state();
+    let mut running: Vec<Key> = st
+        .user_tasks
+        .values()
+        .filter(|t| t.instance_key == inst && state::element_index::defers_canceling(t))
+        .map(|t| t.key)
+        .collect();
+    running.sort_unstable();
+    assert!(running.len() > 2, "chains must be running: {running:?}");
+    let all: Vec<Key> = st
+        .at_once_cancel_tasks_of(inst, true)
+        .map(|t| t.key)
+        .collect();
+    assert!(all.windows(2).all(|w| w[0] < w[1]), "key order: {all:?}");
+    assert!(running.iter().all(|k| all.contains(k)));
+    reset_live_visits();
+    assert_eq!(st.at_once_cancel_tasks_of(inst, true).take(1).count(), 1);
+    let visits = live_visits();
+    assert!(
+        (1..=3).contains(&visits),
+        "a capped read visited {visits} records for {} running chains",
+        running.len()
+    );
+}
+
+/// r4988784874: a pending [`crate::state::FanoutContinuation::DeferredStartDrain`]
+/// also depends on `fanout-teardown-continuations-v1`, so recording it latches
+/// the same one-way fence; after the drain clears, a compact/restart (snapshot
+/// round trip) still reports the requirement and the current format.
+#[test]
+fn deferred_start_drain_latches_the_teardown_fence() {
+    use crate::state::{apply, FanoutContinuation, State};
+    let mut state = State::default();
+    apply(
+        &mut state,
+        &Event::FanoutContinuationRecorded {
+            partition: 0,
+            key: 78,
+            continuation: FanoutContinuation::DeferredStartDrain {
+                process_id: "p".into(),
+                correlation_key: "k".into(),
+                operation_reference: None,
+            },
+        },
+    );
+    assert!(state.fanout_teardown_latched);
+    assert_eq!(
+        state.snapshot_format_version(),
+        crate::PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION
+    );
+    apply(
+        &mut state,
+        &Event::FanoutContinuationCleared {
+            partition: 0,
+            key: 78,
+        },
+    );
+    assert!(state.fanout_teardown_latched, "the fence is one-way");
+    assert_eq!(
+        state.snapshot_format_version(),
+        crate::PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION
+    );
+}
+
+/// r4989037312: a v10 snapshot can carry a pending teardown-capable
+/// continuation (forced `CancelInstance` or `DeferredStartDrain`) without the
+/// `fanout_teardown_latched` field (#3558). Restore must backfill the latch
+/// from the pending continuations, before any clear erases the evidence, so
+/// the restored state still writes the teardown format.
+#[cfg(feature = "serde")]
+#[test]
+fn restore_backfills_teardown_latch_from_pending_continuations() {
+    use crate::state::{apply, FanoutContinuation};
+    let mut engine = Engine::new();
+    apply(
+        &mut engine.state,
+        &Event::FanoutContinuationRecorded {
+            partition: 0,
+            key: 79,
+            continuation: FanoutContinuation::DeferredStartDrain {
+                process_id: "p".into(),
+                correlation_key: "k".into(),
+                operation_reference: None,
+            },
+        },
+    );
+    let mut value = serde_json::to_value(engine.snapshot()).unwrap();
+    let removed = value["state"]
+        .as_object_mut()
+        .unwrap()
+        .remove("fanout_teardown_latched");
+    assert!(removed.is_some(), "field present before stripping");
+    let restored = Engine::from_snapshot(serde_json::from_value(value).unwrap());
+    assert!(restored.state().fanout_teardown_latched);
+    assert_eq!(
+        restored.state().snapshot_format_version(),
+        crate::PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION
+    );
+}
+
+/// #3612 review (PRRT_kwDOS5PLLs7GnDEX): a pending
+/// [`crate::state::FanoutContinuation::ScopeTeardown`] is a variant an older
+/// reader cannot decode, so recording it latches the one-way teardown fence,
+/// clearing it keeps the latch, and a restore without the field backfills it.
+#[test]
+fn scope_teardown_latches_the_teardown_fence() {
+    use crate::state::{apply, FanoutContinuation, State};
+    let scope_teardown = || FanoutContinuation::ScopeTeardown {
+        instance_key: 1,
+        scope_element_instance_key: 0,
+        subscription_key: 80,
+        signal_key: 0,
+        operation_reference: None,
+        announced: Vec::new(),
+    };
+    assert!(scope_teardown().requires_teardown_capability());
+    let mut state = State::default();
+    apply(
+        &mut state,
+        &Event::FanoutContinuationRecorded {
+            partition: 0,
+            key: 80,
+            continuation: scope_teardown(),
+        },
+    );
+    assert!(state.fanout_teardown_latched);
+    apply(
+        &mut state,
+        &Event::FanoutContinuationCleared {
+            partition: 0,
+            key: 80,
+        },
+    );
+    assert!(state.fanout_teardown_latched, "the fence is one-way");
+    assert_eq!(
+        state.snapshot_format_version(),
+        crate::PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION
+    );
+}
+
+/// As [`scope_teardown_latches_the_teardown_fence`], across a snapshot
+/// restore that lacks the `fanout_teardown_latched` field.
+#[cfg(feature = "serde")]
+#[test]
+fn restore_backfills_teardown_latch_from_pending_scope_teardown() {
+    use crate::state::{apply, FanoutContinuation};
+    let mut engine = Engine::new();
+    apply(
+        &mut engine.state,
+        &Event::FanoutContinuationRecorded {
+            partition: 0,
+            key: 81,
+            continuation: FanoutContinuation::ScopeTeardown {
+                instance_key: 1,
+                scope_element_instance_key: 0,
+                subscription_key: 81,
+                signal_key: 0,
+                operation_reference: None,
+                announced: Vec::new(),
+            },
+        },
+    );
+    let mut value = serde_json::to_value(engine.snapshot()).unwrap();
+    value["state"]
+        .as_object_mut()
+        .unwrap()
+        .remove("fanout_teardown_latched");
+    let restored = Engine::from_snapshot(serde_json::from_value(value).unwrap());
+    assert!(restored.state().fanout_teardown_latched);
+}
+
+/// #3699: the keyed announcement index follows the pending scope teardowns
+/// through record, re-record (overwrite) and clear, including two pending
+/// teardowns of one instance announcing the same container.
+#[test]
+fn scope_teardown_announcement_index_tracks_pending_continuations() {
+    use crate::state::{apply, FanoutContinuation, State};
+    let teardown = |sub: Key, announced: Vec<Key>| FanoutContinuation::ScopeTeardown {
+        instance_key: 1,
+        scope_element_instance_key: 0,
+        subscription_key: sub,
+        signal_key: 0,
+        operation_reference: None,
+        announced,
+    };
+    let record = |state: &mut State, key: Key, c: FanoutContinuation| {
+        apply(
+            state,
+            &Event::FanoutContinuationRecorded {
+                partition: 0,
+                key,
+                continuation: c,
+            },
+        );
+        assert_eq!(
+            state.scope_teardown_announced,
+            state.derive_scope_teardown_announced()
+        );
+    };
+    let mut state = State::default();
+    record(&mut state, 80, teardown(80, vec![10, 11]));
+    record(&mut state, 81, teardown(81, vec![11, 12]));
+    assert!(state.scope_teardown_has_announced(1, 11));
+    assert!(!state.scope_teardown_has_announced(2, 11));
+    // A re-record replaces the old vector's members.
+    record(&mut state, 80, teardown(80, vec![10, 13]));
+    assert!(state.scope_teardown_has_announced(1, 13));
+    assert!(state.scope_teardown_has_announced(1, 11));
+    apply(
+        &mut state,
+        &Event::FanoutContinuationCleared {
+            partition: 0,
+            key: 81,
+        },
+    );
+    assert_eq!(
+        state.scope_teardown_announced,
+        state.derive_scope_teardown_announced()
+    );
+    assert!(!state.scope_teardown_has_announced(1, 11));
+    assert!(!state.scope_teardown_has_announced(1, 12));
+    assert!(state.scope_teardown_has_announced(1, 10));
 }

@@ -208,6 +208,36 @@ pub struct InflightIndex {
     /// tail completes but the post-tail gauge seed already excludes, so the
     /// reconcile sweep must not see them as candidates.
     booting: std::sync::atomic::AtomicBool,
+    /// The engine's recovered live set, when seeded through [`BootSeed`]
+    /// (#2775). The boot tail can recreate keys a snapshot adopted before the
+    /// crash already dropped (no terminal ever follows); the gauge is seeded
+    /// with the live count and never counted them, so
+    /// [`finish_boot`](Self::finish_boot) moves every Active key outside this
+    /// set to `retired` WITHOUT a gauge decrement, leaving the index equal to
+    /// the gauge seed.
+    boot_live: Mutex<Option<BTreeSet<Key>>>,
+}
+
+/// Boot state for a remote sink's in-flight index (#2634, #2775): the Active
+/// set at the ack watermark plus the engine's recovered live set, derived from
+/// one `(live, tail)` pair so the two can never disagree.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BootSeed {
+    /// Active at the ack watermark (see [`active_at_watermark`]).
+    pub active: BTreeSet<Key>,
+    /// The engine's live set after full replay (the gauge seed).
+    pub live: BTreeSet<Key>,
+}
+
+impl BootSeed {
+    /// Derives the boot seed from the engine's recovered `live` set and the
+    /// unacknowledged `tail` about to be redelivered.
+    pub fn new(live: BTreeSet<Key>, tail: &[Event]) -> Self {
+        Self {
+            active: active_at_watermark(&live, tail),
+            live,
+        }
+    }
 }
 
 impl InflightIndex {
@@ -266,11 +296,39 @@ impl InflightIndex {
             retired: Mutex::new(BTreeSet::new()),
             booting: std::sync::atomic::AtomicBool::new(true),
             unpublished: std::sync::atomic::AtomicBool::new(false),
+            boot_live: Mutex::new(None),
         }
     }
 
+    /// An index seeded from a [`BootSeed`] (#2775): as [`seeded`](Self::seeded),
+    /// and [`finish_boot`](Self::finish_boot) then trims the Active set to the
+    /// recovered live set, so keys the boot tail recreated for instances the
+    /// engine already dropped are never decremented from the gauge.
+    pub fn seeded_for_boot(seed: BootSeed) -> Self {
+        let index = Self::seeded(seed.active);
+        *index.boot_live.lock().unwrap_or_else(|e| e.into_inner()) = Some(seed.live);
+        index
+    }
+
     /// Marks the boot tail as fully redelivered, enabling the reconcile sweep.
+    /// With a [`BootSeed`], every Active key absent from the recovered live
+    /// set is moved to `retired` (no gauge change: the gauge seed never
+    /// counted it; a terminal that still arrives is reported with zero delta).
     pub fn finish_boot(&self) {
+        if let Some(live) = self
+            .boot_live
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            let mut retired = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+            let gone: Vec<Key> = active.difference(&live).copied().collect();
+            for key in gone {
+                active.remove(&key);
+                retired.insert(key);
+            }
+        }
         self.booting
             .store(false, std::sync::atomic::Ordering::Release);
     }
@@ -331,17 +389,22 @@ impl InflightIndex {
     /// Callers must pass `false` when the queue is not observable (a journal
     /// whose exporter batches are not counted in the gauge): retired keys are
     /// then kept rather than dropped on a meaningless zero reading.
+    ///
+    /// `in_scope` names the keys whose partition the sweep actually collected
+    /// (#3723): `resident` says nothing about any other partition, so a retired
+    /// key out of scope is always kept, never dropped as non-resident.
     pub fn retire_absent(
         &self,
         candidates: &[Key],
         live: &BTreeSet<Key>,
         resident: &BTreeSet<Key>,
         exporter_drained: bool,
+        in_scope: &dyn Fn(Key) -> bool,
     ) -> usize {
         let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
         let mut retired = self.retired.lock().unwrap_or_else(|e| e.into_inner());
         if exporter_drained {
-            retired.retain(|key| resident.contains(key));
+            retired.retain(|key| resident.contains(key) || !in_scope(*key));
         }
         let mut removed = 0usize;
         for key in candidates {
@@ -819,8 +882,8 @@ impl RemoteSink {
     /// Seeds the in-flight index with the instances Active at the ack
     /// watermark (#2634, see [`active_at_watermark`]). Boot only: call before
     /// the first export.
-    pub fn with_active_seed(mut self, seed: BTreeSet<Key>) -> Self {
-        self.index = Arc::new(InflightIndex::seeded(seed));
+    pub fn with_active_seed(mut self, seed: BootSeed) -> Self {
+        self.index = Arc::new(InflightIndex::seeded_for_boot(seed));
         self
     }
 
@@ -849,15 +912,42 @@ impl RemoteSink {
 }
 
 impl ProjectionSink for RemoteSink {
+    fn exporting_state(
+        &self,
+    ) -> anyhow::Result<(nanobpmn_engine_core::ExportingPhase, Option<u64>)> {
+        self.watermark.try_exporting_state().map_err(Into::into)
+    }
+
+    fn record_exporting_phase(
+        &self,
+        phase: nanobpmn_engine_core::ExportingPhase,
+        revision: u64,
+    ) -> anyhow::Result<()> {
+        crate::readstore::record_store_exporting_phase(&self.watermark, phase, revision)
+    }
+
+    fn acknowledged_watermark(&self) -> Option<u64> {
+        Some(self.watermark.exported_position() as u64)
+    }
+
     fn boot_redelivered(&self) {
         self.index.finish_boot();
+    }
+
+    fn export_drained(&self) -> bool {
+        self.acks.outstanding() == 0
     }
 
     fn outcome_published(&self) {
         self.index.outcome_published();
     }
 
-    fn export(&self, events: &[&Event]) -> anyhow::Result<ExportOutcome> {
+    fn export_at(&self, base: Option<u64>, events: &[&Event]) -> anyhow::Result<ExportOutcome> {
+        // #3611: the remote target keeps no journal cursor here; its watermark
+        // advances by acknowledged event count, and the in-flight index is
+        // idempotent, so the batch is shipped whole. `base` only matters to a
+        // position-keeping sink (the local store of a tee).
+        let _ = base;
         // Engine-facing outcome first: this drives terminal eviction and the
         // in-flight gauge, and must be exact and synchronous regardless of the
         // remote target's state.
@@ -908,12 +998,12 @@ impl TeeSink {
 }
 
 impl ProjectionSink for TeeSink {
-    fn export(&self, events: &[&Event]) -> anyhow::Result<ExportOutcome> {
+    fn export_at(&self, base: Option<u64>, events: &[&Event]) -> anyhow::Result<ExportOutcome> {
         // Local is authoritative: its result is what the engine acts on, and a
         // local failure must surface (retried by the exporter loop) so the
         // never-drop-a-batch invariant holds for the canonical read model. Only
         // mirror to the remote once the local projection succeeded.
-        let outcome = self.local.export(events)?;
+        let outcome = self.local.export_at(base, events)?;
         match serialize_chunks(events, max_body_bytes()) {
             Ok(chunks) => {
                 for (chunk, _) in chunks {
@@ -947,6 +1037,28 @@ impl ProjectionSink for TeeSink {
         state: &nanobpmn_engine_core::State,
     ) -> anyhow::Result<i64> {
         self.local.reseed_from_adopted_state(state)
+    }
+
+    fn exporting_state(
+        &self,
+    ) -> anyhow::Result<(nanobpmn_engine_core::ExportingPhase, Option<u64>)> {
+        self.local.exporting_state()
+    }
+
+    fn record_exporting_phase(
+        &self,
+        phase: nanobpmn_engine_core::ExportingPhase,
+        revision: u64,
+    ) -> anyhow::Result<()> {
+        self.local.record_exporting_phase(phase, revision)
+    }
+
+    fn boot_redelivered(&self) {
+        self.local.boot_redelivered()
+    }
+
+    fn export_drained(&self) -> bool {
+        self.local.export_drained() && self.transport.queued() == 0
     }
 }
 
@@ -1053,15 +1165,17 @@ mod tests {
     ) -> (RemoteSink, usize, ExportOutcome) {
         let live = engine_live(journal);
         let tail = &journal[store.exported_position() - base..];
-        let seed = active_at_watermark(&live, tail);
-        let gauge_base = seed.len();
+        let seed = BootSeed::new(live.clone(), tail);
+        let gauge_base = seed.active.len();
         let sink = RemoteSink::new(0, store.clone(), transport).with_active_seed(seed);
         let mut total = ExportOutcome {
             terminal_keys: Vec::new(),
             inflight_delta: 0,
         };
         for chunk in tail.chunks(window) {
-            let o = sink.export(&chunk.iter().collect::<Vec<_>>()).unwrap();
+            let o = sink
+                .export_at(None, &chunk.iter().collect::<Vec<_>>())
+                .unwrap();
             total.inflight_delta += o.inflight_delta;
             total.terminal_keys.extend(o.terminal_keys);
         }
@@ -1080,7 +1194,7 @@ mod tests {
         let transport = Arc::new(HoldingTransport::default());
         let sink = RemoteSink::new(0, store.clone(), transport.clone());
         for e in journal {
-            sink.export(&[e]).unwrap();
+            sink.export_at(None, &[e]).unwrap();
         }
         let held = std::mem::take(&mut *transport.held.lock().unwrap());
         for (i, ack) in held.into_iter().enumerate() {
@@ -1118,10 +1232,16 @@ mod tests {
         let live: BTreeSet<Key> = [1, 3, 4].into_iter().collect();
         // Key 2's terminal is still queued, so its shell is resident.
         let resident: BTreeSet<Key> = [1, 2, 3, 4].into_iter().collect();
-        assert_eq!(index.retire_absent(&candidates, &live, &resident, true), 1);
+        assert_eq!(
+            index.retire_absent(&candidates, &live, &resident, true, &|_| true),
+            1
+        );
         assert_eq!(index.active_count(), 2);
         // Idempotent: a second sweep retires nothing more.
-        assert_eq!(index.retire_absent(&candidates, &live, &resident, true), 0);
+        assert_eq!(
+            index.retire_absent(&candidates, &live, &resident, true, &|_| true),
+            0
+        );
         // A late terminal for the retired key contributes zero to the gauge
         // but is still reported once, so eviction/retirement still happen.
         let late = completed(2);
@@ -1139,13 +1259,38 @@ mod tests {
         index.finish_boot();
         let live: BTreeSet<Key> = [1].into_iter().collect();
         assert_eq!(
-            index.retire_absent(&index.candidates(), &live, &live, true),
+            index.retire_absent(&index.candidates(), &live, &live, true, &|_| true),
             1
         );
         assert_eq!(index.retired_count(), 0);
         let late = completed(2);
         let o = index.apply(&[&late]);
         assert_eq!((o.inflight_delta, o.terminal_keys), (0, vec![]));
+    }
+
+    /// #3723 review: an already-retired key whose partition the sweep did NOT
+    /// collect is absent from `resident` only because nothing was gathered for
+    /// it; a drained sweep must keep it so its later terminal is still reported.
+    #[test]
+    fn retired_key_of_uncollected_partition_survives_drained_sweep() {
+        let index = InflightIndex::seeded([2].into_iter().collect());
+        index.finish_boot();
+        let resident: BTreeSet<Key> = [2].into_iter().collect();
+        assert_eq!(
+            index.retire_absent(
+                &index.candidates(),
+                &BTreeSet::new(),
+                &resident,
+                true,
+                &|_| true
+            ),
+            1
+        );
+        assert_eq!(index.retired_count(), 1);
+        let empty = BTreeSet::new();
+        index.retire_absent(&[], &empty, &empty, true, &|k| k != 2);
+        assert_eq!(index.retired_count(), 1);
+        assert_eq!(index.apply(&[&completed(2)]).terminal_keys, vec![2]);
     }
 
     /// #2634 review: a terminal queued behind a saturated transport keeps its
@@ -1158,11 +1303,11 @@ mod tests {
         let live = BTreeSet::new();
         let resident: BTreeSet<Key> = [2].into_iter().collect();
         assert_eq!(
-            index.retire_absent(&index.candidates(), &live, &resident, true),
+            index.retire_absent(&index.candidates(), &live, &resident, true, &|_| true),
             1
         );
         for _ in 0..5 {
-            index.retire_absent(&index.candidates(), &live, &resident, true);
+            index.retire_absent(&index.candidates(), &live, &resident, true, &|_| true);
         }
         assert_eq!(index.retired_count(), 1);
         let late = completed(2);
@@ -1172,9 +1317,11 @@ mod tests {
         let index = InflightIndex::seeded([3].into_iter().collect());
         index.finish_boot();
         let resident: BTreeSet<Key> = [3].into_iter().collect();
-        index.retire_absent(&index.candidates(), &live, &resident, true);
+        index.retire_absent(&index.candidates(), &live, &resident, true, &|_| true);
         assert_eq!(index.retired_count(), 1);
-        index.retire_absent(&index.candidates(), &live, &BTreeSet::new(), true);
+        index.retire_absent(&index.candidates(), &live, &BTreeSet::new(), true, &|_| {
+            true
+        });
         assert_eq!(index.retired_count(), 0);
     }
 
@@ -1189,17 +1336,17 @@ mod tests {
         let none = BTreeSet::new();
         // Key 5 retired while its shell was already evicted, queue busy.
         assert_eq!(
-            index.retire_absent(&index.candidates(), &none, &none, false),
+            index.retire_absent(&index.candidates(), &none, &none, false, &|_| true),
             2
         );
         assert_eq!(index.retired_count(), 2);
         // Further busy sweeps never drop them.
-        index.retire_absent(&index.candidates(), &none, &none, false);
+        index.retire_absent(&index.candidates(), &none, &none, false, &|_| true);
         assert_eq!(index.retired_count(), 2);
         let late = completed(5);
         assert_eq!(index.apply(&[&late]).terminal_keys, vec![5]);
         // Once drained, the non-resident remainder is forgotten.
-        index.retire_absent(&index.candidates(), &none, &none, true);
+        index.retire_absent(&index.candidates(), &none, &none, true, &|_| true);
         assert_eq!(index.retired_count(), 0);
     }
 
@@ -1214,7 +1361,7 @@ mod tests {
         assert!(index.candidates().is_empty());
         let empty = BTreeSet::new();
         assert_eq!(
-            index.retire_absent(&index.candidates(), &empty, &empty, true),
+            index.retire_absent(&index.candidates(), &empty, &empty, true, &|_| true),
             0
         );
         assert_eq!(index.active_count(), 1);
@@ -1228,7 +1375,7 @@ mod tests {
         let store = Arc::new(ReadStore::open(None).expect("open in-memory store"));
         let sink = RemoteSink::new(0, store, Arc::new(NullTransport::default()));
         let c = created(4);
-        sink.export(&[&c]).expect("export");
+        sink.export_at(None, &[&c]).expect("export");
         assert!(sink.index_handle().candidates().is_empty());
         sink.outcome_published();
         assert_eq!(sink.index_handle().candidates(), vec![4]);
@@ -1246,7 +1393,7 @@ mod tests {
         let candidates = index.candidates();
         let resident: BTreeSet<Key> = [5].into_iter().collect();
         assert_eq!(
-            index.retire_absent(&candidates, &BTreeSet::new(), &resident, true),
+            index.retire_absent(&candidates, &BTreeSet::new(), &resident, true, &|_| true),
             1
         );
         let done = completed(5);
@@ -1263,7 +1410,7 @@ mod tests {
         let live: BTreeSet<Key> = [2].into_iter().collect();
         assert!(index.candidates().is_empty());
         assert_eq!(
-            index.retire_absent(&index.candidates(), &live, &live, true),
+            index.retire_absent(&index.candidates(), &live, &live, true, &|_| true),
             0
         );
         let done = completed(1);
@@ -1271,7 +1418,7 @@ mod tests {
         index.finish_boot();
         assert_eq!(index.candidates(), vec![2]);
         assert_eq!(
-            index.retire_absent(&index.candidates(), &live, &live, true),
+            index.retire_absent(&index.candidates(), &live, &live, true, &|_| true),
             0
         );
     }
@@ -1280,8 +1427,12 @@ mod tests {
     #[test]
     fn remote_sink_boot_redelivered_enables_reconcile() {
         let store = Arc::new(ReadStore::open(None).expect("open in-memory store"));
-        let sink = RemoteSink::new(0, store, Arc::new(NullTransport::default()))
-            .with_active_seed([1].into_iter().collect());
+        let sink = RemoteSink::new(0, store, Arc::new(NullTransport::default())).with_active_seed(
+            BootSeed {
+                active: [1].into_iter().collect(),
+                live: [1].into_iter().collect(),
+            },
+        );
         assert!(sink.index_handle().candidates().is_empty());
         sink.boot_redelivered();
         assert_eq!(sink.index_handle().candidates(), vec![1]);
@@ -1296,7 +1447,13 @@ mod tests {
         let created_late = created(7);
         assert_eq!(index.apply(&[&created_late]).inflight_delta, 1);
         assert_eq!(
-            index.retire_absent(&candidates, &BTreeSet::new(), &BTreeSet::new(), true),
+            index.retire_absent(
+                &candidates,
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                true,
+                &|_| true
+            ),
             0
         );
         assert_eq!(index.active_count(), 1);
@@ -1519,7 +1676,7 @@ mod tests {
         let start = store.exported_position();
         let evs = [created(1), created(2), completed(1)];
         let refs: Vec<&Event> = evs.iter().collect();
-        let o = sink.export(&refs).expect("remote export");
+        let o = sink.export_at(None, &refs).expect("remote export");
         assert_eq!(o.inflight_delta, 1);
         assert_eq!(o.terminal_keys, vec![1]);
         // Watermark advanced by event count; one batch shipped to transport.
@@ -1549,8 +1706,8 @@ mod tests {
         let start = store.exported_position();
         let a = [created(1), created(2)];
         let b = [completed(1)];
-        sink.export(&a.iter().collect::<Vec<_>>()).unwrap();
-        sink.export(&b.iter().collect::<Vec<_>>()).unwrap();
+        sink.export_at(None, &a.iter().collect::<Vec<_>>()).unwrap();
+        sink.export_at(None, &b.iter().collect::<Vec<_>>()).unwrap();
         assert_eq!(store.exported_position(), start, "nothing acked yet");
         assert_eq!(sink.unacked_batches(), 2);
         let mut held = std::mem::take(&mut *transport.held.lock().unwrap());
@@ -1694,12 +1851,31 @@ mod tests {
         );
         let evs = [created(5)];
         let refs: Vec<&Event> = evs.iter().collect();
-        let o = tee.export(&refs).expect("tee export");
+        let o = tee.export_at(None, &refs).expect("tee export");
         assert_eq!(o.inflight_delta, 1);
         // Local projected (watermark advanced exactly once — no double count).
         assert_eq!(local.exported_position(), 1);
         // Batch mirrored to the transport exactly once.
         assert_eq!(transport.dropped(), 1);
+    }
+
+    /// #3611: the tee hands the batch's journal position to its local store,
+    /// so a re-shipped overlapping prefix is skipped there and the local
+    /// cursor does not move past journal events that were never delivered.
+    #[test]
+    fn tee_passes_the_batch_position_to_the_local_store() {
+        let local = Arc::new(ReadStore::open(None).unwrap());
+        let transport = Arc::new(NullTransport::default());
+        let tee = TeeSink::new(
+            0,
+            local.clone() as Arc<dyn ProjectionSink>,
+            transport.clone(),
+        );
+        let evs = [created(5), created(6)];
+        let refs: Vec<&Event> = evs.iter().collect();
+        tee.export_at(Some(0), &refs).expect("tee export");
+        tee.export_at(Some(0), &refs).expect("overlap re-export");
+        assert_eq!(local.exported_position(), 2, "the overlap is skipped");
     }
 
     #[test]
@@ -2094,5 +2270,29 @@ mod tests {
         assert!(is_auth_rejection(reqwest::StatusCode::FORBIDDEN));
         assert!(!is_auth_rejection(reqwest::StatusCode::PAYLOAD_TOO_LARGE));
         assert!(!is_auth_rejection(reqwest::StatusCode::BAD_REQUEST));
+    }
+
+    /// #2775: the boot tail recreates a key a snapshot adopted before the
+    /// crash already dropped (no terminal follows). The gauge is seeded with
+    /// the live count and never counted it, so finishing boot must take it out
+    /// of the Active set without the sweep decrementing the gauge for it.
+    #[test]
+    fn boot_tail_recreating_a_dropped_key_is_not_decremented() {
+        let tail = vec![created(7), created(8)];
+        // Key 7 was dropped by an adopted snapshot: not live.
+        let live: BTreeSet<Key> = [8].into_iter().collect();
+        let index = InflightIndex::seeded_for_boot(BootSeed::new(live.clone(), &tail));
+        let refs: Vec<&Event> = tail.iter().collect();
+        index.apply(&refs);
+        index.outcome_published();
+        index.finish_boot();
+        assert_eq!(index.active_count(), live.len());
+        let candidates = index.candidates();
+        assert_eq!(
+            index.retire_absent(&candidates, &live, &live, true, &|_| true),
+            0,
+            "a dropped key replayed at boot was decremented from the gauge"
+        );
+        assert_eq!(index.active_count(), live.len());
     }
 }

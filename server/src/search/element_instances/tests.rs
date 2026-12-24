@@ -1,0 +1,309 @@
+//! Differential tests: `searchElementInstances` on the query layer returns
+//! exactly what the in-memory fallback (the shared matcher, sorter and
+//! paginator) returns, for every filter, sort and page walk.
+#![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
+
+use nanobpmn_engine_core::Event;
+
+use super::*;
+use crate::ServerImpl;
+
+/// Three instances, nested scopes, completed and active rows.
+fn server() -> ServerImpl {
+    let created = |instance_key: u64, process_id: &str| Event::ProcessInstanceCreated {
+        instance_key,
+        process_id: process_id.to_string(),
+        variables: std::collections::BTreeMap::new(),
+        created_at: 0,
+        tags: Vec::new(),
+        business_id: None,
+        process_definition_key: 0,
+        version: 0,
+        parent_process_instance_key: None,
+        parent_element_instance_key: None,
+    };
+    let activated = |instance_key: u64, element_instance_key: u64, id: &str, scope: u64| {
+        Event::ElementActivated {
+            instance_key,
+            element_instance_key,
+            element_id: id.into(),
+            scope,
+        }
+    };
+    let completed =
+        |instance_key: u64, element_instance_key: u64, id: &str| Event::ElementCompleted {
+            instance_key,
+            element_instance_key,
+            element_id: id.into(),
+        };
+    let server = ServerImpl::default();
+    let shard = &server.store.shards()[0].1;
+    shard
+        .export(&[
+            &created(1, "p"),
+            &activated(1, 11, "review", 0),
+            &completed(1, 11, "review"),
+            &activated(1, 12, "approve", 0),
+            &activated(1, 13, "sub", 12),
+            &created(2, "q"),
+            &activated(2, 21, "review", 0),
+            &activated(2, 22, "approve", 21),
+            &created(3, "p"),
+            &activated(3, 31, "review", 0),
+            &completed(3, 31, "review"),
+            &activated(3, 32, "end", 0),
+        ])
+        .unwrap();
+    server
+}
+
+fn filters() -> Vec<Option<models::ElementInstanceFilter>> {
+    let base = models::ElementInstanceFilter::new;
+    let s = |v: &str| models::StringFilterProperty::String(v.to_string());
+    vec![
+        None,
+        Some(base()),
+        Some(models::ElementInstanceFilter {
+            process_instance_key: Some(models::ProcessInstanceKey("1".into())),
+            ..base()
+        }),
+        Some(models::ElementInstanceFilter {
+            process_instance_key: Some(models::ProcessInstanceKey("01".into())),
+            ..base()
+        }),
+        Some(models::ElementInstanceFilter {
+            element_instance_key: Some(models::ElementInstanceKey("22".into())),
+            ..base()
+        }),
+        Some(models::ElementInstanceFilter {
+            process_definition_id: Some("p".into()),
+            ..base()
+        }),
+        Some(models::ElementInstanceFilter {
+            tenant_id: Some("<default>".into()),
+            ..base()
+        }),
+        Some(models::ElementInstanceFilter {
+            tenant_id: Some("other".into()),
+            ..base()
+        }),
+        Some(models::ElementInstanceFilter {
+            has_incident: Some(false),
+            ..base()
+        }),
+        Some(models::ElementInstanceFilter {
+            element_id: Some(models::ElementIdFilterProperty::String("review".into())),
+            ..base()
+        }),
+        Some(models::ElementInstanceFilter {
+            element_name: Some(s("approve")),
+            process_instance_key: Some(models::ProcessInstanceKey("2".into())),
+            ..base()
+        }),
+        Some(models::ElementInstanceFilter {
+            state: Some(
+                models::ElementInstanceStateFilterProperty::ElementInstanceStateEnum(
+                    models::ElementInstanceStateEnum::Active,
+                ),
+            ),
+            ..base()
+        }),
+    ]
+}
+
+fn sorts() -> Vec<Option<Vec<models::ElementInstanceSearchQuerySortRequest>>> {
+    let mut out = vec![None];
+    for field in LAYER_SORT_FIELDS {
+        for order in [models::SortOrderEnum::Asc, models::SortOrderEnum::Desc] {
+            out.push(Some(vec![models::ElementInstanceSearchQuerySortRequest {
+                field: (*field).to_string(),
+                order: Some(order),
+            }]));
+        }
+    }
+    out
+}
+
+type Resp = apis::element_instance::SearchElementInstancesResponse;
+
+fn result_json(r: &Resp) -> serde_json::Value {
+    match r {
+        Resp::Status200_TheElementInstanceSearchResult(r) => serde_json::to_value(r).unwrap(),
+        Resp::Status400_TheProvidedDataIsNotValid(_) => serde_json::json!("400"),
+        _ => serde_json::json!("other"),
+    }
+}
+
+fn cursor(r: &serde_json::Value, which: &str) -> Option<String> {
+    r.pointer(&format!("/page/{which}"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+}
+
+#[tokio::test]
+async fn layer_matches_the_in_memory_reference_for_every_filter_sort_and_page() {
+    let server = server();
+    for filter in filters() {
+        for sort in sorts() {
+            // Walk forward two rows at a time, then back from the end.
+            let mut after: Option<String> = None;
+            for _ in 0..8 {
+                let q = Some(models::ElementInstanceSearchQuery {
+                    filter: filter.clone(),
+                    sort: sort.clone(),
+                    page: Some(models::SearchQueryPageRequest::CursorForwardPagination(
+                        models::CursorForwardPagination {
+                            after: after.clone(),
+                            limit: Some(2),
+                        },
+                    )),
+                });
+                let layer = result_json(&server.search_element_instances_impl(&q).await.unwrap());
+                let reference = result_json(
+                    &server
+                        .search_element_instances_fallback(&q, &ReadScope::All)
+                        .unwrap(),
+                );
+                assert_eq!(
+                    layer, reference,
+                    "filter {filter:?} sort {sort:?} after {after:?}"
+                );
+                let before = cursor(&layer, "startCursor");
+                let back = Some(models::ElementInstanceSearchQuery {
+                    filter: filter.clone(),
+                    sort: sort.clone(),
+                    page: Some(models::SearchQueryPageRequest::CursorBackwardPagination(
+                        models::CursorBackwardPagination {
+                            before: before.clone(),
+                            limit: Some(1),
+                        },
+                    )),
+                });
+                assert_eq!(
+                    result_json(&server.search_element_instances_impl(&back).await.unwrap()),
+                    result_json(
+                        &server
+                            .search_element_instances_fallback(&back, &ReadScope::All)
+                            .unwrap()
+                    ),
+                    "filter {filter:?} sort {sort:?} before {before:?}"
+                );
+                after = cursor(&layer, "endCursor");
+                if after.is_none() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn unknown_cursor_is_rejected_like_the_reference() {
+    let server = server();
+    let q = Some(models::ElementInstanceSearchQuery {
+        filter: None,
+        sort: None,
+        page: Some(models::SearchQueryPageRequest::CursorForwardPagination(
+            models::CursorForwardPagination {
+                after: Some(query::encode_cursor(999)),
+                limit: Some(2),
+            },
+        )),
+    });
+    assert_eq!(
+        result_json(&server.search_element_instances_impl(&q).await.unwrap()),
+        serde_json::json!("400")
+    );
+    assert_eq!(
+        result_json(
+            &server
+                .search_element_instances_fallback(&q, &ReadScope::All)
+                .unwrap()
+        ),
+        serde_json::json!("400")
+    );
+}
+
+#[tokio::test]
+async fn instance_statistics_aggregate_in_sql_like_the_row_fold() {
+    let server = server();
+    for key in [1u64, 2, 3, 4] {
+        let rows = server.store.element_instances_of_instance(key);
+        let reference = serde_json::to_value(crate::element_statistics(&rows)).unwrap();
+        let sql = serde_json::to_value(server.local_instance_statistics(key).unwrap()).unwrap();
+        assert_eq!(sql, reference, "instance {key}");
+    }
+}
+
+#[tokio::test]
+async fn every_differential_case_is_served_by_the_layer_not_the_fallback() {
+    let server = server();
+    for filter in filters() {
+        for sort in sorts() {
+            let keys = query::sort_keys(
+                sort.as_ref(),
+                |r: &models::ElementInstanceSearchQuerySortRequest| (r.field.clone(), r.order),
+            );
+            let plan = layer_plan(filter.as_ref(), &keys, None)
+                .expect("the layer serves the request")
+                .expect("no cursor to decode");
+            let page = server.layer_page(filter.as_ref(), plan);
+            assert!(
+                matches!(page, Ok(Ok(_))),
+                "filter {filter:?} sort {sort:?}: {:?}",
+                page.err()
+            );
+        }
+    }
+}
+
+/// Above the count cap, a residual filter (here `elementId`) that matches
+/// nothing leaves the capped count a lower bound; but a first page that walked
+/// every candidate saw every match, so the total is exact (`0`) and complete,
+/// never `hasMoreTotalItems: true` with no further matches to find.
+#[tokio::test]
+async fn an_exhausted_first_page_reports_an_exact_total_above_the_count_cap() {
+    let server = ServerImpl::default();
+    let shard = &server.store.shards()[0].1;
+    let n = u64::try_from(COUNT_SCAN_CAP).unwrap() + 1;
+    let mut events = vec![Event::ProcessInstanceCreated {
+        instance_key: 1,
+        process_id: "p".to_string(),
+        variables: std::collections::BTreeMap::new(),
+        created_at: 0,
+        tags: Vec::new(),
+        business_id: None,
+        process_definition_key: 0,
+        version: 0,
+        parent_process_instance_key: None,
+        parent_element_instance_key: None,
+    }];
+    for k in 0..n {
+        events.push(Event::ElementActivated {
+            instance_key: 1,
+            element_instance_key: 100 + k,
+            element_id: "task".into(),
+            scope: 0,
+        });
+    }
+    shard.export(&events.iter().collect::<Vec<_>>()).unwrap();
+    let q = Some(models::ElementInstanceSearchQuery {
+        filter: Some(models::ElementInstanceFilter {
+            element_id: Some(models::ElementIdFilterProperty::String("nope".into())),
+            ..models::ElementInstanceFilter::new()
+        }),
+        sort: None,
+        page: None,
+    });
+    let r = result_json(&server.search_element_instances_impl(&q).await.unwrap());
+    assert_eq!(
+        r.pointer("/page/totalItems"),
+        Some(&serde_json::json!(0)),
+        "{r}"
+    );
+    assert_eq!(
+        r.pointer("/page/hasMoreTotalItems"),
+        Some(&serde_json::json!(false)),
+        "{r}"
+    );
+}

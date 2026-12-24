@@ -319,7 +319,7 @@ async fn a_denied_job_update_over_rest_is_http_403() {
 }
 
 #[tokio::test]
-async fn a_denied_message_publication_and_correlation_are_forbidden() {
+async fn a_denied_message_publication_is_forbidden() {
     let server = enforcing_server().await;
     let publish: models::MessagePublicationRequest =
         serde_json::from_value(serde_json::json!({"name": "m", "correlationKey": "k"}))
@@ -328,13 +328,9 @@ async fn a_denied_message_publication_and_correlation_are_forbidden() {
         .await
         .expect("publish");
     assert_forbidden("publish message", &resp);
-    let correlate: models::MessageCorrelationRequest =
-        serde_json::from_value(serde_json::json!({"name": "m", "correlationKey": "k"}))
-            .expect("correlate body");
-    let resp = caller_scope::scope(alice(), server.correlate_message_impl(&correlate))
-        .await
-        .expect("correlate");
-    assert_forbidden("correlate message", &resp);
+    // Correlation is authorized per partition against the subscription it
+    // matches (#3454): its endpoint denial is pinned by
+    // `message_correlation_authz_tests`.
 }
 
 /// The forwarded (peer) shapes: a `403` outcome from a peer or a replicated

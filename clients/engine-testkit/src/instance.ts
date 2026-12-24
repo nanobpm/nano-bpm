@@ -33,6 +33,8 @@ export interface InstanceAssert {
   hasCompleted(): InstanceAssert;
   /** The instance's lifecycle state is `TERMINATED` (cancelled/terminated). */
   isTerminated(): InstanceAssert;
+  /** The instance's lifecycle state is `SUSPENDED` (suspended by an operator). */
+  isSuspended(): InstanceAssert;
   /** The element `elementId` currently has an active token in this instance. */
   hasActiveElement(elementId: string): InstanceAssert;
   /** Every one of the given element ids currently has an active token in this instance. */
@@ -213,6 +215,7 @@ export function assertThatInstance(
     isActive: () => assertState("ACTIVE", "isActive"),
     hasCompleted: () => assertState("COMPLETED", "hasCompleted"),
     isTerminated: () => assertState("TERMINATED", "isTerminated"),
+    isSuspended: () => assertState("SUSPENDED", "isSuspended"),
 
     hasActiveElement: (elementId) => requireActiveElements([elementId], "hasActiveElement"),
     hasActiveElements: (first, ...rest) => requireActiveElements([first, ...rest], "hasActiveElements"),

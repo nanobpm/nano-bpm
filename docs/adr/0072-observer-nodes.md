@@ -1,0 +1,269 @@
+# ADR 0072 — Non-voting observer nodes
+
+Status: **Accepted**
+Date: 2026-12-18
+Relates to: issue https://github.com/nanobpm/nano-bpm/issues/3577 (this decision); amends
+ADR 0003 (`0003-write-path-durability-tiers.md`) and ADR 0066 (`0066-replication-model.md`);
+ADR 0002 (lease digest); ADR 0019 (handoff / reclaim). Follow-ups:
+https://github.com/nanobpm/nano-bpm/issues/3590 (manual promotion),
+https://github.com/nanobpm/nano-bpm/issues/3591 (lag metrics and topology).
+
+## Context
+
+Every node owns partitions. Placement is `owner_of(p) = p % num_nodes`, the owner is the initial
+leader (`quorum`) or the sole voter (`leader-durable`, ADR 0003). A replica kept in a distant region
+for disaster recovery therefore owns about 1/n of the partitions, votes, and triggers failover when
+the inter-region link drops. Every write to its partitions crosses regions.
+
+## Decision
+
+A node can be an **observer**: a non-voting replica of every partition.
+
+- **Config.** `NANOBPMN_OBSERVERS=<node ids>` (comma-separated indices into `NANOBPMN_NODES`). Every
+  node must use the same value. It is parsed by one function (`cluster::parse_observers`), which
+  refuses an unparsable or out-of-range id and a set with no voter. A server refuses to start on an
+  invalid value, or on observers without Raft (`NANOBPMN_RAFT=1`).
+- **Placement.** Placement round-robins over the voting nodes only:
+  `owner_of(p) = voters[p % num_voters]`, the replica set is `RF` consecutive voters, and RF is
+  clamped to `[1, num_voters]`. `owner_of`, `leader_of` and `replicas_of` never return an observer.
+  With no observers this is exactly the old formula (an equivalence test pins it).
+- **Raft membership.** `learners_of(p)` is every observer, for every partition. The leader that forms
+  a group adds them as openraft learners after it is established, in both modes (in
+  `leader-durable` the other replicas are learners too). The learner set is reconciled
+  periodically: by the `leader-durable` recovery tick, and by a small quorum-mode loop that runs only
+  when observers are configured. A `leader-durable` failover promotion re-adds observers to the
+  fresh lineage through the same step-down barrier as the surviving replicas. One function
+  (`bootstrap_learners`) decides the learner set for all three paths.
+- **Hosting.** An observer owns no partition and has no local journal. It hosts a learner member of
+  every partition (`hosted_partitions`) on a replica engine, like a follower. Its read model has no
+  shards: reads are served by the partitions' owners. Writes are forwarded to the partition leader,
+  as from any gateway.
+- **Join validation.** The cluster join handshake carries `x-nano-cluster-observers` (canonical,
+  ascending ids). Both the acceptor and the dialer refuse a peer whose set differs
+  (`JoinRejection::ObserverMismatch`). A peer that sends no header (an older binary, or one with no
+  observers) is read as the empty set: it joins an observer-less cluster, so rolling upgrades work,
+  and is refused by a cluster with observers, because it would place partitions on the observers.
+
+### Open questions settled
+
+- **Lease digest (ADR 0002).** Observers receive the lease digest, and the retirement and
+  watermark digests, like any follower: the leader sends them to `members_of(p)` (replica set plus
+  observers). A promoted observer therefore already holds redelivery state, and its replica engines
+  retire terminal instances instead of growing without bound.
+- **Determinism (ADR 0066).** An observer re-runs the engine on committed commands, exactly like a
+  follower. It adds no new determinism surface, so observer support does not wait for the open
+  defects (node-local cluster variables, deployments installed outside the log). Those defects affect
+  followers and observers the same way and are fixed there once.
+- **Handoff and reclaim (ADR 0019).** Failover, reclaim and hand-off iterate the replica set
+  (`replica_partitions`, `replicas_of`), which never contains an observer. The settle barrier waits
+  only on replica-set peers, so a down observer never delays group formation. An observer never
+  self-promotes.
+- **Snapshots over a slow link.** An observer is a disposable learner in both modes: on restart it
+  re-joins fresh and installs the leader's snapshot (see *Recovery keys on the voting role*). A
+  far-behind observer catches up by InstallSnapshot.
+  It never gates commits, so a slow link costs only its own lag.
+
+### Recovery keys on the voting role
+
+Whether a replica is disposable (rebuilt as a fresh receiver after a Raft core shutdown or a
+divergence fail-stop, and hosted fresh on boot) depends on the node's **voting role**, not on the
+replication mode: an observer is a non-voting learner in both modes, so it always resyncs from the
+leader, like a `leader-durable` follower. Only a `quorum` voter must resume its durable log.
+
+### Manual promotion for disaster recovery
+
+When every voter is lost, an operator can promote an observer to the sole voter of every
+partition (https://github.com/nanobpm/nano-bpm/issues/3590). It is an admin command, **never
+automatic**: failover, reclaim and hand-off still iterate the replica set only, so an observer
+never promotes itself.
+
+- **Command.** `POST /debug/cluster/promote-observer?generation=<N>` on the observer (behind the same
+  authentication as every other route), or the CLI
+  `nanobpm-gateway-rest-server cluster promote-observer --generation <N> [--url <observer base URL>]`, which posts
+  to it (sending `NANOBPM_API_TOKEN` as a bearer token when set). The response lists, per
+  partition, the promotion epoch, whether the observer now leads it, and `appliedIndex`: the last
+  entry of the lost lineage the observer had applied, i.e. the recovery point, and `durable`:
+  whether the promoted lineage is on a durable Raft log that survives a restart (`false` only
+  without a data directory).
+- **Recovery generation.** The operator must supply the generation; it is never defaulted or
+  derived (a request without a positive one is refused, 400, with how to choose it). Generation
+  `N` promotes at epoch `N * 2^32` (`fence::recovery_epoch`). Two observers that last saw the
+  same epoch cannot tell their recoveries apart locally, so a derived epoch could tie and the
+  lower node id would win, leaving the later recovery unable to fence the earlier one. The
+  operator therefore gives every promotion a generation higher than every earlier one in the
+  cluster; the highest wins. A generation whose epoch does not supersede the register the
+  observer already saw is refused (409) before anything changes, naming the minimum. A repeated
+  request with the same generation returns the completed report while that promotion is still
+  live. Once a promoted lineage's core has shut down (it is not rebuilt as a receiver) the
+  operator re-runs the command with a higher generation, but only on a node without a durable
+  promoted lineage: a node with a committed promotion marker (#3703, below) refuses any new
+  promotion (409) and the operator restarts it to recover that lineage.
+- **Liveness probe.** A voter that answers the observer's handshake and refuses the link
+  (version, observer-set or required-feature mismatch, an HTTP rejection) is alive, so it counts
+  as reachable and refuses the promotion. Only a voter that does not answer counts as lost.
+- **Refusal.** One pure kernel (`nano_server_runtime::observer_promotion::decide_promotion`)
+  decides. The request is refused (409) on a node that is not an observer, and while **any**
+  voter is reachable: a reachable voter means the voting cluster can still recover itself, and a
+  second lineage beside it would be a split brain.
+- **All-or-nothing.** Before any lineage changes, a preflight
+  (`observer_promotion::preflight_partitions`) refuses the request (409) if the observer hosts no
+  replica of some partition, or its replica is divergence-latched. Then every partition is
+  promoted **locally** first, without telling any peer: a staged lineage is hidden from solicit
+  answers and learner reconciliation until every partition succeeds. If one fails, every partition touched so
+  far is rolled back to a leaderless receiver, the request answers 500 naming the failed
+  partition, and nothing was announced; the operator retries. Only when every partition is
+  promoted is each one announced and its members re-added. After a rollback, a retry reports
+  `appliedIndex` as unknown (the engine state is kept, the lost lineage's index is not).
+- **Lineage.** For each partition the observer forms a fresh single-voter group on its applied
+  state, at the generation's epoch, exactly as a `leader-durable` failover does
+  (`promote_partition`), in both replication modes. `change_voters_to` on the old group is not
+  usable: it needs a commit by a voter quorum, and the precondition is that no voter answers.
+- **Fencing.** The promotion is announced at its epoch, and a fence loop on the promoted observer
+  re-adds every member missing from the fresh group through the step-down barrier for as long as
+  it leads at that epoch. A returning voter therefore adopts the higher epoch and rebuilds as a
+  **receiver** of the promoted lineage, discarding its own log, instead of re-forming the old group.
+- **Serving.** A published promotion is served: the promoted observer takes creates, activates
+  jobs and fires timers on the partitions it leads. The observer serving fence
+  (`node_may_serve_led_partition`) admits exactly that lineage, through the one predicate
+  `published_manual_promotion` (an observer whose promotion register names it leader, with a
+  lineage no longer staged). A staged lineage and a stale voting membership stay fenced. The
+  observer reconciliation loop keys on the same predicate and never demotes such a leader:
+  handing voting back to returning voters is an operator action.
+- **No automatic path undoes a promotion.** Every automatic path that can move, reclaim or hand
+  off leadership checks one guard, `partition_led_by_live_promoted_observer` ("this partition is
+  led by a live, manually promoted observer"): the observer reconciliation loop, the
+  `leader-durable` recovery tick on a returning owner (neither a reclaim self-promote nor a
+  hand-off request), and the acceptance side of a hand-off request (`handle_handoff_request`), so
+  a request from an older or unaware node is refused too. On the leader the guard is
+  `published_manual_promotion`; on any other node it holds when the partition's leader (the Raft
+  leader, else the promotion register's named leader) is a configured observer that is **live**.
+  Live means its link can be dialled (`peer_reachable`); a promoted observer whose link cannot be
+  dialled counts as **dead**, and the existing `leader-durable` recovery takes the partition over
+  as for any lost leader. This slice has no operator hand-back command: voting stays with the
+  promoted observer until the operator re-forms the cluster
+  (https://github.com/nanobpm/nano-bpm/issues/4104).
+- **Data-loss bound.** Every entry the voters committed that the observer had not yet applied
+  when they were lost is gone: the partition recovers up to `appliedIndex`, and nothing after it.
+  The bound is the observer's replication lag at the moment of the disaster (a lost completion
+  redelivers; a lost create was acknowledged to its producer and is not recovered). Entries the
+  returning voters still hold past that point are discarded when they rejoin as receivers.
+- **Operating limits.** This first slice is a minimal, fail-closed promotion. Read these limits
+  before using it; take a backup of the promoted node first.
+  - **Restart behaviour.** With a data directory, the promoted observer survives a restart (see
+    *Durable promoted lineage* below). Without one (an in-memory deployment) the promoted lineage
+    stays volatile: the report says `"durable": false`, and a restart loses the recovered state and
+    later writes and boots the node as an observer again. Do not restart the returning voters
+    after a promotion: a returning voter keeps its adopted receiver lineage only in memory, so
+    another restart can let the old voters re-form their quorum beside the promoted observer
+    (https://github.com/nanobpm/nano-bpm/issues/3704). If a
+    promoted lineage's Raft core shuts down, it is not rebuilt; re-run the command with a higher
+    generation.
+  - **Reseeding of receivers.** A receiver rebuilt empty (its engine died or was fenced) is
+    marked unseeded and the preflight refuses to promote it until a leader reseeds it. The mark
+    clears once the rebuilt member applies any entry from a leader; that entry is not yet
+    required to come from an authoritative baseline (a snapshot or the full log), so the check is
+    a guard, not a proof of completeness (https://github.com/nanobpm/nano-bpm/issues/3774). After a
+    manual promotion, `announce_promoted_partition` calls `ensure_promotion_seed_snapshot`, which
+    snapshots the seeded engine and purges the log up to it, and `add_learner_through_stepdown`
+    refuses to add a returning voter as a learner until that snapshot and compaction have
+    succeeded, so a returning voter is always rebuilt from the recovery point
+    (https://github.com/nanobpm/nano-bpm/issues/3689). If the compaction keeps failing, the
+    promoted observer still serves writes, but returning voters stay out of the group: the log
+    warns `partition <p> has not snapshotted its seeded engine ... deferring learner admission to
+    the recovery tick` and every recovery tick retries. The operator fixes the cause (usually
+    disk space or I/O on the promoted node); the voters then rejoin on the next tick.
+  - **Returning voters.** A returning voter adopts the higher epoch and rebuilds as a receiver of
+    the promoted lineage, discarding its own log and every entry past `appliedIndex`. Its
+    adoption is recorded per `(epoch, leader)`, not yet bound to the live receiver member, so a
+    receiver that is later rebuilt is still reported as adopted until the fence loop re-adds it
+    (https://github.com/nanobpm/nano-bpm/issues/3773).
+  - **One promotion at a time, per observer.** A node-wide guard serializes requests on one
+    observer, and each partition is staged under its own rebuild lock. There is no single lock
+    held across every partition from staging to publish, and nothing coordinates two observers:
+    the operator must promote one observer only, with a generation higher than any earlier one
+    (https://github.com/nanobpm/nano-bpm/issues/3772).
+  - **Authentication.** The command is protected by the shared route authentication only; restrict
+    who can reach the observer's admin routes.
+- **Test.** `clustered_startup_tests::observer_rf3::manual_observer_promotion_recovers_every_partition_after_losing_all_voters`:
+  3 voters + 1 observer, promotion refused on a voter and while voters are reachable, then every
+  voter is killed, an injected failure on the last partition rolls the others back, the retry
+  promotes the observer and every partition recovers its applied state and
+  takes writes. It then creates, activates a job and fires a timer through the normal server
+  paths, and a returning voter rejoins as a learner while the production reconciliation loop
+  runs, without being handed voting back.
+
+### Durable promoted lineage
+
+https://github.com/nanobpm/nano-bpm/issues/3703. Two decisions:
+
+- **Observers stay cheap; the promotion switches to a durable journal.** An observer keeps
+  replicating onto volatile in-memory logs and journals. Only a promotion moves it to a durable
+  Raft log per partition, `<data_dir>/raft/p<N>` (the voters' layout), in `server/src/promoted_lineage.rs`:
+  1. Before any lineage changes, a staging record (`<data_dir>/raft/observer-promotion.staging`,
+     the partitions being staged) is written and fsynced, and the member directories are
+     cleared. A failure here discards the partial staging and refuses the promotion (HTTP 500).
+     When a committed marker already exists this step is never reached: the promotion is refused
+     first (see below).
+  2. Each partition forms its fresh single-voter group on an empty durable log
+     (`RaftPartition::bootstrap_fresh_durable_member`, which ignores the volatile journal's
+     applied record of the lost lineage) and holds every proposal.
+  3. Once every partition is promoted, each one snapshots its recovered baseline into its durable
+     directory (`ensure_promotion_seed_snapshot`; the snapshot files are fsynced).
+  4. The marker `<data_dir>/raft/observer-promotion.json` (node, generation, and each partition's
+     epoch; the leader is the node) is written last and atomically: temp file, fsync, rename,
+     fsync of the directory. Then the staging record is removed.
+
+  No write is accepted before step 4: the lineages are published (proposals released) only after
+  it. If any step fails, every partition is rolled back to a receiver, the staged directories are
+  discarded and the node remains an observer. A crash before the marker leaves only the staging
+  record; at boot the node discards the staged directories and boots as an observer. Without a
+  data directory the lineage stays volatile, and the report's `durable` is `false`.
+- **The marker overrides the configured observer role.** At boot an observer with a committed
+  marker hosts each marked partition on its durable log, as that partition's sole voter, and
+  seeds the promotion register `(epoch, this node)`, so the lineage is served and not demoted.
+  `observer_membership_guard` is skipped only for these partitions; the others stay observers.
+  The node refuses to start when the marker names another node or a partition the cluster does
+  not have, or when the recovered log disagrees with it: its voters are not exactly this node, or
+  the persisted formed-epoch watermark (`<data_dir>/raft/p<N>.promotion-formed-epoch`) is not the
+  marked epoch (`promoted_lineage::verify_recovered_lineage`). The completed-promotion record and
+  the fence loop are restored too, so a repeated request at the same generation is idempotent.
+  Fencing the returning old voters stays in https://github.com/nanobpm/nano-bpm/issues/3704.
+- **No restaging over a committed lineage.** While a committed marker exists, any new promotion
+  request (any generation) is refused with HTTP 409 before anything changes: no marker removal,
+  no directory cleared, no member touched. Clearing the marked directories before replacements
+  exist could lose acknowledged writes. The error tells the operator that this node already holds
+  a durable promoted lineage: restart the node to recover it, or let the node adopt a newer
+  lineage, which retires the marker partition by partition. `begin_staging` refuses too, as a
+  second guard. A new promotion is allowed again only once the marker is fully retired. A
+  repeated request at the same generation while the promotion is live stays idempotent.
+- **Test.** `clustered_startup_tests::observer_rf3::promoted_observer_lineage_survives_a_restart`:
+  a failed promotion leaves no marker and no staged directory; a promotion, writes, then a restart
+  of the promoted observer as a fresh process: every partition is led again by the node as sole
+  voter with its writes, and takes new ones; a marker whose epoch disagrees with the recovered log
+  is refused; a higher-generation request with one promoted core shut down and the others still
+  leading is refused with the marker and directories untouched, and the restart then recovers
+  every acknowledged write. Unit tests in `promoted_lineage` cover a crash between baseline and marker (boots as
+  an observer, partial files removed), the mismatched-marker refusals, and staging refused over a
+  committed marker until it is fully retired.
+
+### Not in this decision's first slice
+
+- **Lag per observer and partition** in metrics and the console topology:
+  https://github.com/nanobpm/nano-bpm/issues/3591.
+
+## Consequences
+
+- A remote observer adds no cross-region round trip to any write, and losing it changes nothing
+  about availability or which majorities can form.
+- Every node must agree on `NANOBPMN_OBSERVERS`, like `NANOBPMN_PARTITIONS`. Changing it is a
+  re-placement and needs a full-cluster restart. A restart alone is not enough to turn an existing
+  voter into an observer: its durable Raft log restores its voting membership, so a node configured
+  as an observer whose recovered log names it a voter refuses to start. Demote it with a membership
+  change first, or wipe its Raft data so it rejoins as a fresh learner.
+- With `RF=1`, observers are still remote replicas: retirement digests and watermarks are sent
+  whenever observers are configured, not only at `RF > 1`.
+- Tests: placement and parsing (`nano-server-runtime` `cluster` tests), join validation
+  (`cluster_join::tests::observer_sets_must_agree`), and an in-process 3 voters + 1 observer cluster
+  (`clustered_startup_tests::observer_rf3`): no partition is owned or led by the observer, it is a
+  learner (never a voter) of every group, every committed entry reaches its replica engine, and
+  writes keep committing while it is cut off.

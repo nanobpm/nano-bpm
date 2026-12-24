@@ -35,10 +35,11 @@ fn read_wal_autocheckpoint_pages() -> i64 {
 /// `NANOBPMN_READ_SYNC` (e.g. FULL to restore the old durability, OFF to isolate
 /// fsync cost in a spike). In-memory stores skip this (no journal file).
 pub(crate) fn open_connection(path: Option<&Path>) -> rusqlite::Result<Connection> {
-    let conn = match path {
+    let mut conn = match path {
         Some(p) => Connection::open(p)?,
         None => Connection::open_in_memory()?,
     };
+    crate::query::step_budget::install(&mut conn)?;
     if path.is_some() {
         let sync = std::env::var("NANOBPMN_READ_SYNC").unwrap_or_else(|_| "NORMAL".into());
         conn.pragma_update(None, "journal_mode", "WAL")?;

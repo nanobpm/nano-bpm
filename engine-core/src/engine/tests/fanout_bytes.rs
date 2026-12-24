@@ -154,19 +154,58 @@ fn engine_with_vars(
     engine
 }
 
-/// Drives a broadcast and its continuation chain; returns each command's
-/// output.
+/// Drives a broadcast and its continuation chain (the lowest pending key
+/// that makes progress first: a scope teardown waiting on a callee's
+/// chunked cancel emits nothing, so the next key runs); returns each
+/// command's output (no-op waits omitted).
 fn drive(engine: &mut Engine, variables: &BTreeMap<String, Value>) -> Vec<Vec<Event>> {
     let mut commands = vec![engine.apply_command(broadcast(variables)).unwrap()];
-    while let Some(key) = engine.pending_fanout_keys().first().copied() {
-        commands.push(
-            engine
+    while !engine.pending_fanout_keys().is_empty() {
+        let mut progressed = false;
+        for key in engine.pending_fanout_keys() {
+            let out = engine
                 .apply_command(Command::ContinueFanout { key })
-                .unwrap(),
-        );
+                .unwrap();
+            if !out.is_empty() {
+                commands.push(out);
+                progressed = true;
+                break;
+            }
+        }
+        assert!(progressed, "some pending continuation progresses");
         assert!(commands.len() < 1_000, "the chain terminates");
     }
     commands
+}
+
+/// Drives a broadcast and its continuation chain like the leader's tick
+/// (#3559): each round proposes a `ContinueFanout` for every pending key,
+/// in key order, so a continuation that waits on another one (a scope
+/// teardown waiting for its trigger) cannot starve it.
+fn drive_rounds(engine: &mut Engine, variables: &BTreeMap<String, Value>) -> Vec<Vec<Event>> {
+    let mut commands = vec![engine.apply_command(broadcast(variables)).unwrap()];
+    continue_all(engine, &mut commands);
+    commands
+}
+
+/// Runs tick rounds until no continuation is pending, appending each
+/// command's output to `commands`.
+fn continue_all(engine: &mut Engine, commands: &mut Vec<Vec<Event>>) {
+    let start = commands.len();
+    loop {
+        let keys = engine.pending_fanout_keys();
+        if keys.is_empty() {
+            return;
+        }
+        for key in keys {
+            commands.push(
+                engine
+                    .apply_command(Command::ContinueFanout { key })
+                    .unwrap(),
+            );
+        }
+        assert!(commands.len() - start < 1_000, "the chain terminates");
+    }
 }
 
 fn correlated(events: &[Event]) -> usize {
@@ -181,7 +220,12 @@ fn correlated(events: &[Event]) -> usize {
 fn bytes_without_continuation(out: &[Event]) -> u64 {
     let kept: Vec<Event> = out
         .iter()
-        .filter(|e| !matches!(e, Event::FanoutContinuationRecorded { .. }))
+        .filter(|e| {
+            !matches!(
+                e,
+                Event::FanoutContinuationRecorded { .. } | Event::FanoutTeardownForced { .. }
+            )
+        })
         .cloned()
         .collect();
     measured_bytes(&kept)
@@ -528,7 +572,7 @@ fn a_signal_recipient_that_ends_a_parent_cancels_its_child_before_the_next_recip
     assert_parent_end_cancels_child_before_next_recipient(engine);
 }
 
-/// #2584 review r4907687236: tickless drivers (wasm `TestEngine`, processos
+/// #2584 review r4907687236: tickless drivers (wasm `TestEngine`,
 /// simulators) must deliver signals with the SAME semantics as an upgraded
 /// server, not the legacy trigger-all-first order reserved for entries a
 /// pre-#2584 leader wrote.
@@ -985,6 +1029,18 @@ fn drive_teardown(
     cap: usize,
     split: bool,
 ) -> (Engine, Vec<Vec<Event>>, Vec<Event>) {
+    drive_teardown_with(def, n, budget, cap, split, drive)
+}
+
+/// [`drive_teardown`] with the chain driven by `driver`.
+fn drive_teardown_with(
+    def: &ProcessDefinition,
+    n: usize,
+    budget: u64,
+    cap: usize,
+    split: bool,
+    driver: fn(&mut Engine, &BTreeMap<String, Value>) -> Vec<Vec<Event>>,
+) -> (Engine, Vec<Vec<Event>>, Vec<Event>) {
     let mut engine = Engine::new();
     engine.set_fanout_cap(cap);
     engine.set_fanout_byte_budget(budget);
@@ -1010,7 +1066,7 @@ fn drive_teardown(
                 .unwrap(),
         );
     }
-    let commands = drive(&mut engine, &BTreeMap::new());
+    let commands = driver(&mut engine, &BTreeMap::new());
     for out in &commands {
         log.extend(out.iter().cloned());
     }
@@ -1251,7 +1307,7 @@ fn teardown_registration_is_bounded() {
             ))
             .unwrap(),
     );
-    let commands = drive(&mut engine, &BTreeMap::new());
+    let commands = drive_rounds(&mut engine, &BTreeMap::new());
     for out in &commands {
         log.extend(out.iter().cloned());
         let bytes = bytes_without_trailing_continuation(out);
@@ -1342,6 +1398,34 @@ fn forced_teardown_starts_no_canceling_listeners() {
         .user_tasks
         .values()
         .all(|t| t.state != crate::state::UserTaskState::Created));
+    // #3558: the first forced continuation record is immediately preceded
+    // by its replay fence (the variant a pre-#3049 replay rejects), written
+    // once: the state latches, so later records need none.
+    let events: Vec<&Event> = commands.iter().flatten().collect();
+    let first_forced = events.iter().position(|e| {
+        matches!(e, Event::FanoutContinuationRecorded { continuation, .. }
+            if continuation.is_forced_teardown())
+    });
+    let forced_records = events
+        .iter()
+        .filter(|e| {
+            matches!(e, Event::FanoutContinuationRecorded { continuation, .. }
+                if continuation.is_forced_teardown())
+        })
+        .count();
+    let fences: Vec<usize> = events
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| matches!(e, Event::FanoutTeardownForced { .. }))
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(
+        Some(fences.clone()),
+        first_forced.map(|i| vec![i.saturating_sub(1)]),
+        "exactly one fence, right before the first forced record"
+    );
+    assert!(forced_records > 0, "the teardown was forced and chunked");
+    assert!(engine.state().fanout_teardown_latched);
 }
 
 /// Red/green for #3589 (gap 4): teardown chunks are bounded in bytes even
@@ -1524,5 +1608,1609 @@ fn initial_cancel_chunk_counts_the_terminating_record() {
             );
         }
         assert!(engine.state().pending_fanouts.is_empty());
+    }
+}
+
+/// #3559: `WIDE` parallel user tasks forked inside a sub-process `sub`
+/// (`in_sub`) or at the process root (`!in_sub`), so tearing the scope down
+/// emits more than a small byte budget within ONE instance. With
+/// `outside`, a sibling user task `outside` runs in parallel to the
+/// sub-process, outside the interrupted scope.
+fn wide_scope(in_sub: bool, outside: bool) -> ProcessDefinition {
+    let mut b = ProcessBuilder::new("await-signal")
+        .start_event("start")
+        .parallel_gateway("fork")
+        .parallel_gateway("join")
+        .end_event("end")
+        .end_event("after");
+    for i in 0..WIDE {
+        let t = format!("t{i}");
+        b = b
+            .user_task(t.clone())
+            .connect("fork", t.clone())
+            .connect(t.clone(), "join");
+        if in_sub {
+            b = b.contained_in(t, "sub");
+        }
+    }
+    if in_sub {
+        b = b
+            .sub_process("sub", "sub_start")
+            .start_event("sub_start")
+            .end_event("sub_end")
+            .connect("sub_start", "fork")
+            .connect("join", "sub_end")
+            .contained_in("sub_start", "sub")
+            .contained_in("fork", "sub")
+            .contained_in("join", "sub")
+            .contained_in("sub_end", "sub")
+            .signal_boundary_event("sig", "sub", "all-clear")
+            .connect("sig", "after");
+        if outside {
+            b = b
+                .parallel_gateway("top")
+                .user_task("outside")
+                .end_event("outside_end")
+                .connect("start", "top")
+                .connect("top", "sub")
+                .connect("top", "outside")
+                .connect("outside", "outside_end")
+                .connect("sub", "end");
+        } else {
+            b = b.connect("start", "sub").connect("sub", "end");
+        }
+        b.build().unwrap()
+    } else {
+        b.connect("start", "fork")
+            .connect("join", "end")
+            .event_sub_process(
+                "esp",
+                "esp_start",
+                crate::model::EventSubProcessTrigger::Signal {
+                    signal_name: "all-clear".into(),
+                },
+                true,
+            )
+            .start_event("esp_start")
+            .end_event("esp_end")
+            .connect("esp_start", "esp_end")
+            .contained_in("esp_start", "esp")
+            .contained_in("esp_end", "esp")
+            .build()
+            .unwrap()
+    }
+}
+
+/// Red/green for #3559: one interrupting recipient whose SAME-INSTANCE
+/// subtree teardown alone exceeds the byte budget (a sub-process, or the
+/// process root under an interrupting event sub-process, holding many
+/// parallel user tasks). Without the split the recipient goes alone in one
+/// command over budget; with it, a `ScopeTeardown` continuation tears the
+/// subtree down in bounded chunks and then the trigger is delivered: every
+/// command stays within the budget, each recipient is correlated exactly
+/// once, each instance leaves through its handler, and replay rebuilds the
+/// same state.
+#[test]
+fn an_oversized_same_instance_teardown_is_split_across_commands() {
+    const N: usize = 2;
+    const CAP: usize = 4;
+    const BUDGET: u64 = 8 * 1024;
+    for (shape, def) in [
+        ("boundary on a wide sub-process", wide_scope(true, false)),
+        (
+            "interrupting event sub-process on a wide root",
+            wide_scope(false, false),
+        ),
+    ] {
+        let (_, legacy, _) = drive_teardown_with(&def, N, BUDGET, CAP, false, drive_rounds);
+        assert!(
+            legacy
+                .iter()
+                .any(|out| bytes_without_continuation(out) > BUDGET),
+            "{shape}: one recipient's teardown alone must exceed the budget"
+        );
+
+        let (engine, commands, log) = drive_teardown_with(&def, N, BUDGET, CAP, true, drive_rounds);
+        assert!(commands.len() > N, "{shape}: split");
+        assert!(
+            log.iter().any(|e| matches!(
+                e,
+                Event::FanoutContinuationRecorded {
+                    continuation: crate::state::FanoutContinuation::ScopeTeardown { .. },
+                    ..
+                }
+            )),
+            "{shape}: a scope teardown continuation ran"
+        );
+        for out in &commands {
+            let bytes = bytes_without_continuation(out);
+            assert!(
+                bytes <= BUDGET,
+                "{shape}: a command emitted {bytes} > budget {BUDGET}"
+            );
+        }
+        let total: usize = commands.iter().map(|c| correlated(c)).sum();
+        assert_eq!(total, N, "{shape}: exactly once each");
+        let completed = log
+            .iter()
+            .filter(|e| matches!(e, Event::ProcessInstanceCompleted { .. }))
+            .count();
+        assert_eq!(completed, N, "{shape}");
+        // Each user task was cancelled exactly once.
+        let mut canceled: Vec<Key> = log
+            .iter()
+            .filter_map(|e| match e {
+                Event::UserTaskCanceled { user_task_key, .. } => Some(*user_task_key),
+                _ => None,
+            })
+            .collect();
+        let all = canceled.len();
+        canceled.sort_unstable();
+        canceled.dedup();
+        assert_eq!(canceled.len(), all, "{shape}: once each");
+        assert_eq!(all, N * WIDE, "{shape}");
+        assert!(engine.state().pending_fanouts.is_empty());
+        assert!(engine
+            .state()
+            .instances
+            .values()
+            .all(|i| i.active.is_empty()));
+        let replayed = Engine::replay(log.iter().cloned());
+        assert_eq!(replayed.state().instances, engine.state().instances);
+        assert_eq!(replayed.state().user_tasks, engine.state().user_tasks);
+        assert_eq!(
+            replayed.state().pending_fanouts,
+            engine.state().pending_fanouts
+        );
+    }
+}
+
+/// A wide scope nested two containers deep (#3559 review): `outer` holds
+/// `inner`, which holds [`WIDE`] parallel user tasks. With `boundary`, an
+/// interrupting signal boundary on `outer`; otherwise an interrupting
+/// signal event sub-process on the process root.
+fn nested_scope(boundary: bool) -> ProcessDefinition {
+    let mut b = ProcessBuilder::new("await-signal")
+        .start_event("start")
+        .end_event("end")
+        .sub_process("outer", "outer_start")
+        .start_event("outer_start")
+        .end_event("outer_end")
+        .sub_process("inner", "inner_start")
+        .start_event("inner_start")
+        .parallel_gateway("fork")
+        .parallel_gateway("join")
+        .end_event("inner_end")
+        .connect("start", "outer")
+        .connect("outer", "end")
+        .connect("outer_start", "inner")
+        .connect("inner", "outer_end")
+        .connect("inner_start", "fork")
+        .connect("join", "inner_end")
+        .contained_in("outer_start", "outer")
+        .contained_in("outer_end", "outer")
+        .contained_in("inner", "outer")
+        .contained_in("inner_start", "inner")
+        .contained_in("fork", "inner")
+        .contained_in("join", "inner")
+        .contained_in("inner_end", "inner");
+    for i in 0..WIDE {
+        let t = format!("t{i}");
+        b = b
+            .user_task(t.clone())
+            .connect("fork", t.clone())
+            .connect(t.clone(), "join")
+            .contained_in(t, "inner");
+    }
+    if boundary {
+        b = b
+            .end_event("after")
+            .signal_boundary_event("sig", "outer", "all-clear")
+            .connect("sig", "after");
+    } else {
+        b = b
+            .event_sub_process(
+                "esp",
+                "esp_start",
+                crate::model::EventSubProcessTrigger::Signal {
+                    signal_name: "all-clear".into(),
+                },
+                true,
+            )
+            .start_event("esp_start")
+            .end_event("esp_end")
+            .connect("esp_start", "esp_end")
+            .contained_in("esp_start", "esp")
+            .contained_in("esp_end", "esp");
+    }
+    b.build().unwrap()
+}
+
+/// #3559 review: a scope teardown split across commands keeps Zeebe's
+/// parent-before-child lifecycle order over the COMBINED journal. Every
+/// terminated element instance journals exactly one TERMINATING and one
+/// TERMINATED; a container's TERMINATING precedes its first descendant's
+/// (although the chunks terminate the innermost members first), and its
+/// TERMINATED follows its last descendant's.
+#[test]
+fn a_chunked_scope_teardown_terminates_parents_before_children() {
+    const BUDGET: u64 = 8 * 1024;
+    for (shape, def) in [
+        ("boundary on nested sub-processes", nested_scope(true)),
+        (
+            "event sub-process over nested sub-processes",
+            nested_scope(false),
+        ),
+        ("boundary on a wide sub-process", wide_scope(true, false)),
+    ] {
+        let (_, commands, log) = drive_teardown_with(&def, 1, BUDGET, 4, true, drive_rounds);
+        let chunked = commands
+            .iter()
+            .filter(|c| {
+                c.iter()
+                    .any(|e| matches!(e, Event::ElementTerminated { .. }))
+            })
+            .count();
+        assert!(chunked > 1, "{shape}: the teardown spans several commands");
+        let mut scope_of: BTreeMap<Key, Key> = BTreeMap::new();
+        let mut terminating: BTreeMap<Key, Vec<usize>> = BTreeMap::new();
+        let mut terminated: BTreeMap<Key, Vec<usize>> = BTreeMap::new();
+        for (i, e) in log.iter().enumerate() {
+            match e {
+                Event::ElementActivating {
+                    element_instance_key,
+                    scope,
+                    ..
+                } => {
+                    scope_of.insert(*element_instance_key, *scope);
+                }
+                Event::ElementTerminating {
+                    element_instance_key,
+                    ..
+                } => terminating
+                    .entry(*element_instance_key)
+                    .or_default()
+                    .push(i),
+                Event::ElementTerminated {
+                    element_instance_key,
+                    ..
+                } => terminated.entry(*element_instance_key).or_default().push(i),
+                _ => {}
+            }
+        }
+        assert!(!terminated.is_empty(), "{shape}");
+        assert_eq!(
+            terminating.keys().collect::<Vec<_>>(),
+            terminated.keys().collect::<Vec<_>>(),
+            "{shape}: each TERMINATING has its TERMINATED"
+        );
+        for (eik, at) in &terminating {
+            assert_eq!(at.len(), 1, "{shape}: {eik} TERMINATING once");
+            assert_eq!(terminated[eik].len(), 1, "{shape}: {eik} TERMINATED once");
+            assert!(at[0] < terminated[eik][0], "{shape}: {eik}");
+        }
+        let mut nested = 0usize;
+        for (child, at) in &terminating {
+            let parent = scope_of.get(child).copied().unwrap_or(0);
+            let Some(parent_at) = terminating.get(&parent) else {
+                continue;
+            };
+            nested += 1;
+            assert!(
+                parent_at[0] < at[0],
+                "{shape}: parent {parent} TERMINATING before child {child}"
+            );
+            assert!(
+                terminated[child][0] < terminated[&parent][0],
+                "{shape}: child {child} TERMINATED before parent {parent}"
+            );
+        }
+        assert!(nested >= WIDE, "{shape}: the nesting was exercised");
+    }
+}
+
+/// #3559: with the split enabled, a same-instance teardown that fits is
+/// delivered exactly as before (one command, same records).
+#[test]
+fn a_fitting_same_instance_teardown_is_unchanged_by_the_split() {
+    for def in [wide_scope(true, false), wide_scope(false, false)] {
+        let budget = crate::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND;
+        let (_, off, _) = drive_teardown(&def, 3, budget, 10_000, false);
+        let (_, on, _) = drive_teardown(&def, 3, budget, 10_000, true);
+        assert_eq!(on, off);
+    }
+}
+
+/// #3559: while a scope teardown is pending, the halted scope makes no
+/// progress (commands against its elements are rejected, so it cannot
+/// complete between chunks), while the rest of the instance does.
+#[test]
+fn a_halted_scope_rejects_its_elements_but_not_the_rest_of_the_instance() {
+    const BUDGET: u64 = 8 * 1024;
+    let def = wide_scope(true, true);
+    let mut engine = Engine::new();
+    engine.set_fanout_cap(4);
+    engine.set_fanout_byte_budget(BUDGET);
+    engine.set_fanout_teardown_continuations(true);
+    let mut log = Vec::new();
+    log.extend(engine.apply_command(Command::DeployProcess(def)).unwrap());
+    log.extend(
+        engine
+            .apply_command(Command::create_instance_with(
+                "await-signal",
+                BTreeMap::new(),
+            ))
+            .unwrap(),
+    );
+    log.extend(engine.apply_command(broadcast(&BTreeMap::new())).unwrap());
+    assert!(engine
+        .state()
+        .pending_fanouts
+        .values()
+        .any(|c| matches!(c, crate::state::FanoutContinuation::ScopeTeardown { .. })));
+    let task_of = |engine: &Engine, element: &str| {
+        engine
+            .state()
+            .user_tasks
+            .values()
+            .find(|t| t.element_id == element && t.state == crate::state::UserTaskState::Created)
+            .map(|t| t.key)
+    };
+    // Inside the halted scope: rejected as gone.
+    let inside = task_of(&engine, "t0").unwrap();
+    assert_eq!(
+        engine.apply_command(Command::CompleteUserTask {
+            user_task_key: inside,
+            variables: BTreeMap::new(),
+        }),
+        Err(EngineError::UserTaskNotFound {
+            user_task_key: inside
+        })
+    );
+    // Outside it: completes as usual.
+    let outside = task_of(&engine, "outside").unwrap();
+    log.extend(
+        engine
+            .apply_command(Command::CompleteUserTask {
+                user_task_key: outside,
+                variables: BTreeMap::new(),
+            })
+            .unwrap(),
+    );
+    // Drive the chain to the end: the scope leaves through the boundary.
+    let mut commands = Vec::new();
+    continue_all(&mut engine, &mut commands);
+    log.extend(commands.into_iter().flatten());
+    assert_eq!(correlated(&log), 1);
+    assert!(log
+        .iter()
+        .any(|e| matches!(e, Event::ProcessInstanceCompleted { .. })));
+    assert!(log.iter().all(|e| !matches!(
+        e,
+        Event::ElementCompleted { element_id, .. } if element_id == "sub"
+    )));
+    let replayed = Engine::replay(log.iter().cloned());
+    assert_eq!(replayed.state().instances, engine.state().instances);
+}
+
+/// #3559 review: an interrupting boundary on a sub-process holding ONE
+/// member whose own teardown exceeds the budget. The trigger must tear
+/// that member down itself (emptying the scope first would let it
+/// complete), so no continuation can take it: the recipient goes alone in
+/// its chunk instead of the broadcast re-planning a chunked teardown that
+/// never progresses.
+#[test]
+fn a_lone_oversized_scope_member_is_delivered_not_stalled() {
+    let def = ProcessBuilder::new("await-signal")
+        .start_event("start")
+        .sub_process("sub", "sub_start")
+        .start_event("sub_start")
+        .user_task("only")
+        .end_event("sub_end")
+        .connect("sub_start", "only")
+        .connect("only", "sub_end")
+        .contained_in("sub_start", "sub")
+        .contained_in("only", "sub")
+        .contained_in("sub_end", "sub")
+        .signal_boundary_event("sig", "sub", "all-clear")
+        .end_event("end")
+        .end_event("after")
+        .connect("start", "sub")
+        .connect("sub", "end")
+        .connect("sig", "after")
+        .build()
+        .unwrap();
+    for split in [false, true] {
+        let (engine, commands, log) = drive_teardown_with(&def, 2, 64, 4, split, drive_rounds);
+        let total: usize = commands.iter().map(|c| correlated(c)).sum();
+        assert_eq!(total, 2, "split={split}: each recipient correlated");
+        assert!(engine.state().pending_fanouts.is_empty(), "split={split}");
+        let completed = log
+            .iter()
+            .filter(|e| matches!(e, Event::ProcessInstanceCompleted { .. }))
+            .count();
+        assert_eq!(completed, 2, "split={split}");
+    }
+}
+
+/// #3559 review: a chunked boundary teardown that removes a NESTED
+/// sub-process (`inner`, holding a completed compensable activity) before
+/// the trigger must still drop the compensation state scoped to it: the
+/// trigger's scope-wide cleanup only sees the scopes still in the tree.
+#[test]
+fn chunking_a_nested_scope_clears_its_compensation_state() {
+    let mut b = ProcessBuilder::new("await-signal")
+        .start_event("start")
+        .sub_process("sub", "sub_start")
+        .start_event("sub_start")
+        .parallel_gateway("fork")
+        .parallel_gateway("join")
+        .end_event("sub_end")
+        .connect("sub_start", "fork")
+        .connect("join", "sub_end")
+        .sub_process("inner", "inner_start")
+        .start_event("inner_start")
+        .user_task("book")
+        .compensation_boundary_event("comp", "book", "undo")
+        .user_task("undo")
+        .user_task("hold")
+        .end_event("inner_end")
+        .connect("inner_start", "book")
+        .connect("book", "hold")
+        .connect("hold", "inner_end")
+        .connect("fork", "inner")
+        .connect("inner", "join");
+    for id in ["sub_start", "fork", "join", "sub_end", "inner"] {
+        b = b.contained_in(id, "sub");
+    }
+    for id in ["inner_start", "book", "comp", "undo", "hold", "inner_end"] {
+        b = b.contained_in(id, "inner");
+    }
+    for i in 0..WIDE {
+        let t = format!("t{i}");
+        b = b
+            .user_task(t.clone())
+            .connect("fork", t.clone())
+            .connect(t.clone(), "join")
+            .contained_in(t, "sub");
+    }
+    let def = b
+        .signal_boundary_event("sig", "sub", "all-clear")
+        .end_event("end")
+        // The instance lives on past the boundary, so only the scoped
+        // cleanup (not instance completion) can drop the state.
+        .user_task("after")
+        .connect("start", "sub")
+        .connect("sub", "end")
+        .connect("sig", "after")
+        .build()
+        .unwrap();
+    let mut engine = Engine::new();
+    engine.set_fanout_cap(4);
+    engine.set_fanout_byte_budget(2 * 1024);
+    engine.set_fanout_teardown_continuations(true);
+    let mut log = engine.apply_command(Command::DeployProcess(def)).unwrap();
+    log.extend(
+        engine
+            .apply_command(Command::create_instance_with(
+                "await-signal",
+                BTreeMap::new(),
+            ))
+            .unwrap(),
+    );
+    let book = engine
+        .state()
+        .user_tasks
+        .iter()
+        .find(|(_, t)| t.element_id == "book")
+        .map(|(k, _)| *k)
+        .unwrap();
+    log.extend(
+        engine
+            .apply_command(Command::complete_user_task_with(book, BTreeMap::new()))
+            .unwrap(),
+    );
+    assert!(engine
+        .state()
+        .instances
+        .values()
+        .any(|i| !i.compensable.is_empty()));
+    let commands = drive_rounds(&mut engine, &BTreeMap::new());
+    assert!(commands.len() > 1, "the teardown was chunked");
+    for out in &commands {
+        log.extend(out.iter().cloned());
+    }
+    assert_eq!(commands.iter().map(|c| correlated(c)).sum::<usize>(), 1);
+    assert_eq!(engine.state().instances.len(), 1);
+    for instance in engine.state().instances.values() {
+        assert!(!instance.active.is_empty(), "still running at `after`");
+        assert!(instance.compensable.is_empty(), "stale compensation");
+        assert!(instance.compensation_waits.is_empty());
+    }
+    let replayed = Engine::replay(log.iter().cloned());
+    assert_eq!(replayed.state().instances, engine.state().instances);
+}
+
+/// The pending scope-teardown continuations of `engine`, keyed.
+/// The pending scope teardowns, without their announcement stages
+/// (#3698: recorded at a minted key, not at the subscription's).
+fn scope_teardown_keys(engine: &Engine) -> Vec<Key> {
+    engine
+        .state()
+        .pending_fanouts
+        .iter()
+        .filter(|(k, c)| {
+            matches!(c, crate::state::FanoutContinuation::ScopeTeardown { subscription_key, .. }
+                if subscription_key == *k)
+        })
+        .map(|(k, _)| *k)
+        .collect()
+}
+
+/// #3559 review: a scope teardown is reserved for the broadcast that
+/// started it. Once its chunks have left only the reserved member, a NEW
+/// same-name broadcast running before the original's continuation must not
+/// take the trigger: the recipient is correlated exactly once, by the
+/// original broadcast.
+#[test]
+fn a_scope_teardown_is_reserved_for_its_initiating_broadcast() {
+    let def = wide_scope(false, false);
+    let mut engine = Engine::new();
+    engine.set_fanout_cap(4);
+    engine.set_fanout_byte_budget(8 * 1024);
+    engine.set_fanout_teardown_continuations(true);
+    let mut log = engine.apply_command(Command::DeployProcess(def)).unwrap();
+    log.extend(
+        engine
+            .apply_command(Command::create_instance_with(
+                "await-signal",
+                BTreeMap::new(),
+            ))
+            .unwrap(),
+    );
+    let signal = |key: Key| Command::BroadcastSignal {
+        signal_name: "all-clear".into(),
+        variables: BTreeMap::new(),
+        signal_key: Some(key),
+    };
+    const FIRST: Key = 9_000_001;
+    const SECOND: Key = 9_000_002;
+    log.extend(engine.apply_command(signal(FIRST)).unwrap());
+    let [teardown] = scope_teardown_keys(&engine)[..] else {
+        panic!("one scope teardown pending");
+    };
+    // Run only the scope chunks until they cannot take anything more.
+    loop {
+        let out = engine
+            .apply_command(Command::ContinueFanout { key: teardown })
+            .unwrap();
+        let progressed = !out.is_empty();
+        log.extend(out);
+        if !progressed {
+            break;
+        }
+    }
+    assert_eq!(correlated(&log), 0);
+    // A second broadcast of the same name, before the first continues.
+    log.extend(engine.apply_command(signal(SECOND)).unwrap());
+    let mut commands = Vec::new();
+    continue_all(&mut engine, &mut commands);
+    log.extend(commands.into_iter().flatten());
+    let correlations: Vec<Key> = log
+        .iter()
+        .filter_map(|e| match e {
+            Event::SignalCorrelated { signal_key, .. } => Some(*signal_key),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(correlations, vec![FIRST], "only the initiating broadcast");
+    assert!(engine.state().pending_fanouts.is_empty());
+    let replayed = Engine::replay(log.iter().cloned());
+    assert_eq!(replayed.state().instances, engine.state().instances);
+}
+
+/// #3559 review: an interrupting event sub-process on a root whose every
+/// member parks a live called instance. No member is chunkable, yet the
+/// scope must still be halted while the called instances are torn down.
+#[test]
+fn a_scope_of_only_call_activities_is_halted_while_its_callees_tear_down() {
+    let def = ProcessBuilder::new("await-signal")
+        .start_event("start")
+        .parallel_gateway("fork")
+        .call_activity("call1", "wide-child")
+        .call_activity("call2", "wide-child")
+        .end_event("e1")
+        .end_event("e2")
+        .connect("start", "fork")
+        .connect("fork", "call1")
+        .connect("fork", "call2")
+        .connect("call1", "e1")
+        .connect("call2", "e2")
+        .event_sub_process(
+            "esp",
+            "esp_start",
+            crate::model::EventSubProcessTrigger::Signal {
+                signal_name: "all-clear".into(),
+            },
+            true,
+        )
+        .start_event("esp_start")
+        .end_event("esp_end")
+        .connect("esp_start", "esp_end")
+        .contained_in("esp_start", "esp")
+        .contained_in("esp_end", "esp")
+        .build()
+        .unwrap();
+    let mut engine = Engine::new();
+    engine.set_fanout_cap(4);
+    engine.set_fanout_byte_budget(8 * 1024);
+    engine.set_fanout_teardown_continuations(true);
+    let mut log = engine
+        .apply_command(Command::DeployProcess(wide_child()))
+        .unwrap();
+    log.extend(engine.apply_command(Command::DeployProcess(def)).unwrap());
+    log.extend(
+        engine
+            .apply_command(Command::create_instance_with(
+                "await-signal",
+                BTreeMap::new(),
+            ))
+            .unwrap(),
+    );
+    log.extend(engine.apply_command(broadcast(&BTreeMap::new())).unwrap());
+    assert_eq!(
+        scope_teardown_keys(&engine).len(),
+        1,
+        "the root scope is halted while its callees tear down"
+    );
+    let mut commands = Vec::new();
+    continue_all(&mut engine, &mut commands);
+    log.extend(commands.into_iter().flatten());
+    assert_eq!(correlated(&log), 1);
+    assert!(engine.state().pending_fanouts.is_empty());
+    let completed = log
+        .iter()
+        .filter(|e| matches!(e, Event::ProcessInstanceCompleted { .. }))
+        .count();
+    assert_eq!(completed, 1, "the parent leaves through its handler");
+    // Parent before child (#3612 review): each call activity's
+    // TERMINATING precedes its callee's, exactly once.
+    let callees: Vec<(Key, Key, Key)> = log
+        .iter()
+        .filter_map(|e| match e {
+            Event::ProcessInstanceCreated { instance_key, .. } => {
+                engine.state().instances.get(instance_key).and_then(|i| {
+                    Some((
+                        i.parent_process_instance_key?,
+                        i.parent_element_instance_key?,
+                        *instance_key,
+                    ))
+                })
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(callees.len(), 2, "both callees seen");
+    for (parent, call, callee) in callees {
+        let call_terminating: Vec<usize> = log
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                matches!(e, Event::ElementTerminating { instance_key, element_instance_key, .. }
+                    if *instance_key == parent && *element_instance_key == call)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        let callee_terminating = log
+            .iter()
+            .position(|e| {
+                matches!(e, Event::ProcessInstanceTerminating { instance_key } if *instance_key == callee)
+            })
+            .expect("callee terminated");
+        assert_eq!(call_terminating.len(), 1, "one TERMINATING for {call}");
+        assert!(
+            call_terminating[0] < callee_terminating,
+            "call activity {call} TERMINATING precedes its callee {callee}'s"
+        );
+    }
+    let replayed = Engine::replay(log.iter().cloned());
+    assert_eq!(replayed.state().instances, engine.state().instances);
+}
+
+/// #3559 review: after migration merges two parked joins onto one target,
+/// resetting one key drops the other. A chunked root teardown must reserve
+/// the whole reset group, so the instance does not complete (disarming the
+/// interrupting event sub-process) before the signal correlates.
+#[test]
+fn a_merged_parked_join_group_is_reserved_whole() {
+    fn with_esp(b: ProcessBuilder) -> ProcessDefinition {
+        b.event_sub_process(
+            "esp",
+            "esp_start",
+            crate::model::EventSubProcessTrigger::Signal {
+                signal_name: "all-clear".into(),
+            },
+            true,
+        )
+        .start_event("esp_start")
+        .end_event("esp_end")
+        .connect("esp_start", "esp_end")
+        .contained_in("esp_start", "esp")
+        .contained_in("esp_end", "esp")
+        .build()
+        .unwrap()
+    }
+    let source = with_esp(
+        ProcessBuilder::new("source")
+            .start_event("start")
+            .parallel_gateway("fork")
+            .service_task("a", "ja")
+            .service_task("b", "jb")
+            .service_task("c", "jc")
+            .service_task("d", "jd")
+            .parallel_gateway("j1")
+            .parallel_gateway("j2")
+            .end_event("e1")
+            .end_event("e2")
+            .connect("start", "fork")
+            .connect("fork", "a")
+            .connect("fork", "b")
+            .connect("fork", "c")
+            .connect("fork", "d")
+            .connect("a", "j1")
+            .connect("b", "j1")
+            .connect("c", "j2")
+            .connect("d", "j2")
+            .connect("j1", "e1")
+            .connect("j2", "e2"),
+    );
+    let target = with_esp(
+        ProcessBuilder::new("merged")
+            .start_event("start")
+            .parallel_gateway("fork")
+            .service_task("a", "ja")
+            .service_task("b", "jb")
+            .service_task("c", "jc")
+            .service_task("d", "jd")
+            .parallel_gateway("j")
+            .end_event("e1")
+            .end_event("eb")
+            .end_event("ed")
+            .connect("start", "fork")
+            .connect("fork", "a")
+            .connect("fork", "b")
+            .connect("fork", "c")
+            .connect("fork", "d")
+            .connect("a", "j")
+            .connect("c", "j")
+            .connect("b", "eb")
+            .connect("d", "ed")
+            .connect("j", "e1"),
+    );
+    let mut engine = Engine::new();
+    deploy_for_migration(&mut engine, source);
+    let target_key = deploy_for_migration(&mut engine, target);
+    let inst = create_instance_key(&mut engine, "source");
+    complete_one(&mut engine, "ja");
+    complete_one(&mut engine, "jc");
+    let mapping = ["a", "b", "c", "d"]
+        .iter()
+        .map(|s| (s.to_string(), s.to_string()))
+        .chain([("j1".into(), "j".into()), ("j2".into(), "j".into())])
+        .collect();
+    engine
+        .apply_command(Command::migrate_instance(inst, target_key, mapping))
+        .unwrap();
+    // `b` and `d` leave through their own ends: only the two parked keys
+    // of the merged join are left in the root.
+    complete_one(&mut engine, "jb");
+    complete_one(&mut engine, "jd");
+    assert_eq!(engine.instance(inst).unwrap().parked_joins.len(), 2);
+    assert_eq!(engine.instance(inst).unwrap().active.len(), 2);
+    engine.set_fanout_cap(4);
+    engine.set_fanout_byte_budget(64);
+    engine.set_fanout_teardown_continuations(true);
+    let mut commands = drive_rounds(&mut engine, &BTreeMap::new());
+    continue_all(&mut engine, &mut commands);
+    let out: Vec<Event> = commands.into_iter().flatten().collect();
+    assert_eq!(correlated(&out), 1, "the signal is not lost to completion");
+    assert!(out.iter().any(|e| matches!(
+        e,
+        Event::ElementCompleted { element_id, .. } if element_id == "esp_end"
+    )));
+}
+
+/// #3612 review (PRRT_kwDOS5PLLs7Gdi3S): a scope containing a call activity
+/// whose whole teardown fits the budget is delivered in one command. The
+/// same-instance scope bytes must not charge the callee's teardown a second
+/// time on top of the call-activity teardown already counted.
+#[test]
+fn a_fitting_scope_with_a_call_activity_is_not_double_charged() {
+    for (shape, def) in [
+        ("boundary on the call activity", interrupted_call(false)),
+        ("boundary on a sub-process", interrupted_call(true)),
+        ("interrupting event sub-process", esp_interrupted_call()),
+    ] {
+        // Measure the one-command delivery under an unbounded budget.
+        let (_, unbounded, _) = drive_teardown(&def, 1, u64::MAX / 4, 4, true);
+        assert_eq!(unbounded.len(), 1, "{shape}: one command when unbounded");
+        let bytes = bytes_without_continuation(&unbounded[0]);
+        // Exactly that budget still fits it: no teardown continuation.
+        let (engine, commands, log) = drive_teardown(&def, 1, bytes, 4, true);
+        assert_eq!(
+            commands.len(),
+            1,
+            "{shape}: a fitting teardown ({bytes} bytes) must not be chunked"
+        );
+        assert_eq!(correlated(&log), 1, "{shape}");
+        assert!(engine.state().pending_fanouts.is_empty(), "{shape}");
+    }
+}
+
+/// #3612 review (PRRT_kwDOS5PLLs7Gonkl): when the byte cap stops a scope
+/// teardown before it registers every callee, the callees it has not
+/// reached yet are still halted between chunks: their elements accept no
+/// command and fire no trigger, and whole-instance commands are refused,
+/// because the halt is inherited through the calling call activity.
+#[test]
+fn an_unregistered_callee_of_a_halted_scope_is_halted_between_chunks() {
+    let def = ProcessBuilder::new("await-signal")
+        .start_event("start")
+        .sub_process("sub", "sub_start")
+        .start_event("sub_start")
+        .parallel_gateway("fork")
+        .call_activity("call1", "wide-child")
+        .call_activity("call2", "wide-child")
+        .end_event("e1")
+        .end_event("e2")
+        .end_event("end")
+        .end_event("after")
+        .connect("start", "sub")
+        .connect("sub", "end")
+        .connect("sub_start", "fork")
+        .connect("fork", "call1")
+        .connect("fork", "call2")
+        .connect("call1", "e1")
+        .connect("call2", "e2")
+        .contained_in("sub_start", "sub")
+        .contained_in("fork", "sub")
+        .contained_in("call1", "sub")
+        .contained_in("call2", "sub")
+        .contained_in("e1", "sub")
+        .contained_in("e2", "sub")
+        .signal_boundary_event("sig", "sub", "all-clear")
+        .connect("sig", "after")
+        .build()
+        .unwrap();
+    let mut engine = Engine::new();
+    engine.set_fanout_cap(1);
+    engine.set_fanout_byte_budget(2 * 1024);
+    engine.set_fanout_teardown_continuations(true);
+    engine
+        .apply_command(Command::DeployProcess(wide_child()))
+        .unwrap();
+    engine.apply_command(Command::DeployProcess(def)).unwrap();
+    engine
+        .apply_command(Command::create_instance_with(
+            "await-signal",
+            BTreeMap::new(),
+        ))
+        .unwrap();
+    engine.apply_command(broadcast(&BTreeMap::new())).unwrap();
+    assert_eq!(scope_teardown_keys(&engine).len(), 1, "chunked");
+    let callees: Vec<Key> = engine
+        .state()
+        .instances
+        .iter()
+        .filter(|(_, i)| i.parent_process_instance_key.is_some())
+        .map(|(k, _)| *k)
+        .collect();
+    assert_eq!(callees.len(), 2);
+    let unregistered: Vec<Key> = callees
+        .iter()
+        .copied()
+        .filter(|k| !engine.cancel_is_pending(*k))
+        .collect();
+    assert!(
+        !unregistered.is_empty(),
+        "the cap leaves a callee unregistered (the interleaving under test)"
+    );
+    for callee in unregistered {
+        assert!(engine.scope_teardown_pending_in(callee), "{callee}");
+        let tasks: Vec<Key> = engine
+            .state()
+            .user_tasks
+            .values()
+            .filter(|t| t.instance_key == callee)
+            .map(|t| t.element_instance_key)
+            .collect();
+        assert!(!tasks.is_empty());
+        for eik in tasks {
+            assert!(engine.element_is_halted(callee, eik), "{callee}/{eik}");
+        }
+    }
+}
+
+/// Many sibling containers (#3698): `outer` holds [`SIBLINGS`] parallel
+/// sub-processes, each holding one user task. With `boundary`, an
+/// interrupting signal boundary on `outer`; otherwise an interrupting
+/// signal event sub-process on the process root.
+const SIBLINGS: usize = 120;
+
+fn sibling_containers(boundary: bool) -> ProcessDefinition {
+    let mut b = ProcessBuilder::new("await-signal")
+        .start_event("start")
+        .end_event("end")
+        .sub_process("outer", "outer_start")
+        .start_event("outer_start")
+        .parallel_gateway("fork")
+        .parallel_gateway("join")
+        .end_event("outer_end")
+        .connect("start", "outer")
+        .connect("outer", "end")
+        .connect("outer_start", "fork")
+        .connect("join", "outer_end")
+        .contained_in("outer_start", "outer")
+        .contained_in("fork", "outer")
+        .contained_in("join", "outer")
+        .contained_in("outer_end", "outer");
+    for i in 0..SIBLINGS {
+        let (s, ss, se, t) = (
+            format!("s{i}"),
+            format!("s{i}_start"),
+            format!("s{i}_end"),
+            format!("s{i}_task"),
+        );
+        b = b
+            .sub_process(s.clone(), ss.clone())
+            .start_event(ss.clone())
+            .user_task(t.clone())
+            .end_event(se.clone())
+            .connect(ss.clone(), t.clone())
+            .connect(t.clone(), se.clone())
+            .connect("fork", s.clone())
+            .connect(s.clone(), "join")
+            .contained_in(s, "outer")
+            .contained_in(ss, format!("s{i}"))
+            .contained_in(t, format!("s{i}"))
+            .contained_in(se, format!("s{i}"));
+    }
+    if boundary {
+        b = b
+            .end_event("after")
+            .signal_boundary_event("sig", "outer", "all-clear")
+            .connect("sig", "after");
+    } else {
+        b = b
+            .event_sub_process(
+                "esp",
+                "esp_start",
+                crate::model::EventSubProcessTrigger::Signal {
+                    signal_name: "all-clear".into(),
+                },
+                true,
+            )
+            .start_event("esp_start")
+            .end_event("esp_end")
+            .connect("esp_start", "esp_end")
+            .contained_in("esp_start", "esp")
+            .contained_in("esp_end", "esp");
+    }
+    b.build().unwrap()
+}
+
+/// Red/green for #3698: a scope with many sibling CONTAINERS (not only many
+/// leaves). Their `ElementTerminating` announcements alone exceed the byte
+/// budget, so they are staged across commands: every command, its
+/// continuation records included, stays within the budget; each container
+/// is announced exactly once and before its first descendant's
+/// TERMINATING; every user task is cancelled once; replay rebuilds the
+/// same state.
+#[test]
+fn many_sibling_containers_stage_their_announcements_within_the_budget() {
+    const BUDGET: u64 = 8 * 1024;
+    for (shape, def) in [
+        (
+            "boundary on many sibling sub-processes",
+            sibling_containers(true),
+        ),
+        (
+            "event sub-process over many sibling sub-processes",
+            sibling_containers(false),
+        ),
+    ] {
+        let (engine, commands, log) = drive_teardown_with(&def, 1, BUDGET, 4, true, drive_rounds);
+        for out in &commands {
+            // Only the signal chunk's own continuation (which carries the
+            // broadcast payload to the next chunk) is outside the budget;
+            // the scope teardown's records are charged.
+            let kept: Vec<Event> = out
+                .iter()
+                .filter(|e| {
+                    !matches!(
+                        e,
+                        Event::FanoutContinuationRecorded {
+                            continuation: crate::state::FanoutContinuation::SignalBroadcast { .. },
+                            ..
+                        }
+                    )
+                })
+                .cloned()
+                .collect();
+            let bytes = measured_bytes(&kept);
+            assert!(
+                bytes <= BUDGET,
+                "{shape}: a command emitted {bytes} > budget {BUDGET} (metadata included)"
+            );
+        }
+        let announcing = commands
+            .iter()
+            .filter(|c| {
+                c.iter()
+                    .any(|e| matches!(e, Event::ElementTerminating { .. }))
+            })
+            .count();
+        assert!(announcing > 2, "{shape}: the announcements were staged");
+        let mut scope_of: BTreeMap<Key, Key> = BTreeMap::new();
+        let mut terminating: BTreeMap<Key, Vec<usize>> = BTreeMap::new();
+        let mut terminated: BTreeMap<Key, Vec<usize>> = BTreeMap::new();
+        for (i, e) in log.iter().enumerate() {
+            match e {
+                Event::ElementActivating {
+                    element_instance_key,
+                    scope,
+                    ..
+                } => {
+                    scope_of.insert(*element_instance_key, *scope);
+                }
+                Event::ElementTerminating {
+                    element_instance_key,
+                    ..
+                } => terminating
+                    .entry(*element_instance_key)
+                    .or_default()
+                    .push(i),
+                Event::ElementTerminated {
+                    element_instance_key,
+                    ..
+                } => terminated.entry(*element_instance_key).or_default().push(i),
+                _ => {}
+            }
+        }
+        assert_eq!(
+            terminating.keys().collect::<Vec<_>>(),
+            terminated.keys().collect::<Vec<_>>(),
+            "{shape}: each TERMINATING has its TERMINATED"
+        );
+        let mut nested = 0usize;
+        for (child, at) in &terminating {
+            assert_eq!(at.len(), 1, "{shape}: {child} TERMINATING once");
+            assert_eq!(
+                terminated[child].len(),
+                1,
+                "{shape}: {child} TERMINATED once"
+            );
+            let parent = scope_of.get(child).copied().unwrap_or(0);
+            let Some(parent_at) = terminating.get(&parent) else {
+                continue;
+            };
+            nested += 1;
+            assert!(
+                parent_at[0] < at[0],
+                "{shape}: parent {parent} before {child}"
+            );
+            assert!(terminated[child][0] < terminated[&parent][0], "{shape}");
+        }
+        assert!(nested >= 2 * SIBLINGS, "{shape}: the nesting was exercised");
+        let canceled = log
+            .iter()
+            .filter(|e| matches!(e, Event::UserTaskCanceled { .. }))
+            .count();
+        assert_eq!(canceled, SIBLINGS, "{shape}");
+        assert_eq!(correlated(&log), 1, "{shape}");
+        assert!(engine.state().pending_fanouts.is_empty(), "{shape}");
+        let replayed = Engine::replay(log.iter().cloned());
+        assert_eq!(replayed.state().instances, engine.state().instances);
+        assert_eq!(
+            replayed.state().pending_fanouts,
+            engine.state().pending_fanouts
+        );
+    }
+}
+
+/// #4034 review: a live announcement stage does no work of its own, so the
+/// host's tick must not propose a no-op `ContinueFanout` for it every
+/// round; an orphaned stage (its teardown gone) is still listed so its
+/// chunk clears it.
+#[test]
+fn live_announcement_stages_are_not_runnable_keys() {
+    let mut engine = engine_with(&catch(), 0, 8 * 1024);
+    let teardown =
+        |key: Key, subscription_key: Key| crate::state::FanoutContinuation::ScopeTeardown {
+            instance_key: 1,
+            scope_element_instance_key: 2,
+            subscription_key,
+            signal_key: 0,
+            operation_reference: None,
+            announced: vec![key],
+        };
+    engine.state.pending_fanouts.insert(10, teardown(10, 10));
+    engine.state.pending_fanouts.insert(11, teardown(11, 10));
+    engine.state.pending_fanouts.insert(12, teardown(12, 99));
+    assert_eq!(engine.pending_fanout_keys(), vec![10, 12]);
+}
+
+/// Drives the sibling-container teardown of [`sibling_containers`] with the
+/// #3698 staged announcements on or off (as a replicated host sets them per
+/// entry from the leader's mark).
+fn drive_sibling_teardown(
+    def: &ProcessDefinition,
+    budget: u64,
+    stages: bool,
+) -> (Engine, Vec<Vec<Event>>, Vec<Event>) {
+    let mut engine = Engine::new();
+    engine.set_fanout_cap(4);
+    engine.set_fanout_byte_budget(budget);
+    engine.set_fanout_teardown_continuations(true);
+    engine.set_scope_teardown_stages(stages);
+    let mut log = Vec::new();
+    log.extend(
+        engine
+            .apply_command(Command::DeployProcess(def.clone()))
+            .unwrap(),
+    );
+    log.extend(
+        engine
+            .apply_command(Command::create_instance_with(
+                "await-signal",
+                BTreeMap::new(),
+            ))
+            .unwrap(),
+    );
+    let commands = drive_rounds(&mut engine, &BTreeMap::new());
+    for out in &commands {
+        log.extend(out.iter().cloned());
+    }
+    (engine, commands, log)
+}
+
+/// The `ElementTerminating` count of the first command that journals one.
+fn first_announcing_command(commands: &[Vec<Event>]) -> usize {
+    commands
+        .iter()
+        .map(|c| {
+            c.iter()
+                .filter(|e| matches!(e, Event::ElementTerminating { .. }))
+                .count()
+        })
+        .find(|n| *n > 0)
+        .unwrap_or(0)
+}
+
+/// #3698 (operator ruling on #4034): an entry without the leader's
+/// `scope-teardown-stages-v1` mark keeps the previous release's emission —
+/// the starting command announces every container at once, no announcement
+/// stage is recorded and no replay fence is written — so a mixed-version
+/// cluster applies it identically on old and new replicas. The partition
+/// stays readable by a pre-#3698 build (no latch, pre-v15 snapshot).
+#[test]
+fn an_unmarked_entry_announces_every_container_at_once() {
+    const BUDGET: u64 = 8 * 1024;
+    for def in [sibling_containers(true), sibling_containers(false)] {
+        let (engine, commands, log) = drive_sibling_teardown(&def, BUDGET, false);
+        assert!(
+            first_announcing_command(&commands) > SIBLINGS,
+            "every sibling container is announced by the starting command"
+        );
+        assert!(
+            !log.iter()
+                .any(|e| matches!(e, Event::ScopeTeardownStaged { .. })),
+            "no replay fence on the legacy path"
+        );
+        let staged_record = log.iter().any(|e| {
+            matches!(
+                e,
+                Event::FanoutContinuationRecorded {
+                    key,
+                    continuation: crate::state::FanoutContinuation::ScopeTeardown {
+                        subscription_key,
+                        ..
+                    },
+                    ..
+                } if key != subscription_key
+            )
+        });
+        assert!(!staged_record, "no announcement stage on the legacy path");
+        assert!(!engine.scope_teardown_stages_required());
+        assert!(
+            engine.state().snapshot_format_version()
+                < crate::PRE_SIGNAL_OUTPUT_STAGING_SNAPSHOT_FORMAT_VERSION
+        );
+        let canceled = log
+            .iter()
+            .filter(|e| matches!(e, Event::UserTaskCanceled { .. }))
+            .count();
+        assert_eq!(canceled, SIBLINGS);
+        assert!(engine.state().pending_fanouts.is_empty());
+    }
+}
+
+/// #3698: a marked entry stages the announcements and journals the
+/// `ScopeTeardownStaged` replay fence exactly once, before the first staged
+/// record; it latches the partition (peer requirement, v15 snapshot), and
+/// replay rebuilds the latch.
+#[test]
+fn a_staged_teardown_journals_its_replay_fence_once() {
+    const BUDGET: u64 = 8 * 1024;
+    let (engine, commands, log) = drive_sibling_teardown(&sibling_containers(true), BUDGET, true);
+    assert!(first_announcing_command(&commands) <= SIBLINGS);
+    let fences: Vec<usize> = log
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| matches!(e, Event::ScopeTeardownStaged { .. }))
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(fences.len(), 1, "one fence per partition");
+    let first_record = log
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                Event::FanoutContinuationRecorded {
+                    continuation: crate::state::FanoutContinuation::ScopeTeardown { .. },
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    assert!(
+        fences[0] < first_record,
+        "the fence precedes the first record"
+    );
+    assert!(engine.scope_teardown_stages_required());
+    assert_eq!(
+        engine.state().snapshot_format_version(),
+        crate::PRE_SIGNAL_OUTPUT_STAGING_SNAPSHOT_FORMAT_VERSION
+    );
+    let replayed = Engine::replay(log.iter().cloned());
+    assert!(replayed.scope_teardown_stages_required());
+}
+
+/// #4034 review: a staged teardown started under a marked entry keeps its
+/// staged semantics when a later `ContinueFanout` arrives unmarked (an
+/// unreachable peer closed the capability gate): every outstanding
+/// container is still announced before any member is terminated.
+#[test]
+fn an_unmarked_resume_keeps_a_staged_teardown_staged() {
+    const BUDGET: u64 = 8 * 1024;
+    for def in [sibling_containers(true), sibling_containers(false)] {
+        let mut engine = Engine::new();
+        engine.set_fanout_cap(4);
+        engine.set_fanout_byte_budget(BUDGET);
+        engine.set_fanout_teardown_continuations(true);
+        engine.set_scope_teardown_stages(true);
+        let mut log = Vec::new();
+        log.extend(engine.apply_command(Command::DeployProcess(def)).unwrap());
+        log.extend(
+            engine
+                .apply_command(Command::create_instance_with(
+                    "await-signal",
+                    BTreeMap::new(),
+                ))
+                .unwrap(),
+        );
+        let first = engine.apply_command(broadcast(&BTreeMap::new())).unwrap();
+        assert!(first_announcing_command(std::slice::from_ref(&first)) <= SIBLINGS);
+        log.extend(first);
+        engine.set_scope_teardown_stages(false);
+        let mut commands = Vec::new();
+        continue_all(&mut engine, &mut commands);
+        for out in &commands {
+            log.extend(out.iter().cloned());
+        }
+        let first_cancel = log
+            .iter()
+            .position(|e| matches!(e, Event::UserTaskCanceled { .. }))
+            .unwrap();
+        let announced_before = log[..first_cancel]
+            .iter()
+            .filter(|e| matches!(e, Event::ElementTerminating { .. }))
+            .count();
+        assert!(
+            announced_before >= SIBLINGS,
+            "every container is announced before a member is terminated ({announced_before})"
+        );
+        assert!(engine.state().pending_fanouts.is_empty());
+        for out in &commands {
+            assert!(bytes_without_continuation(out) <= 2 * BUDGET);
+        }
+    }
+}
+
+/// #4034 review: a chunk whose earlier recipients nearly exhaust its byte
+/// budget does not start a staged scope teardown whose fixed metadata (the
+/// continuation record and the replay fence) no longer fits: the oversized
+/// recipient is deferred, first in a fresh chunk, so the chunk stays within
+/// its budget and the teardown still completes.
+#[test]
+fn teardown_metadata_is_admitted_against_what_the_chunk_has_left() {
+    let small = ProcessBuilder::new("small")
+        .start_event("start")
+        .user_task("work")
+        .end_event("end")
+        .end_event("after")
+        .connect("start", "work")
+        .connect("work", "end")
+        .connect("sig", "after")
+        .signal_boundary_event("sig", "work", "all-clear")
+        .build()
+        .unwrap();
+    let mut overshoots = Vec::new();
+    for smalls in 1..=3usize {
+        for budget in (2048u64..6144).step_by(128) {
+            let mut engine = Engine::new();
+            engine.set_fanout_cap(64);
+            engine.set_fanout_byte_budget(budget);
+            engine.set_fanout_teardown_continuations(true);
+            engine.set_scope_teardown_stages(true);
+            engine
+                .apply_command(Command::DeployProcess(small.clone()))
+                .unwrap();
+            engine
+                .apply_command(Command::DeployProcess(sibling_containers(true)))
+                .unwrap();
+            for _ in 0..smalls {
+                engine
+                    .apply_command(Command::create_instance_with("small", BTreeMap::new()))
+                    .unwrap();
+            }
+            engine
+                .apply_command(Command::create_instance_with(
+                    "await-signal",
+                    BTreeMap::new(),
+                ))
+                .unwrap();
+            let commands = drive_rounds(&mut engine, &BTreeMap::new());
+            for out in &commands {
+                let delivered = correlated(out) > 0;
+                let starts = out.iter().any(|e| {
+                    matches!(e, Event::ScopeTeardownStaged { .. })
+                        || matches!(
+                            e,
+                            Event::FanoutContinuationRecorded {
+                                continuation: crate::state::FanoutContinuation::ScopeTeardown { .. },
+                                ..
+                            }
+                        )
+                });
+                // The broadcast's own continuation record carries it to the
+                // next chunk and is exempt, as everywhere else.
+                let charged: Vec<Event> =
+                    out.iter()
+                        .filter(|e| {
+                            !matches!(
+                                e,
+                                Event::FanoutContinuationRecorded {
+                                    continuation:
+                                        crate::state::FanoutContinuation::SignalBroadcast { .. },
+                                    ..
+                                }
+                            )
+                        })
+                        .cloned()
+                        .collect();
+                if delivered && starts && journal_bytes(&charged) > budget {
+                    overshoots.push((smalls, budget, journal_bytes(&charged)));
+                }
+            }
+            assert!(engine.state().pending_fanouts.is_empty());
+            assert_eq!(correlated(&commands.concat()), smalls + 1);
+        }
+    }
+    assert!(overshoots.is_empty(), "{overshoots:?}");
+}
+
+/// Applies the host-side fan-out knobs (which a restored engine must be
+/// re-given, as a host does after loading a snapshot).
+fn configure_sibling_engine(engine: &mut Engine, budget: u64, stages: bool) {
+    engine.set_fanout_cap(4);
+    engine.set_fanout_byte_budget(budget);
+    engine.set_fanout_teardown_continuations(true);
+    engine.set_scope_teardown_stages(stages);
+}
+
+/// Drives the same command sequence as [`drive_sibling_teardown`] (the
+/// broadcast, then tick rounds over every pending key), but after `cut`
+/// commands round-trips the engine through a serialized snapshot into a
+/// fresh engine configured with `resume_stages`, and finishes there.
+/// Returns the final engine, the snapshot's format version, whether the
+/// cut fell inside a staged teardown, and the combined journal.
+fn drive_sibling_teardown_with_restore(
+    def: &ProcessDefinition,
+    budget: u64,
+    cut: usize,
+    resume_stages: bool,
+) -> (Engine, Option<(u32, bool)>, Vec<Event>) {
+    let mut engine = Engine::new();
+    configure_sibling_engine(&mut engine, budget, true);
+    let mut log = Vec::new();
+    log.extend(
+        engine
+            .apply_command(Command::DeployProcess(def.clone()))
+            .unwrap(),
+    );
+    log.extend(
+        engine
+            .apply_command(Command::create_instance_with(
+                "await-signal",
+                BTreeMap::new(),
+            ))
+            .unwrap(),
+    );
+    let mut applied = 0usize;
+    let mut restored = None;
+    let mut step = |engine: &mut Engine, cmd: Command, log: &mut Vec<Event>| {
+        log.extend(engine.apply_command(cmd).unwrap());
+        applied += 1;
+        if applied == cut {
+            let mid_stage = engine.state().pending_fanouts.iter().any(|(k, c)| {
+                matches!(
+                    c,
+                    crate::state::FanoutContinuation::ScopeTeardown { subscription_key, .. }
+                        if k != subscription_key
+                )
+            });
+            let version = engine.state().snapshot_format_version();
+            let bytes = serde_json::to_vec(&engine.snapshot()).unwrap();
+            let snapshot: crate::EngineSnapshot = serde_json::from_slice(&bytes).unwrap();
+            let mut fresh = Engine::from_snapshot(snapshot);
+            configure_sibling_engine(&mut fresh, budget, resume_stages);
+            *engine = fresh;
+            restored = Some((version, mid_stage));
+        }
+    };
+    step(&mut engine, broadcast(&BTreeMap::new()), &mut log);
+    let mut rounds = 0usize;
+    loop {
+        let keys = engine.pending_fanout_keys();
+        if keys.is_empty() {
+            break;
+        }
+        for key in keys {
+            step(&mut engine, Command::ContinueFanout { key }, &mut log);
+        }
+        rounds += 1;
+        assert!(rounds < 1_000, "the chain terminates");
+    }
+    (engine, restored, log)
+}
+
+/// Asserts the #3698 teardown invariants over a whole journal: every
+/// container announced once and before its descendants, every TERMINATING
+/// matched by one TERMINATED, every user task cancelled once.
+fn assert_sibling_teardown_journal(shape: &str, log: &[Event]) {
+    let mut scope_of: BTreeMap<Key, Key> = BTreeMap::new();
+    let mut terminating: BTreeMap<Key, Vec<usize>> = BTreeMap::new();
+    let mut terminated: BTreeMap<Key, Vec<usize>> = BTreeMap::new();
+    for (i, e) in log.iter().enumerate() {
+        match e {
+            Event::ElementActivating {
+                element_instance_key,
+                scope,
+                ..
+            } => {
+                scope_of.insert(*element_instance_key, *scope);
+            }
+            Event::ElementTerminating {
+                element_instance_key,
+                ..
+            } => terminating
+                .entry(*element_instance_key)
+                .or_default()
+                .push(i),
+            Event::ElementTerminated {
+                element_instance_key,
+                ..
+            } => terminated.entry(*element_instance_key).or_default().push(i),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        terminating.keys().collect::<Vec<_>>(),
+        terminated.keys().collect::<Vec<_>>(),
+        "{shape}"
+    );
+    for (child, at) in &terminating {
+        assert_eq!(at.len(), 1, "{shape}: {child} TERMINATING once");
+        assert_eq!(
+            terminated[child].len(),
+            1,
+            "{shape}: {child} TERMINATED once"
+        );
+        let parent = scope_of.get(child).copied().unwrap_or(0);
+        if let Some(parent_at) = terminating.get(&parent) {
+            assert!(
+                parent_at[0] < at[0],
+                "{shape}: parent {parent} before {child}"
+            );
+        }
+    }
+    let canceled = log
+        .iter()
+        .filter(|e| matches!(e, Event::UserTaskCanceled { .. }))
+        .count();
+    assert_eq!(canceled, SIBLINGS, "{shape}");
+    assert_eq!(correlated(log), 1, "{shape}");
+}
+
+/// #4034 closer look (durability): an engine snapshotted in the middle of a
+/// staged scope teardown — some containers announced, announcement stages
+/// outstanding — and restored into a fresh engine finishes the teardown
+/// exactly like an uninterrupted run: the same journal, the same state, and
+/// `Engine::replay` of the combined journal agrees. Every cut point of the
+/// command sequence is exercised; the snapshot is written at the current
+/// format (a pre-#3698 build refuses it).
+///
+/// Rolling upgrade: the resumed node is restored with the
+/// `scope-teardown-stages-v1` capability both on and OFF (a mixed-version
+/// cluster closes the gate, so later entries are unmarked). An old-version
+/// node cannot take the staged entry over: the snapshot's format exceeds
+/// [`crate::PRE_SCOPE_TEARDOWN_STAGES_SNAPSHOT_FORMAT_VERSION`] (it refuses
+/// it as `FormatMismatch`) and the journal carries the
+/// [`Event::ScopeTeardownStaged`] fence it cannot decode; a new node finishes
+/// it staged, identically, whatever the capability gate says.
+#[test]
+fn a_staged_teardown_resumes_identically_after_snapshot_restore() {
+    const BUDGET: u64 = 8 * 1024;
+    for (shape, def) in [
+        ("boundary", sibling_containers(true)),
+        ("event sub-process", sibling_containers(false)),
+    ] {
+        let (base, commands, base_log) = drive_sibling_teardown(&def, BUDGET, true);
+        let mut mid_stage_cuts = 0usize;
+        for cut in 1..commands.len() {
+            for resume_stages in [true, false] {
+                let ctx = format!("{shape}, cut {cut}, resume stages {resume_stages}");
+                let (engine, restored, log) =
+                    drive_sibling_teardown_with_restore(&def, BUDGET, cut, resume_stages);
+                let (version, mid_stage) = restored.expect("the cut is reached");
+                if mid_stage {
+                    mid_stage_cuts += 1;
+                    assert_eq!(
+                        version,
+                        crate::PRE_SIGNAL_OUTPUT_STAGING_SNAPSHOT_FORMAT_VERSION,
+                        "{ctx}"
+                    );
+                    assert!(
+                        version > crate::PRE_SCOPE_TEARDOWN_STAGES_SNAPSHOT_FORMAT_VERSION,
+                        "{ctx}: an old-version node refuses the snapshot"
+                    );
+                    assert!(
+                        log.iter()
+                            .any(|e| matches!(e, Event::ScopeTeardownStaged { .. })),
+                        "{ctx}: the journal carries the replay fence"
+                    );
+                }
+                assert_eq!(log, base_log, "{ctx}: the same event stream");
+                assert_sibling_teardown_journal(&ctx, &log);
+                assert!(engine.state().pending_fanouts.is_empty(), "{ctx}");
+                assert_eq!(engine.state().instances, base.state().instances, "{ctx}");
+                assert!(engine.scope_teardown_stages_required(), "{ctx}");
+                let replayed = Engine::replay(log.iter().cloned());
+                assert_eq!(
+                    replayed.state().instances,
+                    engine.state().instances,
+                    "{ctx}"
+                );
+                assert_eq!(
+                    replayed.state().pending_fanouts,
+                    engine.state().pending_fanouts
+                );
+            }
+        }
+        assert!(
+            mid_stage_cuts >= 2,
+            "{shape}: cuts fell inside the staged announcements ({mid_stage_cuts})"
+        );
     }
 }

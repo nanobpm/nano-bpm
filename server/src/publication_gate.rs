@@ -885,6 +885,7 @@ mod tests {
             correlation_key: key.into(),
             kind: nanobpmn_engine_core::MessageSubscriptionKind::IntermediateCatch,
             delivery_key: 4,
+            process_id: None,
         }
     }
 

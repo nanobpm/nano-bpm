@@ -135,10 +135,11 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}
-      # The darwin dry run's runner and targets, from the same matrix file.
+      # The darwin dry run's runner, targets and LTO profile, from the same matrix file.
       darwin_os: ${{ steps.matrix.outputs.darwin_os }}
       darwin_targets: ${{ steps.matrix.outputs.darwin_targets }}
       darwin_cargo_targets: ${{ steps.matrix.outputs.darwin_cargo_targets }}
+      darwin_lto_fast: ${{ steps.matrix.outputs.darwin_lto_fast }}
     steps:
       # Full history + tags (#2807): console/scripts/build-changelog.mjs derives
       # the embedded "What's new" (console/dist/changelog.json) from the v* tags
@@ -315,7 +316,11 @@ jobs:
     # Sized with headroom over the slowest leg: the x86_64-apple-darwin cross
     # build on macos-14 with a cold cache took 44.7 min at v0.0.25 (vs ~25 min at
     # v0.0.24), so a 45-min cap killed it and skipped the publish (#1309).
-    timeout-minutes: 90
+    # The darwin legs (fat LTO, codegen-units=1, cold on purpose #2286) grew to
+    # 67-89 min by v0.24.1/v0.25.0 and darwin-arm64 overran 90 min, so the cap
+    # is 150 (#3742) — the same as `build-darwin-dry-run`. It is a wedge guard,
+    # not a budget; `build-gate` below makes an overrun fail the run loudly.
+    timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix:
@@ -326,6 +331,10 @@ jobs:
         # `exclude`. Notes on the legs (data in the JSON file):
         # target: aarch64-apple-darwin
         # target: x86_64-apple-darwin
+        # Both darwin legs set `lto_fast` (#3742): fat LTO's single-threaded
+        # final stage on the hosted macOS runners took 67 min (x64) and passed
+        # the 90-min cap (arm64) at v0.25.0, while the thin-LTO legs build in
+        # 10-17 min.
         # Linux legs cross-compile with cargo-zigbuild, pinning a glibc floor
         # (`.2.31` = Ubuntu 20.04) so the dynamically-linked `-gnu` binaries run
         # on older distros. Building natively on ubuntu-24.04 (glibc 2.39) would
@@ -363,6 +372,10 @@ jobs:
         # target: armv7-unknown-linux-gnueabihf
         # target: arm-unknown-linux-gnueabihf
         # target: x86_64-pc-windows-msvc
+        # The Windows leg also sets `lto_fast` (#3988): fat LTO made it the
+        # release critical path (~40 min). Windows is not a production or
+        # perf-matrix target; linux-x64 stays on fat LTO so release-to-release
+        # performance comparisons remain valid.
         include: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -526,8 +539,15 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           DARWIN_CARGO_TARGETS: ${{ needs.prepare.outputs.darwin_cargo_targets }}
+          DARWIN_LTO_FAST: ${{ needs.prepare.outputs.darwin_lto_fast }}
         run: |
           set -euo pipefail
+          # Same release profile as the darwin legs (matrix `lto_fast`, #3742):
+          # on fat LTO this two-target build outlasts the job cap.
+          if [ "$DARWIN_LTO_FAST" = "true" ]; then
+            export CARGO_PROFILE_RELEASE_LTO=thin
+            export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+          fi
           # Word-split on purpose: "--target a --target b".
           # shellcheck disable=SC2086
           ../scripts/run-unless-superseded.sh \
@@ -561,7 +581,7 @@ jobs:
       # an actionable error) when the App is not configured.
       - name: Mint the release-automation GitHub App token
         id: app-token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3
         with:
           app-id: ${{ vars.RELEASE_APP_ID }}
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
@@ -684,6 +704,24 @@ jobs:
     secrets:
       RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
 
+  # A cancelled (timed-out) or failed `build` leg skips `publish` silently, so
+  # the release looks published but carries no gateway binaries (#3742). Fail
+  # the run loudly instead.
+  build-gate:
+    name: Release build legs all succeeded
+    if: ${{ always() && github.ref_type == 'tag' }}
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Fail unless every build leg succeeded
+        env:
+          BUILD_RESULT: ${{ needs.build.result }}
+        run: |
+          if [ "$BUILD_RESULT" != "success" ]; then
+            echo "::error title=Release build incomplete::build matrix result is '$BUILD_RESULT' (a leg was cancelled, timed out or failed), so the publish job did not run and the release has no gateway binaries. Fix the leg and re-run the failed jobs."
+            exit 1
+          fi
+
   publish:
     name: Upload binaries + trigger plugin release
     # A manual run builds (the `build` legs keep their artifacts) but never
@@ -751,7 +789,7 @@ jobs:
       # permissions the steps below need. Fails closed when unconfigured.
       - name: Mint the plugin-repo GitHub App token
         id: plugin-token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3
         with:
           client-id: ${{ vars.PLUGIN_RELEASE_APP_CLIENT_ID }}
           private-key: ${{ secrets.PLUGIN_RELEASE_APP_PRIVATE_KEY }}

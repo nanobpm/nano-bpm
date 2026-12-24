@@ -71,7 +71,13 @@ pub(super) fn apply_subscription(state: &mut State, event: &Event) {
             correlation_key,
             kind,
             start_message_key,
+            process_id,
         } => {
+            // #3927: an id-bearing subscription (canonical or opening) makes
+            // the retained state depend on `subscription-process-id-v1`.
+            if process_id.is_some() {
+                state.subscription_process_id_latched = true;
+            }
             state.put_message_subscription(MessageSubscription {
                 key: *subscription_key,
                 instance_key: *instance_key,
@@ -83,6 +89,7 @@ pub(super) fn apply_subscription(state: &mut State, event: &Event) {
                 kind: kind.clone(),
                 correlated_message_keys: Default::default(),
                 start_message_key: *start_message_key,
+                process_id: process_id.clone(),
                 awaiting_ack: None,
                 rescan_from: None,
                 resume_pending: false,
@@ -104,8 +111,14 @@ pub(super) fn apply_subscription(state: &mut State, event: &Event) {
             correlation_key,
             kind,
             start_message_key,
+            process_id,
             ..
         } => {
+            // #3927: an id-bearing subscription (canonical or opening) makes
+            // the retained state depend on `subscription-process-id-v1`.
+            if process_id.is_some() {
+                state.subscription_process_id_latched = true;
+            }
             state.put_message_subscription(MessageSubscription {
                 key: *subscription_key,
                 instance_key: *instance_key,
@@ -117,6 +130,7 @@ pub(super) fn apply_subscription(state: &mut State, event: &Event) {
                 kind: kind.clone(),
                 correlated_message_keys: Default::default(),
                 start_message_key: *start_message_key,
+                process_id: process_id.clone(),
                 awaiting_ack: None,
                 rescan_from: None,
                 resume_pending: false,
@@ -490,11 +504,22 @@ pub(super) fn apply_subscription(state: &mut State, event: &Event) {
         Event::EventGatewayRuntimeActivated { .. } => {
             state.event_gateway_runtime_latched = true;
         }
+        Event::BoundaryCancelingListenersActivated { .. } => {
+            state.boundary_canceling_listeners_latched = true;
+        }
         Event::MessageCorrelationAckV2Activated { .. } => {
             state.message_correlation_ack_v2_latched = true;
         }
         Event::StartDispatchAckActivated { .. } => {
             state.start_dispatch_ack_latched = true;
+        }
+        Event::AdhocContainerOutputsActivated { .. } => {
+            state.adhoc_container_outputs_latched = true;
+        }
+        Event::CapabilitiesActivated { features, .. } => {
+            for feature in features {
+                state.activated_capabilities.insert(feature.clone());
+            }
         }
 
         Event::MessageStartSubscriptionCreated {

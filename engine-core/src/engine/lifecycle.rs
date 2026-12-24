@@ -282,8 +282,10 @@ impl Engine {
     ) -> bool {
         let from = log.len();
         let released = std::mem::take(&mut self.pending_lock_releases);
+        // r4980592865/r4982436137: the byte memo is per-command scratch, so
+        // every release of every quiescent pass measures only the suffix.
         for (process_id, correlation_key) in released {
-            self.start_next_deferred_message_start(log, queue, process_id, correlation_key);
+            self.drain_deferred_message_starts(log, queue, process_id, correlation_key, false);
         }
         log.len() > from
     }
@@ -298,6 +300,21 @@ impl Engine {
         queue: &mut VecDeque<Step>,
         process_id: String,
         correlation_key: String,
+    ) {
+        self.drain_deferred_message_starts(log, queue, process_id, correlation_key, false);
+    }
+
+    /// The body of [`Self::start_next_deferred_message_start`]. `fresh` is
+    /// true in a `DeferredStartDrain` continuation chunk (#3645): only a
+    /// fresh chunk may force its first drop past the byte budget, since the
+    /// releasing command's earlier output already counts against it.
+    pub(super) fn drain_deferred_message_starts(
+        &mut self,
+        log: &mut Vec<Event>,
+        queue: &mut VecDeque<Step>,
+        process_id: String,
+        correlation_key: String,
+        fresh: bool,
     ) {
         let lock_held = self
             .state
@@ -333,8 +350,20 @@ impl Engine {
         // #3209: nor is a start released onto a definition whose deletion
         // is draining.
         let draining = &self.state.draining_resource_deletions;
+        // #3645 (r4979433881): with continuations on, a chunk drops at most
+        // `records` entries, so scan and collect only that slice plus one
+        // lookahead entry, never the whole dead prefix.
+        // r4982436183: the record cap is shared by every release of the
+        // command, so only what earlier releases left is available here.
+        let records = super::fanout_budget::truncate(usize::MAX, self.fanout_cap)
+            .saturating_sub(self.deferred_drain_drops);
+        let window = if self.fanout_teardown_continuations {
+            records.saturating_add(1)
+        } else {
+            usize::MAX
+        };
         let next = message_start_lock::next_startable_deferred(
-            deferred.iter().map(|d| {
+            deferred.iter().take(window).map(|d| {
                 let k = d.process_definition_key;
                 (
                     d.deadline,
@@ -343,25 +372,91 @@ impl Engine {
             }),
             now,
         );
-        let drop_until = next.unwrap_or(deferred.len());
+        // Entries beyond the window are unscanned: `more` marks a dead
+        // prefix that may continue past it.
+        let more = next.is_none() && deferred.len() > window;
+        let drop_until = next.unwrap_or(deferred.len().min(window));
         let removed: Vec<Key> = deferred
             .iter()
             .take(drop_until)
             .map(|d| d.message_key)
             .collect();
-        let selected = next.and_then(|i| deferred.get(i)).cloned();
-        for message_key in removed {
-            self.emit(
-                log,
-                Event::MessageStartDeferredRemoved {
-                    partition: self.partition_id,
+        // r4982436284: only the successor's position is kept; its entry (and
+        // variables) is cloned once, by the chunk that actually starts it.
+        let selected = next.filter(|&i| i < deferred.len());
+        // #3645: the dropped prefix is unbounded, so once continuations are
+        // enabled it is dropped a byte-/record-budgeted slice per command and
+        // the rest resumes through a durable `DeferredStartDrain`
+        // continuation, never inside the releasing command.
+        let mut budget = self.fanout_teardown_continuations.then(|| {
+            // Room is reserved for the trailing continuation record, so a
+            // chunk that stops early still fits the budget.
+            let reserve = super::fanout::journal_bytes(&[Event::FanoutContinuationRecorded {
+                partition: self.partition_id,
+                key: Key::MAX,
+                continuation: crate::state::FanoutContinuation::DeferredStartDrain {
                     process_id: process_id.clone(),
                     correlation_key: correlation_key.clone(),
-                    message_key,
+                    operation_reference: self.operation_reference,
                 },
-            );
+            }]);
+            // r4982436228: the unbounded sentinel of a tickless driver is no
+            // byte bound, so it never forces a continuation it cannot drive.
+            let bytes = self
+                .deferred_drain_byte_bounded()
+                .then(|| self.fanout_byte_budget.saturating_sub(reserve));
+            let spent = if bytes.is_some() {
+                self.measure_command_log(log)
+            } else {
+                0
+            };
+            (records, bytes, spent)
+        });
+        let mut emitted = 0usize;
+        let total = removed.len();
+        for message_key in removed {
+            let event = Event::MessageStartDeferredRemoved {
+                partition: self.partition_id,
+                process_id: process_id.clone(),
+                correlation_key: correlation_key.clone(),
+                message_key,
+            };
+            if let Some((records, bytes, spent)) = budget.as_mut() {
+                let cost = bytes.map_or(0, |_| self.emission_bytes(&event));
+                if !message_start_lock::admit_deferred_drop(
+                    *records, emitted, *spent, cost, *bytes, fresh,
+                ) {
+                    break;
+                }
+                *spent = spent.saturating_add(cost);
+            }
+            self.emit(log, event);
+            emitted = emitted.saturating_add(1);
         }
-        let Some(d) = selected else {
+        self.deferred_drain_drops = self.deferred_drain_drops.saturating_add(emitted);
+        // A live successor is started under a byte budget only by a fresh
+        // chunk that dropped nothing (#3737): its start's output (instance
+        // creation, activations, jobs) is model-dependent and cannot be
+        // estimated up front, so a releasing command that already spent
+        // part of its budget never starts it inline (r4979434019,
+        // r4985072302). The fresh chunk always starts it (forced progress).
+        let byte_bounded = matches!(budget, Some((_, Some(_), _)));
+        let start_fits = message_start_lock::admit_live_start(byte_bounded, emitted, fresh);
+        if emitted < total || more || (selected.is_some() && !start_fits) {
+            self.record_deferred_start_drain(log, process_id, correlation_key);
+            return;
+        }
+        // The dropped prefix is gone from the queue now: the successor moved
+        // up by exactly the entries removed ahead of it.
+        let Some(d) = selected.and_then(|i| {
+            let i = i.saturating_sub(total);
+            self.state
+                .message_start_deferred
+                .get(&process_id)
+                .and_then(|m| m.get(&correlation_key))
+                .and_then(|q| q.get(i))
+                .cloned()
+        }) else {
             return;
         };
         self.emit(
@@ -399,6 +494,26 @@ impl Engine {
             }),
             d.process_definition_key,
         );
+    }
+
+    /// Whether deferred-start drains run under a real byte budget: neither
+    /// the legacy nor the tickless unbounded sentinel (r4982436228).
+    fn deferred_drain_byte_bounded(&self) -> bool {
+        self.fanout_byte_budget != super::fanout::LEGACY_FANOUT_BYTE_BUDGET
+            && self.fanout_byte_budget != super::fanout::UNBOUNDED_FANOUT_BYTE_BUDGET
+    }
+
+    /// The serialized size of the command log so far, measuring only the
+    /// suffix appended since the last call (the log is append-only within a
+    /// command; the memo is per-command scratch, r4982436137).
+    fn measure_command_log(&mut self, log: &[Event]) -> u64 {
+        let (len, measured) = self.deferred_drain_memo;
+        let bytes = match log.get(len..) {
+            Some(suffix) => measured.saturating_add(super::fanout::journal_bytes(suffix)),
+            None => super::fanout::journal_bytes(log),
+        };
+        self.deferred_drain_memo = (log.len(), bytes);
+        bytes
     }
 
     pub(super) fn activate(
@@ -1728,6 +1843,7 @@ impl Engine {
         if let Some(instance) = self.state.instances.get(&instance_key) {
             #[cfg(test)]
             self.scope_scan_count.set(self.scope_scan_count.get() + 1);
+            self.count_entries_examined(instance.scopes.len());
             for (child, parent) in &instance.scopes {
                 children.entry(*parent).or_default().push(*child);
             }
@@ -2037,7 +2153,13 @@ impl Engine {
         // the completion events built below are applied to state until this step
         // returns, so evaluating here sees the same variable view as merging below.
         let outputs = self.io_outputs(instance_key, &element_id);
+        // #3611: a signal recipient's staged output was already applied by
+        // its `SignalOutputCommitted` in this command.
         let output_updates = if outputs.is_empty() {
+            BTreeMap::new()
+        } else if self.take_preapplied_signal_output(instance_key, &element_id) {
+            // The commit already consumed the output's random draws against
+            // the pre-commit view (see `stage_signal_output`).
             BTreeMap::new()
         } else {
             let visible = self.variables_for_element(instance_key, element_instance_key);
@@ -3709,6 +3831,7 @@ impl Engine {
         // Captured before `ProcessInstanceCompleted` drops the child's
         // variables so the call activity's output mappings still see them.
         let step = self.call_activity_completion_step(instance_key);
+        self.injected_backlog_scan();
         // #2118: retain the child's output durably until the parent consumes
         // it, so a release lost after the completion is replayed with it.
         let retained = self.call_release_retained_event(instance_key);
@@ -3770,6 +3893,7 @@ impl Engine {
                     #[cfg(test)]
                     self.cascade_scan_count
                         .set(self.cascade_scan_count.get() + 1);
+                    self.count_entries_examined(1);
                     // The index is a superset of the live links; the instance
                     // itself is authoritative. A cascade cancel is not
                     // interruptible, so it must also sweep children already
@@ -3950,6 +4074,8 @@ impl Engine {
             // activates, no message or signal correlates) while the
             // remaining chunks cancel what is left.
             || self.cancel_is_pending(instance_key)
+            // #3611: halted while a signal recipient's output is staged.
+            || self.signal_output_staging_halts(instance_key)
     }
 
     /// Validates a `CompleteJob`'s optional business-id assignment against

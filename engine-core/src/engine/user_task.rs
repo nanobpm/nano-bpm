@@ -85,26 +85,8 @@ impl Engine {
                 return Ok(false);
             }
         };
-        // An initial assignee (zeebe:assignmentDefinition) must fire the
-        // `assigning` listeners exactly as a runtime assign does (Zeebe
-        // parity: the assignee is stripped off the CREATED record and
-        // routed through an assigning transition once the task is
-        // available). With no assigning listeners the assignee stays on
-        // CREATED, keeping listener-free/plain-assignee tasks
-        // byte-identical.
-        let has_assigning_listeners = !self
-            .task_listeners_of(
-                instance_key,
-                element_id,
-                crate::model::TaskListenerEventType::Assigning,
-            )
-            .is_empty();
-        let route_initial_assignee = assignee.is_some() && has_assigning_listeners;
-        let (created_assignee, deferred_initial_assignee) = if route_initial_assignee {
-            (None, assignee)
-        } else {
-            (assignee, None)
-        };
+        let (created_assignee, deferred_initial_assignee) =
+            self.split_initial_assignee(instance_key, element_id, assignee);
         events.push(Event::UserTaskCreated {
             user_task_key,
             instance_key,
@@ -120,10 +102,66 @@ impl Engine {
             form_key,
             external_form_reference,
         });
-        // Creating task listeners (ADR 0037 §6): the task record exists
-        // but is not yet available for work until the creating chain
-        // drains. The pending transition blocks assign/complete/update
-        // meanwhile. Listener-free user tasks skip this entirely.
+        events.extend(self.user_task_creation_listener_events(
+            user_task_key,
+            instance_key,
+            element_instance_key,
+            element_id,
+            deferred_initial_assignee,
+            // The task's input mappings were staged but not yet applied when
+            // this chain starts: the first listener's `type`/`retries`
+            // resolve against the post-input view (#1398 review).
+            Some(element_vars),
+        ));
+        Ok(true)
+    }
+
+    /// Splits a freshly created user task's initial assignee into the one
+    /// written on the CREATED record and the one deferred to an `assigning`
+    /// transition. An initial assignee (zeebe:assignmentDefinition) must fire
+    /// the `assigning` listeners exactly as a runtime assign does (Zeebe
+    /// parity: the assignee is stripped off the CREATED record and routed
+    /// through an assigning transition once the task is available). With no
+    /// assigning listeners the assignee stays on CREATED, keeping
+    /// listener-free/plain-assignee tasks byte-identical. Shared by ordinary,
+    /// multi-instance and ad-hoc tool user tasks (#3383) so they cannot drift.
+    pub(super) fn split_initial_assignee(
+        &self,
+        instance_key: Key,
+        element_id: &str,
+        assignee: Option<String>,
+    ) -> (Option<String>, Option<String>) {
+        let has_assigning_listeners = !self
+            .task_listeners_of(
+                instance_key,
+                element_id,
+                crate::model::TaskListenerEventType::Assigning,
+            )
+            .is_empty();
+        if assignee.is_some() && has_assigning_listeners {
+            (None, assignee)
+        } else {
+            (assignee, None)
+        }
+    }
+
+    /// The listener events that follow a `UserTaskCreated`: the creating
+    /// chain (ADR 0037 §6) — the task record exists but is not available for
+    /// work until it drains, and the pending transition blocks
+    /// assign/complete/update meanwhile — or, with no creating listeners, the
+    /// deferred initial assignee's assigning chain. Empty for listener-free
+    /// tasks. The single post-create step for ordinary, multi-instance and
+    /// ad-hoc tool user tasks (#3383).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn user_task_creation_listener_events(
+        &mut self,
+        user_task_key: Key,
+        instance_key: Key,
+        element_instance_key: Key,
+        element_id: &str,
+        deferred_initial_assignee: Option<String>,
+        staged_vars: Option<&BTreeMap<String, Value>>,
+    ) -> Vec<Event> {
         let creating = self.task_listeners_of(
             instance_key,
             element_id,
@@ -136,11 +174,12 @@ impl Engine {
                 // assigning transition when creating drains.
                 assignee: deferred_initial_assignee,
                 update: None,
-                variables: std::collections::BTreeMap::new(),
+                variables: BTreeMap::new(),
                 corrections: crate::model::UserTaskCorrections::default(),
                 chain: Vec::new(),
+                interrupting_boundary: None,
             };
-            events.extend(self.start_task_listener_chain(
+            return self.start_task_listener_chain(
                 user_task_key,
                 instance_key,
                 element_instance_key,
@@ -148,45 +187,41 @@ impl Engine {
                 crate::model::TaskListenerEventType::Creating,
                 pending,
                 &first,
-                // The task's input mappings were staged but not yet
-                // applied when this chain starts: the first listener's
-                // `type`/`retries` resolve against the post-input view
-                // (#1398 review).
-                Some(element_vars),
-            ));
-        } else if let Some(initial) = deferred_initial_assignee {
-            // No creating listeners: the task is available at once, so the
-            // initial assignee's assigning transition starts immediately.
-            let assigning = self.task_listeners_of(
-                instance_key,
-                element_id,
-                crate::model::TaskListenerEventType::Assigning,
+                staged_vars,
             );
-            if let Some(first) = assigning.first().cloned() {
-                let pending = state::PendingUserTaskTransition {
-                    event_type: crate::model::TaskListenerEventType::Assigning,
-                    assignee: Some(initial),
-                    update: None,
-                    variables: std::collections::BTreeMap::new(),
-                    corrections: crate::model::UserTaskCorrections::default(),
-                    chain: Vec::new(),
-                };
-                events.extend(self.start_task_listener_chain(
-                    user_task_key,
-                    instance_key,
-                    element_instance_key,
-                    element_id,
-                    crate::model::TaskListenerEventType::Assigning,
-                    pending,
-                    &first,
-                    // Same staged post-input view as the creating chain
-                    // above (the initial assignee's assigning chain also
-                    // starts before the input writes land).
-                    Some(element_vars),
-                ));
-            }
         }
-        Ok(true)
+        let Some(initial) = deferred_initial_assignee else {
+            return Vec::new();
+        };
+        // No creating listeners: the task is available at once, so the
+        // initial assignee's assigning transition starts immediately.
+        let assigning = self.task_listeners_of(
+            instance_key,
+            element_id,
+            crate::model::TaskListenerEventType::Assigning,
+        );
+        let Some(first) = assigning.first().cloned() else {
+            return Vec::new();
+        };
+        let pending = state::PendingUserTaskTransition {
+            event_type: crate::model::TaskListenerEventType::Assigning,
+            assignee: Some(initial),
+            update: None,
+            variables: BTreeMap::new(),
+            corrections: crate::model::UserTaskCorrections::default(),
+            chain: Vec::new(),
+            interrupting_boundary: None,
+        };
+        self.start_task_listener_chain(
+            user_task_key,
+            instance_key,
+            element_instance_key,
+            element_id,
+            crate::model::TaskListenerEventType::Assigning,
+            pending,
+            &first,
+            staged_vars,
+        )
     }
 
     /// Commits a user task's deferred transition once its listener chain has
@@ -241,6 +276,7 @@ impl Engine {
                     user_task_key,
                     instance_key,
                     assignee,
+                    assigned_at: self.assignment_instant(),
                 });
             }
             crate::model::TaskListenerEventType::Updating => {
@@ -275,6 +311,7 @@ impl Engine {
                         user_task_key,
                         instance_key,
                         assignee,
+                        assigned_at: self.assignment_instant(),
                     });
                 }
             }
@@ -292,6 +329,7 @@ impl Engine {
                         user_task_key,
                         instance_key,
                         assignee,
+                        assigned_at: self.assignment_instant(),
                     });
                 }
                 events.push(Event::UserTaskCompleted {
@@ -324,6 +362,29 @@ impl Engine {
                 // chains: the final chunk terminates the instance, or leaves it
                 // to the last chain to drain after it.
                 if terminating && self.cancel_is_pending(instance_key) {
+                } else if let (false, Some(deferral)) =
+                    (terminating, pending.interrupting_boundary.clone())
+                {
+                    // An interrupting timer boundary deferred on this chain
+                    // (#3464): the task is cancelled now; once no other task
+                    // still runs a chain deferred on the same interruption,
+                    // the boundary interrupts its element and takes its flow.
+                    // The deferred-chain index answers in O(log n) whether
+                    // another chain still defers on it (#3738); the kernel
+                    // decides from that dense flag.
+                    let others = [self.state.other_deferred_boundary_chain(
+                        instance_key,
+                        deferral.element_instance_key,
+                        user_task_key,
+                    )];
+                    if super::boundary_canceling_gate::last_deferred_chain(&others) {
+                        steps.push(Step::InterruptViaBoundary {
+                            instance_key,
+                            element_instance_key: deferral.element_instance_key,
+                            element_id: deferral.element_id,
+                            boundary_element_id: deferral.boundary_element_id,
+                        });
+                    }
                 } else if terminating {
                     let others_canceling = self.state.user_tasks.values().any(|t| {
                         t.instance_key == instance_key
@@ -388,6 +449,7 @@ impl Engine {
                         variables: std::collections::BTreeMap::new(),
                         corrections: crate::model::UserTaskCorrections::default(),
                         chain: Vec::new(),
+                        interrupting_boundary: None,
                     };
                     events.extend(self.start_task_listener_chain(
                         user_task_key,
@@ -408,6 +470,7 @@ impl Engine {
                         user_task_key,
                         instance_key,
                         assignee: Some(initial).filter(|a| !a.is_empty()),
+                        assigned_at: self.assignment_instant(),
                     });
                 }
             }
@@ -498,6 +561,7 @@ impl Engine {
                     user_task_key,
                     instance_key,
                     assignee: Some(assignee.clone()).filter(|a| !a.is_empty()),
+                    assigned_at: self.assignment_instant(),
                 });
             }
         }

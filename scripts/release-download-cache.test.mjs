@@ -1,7 +1,6 @@
 // Guard (#1461): a required gate must not depend on a live GitHub Releases
 // download. A Releases 504 failed `formal (tlc)` (wasm-pack's binaryen fetch
-// for wasm-opt) and `processos (clippy + test)` (libduckdb-sys' build.rs
-// fetch) on a PR whose code was fine. Each of those downloads now goes
+// for wasm-opt) on a PR whose code was fine. Each of those downloads now goes
 // through a cached composite action; this test fails if a workflow job or a
 // composite action reintroduces the uncached path.
 import { test } from 'node:test';
@@ -9,8 +8,6 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync, existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-
-import { duckdbVersion, libduckdbAsset, libduckdbSha256, lockedCrateVersion } from './libduckdb-version.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -38,9 +35,6 @@ export function violations({ name, body }) {
   if (/make\s+console-wasm|wasm-pack\s+build/.test(body) && !usesWasmPkg && !usesWasmPackCache) {
     bad.push(`${name}: runs wasm-pack without ./.github/actions/wasm-pack-cache (uncached binaryen/wasm-bindgen download)`);
   }
-  if (/DUCKDB_DOWNLOAD_LIB/.test(body) && !/uses:\s*\.\/\.github\/actions\/libduckdb\b/.test(body)) {
-    bad.push(`${name}: sets DUCKDB_DOWNLOAD_LIB without ./.github/actions/libduckdb (uncached libduckdb download)`);
-  }
   // #1372: the `xwin` clippy-matrix entries make cargo-xwin download ~1.5 GB of
   // Microsoft CRT/SDK (aka.ms) per cold run. Any job that installs cargo-xwin
   // must restore it from the Actions cache, so an aka.ms outage cannot fail a
@@ -66,7 +60,7 @@ function scan() {
   for (const f of readdirSync(wf)) out.push(...units(f, readFileSync(join(wf, f), 'utf8')));
   const actions = join(root, '.github', 'actions');
   // The caching composites are the canonical providers; they may name what they cache.
-  for (const d of readdirSync(actions).filter((d) => !['libduckdb', 'wasm-pack-cache', 'openapi-generator-cache', 'xwin-cache'].includes(d))) {
+  for (const d of readdirSync(actions).filter((d) => !['wasm-pack-cache', 'openapi-generator-cache', 'xwin-cache'].includes(d))) {
     const p = join(actions, d, 'action.yml');
     if (existsSync(p)) out.push({ name: `actions/${d}`, body: code(readFileSync(p, 'utf8')) });
   }
@@ -78,10 +72,9 @@ test('no workflow job or composite action does an uncached Releases download', (
 });
 
 test('the guard catches the defect class', () => {
-  const wf = `on: push\njobs:\n  a:\n    steps:\n      - run: make console-wasm\n  b:\n    env:\n      DUCKDB_DOWNLOAD_LIB: '1'\n    steps:\n      - run: cargo test\n  c:\n    steps:\n      - uses: ./.github/actions/wasm-pack-cache\n      - run: make console-wasm\n  d:\n    steps:\n      - run: make generate\n  e:\n    steps:\n      - uses: ./.github/actions/openapi-generator-cache\n      - run: ./scripts/generate-console.sh\n  f:\n    steps:\n      - run: make generate-app-manifest\n  g:\n    steps:\n      - uses: taiki-e/install-action@v2\n        with:\n          tool: cargo-xwin\n  h:\n    steps:\n      - uses: taiki-e/install-action@v2\n        with:\n          tool: cargo-xwin\n      - uses: ./.github/actions/xwin-cache\n`;
+  const wf = `on: push\njobs:\n  a:\n    steps:\n      - run: make console-wasm\n  c:\n    steps:\n      - uses: ./.github/actions/wasm-pack-cache\n      - run: make console-wasm\n  d:\n    steps:\n      - run: make generate\n  e:\n    steps:\n      - uses: ./.github/actions/openapi-generator-cache\n      - run: ./scripts/generate-console.sh\n  f:\n    steps:\n      - run: make generate-app-manifest\n  g:\n    steps:\n      - uses: taiki-e/install-action@v2\n        with:\n          tool: cargo-xwin\n  h:\n    steps:\n      - uses: taiki-e/install-action@v2\n        with:\n          tool: cargo-xwin\n      - uses: ./.github/actions/xwin-cache\n`;
   assert.deepEqual(units('w.yml', wf).flatMap(violations), [
     'w.yml job a: runs wasm-pack without ./.github/actions/wasm-pack-cache (uncached binaryen/wasm-bindgen download)',
-    'w.yml job b: sets DUCKDB_DOWNLOAD_LIB without ./.github/actions/libduckdb (uncached libduckdb download)',
     'w.yml job d: runs openapi-generator codegen without ./.github/actions/openapi-generator-cache (uncached Maven Central download)',
     'w.yml job g: installs cargo-xwin without ./.github/actions/xwin-cache (uncached CRT/SDK download)',
   ]);
@@ -90,24 +83,6 @@ test('the guard catches the defect class', () => {
 test('the engine-wasm-pkg composite installs wasm-pack through the cache', () => {
   const t = readFileSync(join(root, '.github', 'actions', 'engine-wasm-pkg', 'action.yml'), 'utf8');
   assert.match(code(t), /uses:\s*\.\/\.github\/actions\/wasm-pack-cache/);
-});
-
-test('libduckdb version derives from processos/Cargo.lock', () => {
-  assert.equal(duckdbVersion('1.10504.0'), '1.5.4');
-  assert.equal(duckdbVersion('1.10500.2'), '1.5.0');
-  assert.equal(duckdbVersion('1.20103.0'), '2.1.3');
-  const lock = readFileSync(join(root, 'processos', 'Cargo.lock'), 'utf8');
-  assert.match(duckdbVersion(lockedCrateVersion(lock)), /^\d+\.\d+\.\d+$/);
-});
-
-test('the locked libduckdb release has a pinned sha256 that the action verifies', () => {
-  const lock = readFileSync(join(root, 'processos', 'Cargo.lock'), 'utf8');
-  assert.match(libduckdbSha256(duckdbVersion(lockedCrateVersion(lock))), /^[0-9a-f]{64}$/);
-  assert.throws(() => libduckdbSha256('0.0.0'), /no pinned sha256/);
-  const t = readFileSync(join(root, '.github', 'actions', 'libduckdb', 'action.yml'), 'utf8');
-  assert.match(t, /sha256sum -c/);
-  // Pre-verification cache entries must not be restorable: the digest keys the cache.
-  assert.match(t, /key: [^\n]*libduckdb-[^\n]*steps\.ver\.outputs\.sha256/);
 });
 
 // A job with system binaryen (wasm-opt on PATH) makes wasm-pack skip the
@@ -171,17 +146,4 @@ test('overriding the generator version without a SHA-256 is rejected (#1684)', a
   const r = spawnSync('bash', ['-c', 'source "$1"', '_', lib], { encoding: 'utf8', env });
   assert.notEqual(r.status, 0);
   assert.match(r.stderr, /set OPENAPI_GENERATOR_SHA256/);
-});
-
-test('libduckdb release asset matches the DuckDB major (2.x dropped the .zip)', () => {
-  assert.deepEqual(libduckdbAsset('1.5.4'), { asset: 'libduckdb-linux-amd64.zip', format: 'zip' });
-  assert.deepEqual(libduckdbAsset('2.0.1'), { asset: 'duckdb-shared-libs-linux-amd64.tar.gz', format: 'tar.gz' });
-  assert.deepEqual(libduckdbAsset('2.1.3'), { asset: 'duckdb-shared-libs-linux-amd64.tar.gz', format: 'tar.gz' });
-  assert.throws(() => libduckdbAsset('x.y.z'));
-  // The composite action must take the archive name and format from the
-  // derivation, never hard-code one (#2361: a hard-coded .zip 404'd on 2.x).
-  const action = code(readFileSync(join(root, '.github', 'actions', 'libduckdb', 'action.yml'), 'utf8'));
-  assert.match(action, /steps\.ver\.outputs\.asset/);
-  assert.match(action, /steps\.ver\.outputs\.format/);
-  assert.doesNotMatch(action, /libduckdb-linux-amd64\.zip|duckdb-shared-libs-linux-amd64\.tar\.gz/);
 });

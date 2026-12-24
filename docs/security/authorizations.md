@@ -159,7 +159,8 @@ the resource it targets:
 | migrate, set variables, resolve incident, every job command | `PROCESS_DEFINITION` `UPDATE_PROCESS_INSTANCE` on the instance's BPMN process id |
 | suspend/resume process definition | `PROCESS_DEFINITION` `SUSPEND_PROCESS_DEFINITION` |
 | evaluate decision | `DECISION_DEFINITION` `CREATE_DECISION_INSTANCE` on the decision id |
-| publish / correlate message | `MESSAGE` `CREATE` (`*`) |
+| publish message | `MESSAGE` `CREATE` (`*`) |
+| correlate message (`POST /messages/correlation`) | per partition, on what the message matches there: `PROCESS_DEFINITION` `UPDATE_PROCESS_INSTANCE` on each matched subscription's process, else `CREATE_PROCESS_INSTANCE` on each message-start process (a subscription whose instance lives on another partition needs the grant on `*`); nothing matched needs no grant. `MESSAGE` `CREATE` does not authorize a correlation (#3454). While a peer predates this check, a correlation answers `503` whatever the policy (a policy read could race an enforcement change) |
 | cluster variable create / update / delete | `CLUSTER_VARIABLE` `CREATE` / `UPDATE` / `DELETE` on the name |
 | user task complete | `PROCESS_DEFINITION` `COMPLETE_USER_TASK` or `USER_TASK` `COMPLETE` (by key or property), or the update alternatives |
 | user task claim (assign to self) | `CLAIM_USER_TASK` / `USER_TASK` `CLAIM`, or the update alternatives |
@@ -183,9 +184,105 @@ engine work outside any request scope. A refusal is
 the server's `engine_forbidden` layer answers it with HTTP 403 on every
 endpoint, whatever response variants the generated handler declares.
 
-The gateway's simplified authorizer stays in force: reducing it to the checks
-that are not commands (console, cluster peer, Falcon session upgrade) is gated
-on search filtering, https://github.com/nanobpm/nano-bpm/issues/2704.
+### The gateway check once enforcement is effective (#3519)
+
+**Once engine enforcement is effective, the commands the engine authorizes
+use the engine grants, and the file grants (`[security.authorizations]`) no
+longer apply to them.** Until then the gateway checks every command against
+the file grants exactly as before; nothing changes while enforcement is off,
+and file grants are not copied into the engine.
+
+The gateway leaves a command to the engine only when all of these hold (one
+decision, `engine_enforcement::engine_decides_command`, used by REST and by
+each Falcon frame alike):
+
+- enforcement is *effective*, not merely requested: this node has read the
+  policy in force from its own applied replica of **every** partition of the
+  cluster (a command may be forwarded to any of them). A partition this node
+  does not host, or cannot read, is unknown, so a node that hosts only some
+  partitions keeps the gateway check. Every cluster peer must also advertise
+  caller retention (`authz-caller-retention-v1`): an older leader may strip a
+  forwarded command's caller, which would leave it unchecked, so a
+  mixed-version cluster keeps the gateway check, and once the flag latches
+  this node refuses links to a peer without it. The flag only latches on, as
+  the policy only rolls forward, so there is no moment, during a rolling
+  upgrade or while enforcement is being switched on, when neither layer checks;
+- the caller has engine caller claims (a cluster peer, the metrics-exempt or
+  an exempt caller has none, and a command without claims is not checked by
+  the engine);
+- the request is a command the engine checks with the caller
+  (`server/src/security_mapping.rs`, `ENGINE_CHECKED_REST` and
+  `falcon_engine_checked`): process instance create / cancel / delete /
+  migrate / modify / suspend / resume (by key), element-instance variables,
+  incident resolution, message publish and correlate, decision evaluation,
+  conditional evaluation.
+
+Deploy, resource deletion, job complete / fail / throw error / update, user
+task complete / assign / unassign / update and decision instance deletion are
+checked by the engine too, but keep the gateway check: their adapters do not
+yet carry the engine's refusal through as a 403, so delegating them would turn
+a denial into a 400 or 500.
+
+These keep the gateway check even when enforcement is effective, because the
+engine does not authorize them with the caller: job activation (and Falcon job
+subscriptions and credits), signal broadcast, the filter-based batch
+operations (`/process-instances/cancellation`, `/migration`, `/modification`,
+`/suspension`, `/resumption`, `/deletion`, `/incident-resolution`, and
+`/process-definitions/suspension` / `/resumption`), per-instance incident
+resolution (`/process-instances/{key}/incident-resolution`), business-id
+assignment, ad-hoc activation, agents, documents, batch-operation control,
+cluster variables and identity administration. The console, cluster-peer,
+Falcon session-upgrade and every read and search check are never skipped.
+
+### Read filtering of searches and gets (#2704)
+
+With the enforcement policy on, the top-level searches and gets of each
+family below return only what the caller may read, as Camunda's search client applies its authorized-ids filter.
+The decision is the engine's (`engine-core/src/identity/read_scope.rs`), over
+the same replicated identity state and policy as the command check; the server
+maps each read family to its permission once (`server/src/read_authz.rs`).
+The instance-keyed reads take the same scope and `403` as the instance get:
+sequence flows, element and wait-state statistics, the call hierarchy (which
+stops at the first ancestor the caller cannot read), element-instance incident
+searches, and a definition's element statistics (`READ_PROCESS_INSTANCE` on
+its process). A user task's form takes the user-task scope of the task get.
+Each taken sequence flow is authorized by the process it was taken under,
+as Camunda filters on the flow row's own process id, rather than by the
+instance's current process: after a migration from `A` to `B`, a reader of
+`B` only does not see the flows taken under `A`, a reader of `A` only still
+does, and flows taken after the migration are visible to a reader of `B`.
+A migration changes no flow's stamp. This differs from Camunda, which
+re-stamps the flows still waiting at a parallel or inclusive gateway with the
+target process (https://github.com/nanobpm/nano-bpm/issues/4207). A flow
+whose origin is unknown (taken before read-model schema 52, or replayed from
+a journal tail that cannot name its process) is shown only to a caller who
+may read every process.
+Not yet filtered: the aggregate job and process statistics, wait-state,
+agent-instance, message-subscription, audit-log and batch-operation searches,
+and form reads by key or start form
+(https://github.com/nanobpm/nano-bpm/issues/4136). A restricted
+process-instance search still loads every instance before filtering
+(https://github.com/nanobpm/nano-bpm/issues/4121).
+
+| Read family | Permission needed |
+|---|---|
+| Process instances, variables, incidents, jobs, element instances | `PROCESS_DEFINITION` `READ_PROCESS_INSTANCE` on the BPMN process id |
+| Process definitions (and their XML) | `PROCESS_DEFINITION` `READ_PROCESS_DEFINITION` |
+| User tasks | `PROCESS_DEFINITION` `READ_USER_TASK`, or `USER_TASK` `READ` on the task key or by property (`assignee`, `candidateUsers`, `candidateGroups`) |
+| Decision definitions (and their XML) | `DECISION_DEFINITION` `READ_DECISION_DEFINITION` on the decision id |
+| Decision instances | `DECISION_DEFINITION` `READ_DECISION_INSTANCE` on the decision id |
+
+- **Searches** restrict rows inside the query, before sorting and paging, so
+  `totalItems` and pages count only visible rows. Jobs push the restriction
+  into SQL as an `IN` predicate on `processDefinitionId`; the other families
+  apply it in the match over the candidate rows (a restricted caller skips
+  the query-layer fast path, which has no restriction predicate). With
+  enforcement off, or a wildcard grant, every read is unchanged and keeps the
+  fast path.
+- **Gets** of a row the caller cannot read answer `403` with Camunda's
+  `Unauthorized to perform operation '<PERMISSION>' on resource '<TYPE>'`
+  detail, as Camunda does (`ResourceAccessDeniedException`). A row forwarded
+  from a peer is checked on the gateway the same way.
 
 ### Replicated enforcement policy (ADR 0071 rule 4, #2827)
 
@@ -204,24 +301,155 @@ own log like other identity records and folds into `IdentityState::enforcement`.
   `EnforcementPolicySet` record after the `Synced` state
   (`IdentityState::sync_records`), never as a field a previous binary would
   silently drop.
-- **Versioned through `CLUSTER_VERSION`.** An entry carrying the policy (the
-  command, or an install of its record, as `Command::carries_enforcement_policy`
-  derives) is stamped `CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY` (7), so a
-  previous release refuses it on log reload (downgrade refused). The command is
-  refused 503 until every peer advertises `authz-enforcement-policy-v2`, and
-  such an entry never replicates to a peer that does not. `-v2` marks a
-  binary that also enforces the policy per command (#2828); v0.21–v0.23
-  advertise only `-v1` (decode, no checks), so enforcement cannot be enabled,
-  nor a policy-bearing log replicated, while one of them is a peer. This
-  binary still advertises `-v1` for older leaders' admission gates.
-- **Fenced in snapshots too.** Once a partition has applied or staged the
-  policy (`State::enforcement_policy_required`, sticky), its snapshots are
-  written at `SNAPSHOT_FORMAT_VERSION` 8 under the `policy_control` streaming
-  key, so a previous release refuses a snapshot whose policy-bearing entries
-  were compacted away instead of dropping the policy. The host re-derives the
-  `authz-enforcement-policy-v2` peer requirement from the same predicate after
-  a snapshot-only restart, so such a snapshot is never sent to an older peer.
+- **Versioned through `CLUSTER_VERSION`, in two steps (#3455, #3597).** The
+  policy command needs every voter to advertise `authz-enforcement-policy-v2`
+  (a binary that enforces the policy per command, #2828: v0.24.1 and later;
+  v0.21-v0.24.0 advertise only `-v1`, so they block it). This binary
+  advertises `-v2`, `-v3` and `authz-enforcement-policy-fence-v1`. Until the
+  downgrade fence, a policy-bearing
+  entry (`Command::carries_enforcement_policy`) keeps the stamp v0.24.1
+  reads, snapshots keep format 8 (`policy_control`, or 9 with identity
+  revisions), and peers need only `-v2`, so an enforcing v0.24.1 cluster rolls
+  node by node.
+- **Downgrade fence.** Once the policy is in force and every voter advertises
+  the fence capability `authz-enforcement-policy-fence-v1` (which implies
+  `-v3`; `-v3` alone covers only the stamp-17 and format-12 formats: a #3455
+  release reads stamp 17 but cannot decode the fence, so fenced commands and
+  state require the fence capability), the
+  leader commits `Command::FenceEnforcementPolicy`
+  (`Event::EnforcementPolicyFenced`, sticky `State::enforcement_policy_fenced`;
+  a single node records it inline). After the fence, policy-bearing entries
+  are stamped `CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY_V2` (17), decided by
+  the leader from the applied fence state rather than peer readiness;
+  snapshots are written at `SNAPSHOT_FORMAT_VERSION` 12
+  (`enforcement_control`), and every peer must advertise the fence
+  capability. Earlier releases refuse stamp 17 and
+  format 12, and their replay fallback refuses the fence record, so the fence
+  holds after compaction. The host re-derives the peer requirement from the
+  engine after a snapshot-only restart, so a fenced snapshot is never sent to
+  an older peer.
   Install chunk sizing charges the policy stamp to the records that carry it.
 
-The per-command checks above read this policy; seeding it from the config
-flags is slice F.
+The per-command checks above read this policy; the setting below is the one
+way an operator turns it on.
+
+### Turning engine enforcement on (`[security.engine-enforcement]`, #4083)
+
+```toml
+[security.engine-enforcement]
+enabled = true
+```
+
+or `NANOBPMN_ENGINE_AUTHORIZATION_ENFORCEMENT=true` (the environment variable
+overrides the key; `true`/`false`, also `1`/`0`, `yes`/`no`, `on`/`off`; any
+other value refuses to start). It is separate from
+`[security.authorizations] enabled`, which controls the gateway check only.
+
+- **Unset (the default): nothing changes**, on fresh or existing data. An
+  upgrade alone never switches enforcement on.
+- **`true`:** at start-up the node that writes partition 0 submits
+  `SetEnforcementPolicy` with authorizations on (other flags already on are
+  kept), retrying every few seconds until it commits. Every node runs the
+  reconcile, so a leader change or a restart hands it over; once the policy is
+  in force it is a no-op. During a mixed-version rolling upgrade the
+  rolling-upgrade gate (#3958) refuses the command with a retryable `503`
+  until every peer supports it (the guarded form also needs every peer to
+  advertise `authz-enforcement-policy-guard-v1`): start-up waits and retries,
+  it does not fail.
+- **It cannot be undone.** The policy only rolls forward. Setting `false` on a
+  cluster that already enforces logs an error saying the policy cannot be
+  switched off, and enforcement stays on.
+- **It refuses to lock everyone out.** It is not enabled while no principal
+  would hold every `AUTHORIZATION` permission on `*` (directly, or through a
+  role it is a member of, a group or a mapping rule, as the built-in `admin`
+  role grants): the node logs an error and re-checks, so enforcement switches
+  on as soon as an administrator exists. A single-user deployment stays
+  possible: make that one user the administrator. The engine itself
+  re-checks this when it applies the guarded command (#4091), on the state it
+  applies it to, so an administrator revoked between the node's check and the
+  command cannot leave enforcement on with nobody to administer it: the
+  command is rejected and the node keeps re-checking.
+- Tenant checks are not switched on: command checks supply no target tenant
+  yet.
+
+#### The window before enforcement takes effect (#4092)
+
+Setting `enabled = true` asks for enforcement; it does not put it in force.
+Until the policy has committed on partition 0 **and** reached a partition,
+that partition does not check commands, which is how it behaves with the
+setting off. Every client write accepted in that window runs unchecked. The
+window can be long: it lasts while no administrator exists (the reconcile
+refuses and re-checks), and during a rolling upgrade while an older peer
+does not support the policy.
+
+**Confirming enforcement is in force.** Each node's `/metrics` reports:
+
+| Gauge | Meaning |
+|---|---|
+| `nanobpm_engine_enforcement_requested` | The setting on this node: `-1` unset, `0` false, `1` true. |
+| `nanobpm_engine_enforcement_effective` | `1` once the policy is in force on every partition this node hosts. |
+| `nanobpm_engine_enforcement_strict` | `1` when strict mode is on. |
+
+Enforcement is in force cluster-wide when every node reports
+`nanobpm_engine_enforcement_effective 1`. Requested `1` with effective `0` is
+the window above; the node log says why (`refusing to enable engine
+authorization enforcement: no principal would hold every AUTHORIZATION
+permission`, or `not reconciled yet; retrying` while a peer is upgraded).
+A node that hosts no partition never reports effective.
+
+**Strict mode (optional, off by default).** To refuse writes rather than run
+them unchecked:
+
+```toml
+[security.engine-enforcement]
+enabled = true
+strict = true
+```
+
+or `NANOBPMN_ENGINE_AUTHORIZATION_ENFORCEMENT_STRICT=true` (needs
+`enabled = true`; otherwise the node refuses to start). While the policy is
+not in force on every partition the node hosts, the node refuses ordinary
+client writes, REST and Falcon, with a retryable `503` (`Retry-After`). These
+still pass, so enforcement can always be switched on:
+
+- identity set-up: users and authentication, roles and mapping rules,
+  groups, tenants and authorizations (create the administrator this way);
+- reads, including `POST …/search` queries;
+- operator actions on the node (`/v2/clock`, backups, …) and the console;
+- intra-cluster traffic (`/cluster`, the cluster Falcon channel) and
+  engine-generated work.
+
+Once the node observes the policy in force it admits writes for good: the
+policy only rolls forward.
+
+**Before enabling it:**
+
+1. Make sure identity is initialized with at least one administrator
+   (`[security.initialization] enabled = true` with `admins = [...]`, or a
+   member added to the `admin` role through the `/v2` API).
+2. Grant every other principal (users, clients, groups, mapping rules) the
+   permissions its commands need (table above): once enabled, a client
+   command without a matching grant is refused `403`.
+3. Check that every node runs a release that supports the policy.
+4. Set the key (or variable) on every node and restart them. The policy is
+   cluster state, so after it commits the setting on other nodes no longer
+   matters; keep it set so a restart reports any mismatch.
+
+## Upgrading an enforcing cluster from v0.29.0 (#3519)
+
+On a multi-node cluster that already enforces engine grants, a member still
+running v0.29.0 that leads a partition can skip the engine check for a
+command while another member is restarting or not yet linked: that release
+drops the caller from the replicated batch in that state, so its engine has
+no caller to check. The gateway check on the member that received the
+request still applies. This behaviour is in the released v0.29.0 binary and
+cannot be changed from a newer one. Partitions led by a member on the new
+version keep the caller and check it.
+
+The exposure ends once every node runs the new version. Until then:
+
+- finish the rolling upgrade promptly, one member after another, without
+  leaving members on v0.29.0 longer than needed;
+- keep the gateway file grants (`[security.authorizations]`) no wider than the
+  engine grants until the roll is done, so the gateway check refuses what the
+  engine would refuse.

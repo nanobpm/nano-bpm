@@ -50,7 +50,6 @@ Where each piece lives:
 | `console/` | The built-in web console SPA — the **RAD IDE** (Projects: BPMN, DMN, forms, and Page Composer authoring), Extensions, Explorer, **Traces** (per-instance execution timelines), Workers, guided journeys, and Topology/Metrics. See the console tour in [`README.md`](../README.md#web-console) and [`USERGUIDE.md`](../USERGUIDE.md#tour-the-web-console). |
 | `engine-wasm/` + `clients/nano-bernd/` | The engine compiled to WASM and wrapped as an **embeddable library** with two hosts: `@nanobpm/nano-bernd` (npm) and `io.github.jwulf:nano-bernd` (JVM / Maven Central). `@nanobpm/engine-wasm` (the wasm-pack build) is published to npm and consumed by the **Bojtos** framework (repo `nanobpm/bojtos`). |
 | `clients/` | Client transports (e.g. the `node-stream` command-stream client). |
-| `processos/` | ProcessOS — a companion binary built from the same engine; it ships in the same `v*` release train as the gateway (see below). |
 | `spec/`, `spec-app/`, `spec-console/` | JSON Schemas / OpenAPI specs, published to `nanobpm.io`. |
 
 > **Note.** The code-first workflow SDK (`@nanobpm/workflow`) originated here under
@@ -63,8 +62,7 @@ Where each piece lives:
 engine trains are cut from the same `main` commit:
 
 1. **Gateway binary** (`v*`) → published to the **`c8ctl-plugin-nano` repo
-   releases** + an S3 mirror. This is the binary the CLI plugin ships (repo 4).
-   ProcessOS ships alongside it.
+   releases**. This is the binary the CLI plugin ships (repo 4).
 2. **`@nanobpm/nano-bernd`** (embedded engine, npm).
 3. **`io.github.jwulf:nano-bernd`** (embedded engine, JVM / Maven Central).
 
@@ -187,7 +185,7 @@ none is a dependency of Nano BPM.
 Publish/consume flows connecting them:
 
 - **Binary distribution.** Nano BPM CI builds the gateway binary → publishes it
-  to `c8ctl-plugin-nano` releases (+ S3) → the plugin packages it per platform on
+  to `c8ctl-plugin-nano` releases → the plugin packages it per platform on
   npm → end users get it via `c8ctl nano`.
 - **Extensions.** Nano IDE publishes packs → npm → Nano BPM's console discovers
   and installs them at runtime by the `nano-ide-ext` keyword.

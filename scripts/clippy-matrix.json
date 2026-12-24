@@ -95,6 +95,17 @@
       "why": "default `native` backend (the server's). Clippy never lints path deps, so read-model needs its own runs."
     },
     {
+      "id": "read-model-native-test-clock",
+      "job": "engine-wasm-ffi-dist",
+      "dir": "read-model",
+      "target": "host",
+      "scope": "all-targets",
+      "features": [
+        "test-clock"
+      ],
+      "why": "all(feature = \"test-clock\", not(target_arch = \"wasm32\")) — the opt-in per-thread projection clock override engine-wasm's search parity tests pin (#3708)."
+    },
+    {
       "id": "read-model-wasm",
       "job": "engine-wasm-ffi-dist",
       "dir": "read-model",
@@ -106,33 +117,6 @@
       ],
       "wasmCc": true,
       "why": "all(feature = \"wasm\", not(feature = \"native\")) + wasm32-only paths. --lib: the #[cfg(test)] suites call native-only methods."
-    },
-    {
-      "id": "processos",
-      "job": "processos",
-      "dir": "processos",
-      "target": "host",
-      "scope": "all-targets",
-      "noDefaultFeatures": true,
-      "features": [],
-      "env": {
-        "DUCKDB_DOWNLOAD_LIB": "1"
-      },
-      "why": "links a prebuilt DuckDB; `duckdb-bundled` only forwards to duckdb/bundled (no cfg in processos source — see exemptFeatures)."
-    },
-    {
-      "id": "processos-windows",
-      "job": "processos",
-      "dir": "processos",
-      "target": "x86_64-pc-windows-msvc",
-      "xwin": true,
-      "scope": "all-targets",
-      "noDefaultFeatures": true,
-      "features": [],
-      "env": {
-        "DUCKDB_DOWNLOAD_LIB": "1"
-      },
-      "why": "the Windows-only not(unix) code (#1372): the Windows binaries ship (publish-processos-binaries.yml), so that code is linted, not frozen. Cross-checked from Linux via cargo-xwin (check only, no link)."
     },
     {
       "id": "server-all-features",
@@ -218,11 +202,7 @@
     "load-testing/rust-worker": "load-test harness, not shipped; not in any production build.",
     "third_party/openraft-0.9.24": "vendored upstream source (patched dependency), not our code."
   },
-  "exemptFeatures": {
-    "processos": {
-      "duckdb-bundled": "dependency forwarding only (duckdb/bundled); no #[cfg(feature)] in processos source, so it compiles no distinct processos code."
-    }
-  },
+  "exemptFeatures": {},
   "unlintedCfg": [
     {
       "file": "read-model/src/backend/mod.rs",
@@ -246,6 +226,27 @@
       "trackedIn": null
     },
     {
+      "file": "engine-core/src/engine/signal_output_chunk.rs",
+      "pred": "kani",
+      "count": 1,
+      "reason": "gates the staged signal-output chunk kernel Kani harnesses (signal_output_chunk/kani_proofs.rs), which reference the `kani` crate that only `cargo kani` injects; plain cargo clippy cannot compile them. They are compiled and checked by the non-gating nightly `.github/workflows/kani-nightly.yml` (formal/kani/check.sh).",
+      "trackedIn": 3276
+    },
+    {
+      "file": "engine-core/src/engine/exporting_phase.rs",
+      "pred": "kani",
+      "count": 1,
+      "reason": "gates the exporting-phase transition kernel Kani harnesses, which reference the `kani` crate that only `cargo kani` injects; plain cargo clippy cannot compile them. They are compiled and checked by the non-gating nightly `.github/workflows/kani-nightly.yml` (formal/kani/check.sh).",
+      "trackedIn": 3276
+    },
+    {
+      "file": "engine-core/src/engine/exporting_record.rs",
+      "pred": "kani",
+      "count": 1,
+      "reason": "gates the exporter phase-record kernel Kani harnesses (exporting_record/kani_proofs.rs), which reference the `kani` crate that only `cargo kani` injects; plain cargo clippy cannot compile them. They are compiled and checked by the non-gating nightly `.github/workflows/kani-nightly.yml` (formal/kani/check.sh).",
+      "trackedIn": 3971
+    },
+    {
       "file": "engine-core/src/engine/adhoc_tool_boundary.rs",
       "pred": "kani",
       "count": 1,
@@ -265,6 +266,13 @@
       "count": 1,
       "reason": "gates the cluster-channel planner Kani harnesses, which reference the `kani` crate that only `cargo kani` injects; plain cargo clippy cannot compile them. They are compiled and checked by the non-gating nightly `.github/workflows/kani-nightly.yml` (formal/kani/check.sh).",
       "trackedIn": 2674
+    },
+    {
+      "file": "server/crates/nano-server-storage/src/offheap_validation.rs",
+      "pred": "kani",
+      "count": 1,
+      "reason": "gates the off-heap validation-cache kernel Kani harnesses, which reference the `kani` crate that only `cargo kani` injects; plain cargo clippy cannot compile them. They are compiled and checked by the non-gating nightly `.github/workflows/kani-nightly.yml` (formal/kani/check.sh).",
+      "trackedIn": 2575
     },
     {
       "file": "server/crates/nano-server-net/src/cluster_tls_kernel.rs",
@@ -309,6 +317,13 @@
       "trackedIn": 2711
     },
     {
+      "file": "engine-core/src/engine/boundary_canceling_gate.rs",
+      "pred": "kani",
+      "count": 1,
+      "reason": "gates the boundary-canceling gate decision Kani harnesses, which reference the `kani` crate that only `cargo kani` injects; plain cargo clippy cannot compile them. They are compiled and checked by the non-gating nightly `.github/workflows/kani-nightly.yml` (formal/kani/check.sh).",
+      "trackedIn": 3464
+    },
+    {
       "file": "engine-core/src/engine/fanout_budget.rs",
       "pred": "kani",
       "count": 1,
@@ -349,6 +364,13 @@
       "count": 1,
       "reason": "gates the publication retry/delivery decision Kani harnesses, which reference the `kani` crate that only `cargo kani` injects; plain cargo clippy cannot compile them. They are compiled and checked by the non-gating nightly `.github/workflows/kani-nightly.yml` (formal/kani/check.sh).",
       "trackedIn": 1960
+    },
+    {
+      "file": "engine-core/src/engine/distribution_guard.rs",
+      "pred": "kani",
+      "count": 1,
+      "reason": "gates the config-distribution guard Kani harnesses, which reference the `kani` crate that only `cargo kani` injects; plain cargo clippy cannot compile them. They are compiled and checked by the non-gating nightly `.github/workflows/kani-nightly.yml` (formal/kani/check.sh).",
+      "trackedIn": 3606
     },
     {
       "file": "engine-core/src/engine/ack_outcome.rs",
@@ -405,6 +427,13 @@
       "count": 1,
       "reason": "gates the start-dispatch decision Kani harnesses, which reference the `kani` crate that only `cargo kani` injects; plain cargo clippy cannot compile them. They are compiled and checked by the non-gating nightly `.github/workflows/kani-nightly.yml` (formal/kani/check.sh).",
       "trackedIn": 1960
+    },
+    {
+      "file": "engine-core/src/state/announce_count.rs",
+      "pred": "kani",
+      "count": 1,
+      "reason": "gates the announced-scope-teardown count kernel Kani harness (next_count_is_total_and_inverse), which references the `kani` crate that only `cargo kani` injects; plain cargo clippy cannot compile it. It is compiled and checked by the non-gating nightly `.github/workflows/kani-nightly.yml` (formal/kani/check.sh).",
+      "trackedIn": 3699
     },
     {
       "file": "engine-core/src/state/start_dispatch_dedup.rs",

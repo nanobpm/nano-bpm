@@ -46,6 +46,8 @@
 set -euo pipefail
 # Command substitutions ($(cmd_build_old ...)) run with errexit OFF unless this
 # is set: without it a failed build could fall through and cache a stale binary.
+# shellcheck source=scripts/lib-require-bash.sh
+. "$(dirname "${BASH_SOURCE[0]}")/lib-require-bash.sh"
 shopt -s inherit_errexit
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -254,8 +256,16 @@ cmd_run() {
   fi
   echo "old release for '$FEATURE': $tag" >&2
   local old; old=$(cmd_build_old "$out" "$tag")
+  # The oversized scope teardown journals over half a gigabyte, too slow in a
+  # debug build: that scenario alone runs an optimized HEAD binary.
+  local opt=''
+  if [ "$FEATURE" = scope-teardown-stages-v1 ]; then
+    (cd "$ROOT/server" && cargo build --profile deploy-fast --bin "$BIN_NAME") >&2
+    opt=$(cd "$ROOT/server" && cargo_target_dir Cargo.toml cargo)
+    opt="$opt/deploy-fast/$BIN_NAME"
+  fi
   (cd "$ROOT/server" && NANO_UPGRADE_OLD_BIN="$old" NANO_UPGRADE_OLD_TAG="$tag" \
-    NANO_UPGRADE_FEATURE="$FEATURE" \
+    NANO_UPGRADE_NEW_OPT_BIN="$opt" NANO_UPGRADE_FEATURE="$FEATURE" \
     cargo test --test upgrade_e2e -- --include-ignored --test-threads=1 --nocapture)
 }
 
