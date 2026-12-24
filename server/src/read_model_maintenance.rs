@@ -62,17 +62,33 @@ fn spawn_cold_job_archiver(store: std::sync::Weak<ReadModel>) {
     let spawned = std::thread::Builder::new()
         .name("nanobpmn-cold-jobs".into())
         .spawn(move || {
+            let mut drain = BacklogDrain::default();
             loop {
                 std::thread::sleep(interval);
                 let Some(store) = store.upgrade() else { break };
                 let now_ms = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-                let moved = store.archive_cold_jobs(
+                let pass = store.archive_cold_jobs_paced(
                     now_ms.saturating_sub(retention_ms),
                     nanobpmn_read_model::COLD_JOB_BATCH,
                     COLD_JOB_MAX_BATCHES,
+                    std::thread::sleep,
                 );
+                let moved = pass.moved;
+                match drain.observe(pass.moved, pass.backlog) {
+                    Some(BacklogEvent::Started) => tracing::info!(
+                        moved,
+                        "cold-job archiver: moving a backlog of ended jobs to jobs_cold (#4322); \
+                         reads may be slower until it ends \
+                         (NANOBPMN_COLD_JOB_INTERVAL_SECS=0 pauses it)"
+                    ),
+                    Some(BacklogEvent::Ended { total }) => tracing::info!(
+                        moved = total,
+                        "cold-job archiver: backlog move finished (#4322)"
+                    ),
+                    None => {}
+                }
                 if moved > 0 {
                     tracing::debug!(moved, "cold-job archiver moved ended jobs (#3979)");
                 }
@@ -80,6 +96,42 @@ fn spawn_cold_job_archiver(store: std::sync::Weak<ReadModel>) {
         });
     if let Err(e) = spawned {
         tracing::warn!("cold-job archiver not started: {e}");
+    }
+}
+
+/// A backlog-move boundary the archiver logs (#4322).
+#[derive(Debug, PartialEq, Eq)]
+enum BacklogEvent {
+    Started,
+    Ended { total: usize },
+}
+
+/// Tracks a multi-pass cold-job backlog move (#4322): it starts at the first
+/// pass that hit the batch cap and ends at the first pass that did not.
+#[derive(Debug, Default)]
+struct BacklogDrain {
+    total: Option<usize>,
+}
+
+impl BacklogDrain {
+    fn observe(&mut self, moved: usize, backlog: bool) -> Option<BacklogEvent> {
+        match (self.total, backlog) {
+            (None, true) => {
+                self.total = Some(moved);
+                Some(BacklogEvent::Started)
+            }
+            (Some(t), true) => {
+                self.total = Some(t.saturating_add(moved));
+                None
+            }
+            (Some(t), false) => {
+                self.total = None;
+                Some(BacklogEvent::Ended {
+                    total: t.saturating_add(moved),
+                })
+            }
+            (None, false) => None,
+        }
     }
 }
 
@@ -145,7 +197,22 @@ fn spawn_correlation_orphan_gc(store: std::sync::Weak<ReadModel>) {
 
 #[cfg(test)]
 mod tests {
-    use super::interval_from;
+    use super::{BacklogDrain, BacklogEvent, interval_from};
+
+    /// #4322: one line when a backlog move starts and one, with the row
+    /// count, when it ends; ordinary passes log nothing.
+    #[test]
+    fn backlog_drain_logs_start_and_end_once() {
+        let mut d = BacklogDrain::default();
+        assert_eq!(d.observe(5, false), None);
+        assert_eq!(d.observe(100, true), Some(BacklogEvent::Started));
+        assert_eq!(d.observe(100, true), None);
+        assert_eq!(
+            d.observe(7, false),
+            Some(BacklogEvent::Ended { total: 207 })
+        );
+        assert_eq!(d.observe(3, false), None);
+    }
 
     #[test]
     fn interval_defaults_parses_and_disables() {
