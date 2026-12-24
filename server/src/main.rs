@@ -25362,11 +25362,8 @@ impl ServerImpl {
 
             // #3703: resume a committed manual observer promotion's lineage.
             let promoted = server.recover_promoted_lineage_at_boot(&topology);
-            // #3704: partitions this node stepped down from to a promoted
-            // observer's lineage before the restart. Each is hosted as a
-            // receiver of that lineage, never on its old voting log, and is
-            // never formed here, so returning voters cannot re-form the old
-            // quorum beside the promoted observer.
+            // #3704: adopted lineages boot as receivers, never re-form the old
+            // quorum (see `recover_adopted_lineages_at_boot`).
             let adopted = server.recover_adopted_lineages_at_boot(&topology);
 
             // Host a member for every partition this node replicates. For a
@@ -25711,8 +25708,7 @@ impl ServerImpl {
                 // Phase E: a reachable peer leads this owned partition — defer to a
                 // leadership hand-off (recovery tick) instead of forming a competing
                 // group. Leave the member an uninitialized receiver.
-                // #3704: likewise a partition this node stepped down from: it
-                // follows the adopted lineage and never forms the old group.
+                // #3704: likewise an adopted lineage never forms the old group.
                 if adopted.contains_key(&p) {
                     continue;
                 }
@@ -29158,31 +29154,8 @@ impl ServerImpl {
         {
             Ok(part) => {
                 let part = Arc::new(part);
-                // #3704 review: an unpinned rebuild completes a pending
-                // adoption only once it is recorded (a pinned one persisted
-                // it above).
-                let observed = if expected.is_some() {
-                    adoption_token
-                } else {
-                    self.adoption_token_if_persisted(p, adoption_token)
-                };
-                // #3704 review: pin the adopted lineage BEFORE publishing the
-                // empty receiver, so the old lineage can never populate it.
-                if let Some((epoch, _)) = expected {
-                    self.receiver_adopted
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(p, (epoch, leader_node));
-                } else {
-                    self.pin_adoption_before_publish(p, observed, false);
-                }
-                self.install_raft_group(p, part.clone(), observed);
-                self.bind_unseeded_generation(p, &part);
-                if expected.is_some() {
-                    // #3704: the old member is retired, so its voting log
-                    // can go; boot finishes a discard that fails here.
-                    self.discard_adopted_voting_log(p);
-                }
+                // #3704 review: pin, then publish (see the helper).
+                self.publish_rebuilt_receiver(p, &part, leader_node, expected, adoption_token);
                 #[cfg(test)]
                 self.rebuild_depth_probe
                     .receiver_rebuilds
@@ -29322,39 +29295,9 @@ impl ServerImpl {
             .and_then(|old| old.raft.metrics().borrow().current_leader)
             .map(|l| l != me)
             .unwrap_or(false);
-        // #3704 review: a node that adopted another lineage is a receiver of
-        // it in every mode, never a voter resuming the old membership.
-        // #4280 review: a retirement that fails leaves `p` down untouched.
-        if !self.reconcile_adoption_pin_before_recovery(p).await {
+        let Some((adopted_receiver, disposable)) = self.adopted_recovery_gate(p, me).await else {
             return false;
-        }
-        let adopted_receiver = self.is_adopted_receiver(p);
-        let disposable = follower_is_disposable_learner(
-            self.replication_mode == ReplicationMode::LeaderDurable,
-            topology.is_local_observer(),
-        );
-        let (voter, volatile) = match self.raft.get(p) {
-            Some(old) => (
-                crate::promoted_lineage_server::holds_voting_role(&old, me).await,
-                !old.has_durable_log(),
-            ),
-            None => (false, false),
         };
-        if crate::adopted_lineage_guard::volatile_voter_refuses_recovery(
-            adopted_receiver,
-            disposable,
-            volatile,
-            voter,
-        ) {
-            tracing::error!(
-                partition = p,
-                "raft partition core is SHUTDOWN on this node's voting role, whose lineage is \
-                 on a volatile log: rebuilding it as an empty receiver would drop the group's \
-                 voter and resuming the durable member directory would resume an empty or \
-                 older lineage — NOT auto-recovering (restart the node) (#4280)"
-            );
-            return false;
-        }
         // In `quorum` mode (the default) a followed partition is a VOTER: its
         // durable log + persisted vote back the write quorum, so recovering it
         // onto an empty volatile log would discard committed state and could let
@@ -29457,18 +29400,8 @@ impl ServerImpl {
                     recovery_install_adoption_token(rebuilt_fresh, adoption_token),
                 );
                 let part = Arc::new(part);
-                // #3704 review: pin before publishing the receiver.
-                self.pin_adoption_before_publish(p, observed, rebuilt_fresh && adopted_receiver);
-                // #4280 review: a reserved hand-off may complete on this
-                // replacement; hold proposals until the durable retirement.
-                if rebuilt_fresh && adopted_receiver && self.replacement_must_hold_proposals(p) {
-                    part.hold_proposals();
-                }
-                self.install_raft_group(p, part.clone(), observed);
-                self.bind_unseeded_generation(p, &part);
-                if rebuilt_fresh && adopted_receiver {
-                    self.discard_adopted_voting_log(p);
-                }
+                // #3704 / #4280 review: pin, hold, then publish (see the helper).
+                self.publish_recovered_group(p, &part, observed, rebuilt_fresh && adopted_receiver);
                 tracing::info!(
                     "raft: node {me} auto-recovered shutdown partition {p} ({})",
                     if divergence.is_some() {

@@ -1232,3 +1232,104 @@ pub(crate) fn sole_voter_core_unchanged(
 ) -> bool {
     installed.is_some_and(|cur| Arc::ptr_eq(cur, observed)) && is_live_sole_voter(observed, me)
 }
+
+impl ServerImpl {
+    /// Recovery gate for an adopted lineage (#3704, #4280), kept out of
+    /// `main.rs`: `None` leaves `p` down untouched; otherwise returns
+    /// `(adopted_receiver, disposable)` for the rebuild decision.
+    pub(crate) async fn adopted_recovery_gate(&self, p: u64, me: u64) -> Option<(bool, bool)> {
+        let topology = self.engine.topology().clone();
+        // #3704 review: a node that adopted another lineage is a receiver of
+        // it in every mode, never a voter resuming the old membership.
+        // #4280 review: a retirement that fails leaves `p` down untouched.
+        if !self.reconcile_adoption_pin_before_recovery(p).await {
+            return None;
+        }
+        let adopted_receiver = self.is_adopted_receiver(p);
+        let disposable = crate::follower_is_disposable_learner(
+            self.replication_mode == crate::ReplicationMode::LeaderDurable,
+            topology.is_local_observer(),
+        );
+        let (voter, volatile) = match self.raft.get(p) {
+            Some(old) => (
+                crate::promoted_lineage_server::holds_voting_role(&old, me).await,
+                !old.has_durable_log(),
+            ),
+            None => (false, false),
+        };
+        if crate::adopted_lineage_guard::volatile_voter_refuses_recovery(
+            adopted_receiver,
+            disposable,
+            volatile,
+            voter,
+        ) {
+            tracing::error!(
+                partition = p,
+                "raft partition core is SHUTDOWN on this node's voting role, whose lineage is \
+                 on a volatile log: rebuilding it as an empty receiver would drop the group's \
+                 voter and resuming the durable member directory would resume an empty or \
+                 older lineage — NOT auto-recovering (restart the node) (#4280)"
+            );
+            return None;
+        }
+        Some((adopted_receiver, disposable))
+    }
+}
+
+impl ServerImpl {
+    /// Publishes a receiver rebuilt by `rebuild_as_receiver_locked` (#3704
+    /// review). An unpinned rebuild completes a pending adoption only once it
+    /// is recorded (a pinned one persisted it before). The adopted lineage is
+    /// pinned BEFORE the empty receiver is published, so the old lineage can
+    /// never populate it; a pinned rebuild then discards the retired member's
+    /// voting log (boot finishes a discard that fails here).
+    pub(crate) fn publish_rebuilt_receiver(
+        &self,
+        p: u64,
+        part: &Arc<crate::raft::RaftPartition>,
+        leader_node: u64,
+        expected: Option<(u64, u64)>,
+        adoption_token: u64,
+    ) {
+        let observed = if expected.is_some() {
+            adoption_token
+        } else {
+            self.adoption_token_if_persisted(p, adoption_token)
+        };
+        if let Some((epoch, _)) = expected {
+            self.receiver_adopted
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(p, (epoch, leader_node));
+        } else {
+            self.pin_adoption_before_publish(p, observed, false);
+        }
+        self.install_raft_group(p, part.clone(), observed);
+        self.bind_unseeded_generation(p, part);
+        if expected.is_some() {
+            self.discard_adopted_voting_log(p);
+        }
+    }
+
+    /// Publishes a group rebuilt by shutdown auto-recovery: pins the adoption
+    /// before publishing (#3704 review), holds proposals while a reserved
+    /// hand-off may complete on this replacement (#4280 review), and discards
+    /// the old voting log of an adopted fresh receiver.
+    pub(crate) fn publish_recovered_group(
+        &self,
+        p: u64,
+        part: &Arc<crate::raft::RaftPartition>,
+        observed: u64,
+        adopted_fresh: bool,
+    ) {
+        self.pin_adoption_before_publish(p, observed, adopted_fresh);
+        if adopted_fresh && self.replacement_must_hold_proposals(p) {
+            part.hold_proposals();
+        }
+        self.install_raft_group(p, part.clone(), observed);
+        self.bind_unseeded_generation(p, part);
+        if adopted_fresh {
+            self.discard_adopted_voting_log(p);
+        }
+    }
+}
