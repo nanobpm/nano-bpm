@@ -841,6 +841,21 @@ impl ServerImpl {
         self.release_adoption_pin_locked(p, part).await;
     }
 
+    /// Whether a replacement receiver of `p` must hold proposals (#4280
+    /// review): the record holds a hand-off reservation for `p`, or cannot
+    /// be read (fail closed). Released only by the durable retirement
+    /// ([`Self::release_adoption_pin_locked`]).
+    pub(crate) fn replacement_must_hold_proposals(&self, p: u64) -> bool {
+        let Some(root) = self.observer_promotion_root() else {
+            return false;
+        };
+        match adopted_lineage::read_record(&root) {
+            Ok(None) => false,
+            Ok(Some(r)) => r.of(p).is_some_and(|e| e.handoff_reserved),
+            Err(_) => true,
+        }
+    }
+
     /// Requester side of a completed hand-off (#4280 review): the transfer
     /// established this node's voting role, so retire a reserved adoption
     /// durably and clear its pin NOW (no later inbound RPC is guaranteed).
@@ -915,7 +930,20 @@ impl ServerImpl {
             },
             Some(Err(_)) => RecordState::Unreadable,
         };
-        let voter = holds_voting_role(part, me).await;
+        // #4280 review: a shut-down core whose membership is not provably
+        // committed gives no evidence; a reserved hand-off then stays fenced
+        // and the partition stays down rather than retire on an uncommitted
+        // joint configuration or rebuild a possible voter as a receiver.
+        let Some(voter) = voting_role_evidence(part, me).await else {
+            if record == RecordState::HandoffReserved {
+                tracing::error!(
+                    "partition {p}: the committed membership of the shut-down core is unknown; \
+                     keeping the hand-off fence and refusing to recover (#4280)"
+                );
+                return false;
+            }
+            return true;
+        };
         match pin_release(record, voter) {
             PinRelease::Keep => true,
             PinRelease::Refuse => {
@@ -1046,6 +1074,12 @@ impl ServerImpl {
         .await
         {
             Ok(part) => {
+                // #4280 review: a reserved hand-off may complete on this
+                // replacement; it accepts no proposal until the durable
+                // retirement ([`Self::release_adoption_pin_locked`]).
+                if adopted.handoff_reserved {
+                    part.hold_proposals();
+                }
                 self.install_recovered_receiver(p, Arc::new(part), adopted.epoch, adopted.leader);
                 tracing::warn!(
                     "node {me} hosts partition {p} as a receiver of node {}'s lineage (epoch \
@@ -1115,9 +1149,23 @@ pub(crate) fn promotion_supersedes_pin(
 }
 
 /// Whether `me` holds a voting role in `part`'s committed membership; a
-/// shut-down core answers from its last published membership (#4280
-/// review: the shutdown recovery reconciles the pin before classifying).
+/// shut-down core answers from its last published membership only when
+/// that membership is provably committed, else `false`
+/// ([`voting_role_evidence`]).
 pub(crate) async fn holds_voting_role(part: &crate::raft::RaftPartition, me: u64) -> bool {
+    voting_role_evidence(part, me).await.unwrap_or(false)
+}
+
+/// This node's voting role in `part`'s COMMITTED membership (#4280 review).
+/// A live core answers from its committed membership state. A shut-down
+/// core only publishes its EFFECTIVE membership, which may be an appended
+/// but uncommitted joint configuration: it answers only when that
+/// membership's log index is at or below the last applied index (applied
+/// implies committed), and `None` (unknown) otherwise.
+pub(crate) async fn voting_role_evidence(
+    part: &crate::raft::RaftPartition,
+    me: u64,
+) -> Option<bool> {
     match part
         .raft
         .with_raft_state(move |s| {
@@ -1129,15 +1177,37 @@ pub(crate) async fn holds_voting_role(part: &crate::raft::RaftPartition, me: u64
         })
         .await
     {
-        Ok(v) => v,
-        Err(_) => part
-            .raft
-            .metrics()
-            .borrow()
-            .membership_config
-            .membership()
-            .voter_ids()
-            .any(|v| v == me),
+        Ok(v) => Some(v),
+        Err(_) => {
+            let metrics = part.raft.metrics();
+            let m = metrics.borrow();
+            let committed = membership_provably_committed(
+                m.membership_config.log_id().as_ref().map(|l| l.index),
+                m.last_applied.as_ref().map(|l| l.index),
+            );
+            committed.then(|| {
+                m.membership_config
+                    .membership()
+                    .voter_ids()
+                    .any(|v| v == me)
+            })
+        }
+    }
+}
+
+/// Whether a membership logged at `membership_index` is provably committed
+/// given the `last_applied` index (#4280 review): only an applied entry is
+/// known committed; the never-logged initial membership is empty. Pure.
+pub(crate) fn membership_provably_committed(
+    membership_index: Option<u64>,
+    last_applied: Option<u64>,
+) -> bool {
+    match (membership_index, last_applied) {
+        // The initial membership (never logged) is empty and trivially
+        // committed: it names no voter.
+        (None, _) => true,
+        (Some(m), Some(a)) => m <= a,
+        (Some(_), None) => false,
     }
 }
 

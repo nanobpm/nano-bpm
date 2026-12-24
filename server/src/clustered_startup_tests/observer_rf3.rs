@@ -3493,6 +3493,46 @@ async fn a_failed_retirement_after_the_transfer_never_serves() {
     shutdown_cluster(&nodes, handles).await;
 }
 
+/// #4280 review: a reserved hand-off may complete on a REPLACEMENT receiver
+/// (a pre-transfer core shutdown rebuilds it), so the replacement holds
+/// proposals too until the durable retirement. Red before the fix: the
+/// rebuilt receiver accepted proposals while the record still named this
+/// node a receiver, so an automatic election could admit a write that a
+/// failed retirement would then let boot discard.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reserved_handoff_replacement_receiver_holds_proposals() {
+    let (nodes, _peers, handles) = boot_observer_cluster(ReplicationMode::LeaderDurable).await;
+    let node = &nodes[1];
+    let p = followed_partition(node);
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(node, root.path());
+    let observer = u64::from(OBSERVER);
+    assert!(node.handle_promotion(p, 99, observer).await, "adopted");
+    node.reserve_handoff_epoch(p, 100, Some(observer))
+        .expect("reserved");
+    let receiver = node.raft_registry().get(p).expect("receiver");
+    receiver.raft.shutdown().await.expect("shutdown");
+    assert!(node.recover_shutdown_partition(p).await, "rebuilt");
+    let replacement = node.raft_registry().get(p).expect("replacement");
+    assert!(!Arc::ptr_eq(&replacement, &receiver), "rebuilt");
+    assert!(replacement.proposals_held(), "held until the retirement");
+    shutdown_cluster(&nodes, handles).await;
+}
+
+/// #4280 review: a shut-down core only publishes its effective membership,
+/// which may be an uncommitted joint configuration; it is evidence of a
+/// committed voting role only once applied.
+#[test]
+fn only_an_applied_membership_is_committed_evidence() {
+    use crate::promoted_lineage_server::membership_provably_committed as c;
+    assert!(c(Some(5), Some(5)));
+    assert!(c(Some(4), Some(5)));
+    assert!(!c(Some(6), Some(5)));
+    assert!(!c(Some(1), None));
+    assert!(c(None, Some(5)), "the initial membership is empty");
+    assert!(c(None, None));
+}
+
 /// #4280 review: when the hand-off's last inbound RPC already established
 /// the voting role, no further sender-guard call is guaranteed. A core
 /// shutdown right after the reclaim hand-off must neither rebuild the voter
@@ -3530,6 +3570,21 @@ async fn a_transfer_then_core_shutdown_never_drops_the_voter() {
                 .membership()
                 .voter_ids()
                 .any(|v| v == me)
+                && crate::promoted_lineage_server::membership_provably_committed(
+                    r.raft
+                        .metrics()
+                        .borrow()
+                        .membership_config
+                        .log_id()
+                        .as_ref()
+                        .map(|l| l.index),
+                    r.raft
+                        .metrics()
+                        .borrow()
+                        .last_applied
+                        .as_ref()
+                        .map(|l| l.index),
+                )
         }))
         .await
     );

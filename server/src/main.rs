@@ -29495,6 +29495,11 @@ impl ServerImpl {
                 let part = Arc::new(part);
                 // #3704 review: pin before publishing the receiver.
                 self.pin_adoption_before_publish(p, observed, rebuilt_fresh && adopted_receiver);
+                // #4280 review: a reserved hand-off may complete on this
+                // replacement; hold proposals until the durable retirement.
+                if rebuilt_fresh && adopted_receiver && self.replacement_must_hold_proposals(p) {
+                    part.hold_proposals();
+                }
                 self.install_raft_group(p, part.clone(), observed);
                 self.bind_unseeded_generation(p, &part);
                 if rebuilt_fresh && adopted_receiver {
