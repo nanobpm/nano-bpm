@@ -516,7 +516,10 @@ async fn the_caller_retention_fence_holds_inbound_and_outbound_for_observers_too
             .seed_link_with_features(node, LOCAL_CLUSTER_FEATURES)
             .await;
     }
-    server.peers.seed_link_with_features(OBSERVER, &legacy).await;
+    server
+        .peers
+        .seed_link_with_features(OBSERVER, &legacy)
+        .await;
     // An observer never leads or proposes, so it does not hold the latch back.
     assert!(server.peers.all_peers_support(RETENTION).await);
     assert!(
