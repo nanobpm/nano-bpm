@@ -5937,7 +5937,7 @@ impl ReadStore {
 
     /// Co-located durable terminal-audit archive path for a read-model file:
     /// `read-model.sqlite` -> `read-model.terminal-archive.sqlite` (issue #831).
-    fn terminal_archive_path(base: &Path) -> PathBuf {
+    pub fn terminal_archive_path(base: &Path) -> PathBuf {
         let stem = base
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())

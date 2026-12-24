@@ -47,19 +47,19 @@ use crate::migration_progress::{MigrationProgress, SnapshotOutcome};
 /// The active segment keeps the historical journal name so an existing
 /// single-file data dir is adopted unchanged.
 pub const ACTIVE_NAME: &str = "journal.jsonl";
-const SEG_PREFIX: &str = "journal.seg.";
-const SEG_SUFFIX: &str = ".jsonl";
-const SNAP_PREFIX: &str = "snapshot.";
-const SNAP_SUFFIX: &str = ".bin";
-const HEAD_NAME: &str = "journal.head";
+pub(crate) const SEG_PREFIX: &str = "journal.seg.";
+pub(crate) const SEG_SUFFIX: &str = ".jsonl";
+pub(crate) const SNAP_PREFIX: &str = "snapshot.";
+pub(crate) const SNAP_SUFFIX: &str = ".bin";
+pub(crate) const HEAD_NAME: &str = "journal.head";
 /// Combined per-partition snapshot for the multi-partition shared-WAL path.
-const MULTI_SNAP_NAME: &str = "msnapshot.bin";
+pub(crate) const MULTI_SNAP_NAME: &str = "msnapshot.bin";
 /// Per-partition head: the active segment's per-partition cumulative start counts
 /// (recovers `per_partition_active_start` when every sealed segment is compacted).
-const PPHEAD_NAME: &str = "journal.pphead";
+pub(crate) const PPHEAD_NAME: &str = "journal.pphead";
 /// Per-sealed-segment sidecar suffix carrying that segment's per-partition
 /// cumulative START counts (its `end` counts are derived by demuxing on recovery).
-const PP_META_SUFFIX: &str = ".ppmeta";
+pub(crate) const PP_META_SUFFIX: &str = ".ppmeta";
 
 /// Default seal threshold for the active segment (128 MiB). Tunable via
 /// `NANOBPMN_JOURNAL_SEGMENT_BYTES`; `0` disables size-based sealing (segments
@@ -970,7 +970,7 @@ impl ActiveSegment {
 /// fsync a directory so a contained rename/create is durable. Best-effort:
 /// directory fsync is unsupported on some platforms (e.g. Windows), where the
 /// rename is durable by other means.
-fn fsync_dir(dir: &Path) {
+pub(crate) fn fsync_dir(dir: &Path) {
     if let Ok(f) = File::open(dir) {
         let _ = f.sync_all();
     }
@@ -1081,11 +1081,11 @@ const STREAMING_SNAPSHOT_FORMAT_VERSION: u32 = 3;
 /// Data-dir file holding this durable lifetime's incarnation id (see
 /// [`SnapshotHeader::incarnation`]). Generated once per data dir and stamped
 /// into every snapshot header.
-const INCARNATION_NAME: &str = "journal.incarnation";
+pub(crate) const INCARNATION_NAME: &str = "journal.incarnation";
 
 /// Infix marking a [`unique_tmp_path`] staging file, so recovery can sweep the
 /// leftovers of a crash mid-write.
-const UNIQUE_TMP_INFIX: &str = ".stage-";
+pub(crate) const UNIQUE_TMP_INFIX: &str = ".stage-";
 
 /// A staging path for an atomic `tmp + rename` publish of `path` that is unique
 /// per process AND per call (#1405): two concurrent publishers of the same file
@@ -1657,12 +1657,12 @@ pub fn peek_snapshot_format_version(path: &Path) -> io::Result<Option<u32>> {
     Ok(Some(header.format_version))
 }
 
-fn is_seg_file(name: &str) -> Option<u64> {
+pub(crate) fn is_seg_file(name: &str) -> Option<u64> {
     let rest = name.strip_prefix(SEG_PREFIX)?.strip_suffix(SEG_SUFFIX)?;
     rest.parse::<u64>().ok()
 }
 
-fn is_snap_file(name: &str) -> Option<u64> {
+pub(crate) fn is_snap_file(name: &str) -> Option<u64> {
     let rest = name.strip_prefix(SNAP_PREFIX)?.strip_suffix(SNAP_SUFFIX)?;
     rest.parse::<u64>().ok()
 }
@@ -2432,7 +2432,7 @@ fn cold_name(dir: &Path, start: u64, end: u64) -> PathBuf {
 }
 
 /// Parses a cold-archive filename into its `(start, end)` global event range.
-fn is_cold_file(name: &str) -> Option<(u64, u64)> {
+pub(crate) fn is_cold_file(name: &str) -> Option<(u64, u64)> {
     let rest = name.strip_prefix(COLD_PREFIX)?.strip_suffix(COLD_SUFFIX)?;
     let (start, end) = rest.split_once('.')?;
     Some((start.parse::<u64>().ok()?, end.parse::<u64>().ok()?))
@@ -4363,7 +4363,7 @@ pub fn reseed_from_adopted_state(
 /// A marker that survives a restart makes boot catch-up reconcile the shard
 /// from the recovered engine state, so a crash between adoption and the
 /// exporter's reconcile never leaves the snapshot-only state unprojected.
-const RESEED_PENDING_PREFIX: &str = "read-model-reseed-pending-p";
+pub(crate) const RESEED_PENDING_PREFIX: &str = "read-model-reseed-pending-p";
 
 /// Durably records that `partition`'s read model must be reconciled with an
 /// adopted snapshot (#2589), together with the adopted `state` itself: the
