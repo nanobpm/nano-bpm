@@ -3661,6 +3661,7 @@ fn retract_history_tree(
     archived: bool,
     enqueue: bool,
     key: Key,
+    now_ms: u64,
 ) -> rusqlite::Result<()> {
     // Every retraction path (the archive-aware export retracts BEFORE it
     // projects the deletion record) first copies the instance's definition
@@ -3692,7 +3693,7 @@ fn retract_history_tree(
         conn.execute(
             "INSERT OR IGNORE INTO main.deleted_process_instances (key, deleted_at_ms) \
              VALUES (?1, ?2)",
-            params![k as i64, now_ms() as i64],
+            params![k as i64, now_ms as i64],
         )?;
         for (table, column) in PROCESS_INSTANCE_HISTORY_TABLES {
             conn.execute(
@@ -3729,11 +3730,14 @@ fn delete_history_from_archive(
         }
         _ => false,
     };
+    let now = now_ms();
     let result = (|| -> rusqlite::Result<()> {
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let body = deletions
             .iter()
-            .try_for_each(|&key| retract_history_tree(conn, archived, archive.is_some(), key));
+            .try_for_each(|&key| {
+                retract_history_tree(conn, archived, archive.is_some(), key, now)
+            });
         commit_or_rollback(conn, body)
     })();
     if archived {
@@ -6827,6 +6831,23 @@ impl ReadStore {
         base: Option<u64>,
         events: &[&Event],
     ) -> rusqlite::Result<ExportOutcome> {
+        self.export_at_time(base, events, now_ms())
+    }
+
+    /// [`Self::export_at`] with the batch's projection time supplied by the
+    /// caller instead of read from this process's clock (ADR 0074 section 3,
+    /// option b). Every row timestamp the projection derives from "now" (for
+    /// example a completion's `end_date_ms`, a history deletion's
+    /// `deleted_at_ms`) takes `now_ms`, so a standby that projects events it
+    /// received from a source, stamped with the source exporter's time for
+    /// that batch, writes the same dates as the source did. This is the only
+    /// clock the event projection reads.
+    pub fn export_at_time(
+        &self,
+        base: Option<u64>,
+        events: &[&Event],
+        now_ms: u64,
+    ) -> rusqlite::Result<ExportOutcome> {
         // Serialize against the adaptive pruner's separate connection in-process
         // (see `write_lock`) so the two WAL writers never race SQLite's lock and
         // trip `database is locked`; this is a cheap uncontended lock on the
@@ -6853,7 +6874,7 @@ impl ReadStore {
             _ => false,
         };
         let enqueue = self.archive_path.is_some();
-        let result = Self::export_in(&mut conn, base, events, archived, enqueue);
+        let result = Self::export_in(&mut conn, base, events, archived, enqueue, now_ms);
         if archived {
             let _ = conn.execute_batch("DETACH DATABASE terminal_archive");
         }
@@ -6921,11 +6942,11 @@ impl ReadStore {
         events: &[&Event],
         archived: bool,
         enqueue: bool,
+        now: u64,
     ) -> rusqlite::Result<(Vec<Key>, i64)> {
         let tx = conn.transaction()?;
         let mut terminal_keys = Vec::new();
         let mut inflight_delta: i64 = 0;
-        let now = now_ms();
         // #1347: each event's durable identity is its absolute, 1-based journal
         // position — the cursor before this batch plus its offset. Read inside
         // the same transaction that advances the cursor, so it is exact.
@@ -6965,7 +6986,7 @@ impl ReadStore {
             if (archived || enqueue)
                 && let Event::ProcessInstanceHistoryDeleted { instance_key } = event
             {
-                retract_history_tree(&tx, archived, enqueue, *instance_key)?;
+                retract_history_tree(&tx, archived, enqueue, *instance_key, now)?;
             }
             // #2478: queue the archived copy of a deleted evaluation for
             // retraction in the same transaction that projects the deletion.
@@ -16738,7 +16759,7 @@ fn project_event(
             // this only ever retracts finished history. Idempotent: a replay,
             // or a shard that never held the instance, deletes nothing. One
             // canonical implementation, shared with the archive-aware export.
-            retract_history_tree(tx, false, false, *instance_key)?;
+            retract_history_tree(tx, false, false, *instance_key, now_ms)?;
         }
 
         Event::ProcessInstanceMigrated {
@@ -24310,6 +24331,73 @@ mod definition_xml_tests {
         let live = std::collections::BTreeSet::new();
         store.reconcile_orphaned_active(&store.active_instance_candidates(), &live);
         assert!(end(3).is_some());
+    }
+
+    /// ADR 0074 section 3 (option b), #4329: a batch projected with an
+    /// explicit time stamps every time-derived column with THAT time, never
+    /// with this process's clock, so a standby projecting a transferred batch
+    /// writes the dates the source wrote. The thread clock is pinned to a
+    /// different value to prove no site falls back to it.
+    #[test]
+    fn export_at_time_stamps_the_supplied_batch_time_not_the_clock() {
+        const LOCAL: u64 = 1_111_111_111_111;
+        const SOURCE: u64 = 1_700_000_000_000;
+        super::test_clock::set(Some(LOCAL));
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export_at_time(
+                None,
+                &[&created_event(1), &created_event(2), &created_event(3)],
+                SOURCE - 10,
+            )
+            .unwrap();
+        store
+            .export_at_time(
+                None,
+                &[
+                    &Event::ProcessInstanceCompleted { instance_key: 1 },
+                    &Event::ProcessInstanceTerminated { instance_key: 2 },
+                    &Event::ProcessInstanceCompleted { instance_key: 3 },
+                ],
+                SOURCE,
+            )
+            .unwrap();
+        let end = |k| store.process_instance(k).unwrap().end_date_ms;
+        assert_eq!(end(1), Some(SOURCE), "completion end date");
+        assert_eq!(end(2), Some(SOURCE), "termination end date");
+        // A history deletion stamps its tombstone with the batch time too.
+        store
+            .export_at_time(
+                None,
+                &[&Event::ProcessInstanceHistoryDeleted { instance_key: 3 }],
+                SOURCE + 5,
+            )
+            .unwrap();
+        let deleted_at: i64 = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT deleted_at_ms FROM deleted_process_instances WHERE key = 3",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(deleted_at, (SOURCE + 5) as i64, "deletion tombstone time");
+        // Nothing the batches wrote carries the local clock.
+        let local_hits: i64 = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM process_instances \
+                 WHERE start_date_ms = ?1 OR end_date_ms = ?1",
+                rusqlite::params![LOCAL as i64],
+                |r| r.get(0),
+            )
+            .unwrap();
+        super::test_clock::set(None);
+        assert_eq!(local_hits, 0, "no row was stamped from the local clock");
     }
 
     /// #3708 (review): an instance seeded as `Terminating` from a snapshot
