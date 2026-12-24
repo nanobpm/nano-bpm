@@ -1485,3 +1485,41 @@ fn every_persisted_step_of_the_copy_and_adoption_survives_a_crash() {
     }
     assert_eq!(adopt_steps, 5, "every persisted step of the adoption");
 }
+
+/// A listed file replaced by a symlink (to a byte-identical file, so the
+/// checksums still match) is refused: the restored node would open the link
+/// target, e.g. the source's journal, for append.
+#[cfg(unix)]
+#[test]
+fn a_listed_file_replaced_by_a_symlink_is_refused() {
+    let node = Node::loaded("listed-symlink", 0);
+    let dest = temp_dir("listed-symlink-dest");
+    node.copy(&dest).unwrap();
+    let target = dest.join(ACTIVE_NAME);
+    let elsewhere = temp_dir("listed-symlink-target");
+    fs::create_dir_all(&elsewhere).unwrap();
+    let real = elsewhere.join("journal.jsonl");
+    fs::copy(&target, &real).unwrap();
+    fs::remove_file(&target).unwrap();
+    std::os::unix::fs::symlink(&real, &target).unwrap();
+    let err = verify_base_copy(&dest).unwrap_err();
+    assert!(
+        matches!(&err, BaseCopyError::Corrupt(m) if m.contains("not a regular file")),
+        "{err}"
+    );
+}
+
+/// A torn console-settings read (the console writes it in place, outside the
+/// barrier) refuses the copy instead of shipping bytes that fall back to
+/// defaults on the restored node.
+#[test]
+fn torn_console_settings_refuse_the_copy() {
+    let node = Node::loaded("torn-settings", 0);
+    fs::write(node.dir.join("console-settings.json"), b"{\"term").unwrap();
+    let dest = temp_dir("torn-settings-dest");
+    let err = node.copy(&dest).unwrap_err();
+    assert!(err.to_string().contains("not valid JSON"), "{err}");
+    fs::write(node.dir.join("console-settings.json"), b"{}").unwrap();
+    let dest = temp_dir("torn-settings-dest2");
+    node.copy(&dest).unwrap();
+}

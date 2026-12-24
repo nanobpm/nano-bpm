@@ -677,7 +677,18 @@ fn pin(shared: &SegShared, sources: &BaseCopySources) -> io::Result<Pinned> {
             }
             Some(Disposition::Copied) => {
                 require_regular(&src.join(name))?;
-                small.push((name.clone(), fs::read(src.join(name))?));
+                let bytes = fs::read(src.join(name))?;
+                // The console writes its settings in place, outside the copy
+                // barrier: a torn read would verify and then silently fall
+                // back to defaults on the restored node, so refuse it.
+                if name.ends_with(".json")
+                    && serde_json::from_slice::<serde_json::Value>(&bytes).is_err()
+                {
+                    return Err(io::Error::other(format!(
+                        "base copy refused: {name} is not valid JSON (written concurrently?); retry the copy"
+                    )));
+                }
+                small.push((name.clone(), bytes));
             }
             Some(Disposition::Journal | Disposition::Sqlite) => require_regular(&src.join(name))?,
             Some(_) => {}
@@ -1327,6 +1338,14 @@ fn reject_unlisted(dir: &Path, manifest: &Manifest) -> Result<(), BaseCopyError>
             if ty.is_dir() || !listed.contains(rel.as_str()) {
                 return Err(BaseCopyError::Corrupt(format!(
                     "{rel} is not listed in the manifest"
+                )));
+            }
+            // A listed name must still be a regular file: checksums follow a
+            // symlink, so a link to the source's journal would verify and then
+            // be opened for append by the restored node.
+            if !ty.is_file() {
+                return Err(BaseCopyError::Corrupt(format!(
+                    "{rel} is not a regular file"
                 )));
             }
         }
