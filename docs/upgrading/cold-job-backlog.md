@@ -38,6 +38,22 @@ backlog.
 With pacing, the slowest search stayed under 1 s in both runs. The move took
 1.4 to 3.4 times longer.
 
+The searches above go through the store's shared write connection
+(`jobs_of_instance`), so they measure the worst case: a reader queued behind
+the archiver's write transactions. `POST /v2/jobs/search` on a file-backed
+store reads through a separate pool of read-only WAL connections instead,
+which do not wait for the writer. Run 3 measured both paths in the same loop,
+on 300,000 jobs:
+
+| Run | Pacing | Time to move | Slowest search, shared connection | Slowest search, read pool (REST path) |
+|---|---|---|---|---|
+| 3 | none (before #4327) | 25.8 s | 327 ms | 7.5 ms |
+| 3 | paced (`ColdJobPacing::DEFAULT`) | 64.5 s | 496 ms | 20.5 ms |
+
+On the read-pool path the move did not stall searches in either mode: the
+slowest search stayed in the tens of milliseconds (idle p99: 0.24 ms). Pacing
+mainly protects readers that use the shared connection.
+
 Limits of this measurement:
 
 - It ran on a shared, busy host, with another build running for part of the

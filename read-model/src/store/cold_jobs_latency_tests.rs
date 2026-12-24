@@ -61,6 +61,9 @@ fn seed(jobs: i64, tag: &str) -> TempStore {
     ));
     let _ = std::fs::remove_file(&path);
     let store = Arc::new(ReadStore::open(Some(&path)).unwrap());
+    // File-backed, so `with_read_conn` uses the read-only pool (the REST
+    // job-search path), not the `conn` fallback.
+    assert!(store.read_pool.is_some());
     {
         let mut conn = store.conn.lock().unwrap();
         let tx = conn.transaction().unwrap();
@@ -125,7 +128,14 @@ struct Report {
     lock_wait: Samples,
     /// Time the same search's query took once it held the mutex.
     query: Samples,
+    /// The same count through [`ReadStore::with_read_conn`]: the pooled
+    /// read-only WAL connection `POST /v2/jobs/search` uses on a file-backed
+    /// store (the `conn` mutex path above is the shared-connection control).
+    pooled: Samples,
 }
+
+const COUNT_SQL: &str = "SELECT (SELECT COUNT(*) FROM jobs WHERE instance_key = ?1) \
+                         + (SELECT COUNT(*) FROM jobs_cold WHERE instance_key = ?1)";
 
 /// Drains the whole backlog in `COLD_JOB_BATCH` batches, pausing between
 /// batches per `pacing` (`None`: back to back), while a reader searches.
@@ -140,8 +150,12 @@ fn measure(jobs: i64, pacing: Option<ColdJobPacing>, tag: &str) -> Report {
         let done = Arc::clone(&done);
         let start = Arc::clone(&start);
         std::thread::spawn(move || {
-            let (mut search, mut lock_wait, mut query) =
-                (Samples::default(), Samples::default(), Samples::default());
+            let (mut search, mut lock_wait, mut query, mut pooled) = (
+                Samples::default(),
+                Samples::default(),
+                Samples::default(),
+                Samples::default(),
+            );
             let mut i: i64 = 0;
             loop {
                 // Deterministic spread over the instances.
@@ -158,15 +172,21 @@ fn measure(jobs: i64, pacing: Option<ColdJobPacing>, tag: &str) -> Report {
                 lock_wait.push(t.elapsed());
                 let t = Instant::now();
                 let n: i64 = conn
-                    .query_row(
-                        "SELECT (SELECT COUNT(*) FROM jobs WHERE instance_key = ?1) \
-                         + (SELECT COUNT(*) FROM jobs_cold WHERE instance_key = ?1)",
-                        params![instance],
-                        |r| r.get(0),
-                    )
+                    .query_row(COUNT_SQL, params![instance], |r| r.get(0))
                     .unwrap();
                 query.push(t.elapsed());
                 drop(conn);
+                assert_eq!(n, JOBS_PER_INSTANCE.min(jobs));
+
+                // The production REST path: the pooled read-only connection.
+                let t = Instant::now();
+                let n: i64 = store
+                    .with_read_conn(|c| {
+                        c.query_row(COUNT_SQL, params![instance], |r| r.get(0))
+                            .map_err(crate::query::ReadModelError::Sqlite)
+                    })
+                    .unwrap();
+                pooled.push(t.elapsed());
                 assert_eq!(n, JOBS_PER_INSTANCE.min(jobs));
                 // Handshake: the drain starts only after the first full
                 // search, so every run checks at least one search result.
@@ -177,7 +197,7 @@ fn measure(jobs: i64, pacing: Option<ColdJobPacing>, tag: &str) -> Report {
                     break;
                 }
             }
-            (search, lock_wait, query)
+            (search, lock_wait, query, pooled)
         })
     };
 
@@ -200,13 +220,14 @@ fn measure(jobs: i64, pacing: Option<ColdJobPacing>, tag: &str) -> Report {
     }
     let drain = began.elapsed();
     done.store(true, Ordering::Release);
-    let (search, lock_wait, query) = reader.join().unwrap();
+    let (search, lock_wait, query, pooled) = reader.join().unwrap();
     Report {
         moved,
         drain,
         search,
         lock_wait,
         query,
+        pooled,
     }
 }
 
@@ -215,6 +236,7 @@ fn print(label: &str, r: &Report) {
     println!("  search    {}", r.search.summary());
     println!("  lock wait {}", r.lock_wait.summary());
     println!("  query     {}", r.query.summary());
+    println!("  pooled    {}", r.pooled.summary());
 }
 
 #[test]
@@ -226,7 +248,7 @@ fn cold_job_backlog_harness_drains_the_whole_backlog_while_searching() {
     ] {
         let r = measure(jobs, pacing, tag);
         assert_eq!(r.moved as i64, jobs);
-        assert!(!r.search.0.is_empty() && !r.query.0.is_empty());
+        assert!(!r.search.0.is_empty() && !r.query.0.is_empty() && !r.pooled.0.is_empty());
     }
 }
 
