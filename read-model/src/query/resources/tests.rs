@@ -516,3 +516,65 @@ fn reopening_a_pre_3999_store_bounds_every_admitted_process_instance_shape() {
     drop(store);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Upgrade (#4001): a store written before the element-instance admitted
+/// shapes lacks their indexes (and has the older `(col, key)` filter
+/// indexes), so an admitted shape sorts every match; a reopen applies the
+/// declared indexes and bounds every admitted shape by the page.
+#[test]
+fn reopening_a_pre_4001_store_bounds_every_admitted_element_instance_shape() {
+    use super::element_instances::{ADMITTED_SHAPES, ELEMENT_INSTANCES, INDEXES};
+    use crate::query::testing::shape_is_page_bounded;
+    let unsigned: Vec<&str> = INDEXES
+        .iter()
+        .filter(|i| i.columns.contains(&"(element_instance_key < 0)"))
+        .map(|i| i.name)
+        .collect();
+    assert_eq!(unsigned.len(), 22, "{unsigned:?}");
+    let (store, dir) = reopen_without_indexes("4001", &unsigned);
+    drop(store);
+    let path = dir.join("rm.sqlite");
+    {
+        let c = Connection::open(&path).unwrap();
+        for n in &unsigned {
+            c.execute_batch(&format!("DROP INDEX main.\"{n}\""))
+                .unwrap();
+        }
+        // The pre-#4001 filter indexes: `(col, key)`.
+        for (n, col) in [
+            ("qx_ei_definition_key", "process_definition_key"),
+            ("qx_ei_definition_id", "process_definition_id"),
+            ("qx_ei_element_id", "element_id"),
+            ("qx_ei_type", "element_type"),
+            ("qx_ei_state", "state"),
+            ("qx_ei_has_incident", "has_incident"),
+            ("qx_ei_tenant", "tenant_id"),
+            ("qx_ei_start", "start_date_ms"),
+        ] {
+            c.execute_batch(&format!(
+                "CREATE INDEX \"{n}\" ON element_instances ({col}, element_instance_key)"
+            ))
+            .unwrap();
+        }
+        for a in ADMITTED_SHAPES {
+            assert!(
+                !shape_is_page_bounded(&c, &ELEMENT_INSTANCES, a).unwrap(),
+                "the old store already bounds {a:?}"
+            );
+        }
+    }
+    let store = ReadStore::open(Some(&path)).unwrap();
+    store
+        .with_read_conn(|c| {
+            for a in ADMITTED_SHAPES {
+                assert!(
+                    shape_is_page_bounded(c, &ELEMENT_INSTANCES, a)?,
+                    "{a:?} unbounded after reopen"
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
