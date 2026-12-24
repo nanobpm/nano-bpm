@@ -688,11 +688,15 @@ pub(crate) mod layer {
         pub(crate) keep: &'a dyn Fn(&R) -> bool,
         /// The row's key and its value under `sort` (the cursor position).
         pub(crate) position: &'a Position<R>,
-        /// The residual check, when some predicate is not pushed down, and
-        /// the candidate rows it may read per selection (each read fails
-        /// with [`ReadModelError::RowBudgetExceeded`] past it). `None`: every
-        /// predicate is SQL and the default budgets apply.
-        pub(crate) residual: Option<(&'a Residual<'a>, usize)>,
+        /// The residual check, when some predicate is not pushed down.
+        /// `None`: every predicate is SQL and no row is re-read to decide.
+        pub(crate) residual: Option<&'a Residual<'a>>,
+        /// The candidate rows each selection may read (each read fails with
+        /// [`ReadModelError::RowBudgetExceeded`] past it; a count past it
+        /// reports a lower bound). Independent of `residual` (#4342): a
+        /// SQL-exact filter with sparse matches needs the scan allowance
+        /// without a residual. `None`: the default page-sized budgets.
+        pub(crate) scan_budget: Option<usize>,
     }
 
     /// Runs `req`: count, then select and fetch the page (with bounded
@@ -711,17 +715,17 @@ pub(crate) mod layer {
             keep,
             position,
             residual,
+            scan_budget,
         } = req;
         let mut decide = |c: &nanobpmn_read_model::query::rusqlite::Connection,
                           k: i64,
                           p: &[Predicate]|
          -> Result<bool, ReadModelError> {
             match residual {
-                Some((r, _)) => r(c, k),
+                Some(r) => r(c, k),
                 None => no_residual(c, k, p),
             }
         };
-        let scan_budget = residual.map(|(_, b)| b);
         // A cursor resumes from its row's sort position; a cursor whose row is
         // gone, or outside the filter, is rejected (as the in-memory paging).
         let mut cursor = match after {
@@ -1036,6 +1040,7 @@ pub(crate) mod incidents_layer {
                 keep: &|r| filter.is_none_or(|f| incident::match_incident_filter(r, f)),
                 position: &|r, sort| (r.key, sort_value(r, sort)),
                 residual: None,
+                scan_budget: None,
             },
         )?;
         let rows = served.rows;
@@ -1249,6 +1254,7 @@ pub(crate) mod user_tasks_layer {
                 keep: &|r| filter.is_none_or(|f| match_user_task_filter(r, f, &vars)),
                 position: &|r, sort| (r.key, sort_value(r, sort)),
                 residual: None,
+                scan_budget: None,
             },
         )?;
         let rows = served.rows;
@@ -1562,7 +1568,8 @@ pub(crate) mod variables_layer {
                 fetch: &|keys| fetch(store, keys),
                 keep: &|r| matches(r),
                 position: &|r, _| (r.key, Value::Int(r.key as i64)),
-                residual: has_residual.then_some((&residual as &layer::Residual<'_>, budget)),
+                residual: has_residual.then_some(&residual as &layer::Residual<'_>),
+                scan_budget: Some(budget),
             },
         )?;
         let rows = served.rows;
@@ -1833,6 +1840,7 @@ pub(crate) mod resources_layer {
                 keep: &|r| filter.is_none_or(|f| super::match_resource_filter(r, f)),
                 position: &|r, sort| (r.resource_key, sort_value(r, sort)),
                 residual: None,
+                scan_budget: None,
             },
         )?;
         let rows = served.rows;
@@ -2079,6 +2087,7 @@ pub(crate) mod audit_logs_layer {
                 keep,
                 position: &|r, sort| (r.key, sort_value(r, sort)),
                 residual: None,
+                scan_budget: None,
             },
         )?;
         let rows = served.rows;
@@ -3203,8 +3212,8 @@ mod variables_layer_tests {
         for residual in [json!({ "$in": list(max + 1) }), json!({ "$like": "1*" })] {
             assert_eq!(pred(residual.clone()), vec![marker.clone()], "{residual}");
         }
-        // Exact forms run without a residual budget at all: a budget of
-        // one row cannot fail them.
+        // Exact forms run without a residual: a budget of one row still
+        // admits the page's own rows.
         let s = store();
         for v in [
             json!({ "$in": [] }),
@@ -3279,6 +3288,35 @@ mod variables_layer_tests {
         assert!(r.items.iter().all(|i| i.value == "0"));
         assert_eq!(r.page.total_items, 2);
         assert!(r.page.has_more_total_items);
+    }
+
+    /// A SQL-exact value filter keeps the scan allowance without a
+    /// residual (#4342): sparse matches far past the page size are found
+    /// rather than failing the page's row budget.
+    #[test]
+    fn exact_value_filters_keep_the_scan_budget_for_sparse_matches() {
+        use nanobpmn_engine_core::identity::read_scope::ReadScope;
+        let s = ReadStore::open(None).unwrap();
+        let n = 20_000;
+        let vars: Vec<(String, FeelValue)> = (0..n)
+            .map(|i| {
+                let v = if (15_000..15_003).contains(&i) { 7 } else { 0 };
+                (format!("n{i:06}"), FeelValue::Int(v))
+            })
+            .collect();
+        let refs: Vec<(&str, FeelValue)> =
+            vars.iter().map(|(n, v)| (n.as_str(), v.clone())).collect();
+        s.export(&[&set(1000, &refs)]).unwrap();
+        for v in [json!("7"), json!({ "$eq": "7" }), json!({ "$in": ["7"] })] {
+            let q = body(&json!({ "value": v }), &Value::Null, json!({ "limit": 2 }));
+            let (r, _) =
+                variables_layer::search_with_budget(&s, true, Some(&q), &ReadScope::All, 50_000)
+                    .unwrap_or_else(|e| panic!("{v}: {e:?}"))
+                    .unwrap();
+            assert_eq!(r.items.len(), 2, "{v}");
+            assert!(r.items.iter().all(|i| i.value == "7"), "{v}");
+            assert_eq!(r.page.total_items, 3, "{v}");
+        }
     }
 
     #[test]
