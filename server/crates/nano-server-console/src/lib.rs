@@ -4451,7 +4451,7 @@ fn session_bound<S: Stream>(
 /// `not_deployed` (no deployed definition for the model's primary process id),
 /// `in_sync` (deployed XML is byte-for-byte the file), `modified` (a definition
 /// is deployed but differs), or `unparsable` (the file is not valid BPMN).
-fn deploy_status_of(server: &dyn ConsoleServer, xml: &str) -> ModelStatus {
+fn deploy_status_of(store: &ReadModel, xml: &str) -> ModelStatus {
     let process_ids: Vec<String> = match parse_bpmn(xml) {
         Ok(defs) => defs.iter().map(|d| d.id.clone()).collect(),
         Err(_) => {
@@ -4467,8 +4467,7 @@ fn deploy_status_of(server: &dyn ConsoleServer, xml: &str) -> ModelStatus {
     // multi-process resource is rare in the modeler.
     let primary = process_ids.first().cloned();
     let deployed = primary.as_ref().and_then(|id| {
-        server
-            .store()
+        store
             .process_definitions_by_process_ids(std::slice::from_ref(id))
             .inspect_err(|e| tracing::warn!(error = %e, "deploy status: definition read failed"))
             .unwrap_or_default()
@@ -4480,10 +4479,7 @@ fn deploy_status_of(server: &dyn ConsoleServer, xml: &str) -> ModelStatus {
     let (deploy_status, deployed_version, deployed_key) = match deployed {
         None => ("not_deployed", None, None),
         Some(row) => {
-            let deployed_xml = server
-                .store()
-                .process_definition_xml(row.key)
-                .unwrap_or_default();
+            let deployed_xml = store.process_definition_xml(row.key).unwrap_or_default();
             let status = if deployed_xml == xml {
                 "in_sync"
             } else {
@@ -4497,6 +4493,46 @@ fn deploy_status_of(server: &dyn ConsoleServer, xml: &str) -> ModelStatus {
         deploy_status: deploy_status.into(),
         deployed_version,
         deployed_key,
+    }
+}
+
+#[cfg(test)]
+mod deploy_status_tests {
+    use super::*;
+
+    fn model(id: &str, name: &str) -> String {
+        format!(
+            r#"<definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL"><process id="{id}" name="{name}" isExecutable="true"><startEvent id="s"/><endEvent id="e"/><sequenceFlow id="f" sourceRef="s" targetRef="e"/></process></definitions>"#
+        )
+    }
+
+    /// The status compares the file with the LATEST version of its own
+    /// process id only (#4311: read by id, not from every definition).
+    #[test]
+    fn compares_with_the_latest_version_of_its_own_process() {
+        let store = ReadModel::in_memory_partitions(&[1]);
+        for (key, id, version) in [(1, "a", 1), (2, "a", 2), (3, "b", 7)] {
+            let xml = model(id, &format!("v{version}"));
+            store.shards()[0]
+                .1
+                .with_read_conn(|c| {
+                    c.execute_batch(&format!(
+                        "INSERT INTO process_definitions (key, process_id, version, xml) \
+                         VALUES ({key}, '{id}', {version}, '{xml}')"
+                    ))?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let status = |id: &str, name: &str| {
+            let s = deploy_status_of(&store, &model(id, name));
+            (s.deploy_status, s.deployed_version, s.deployed_key)
+        };
+        let row = |s: &str, v, k: &str| (s.to_string(), Some(v), Some(k.to_string()));
+        assert_eq!(status("a", "v2"), row("in_sync", 2, "2"));
+        assert_eq!(status("a", "v1"), row("modified", 2, "2"));
+        assert_eq!(status("b", "v7"), row("in_sync", 7, "3"));
+        assert_eq!(status("c", "v1"), ("not_deployed".into(), None, None));
     }
 }
 
@@ -4544,7 +4580,7 @@ pub fn models(server: &dyn ConsoleServer) -> ApiResult {
         };
         let xml = std::fs::read_to_string(&path).unwrap_or_default();
         let (updated_at_ms, size) = workspace::file_meta(&path);
-        let status = deploy_status_of(server, &xml);
+        let status = deploy_status_of(server.store(), &xml);
         out.push(ModelSummaryDto {
             name,
             process_ids: status.process_ids,
@@ -4565,7 +4601,7 @@ pub fn model_get(server: &dyn ConsoleServer, name: &str) -> ApiResult {
     };
     let xml = std::fs::read_to_string(&path)
         .map_err(|_| (StatusCode::NOT_FOUND, "no such model".to_string()))?;
-    let status = deploy_status_of(server, &xml);
+    let status = deploy_status_of(server.store(), &xml);
     json_response(ModelDto {
         name: name.to_string(),
         xml,
@@ -4594,7 +4630,7 @@ pub fn model_save(server: &dyn ConsoleServer, name: &str, xml: String) -> ApiRes
             format!("could not save model: {e}"),
         ));
     }
-    let status = deploy_status_of(server, &xml);
+    let status = deploy_status_of(server.store(), &xml);
     json_response(ModelDto {
         name: name.to_string(),
         xml,
@@ -4629,7 +4665,7 @@ pub fn model_create(server: &dyn ConsoleServer, name: String, xml: String) -> Ap
             format!("could not create model: {e}"),
         ));
     }
-    let status = deploy_status_of(server, &xml);
+    let status = deploy_status_of(server.store(), &xml);
     json_response(ModelDto {
         name,
         xml,
