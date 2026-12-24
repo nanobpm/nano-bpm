@@ -8514,14 +8514,28 @@ impl ReadStore {
         let Some(archive) = self.archive_path.as_deref().filter(|a| a.exists()) else {
             return Ok(rows);
         };
-        let live: std::collections::HashSet<Key> = rows.iter().map(|r| r.key).collect();
+        let matched: std::collections::HashSet<Key> = rows.iter().map(|r| r.key).collect();
         let conn =
             Connection::open_with_flags(archive, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let (sql, args) = pushdown.select_sql(PushdownTable::ProcessInstances);
         let mut stmt = conn.prepare(&sql)?;
+        let mut archived = Vec::new();
         for row in stmt.query_map(rusqlite::params_from_iter(args), map_instance)? {
             let row = row?;
-            if !live.contains(&row.key) {
+            if !matched.contains(&row.key) {
+                archived.push(row);
+            }
+        }
+        if archived.is_empty() {
+            return Ok(rows);
+        }
+        // Live-row precedence holds regardless of the pushdown: a key present in
+        // the live store in ANY state shadows its archived copy, so an archive
+        // row may only surface when the key is absent live (keyed lookups).
+        let live = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut exists = live.prepare_cached("SELECT 1 FROM process_instances WHERE key = ?1")?;
+        for row in archived {
+            if !exists.exists(params![row.key as i64])? {
                 rows.push(row);
             }
         }
@@ -38646,6 +38660,21 @@ mod history_deletion_tests {
             };
             assert_eq!(keys(&by_key), vec![10]);
             assert_eq!(keys(&super::RowPushdown::default()), vec![10, 20, 30]);
+            // A stale archived COMPLETED copy of a key that is live ACTIVE must
+            // never surface under an ended-state pushdown (live row wins).
+            {
+                let archive =
+                    rusqlite::Connection::open(store.archive_path.as_deref().unwrap()).unwrap();
+                archive
+                    .execute_batch(
+                        "CREATE TEMP TABLE t AS SELECT * FROM process_instances WHERE key = 10;
+                         UPDATE t SET key = 20;
+                         INSERT INTO process_instances SELECT * FROM t;",
+                    )
+                    .unwrap();
+            }
+            assert_eq!(keys(&ended), vec![10, 30]);
+            assert_eq!(keys(&active), vec![20]);
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
