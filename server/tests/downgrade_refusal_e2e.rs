@@ -74,23 +74,63 @@ fn spawn(mut cmd: Command, data: &Path, log: &Path) -> Child {
     cmd.spawn().expect("spawn server")
 }
 
-fn kill(child: &mut Child) {
-    #[cfg(unix)]
-    // SAFETY: server children are process-group leaders (`server_command_for`).
-    unsafe {
-        libc::kill(-(child.id() as i32), libc::SIGKILL);
-    }
-    #[cfg(not(unix))]
-    let _ = child.kill();
-    let _ = child.wait();
+/// Owns a server child and kills it on drop, so a failed assertion never
+/// strands a server.
+///
+/// The reap state is part of the guard: once `try_wait` or `wait` has
+/// returned a status, the child's ID may belong to another process (group),
+/// so the guard never signals it again. `kill` and `Drop` are idempotent.
+struct Guard {
+    child: Child,
+    reaped: bool,
+    signals_sent: u32,
 }
 
-/// Kills the child on drop, so a failed assertion never strands a server.
-struct Guard(Child);
+impl Guard {
+    fn new(child: Child) -> Self {
+        Self {
+            child,
+            reaped: false,
+            signals_sent: 0,
+        }
+    }
+
+    /// `Child::try_wait`, recording a reaped child.
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        // std caches a reaped child's status, so this never waits on a
+        // reused ID.
+        let status = self.child.try_wait()?;
+        if status.is_some() {
+            self.reaped = true;
+        }
+        Ok(status)
+    }
+
+    /// Kills the child's process group while the child is unreaped, then
+    /// reaps it. A no-op once the child is reaped.
+    fn kill(&mut self) {
+        if self.reaped {
+            return;
+        }
+        self.signals_sent = self.signals_sent.saturating_add(1);
+        #[cfg(unix)]
+        // SAFETY: server children are process-group leaders
+        // (`server_command_for`), and the child is not yet reaped, so its ID
+        // still names its own group.
+        unsafe {
+            libc::kill(-(self.child.id() as i32), libc::SIGKILL);
+        }
+        #[cfg(not(unix))]
+        let _ = self.child.kill();
+        if self.child.wait().is_ok() {
+            self.reaped = true;
+        }
+    }
+}
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        kill(&mut self.0);
+        self.kill();
     }
 }
 
@@ -409,6 +449,46 @@ fn history_from_zero_needs_a_gapless_journal() {
     assert!(!history_from_zero(&files(&[("journal.head", "garbage")])));
 }
 
+/// A guard whose child is already reaped never signals its ID again: the ID
+/// may since name an unrelated process group.
+#[test]
+fn reaped_guard_sends_no_signal() {
+    let mut cmd = Command::new(if cfg!(windows) { "cmd" } else { "true" });
+    if cfg!(windows) {
+        cmd.args(["/C", "exit 0"]);
+    }
+    let mut guard = Guard::new(cmd.spawn().unwrap());
+    let started = Instant::now();
+    while guard.try_wait().unwrap().is_none() {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "child never exited"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    guard.kill();
+    guard.kill();
+    assert_eq!(guard.signals_sent, 0, "signalled a reaped child's ID");
+}
+
+/// An unreaped guard signals once; later kills (and drop) are no-ops.
+#[test]
+fn guard_kill_is_idempotent() {
+    let mut cmd = Command::new(if cfg!(windows) { "cmd" } else { "sleep" });
+    if cfg!(windows) {
+        cmd.args(["/C", "timeout 30"]);
+    } else {
+        cmd.arg("30");
+    }
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    let mut guard = Guard::new(cmd.spawn().unwrap());
+    guard.kill();
+    guard.kill();
+    assert_eq!(guard.signals_sent, 1);
+    assert!(guard.reaped);
+}
+
 #[test]
 #[ignore = "needs NANO_DOWNGRADE_OLD_BIN (scripts/upgrade-harness.sh downgrade-run)"]
 fn previous_release_binary_refuses_this_builds_storage_fail_closed() {
@@ -423,7 +503,7 @@ fn previous_release_binary_refuses_this_builds_storage_fail_closed() {
 
     // (1) This build writes fenced, snapshotted storage.
     let new_log = root.join("new.log");
-    let mut new = Guard(spawn(common::server_command(), &data, &new_log));
+    let mut new = Guard::new(spawn(common::server_command(), &data, &new_log));
     let started = Instant::now();
     let port = loop {
         if let Some(port) = listening_port(&new_log)
@@ -432,7 +512,7 @@ fn previous_release_binary_refuses_this_builds_storage_fail_closed() {
             break port;
         }
         assert!(
-            new.0.try_wait().unwrap().is_none(),
+            new.try_wait().unwrap().is_none(),
             "this build exited during start-up:\n{}",
             fs::read_to_string(&new_log).unwrap_or_default()
         );
@@ -467,7 +547,7 @@ fn previous_release_binary_refuses_this_builds_storage_fail_closed() {
     // Stop the node, then snapshot and compact its storage once, without
     // pruning the cold archive (as `cross_release_recovery.rs` does), so the
     // storage holds a snapshot and the fence stays in replayable history.
-    kill(&mut new.0);
+    new.kill();
     drop(new);
     snapshot_and_compact(&journal_dir(&data));
     let before = inventory(&data);
@@ -479,11 +559,11 @@ fn previous_release_binary_refuses_this_builds_storage_fail_closed() {
     // (2) The previous release must refuse it, fail closed.
     // A fixed name: a ref may contain `/`; the verdict names the ref.
     let old_log = root.join("old.log");
-    let mut old = Guard(spawn(common::server_command_for(&old_bin), &data, &old_log));
+    let mut old = Guard::new(spawn(common::server_command_for(&old_bin), &data, &old_log));
     let started = Instant::now();
     let mut served = false;
     let exit = loop {
-        if let Some(status) = old.0.try_wait().unwrap() {
+        if let Some(status) = old.try_wait().unwrap() {
             break Some(status);
         }
         // Any answer, not only a 200, means it served the fenced storage.
@@ -498,7 +578,7 @@ fn previous_release_binary_refuses_this_builds_storage_fail_closed() {
         }
         std::thread::sleep(Duration::from_millis(200));
     };
-    kill(&mut old.0);
+    old.kill();
     drop(old);
     let log = fs::read_to_string(&old_log).unwrap_or_default();
     let after = inventory(&data);
