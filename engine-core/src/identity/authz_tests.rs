@@ -308,6 +308,25 @@ fn groups_roles_and_mapping_rules_resolve_like_membership_state_adapter() {
         Ok(())
     );
 
+    // #2829: an explicit empty groups claim is present, so it does not fall
+    // back to the mapping-rule group (Camunda's `instanceof List`).
+    bob.user_groups_claims = Vec::new();
+    bob.user_groups_claim_present = true;
+    let r = resolve_caller(&s, &bob).expect("principal");
+    assert!(r.groups.is_empty(), "explicit [] keeps no group: {r:?}");
+    assert!(check(
+        &s,
+        &ENABLED,
+        CommandCaller::Client(Some(&bob)),
+        &deploy,
+        None
+    )
+    .is_err());
+    // An absent claim falls back to stored memberships.
+    bob.user_groups_claim_present = false;
+    let r = resolve_caller(&s, &bob).expect("principal");
+    assert!(r.groups.contains("eng"));
+
     // Direct group membership of a client.
     run(
         &mut s,

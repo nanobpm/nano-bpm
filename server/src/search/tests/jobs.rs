@@ -510,7 +510,20 @@ async fn job_search_is_unchanged_when_completed_jobs_go_cold() {
         }
     };
     let before = all().await;
-    assert_eq!(server.store.archive_cold_jobs(u64::MAX, 1, 100), 2);
+    // #4322: the archiver yields the shard between batches with no lock held,
+    // so a read issued during the pause runs instead of waiting for the pass
+    // (it would deadlock here if the pause held the shard's locks).
+    let mut pauses = Vec::new();
+    let pass = server.store.archive_cold_jobs_paced(u64::MAX, 1, 100, |d| {
+        pauses.push((d, server.store.jobs().len()))
+    });
+    assert_eq!(pass.moved, 2);
+    assert!(!pass.backlog, "the shard drained within the cap");
+    assert_eq!(pauses.len(), 2, "a pause after each full batch: {pauses:?}");
+    for (d, seen) in &pauses {
+        assert!(*d >= crate::readstore::ColdJobPacing::DEFAULT.min);
+        assert!(*seen >= 2, "the read during the pause saw every job");
+    }
     assert_eq!(all().await, before);
     matches_the_reference(&server).await;
 }

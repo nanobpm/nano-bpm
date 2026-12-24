@@ -57,6 +57,8 @@ mod search_window_tests;
 // Always built (not console-gated): the REST poll registry feeds the published
 // `nanobpm_job_type_workers` gauge on every build — only the console *routes*
 // that render the data stay feature-gated (issue #1294).
+mod adopted_lineage;
+mod adopted_lineage_guard;
 mod consumers;
 #[cfg(test)]
 mod decision_instance_filter_date_tests;
@@ -64,6 +66,8 @@ mod definition_catalogue;
 mod deploy_leader_probe;
 mod documents;
 mod engine_forbidden;
+mod handoff_reservation;
+use engine_forbidden::{correlate_rejection, engine_problem, forwarded_problem};
 mod error_parity;
 mod falcon;
 #[cfg(test)]
@@ -771,8 +775,12 @@ impl ServerImpl {
             })
     }
 
+    /// The definition catalogue of `process_ids`: the replicated deployment
+    /// state, plus the read-model versions of just those ids, read keyed by
+    /// process id (#4309) rather than every deployed definition.
     async fn definition_catalogue(
         &self,
+        process_ids: &[String],
     ) -> Result<definition_catalogue::DefinitionCatalogue, String> {
         use definition_catalogue::DefinitionMeta;
         let mut primary: Vec<DefinitionMeta> = Vec::new();
@@ -809,7 +817,8 @@ impl ServerImpl {
         }
         let fallback = self
             .store
-            .process_definitions()
+            .process_definitions_by_process_ids(process_ids)
+            .map_err(|e| format!("cannot read process definitions from the read model: {e}"))?
             .into_iter()
             .map(|d| DefinitionMeta {
                 key: d.key,
@@ -1236,12 +1245,17 @@ fn cluster_variable_kind(v: &StoredClusterVariable) -> models::ClusterVariableKi
 /// reason other than its documented 404 / 409 (e.g. a peer that cannot yet take
 /// the replicated commands during a rolling upgrade, or a quorum loss). The
 /// underlying status is kept in the detail.
+///
+/// An authorization denial (`403`) keeps the engine's `FORBIDDEN` problem
+/// instead, which `engine_forbidden::layer` answers with `403` (#3440).
 fn cluster_variable_internal((status, detail): (u16, String)) -> models::ProblemDetail {
-    problem(
-        "Cluster variable write failed",
-        500,
-        format!("({status}) {detail}"),
-    )
+    engine_forbidden::or_forbidden(status, detail, |detail| {
+        problem(
+            "Cluster variable write failed",
+            500,
+            format!("({status}) {detail}"),
+        )
+    })
 }
 
 /// Validates a create/update metadata bag against the serialized-size cap
@@ -2796,10 +2810,12 @@ pub struct ServerImpl {
     handoff_reserved: Arc<std::sync::Mutex<std::collections::HashMap<u64, (u64, u64)>>>,
     /// Requester side (#3479 review): the hand-off epoch this node last
     /// reserved per partition, keyed by the hand-off it belongs to (see
-    /// [`HandoffReservation`]), so a retry of the SAME unfinished hand-off
+    /// [`handoff_reservation::HandoffReservation`]), so a retry of the SAME unfinished hand-off
     /// reuses it instead of stepping past its own reservation. Retired when
     /// the hand-off completes or cleanly fails.
-    handoff_reservation: Arc<std::sync::Mutex<std::collections::HashMap<u64, HandoffReservation>>>,
+    handoff_reservation: Arc<
+        std::sync::Mutex<std::collections::HashMap<u64, handoff_reservation::HandoffReservation>>,
+    >,
     /// Test hook: make the requester's durable hand-off reservation fail.
     #[cfg(test)]
     fail_handoff_reservation: Arc<std::sync::atomic::AtomicBool>,
@@ -4947,6 +4963,10 @@ impl ServerImpl {
         // #3723: the leader's commit, recorded below only if Raft accepts the
         // request, so a fresh receiver joins the orphan sweep only once
         // applied through it.
+        // #3704 review: a receiver of an adopted lineage refuses the old one.
+        self.refuse_unadopted_raft_sender(partition, &part, &req)
+            .await
+            .map_err(|e| (500u16, e))?;
         let leader_commit = crate::raft::RaftPartition::leader_commit_of(&req);
         let dispatch_timer = crate::metrics::RaftRpcStageTimer::start("follower", "dispatch");
         let resp = dispatch_timer.finish(
@@ -7389,6 +7409,14 @@ fn exporting_phase_error(
 }
 
 fn rejection(kind: ProblemKind, detail: String) -> models::ProblemDetail {
+    if kind == ProblemKind::Forbidden {
+        // Bounded so the 403 guard can always inspect it (#3440).
+        return problem(
+            kind.title(),
+            kind.status(),
+            engine_forbidden::bound_detail(detail),
+        );
+    }
     problem(kind.title(), kind.status(), detail)
 }
 
@@ -7436,6 +7464,10 @@ const DEPLOYMENTS_ENDPOINT_PATH: &str = "/v2/deployments";
 const DEPLOY_OWNERS_SATURATED: &str = "Deployment owners saturated";
 /// Title of a deployment the engine rejected (400).
 const DEPLOY_INVALID: &str = "Invalid deployment";
+/// Title of a deployment the engine refused as unauthorized (403, #3440):
+/// the engine's own `FORBIDDEN` problem title, so the status is derived from
+/// the shared problem kind rather than collapsed into [`DEPLOY_INVALID`].
+const DEPLOY_FORBIDDEN: &str = "FORBIDDEN";
 /// Title of a deployment the gateway refused as too large to replicate
 /// (400): refused before any engine saw it, so it is audited by the gateway
 /// (#2815).
@@ -7457,7 +7489,9 @@ const DEFAULT_DEPLOY_OWNER_CAP: usize = 64;
 /// HTTP status for a local deploy error title: owner saturation is a
 /// retryable 503, every other local deploy failure is a client 400.
 fn deploy_error_status(title: &str) -> u16 {
-    if title == DEPLOY_OWNERS_SATURATED
+    if title == DEPLOY_FORBIDDEN {
+        ProblemKind::Forbidden.status()
+    } else if title == DEPLOY_OWNERS_SATURATED
         || title == DEPLOY_PARTITION_UNAVAILABLE
         || title == DEPLOY_RECEIVE_TASK_UNAVAILABLE
         || title == DEPLOY_MODEL_CAPABILITY_UNAVAILABLE
@@ -7472,7 +7506,9 @@ fn deploy_error_status(title: &str) -> u16 {
 /// reach partition 0's Raft leader (or failed to replicate) is retryable (503,
 /// #2224).
 fn deploy_error_title(status: u16) -> &'static str {
-    if status >= 500 {
+    if engine_forbidden::is_forbidden_status(status) {
+        DEPLOY_FORBIDDEN
+    } else if status >= 500 {
         DEPLOY_PARTITION_UNAVAILABLE
     } else {
         DEPLOY_INVALID
@@ -7513,6 +7549,12 @@ fn forward_deploy_response(
         Ok(result) => Resp::Status200_TheResourcesAreDeployed(result),
         Err((400, detail)) => {
             Resp::Status400_TheProvidedDataIsNotValid(deploy_problem(400, detail))
+        }
+        // An authorization denial keeps the engine's `FORBIDDEN` problem; the
+        // endpoint declares no 403, so `engine_forbidden::layer` answers it
+        // with 403 (#3440).
+        Err((status, detail)) if engine_forbidden::is_forbidden_status(status) => {
+            Resp::Status400_TheProvidedDataIsNotValid(rejection(ProblemKind::Forbidden, detail))
         }
         Err((_, detail)) => {
             Resp::Status503_TheServiceIsCurrentlyUnavailable(deploy_problem(503, detail))
@@ -11610,6 +11652,9 @@ impl ServerImpl {
             // surfaces a retryable outcome instead of a terminal 500.
             return if status == 503 {
                 Out::Unavailable(detail)
+            } else if engine_forbidden::is_forbidden_status(status) {
+                // An authorization denial of the grant stays a denial (#3440).
+                Out::Forbidden(detail)
             } else if status >= 500 {
                 Out::Internal(detail)
             } else {
@@ -15456,7 +15501,11 @@ impl ServerImpl {
                 409,
                 format!("Job {job_key} is terminal and its retries cannot be updated."),
             )),
-            Err(e) => Err((500, e.to_string())),
+            // Keep an authorization denial's 403 (#3440).
+            Err(e) => Err((
+                engine_forbidden::engine_status(&e).unwrap_or(500),
+                e.to_string(),
+            )),
         }
     }
 
@@ -15739,19 +15788,21 @@ impl ServerImpl {
                 match self.assign_user_task_impl(&path, &body).await {
                     Ok(R::Status204_TheUserTask) => (204, None),
                     Ok(R::Status404_TheUserTaskWithTheGivenKeyWasNotFound(p)) => {
-                        (404, Some(p.detail))
+                        forwarded_problem(404, p)
                     }
                     Ok(R::Status409_TheUserTaskWithTheGivenKeyIsInTheWrongStateCurrently(p)) => {
-                        (409, Some(p.detail))
+                        forwarded_problem(409, p)
                     }
-                    Ok(R::Status503_TheServiceIsCurrentlyUnavailable(p)) => (503, Some(p.detail)),
+                    Ok(R::Status503_TheServiceIsCurrentlyUnavailable(p)) => {
+                        forwarded_problem(503, p)
+                    }
                     Ok(R::Status504_TheRequestTimedOutBetweenTheGatewayAndTheBroker(p)) => {
-                        (504, Some(p.detail))
+                        forwarded_problem(504, p)
                     }
                     Ok(R::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p)) => {
-                        (500, Some(p.detail))
+                        forwarded_problem(500, p)
                     }
-                    Ok(R::Status400_TheProvidedDataIsNotValid(p)) => (400, Some(p.detail)),
+                    Ok(R::Status400_TheProvidedDataIsNotValid(p)) => forwarded_problem(400, p),
                     Err(()) => (500, None),
                 }
             }
@@ -15768,19 +15819,21 @@ impl ServerImpl {
                 match self.complete_user_task_impl(&path, &body).await {
                     Ok(R::Status204_TheUserTaskWasCompletedSuccessfully) => (204, None),
                     Ok(R::Status404_TheUserTaskWithTheGivenKeyWasNotFound(p)) => {
-                        (404, Some(p.detail))
+                        forwarded_problem(404, p)
                     }
                     Ok(R::Status409_TheUserTaskWithTheGivenKeyIsInTheWrongStateCurrently(p)) => {
-                        (409, Some(p.detail))
+                        forwarded_problem(409, p)
                     }
-                    Ok(R::Status503_TheServiceIsCurrentlyUnavailable(p)) => (503, Some(p.detail)),
+                    Ok(R::Status503_TheServiceIsCurrentlyUnavailable(p)) => {
+                        forwarded_problem(503, p)
+                    }
                     Ok(R::Status504_TheRequestTimedOutBetweenTheGatewayAndTheBroker(p)) => {
-                        (504, Some(p.detail))
+                        forwarded_problem(504, p)
                     }
                     Ok(R::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p)) => {
-                        (500, Some(p.detail))
+                        forwarded_problem(500, p)
                     }
-                    Ok(R::Status400_TheProvidedDataIsNotValid(p)) => (400, Some(p.detail)),
+                    Ok(R::Status400_TheProvidedDataIsNotValid(p)) => forwarded_problem(400, p),
                     Err(()) => (500, None),
                 }
             }
@@ -15790,19 +15843,21 @@ impl ServerImpl {
                 match self.unassign_user_task_impl(&path).await {
                     Ok(R::Status204_TheUserTaskWasUnassignedSuccessfully) => (204, None),
                     Ok(R::Status404_TheUserTaskWithTheGivenKeyWasNotFound(p)) => {
-                        (404, Some(p.detail))
+                        forwarded_problem(404, p)
                     }
                     Ok(R::Status409_TheUserTaskWithTheGivenKeyIsInTheWrongStateCurrently(p)) => {
-                        (409, Some(p.detail))
+                        forwarded_problem(409, p)
                     }
-                    Ok(R::Status503_TheServiceIsCurrentlyUnavailable(p)) => (503, Some(p.detail)),
+                    Ok(R::Status503_TheServiceIsCurrentlyUnavailable(p)) => {
+                        forwarded_problem(503, p)
+                    }
                     Ok(R::Status504_TheRequestTimedOutBetweenTheGatewayAndTheBroker(p)) => {
-                        (504, Some(p.detail))
+                        forwarded_problem(504, p)
                     }
                     Ok(R::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p)) => {
-                        (500, Some(p.detail))
+                        forwarded_problem(500, p)
                     }
-                    Ok(R::Status400_TheProvidedDataIsNotValid(p)) => (400, Some(p.detail)),
+                    Ok(R::Status400_TheProvidedDataIsNotValid(p)) => forwarded_problem(400, p),
                     Err(()) => (500, None),
                 }
             }
@@ -15819,19 +15874,21 @@ impl ServerImpl {
                 match self.update_user_task_impl(&path, &body).await {
                     Ok(R::Status204_TheUserTaskWasUpdatedSuccessfully) => (204, None),
                     Ok(R::Status404_TheUserTaskWithTheGivenKeyWasNotFound(p)) => {
-                        (404, Some(p.detail))
+                        forwarded_problem(404, p)
                     }
                     Ok(R::Status409_TheUserTaskWithTheGivenKeyIsInTheWrongStateCurrently(p)) => {
-                        (409, Some(p.detail))
+                        forwarded_problem(409, p)
                     }
-                    Ok(R::Status503_TheServiceIsCurrentlyUnavailable(p)) => (503, Some(p.detail)),
+                    Ok(R::Status503_TheServiceIsCurrentlyUnavailable(p)) => {
+                        forwarded_problem(503, p)
+                    }
                     Ok(R::Status504_TheRequestTimedOutBetweenTheGatewayAndTheBroker(p)) => {
-                        (504, Some(p.detail))
+                        forwarded_problem(504, p)
                     }
                     Ok(R::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p)) => {
-                        (500, Some(p.detail))
+                        forwarded_problem(500, p)
                     }
-                    Ok(R::Status400_TheProvidedDataIsNotValid(p)) => (400, Some(p.detail)),
+                    Ok(R::Status400_TheProvidedDataIsNotValid(p)) => forwarded_problem(400, p),
                     Err(()) => (500, None),
                 }
             }
@@ -15914,15 +15971,17 @@ impl ServerImpl {
                     ProblemKind::Unavailable,
                     detail,
                 )),
-                s => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                    "Peer error",
-                    500,
-                    if detail.is_empty() {
-                        format!("peer node {node} returned status {s}")
-                    } else {
-                        detail
-                    },
-                )),
+                s => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                    engine_forbidden::or_forbidden(
+                        s,
+                        if detail.is_empty() {
+                            format!("peer node {node} returned status {s}")
+                        } else {
+                            detail
+                        },
+                        |d| problem("Peer error", 500, d),
+                    ),
+                ),
             });
         }
 
@@ -15941,12 +16000,10 @@ impl ServerImpl {
                 ProblemKind::Unavailable,
                 detail,
             ))),
-            Err((_, detail)) => Ok(
-                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                    "Internal error",
-                    500,
-                    detail,
-                )),
+            Err((status, detail)) => Ok(
+                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                    engine_forbidden::internal_or_forbidden(status, detail),
+                ),
             ),
         }
     }
@@ -16049,11 +16106,9 @@ impl ServerImpl {
                         m,
                     ))
                 } else {
-                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                        "Peer error",
-                        s,
-                        m,
-                    ))
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                        engine_forbidden::or_forbidden(s, m, |m| problem("Peer error", s, m)),
+                    )
                 };
             }
         };
@@ -16089,11 +16144,9 @@ impl ServerImpl {
                     problem("Gateway timeout", 504, peer_detail(&r)),
                 )
             }
-            Ok(r) => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                "Peer error",
-                500,
-                peer_detail(&r),
-            )),
+            Ok(r) => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                engine_forbidden::peer_or_forbidden(r.status, peer_detail(&r)),
+            ),
             Err(e) => peer_transport_failure(
                 node,
                 job_key,
@@ -16136,11 +16189,9 @@ impl ServerImpl {
                         m,
                     ))
                 } else {
-                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                        "Peer error",
-                        s,
-                        m,
-                    ))
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                        engine_forbidden::or_forbidden(s, m, |m| problem("Peer error", s, m)),
+                    )
                 };
             }
         };
@@ -16165,11 +16216,9 @@ impl ServerImpl {
                     problem("Gateway timeout", 504, peer_detail(&r)),
                 )
             }
-            Ok(r) => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                "Peer error",
-                500,
-                peer_detail(&r),
-            )),
+            Ok(r) => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                engine_forbidden::peer_or_forbidden(r.status, peer_detail(&r)),
+            ),
             Err(e) => peer_transport_failure(
                 node,
                 job_key,
@@ -16210,11 +16259,9 @@ impl ServerImpl {
                         m,
                     ))
                 } else {
-                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                        "Peer error",
-                        s,
-                        m,
-                    ))
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                        engine_forbidden::or_forbidden(s, m, |m| problem("Peer error", s, m)),
+                    )
                 };
             }
         };
@@ -16245,11 +16292,9 @@ impl ServerImpl {
                     problem("Gateway timeout", 504, peer_detail(&r)),
                 )
             }
-            Ok(r) => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                "Peer error",
-                500,
-                peer_detail(&r),
-            )),
+            Ok(r) => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                engine_forbidden::peer_or_forbidden(r.status, peer_detail(&r)),
+            ),
             Err(e) => peer_transport_failure(
                 node,
                 job_key,
@@ -16445,6 +16490,10 @@ impl ServerImpl {
             // race) so callers can map it to Out::Unavailable instead of a
             // non-retryable 500 during the incident-resolution retry phase.
             Ok(r) if r.status == 503 => Err((503, peer_detail(&r))),
+            // Keep an authorization denial's 403 (#3440).
+            Ok(r) if engine_forbidden::is_forbidden_status(r.status) => {
+                Err((r.status, peer_detail(&r)))
+            }
             Ok(r) => Err((500, peer_detail(&r))),
             Err(e) => Err((e.http_status(), e.to_string())),
         }
@@ -17141,11 +17190,10 @@ impl ServerImpl {
                 );
             }
             // A definite refusal by a partition that applied nothing (#2609).
-            Err(CorrelateError::Rejected(_, detail)) => {
-                return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                    ProblemKind::InvalidArgument,
-                    detail,
-                )));
+            Err(CorrelateError::Rejected(status, detail)) => {
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(
+                    correlate_rejection(status, detail),
+                ));
             }
             Err(
                 e @ (CorrelateError::SubscriptionOpenPending
@@ -17168,11 +17216,14 @@ impl ServerImpl {
                 );
             }
             // An out-of-range businessId (the only engine correlation failure).
-            Err(e @ CorrelateError::Engine(_)) => {
-                return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                    ProblemKind::InvalidArgument,
-                    e.to_string(),
-                )));
+            // An authorization denial keeps its 403 (#3440).
+            Err(CorrelateError::Engine(e)) => {
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(
+                    correlate_rejection(
+                        engine_forbidden::engine_status(&e).unwrap_or(400),
+                        e.to_string(),
+                    ),
+                ));
             }
         };
 
@@ -17384,11 +17435,10 @@ impl ServerImpl {
                 )));
             }
             // A definite refusal by a partition that applied nothing (#2609).
-            Err(CorrelateError::Rejected(_, detail)) => {
-                return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                    ProblemKind::InvalidArgument,
-                    detail,
-                )));
+            Err(CorrelateError::Rejected(status, detail)) => {
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(
+                    correlate_rejection(status, detail),
+                ));
             }
             Err(
                 e @ (CorrelateError::SubscriptionOpenPending
@@ -17411,11 +17461,14 @@ impl ServerImpl {
                 );
             }
             // An out-of-range businessId (the only engine correlation failure).
-            Err(e @ CorrelateError::Engine(_)) => {
-                return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                    ProblemKind::InvalidArgument,
-                    e.to_string(),
-                )));
+            // An authorization denial keeps its 403 (#3440).
+            Err(CorrelateError::Engine(e)) => {
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(
+                    correlate_rejection(
+                        engine_forbidden::engine_status(&e).unwrap_or(400),
+                        e.to_string(),
+                    ),
+                ));
             }
         };
         // No key means this node owns no target partition and every owning peer
@@ -17692,12 +17745,10 @@ impl ServerImpl {
                 ProblemKind::Unavailable,
                 detail,
             ))),
-            Err((_, detail)) => Ok(
-                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                    "Internal error",
-                    500,
-                    detail,
-                )),
+            Err((status, detail)) => Ok(
+                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                    engine_forbidden::internal_or_forbidden(status, detail),
+                ),
             ),
         }
     }
@@ -17953,6 +18004,10 @@ impl ServerImpl {
         {
             Ok(r) if is_ok_status(r.status) => Ok(()),
             Ok(r) if matches!(r.status, 404 | 503) => Err((r.status, peer_detail(&r))),
+            // Keep the owner's authorization denial (#3440).
+            Ok(r) if engine_forbidden::is_forbidden_status(r.status) => {
+                Err((r.status, peer_detail(&r)))
+            }
             Ok(r) => Err((500, peer_detail(&r))),
             // Unknown outcome is safe to retry: re-deleting an evaluation is an
             // idempotent no-op.
@@ -19368,15 +19423,17 @@ impl ServerImpl {
                     504,
                     detail,
                 )),
-                s => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                    "Peer error",
-                    500,
-                    if detail.is_empty() {
-                        format!("peer node {node} returned status {s}")
-                    } else {
-                        detail
-                    },
-                )),
+                s => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                    engine_forbidden::or_forbidden(
+                        s,
+                        if detail.is_empty() {
+                            format!("peer node {node} returned status {s}")
+                        } else {
+                            detail
+                        },
+                        |d| problem("Peer error", 500, d),
+                    ),
+                ),
             });
         }
         let command = Command::AssignUserTask {
@@ -19403,12 +19460,10 @@ impl ServerImpl {
                 ProblemKind::Unavailable,
                 detail,
             ))),
-            Err((_, detail)) => Ok(
-                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                    "Internal error",
-                    500,
-                    detail,
-                )),
+            Err((status, detail)) => Ok(
+                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                    engine_forbidden::internal_or_forbidden(status, detail),
+                ),
             ),
         }
     }
@@ -19469,15 +19524,17 @@ impl ServerImpl {
                     504,
                     detail,
                 )),
-                s => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                    "Peer error",
-                    500,
-                    if detail.is_empty() {
-                        format!("peer node {node} returned status {s}")
-                    } else {
-                        detail
-                    },
-                )),
+                s => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                    engine_forbidden::or_forbidden(
+                        s,
+                        if detail.is_empty() {
+                            format!("peer node {node} returned status {s}")
+                        } else {
+                            detail
+                        },
+                        |d| problem("Peer error", 500, d),
+                    ),
+                ),
             });
         }
         let variables = body
@@ -19514,12 +19571,10 @@ impl ServerImpl {
                 ProblemKind::Unavailable,
                 detail,
             ))),
-            Err((_, detail)) => Ok(
-                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                    "Internal error",
-                    500,
-                    detail,
-                )),
+            Err((status, detail)) => Ok(
+                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                    engine_forbidden::internal_or_forbidden(status, detail),
+                ),
             ),
         }
     }
@@ -19815,15 +19870,17 @@ impl ServerImpl {
                     504,
                     detail,
                 )),
-                s => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                    "Peer error",
-                    500,
-                    if detail.is_empty() {
-                        format!("peer node {node} returned status {s}")
-                    } else {
-                        detail
-                    },
-                )),
+                s => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                    engine_forbidden::or_forbidden(
+                        s,
+                        if detail.is_empty() {
+                            format!("peer node {node} returned status {s}")
+                        } else {
+                            detail
+                        },
+                        |d| problem("Peer error", 500, d),
+                    ),
+                ),
             });
         }
         let command = Command::unassign_user_task(user_task_key);
@@ -19846,12 +19903,10 @@ impl ServerImpl {
                 ProblemKind::Unavailable,
                 detail,
             ))),
-            Err((_, detail)) => Ok(
-                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                    "Internal error",
-                    500,
-                    detail,
-                )),
+            Err((status, detail)) => Ok(
+                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                    engine_forbidden::internal_or_forbidden(status, detail),
+                ),
             ),
         }
     }
@@ -19920,15 +19975,17 @@ impl ServerImpl {
                     504,
                     detail,
                 )),
-                s => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                    "Peer error",
-                    500,
-                    if detail.is_empty() {
-                        format!("peer node {node} returned status {s}")
-                    } else {
-                        detail
-                    },
-                )),
+                s => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                    engine_forbidden::or_forbidden(
+                        s,
+                        if detail.is_empty() {
+                            format!("peer node {node} returned status {s}")
+                        } else {
+                            detail
+                        },
+                        |d| problem("Peer error", 500, d),
+                    ),
+                ),
             });
         }
 
@@ -20002,12 +20059,10 @@ impl ServerImpl {
                 ProblemKind::Unavailable,
                 detail,
             ))),
-            Err((_, detail)) => Ok(
-                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                    "Internal error",
-                    500,
-                    detail,
-                )),
+            Err((status, detail)) => Ok(
+                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                    engine_forbidden::internal_or_forbidden(status, detail),
+                ),
             ),
         }
     }
@@ -24050,11 +24105,9 @@ impl ServerImpl {
                 ProblemKind::Unavailable,
                 detail,
             )),
-            _ => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                "Internal error",
-                500,
-                detail,
-            )),
+            other => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                engine_forbidden::internal_or_forbidden(other, detail),
+            ),
         };
         let (event, forwarded_meta) = match self
             .apply_or_forward_instance_less_create(command, None)
@@ -24320,17 +24373,19 @@ impl ServerImpl {
                         .engine
                         .deploy_partition()
                         .with(move |engine: &mut Journal| {
-                            let (events, commit) =
-                                engine.apply_command(command).map_err(|e| e.to_string())?;
+                            let (events, commit) = engine.apply_command(command).map_err(|e| {
+                                let title = engine_forbidden::engine_status(&e)
+                                    .map_or(DEPLOY_INVALID, deploy_error_title);
+                                (title, e.to_string())
+                            })?;
                             let resolution =
                                 nano_server_raft::deploy_resolution::resolve_deployment(
                                     engine.state(),
                                     &requested,
                                 );
-                            Ok::<_, String>((events, commit, resolution))
+                            Ok::<_, (&'static str, String)>((events, commit, resolution))
                         })
-                        .await
-                        .map_err(|detail| (DEPLOY_INVALID, detail))?;
+                        .await?;
                     // Durability first.
                     commit.wait().await;
                     (events, resolution)
@@ -25348,6 +25403,9 @@ impl ServerImpl {
 
             // #3703: resume a committed manual observer promotion's lineage.
             let promoted = server.recover_promoted_lineage_at_boot(&topology);
+            // #3704: adopted lineages boot as receivers, never re-form the old
+            // quorum (see `recover_adopted_lineages_at_boot`).
+            let adopted = server.recover_adopted_lineages_at_boot(&topology);
 
             // Host a member for every partition this node replicates. For a
             // partition this node OWNS, the Raft state machine drives the SAME
@@ -25370,7 +25428,10 @@ impl ServerImpl {
                 // FRESH receiver (empty log) after the probe instead; a partition
                 // with no incumbent resumes its on-disk lineage there. Followers
                 // (non-owned replicas) host now — a learner never campaigns.
-                if server.reclaim_via_handoff && topology.leader_of(p) == topology.node_id {
+                if server.reclaim_via_handoff
+                    && topology.leader_of(p) == topology.node_id
+                    && !adopted.contains_key(&p)
+                {
                     continue;
                 }
                 // A partition this node OWNS is served + exported locally; its
@@ -25392,6 +25453,12 @@ impl ServerImpl {
                 if let Some(epoch) = promoted.as_ref().and_then(|m| m.epoch_of(p)) {
                     server
                         .resume_promoted_partition(p, epoch, engine, transport.clone())
+                        .await;
+                    continue;
+                }
+                if let Some(entry) = adopted.get(&p) {
+                    server
+                        .host_adopted_receiver(p, *entry, engine, transport.clone(), evict_terminal)
                         .await;
                     continue;
                 }
@@ -25682,6 +25749,10 @@ impl ServerImpl {
                 // Phase E: a reachable peer leads this owned partition — defer to a
                 // leadership hand-off (recovery tick) instead of forming a competing
                 // group. Leave the member an uninitialized receiver.
+                // #3704: likewise an adopted lineage never forms the old group.
+                if adopted.contains_key(&p) {
+                    continue;
+                }
                 if handoff_incumbents.contains(&p) {
                     tracing::info!(
                         "raft: node {} deferring partition {p} to leadership hand-off (a peer leads it)",
@@ -26586,22 +26657,18 @@ impl ServerImpl {
             // would discard that log and form a competing lineage at a term that
             // ties the incumbent's (the two-lineage split). Elect instead.
             if let Some(part) = self.raft.get(p)
-                && !part.is_shutdown()
-                && {
-                    let metrics = part.raft.metrics();
-                    let m = metrics.borrow();
-                    let voters: Vec<u64> = m.membership_config.membership().voter_ids().collect();
-                    voters == [me]
-                }
+                && crate::promoted_lineage_server::is_live_sole_voter(&part, me)
             {
-                if let Err(e) = part.raft.trigger().elect().await {
-                    tracing::warn!(
-                        partition = p,
-                        "leader-durable: could not trigger election: {e}"
-                    );
+                // #4280: never lead while the adoption record stands; the
+                // rebuild lock serializes this with a concurrent adoption.
+                match self.elect_sole_voter_core(p, &part).await {
+                    Some(true) => {
+                        state.misses.remove(&p);
+                        continue;
+                    }
+                    Some(false) => continue,
+                    None => {}
                 }
-                state.misses.remove(&p);
-                continue;
             }
             if self.designated_successor(p).await == Some(me as u32) {
                 let next_epoch = self.next_promotion_epoch(p);
@@ -26902,6 +26969,11 @@ impl ServerImpl {
     ) -> Option<Arc<crate::raft::RaftPartition>> {
         let topology = self.engine.topology().clone();
         let me = topology.node_id as u64;
+        // #4280: supersede an adoption durably before the new group exists;
+        // a staged observer promotion retires it only once it commits.
+        if !require_seeded && !self.supersede_adoption_before_leading(p, None) {
+            return None;
+        }
 
         // Tear down the stale group (a learner of the dead leader) before
         // replacing it, so its openraft task and sockets are released. This also
@@ -26963,6 +27035,9 @@ impl ServerImpl {
             );
             part.raft.shutdown().await.ok();
             return None;
+        }
+        if !require_seeded {
+            self.clear_adoption_pin(p);
         }
         metrics::record_promote(p);
         // Block until this fresh single-voter group has actually elected itself
@@ -27243,6 +27318,9 @@ impl ServerImpl {
             &reserved,
         )
         .await?;
+        // #4280 review: the marker committed; only now retire the adoptions.
+        self.retire_adoptions_after_promotion_commit(&promoted_parts)
+            .await;
         // Phase 2: every partition is promoted. Publish them (unstage), then
         // announce each and re-add the members as learners, then fence
         // returning voters.
@@ -27793,6 +27871,8 @@ impl ServerImpl {
         // and the vote is never transferred to a node whose watermark a
         // restart could lose.
         let reserved_epoch = if accepted {
+            // #4280 review: serialize with an adoption of `partition`.
+            let _rebuild_guard = self.partition_rebuild_lock(partition).lock_owned().await;
             self.reserve_handoff_epoch(partition, incumbent_epoch.saturating_add(1), incumbent_node)
                 .ok()
         } else {
@@ -27844,46 +27924,6 @@ impl ServerImpl {
             .await
             .ok();
         }
-    }
-
-    /// Requester side: durably reserve the hand-off promotion epoch, at least
-    /// `offered` but above any lineage this node already formed (#3479 review;
-    /// see [`handoff_reservation_epoch`]), and return it (a test hook can force
-    /// the failure path).
-    fn reserve_handoff_epoch(
-        &self,
-        partition: u64,
-        offered: u64,
-        incumbent_node: Option<u64>,
-    ) -> std::io::Result<u64> {
-        #[cfg(test)]
-        if self
-            .fail_handoff_reservation
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            return Err(std::io::Error::other("injected reservation failure"));
-        }
-        let mut prior = self
-            .handoff_reservation
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let mut formed = self
-            .promotion_formed_epoch
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let marker = self.formed_epoch_marker(partition);
-        let retained =
-            restart_safe_formed_epoch(formed.get(&partition).copied(), marker.as_deref())?;
-        let key = HandoffReservation {
-            offered,
-            incumbent_node,
-            epoch: 0,
-        };
-        let own = same_handoff_reservation(prior.get(&partition).copied(), key);
-        let epoch = handoff_reservation_epoch(offered, retained, own);
-        record_assigned_promotion_epoch(&mut formed, partition, epoch, marker.as_deref())?;
-        prior.insert(partition, HandoffReservation { epoch, ..key });
-        Ok(epoch)
     }
 
     /// Incumbent side: the returning owner `requester_node` confirmed it
@@ -27964,6 +28004,10 @@ impl ServerImpl {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&partition);
+        // #4280 review: retire a reserved adoption before campaigning.
+        if !self.release_adoption_after_handoff(partition).await {
+            return;
+        }
         // The incumbent committed a membership naming THIS node the sole voter and
         // stepped down, so the group is momentarily leaderless. Campaign now, on
         // the inherited lineage, rather than waiting out an election timeout: a
@@ -29046,14 +29090,28 @@ impl ServerImpl {
         _rebuild_guard: tokio::sync::OwnedMutexGuard<()>,
     ) -> bool {
         use crate::raft::RaftPartition;
+        // #3704 review: the fast path is only for a COMPLETED adoption; while
+        // one is still pending its record may be missing, so fall through and
+        // persist it before acknowledging.
         if let Some((epoch, _)) = expected
             && self.receiver_adopted_for(p) == Some((epoch, leader_node))
+            && !self.promotion_adoption_pending(p)
         {
             return true;
         }
         let adoption_token = self.promotion_adoption_token(p);
         if let Some((epoch, generation)) = expected
             && (adoption_token != generation || !self.promotion_epoch_is(p, epoch, leader_node))
+        {
+            return false;
+        }
+        // #3704: a returning voter stepping down to a promoted observer's
+        // lineage records the adoption durably, and discards its old voting
+        // log, BEFORE it acknowledges; a restart then boots it as a receiver
+        // and never re-forms the old quorum. A failure leaves the adoption
+        // pending, so the member stays fenced and a re-announcement retries.
+        if let Some((epoch, _)) = expected
+            && !self.persist_adopted_lineage(p, epoch, leader_node)
         {
             return false;
         }
@@ -29095,14 +29153,8 @@ impl ServerImpl {
         {
             Ok(part) => {
                 let part = Arc::new(part);
-                self.install_raft_group(p, part.clone(), adoption_token);
-                self.bind_unseeded_generation(p, &part);
-                if let Some((epoch, _)) = expected {
-                    self.receiver_adopted
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(p, (epoch, leader_node));
-                }
+                // #3704 review: pin, then publish (see the helper).
+                self.publish_rebuilt_receiver(p, &part, leader_node, expected, adoption_token);
                 #[cfg(test)]
                 self.rebuild_depth_probe
                     .receiver_rebuilds
@@ -29242,7 +29294,9 @@ impl ServerImpl {
             .and_then(|old| old.raft.metrics().borrow().current_leader)
             .map(|l| l != me)
             .unwrap_or(false);
-        let fresh_receiver = !i_own || peer_leads;
+        let Some((adopted_receiver, disposable)) = self.adopted_recovery_gate(p, me).await else {
+            return false;
+        };
         // In `quorum` mode (the default) a followed partition is a VOTER: its
         // durable log + persisted vote back the write quorum, so recovering it
         // onto an empty volatile log would discard committed state and could let
@@ -29256,9 +29310,11 @@ impl ServerImpl {
         // observer (ADR 0072) is a non-voting learner of every group in BOTH
         // modes, so — like a leader-durable follower — it is disposable and
         // always resyncs fresh after a shutdown or divergence.
-        let voter_must_resume = !follower_is_disposable_learner(
-            self.replication_mode == ReplicationMode::LeaderDurable,
-            topology.is_local_observer(),
+        let (fresh_receiver, voter_must_resume) = crate::adopted_lineage_guard::recovery_rebuild(
+            adopted_receiver,
+            disposable,
+            i_own,
+            peer_leads,
         );
         // A DIVERGED quorum voter cannot be resynced in place: the fresh-receiver
         // path rebuilds its voting identity on an empty volatile log, discarding
@@ -29337,10 +29393,14 @@ impl ServerImpl {
                 // A resumed durable log is the OLD lineage: it must not bind a
                 // promotion adopted before this recovery took the lock (#3479
                 // review), so only a fresh receiver may clear the mark.
-                let observed = recovery_install_adoption_token(rebuilt_fresh, adoption_token);
+                // #3704 review: and only once the adoption is recorded.
+                let observed = self.adoption_token_if_persisted(
+                    p,
+                    recovery_install_adoption_token(rebuilt_fresh, adoption_token),
+                );
                 let part = Arc::new(part);
-                self.install_raft_group(p, part.clone(), observed);
-                self.bind_unseeded_generation(p, &part);
+                // #3704 / #4280 review: pin, hold, then publish (see the helper).
+                self.publish_recovered_group(p, &part, observed, rebuilt_fresh && adopted_receiver);
                 tracing::info!(
                     "raft: node {me} auto-recovered shutdown partition {p} ({})",
                     if divergence.is_some() {
@@ -32686,7 +32746,9 @@ impl ServerImpl {
             ) => Err((409, e.to_string())),
             Err(e @ EngineError::JobUpdateInvalid { .. }) => Err((400, e.to_string())),
             Err(e) => Err((
-                business_id_rejection_status(&e).unwrap_or(500),
+                business_id_rejection_status(&e)
+                    .or_else(|| engine_forbidden::engine_status(&e))
+                    .unwrap_or(500),
                 e.to_string(),
             )),
         }
@@ -35224,16 +35286,6 @@ impl ServerImpl {
                 );
             }
         };
-        let catalogue = match self.definition_catalogue().await {
-            Ok(catalogue) => catalogue,
-            Err(detail) => {
-                return Ok(
-                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                        statistics_unavailable(detail),
-                    ),
-                );
-            }
-        };
         let mut groups: std::collections::BTreeMap<String, (i64, i64)> =
             std::collections::BTreeMap::new();
         for inst in instances {
@@ -35246,6 +35298,17 @@ impl ServerImpl {
                 counts.0 += 1;
             }
         }
+        let ids: Vec<String> = groups.keys().cloned().collect();
+        let catalogue = match self.definition_catalogue(&ids).await {
+            Ok(catalogue) => catalogue,
+            Err(detail) => {
+                return Ok(
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                        statistics_unavailable(detail),
+                    ),
+                );
+            }
+        };
         let mut items: Vec<models::ProcessDefinitionInstanceStatisticsResult> = groups
             .into_iter()
             .map(|(id, (without, with))| {
@@ -35330,7 +35393,7 @@ impl ServerImpl {
                 );
             }
         };
-        let catalogue = match self.definition_catalogue().await {
+        let catalogue = match self.definition_catalogue(std::slice::from_ref(id)).await {
             Ok(catalogue) => catalogue,
             Err(detail) => {
                 return Ok(
@@ -35490,16 +35553,6 @@ impl ServerImpl {
             String,
             (String, i32, std::collections::BTreeSet<u64>),
         > = std::collections::BTreeMap::new();
-        let catalogue = match self.definition_catalogue().await {
-            Ok(catalogue) => catalogue,
-            Err(detail) => {
-                return Ok(
-                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                        statistics_unavailable(detail),
-                    ),
-                );
-            }
-        };
         let errors = match self.active_incident_errors().await {
             Ok(facts) => facts,
             Err((_, detail)) => {
@@ -35531,6 +35584,22 @@ impl ServerImpl {
                 .2
                 .insert(inst.key);
         }
+        let ids: Vec<String> = groups
+            .values()
+            .map(|(id, _, _)| id.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let catalogue = match self.definition_catalogue(&ids).await {
+            Ok(catalogue) => catalogue,
+            Err(detail) => {
+                return Ok(
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                        statistics_unavailable(detail),
+                    ),
+                );
+            }
+        };
         let mut items: Vec<models::IncidentProcessInstanceStatisticsByDefinitionResult> = groups
             .into_iter()
             .map(|(key, (id, version, instances))| {
@@ -38565,7 +38634,9 @@ fn buffered_publication_undelivered(
 pub(crate) fn publish_rejection_status(e: &EngineError) -> u16 {
     match e {
         EngineError::MessageAlreadyExists { .. } | EngineError::MessageRetryMismatch { .. } => 409,
-        _ => business_id_rejection_status(e).unwrap_or(400),
+        _ => business_id_rejection_status(e)
+            .or_else(|| engine_forbidden::engine_status(e))
+            .unwrap_or(400),
     }
 }
 
@@ -45617,54 +45688,6 @@ fn record_assigned_promotion_epoch(
     }
 }
 
-/// The hand-off epoch a requester reserves (#3479 review): the incumbent's
-/// `offered` epoch (`incumbent + 1`), unless the requester's retained
-/// formed-epoch watermark already reaches it. Then the requester formed that
-/// lineage itself (a fresh promotion before a restart), so it steps past it,
-/// except when the watermark is its own earlier reservation for this hand-off
-/// (an idempotent retry reuses it).
-fn handoff_reservation_epoch(offered: u64, retained: Option<u64>, prior: Option<u64>) -> u64 {
-    match retained {
-        Some(w) if w >= offered => {
-            if prior == Some(w) {
-                w
-            } else {
-                w.saturating_add(1)
-            }
-        }
-        _ => offered,
-    }
-}
-
-/// A requester's durable hand-off reservation (#3479 review), tagged with the
-/// hand-off it belongs to: the incumbent's `offered` epoch and node.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct HandoffReservation {
-    offered: u64,
-    incumbent_node: Option<u64>,
-    epoch: u64,
-}
-
-/// The epoch of `prior` if it was reserved for the SAME hand-off as `current`
-/// (same offer from the same incumbent), else `None` (#3479 review). Only an
-/// idempotent retry may reuse a reservation; a different incumbent offering
-/// the same epoch is a different inherited log and must step past it.
-fn same_handoff_reservation(
-    prior: Option<HandoffReservation>,
-    current: HandoffReservation,
-) -> Option<u64> {
-    match prior {
-        Some(p)
-            if p.offered == current.offered
-                && p.incumbent_node.is_some()
-                && p.incumbent_node == current.incumbent_node =>
-        {
-            Some(p.epoch)
-        }
-        _ => None,
-    }
-}
-
 /// Durably records `epoch` as the formed-epoch watermark (#3479 review):
 /// temp write + fsync + atomic rename + directory fsync.
 fn persist_promotion_formed_epoch(marker: &Path, epoch: u64) -> std::io::Result<()> {
@@ -46246,6 +46269,8 @@ mod inherited_pipes;
 #[cfg(test)]
 mod clustered_startup_tests;
 
+#[cfg(test)]
+mod forbidden_adapters_tests;
 #[cfg(test)]
 mod subscription_placement_tests;
 

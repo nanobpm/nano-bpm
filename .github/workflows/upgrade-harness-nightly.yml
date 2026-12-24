@@ -41,6 +41,8 @@ on:
       - 'server/crates/nano-server-storage/src/**'
       # /cluster TLS interop (#2742).
       - 'server/tests/cluster_tls_interop_e2e.rs'
+      # Downgrade refusal with the previous release's binary (#4005).
+      - 'server/tests/downgrade_refusal_e2e.rs'
       - 'server/tests/support/tls_cluster.rs'
       - 'server/crates/nano-server-net/src/cluster_tls*.rs'
       - 'server/crates/nano-server-net/src/cluster_ca.rs'
@@ -221,5 +223,60 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cluster-tls-interop-logs
+          path: ${{ runner.temp }}/upgrade/runs/**/*.log
+          if-no-files-found: ignore
+
+  # Downgrade refusal with a real previous-release binary (#4005): this build
+  # writes fenced, snapshotted storage on a single node; the newest release
+  # whose Event enum predates the fence record (derived from git, cached by
+  # tag) must refuse it fail closed, without serving it and without changing
+  # the journal or snapshot. The in-process counterpart with a frozen reader
+  # contract is crates/nano-server-storage/tests/cross_release_recovery.rs.
+  downgrade-refusal:
+    name: downgrade-refusal (previous release binary over HEAD's fenced storage)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # the old release is resolved and built from its tag
+      - name: Build tools
+        uses: ./.github/actions/build-tools
+        with:
+          mold: 'true'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - name: REST codegen (Java + uv, also used for the old tag's build)
+        uses: ./.github/actions/rest-codegen
+      - name: Resolve the previous release
+        # Always derived: the dispatch `tag` input names a capability baseline,
+        # which may already know the fence record.
+        id: old
+        run: |
+          tag=$(scripts/upgrade-harness.sh downgrade-ref)
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - name: Cache the previous release binary
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/upgrade/bin
+          key: upgrade-harness-old-bin-${{ runner.os }}-${{ steps.old.outputs.tag }}
+      - name: Restore the cached openapi-generator JAR (#1684)
+        uses: ./.github/actions/openapi-generator-cache
+      - name: Generate HEAD's codegen and stub the console
+        run: |
+          make generate
+          mkdir -p console/dist
+          [ -f console/dist/index.html ] || echo stub > console/dist/index.html
+      - name: Run the downgrade refusal scenario
+        env:
+          NANO_UPGRADE_SCRATCH: ${{ runner.temp }}/upgrade/runs
+          OLD_TAG: ${{ steps.old.outputs.tag }}
+        run: scripts/upgrade-harness.sh downgrade-run "$RUNNER_TEMP/upgrade" "$OLD_TAG"
+      - name: Upload server logs on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: downgrade-refusal-logs
           path: ${{ runner.temp }}/upgrade/runs/**/*.log
           if-no-files-found: ignore

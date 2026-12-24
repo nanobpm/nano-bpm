@@ -173,12 +173,12 @@ impl ServerImpl {
                     Err((503, detail)) => Resp::Status503_TheServiceIsCurrentlyUnavailable(
                         rejection(ProblemKind::Unavailable, detail),
                     ),
-                    Err((_, detail)) => {
-                        Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                            "Job completion failed",
-                            500,
-                            detail,
-                        ))
+                    Err((status, detail)) => {
+                        Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                            engine_forbidden::or_forbidden(status, detail, |d| {
+                                problem("Job completion failed", 500, d)
+                            }),
+                        )
                     }
                 },
             );
@@ -305,21 +305,19 @@ impl ServerImpl {
                     ),
                 )))
             }
-            Err(e) => {
-                Ok(match business_id_rejection_status(&e) {
-                    Some(400) => Resp::Status400_TheProvidedDataIsNotValid(problem(
-                        "Invalid business id",
-                        400,
-                        e.to_string(),
-                    )),
-                    Some(_) => Resp::Status409_TheJobWithTheGivenKeyIsInTheWrongStateCurrently(
-                        rejection(ProblemKind::InvalidState, e.to_string()),
-                    ),
-                    None => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                        problem("Internal error", 500, e.to_string()),
-                    ),
-                })
-            }
+            Err(e) => Ok(match business_id_rejection_status(&e) {
+                Some(400) => Resp::Status400_TheProvidedDataIsNotValid(problem(
+                    "Invalid business id",
+                    400,
+                    e.to_string(),
+                )),
+                Some(_) => Resp::Status409_TheJobWithTheGivenKeyIsInTheWrongStateCurrently(
+                    rejection(ProblemKind::InvalidState, e.to_string()),
+                ),
+                None => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                    engine_problem(&e, "Internal error"),
+                ),
+            }),
         }
     }
 
@@ -462,12 +460,12 @@ impl ServerImpl {
                     Err((503, detail)) => Resp::Status503_TheServiceIsCurrentlyUnavailable(
                         rejection(ProblemKind::Unavailable, detail),
                     ),
-                    Err((_, detail)) => {
-                        Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                            "Job failure failed",
-                            500,
-                            detail,
-                        ))
+                    Err((status, detail)) => {
+                        Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                            engine_forbidden::or_forbidden(status, detail, |d| {
+                                problem("Job failure failed", 500, d)
+                            }),
+                        )
                     }
                 },
             );
@@ -571,10 +569,9 @@ impl ServerImpl {
                 ),
             )),
             Err(e) => Ok(
-                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
+                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(engine_problem(
+                    &e,
                     "Internal error",
-                    500,
-                    e.to_string(),
                 )),
             ),
         }
@@ -699,12 +696,12 @@ impl ServerImpl {
                     Err((503, detail)) => Resp::Status503_TheServiceIsCurrentlyUnavailable(
                         rejection(ProblemKind::Unavailable, detail),
                     ),
-                    Err((_, detail)) => {
-                        Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                            "Job error failed",
-                            500,
-                            detail,
-                        ))
+                    Err((status, detail)) => {
+                        Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                            engine_forbidden::or_forbidden(status, detail, |d| {
+                                problem("Job error failed", 500, d)
+                            }),
+                        )
                     }
                 },
             );
@@ -804,10 +801,9 @@ impl ServerImpl {
                 )),
             ),
             Err(e) => Ok(
-                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
+                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(engine_problem(
+                    &e,
                     "Internal error",
-                    500,
-                    e.to_string(),
                 )),
             ),
         }
@@ -1451,11 +1447,11 @@ impl ServerImpl {
             // variant — but we preserve the real upstream status in the
             // ProblemDetail body for troubleshooting, mirroring the other
             // forwarders in this file (see `forward_resolve_incident`).
-            other => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                "Upstream error",
-                other,
-                detail,
-            )),
+            other => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                engine_forbidden::or_forbidden(other, detail, |d| {
+                    problem("Upstream error", other, d)
+                }),
+            ),
         };
 
         if let Err((status, detail)) = self

@@ -507,22 +507,26 @@ impl Issuer {
             .ok_or_else(|| AuthError::new(NAME, AuthFailureReason::InvalidCredential))?;
         let mut p = Principal::new(id, PrincipalKind::User, NAME)
             .with_namespace(format!("oidc:{}", self.name));
-        p.groups = self.groups_of(&claims);
+        (p.groups, p.groups_claim_present) = self.groups_of(&claims);
         p.claims = claims;
         Ok(p)
     }
 
-    fn groups_of(&self, claims: &Claims) -> Vec<String> {
+    /// The groups claim's values, and whether the claim was present (#2829):
+    /// an explicit empty list is present, an absent claim is not.
+    fn groups_of(&self, claims: &Claims) -> (Vec<String>, bool) {
         let Some(g) = &self.groups_claim else {
-            return Vec::new();
+            return (Vec::new(), false);
         };
         match claims.get(g) {
-            Some(serde_json::Value::String(s)) => vec![s.clone()],
-            Some(serde_json::Value::Array(a)) => a
-                .iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect(),
-            _ => Vec::new(),
+            Some(serde_json::Value::String(s)) => (vec![s.clone()], true),
+            Some(serde_json::Value::Array(a)) => (
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect(),
+                true,
+            ),
+            _ => (Vec::new(), false),
         }
     }
 
@@ -545,7 +549,7 @@ impl Issuer {
             }
         };
         let mut p = Principal::new(id, kind, NAME).with_namespace(format!("oidc:{}", self.name));
-        p.groups = self.groups_of(&claims);
+        (p.groups, p.groups_claim_present) = self.groups_of(&claims);
         p.claims = claims;
         Ok(p)
     }

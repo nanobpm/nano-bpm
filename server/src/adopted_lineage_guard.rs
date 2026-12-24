@@ -1,0 +1,328 @@
+//! Inbound Raft RPC guard for a receiver of an adopted lineage (#3704).
+//!
+//! A node that stepped down to a promoted observer's lineage hosts the
+//! partition as a fresh receiver: an empty log and an EMPTY membership. The
+//! generic lineage guard (`nano_server_raft::lineage_guard`) accepts every
+//! sender while the membership is empty, so an original leader that never
+//! adopted the promotion could reach the receiver, hand it the old voting
+//! membership and re-form the old quorum beside the promoted observer.
+//!
+//! A receiver pinned to an adopted lineage therefore accepts a leader or
+//! candidate only when it is:
+//!
+//! - the leader of the promotion register (the adopted leader at the
+//!   adopted epoch, or the leader of a later promotion this node adopted:
+//!   adopting a higher epoch moves the register first), or
+//! - a voter of the membership the receiver already holds, which only the
+//!   accepted lineage can have written (the lineage's own successors).
+//!
+//! [`refuses`] is the pure decision; the server gathers its inputs.
+
+/// Whether a receiver refuses a Raft RPC sent by `sender` as leader or
+/// candidate. `pinned`: the partition follows an adopted lineage;
+/// `register_leader`: the leader of its promotion register; `members`: the
+/// voters of the receiver's effective and committed memberships.
+pub(crate) fn refuses(
+    pinned: bool,
+    register_leader: Option<u64>,
+    members: &[u64],
+    sender: Option<u64>,
+) -> bool {
+    if !pinned {
+        return false;
+    }
+    let s = match sender {
+        Some(s) => s,
+        None => return false,
+    };
+    if register_leader == Some(s) {
+        return false;
+    }
+    let mut i = 0;
+    while i < members.len() {
+        if members[i] == s {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether an install advances `p`'s pin to the promotion register
+/// (#3704 review): an install that completes the adoption (`token_completes`,
+/// a non-zero adoption token, i.e. the register is durably recorded) always
+/// does. A fresh rebuild of an adopted receiver with a 0 token (its newer
+/// adoption is NOT recorded) pins the register only when nothing is pinned
+/// yet; an existing pin is the last COMPLETED adoption and must be kept, or a
+/// duplicate announcement of the unrecorded register would take the
+/// completed-adoption fast path and acknowledge without persisting it.
+pub(crate) fn pin_advances(
+    token_completes: bool,
+    adopted_receiver: bool,
+    already_pinned: bool,
+) -> bool {
+    token_completes || (adopted_receiver && !already_pinned)
+}
+
+/// The pin an installer sets BEFORE it publishes a receiver that completes
+/// a pending adoption (#3704 review): the promotion `register` `(epoch,
+/// leader)` when the install completes an adoption (`completes`: a non-zero
+/// adoption token) of another node's lineage. `None` leaves the pin as it
+/// is. Setting it before publication closes the window in which the empty
+/// receiver would accept the old lineage.
+pub(crate) fn pin_before_publish(
+    completes: bool,
+    register: Option<(u64, u64)>,
+    me: u64,
+    no_leader: u64,
+) -> Option<(u64, u64)> {
+    if !completes {
+        return None;
+    }
+    match register {
+        Some((epoch, leader)) if leader != me && leader != no_leader => Some((epoch, leader)),
+        _ => None,
+    }
+}
+
+/// How a shutdown recovery rebuilds a partition (#3704 review):
+/// `(fresh_receiver, voter_must_resume)`. A node that adopted another
+/// lineage (`adopted_receiver`) is a receiver of it in every mode: it is
+/// always rebuilt fresh and never resumes its old voting log, which would
+/// restore the original voting membership. Otherwise a quorum voter resumes
+/// its durable log and a disposable learner (`disposable`) rebuilds fresh
+/// when another node leads.
+pub(crate) fn recovery_rebuild(
+    adopted_receiver: bool,
+    disposable: bool,
+    i_own: bool,
+    peer_leads: bool,
+) -> (bool, bool) {
+    if adopted_receiver {
+        return (true, false);
+    }
+    (!i_own || peer_leads, !disposable)
+}
+
+/// Whether a shutdown recovery must leave `p` down (#4280 review): a
+/// non-adopted node that holds a VOTING role in the dead core's committed
+/// membership (`voter`), in the mode where a follower is a disposable
+/// learner, while that core ran on a VOLATILE log (`volatile`: a receiver
+/// the hand-off or failover made the voter). Rebuilding it as an empty
+/// receiver drops the group's voter, and resuming the durable member
+/// directory resumes an empty or older lineage: there is nothing of the
+/// voter's lineage to resume, so recovery fails closed. Pure.
+pub(crate) fn volatile_voter_refuses_recovery(
+    adopted_receiver: bool,
+    disposable: bool,
+    volatile: bool,
+    voter: bool,
+) -> bool {
+    !adopted_receiver && disposable && volatile && voter
+}
+
+/// What the adoption record says about a partition, for [`pin_release`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecordState {
+    /// No entry: nothing fences the partition durably.
+    Absent,
+    /// A standing adoption (no hand-off reserved).
+    Adopted,
+    /// A hand-off reservation from the adopted incumbent is in flight.
+    HandoffReserved,
+    /// The record cannot be read: fail closed, as if adopted.
+    Unreadable,
+}
+
+/// What to do with a set adopted-lineage pin (#4280 review). Pure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PinRelease {
+    /// Keep the pin (and the record).
+    Keep,
+    /// This node holds a voting role but the record cannot be read: keep
+    /// the pin and report failure, so the caller never leads on it.
+    Refuse,
+    /// This node holds a voting role and the record is absent or reserved
+    /// for a hand-off: retire the entry durably FIRST (an absent entry
+    /// repeats the directory barrier, so a retry after a failed fsync never
+    /// skips it), then clear the pin.
+    RetireThenRelease,
+}
+
+/// Decides [`PinRelease`] from the record state and whether this node holds
+/// a voting role in the receiver's membership. Only the voting role ever
+/// releases the pin, and only a reserved hand-off (never a standing
+/// adoption) is retired by it. While a manual observer promotion has
+/// `staged` the partition's lineage (its marker not committed yet), nothing
+/// is released: the hold stays until the commit retires the adoption, so a
+/// failed staging never discards a lineage that acknowledged writes.
+pub(crate) fn pin_release(record: RecordState, voter: bool, staged: bool) -> PinRelease {
+    if staged {
+        return PinRelease::Keep;
+    }
+    match (record, voter) {
+        (RecordState::Absent | RecordState::HandoffReserved, true) => PinRelease::RetireThenRelease,
+        (RecordState::Unreadable, true) => PinRelease::Refuse,
+        _ => PinRelease::Keep,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        PinRelease, RecordState, pin_advances, pin_before_publish, pin_release, recovery_rebuild,
+        refuses, volatile_voter_refuses_recovery,
+    };
+
+    /// #4280 review: only a non-adopted disposable-mode voter whose core ran
+    /// on a volatile log is left down; every other shape recovers.
+    #[test]
+    fn a_volatile_sole_voter_is_never_rebuilt_as_an_empty_receiver() {
+        for a in [false, true] {
+            for d in [false, true] {
+                for o in [false, true] {
+                    for v in [false, true] {
+                        assert_eq!(
+                            volatile_voter_refuses_recovery(a, d, o, v),
+                            !a && d && o && v
+                        );
+                    }
+                }
+            }
+        }
+        assert!(volatile_voter_refuses_recovery(false, true, true, true));
+    }
+
+    /// #4280 review: an accepted hand-off reservation alone (record retired,
+    /// membership still empty) keeps the pin; only the voting role releases
+    /// it, and a standing record never does.
+    #[test]
+    fn the_pin_is_released_only_once_this_node_is_a_voter() {
+        use PinRelease::{Keep, Refuse, RetireThenRelease};
+        use RecordState::{Absent, Adopted, HandoffReserved, Unreadable};
+        assert_eq!(pin_release(Absent, false, false), Keep);
+        // An absent entry still runs the retirement (its directory barrier).
+        assert_eq!(pin_release(Absent, true, false), RetireThenRelease);
+        // A standing adoption is never released by a voting role.
+        assert_eq!(pin_release(Adopted, true, false), Keep);
+        assert_eq!(pin_release(Adopted, false, false), Keep);
+        // A reserved hand-off keeps the fence until the vote arrives.
+        assert_eq!(pin_release(HandoffReserved, false, false), Keep);
+        assert_eq!(pin_release(HandoffReserved, true, false), RetireThenRelease);
+        // Fail closed on an unreadable record.
+        assert_eq!(pin_release(Unreadable, true, false), Refuse);
+        assert_eq!(pin_release(Unreadable, false, false), Keep);
+    }
+
+    /// #4246 review: an inbound RPC during a manual observer promotion's
+    /// staging never releases the pin (and so the proposal hold) of a staged
+    /// partition, whatever the record says.
+    #[test]
+    fn a_staged_partition_never_releases_its_pin() {
+        use RecordState::{Absent, Adopted, HandoffReserved, Unreadable};
+        for r in [Absent, Adopted, HandoffReserved, Unreadable] {
+            for v in [false, true] {
+                assert_eq!(pin_release(r, v, true), PinRelease::Keep);
+            }
+        }
+    }
+
+    const NL: u64 = u64::MAX;
+
+    /// Only an install that completes an adoption of another node's lineage
+    /// pins the receiver, and it pins the register's adoption.
+    #[test]
+    fn a_completing_install_pins_before_publication() {
+        assert_eq!(pin_before_publish(true, Some((5, 3)), 1, NL), Some((5, 3)));
+        assert_eq!(pin_before_publish(false, Some((5, 3)), 1, NL), None);
+        assert_eq!(pin_before_publish(true, Some((5, 1)), 1, NL), None);
+        assert_eq!(pin_before_publish(true, Some((5, NL)), 1, NL), None);
+        assert_eq!(pin_before_publish(true, None, 1, NL), None);
+    }
+
+    #[test]
+    fn unrecorded_adoption_never_replaces_a_completed_pin() {
+        // A completed install always advances the pin.
+        assert!(pin_advances(true, false, true));
+        assert!(pin_advances(true, true, true));
+        // An adopted receiver with nothing pinned pins the register (fencing).
+        assert!(pin_advances(false, true, false));
+        // A completed adoption A stays pinned when newer B is unrecorded.
+        assert!(!pin_advances(false, true, true));
+        assert!(!pin_advances(false, false, false));
+    }
+
+    /// An adopted receiver is rebuilt fresh even as a quorum voter that owns
+    /// the partition: resuming its durable log would restore the old voting
+    /// membership. Everyone else keeps the voter/learner policy.
+    #[test]
+    fn an_adopted_receiver_never_resumes_its_voting_log() {
+        for disposable in [false, true] {
+            for i_own in [false, true] {
+                for peer in [false, true] {
+                    assert_eq!(
+                        recovery_rebuild(true, disposable, i_own, peer),
+                        (true, false)
+                    );
+                    assert_eq!(
+                        recovery_rebuild(false, disposable, i_own, peer),
+                        (!i_own || peer, !disposable)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unpinned_partitions_accept_every_sender() {
+        assert!(!refuses(false, Some(3), &[], Some(2)));
+        assert!(!refuses(false, None, &[], Some(2)));
+    }
+
+    /// The restarted receiver's case: empty membership, so only the adopted
+    /// leader gets through; the original leader of the old group is refused.
+    #[test]
+    fn empty_membership_accepts_only_the_adopted_leader() {
+        assert!(!refuses(true, Some(3), &[], Some(3)));
+        assert!(refuses(true, Some(3), &[], Some(0)));
+        assert!(refuses(true, Some(3), &[], Some(2)));
+        assert!(!refuses(true, Some(3), &[], None));
+    }
+
+    /// A later promotion this node adopted moved the register: its leader
+    /// is accepted, the earlier adopted leader no longer leads by right.
+    #[test]
+    fn a_later_adopted_promotion_is_accepted() {
+        assert!(!refuses(true, Some(4), &[], Some(4)));
+        assert!(refuses(true, Some(4), &[], Some(1)));
+    }
+
+    /// A voter of the lineage's own membership (a successor leader of the
+    /// adopted lineage) is accepted; a node outside it is not.
+    #[test]
+    fn a_member_of_the_adopted_lineage_is_accepted() {
+        assert!(!refuses(true, Some(3), &[3, 1], Some(1)));
+        assert!(refuses(true, Some(3), &[3, 1], Some(2)));
+    }
+
+    /// Exhaustive up to 4 nodes: refusal happens exactly when pinned and the
+    /// sender is neither the register leader nor a member.
+    #[test]
+    fn exhaustive_small() {
+        let sets: [&[u64]; 4] = [&[], &[0], &[1, 3], &[0, 1, 2]];
+        for pinned in [false, true] {
+            for reg in [None, Some(0), Some(1), Some(3)] {
+                for m in sets {
+                    for s in [None, Some(0), Some(1), Some(2), Some(3)] {
+                        let expect = pinned && s.is_some_and(|s| reg != Some(s) && !m.contains(&s));
+                        assert_eq!(
+                            refuses(pinned, reg, m, s),
+                            expect,
+                            "{pinned} {reg:?} {m:?} {s:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

@@ -9,6 +9,7 @@
 //! incident predicates, range operators, multi-field sorts, offsets) falls
 //! back to the in-memory matcher, which stays the reference.
 
+use nanobpmn_engine_core::identity::read_scope::ReadScope;
 use nanobpmn_search::readstore::query::resources::process::{
     PROCESS_DEFINITIONS, PROCESS_INSTANCES,
 };
@@ -557,7 +558,22 @@ impl ServerImpl {
                 )),
             });
         }
-        let definitions = self.store.process_definitions();
+        // A restricted caller sees only its granted process ids: read just
+        // those, keyed by process id (#4309). Only an unrestricted request the
+        // layer cannot express still loads every definition.
+        let definitions = match &visible {
+            ReadScope::Only(ids) => {
+                let ids: Vec<String> = ids.iter().cloned().collect();
+                match self.store.process_definitions_by_process_ids(&ids) {
+                    Ok(rows) => rows,
+                    Err(e) => {
+                        tracing::error!(error = %e, "searchProcessDefinitions: keyed read failed");
+                        return Err(());
+                    }
+                }
+            }
+            ReadScope::All => self.store.process_definitions(),
+        };
         let mut matched: Vec<&readstore::ProcessDefinitionRow> = definitions
             .iter()
             .filter(|d| visible.admits(&d.process_id))

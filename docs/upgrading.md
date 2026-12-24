@@ -24,6 +24,7 @@ Each change that needs operator action has its own page under
 [`docs/upgrading/`](upgrading/), so parallel changes do not collide in one
 file. Add a new page there and link it here, newest first.
 
+- [Cold-job backlog move after upgrading a large job history (#4322)](upgrading/cold-job-backlog.md)
 - [Cluster version 22: ad-hoc sub-process output mappings (#4222)](upgrading/cluster-version-22.md)
 - [Cluster version 23: capability gates stay on when a member is down (#4237)](upgrading/cluster-version-23.md)
 - [Process id on canonical message subscriptions (#3927)](upgrading/subscription-process-id.md)

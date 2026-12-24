@@ -14366,18 +14366,33 @@ async fn spawn_scripted_owner(reply: Option<u16>) -> std::net::SocketAddr {
                         let Some(status) = reply else {
                             break; // drop the link mid-request
                         };
-                        let corr = m
+                        let v = m
                             .to_text()
                             .ok()
-                            .and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok())
+                            .and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok());
+                        let corr = v
+                            .as_ref()
                             .and_then(|v| v.get("corr").and_then(|c| c.as_u64()));
+                        // The publication-gate probe is cluster-internal
+                        // plumbing, not the scripted command: answer it
+                        // `clear` so a publish reaches the scripted reply.
+                        let gate_probe = v.as_ref().and_then(|v| v.get("type"))
+                            == Some(&serde_json::json!("awaitPendingOpens"));
                         if let Some(corr) = corr {
-                            let frame = nano_falcon_protocol::ServerFrame::CommandResult {
-                                corr,
-                                status,
-                                body: Some(serde_json::Value::String(
-                                    "downstream outcome unknown".into(),
-                                )),
+                            let frame = if gate_probe {
+                                nano_falcon_protocol::ServerFrame::CommandResult {
+                                    corr,
+                                    status: 200,
+                                    body: Some(serde_json::json!({"outcome": "clear"})),
+                                }
+                            } else {
+                                nano_falcon_protocol::ServerFrame::CommandResult {
+                                    corr,
+                                    status,
+                                    body: Some(serde_json::Value::String(
+                                        "downstream outcome unknown".into(),
+                                    )),
+                                }
                             };
                             let txt = serde_json::to_string(&frame).expect("frame");
                             if ws
@@ -14545,6 +14560,107 @@ async fn forwarded_504_reply_is_relayed_not_collapsed_to_500() {
             "{op:?} must keep the 504 detail: {detail:?}"
         );
     }
+}
+
+/// #3440: a partition owner that DENIES a forwarded command answers `403`.
+/// The client of the forwarding gateway must see `403 FORBIDDEN` with the
+/// problem body: for job settlement (complete / fail / throwError, REST and
+/// stream) and for a message publish / correlate whose target partitions the
+/// denying peer owns — never a `500` or an `INVALID_ARGUMENT`.
+#[tokio::test]
+async fn forwarded_403_denial_reaches_the_client_as_forbidden() {
+    let node0 = clustered_node(0);
+    node0
+        .create_for_stream(Some("demo".into()), None, Default::default())
+        .await
+        .expect("owner creates the demo instance");
+    let jobs = node0
+        .activate_for_stream("demo-work", "w", 10, 60_000, None)
+        .await;
+    let job_key: u64 = jobs[0].job_key.0.parse().expect("numeric job key");
+
+    let addr = spawn_scripted_owner(Some(403)).await;
+    let topology = cluster::Topology {
+        node_id: 1,
+        peers: vec![
+            crate::test_peer_url::peer_url(addr.port()),
+            "http://unused".into(),
+        ],
+        num_partitions: 4,
+        replication_factor: 1,
+        observers: Vec::new(),
+    };
+    let local = topology.local_partitions();
+    let journals: Vec<Journal> = local
+        .iter()
+        .map(|p| Journal::in_memory_partition(*p))
+        .collect();
+    let node1 = build_server_in_memory(journals, topology);
+    let owner = node1.remote_owner_of(job_key).expect("peer-owned job");
+    let forbidden = |p: &models::ProblemDetail| p.status == 403 && p.title == "FORBIDDEN";
+
+    let complete = node1
+        .forward_complete_job(owner, job_key, JobCompletion::default())
+        .await;
+    assert!(
+        matches!(&complete, apis::job::CompleteJobResponse::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p) if forbidden(p)),
+        "complete: {complete:?}"
+    );
+    let fail = node1
+        .forward_fail_job(owner, job_key, None, 0, String::new(), 0, None)
+        .await;
+    assert!(
+        matches!(&fail, apis::job::FailJobResponse::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p) if forbidden(p)),
+        "fail: {fail:?}"
+    );
+    let throw = node1
+        .forward_throw_error(owner, job_key, None, "E".into(), String::new(), None)
+        .await;
+    assert!(
+        matches!(&throw, apis::job::ThrowJobErrorResponse::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p) if forbidden(p)),
+        "throwError: {throw:?}"
+    );
+    let (status, _) = node1
+        .forward_complete_job_stream(owner, job_key, JobCompletion::default())
+        .await;
+    assert_eq!(status, 403, "stream complete");
+    let (status, _) = node1
+        .forward_fail_job_stream(owner, job_key, None, 0, String::new(), 0, None)
+        .await;
+    assert_eq!(status, 403, "stream fail");
+    let (status, _) = node1
+        .forward_throw_error_stream(owner, job_key, None, "E".into(), String::new(), None)
+        .await;
+    assert_eq!(status, 403, "stream throwError");
+
+    // A message whose hash partition (and partition 0) the denying peer owns,
+    // so nothing applies locally and the peer's 403 is the whole answer.
+    assert!(!local.contains(&0), "partition 0 is peer-owned");
+    let key = (0..1000)
+        .map(|i| format!("k{i}"))
+        .find(|k| !local.contains(&nanobpmn_engine_core::subscription_partition(k, 4)))
+        .expect("a peer-owned correlation key");
+    let publish: models::MessagePublicationRequest =
+        serde_json::from_value(serde_json::json!({"name": "m", "correlationKey": key}))
+            .expect("publish body");
+    let published = node1.publish_message_impl(&publish).await.expect("publish");
+    assert!(
+        format!("{published:?}").contains("status: 403")
+            && format!("{published:?}").contains("title: \"FORBIDDEN\""),
+        "publish: {published:?}"
+    );
+    let correlate: models::MessageCorrelationRequest =
+        serde_json::from_value(serde_json::json!({"name": "m", "correlationKey": key}))
+            .expect("correlate body");
+    let correlated = node1
+        .correlate_message_impl(&correlate)
+        .await
+        .expect("correlate");
+    assert!(
+        format!("{correlated:?}").contains("status: 403")
+            && format!("{correlated:?}").contains("title: \"FORBIDDEN\""),
+        "correlate: {correlated:?}"
+    );
 }
 
 /// #2093 sibling: a user-task mutation (complete/assign/unassign/update)
@@ -24269,23 +24385,23 @@ async fn handoff_steps_past_a_lineage_the_requester_already_formed() {
 
 #[test]
 fn handoff_reservation_epoch_steps_past_formed_and_reuses_own_reservation() {
+    use crate::handoff_reservation::handoff_reservation_epoch;
     // Nothing formed, or formed below the offer: take the offer.
-    assert_eq!(crate::handoff_reservation_epoch(2, None, None), 2);
-    assert_eq!(crate::handoff_reservation_epoch(2, Some(1), None), 2);
+    assert_eq!(handoff_reservation_epoch(2, None, None), 2);
+    assert_eq!(handoff_reservation_epoch(2, Some(1), None), 2);
     // Formed at or above the offer (fresh promotion, then restart): step past.
-    assert_eq!(crate::handoff_reservation_epoch(2, Some(2), None), 3);
-    assert_eq!(crate::handoff_reservation_epoch(2, Some(5), Some(4)), 6);
+    assert_eq!(handoff_reservation_epoch(2, Some(2), None), 3);
+    assert_eq!(handoff_reservation_epoch(2, Some(5), Some(4)), 6);
     // An idempotent retry of our own reservation reuses it.
-    assert_eq!(crate::handoff_reservation_epoch(2, Some(3), Some(3)), 3);
-    assert_eq!(
-        crate::handoff_reservation_epoch(2, Some(u64::MAX), None),
-        u64::MAX
-    );
+    assert_eq!(handoff_reservation_epoch(2, Some(3), Some(3)), 3);
+    assert_eq!(handoff_reservation_epoch(2, Some(u64::MAX), None), u64::MAX);
 }
 
 #[test]
 fn handoff_reservation_is_reused_only_by_the_same_unfinished_handoff() {
-    use crate::{HandoffReservation as R, same_handoff_reservation as same};
+    use crate::handoff_reservation::{
+        HandoffReservation as R, handoff_reservation_epoch, same_handoff_reservation as same,
+    };
     let cur = |inc| R {
         offered: 3,
         incumbent_node: inc,
@@ -24324,7 +24440,7 @@ fn handoff_reservation_is_reused_only_by_the_same_unfinished_handoff() {
     assert_eq!(same(None, cur(Some(1))), None);
     // Successive hand-offs from different incumbents: the second steps past.
     let own = same(Some(prior), cur(Some(2)));
-    assert_eq!(crate::handoff_reservation_epoch(3, Some(3), own), 4);
+    assert_eq!(handoff_reservation_epoch(3, Some(3), own), 4);
 }
 
 /// #3479 review: a requester that does not advertise
@@ -29532,6 +29648,17 @@ fn recovery_resuming_a_durable_log_keeps_the_adoption_mark() {
     assert_eq!(recovery_install_adoption_token(false, 42), 0);
     assert_eq!(recovery_install_adoption_token(true, 42), 42);
     assert_eq!(recovery_install_adoption_token(true, 0), 0);
+}
+
+/// #3704 review: a stale announcement that beat boot recovery leaves an
+/// adoption mark; installing the recovered receiver clears it when the
+/// register names the recovered lineage, but never a newer adoption's mark.
+#[test]
+fn recovered_receiver_clears_only_a_mark_its_lineage_satisfies() {
+    assert!(crate::promoted_lineage_server::recovered_receiver_clears_mark(Some((9, 3)), 9, 3));
+    assert!(!crate::promoted_lineage_server::recovered_receiver_clears_mark(Some((10, 2)), 9, 3));
+    assert!(!crate::promoted_lineage_server::recovered_receiver_clears_mark(Some((9, 2)), 9, 3));
+    assert!(!crate::promoted_lineage_server::recovered_receiver_clears_mark(None, 9, 3));
 }
 
 /// #3479 review: a peer's promotion adopted while this owner still LEADS its

@@ -393,3 +393,10 @@ Every job read, including `POST /v2/jobs/search` with its cursors and
 their indexes no longer carry the completed history. Failed and errored jobs
 stay hot (they can still be retried). Cold jobs are deleted and archived with
 their instance like every other history row.
+
+The archiver pauses between batches for at least as long as each batch took,
+so reads on the shard get its connection between batches. After an upgrade
+that adds `jobs_cold` to a store with a large job history, the first move can
+take many passes and reads may be slower until it ends; the log has one line
+when such a backlog move starts and one, with the row count, when it ends.
+Set `NANOBPMN_COLD_JOB_INTERVAL_SECS=0` to postpone it to a quiet time.
