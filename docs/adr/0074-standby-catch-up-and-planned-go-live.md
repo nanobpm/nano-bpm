@@ -1,6 +1,6 @@
 # ADR 0074 — Standby catch-up with history, and planned go-live
 
-Status: **Proposed**
+Status: **Accepted**, 2026-12-24.
 Date: 2026-12-24
 Relates to: issue https://github.com/nanobpm/nano-bpm/issues/4317 (this decision), epic
 https://github.com/nanobpm/nano-bpm/issues/4316; ADR 0072 (`0072-observer-nodes.md`), ADR 0070
@@ -363,38 +363,40 @@ behind the shared kernel, so there is one implementation and two triggers, not t
   but **(open)**; issue I4 measures it on a 9 GB data directory.
 - Observer promotion moves behind a shared takeover kernel.
 
-## Proposed implementation issues (not filed; the operator decides)
+## Implementation issues
 
-- **I1. Shared takeover kernel.** Extract a pure kernel `decide_takeover(planned | disaster, …)`
+I2 and I3 are split in two, and an end-to-end test of the whole path is https://github.com/nanobpm/nano-bpm/issues/4335.
+
+- **I1. Shared takeover kernel.** (https://github.com/nanobpm/nano-bpm/issues/4328) Extract a pure kernel `decide_takeover(planned | disaster, …)`
   following the "provable code" rules in `AGENTS.md`, and move `decide_promotion` behind it. Acceptance:
   an equivalence test against today's `decide_promotion` over all inputs up to a bound, and a Kani
   harness for "never two leaders" over the state table above.
-- **I2. Attach and base copy.** Internal listener on a single node, attach handshake (release window,
+- **I2. Attach and base copy.** (https://github.com/nanobpm/nano-bpm/issues/4329, https://github.com/nanobpm/nano-bpm/issues/4330) Internal listener on a single node, attach handshake (release window,
   capability set, settings fingerprint), resumable rate-limited copy at position `B`, offline
   `recover` on the standby. Acceptance: a real-process test copies a loaded single node with history,
   the standby's recovery accepts it, engine digest and read-model counts match at `B`; a test that
   fails on any unclassified file in a real data directory; measured source cost on 9 GB.
-- **I3. Tail, lag and ready.** Event tail with journal-first apply, exporter projection, lag metrics,
+- **I3. Tail, lag and ready.** (https://github.com/nanobpm/nano-bpm/issues/4331, https://github.com/nanobpm/nano-bpm/issues/4332) Event tail with journal-first apply, exporter projection, lag metrics,
   segment hold with byte budget, and the release-neutral consistency projections (engine, and
   schema-normalized read-model history). Acceptance: across a read-model schema migration the
   normalized digests match while metadata differs; under
   load, the standby's digest equals the source's at matching positions; a standby that falls behind
   the budget is told to re-copy and the source's disk stays bounded; an unknown event variant stops
   the tail.
-- **I4. Go-live with fence.** States S0 to S4, `handover.json`, fenced read-only mode, redirect
+- **I4. Go-live with fence.** (https://github.com/nanobpm/nano-bpm/issues/4333) States S0 to S4, `handover.json`, fenced read-only mode, redirect
   header, the operator command. Acceptance: kill either process in each state and check exactly one
   node can lead; no acknowledged write is lost; no timer or job fires twice; search results and counts
   match; write pause measured on ≥ 9 GB and documented.
-- **I5. Cross-release harness.** Generalise this ADR's experiment over the golden-replay and
+- **I5. Cross-release harness.** (https://github.com/nanobpm/nano-bpm/issues/4334) Generalise this ADR's experiment over the golden-replay and
   determinism corpora: generate journals with the previous release, apply on the current one, compare
   the release-neutral projection. Acceptance: runs in CI for the previous release; a change to an
   event's meaning fails it.
-- **I6. Grow to RF=3.** Waits for https://github.com/nanobpm/nano-bpm/issues/3704 and
+- **I6. Grow to RF=3.** (https://github.com/nanobpm/nano-bpm/issues/4337) Waits for https://github.com/nanobpm/nano-bpm/issues/3704 and
   https://github.com/nanobpm/nano-bpm/issues/4303. The live node starts a Raft lineage from its
   state; new nodes join as learners seeded by the I2 base copy, then become voters. Acceptance: a
   single node with history becomes RF=3 with the same partition count, and search results match on
   every node.
-- **I7. Operator guide.** Upgrade and move procedures, what is not moved (section 2), rollback limits.
+- **I7. Operator guide.** (https://github.com/nanobpm/nano-bpm/issues/4336) Upgrade and move procedures, what is not moved (section 2), rollback limits.
 
 ## Open questions (summary)
 
