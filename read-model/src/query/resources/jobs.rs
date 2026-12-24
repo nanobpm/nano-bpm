@@ -630,6 +630,38 @@ pub fn created_job_aggregates(
     job_type: Option<&str>,
     grouping: CreatedJobGrouping,
 ) -> Result<Vec<CreatedJobAgg>, ReadModelError> {
+    let (sql, params) = created_job_aggregates_sql(from_ms, to_ms, job_type, grouping);
+    let mut stmt = conn.prepare(&sql)?;
+    let bound: Vec<(&str, &dyn rusqlite::ToSql)> = params
+        .iter()
+        .map(|(n, v)| (*n, v as &dyn rusqlite::ToSql))
+        .collect();
+    let rows = stmt.query_map(bound.as_slice(), |r| {
+        let n = |i: usize| r.get::<_, i64>(i).map(|v| u64::try_from(v).unwrap_or(0));
+        Ok(CreatedJobAgg {
+            job_type: r.get::<_, Option<String>>(0)?,
+            bucket: n(1)?,
+            count: n(2)?,
+            last_ms: n(3)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+/// The statement and named parameters of [`created_job_aggregates`]. Only the
+/// active grouping terms reach `GROUP BY`; with none, the read is one ungrouped
+/// aggregate (no sorter over every matching row), and `HAVING COUNT(*) > 0`
+/// drops the one all-`NULL` row an empty window would otherwise yield.
+pub(crate) fn created_job_aggregates_sql(
+    from_ms: u64,
+    to_ms: u64,
+    job_type: Option<&str>,
+    grouping: CreatedJobGrouping,
+) -> (String, Vec<(&'static str, rusqlite::types::Value)>) {
     let to_i = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
     let mut params: Vec<(&str, rusqlite::types::Value)> = vec![
         (
@@ -665,30 +697,18 @@ pub fn created_job_aggregates(
              WHERE {CREATED_AT_SORT} >= :from AND {CREATED_AT_SORT} <= :to{type_where}"
         )
     };
+    let group_by = match (grouping.by_type, grouping.buckets.is_some()) {
+        (true, true) => " GROUP BY 1, 2",
+        (true, false) => " GROUP BY 1",
+        (false, true) => " GROUP BY 2",
+        (false, false) => " HAVING COUNT(*) > 0",
+    };
     let sql = format!(
-        "SELECT {type_col}, {bucket_col}, COUNT(*), MAX(c) FROM ({} UNION ALL {}) GROUP BY 1, 2",
+        "SELECT {type_col}, {bucket_col}, COUNT(*), MAX(c) FROM ({} UNION ALL {}){group_by}",
         inner(JOBS.table),
         inner(JOBS_COLD.table)
     );
-    let mut stmt = conn.prepare(&sql)?;
-    let bound: Vec<(&str, &dyn rusqlite::ToSql)> = params
-        .iter()
-        .map(|(n, v)| (*n, v as &dyn rusqlite::ToSql))
-        .collect();
-    let rows = stmt.query_map(bound.as_slice(), |r| {
-        let n = |i: usize| r.get::<_, i64>(i).map(|v| u64::try_from(v).unwrap_or(0));
-        Ok(CreatedJobAgg {
-            job_type: r.get::<_, Option<String>>(0)?,
-            bucket: n(1)?,
-            count: n(2)?,
-            last_ms: n(3)?,
-        })
-    })?;
-    let mut out = Vec::new();
-    for row in rows {
-        out.push(row?);
-    }
-    Ok(out)
+    (sql, params)
 }
 
 /// The job rows for `keys` read through `conn`, in `keys` order (absent keys
