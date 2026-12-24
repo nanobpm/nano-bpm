@@ -42,32 +42,53 @@ impl ServerImpl {
             .raft
             .get(partition_of(key))
             .ok_or_else(|| "no local member of the partition".to_string())?;
-        part.sm_engine()
-            .try_with(move |j| {
-                if j.is_fenced() {
-                    return Err("the partition's journal is fenced".to_string());
+        // Bounded (#3732 review): an actor that stays alive but stops
+        // draining its mailbox answers a retryable error, never a hung GET.
+        bounded_engine_turn(part.sm_engine(), move |j| {
+            if j.is_fenced() {
+                return Err("the partition's journal is fenced".to_string());
+            }
+            // Resident OR cold: a replica cold-spills dormant instances
+            // like any member, so a resident-only walk would miss them.
+            // An unreadable cold row fails the lookup (503), never a
+            // truncated chain with a wrong root.
+            let state = j.engine().state();
+            let mut unreadable = None;
+            let chain = readstore::process_instance_chain_with(key, |k| match j.instance_any(k) {
+                Ok(inst) => {
+                    inst.and_then(|i| readstore::process_instance_row_from_instance(state, &i))
                 }
-                // Resident OR cold: a replica cold-spills dormant instances
-                // like any member, so a resident-only walk would miss them.
-                // An unreadable cold row fails the lookup (503), never a
-                // truncated chain with a wrong root.
-                let state = j.engine().state();
-                let mut unreadable = None;
-                let chain =
-                    readstore::process_instance_chain_with(key, |k| match j.instance_any(k) {
-                        Ok(inst) => inst
-                            .and_then(|i| readstore::process_instance_row_from_instance(state, &i)),
-                        Err(e) => {
-                            unreadable = Some(e);
-                            None
-                        }
-                    });
-                match unreadable {
-                    Some(e) => Err(e),
-                    None => Ok((!chain.is_empty()).then_some(chain)),
+                Err(e) => {
+                    unreadable = Some(e);
+                    None
                 }
-            })
-            .await
-            .unwrap_or_else(|| Err("the partition's engine actor is gone".to_string()))
+            });
+            match unreadable {
+                Some(e) => Err(e),
+                None => Ok((!chain.is_empty()).then_some(chain)),
+            }
+        })
+        .await
+        .and_then(|r| r)
     }
+}
+
+/// One engine-actor turn on `handle`, bounded by
+/// [`ENGINE_HEALTH_PROBE_BOUND`] for BOTH lifecycle acquisition and dispatch,
+/// cancel-before-start (#3732 review): a job that times out never runs later.
+/// `Err` when the lifecycle is busy, or the actor is gone or stalled.
+pub(crate) async fn bounded_engine_turn<R, F>(handle: &DeepthiHandle, f: F) -> Result<R, String>
+where
+    F: FnOnce(&mut Journal) -> R + Send + 'static,
+    R: Send + 'static,
+{
+    let lease = Arc::new(
+        tokio::time::timeout(ENGINE_HEALTH_PROBE_BOUND, handle.lifecycle_shared())
+            .await
+            .map_err(|_| "the partition's engine lifecycle is busy".to_string())?,
+    );
+    handle
+        .try_with_within(ENGINE_HEALTH_PROBE_BOUND, &lease, f)
+        .await
+        .ok_or_else(|| "the partition's engine actor is gone or stalled".to_string())
 }

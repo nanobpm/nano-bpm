@@ -21,19 +21,68 @@ impl ServerImpl {
     /// (#3732 review), and a repeated promotion request retries it too, so a
     /// transient failure never leaves the partition unprojected until restart.
     pub(crate) async fn project_promoted_partitions(&self, partitions: &[u64]) {
-        let failed = self.try_project_promoted_partitions(partitions).await;
-        if failed.is_empty() {
+        self.promoted
+            .wanted
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(partitions.iter().copied());
+        let _ = self.try_project_promoted_partitions(partitions).await;
+        if self.promoted.supervised.swap(true, Ordering::AcqRel) {
             return;
         }
+        // One supervisor per server (#3732 review): retries a projection a
+        // transient failure left pending, rebinds a shard whose engine actor
+        // was rebuilt for a newer lineage, and retires the shard of a
+        // partition this node no longer leads, so a detached shard (one no
+        // exporter feeds any more) never keeps serving GET and search rows.
         let server = self.clone();
         tokio::spawn(async move {
-            let mut pending = failed;
-            while !pending.is_empty() {
-                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                pending.retain(|&p| server.i_lead_raft(p));
-                pending = server.try_project_promoted_partitions(&pending).await;
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                server.supervise_promoted_partitions().await;
             }
         });
+    }
+
+    /// One supervisor pass over every partition a promotion asked this node
+    /// to project.
+    async fn supervise_promoted_partitions(&self) {
+        let wanted: Vec<u64> = self
+            .promoted
+            .wanted
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .copied()
+            .collect();
+        let mut led = Vec::new();
+        for p in wanted {
+            if self.i_lead_raft(p) {
+                led.push(p);
+            } else if self.holds_promoted_shard(p) {
+                self.retire_promoted_shard(p).await;
+            }
+        }
+        let _ = self.try_project_promoted_partitions(&led).await;
+    }
+
+    /// Removes partition `p`'s promoted shard from the read model (reads
+    /// route to the partition's current owner again) and fences its exporter
+    /// out of the in-flight gauge, releasing exactly what it contributed.
+    async fn retire_promoted_shard(&self, p: u64) {
+        let _guard = PROJECTING.lock().await;
+        if !self.holds_promoted_shard(p) || self.i_lead_raft(p) {
+            return;
+        }
+        if self.store.remove_shard(p).is_some() {
+            if let Some(g) = self.promoted.take_gauge(p) {
+                g.retire(&self.inflight);
+            }
+            tracing::info!(
+                "observer promotion: partition {p} is no longer led here; its promoted \
+                 projection is retired (#3732)"
+            );
+        }
     }
 
     /// One projection attempt per partition; returns the partitions that
@@ -64,7 +113,6 @@ impl ServerImpl {
         // Serialized (#3732 review): a background retry and a repeated
         // promotion request may race on one partition, and the loser's
         // `set_exporter` would replace the winner's exporter channel.
-        static PROJECTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
         let _guard = PROJECTING.lock().await;
         if self.engine.local_for_partition(p).is_some() && self.store.owns_partition(p) {
             return Ok(());
@@ -80,70 +128,60 @@ impl ServerImpl {
         // that awaits it) indefinitely, and a timed-out job never runs later
         // to attach an exporter whose receiver is gone. The partition stays
         // pending and the background task retries it.
-        let lease = Arc::new(
-            tokio::time::timeout(ENGINE_HEALTH_PROBE_BOUND, handle.lifecycle_shared())
-                .await
-                .map_err(|_| "the partition's engine lifecycle is busy".to_string())?,
-        );
         let shard = Arc::new(ReadStore::open(None).map_err(|e| e.to_string())?);
         let (tx, rx) = mpsc::channel::<ExportBatch>();
         let queued = Arc::new(AtomicU64::new(0));
         let seeded = Arc::clone(&shard);
         let gauge = Arc::clone(&queued);
-        let bound = handle
-            .try_with_within(
-                ENGINE_HEALTH_PROBE_BOUND,
-                &lease,
-                move |j| -> Result<Option<u64>, String> {
-                    if held && j.has_exporter() {
-                        return Ok(None);
-                    }
-                    // Spill-aware and fail-closed (#3732 review): cold-spilled
-                    // instances and spilled variables are folded in, so the
-                    // backfill holds every instance the engine does, and an
-                    // unreadable cold row aborts the projection instead of
-                    // silently omitting rows later events can never create.
-                    let snap = j.try_engine_snapshot().ok_or_else(|| {
-                        "the partition's journal is fenced or its cold tier is unreadable"
-                            .to_string()
-                    })?;
-                    seed_promoted_shard(&seeded, &snap.state)?;
-                    // A gate that starts paused acknowledges that pause at the
-                    // engine's revision, captured in this same turn (#3732
-                    // review), exactly like the boot path's `boot_pause_revisions`.
-                    let pause_revision = pause_ack_revision(
-                        snap.state.exporting_phase,
-                        snap.state.exporting_revision,
-                    );
-                    j.set_exporter(tx, gauge);
-                    j.set_audit_store(seeded);
-                    Ok(Some(pause_revision))
-                },
-            )
-            .await
-            .ok_or_else(|| "the partition's engine actor is gone or stalled".to_string())??;
-        drop(lease);
+        let bound = crate::replica_read::bounded_engine_turn(
+            &handle,
+            move |j| -> Result<Option<u64>, String> {
+                if held && j.has_exporter() {
+                    return Ok(None);
+                }
+                // Spill-aware and fail-closed (#3732 review): cold-spilled
+                // instances and spilled variables are folded in, so the
+                // backfill holds every instance the engine does, and an
+                // unreadable cold row aborts the projection instead of
+                // silently omitting rows later events can never create.
+                let snap = j.try_engine_snapshot().ok_or_else(|| {
+                    "the partition's journal is fenced or its cold tier is unreadable".to_string()
+                })?;
+                seed_promoted_shard(&seeded, &snap.state)?;
+                // A gate that starts paused acknowledges that pause at the
+                // engine's revision, captured in this same turn (#3732
+                // review), exactly like the boot path's `boot_pause_revisions`.
+                let pause_revision =
+                    pause_ack_revision(snap.state.exporting_phase, snap.state.exporting_revision);
+                j.set_exporter(tx, gauge);
+                j.set_audit_store(seeded);
+                Ok(Some(pause_revision))
+            },
+        )
+        .await??;
         let Some(boot_pause_revision) = bound else {
             return Ok(());
         };
         // Active instances the backfill recovered, published to `inflight`
         // BEFORE the shard is exposed (#3732 review): once exposed, a
         // completion or an orphan sweep may retire a recovered row, and its
-        // decrement must find the baseline already counted. Rolled back if
-        // registration loses; a rebound shard's stale baseline is released.
-        let seeded_active = shard.active_instance_count();
-        self.inflight.fetch_add(seeded_active, Ordering::AcqRel);
+        // decrement must find the baseline already counted. The baseline and
+        // every later delta go through this projection's own gauge fence, so
+        // a replaced or retired projection releases exactly what it
+        // contributed and its predecessor exporter's late updates are dropped.
+        let gauge = Arc::new(PromotedGauge::default());
+        gauge.apply(&self.inflight, to_delta(shard.active_instance_count()));
         let registered = if held {
-            self.store
-                .replace_shard(p, Arc::clone(&shard))
-                .map(|old| release_inflight(&self.inflight, old.active_instance_count()))
-                .is_some()
+            self.store.replace_shard(p, Arc::clone(&shard)).is_some()
         } else {
             self.store.add_shard(p, Arc::clone(&shard))
         };
         if !registered {
-            release_inflight(&self.inflight, seeded_active);
+            gauge.retire(&self.inflight);
             return Ok(());
+        }
+        if let Some(old) = self.promoted.put_gauge(p, Arc::clone(&gauge)) {
+            old.retire(&self.inflight);
         }
         let signals = self.store.export_signals(p).unwrap_or_default();
         // Through the promoted projection sink (#3732 review): the local shard
@@ -166,6 +204,7 @@ impl ServerImpl {
             self.engine.clone(),
             self.instances_changed.clone(),
             self.inflight.clone(),
+            Some(gauge),
             self.activity.clone(),
             if self.engine.topology().has_remote_replicas() {
                 Some(self.pending_retirements.clone())
@@ -243,31 +282,37 @@ impl ServerImpl {
         }
     }
 
-    /// Retires the orphaned candidates of the collected partitions, split
-    /// into (promoted, static) counts for [`sweep_inflight_delta`].
+    /// Retires the orphaned candidates of the collected partitions. The
+    /// promoted (locally projected) partitions' retirements are applied to
+    /// the in-flight gauge here, per partition through each projection's
+    /// gauge fence (#3732 review); returns (promoted, static) counts, the
+    /// static ones for the caller's gauge rule.
     pub(crate) fn reconcile_orphans_split(
         &self,
         sqlite_candidates: readstore::OrphanCandidates,
         live: &std::collections::BTreeSet<Key>,
         collected: &std::collections::BTreeSet<u64>,
     ) -> (usize, usize) {
-        // #3732 review: a promoted partition's shard is always projected
-        // locally (teed even in remote mode) and its in-flight count was
-        // seeded locally, so its retirements adjust the gauge regardless of
-        // `inflight_remote_owned`, which only describes the static shards.
         let (promoted_scope, static_scope): (std::collections::BTreeSet<u64>, _) = collected
             .iter()
             .partition(|&&p| self.holds_promoted_shard(p));
-        let mut promoted_candidates = sqlite_candidates.clone();
-        promoted_candidates.retain(|k| orphan_candidate_in_collected(k, &promoted_scope));
+        let mut promoted_reconciled = 0usize;
+        for &p in &promoted_scope {
+            let scope = std::collections::BTreeSet::from([p]);
+            let mut candidates = sqlite_candidates.clone();
+            candidates.retain(|k| orphan_candidate_in_collected(k, &scope));
+            let n = self
+                .store
+                .reconcile_orphaned_active_scoped(&candidates, live, &scope);
+            if n > 0 {
+                if let Some(g) = self.promoted.gauge(p) {
+                    g.apply(&self.inflight, -to_delta(n));
+                }
+                promoted_reconciled = promoted_reconciled.saturating_add(n);
+            }
+        }
         let mut static_candidates = sqlite_candidates;
         static_candidates.retain(|k| orphan_candidate_in_collected(k, &static_scope));
-        let promoted_reconciled = if promoted_scope.is_empty() {
-            0
-        } else {
-            self.store
-                .reconcile_orphaned_active_scoped(&promoted_candidates, live, &promoted_scope)
-        };
         let static_reconciled = if static_scope.is_empty() {
             0
         } else {
@@ -295,11 +340,106 @@ impl ServerImpl {
     }
 }
 
-/// Subtracts `n` from the in-flight gauge, saturating at zero.
-fn release_inflight(inflight: &AtomicUsize, n: usize) {
-    let _ = inflight.try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
-        Some(v.saturating_sub(n))
-    });
+/// Serializes every projection, rebind and retirement of a promoted
+/// partition (#3732 review): a supervisor pass and a repeated promotion
+/// request may race on one partition, and the loser's `set_exporter` would
+/// replace the winner's exporter channel.
+static PROJECTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn to_delta(n: usize) -> i64 {
+    i64::try_from(n).unwrap_or(i64::MAX)
+}
+
+/// The promoted projections this server maintains (#3732).
+#[derive(Default)]
+pub(crate) struct PromotedProjections {
+    /// Partitions a promotion asked this node to project.
+    wanted: std::sync::Mutex<std::collections::BTreeSet<u64>>,
+    /// The gauge fence of each live promoted projection.
+    gauges: std::sync::Mutex<std::collections::BTreeMap<u64, Arc<PromotedGauge>>>,
+    /// Whether the supervisor task runs.
+    supervised: std::sync::atomic::AtomicBool,
+}
+
+impl PromotedProjections {
+    fn gauge(&self, p: u64) -> Option<Arc<PromotedGauge>> {
+        self.gauges
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&p)
+            .cloned()
+    }
+
+    fn put_gauge(&self, p: u64, g: Arc<PromotedGauge>) -> Option<Arc<PromotedGauge>> {
+        self.gauges
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(p, g)
+    }
+
+    fn take_gauge(&self, p: u64) -> Option<Arc<PromotedGauge>> {
+        self.gauges
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&p)
+    }
+}
+
+/// One promoted projection's share of the in-flight gauge, fenced by
+/// generation (#3732 review). Every update the projection makes (its
+/// backfill baseline, its exporter's deltas, its sweep retirements) goes
+/// through [`apply`](Self::apply), which records what it contributed. Once
+/// [`retire`](Self::retire)d (the shard was replaced or removed), the
+/// contribution is released in one step and every later update from the
+/// predecessor exporter is dropped, so a late completion can never reduce
+/// the successor's baseline.
+#[derive(Default)]
+pub(crate) struct PromotedGauge {
+    /// (retired, net contribution), updated together under the lock.
+    state: std::sync::Mutex<(bool, i64)>,
+}
+
+impl PromotedGauge {
+    /// Applies `delta` to `inflight` and records it, unless retired.
+    pub(crate) fn apply(&self, inflight: &AtomicUsize, delta: i64) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.0 || delta == 0 {
+            return;
+        }
+        let before = inflight.load(Ordering::Acquire);
+        crate::inflight_saturating_add_signed(inflight, delta);
+        // Record what actually moved (saturation at zero moves less), so a
+        // retirement never releases more than this projection added.
+        let after = inflight.load(Ordering::Acquire);
+        let moved = if delta >= 0 {
+            delta
+        } else {
+            -(to_delta(before.saturating_sub(after)).min(delta.saturating_neg()))
+        };
+        st.1 = st.1.saturating_add(moved);
+    }
+
+    /// Fences the projection out and releases its net contribution.
+    pub(crate) fn retire(&self, inflight: &AtomicUsize) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.0 {
+            return;
+        }
+        st.0 = true;
+        if st.1 > 0 {
+            crate::inflight_saturating_add_signed(inflight, -st.1);
+        }
+        st.1 = 0;
+    }
+}
+
+/// Applies an exporter's in-flight `delta`: through its projection's gauge
+/// fence when it projects a promoted partition, else straight to the gauge.
+pub(crate) fn apply_inflight(inflight: &AtomicUsize, fence: Option<&PromotedGauge>, delta: i64) {
+    match fence {
+        Some(g) => g.apply(inflight, delta),
+        None => crate::inflight_saturating_add_signed(inflight, delta),
+    }
 }
 
 /// Retires exported terminal instance keys: buffers them for the RF>1
@@ -378,19 +518,6 @@ fn eviction_handle<'a>(
         .local_for_partition(p)
         .or_else(|| promoted.filter(|(pp, _)| *pp == p).map(|(_, h)| h))
 }
-/// The orphan sweep's gauge delta (#3732 review): retirements on promoted
-/// (locally projected) shards always count; static-shard retirements count
-/// only when local reconciliation owns the gauge.
-pub(crate) fn sweep_inflight_delta(
-    reconcile_adjusts_gauge: bool,
-    promoted_reconciled: usize,
-    static_reconciled: usize,
-) -> i64 {
-    reconcile_inflight_delta(true, promoted_reconciled).saturating_add(reconcile_inflight_delta(
-        reconcile_adjusts_gauge,
-        static_reconciled,
-    ))
-}
 /// The exporter configuration a promoted partition projects through: the
 /// configured one, except that a remote-only exporter becomes a tee to the
 /// same endpoint, so the local shard keeps projecting every commit.
@@ -434,9 +561,11 @@ fn pause_ack_revision(phase: nanobpmn_engine_core::ExportingPhase, revision: u64
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use nanobpmn_engine_core::ExportingPhase;
 
-    use super::{pause_ack_revision, promoted_sink_cfg, release_inflight};
+    use super::{PromotedGauge, apply_inflight, pause_ack_revision, promoted_sink_cfg};
     use crate::ReadExporterCfg;
 
     /// #3732 review: a promoted partition never projects remote-only, so its
@@ -460,17 +589,6 @@ mod tests {
         ));
     }
 
-    /// #3732 review: in remote exporter mode the static shards' sweep
-    /// retirements leave the gauge alone, but a promoted shard is projected
-    /// and counted locally, so its retirements must release admission
-    /// capacity; otherwise a sweep that beats a backlogged completion leaks it.
-    #[test]
-    fn promoted_sweep_retirements_always_release_the_gauge() {
-        assert_eq!(crate::sweep_inflight_delta(false, 2, 5), -2);
-        assert_eq!(crate::sweep_inflight_delta(true, 2, 5), -7);
-        assert_eq!(crate::sweep_inflight_delta(false, 0, 5), 0);
-    }
-
     /// #3732 review: a partition promoted while hard-paused at revision R
     /// must hand R (not 0) to its exporter's pause acknowledgement.
     #[test]
@@ -479,14 +597,49 @@ mod tests {
         assert_eq!(pause_ack_revision(ExportingPhase::Exporting, 7), 0);
     }
 
-    /// #3732 review: rolling back or releasing a baseline never wraps the
-    /// gauge below zero.
+    /// #3732 review: a replaced projection's late exporter update (a
+    /// completion queued before the replacement) must not reduce the
+    /// successor's baseline: retiring releases exactly the predecessor's net
+    /// contribution and fences its later deltas.
     #[test]
-    fn release_inflight_saturates() {
-        let g = std::sync::atomic::AtomicUsize::new(3);
-        release_inflight(&g, 2);
-        assert_eq!(g.load(std::sync::atomic::Ordering::Acquire), 1);
-        release_inflight(&g, 5);
-        assert_eq!(g.load(std::sync::atomic::Ordering::Acquire), 0);
+    fn a_retired_projection_cannot_move_the_gauge() {
+        let g = AtomicUsize::new(0);
+        let old = PromotedGauge::default();
+        old.apply(&g, 2); // two Active instances
+        let new = PromotedGauge::default();
+        new.apply(&g, 1); // the successor's baseline: one still Active
+        old.retire(&g);
+        assert_eq!(g.load(Ordering::Acquire), 1);
+        old.apply(&g, -1); // the predecessor's late completion
+        assert_eq!(g.load(Ordering::Acquire), 1);
+        old.retire(&g); // idempotent
+        assert_eq!(g.load(Ordering::Acquire), 1);
+    }
+
+    /// #3732 review: sweep retirements and completions net against the
+    /// contribution, so retiring after them releases only what remains, and
+    /// saturation never lets a retirement release more than was added.
+    #[test]
+    fn retirement_releases_the_net_contribution() {
+        let g = AtomicUsize::new(5);
+        let p = PromotedGauge::default();
+        p.apply(&g, 3);
+        p.apply(&g, -1);
+        p.retire(&g);
+        assert_eq!(g.load(Ordering::Acquire), 5);
+        let g = AtomicUsize::new(1);
+        let p = PromotedGauge::default();
+        p.apply(&g, -4); // saturates: moves 1
+        p.apply(&g, 2);
+        p.retire(&g);
+        assert_eq!(g.load(Ordering::Acquire), 1);
+    }
+
+    /// A static exporter (no fence) updates the gauge directly.
+    #[test]
+    fn unfenced_updates_go_straight_to_the_gauge() {
+        let g = AtomicUsize::new(1);
+        apply_inflight(&g, None, -3);
+        assert_eq!(g.load(Ordering::Acquire), 0);
     }
 }

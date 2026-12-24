@@ -80,7 +80,9 @@ mod optional_body_guard;
 mod promoted_lineage;
 mod promoted_lineage_server;
 mod promoted_projection;
-use promoted_projection::{retire_terminal_keys, sweep_inflight_delta};
+use promoted_projection::{
+    PromotedGauge, PromotedProjections, apply_inflight, retire_terminal_keys,
+};
 #[cfg(feature = "console")]
 mod provisioning;
 mod publication_gate;
@@ -2745,6 +2747,9 @@ pub struct ServerImpl {
     /// completed promotion's report, so a repeated request returns it instead
     /// of rebuilding live lineages at a reused epoch.
     observer_promotion: Arc<tokio::sync::Mutex<Option<CompletedObserverPromotion>>>,
+    /// The read-model projections of partitions this node leads through a
+    /// manual promotion (#3732).
+    promoted: Arc<PromotedProjections>,
     /// Partitions a manual observer promotion (#3590) has promoted LOCALLY but
     /// not yet published (phase 1 of the all-or-nothing promotion). Hidden
     /// from solicit answers and learner reconciliation, so no peer learns of
@@ -3688,6 +3693,7 @@ impl ServerImpl {
             replication_mode,
             promotion_epoch: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             observer_promotion: Arc::new(tokio::sync::Mutex::new(None)),
+            promoted: Arc::new(PromotedProjections::default()),
             staged_observer_lineages: Arc::new(std::sync::Mutex::new(
                 std::collections::BTreeSet::new(),
             )),
@@ -5778,6 +5784,7 @@ fn build_server(
             server.engine.clone(),
             server.instances_changed.clone(),
             server.inflight.clone(),
+            None,
             server.activity.clone(),
             if server.engine.topology().has_remote_replicas() {
                 Some(server.pending_retirements.clone())
@@ -6215,6 +6222,7 @@ fn spawn_exporter(
     engine: Partitions,
     instances_changed: Arc<tokio::sync::Notify>,
     inflight: Arc<AtomicUsize>,
+    inflight_fence: Option<Arc<PromotedGauge>>,
     activity: Arc<AtomicU64>,
     retirements: Option<RetirementBuffer>,
     signals: Arc<nano_server_storage::readstore::ExportSignals>,
@@ -6255,7 +6263,7 @@ fn spawn_exporter(
                 let boot = redeliver_boot_tail(partition, None, tail, store.as_ref());
                 let delta = boot_inflight_delta(apply_boot_delta, boot.inflight_delta);
                 if delta != 0 {
-                    inflight_saturating_add_signed(&inflight, delta);
+                    apply_inflight(&inflight, inflight_fence.as_deref(), delta);
                 }
                 store.outcome_published();
                 if !boot.terminal_keys.is_empty() {
@@ -6357,7 +6365,7 @@ fn spawn_exporter(
                     // export delta and the orphan sweep use, before any later
                     // event's delta.
                     if reseed_delta != 0 {
-                        inflight_saturating_add_signed(&inflight, reseed_delta);
+                        apply_inflight(&inflight, inflight_fence.as_deref(), reseed_delta);
                     }
                     // The reconcile committed: its durable restart marker is
                     // no longer needed once the sink acknowledged its fence
@@ -6507,7 +6515,7 @@ fn spawn_exporter(
                 // — both writers compose without losing an update, and it still
                 // saturates at zero defensively.
                 if delta != 0 {
-                    inflight_saturating_add_signed(&inflight, delta);
+                    apply_inflight(&inflight, inflight_fence.as_deref(), delta);
                 }
                 // #2634 review: the batch's +1s are now in the gauge, so the
                 // reconcile sweep may consider (and decrement) its keys.
@@ -30544,7 +30552,9 @@ impl ServerImpl {
             let adjusts = !self.inflight_remote_owned.load(Ordering::Relaxed);
             inflight_saturating_add_signed(
                 &self.inflight,
-                sweep_inflight_delta(adjusts, promoted_reconciled, static_reconciled),
+                // Promoted retirements already went through their gauge
+                // fences in `reconcile_orphans_split` (#3732 review).
+                reconcile_inflight_delta(adjusts, static_reconciled),
             );
             tracing::info!(
                 reconciled,

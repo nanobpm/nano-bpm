@@ -599,6 +599,39 @@ impl ReadModel {
         Some(old)
     }
 
+    /// Removes partition `pid`'s shard (#3732 review: a promoted projection
+    /// whose partition this node no longer leads, so no exporter feeds it and
+    /// its rows must stop answering reads and searches). Returns the removed
+    /// shard, or `None` (and changes nothing) when the model holds none.
+    pub fn remove_shard(&self, pid: u64) -> Option<Arc<ReadStore>> {
+        let mut guard = self.topo.write().unwrap_or_else(|e| e.into_inner());
+        let idx = *guard.slot_by_partition.get(&pid)?;
+        let mut shards = guard.shards.clone();
+        let old = Arc::clone(shards.get(idx)?);
+        // A shard serving other partitions too stays in place.
+        let shared = guard
+            .slot_by_partition
+            .iter()
+            .any(|(&p, &i)| p != pid && i == idx);
+        if !shared {
+            shards.remove(idx);
+        }
+        let slot_by_partition = guard
+            .slot_by_partition
+            .iter()
+            .filter(|&(&p, _)| p != pid)
+            .map(|(&p, &i)| (p, if !shared && i > idx { i - 1 } else { i }))
+            .collect();
+        let mut export_signals = guard.export_signals.clone();
+        export_signals.remove(&pid);
+        *guard = Arc::new(ShardTopology {
+            shards,
+            slot_by_partition,
+            export_signals,
+        });
+        Some(old)
+    }
+
     /// The shards paired with their global partition ids, for wiring exporter
     /// threads and gathering per-partition compaction watermarks.
     pub fn shards(&self) -> Vec<(u64, Arc<ReadStore>)> {
@@ -3078,6 +3111,29 @@ mod tests {
         assert!(!model.add_shard(1, other));
         assert!(Arc::ptr_eq(&model.shard_for_partition(1).unwrap(), &shard));
         assert_eq!(model.definition_shards().len(), 1);
+    }
+
+    /// #3732 review: retiring a promoted projection removes its shard from
+    /// routing, searches and exporter signals, keeps every other shard
+    /// routed, and removing an absent shard changes nothing.
+    #[test]
+    fn remove_shard_drops_only_that_partition() {
+        let model = ReadModel::from_shards(Vec::new());
+        assert!(model.remove_shard(1).is_none());
+        let a = Arc::new(ReadStore::open(None).unwrap());
+        let b = Arc::new(ReadStore::open(None).unwrap());
+        assert!(model.add_shard(1, Arc::clone(&a)));
+        assert!(model.add_shard(2, Arc::clone(&b)));
+        let removed = model.remove_shard(1).unwrap();
+        assert!(Arc::ptr_eq(&removed, &a));
+        assert!(!model.owns_partition(1));
+        assert!(model.export_signals(1).is_none());
+        assert_eq!(model.shard_count(), 1);
+        assert!(Arc::ptr_eq(&model.shard_for_partition(2).unwrap(), &b));
+        let key = (2u64 << nanobpmn_engine_core::LOCAL_BITS) | 7;
+        assert!(Arc::ptr_eq(&model.shard_for(key).unwrap(), &b));
+        assert!(model.add_shard(1, Arc::clone(&a)));
+        assert!(model.owns_partition(1));
     }
 
     /// #3732 review: a promoted projection rebound to a rebuilt engine actor
