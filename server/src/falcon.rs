@@ -2635,8 +2635,16 @@ async fn handle_client_frame_body(
             } else {
                 nanobpmn_engine_core::ProcessInstanceState::Active
             };
-            let keys = server.local_definition_instance_keys(&process_definition_keys, from);
-            conn.send(key_listing_reply(corr, page, Ok(keys)));
+            // Spawned (#4308): the keyed read runs on a blocking worker, never
+            // on this connection's reader.
+            let server = server.clone();
+            let conn = conn.clone();
+            nano_server_raft::caller::spawn(async move {
+                let keys = server
+                    .local_definition_instance_keys_blocking(process_definition_keys, from)
+                    .await;
+                conn.send(key_listing_reply(corr, page, keys));
+            });
         }
         ClientFrame::DeleteResource {
             corr,
