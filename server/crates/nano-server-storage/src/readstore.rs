@@ -2174,7 +2174,7 @@ impl ReadModel {
                 // full matching rows only for ids whose version advanced past
                 // the newest seen so far (#4357 review) — an unchanged shard
                 // costs one metadata query per batch, no row fetches.
-                let known = newest.clone();
+                let known = &newest;
                 let (versions, matching) = shard.with_read_conn(|conn| {
                     let mut stmt = conn.prepare_cached(&version_sql)?;
                     let versions: Vec<(String, i32)> = stmt
