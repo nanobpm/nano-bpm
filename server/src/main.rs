@@ -11929,11 +11929,32 @@ impl ServerImpl {
         }
         // #3732: a promoted observer's backfill holds no cold-spilled
         // instance, so a local miss on a partition it projects is answered
-        // from its engine before reporting 404.
-        if result.is_none()
-            && self.projects_promoted_partition(partition_of(key))
-            && let Some(chain) = self.process_instance_from_replica(key).await
-        {
+        // from its engine before reporting 404; a lookup that cannot decide
+        // (fenced journal, unreadable cold row, dead actor) answers 503.
+        if result.is_none() && self.projects_promoted_partition(partition_of(key)) {
+            let chain = match self.process_instance_lookup_from_replica(key).await {
+                Ok(Some(chain)) => chain,
+                Ok(None) => {
+                    return Ok(
+                        Resp::Status404_TheProcessInstanceWithTheGivenKeyWasNotFound(rejection(
+                            ProblemKind::NotFound,
+                            format!("No process instance with key {key}."),
+                        )),
+                    );
+                }
+                // A lookup that could not decide is retryable, never a 404
+                // (lifted to 503 by `engine_forbidden::guard`).
+                Err(e) => {
+                    return Ok(
+                        Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                            rejection(
+                                ProblemKind::Unavailable,
+                                format!("process instance {key} could not be read: {e}"),
+                            ),
+                        ),
+                    );
+                }
+            };
             if !visible.admits(&chain[0].process_definition_id) {
                 return Ok(forbidden());
             }

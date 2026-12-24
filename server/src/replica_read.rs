@@ -19,33 +19,55 @@ impl ServerImpl {
         &self,
         key: u64,
     ) -> Option<Vec<readstore::ProcessInstanceRow>> {
+        self.process_instance_lookup_from_replica(key)
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// [`process_instance_from_replica`](Self::process_instance_from_replica)
+    /// that tells confirmed absence (`Ok(None)`: the engine holds the instance
+    /// neither resident nor cold) from a failed lookup (`Err`: Raft off, no
+    /// local member, a dead actor, a fenced journal or an unreadable cold
+    /// row), so a caller can answer a retryable 503 instead of a 404 for a
+    /// lookup that could not decide (#3732 review).
+    pub(crate) async fn process_instance_lookup_from_replica(
+        &self,
+        key: u64,
+    ) -> Result<Option<Vec<readstore::ProcessInstanceRow>>, String> {
         if !self.raft_replicated() {
-            return None;
+            return Err("raft replication is off".into());
         }
-        let part = self.raft.get(partition_of(key))?;
+        let part = self
+            .raft
+            .get(partition_of(key))
+            .ok_or_else(|| "no local member of the partition".to_string())?;
         part.sm_engine()
             .try_with(move |j| {
                 if j.is_fenced() {
-                    return None;
+                    return Err("the partition's journal is fenced".to_string());
                 }
                 // Resident OR cold: a replica cold-spills dormant instances
                 // like any member, so a resident-only walk would miss them.
                 // An unreadable cold row fails the lookup (503), never a
                 // truncated chain with a wrong root.
                 let state = j.engine().state();
-                let mut unreadable = false;
+                let mut unreadable = None;
                 let chain =
                     readstore::process_instance_chain_with(key, |k| match j.instance_any(k) {
                         Ok(inst) => inst
                             .and_then(|i| readstore::process_instance_row_from_instance(state, &i)),
-                        Err(_) => {
-                            unreadable = true;
+                        Err(e) => {
+                            unreadable = Some(e);
                             None
                         }
                     });
-                (!unreadable && !chain.is_empty()).then_some(chain)
+                match unreadable {
+                    Some(e) => Err(e),
+                    None => Ok((!chain.is_empty()).then_some(chain)),
+                }
             })
             .await
-            .flatten()
+            .unwrap_or_else(|| Err("the partition's engine actor is gone".to_string()))
     }
 }
