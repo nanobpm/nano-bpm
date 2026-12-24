@@ -29602,7 +29602,7 @@ impl ServerImpl {
     async fn required_cluster_features(&self) -> Option<Vec<&'static str>> {
         use nano_falcon_protocol::cluster_join::{
             FEATURE_ADHOC_CONTAINER_OUTPUTS as ACO, FEATURE_ADHOC_SCRIPT_TOOLS as AST,
-            FEATURE_AUTHZ_ENFORCEMENT_POLICY as EP,
+            FEATURE_AUTHZ_CALLER_RETENTION as CR, FEATURE_AUTHZ_ENFORCEMENT_POLICY as EP,
             FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE as EPE,
             FEATURE_AUTHZ_ENFORCEMENT_POLICY_FENCE as EPF,
             FEATURE_BOUNDARY_CANCELING_LISTENERS as BCL, FEATURE_CLUSTER_VARIABLES as CV,
@@ -29644,9 +29644,12 @@ impl ServerImpl {
         // admission never accepts a peer the outbound transport rejects.
         // #3927: likewise the subscription process id envelope bit, latched by
         // the transport for every entry it replicates with the bit set.
+        // #3519 / #3954: caller retention, latched by the enforcement watch
+        // before the gateway leaves commands to the engine, so an older
+        // member or observer cannot dial in and carry a command after it.
         // Every transport-latched capability without an engine-state
         // predicate belongs in this list.
-        for latched in [EP, SPIE] {
+        for latched in [EP, SPIE, CR] {
             if self.peers.requires_feature(latched) {
                 required.push(latched);
             }
