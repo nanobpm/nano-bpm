@@ -63,7 +63,6 @@ export const BASELINE = {
   "server/src/mcp/processes_tools.rs": { message_start_subscriptions: 1 },
   "server/src/search/agent_wait.rs": { message_subscriptions: 1 },
   "server/src/search/decisions.rs": { decision_instances: 1, decision_definitions: 1, decision_requirements: 1 },
-  "server/src/search/process.rs": { process_definitions: 1 },
   "server/src/search/remaining.rs": { audit_logs: 1, resources_meta: 1 },
 };
 
