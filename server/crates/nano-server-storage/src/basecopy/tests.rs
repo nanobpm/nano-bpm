@@ -245,7 +245,7 @@ fn the_copy_recovers_the_source_state_at_the_base_position() {
         assert_eq!(manifest.base_position, b);
         assert!(manifest.snapshot_covered > 0 && manifest.snapshot_covered <= b);
 
-        let (engine, recovery, _) = recover_base_copy(&dest).unwrap();
+        let (engine, recovery, _) = recover_base_copy(&dest, None).unwrap();
         assert_eq!(recovery.total_events, b);
         let reference = Engine::replay(node.events[..b as usize].iter().cloned());
         assert_eq!(engine_json(&engine), engine_json(&reference), "engine at B");
@@ -274,7 +274,7 @@ fn an_incomplete_or_corrupt_copy_is_refused() {
         verify_base_copy(&dest),
         Err(BaseCopyError::Corrupt(_))
     ));
-    assert!(recover_base_copy(&dest).is_err());
+    assert!(recover_base_copy(&dest, None).is_err());
     bytes[last] ^= 0x01;
     fs::write(&target, &bytes).unwrap();
     verify_base_copy(&dest).unwrap();
@@ -300,7 +300,7 @@ fn an_incomplete_or_corrupt_copy_is_refused() {
         Err(BaseCopyError::Incomplete)
     ));
     assert!(matches!(
-        startup_check(&dest),
+        startup_check(&dest, None),
         Err(BaseCopyError::Incomplete)
     ));
     fs::remove_file(dest.join(IN_PROGRESS_NAME)).unwrap();
@@ -312,7 +312,7 @@ fn an_incomplete_or_corrupt_copy_is_refused() {
         verify_base_copy(&dest),
         Err(BaseCopyError::Incomplete)
     ));
-    assert!(recover_base_copy(&dest).is_err());
+    assert!(recover_base_copy(&dest, None).is_err());
 }
 
 #[test]
@@ -469,7 +469,7 @@ fn the_rebase_floor_is_copied_and_recovery_accepts_the_copy() {
         std::fs::read(dest.join("journal.rebase-floor")).unwrap(),
         std::fs::read(node.dir.join("journal.rebase-floor")).unwrap()
     );
-    let (_, recovery, _) = recover_base_copy(&dest).unwrap();
+    let (_, recovery, _) = recover_base_copy(&dest, None).unwrap();
     assert_eq!(recovery.total_events, manifest.base_position);
 }
 
@@ -496,7 +496,7 @@ fn a_copy_whose_snapshot_cannot_be_loaded_migrates_by_replay() {
         seglog::is_seg_file(&f.path).is_some_and(|start| start < manifest.snapshot_covered)
     });
     assert!(hot_before_c, "{:?}", manifest.files);
-    retire_startup_check(&dest).unwrap();
+    retire_startup_check(&dest, None).unwrap();
     crate::seglog::tests::bump_snapshot_header_to_future(
         &dest.join(format!("snapshot.{:020}.bin", manifest.snapshot_covered)),
     );
@@ -528,7 +528,7 @@ fn a_base_inside_a_sealed_segment_is_cut_record_by_record() {
     let manifest = node.copy(&dest).unwrap();
     let b = manifest.base_position;
     assert_eq!(b as usize, active_start - 3);
-    let (engine, recovery, _) = recover_base_copy(&dest).unwrap();
+    let (engine, recovery, _) = recover_base_copy(&dest, None).unwrap();
     assert_eq!(recovery.total_events, b);
     let reference = Engine::replay(node.events[..b as usize].iter().cloned());
     assert_eq!(engine_json(&engine), engine_json(&reference));
@@ -559,7 +559,7 @@ fn the_copy_is_the_state_at_the_barrier_while_the_node_keeps_writing() {
     let reference = reference.into_inner().expect("reference taken at B");
     assert_ne!(dump_tables(&db), reference, "the source moved on");
     assert_eq!(dump_tables(&dest.join("read-model.sqlite")), reference);
-    recover_base_copy(&dest).unwrap();
+    recover_base_copy(&dest, None).unwrap();
 }
 
 /// ADR 0074 (e): a copy cut off mid-way holds the in-progress marker and is
@@ -578,10 +578,10 @@ fn a_copy_cut_off_midway_is_refused_at_startup() {
     assert!(cut.is_err());
     assert!(dest.join(IN_PROGRESS_NAME).exists());
     assert!(matches!(
-        startup_check(&dest),
+        startup_check(&dest, None),
         Err(BaseCopyError::Incomplete)
     ));
-    assert!(recover_base_copy(&dest).is_err());
+    assert!(recover_base_copy(&dest, None).is_err());
     // A copy is not a source: the marker refuses a copy of it.
     assert_eq!(classify(IN_PROGRESS_NAME), Some(Disposition::Refused));
 }
@@ -592,25 +592,25 @@ fn a_copy_cut_off_midway_is_refused_at_startup() {
 #[test]
 fn the_startup_check_retires_itself_before_the_stores_open() {
     let node = Node::loaded("retire", 0);
-    startup_check(&node.dir).unwrap();
+    startup_check(&node.dir, None).unwrap();
     let dest = temp_dir("retire-dest");
     node.copy(&dest).unwrap();
     // A corrupt copy is refused, and keeps its manifest.
     let saved = fs::read(dest.join(ACTIVE_NAME)).unwrap();
     fs::write(dest.join(ACTIVE_NAME), b"tampered\n").unwrap();
     assert!(matches!(
-        startup_check(&dest),
+        startup_check(&dest, None),
         Err(BaseCopyError::Corrupt(_))
     ));
     assert!(dest.join(MANIFEST_NAME).exists());
     fs::write(dest.join(ACTIVE_NAME), saved).unwrap();
-    startup_check(&dest).unwrap();
+    startup_check(&dest, None).unwrap();
     assert!(!dest.join(MANIFEST_NAME).exists());
     // The first start opens a store (switching it to WAL) and crashes.
     let conn = Connection::open(dest.join("read-model.sqlite")).unwrap();
     conn.pragma_update(None, "journal_mode", "WAL").unwrap();
     drop(conn);
-    startup_check(&dest).unwrap();
+    startup_check(&dest, None).unwrap();
 }
 
 /// ADR 0074 (a): the budget covers every store still pinned, not only the one
@@ -705,7 +705,7 @@ fn a_base_on_a_sealed_boundary_with_later_seals_is_copied() {
     let dest = temp_dir("seal-at-b-dest");
     let manifest = node.copy(&dest).unwrap();
     assert_eq!(manifest.base_position as usize, boundary);
-    let (engine, recovery, _) = recover_base_copy(&dest).unwrap();
+    let (engine, recovery, _) = recover_base_copy(&dest, None).unwrap();
     assert_eq!(recovery.total_events as usize, boundary);
     let reference = Engine::replay(node.events[..boundary].iter().cloned());
     assert_eq!(engine_json(&engine), engine_json(&reference));
@@ -778,7 +778,7 @@ fn a_wal_past_the_budget_aborts_the_copy() {
         .unwrap_err();
     assert!(err.to_string().contains("budget"), "{err}");
     assert!(matches!(
-        startup_check(&dest),
+        startup_check(&dest, None),
         Err(BaseCopyError::Incomplete)
     ));
 }
@@ -847,9 +847,9 @@ fn recovering_a_copy_retires_its_manifest() {
     let node = Node::loaded("recover-retires", 0);
     let dest = temp_dir("recover-retires-dest");
     node.copy(&dest).unwrap();
-    recover_base_copy(&dest).unwrap();
+    recover_base_copy(&dest, None).unwrap();
     assert!(!dest.join(MANIFEST_NAME).exists(), "manifest retired");
-    startup_check(&dest).unwrap();
+    startup_check(&dest, None).unwrap();
 }
 
 /// A copy already running in the destination holds the marker: a second copy
@@ -880,4 +880,251 @@ fn a_delayed_contender_backs_off_a_finished_copy() {
     assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
     assert!(!dest.join(IN_PROGRESS_NAME).exists());
     verify_base_copy(&dest).unwrap();
+}
+
+/// The source's history-archive id and the copied archive's id (#4329): the
+/// read model names its archive by an id derived from the archive's path.
+const SOURCE_ARCHIVE: u64 = 0x5eed_0001;
+const COPIED_ARCHIVE: u64 = 0x5eed_0002;
+/// A deleted instance whose tombstone the copy must keep.
+const DELETED: u64 = 9_999_999;
+
+/// An upgraded shard bound to the source's history archive, with a recorded
+/// deletion-coverage boundary (entry 1), a tombstone and cold history.
+fn archived_node(tag: &str) -> (Node, BaseCopySources) {
+    let mut node = Node::loaded(tag, 0);
+    {
+        // Partial coverage, as a v31 -> v32 upgrade leaves it: boundary pending.
+        let conn = Connection::open(node.dir.join("read-model.sqlite")).unwrap();
+        for (k, v) in [
+            ("instance_history_deletion_coverage_from_ms", 1_i64),
+            ("instance_history_deletion_coverage_from_seq", -1),
+        ] {
+            conn.execute(
+                "INSERT INTO meta (k, v) VALUES (?1, ?2) \
+                 ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                rusqlite::params![k, v],
+            )
+            .unwrap();
+        }
+    }
+    assert!(
+        node.store
+            .bind_instance_history_deletion_coverage_archive(SOURCE_ARCHIVE)
+            .unwrap()
+    );
+    assert!(
+        node.store
+            .record_instance_history_deletion_boundary(1)
+            .unwrap()
+    );
+    node.apply(Command::DeleteProcessInstanceHistory {
+        instance_key: DELETED,
+    });
+    node.export_up_to(node.events.len());
+    let archive = temp_dir(&format!("{tag}-archive"));
+    fs::create_dir_all(archive.join("p0")).unwrap();
+    fs::write(
+        archive.join("p0/manifest.ndjson"),
+        b"{\"seg\":1}\n{\"seg\":2}\n",
+    )
+    .unwrap();
+    fs::write(archive.join("p0/seg-1.ndjson.gz"), b"one").unwrap();
+    fs::write(archive.join("p0/seg-2.ndjson.gz"), b"two").unwrap();
+    let sources = BaseCopySources {
+        external: vec![(HISTORY_ARCHIVE_LABEL.into(), archive)],
+        history_archive_id: Some(SOURCE_ARCHIVE),
+        ..node.sources()
+    };
+    (node, sources)
+}
+
+fn copied_binding(dest: &Path) -> ArchiveBinding {
+    ArchiveBinding {
+        dir: dest.join("external").join(HISTORY_ARCHIVE_LABEL),
+        id: COPIED_ARCHIVE,
+    }
+}
+
+fn provenance(dir: &Path) -> [Option<u64>; 2] {
+    nanobpmn_read_model::instance_history_archive_provenance(&dir.join("read-model.sqlite"))
+        .unwrap()
+}
+
+/// The adopted copy serves the cold history past the boundary and keeps
+/// every deleted instance deleted, bound to its own archive.
+fn assert_serves_copied_archive(dest: &Path) {
+    let store = ReadStore::open(Some(&dest.join("read-model.sqlite"))).unwrap();
+    assert!(
+        store
+            .bind_instance_history_deletion_coverage_archive(COPIED_ARCHIVE)
+            .unwrap(),
+        "the boundary names the copied archive"
+    );
+    assert!(
+        store.try_instance_history_deletion_covers(2).unwrap(),
+        "cold history served"
+    );
+    assert!(!store.try_instance_history_deletion_covers(1).unwrap());
+    assert!(store.try_is_instance_history_deleted(DELETED).unwrap());
+    assert!(store.instance_history_tombstones_reclaimable().unwrap());
+}
+
+/// #4329 review: a copy restored under another directory translates its read
+/// model's archive provenance to the copied archive, so its cold history is
+/// served and deleted instances stay deleted. The source is untouched.
+#[test]
+fn a_copy_restored_under_another_directory_serves_its_cold_history() {
+    let (node, sources) = archived_node("adopt");
+    let dest = temp_dir("adopt-dest");
+    let manifest = node.copy_with(&dest, &sources, &|_| {}).unwrap();
+    assert_eq!(manifest.source_history_archive_id, Some(SOURCE_ARCHIVE));
+    assert_eq!(provenance(&dest), [Some(SOURCE_ARCHIVE); 2]);
+    {
+        // Without the translation the copy would fail closed.
+        let scratch = temp_dir("adopt-untranslated");
+        fs::create_dir_all(&scratch).unwrap();
+        reference_copy(&dest.join("read-model.sqlite"), &scratch.join("rm.sqlite")).unwrap();
+        let store = ReadStore::open(Some(&scratch.join("rm.sqlite"))).unwrap();
+        assert!(
+            !store
+                .bind_instance_history_deletion_coverage_archive(COPIED_ARCHIVE)
+                .unwrap()
+        );
+        assert!(!store.try_instance_history_deletion_covers(2).unwrap());
+    }
+
+    let (_, recovery, _) = recover_base_copy(&dest, Some(&copied_binding(&dest))).unwrap();
+    assert_eq!(recovery.total_events, manifest.base_position);
+    assert_eq!(provenance(&dest), [Some(COPIED_ARCHIVE); 2]);
+    assert!(!dest.join(ADOPTING_NAME).exists());
+    assert!(!dest.join(MANIFEST_NAME).exists());
+    assert_eq!(
+        provenance(&node.dir),
+        [Some(SOURCE_ARCHIVE); 2],
+        "source untouched"
+    );
+    assert_serves_copied_archive(&dest);
+    // A later start is an ordinary start.
+    startup_check(&dest, Some(&copied_binding(&dest))).unwrap();
+}
+
+/// #4329 review: adoption is repeatable. A start that crashes after the
+/// manifest is retired and before the translation, or after the translation
+/// and before the store is opened, adopts again on the next start.
+#[test]
+fn an_adoption_cut_off_by_a_crash_completes_on_the_next_start() {
+    let (node, sources) = archived_node("adopt-crash");
+    let binding = |dest: &Path| copied_binding(dest);
+    let marker = serde_json::to_vec(&Adopting {
+        source_history_archive_id: SOURCE_ARCHIVE,
+    })
+    .unwrap();
+
+    // Crash before the translation: marker written, manifest retired.
+    let before = temp_dir("adopt-crash-before");
+    node.copy_with(&before, &sources, &|_| {}).unwrap();
+    verify_base_copy(&before).unwrap();
+    fs::write(before.join(ADOPTING_NAME), &marker).unwrap();
+    retire_startup_check(&before).unwrap();
+    startup_check(&before, Some(&binding(&before))).unwrap();
+    assert_eq!(provenance(&before), [Some(COPIED_ARCHIVE); 2]);
+    assert!(!before.join(ADOPTING_NAME).exists());
+    assert_serves_copied_archive(&before);
+
+    // Crash after the translation, before the marker is removed and the
+    // store is opened: the translated ids count as done.
+    let after = temp_dir("adopt-crash-after");
+    node.copy_with(&after, &sources, &|_| {}).unwrap();
+    startup_check(&after, Some(&binding(&after))).unwrap();
+    fs::write(after.join(ADOPTING_NAME), &marker).unwrap();
+    startup_check(&after, Some(&binding(&after))).unwrap();
+    assert_eq!(provenance(&after), [Some(COPIED_ARCHIVE); 2]);
+    assert!(!after.join(ADOPTING_NAME).exists());
+    assert_serves_copied_archive(&after);
+}
+
+/// #4329 review: a provenance id that is neither the source's nor the copied
+/// archive's refuses the start and is never overwritten; so does a copy that
+/// names an archive while the node is not configured with the copied one.
+#[test]
+fn an_unknown_archive_id_refuses_the_adoption() {
+    let (node, sources) = archived_node("adopt-unknown");
+    let dest = temp_dir("adopt-unknown-dest");
+    node.copy_with(&dest, &sources, &|_| {}).unwrap();
+
+    // Not configured with the copied archive: refused, nothing changed.
+    let elsewhere = ArchiveBinding {
+        dir: temp_dir("adopt-unknown-elsewhere"),
+        id: COPIED_ARCHIVE,
+    };
+    for archive in [None, Some(&elsewhere)] {
+        assert!(matches!(
+            startup_check(&dest, archive),
+            Err(BaseCopyError::Adoption(_))
+        ));
+        assert_eq!(provenance(&dest), [Some(SOURCE_ARCHIVE); 2]);
+        assert!(
+            dest.join(ADOPTING_NAME).exists(),
+            "the adoption stays pending"
+        );
+    }
+
+    // An unknown tombstone archive: refused in one transaction (the
+    // deletion-coverage id is not rewritten either), on every start.
+    {
+        let conn = Connection::open(dest.join("read-model.sqlite")).unwrap();
+        conn.execute(
+            "UPDATE meta SET v = 77 WHERE k = 'instance_history_tombstone_archive_id'",
+            [],
+        )
+        .unwrap();
+    }
+    for _ in 0..2 {
+        let err = startup_check(&dest, Some(&copied_binding(&dest))).unwrap_err();
+        assert!(matches!(err, BaseCopyError::Adoption(_)), "{err}");
+        assert!(
+            err.to_string()
+                .contains("instance_history_tombstone_archive_id")
+        );
+        assert_eq!(provenance(&dest), [Some(SOURCE_ARCHIVE), Some(77)]);
+    }
+    assert_eq!(classify(ADOPTING_NAME), Some(Disposition::Refused));
+}
+
+/// A copy of a shard that never bound an archive has nothing to translate,
+/// whatever archive the node is configured with.
+#[test]
+fn a_copy_without_archive_provenance_needs_no_archive() {
+    let node = Node::loaded("adopt-none", 0);
+    let archive = temp_dir("adopt-none-archive");
+    fs::create_dir_all(&archive).unwrap();
+    let sources = BaseCopySources {
+        external: vec![(HISTORY_ARCHIVE_LABEL.into(), archive)],
+        history_archive_id: Some(SOURCE_ARCHIVE),
+        ..node.sources()
+    };
+    let dest = temp_dir("adopt-none-dest");
+    node.copy_with(&dest, &sources, &|_| {}).unwrap();
+    assert!(
+        dest.join("external").join(HISTORY_ARCHIVE_LABEL).is_dir(),
+        "empty archive copied"
+    );
+    startup_check(&dest, None).unwrap();
+    assert_eq!(provenance(&dest), [None, None]);
+    assert!(!dest.join(ADOPTING_NAME).exists());
+}
+
+/// An archive id without the archive directory is refused before anything is
+/// written.
+#[test]
+fn an_archive_id_without_its_directory_is_refused() {
+    let node = Node::loaded("adopt-no-dir", 0);
+    let sources = BaseCopySources {
+        history_archive_id: Some(SOURCE_ARCHIVE),
+        ..node.sources()
+    };
+    let dest = temp_dir("adopt-no-dir-dest");
+    assert!(node.copy_with(&dest, &sources, &|_| {}).is_err());
+    assert!(!dest.exists());
 }

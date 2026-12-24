@@ -5638,8 +5638,8 @@ fn build_server(
     let cold_target = archive_target_from_env();
     // The base copy captures the archive this node pinned now, never a path
     // re-resolved later (a retargeted symlink would name another archive).
-    if let Some(ArchiveTarget::Dir(dir)) = &cold_target {
-        base_copy_trigger::pin_archive_dir(dir.clone());
+    if let Some(binding) = base_copy_archive_binding(cold_target.as_ref()) {
+        base_copy_trigger::pin_archive(binding);
     }
     server.history_cold = cold_source(cold_target.as_ref(), cold_reads_from_env(), |endpoint| {
         ReadExporterCfg::transport_secret(
@@ -40652,16 +40652,17 @@ mod base_copy_trigger {
 
     /// The history-archive directory resolved at startup, which the running
     /// node's pruner and cold reads use.
-    static ARCHIVE_DIR: OnceLock<PathBuf> = OnceLock::new();
+    static ARCHIVE: OnceLock<basecopy::ArchiveBinding> = OnceLock::new();
 
     /// The SQLite stores the node opened beside the read model (variable
     /// spill, variable store), at the paths it opened them: name in the copy,
     /// path on the source.
     static STORES: Mutex<Vec<(String, PathBuf)>> = Mutex::new(Vec::new());
 
-    /// Pins the startup-resolved archive directory the copy captures.
-    pub(crate) fn pin_archive_dir(dir: PathBuf) {
-        let _ = ARCHIVE_DIR.set(dir);
+    /// Pins the startup-resolved archive directory the copy captures, with
+    /// the id the read model knows it by (recorded in the manifest).
+    pub(crate) fn pin_archive(archive: basecopy::ArchiveBinding) {
+        let _ = ARCHIVE.set(archive);
     }
 
     /// Records a SQLite store the node opened, for the copy.
@@ -40721,10 +40722,11 @@ mod base_copy_trigger {
                 sources.sqlite.push((name.clone(), path.clone()));
             }
         }
-        if let Some(dir) = ARCHIVE_DIR.get() {
+        if let Some(archive) = ARCHIVE.get() {
             sources
                 .external
-                .push(("history-archive".into(), dir.clone()));
+                .push((basecopy::HISTORY_ARCHIVE_LABEL.into(), archive.dir.clone()));
+            sources.history_archive_id = Some(archive.id);
         }
         sources.wal_budget_bytes = std::env::var(WAL_BUDGET_ENV)
             .ok()
@@ -42988,9 +42990,12 @@ async fn main() {
     // A base copy cut off mid-way, or one that fails its checksums, is refused
     // before any store is opened or changed (#4329). A verified copy's check is
     // retired by the check itself, so a crash later in this start is harmless.
+    // Adopting a copy translates its read model's history-archive provenance
+    // to the archive this node is configured with (#4329).
+    let adopt_archive = base_copy_archive_binding(archive_target_from_env().as_ref());
     let copy_dirs = base_copy_dirs(journal_path.as_deref(), db_path.as_deref());
     for dir in &copy_dirs {
-        if let Err(e) = nano_server_storage::basecopy::startup_check(dir) {
+        if let Err(e) = nano_server_storage::basecopy::startup_check(dir, adopt_archive.as_ref()) {
             tracing::error!("{}: {e}", dir.display());
             eprintln!("nanobpm: refusing to start on {}: {e}", dir.display());
             std::process::exit(2);
@@ -45722,6 +45727,21 @@ async fn reap_supervised_projects() {
 
 /// The directories a base copy may have been restored into: the journal's and
 /// the read model's, once each (#4329).
+/// The configured history archive a base copy is adopted under (#4329): only
+/// a directory archive is copied, so only it has a path-derived id to
+/// translate to.
+fn base_copy_archive_binding(
+    target: Option<&ArchiveTarget>,
+) -> Option<nano_server_storage::basecopy::ArchiveBinding> {
+    match target {
+        Some(ArchiveTarget::Dir(dir)) => Some(nano_server_storage::basecopy::ArchiveBinding {
+            dir: dir.clone(),
+            id: history_archive_identity(target),
+        }),
+        _ => None,
+    }
+}
+
 fn base_copy_dirs(journal: Option<&Path>, db: Option<&Path>) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     for path in [journal, db].into_iter().flatten() {

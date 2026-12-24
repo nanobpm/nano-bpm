@@ -29,6 +29,11 @@
 //!    rename. [`verify_base_copy`] and [`startup_check`] refuse a directory
 //!    with the marker (incomplete) or with a file that does not match the
 //!    manifest (corrupt).
+//! 5. A copy restored under another directory is adopted by
+//!    [`startup_check`]: the read model names its history archive by an id
+//!    derived from the archive's path, so the source archive's id (recorded
+//!    in the manifest) is translated to the copied archive's id before any
+//!    store opens. An id that is neither refuses the start.
 //!
 //! The data-directory inventory ([`classify`]) names what happens to every
 //! file the node writes. A file it does not know fails the copy, so a new
@@ -56,6 +61,16 @@ use crate::seglog::{
 
 /// The manifest file of a base copy. Its presence marks a complete copy.
 pub const MANIFEST_NAME: &str = "base-copy.manifest.json";
+
+/// The adoption marker of a base copy whose history-archive provenance is
+/// being translated (see [`startup_check`]). Written after the copy is
+/// verified and before its manifest is retired, removed once the read model
+/// names the copied archive, so a crash in between repeats the translation.
+pub const ADOPTING_NAME: &str = "base-copy.adopting.json";
+
+/// The label of the history archive among [`BaseCopySources::external`]: the
+/// copy holds it at `external/history-archive`.
+pub const HISTORY_ARCHIVE_LABEL: &str = "history-archive";
 
 /// The manifest format version this build writes and reads.
 pub const MANIFEST_VERSION: u32 = 1;
@@ -91,8 +106,9 @@ pub fn classify(name: &str) -> Option<Disposition> {
     if name == MANIFEST_NAME {
         return Some(Regenerated);
     }
-    if name == IN_PROGRESS_NAME {
-        // A cut-off copy: never a source.
+    if name == IN_PROGRESS_NAME || name == ADOPTING_NAME {
+        // A cut-off copy, or one whose adoption has not finished: never a
+        // source.
         return Some(Refused);
     }
     if name == ACTIVE_NAME
@@ -211,6 +227,14 @@ pub struct Manifest {
     pub snapshot_covered: u64,
     /// The read-model shard's cursor `R` in the copy (`== B`).
     pub read_model_position: u64,
+    /// The id of the source's history archive, copied to
+    /// `external/history-archive` (#4329). The read model names its archive
+    /// by an id derived from the archive's path, so a copy restored under
+    /// another directory translates this id to the copied archive's id when
+    /// it is adopted ([`startup_check`]). `None` when no archive directory
+    /// was copied.
+    #[serde(default)]
+    pub source_history_archive_id: Option<u64>,
     pub files: Vec<ManifestFile>,
 }
 
@@ -227,6 +251,10 @@ pub struct BaseCopySources {
     /// Directories copied as they stand at the barrier (history archive): the
     /// label (`external/<label>` in the copy) and the source directory.
     pub external: Vec<(String, PathBuf)>,
+    /// The id the node gives the history archive copied under
+    /// [`HISTORY_ARCHIVE_LABEL`] (recorded in the manifest), `None` when no
+    /// archive directory is copied.
+    pub history_archive_id: Option<u64>,
     /// The most a store's WAL may grow while the copy pins it; past it the copy
     /// aborts (0 = [`DEFAULT_WAL_BUDGET_BYTES`]).
     pub wal_budget_bytes: u64,
@@ -294,6 +322,16 @@ pub fn create_base_copy(
     if !shared.per_partition_total.is_empty() {
         return Err(io::Error::other(
             "base copy supports the single-partition journal layout only",
+        ));
+    }
+    if sources.history_archive_id.is_some()
+        && !sources
+            .external
+            .iter()
+            .any(|(label, _)| label == HISTORY_ARCHIVE_LABEL)
+    {
+        return Err(io::Error::other(
+            "base copy: a history archive id was given without the history archive directory",
         ));
     }
     // Validate before creating anything: a refused nested destination must
@@ -678,6 +716,11 @@ fn write(
         write_synced(&dest.join(&name), &bytes)?;
         files.push(manifest_entry(dest, &name)?);
     }
+    // Every copied directory exists in the copy, even an empty one, so the
+    // copied history archive can always be configured.
+    for (label, _) in &sources.external {
+        fs::create_dir_all(dest.join("external").join(label))?;
+    }
     for file in external {
         files.push(copy_pinned(file, dest)?);
     }
@@ -687,6 +730,7 @@ fn write(
         base_position: base,
         snapshot_covered: covered,
         read_model_position: base,
+        source_history_archive_id: sources.history_archive_id,
         files,
     };
     write_manifest(dest, &manifest)?;
@@ -961,6 +1005,9 @@ pub enum BaseCopyError {
     /// A file is missing or does not match the manifest, or the manifest
     /// itself is unreadable.
     Corrupt(String),
+    /// The copy is intact but cannot be adopted as configured (its read
+    /// model's history-archive provenance cannot be translated).
+    Adoption(String),
     Io(io::Error),
 }
 
@@ -972,6 +1019,7 @@ impl std::fmt::Display for BaseCopyError {
                 "base copy is incomplete ({IN_PROGRESS_NAME} present or no {MANIFEST_NAME})"
             ),
             Self::Corrupt(what) => write!(f, "base copy is corrupt: {what}"),
+            Self::Adoption(what) => write!(f, "base copy cannot be adopted: {what}"),
             Self::Io(e) => write!(f, "base copy could not be read: {e}"),
         }
     }
@@ -1036,13 +1084,17 @@ pub fn verify_base_copy(dir: &Path) -> Result<Manifest, BaseCopyError> {
     Ok(manifest)
 }
 
-/// Verifies a base copy, retires its startup check, then recovers its engine with the normal
-/// [`recover`](seglog::recover) and checks the journal ends at `B`.
-pub fn recover_base_copy(dir: &Path) -> io::Result<(Engine, SegRecovery, Manifest)> {
+/// Verifies and adopts a base copy ([`startup_check`]), then recovers its
+/// engine with the normal [`recover`](seglog::recover) and checks the journal
+/// ends at `B`.
+pub fn recover_base_copy(
+    dir: &Path,
+    archive: Option<&ArchiveBinding>,
+) -> io::Result<(Engine, SegRecovery, Manifest)> {
     let manifest = verify_base_copy(dir)?;
     // Recovery may rewrite the snapshot and prune cold files (a format
-    // migration), so retire the manifest first, as a normal start does.
-    retire_startup_check(dir)?;
+    // migration), so adopt (retiring the manifest) first, as a normal start does.
+    startup_check(dir, archive)?;
     let (engine, recovery) = seglog::recover(dir)?;
     if recovery.total_events != manifest.base_position {
         return Err(invalid(format!(
@@ -1063,24 +1115,115 @@ pub fn reference_copy(src: &Path, dst: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// The history archive a starting node is configured with: its directory
+/// and the id the node derives for it (the id its read model binds to).
+#[derive(Clone, Debug)]
+pub struct ArchiveBinding {
+    pub dir: PathBuf,
+    pub id: u64,
+}
+
+/// The adoption marker's content ([`ADOPTING_NAME`]).
+#[derive(Serialize, Deserialize)]
+struct Adopting {
+    source_history_archive_id: u64,
+}
+
 /// The startup check (#4329): run before any store in `dir` is opened. A
 /// directory holding the in-progress marker is a cut-off copy and is refused;
 /// one holding a manifest is a base copy that has not started yet and must
-/// match it, and is then retired (its manifest removed) before any store is
-/// opened. Any other directory passes (an ordinary node directory, or a copy
-/// already adopted by an earlier start, even one that crashed).
-pub fn startup_check(dir: &Path) -> Result<(), BaseCopyError> {
+/// match it, and is then adopted: its manifest is retired before any store is
+/// opened, and the history-archive provenance of its read model is translated
+/// from the source's archive to the copied one (`archive`, the archive this
+/// node is configured with). Any other directory passes (an ordinary node
+/// directory, or a copy already adopted by an earlier start, even one that
+/// crashed).
+///
+/// Adoption is repeatable: the [`ADOPTING_NAME`] marker is written before the
+/// manifest is retired and removed after the translation commits, so a start
+/// that crashes in between translates again (an id already translated counts
+/// as done). The source's data is never touched.
+pub fn startup_check(dir: &Path, archive: Option<&ArchiveBinding>) -> Result<(), BaseCopyError> {
     if dir.join(IN_PROGRESS_NAME).exists() {
         return Err(BaseCopyError::Incomplete);
     }
-    if !dir.join(MANIFEST_NAME).exists() {
-        return Ok(());
-    }
-    verify_base_copy(dir)?;
+    let marker = dir.join(ADOPTING_NAME);
+    let pending = match fs::read(&marker) {
+        Ok(raw) => Some(
+            serde_json::from_slice::<Adopting>(&raw)
+                .map_err(|e| BaseCopyError::Corrupt(format!("{ADOPTING_NAME}: {e}")))?
+                .source_history_archive_id,
+        ),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(BaseCopyError::Io(e)),
+    };
+    let source_id = match pending {
+        // The copy was verified before the marker was written.
+        Some(id) => Some(id),
+        None => {
+            if !dir.join(MANIFEST_NAME).exists() {
+                return Ok(());
+            }
+            let manifest = verify_base_copy(dir)?;
+            if let Some(id) = manifest.source_history_archive_id {
+                let json = serde_json::to_vec(&Adopting {
+                    source_history_archive_id: id,
+                })
+                .map_err(|e| BaseCopyError::Io(invalid(e.to_string())))?;
+                let tmp = dir.join(format!("{ADOPTING_NAME}.tmp"));
+                write_synced(&tmp, &json).map_err(BaseCopyError::Io)?;
+                fs::rename(&tmp, &marker).map_err(BaseCopyError::Io)?;
+                seglog::fsync_dir(dir);
+            }
+            manifest.source_history_archive_id
+        }
+    };
     // Verified: retire the check now, before any store is opened. Opening a
     // copied store changes its bytes, so a crash later in this start must not
     // leave a manifest that every following start would refuse.
-    retire_startup_check(dir).map_err(BaseCopyError::Io)
+    retire_startup_check(dir).map_err(BaseCopyError::Io)?;
+    if let Some(source_id) = source_id {
+        adopt_history_archive(dir, source_id, archive)?;
+        fs::remove_file(&marker).map_err(BaseCopyError::Io)?;
+        seglog::fsync_dir(dir);
+    }
+    Ok(())
+}
+
+/// Translates the read model's history-archive provenance of the copy in
+/// `dir` from the source archive `source_id` to the configured `archive`,
+/// which must be the copy's own `external/history-archive`. With no
+/// provenance recorded there is nothing to translate.
+fn adopt_history_archive(
+    dir: &Path,
+    source_id: u64,
+    archive: Option<&ArchiveBinding>,
+) -> Result<(), BaseCopyError> {
+    let db = dir.join("read-model.sqlite");
+    let stored = nanobpmn_read_model::instance_history_archive_provenance(&db)
+        .map_err(|e| BaseCopyError::Io(io::Error::other(e.to_string())))?;
+    if stored.iter().all(Option::is_none) {
+        return Ok(());
+    }
+    let copied = dir.join("external").join(HISTORY_ARCHIVE_LABEL);
+    let configured = archive.filter(|a| same_dir(&a.dir, &copied));
+    let Some(binding) = configured else {
+        return Err(BaseCopyError::Adoption(format!(
+            "its read model names the source node's history archive; configure the history              archive directory as the copied archive {} (configured: {})",
+            copied.display(),
+            archive.map_or_else(|| "none".to_string(), |a| a.dir.display().to_string())
+        )));
+    };
+    nanobpmn_read_model::translate_instance_history_archive_provenance(&db, source_id, binding.id)
+        .map(|_| ())
+        .map_err(|e| match e {
+            nanobpmn_read_model::ArchiveProvenanceError::UnknownArchive { .. } => {
+                BaseCopyError::Adoption(e.to_string())
+            }
+            nanobpmn_read_model::ArchiveProvenanceError::Sqlite(e) => {
+                BaseCopyError::Io(io::Error::other(e.to_string()))
+            }
+        })
 }
 
 /// Retires the startup check of a verified base copy: from then on its files

@@ -305,7 +305,7 @@ fn a_base_copy_taken_under_load_recovers_the_source_at_b() {
     let b: u64 = fields["base_position"].parse().unwrap();
 
     // The copy is verified and recovers to exactly B.
-    let (engine, recovery, manifest) = basecopy::recover_base_copy(&dest).unwrap();
+    let (engine, recovery, manifest) = basecopy::recover_base_copy(&dest, None).unwrap();
     assert_eq!(recovery.total_events, b);
     assert_eq!(manifest.base_position, b);
 
@@ -389,7 +389,7 @@ fn killing_the_source_during_a_copy_leaves_it_valid() {
         Err(basecopy::BaseCopyError::Incomplete)
     ));
     assert!(matches!(
-        basecopy::startup_check(&dest),
+        basecopy::startup_check(&dest, None),
         Err(basecopy::BaseCopyError::Incomplete)
     ));
     let listing_before = listing(&dest);
@@ -410,7 +410,7 @@ fn killing_the_source_during_a_copy_leaves_it_valid() {
     let (status, fields, body) = base_copy(&server, &again);
     assert_eq!(status, 200, "a copy after the restart: {body}");
     let b: u64 = fields["base_position"].parse().unwrap();
-    let (_, recovery, _) = basecopy::recover_base_copy(&again).unwrap();
+    let (_, recovery, _) = basecopy::recover_base_copy(&again, None).unwrap();
     assert_eq!(recovery.total_events, b);
 }
 

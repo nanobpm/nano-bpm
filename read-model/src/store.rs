@@ -3512,6 +3512,194 @@ fn meta_archive_id(conn: &Connection, key: &str) -> rusqlite::Result<Option<u64>
     Ok(v.map(|v| u64::from_ne_bytes(v.to_ne_bytes())))
 }
 
+/// The decision for one stored archive id when a copied shard is adopted
+/// under a new archive path (#4329): see [`translate_archive_id`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArchiveIdTranslation {
+    /// Absent, or already the destination id (a repeated adoption): keep it.
+    Keep,
+    /// The recorded source id: rewrite it to the destination id.
+    Rewrite,
+    /// Any other id: the copy names an archive that is neither the source's
+    /// nor the destination's, so adoption must refuse rather than overwrite.
+    Refuse,
+}
+
+/// Decides how one stored archive id is translated from `from` (the source
+/// archive) to `to` (the copied archive at its final path). Pure.
+pub fn translate_archive_id(stored: Option<u64>, from: u64, to: u64) -> ArchiveIdTranslation {
+    match stored {
+        None => ArchiveIdTranslation::Keep,
+        Some(v) if v == to => ArchiveIdTranslation::Keep,
+        Some(v) if v == from => ArchiveIdTranslation::Rewrite,
+        Some(_) => ArchiveIdTranslation::Refuse,
+    }
+}
+
+/// The `meta` keys holding a history-archive id (#3051) that a copied shard
+/// adopted under a new archive path must translate (#4329).
+const ARCHIVE_PROVENANCE_KEYS: [&str; 2] = [
+    INSTANCE_HISTORY_DELETION_ARCHIVE_KEY,
+    INSTANCE_HISTORY_TOMBSTONE_ARCHIVE_KEY,
+];
+
+/// Why [`translate_instance_history_archive_provenance`] refused.
+#[derive(Debug)]
+pub enum ArchiveProvenanceError {
+    /// `key` holds `value`, which is neither the source nor the destination
+    /// archive id. Nothing was written.
+    UnknownArchive {
+        key: &'static str,
+        value: u64,
+    },
+    Sqlite(rusqlite::Error),
+}
+
+impl std::fmt::Display for ArchiveProvenanceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownArchive { key, value } => write!(
+                f,
+                "read-model meta {key} names history archive {value:#018x}, which is neither \
+                 the copied source archive nor the configured one; refusing to overwrite it"
+            ),
+            Self::Sqlite(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for ArchiveProvenanceError {}
+
+impl From<rusqlite::Error> for ArchiveProvenanceError {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::Sqlite(e)
+    }
+}
+
+/// Translates the history-archive provenance of the read-model database `db`
+/// from archive id `from` to `to`, in one transaction, before the store is
+/// opened (#4329: a base copy restored under another directory). The
+/// deletion-coverage and tombstone archive ids are each decided by
+/// [`translate_archive_id`]: an
+/// absent value stays absent, a value already `to` counts as done (so a
+/// repeat after a crash is a no-op), and any other value refuses with nothing
+/// written. Returns how many values were rewritten.
+pub fn translate_instance_history_archive_provenance(
+    db: &Path,
+    from: u64,
+    to: u64,
+) -> Result<usize, ArchiveProvenanceError> {
+    let mut conn = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let mut rewrite = Vec::new();
+    for key in ARCHIVE_PROVENANCE_KEYS {
+        let stored = meta_archive_id(&tx, key)?;
+        match translate_archive_id(stored, from, to) {
+            ArchiveIdTranslation::Keep => {}
+            ArchiveIdTranslation::Rewrite => rewrite.push(key),
+            ArchiveIdTranslation::Refuse => {
+                return Err(ArchiveProvenanceError::UnknownArchive {
+                    key,
+                    value: stored.unwrap_or_default(),
+                });
+            }
+        }
+    }
+    for key in rewrite.iter().copied() {
+        tx.execute(
+            "UPDATE meta SET v = ?2 WHERE k = ?1",
+            params![key, i64::from_ne_bytes(to.to_ne_bytes())],
+        )?;
+    }
+    tx.commit()?;
+    Ok(rewrite.len())
+}
+
+#[cfg(test)]
+mod archive_translation_tests {
+    use super::*;
+
+    /// #4329: every stored value is kept, rewritten or refused, never
+    /// overwritten unless it is the source id.
+    #[test]
+    fn archive_ids_translate_only_from_the_source() {
+        use ArchiveIdTranslation::*;
+        assert_eq!(translate_archive_id(None, 1, 2), Keep);
+        assert_eq!(translate_archive_id(Some(2), 1, 2), Keep);
+        assert_eq!(translate_archive_id(Some(1), 1, 2), Rewrite);
+        assert_eq!(translate_archive_id(Some(3), 1, 2), Refuse);
+        assert_eq!(translate_archive_id(Some(1), 1, 1), Keep);
+    }
+
+    /// #4329: both keys are translated in one transaction; an unknown id on
+    /// either refuses with nothing written; a repeat is a no-op.
+    #[test]
+    fn provenance_translation_is_atomic_and_repeatable() {
+        let dir = std::env::temp_dir().join(format!("rm-provenance-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("rm.sqlite");
+        let store = ReadStore::open(Some(&db)).unwrap();
+        assert!(
+            store
+                .bind_instance_history_deletion_coverage_archive(7)
+                .unwrap()
+        );
+        {
+            let conn = store.conn.lock().unwrap();
+            set_instance_history_deletion_archive(&conn, 7).unwrap();
+        }
+        drop(store);
+        assert_eq!(
+            instance_history_archive_provenance(&db).unwrap(),
+            [Some(7); 2]
+        );
+        assert_eq!(
+            translate_instance_history_archive_provenance(&db, 7, 8).unwrap(),
+            2
+        );
+        assert_eq!(
+            instance_history_archive_provenance(&db).unwrap(),
+            [Some(8); 2]
+        );
+        assert_eq!(
+            translate_instance_history_archive_provenance(&db, 7, 8).unwrap(),
+            0
+        );
+        {
+            let conn = Connection::open(&db).unwrap();
+            set_instance_history_deletion_archive(&conn, 7).unwrap();
+            conn.execute(
+                "UPDATE meta SET v = 9 WHERE k = ?1",
+                params![INSTANCE_HISTORY_TOMBSTONE_ARCHIVE_KEY],
+            )
+            .unwrap();
+        }
+        assert!(matches!(
+            translate_instance_history_archive_provenance(&db, 7, 8),
+            Err(ArchiveProvenanceError::UnknownArchive { value: 9, .. })
+        ));
+        assert_eq!(
+            instance_history_archive_provenance(&db).unwrap(),
+            [Some(7), Some(9)],
+            "nothing written"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The stored history-archive ids of the read-model database `db` (#4329):
+/// the deletion-coverage archive, then the tombstone archive.
+pub fn instance_history_archive_provenance(db: &Path) -> rusqlite::Result<[Option<u64>; 2]> {
+    let conn = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let [deletion, tombstone] = ARCHIVE_PROVENANCE_KEYS;
+    Ok([
+        meta_archive_id(&conn, deletion)?,
+        meta_archive_id(&conn, tombstone)?,
+    ])
+}
+
 /// Writes the archive `conn`'s coverage boundary was counted in (#3051),
 /// bit-preserving the fingerprint in an SQLite `INTEGER`.
 fn set_instance_history_deletion_archive(conn: &Connection, id: u64) -> rusqlite::Result<()> {
