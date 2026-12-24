@@ -369,6 +369,17 @@ impl ForgetFaultInjection {
         }
     }
 
+    /// Parks the worker at the gate on its next batch, without failing it,
+    /// until the returned releaser is signalled (a worker that has fallen
+    /// behind, #4047). The returned receiver fires once it is parked.
+    fn arm_gate(&self) -> (Receiver<()>, Sender<()>) {
+        let (parked_tx, parked_rx) = channel();
+        let (release_tx, release_rx) = channel();
+        *self.gate_parked.lock().unwrap_or_else(|e| e.into_inner()) = Some(parked_tx);
+        *self.gate_release.lock().unwrap_or_else(|e| e.into_inner()) = Some(release_rx);
+        (parked_rx, release_tx)
+    }
+
     /// Arms the worker to fail its next delete, but only after blocking at a
     /// gate until the returned releaser is signalled. The returned receiver
     /// fires once the worker is parked at the gate, so the test can queue the
@@ -454,6 +465,9 @@ pub struct VarSpillStore {
     /// checkpoint request, and the budget (`wal_checkpoint_write_bytes`) (#3188).
     written_since_ckpt: AtomicU64,
     ckpt_write_bytes: u64,
+    /// The `-wal` file of a file-backed store, stat'ed lock-free by the
+    /// writer-side hard cap (#4047).
+    wal_path: Option<std::path::PathBuf>,
     /// Test-only fault-injection seam shared with the forget worker.
     #[cfg(test)]
     fault_injection: Arc<ForgetFaultInjection>,
@@ -969,6 +983,11 @@ impl VarSpillStore {
             ckpt_keys: wal_checkpoint_keys(),
             written_since_ckpt: AtomicU64::new(0),
             ckpt_write_bytes: wal_checkpoint_write_bytes(),
+            wal_path: path.map(|p| {
+                let mut wal = p.as_os_str().to_owned();
+                wal.push("-wal");
+                std::path::PathBuf::from(wal)
+            }),
             #[cfg(test)]
             fault_injection,
             #[cfg(test)]
@@ -1647,12 +1666,42 @@ impl VarSpillStore {
         if prev.saturating_add(bytes) < self.ckpt_write_bytes {
             return;
         }
+        self.enforce_wal_hard_cap();
         let msg = ForgetMsg::Checkpoint {
             budget: self.ckpt_write_bytes,
         };
         if tx.try_send(msg).is_ok() {
             self.written_since_ckpt.store(0, Ordering::Relaxed);
         }
+    }
+
+    /// The writer-side WAL bound (#4047). The forget worker resets the WAL at
+    /// [`WAL_RESET_BUDGETS`] budgets, but only as fast as its checkpoint cycle
+    /// runs: on a slow disk, fast small writes outran it (CI: 14 MB against a
+    /// 1 MiB reset point). Past [`wal_hard_cap_due`], the writer truncates
+    /// inline with `conn` and the capture reader held, so no in-process
+    /// reader pins the WAL. Writers wait only while the worker is behind,
+    /// which is the backpressure that makes the bound hold.
+    fn enforce_wal_hard_cap(&self) {
+        let wal_bytes = self
+            .wal_path
+            .as_ref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map_or(0, |m| m.len());
+        if !wal_hard_cap_due(wal_bytes, self.ckpt_write_bytes) {
+            return;
+        }
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let reader = self
+            .reader
+            .as_ref()
+            .map(|r| r.lock().unwrap_or_else(|e| e.into_inner()));
+        if let Err(err) = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())) {
+            // The worker's reset and the next crossing retry; the store stays
+            // usable, so log rather than fail the write that already landed.
+            tracing::warn!(error = %err, "var-spill WAL hard-cap reset failed");
+        }
+        drop(reader);
     }
 
     /// The live row of `table` for `key`, read for a snapshot capture (#3807):
@@ -2192,6 +2241,16 @@ fn wal_bytes_charged(payload: u64) -> u64 {
 /// the forget worker resets it with a `TRUNCATE` checkpoint (#4047).
 const WAL_RESET_BUDGETS: u64 = 4;
 
+/// How many budgets the `-wal` file may reach before a writer resets it
+/// inline because the forget worker has fallen behind (#4047).
+const WAL_HARD_CAP_BUDGETS: u64 = 2 * WAL_RESET_BUDGETS;
+
+/// Whether a writer must reset a `-wal` file of `wal_bytes` itself (#4047).
+/// Total: a disabled budget (`u64::MAX`) saturates, so it never fires.
+fn wal_hard_cap_due(wal_bytes: u64, budget: u64) -> bool {
+    wal_bytes >= budget.saturating_mul(WAL_HARD_CAP_BUDGETS)
+}
+
 /// How long a WAL reset waits for readers while it holds `conn` (#4047).
 const WAL_RESET_BUSY_TIMEOUT: Duration = Duration::from_millis(100);
 
@@ -2270,6 +2329,15 @@ fn locked_catch_up_allowed(frames: i64, backfilled: i64) -> bool {
 mod tests {
     /// A bulk gap left by a reader that capped the unlocked passes is never
     /// copied under the actor mutex; a short writer tail is (#3188).
+    #[test]
+    fn the_hard_cap_sits_above_the_reset_point_and_never_fires_when_disabled() {
+        let budget = 1024;
+        assert!(!wal_hard_cap_due(WAL_RESET_BUDGETS * budget, budget));
+        assert!(!wal_hard_cap_due(WAL_HARD_CAP_BUDGETS * budget - 1, budget));
+        assert!(wal_hard_cap_due(WAL_HARD_CAP_BUDGETS * budget, budget));
+        assert!(!wal_hard_cap_due(u64::MAX - 1, u64::MAX));
+    }
+
     #[test]
     fn a_write_is_charged_whole_pages_plus_its_tree_pages() {
         assert_eq!(wal_bytes_charged(0), 2 * WAL_PAGE_BYTES);
@@ -3676,7 +3744,7 @@ mod tests {
     }
 
     #[test]
-    fn small_rewrites_are_charged_for_the_wal_pages_they_append() {
+    fn writers_bound_the_wal_while_the_forget_worker_is_behind() {
         // #4047 (PR 4345 head run): the budget counted payload bytes, but each
         // write appends whole pages (leaf, interior, pointer-map), so small
         // payloads sent checkpoint requests far too rarely and the WAL still
@@ -3702,6 +3770,12 @@ mod tests {
         for key in 0..500u64 {
             store.put(key, &vars).unwrap();
         }
+        // CI on Linux: fast small writes outran the worker's checkpoint
+        // cycle (14 MB). Park the worker for the whole run: only the
+        // writer-side hard cap can bound the WAL.
+        let (parked, release) = store.fault_injection.arm_gate();
+        store.forget_async(&[499]);
+        parked.recv().unwrap();
         let store = Arc::new(store);
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let reader = {
@@ -3740,6 +3814,7 @@ mod tests {
         }
         peak = peak.max(std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0));
         stop.store(true, Ordering::Relaxed);
+        release.send(()).unwrap();
         reader.join().unwrap();
         drop(store);
         let _ = std::fs::remove_file(&path);
