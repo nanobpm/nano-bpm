@@ -268,6 +268,13 @@
       "trackedIn": 2674
     },
     {
+      "file": "server/crates/nano-server-runtime/src/takeover.rs",
+      "pred": "kani",
+      "count": 1,
+      "reason": "gates the takeover (go-live) kernel Kani harnesses, which reference the `kani` crate that only `cargo kani` injects; plain cargo clippy cannot compile them. They are compiled and checked by the non-gating nightly `.github/workflows/kani-nightly.yml` (formal/kani/check.sh).",
+      "trackedIn": 4328
+    },
+    {
       "file": "server/crates/nano-server-storage/src/offheap_validation.rs",
       "pred": "kani",
       "count": 1,
