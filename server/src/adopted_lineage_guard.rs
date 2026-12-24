@@ -152,8 +152,14 @@ pub(crate) enum PinRelease {
 /// Decides [`PinRelease`] from the record state and whether this node holds
 /// a voting role in the receiver's membership. Only the voting role ever
 /// releases the pin, and only a reserved hand-off (never a standing
-/// adoption) is retired by it.
-pub(crate) fn pin_release(record: RecordState, voter: bool) -> PinRelease {
+/// adoption) is retired by it. While a manual observer promotion has
+/// `staged` the partition's lineage (its marker not committed yet), nothing
+/// is released: the hold stays until the commit retires the adoption, so a
+/// failed staging never discards a lineage that acknowledged writes.
+pub(crate) fn pin_release(record: RecordState, voter: bool, staged: bool) -> PinRelease {
+    if staged {
+        return PinRelease::Keep;
+    }
     match (record, voter) {
         (RecordState::Absent | RecordState::HandoffReserved, true) => PinRelease::RetireThenRelease,
         (RecordState::Unreadable, true) => PinRelease::Refuse,
@@ -194,18 +200,31 @@ mod tests {
     fn the_pin_is_released_only_once_this_node_is_a_voter() {
         use PinRelease::{Keep, Refuse, RetireThenRelease};
         use RecordState::{Absent, Adopted, HandoffReserved, Unreadable};
-        assert_eq!(pin_release(Absent, false), Keep);
+        assert_eq!(pin_release(Absent, false, false), Keep);
         // An absent entry still runs the retirement (its directory barrier).
-        assert_eq!(pin_release(Absent, true), RetireThenRelease);
+        assert_eq!(pin_release(Absent, true, false), RetireThenRelease);
         // A standing adoption is never released by a voting role.
-        assert_eq!(pin_release(Adopted, true), Keep);
-        assert_eq!(pin_release(Adopted, false), Keep);
+        assert_eq!(pin_release(Adopted, true, false), Keep);
+        assert_eq!(pin_release(Adopted, false, false), Keep);
         // A reserved hand-off keeps the fence until the vote arrives.
-        assert_eq!(pin_release(HandoffReserved, false), Keep);
-        assert_eq!(pin_release(HandoffReserved, true), RetireThenRelease);
+        assert_eq!(pin_release(HandoffReserved, false, false), Keep);
+        assert_eq!(pin_release(HandoffReserved, true, false), RetireThenRelease);
         // Fail closed on an unreadable record.
-        assert_eq!(pin_release(Unreadable, true), Refuse);
-        assert_eq!(pin_release(Unreadable, false), Keep);
+        assert_eq!(pin_release(Unreadable, true, false), Refuse);
+        assert_eq!(pin_release(Unreadable, false, false), Keep);
+    }
+
+    /// #4246 review: an inbound RPC during a manual observer promotion's
+    /// staging never releases the pin (and so the proposal hold) of a staged
+    /// partition, whatever the record says.
+    #[test]
+    fn a_staged_partition_never_releases_its_pin() {
+        use RecordState::{Absent, Adopted, HandoffReserved, Unreadable};
+        for r in [Absent, Adopted, HandoffReserved, Unreadable] {
+            for v in [false, true] {
+                assert_eq!(pin_release(r, v, true), PinRelease::Keep);
+            }
+        }
     }
 
     const NL: u64 = u64::MAX;

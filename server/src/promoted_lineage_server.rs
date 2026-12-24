@@ -956,7 +956,7 @@ impl ServerImpl {
             }
             return true;
         };
-        match pin_release(record, voter) {
+        match pin_release(record, voter, self.observer_lineage_staged(p)) {
             PinRelease::Keep => true,
             PinRelease::Refuse => {
                 tracing::error!(
