@@ -964,13 +964,14 @@ impl ServerImpl {
     }
 
     /// Visits every job that `predicates` (and, when `!exact`, the residual
-    /// `matches`) select, once each, shard by shard and in job-key order within
-    /// a shard (#3949 A). Callers are order-independent. It replaces the
+    /// `matches`) select, once each, shard by shard and, within a shard, hot
+    /// then cold jobs, each in job-key order (#3949 A). Callers are order-independent. It replaces the
     /// whole-table `store.jobs()` load for non-search callers: memory is one
     /// page at a time, and the rows scanned over all shards and pages are
     /// capped by [`JOB_SEARCH_ROW_BUDGET`] (a [`JobsReadError::RowBudget`]
     /// beyond it). Each shard is walked with its own keyset cursor, so no
-    /// shard ever rereads rows another shard's progress discarded. Each page
+    /// shard ever rereads rows another shard's progress discarded; likewise
+    /// the hot and cold tables of a shard each have their own cursor. Each page
     /// is its own read snapshot. Synchronous: call it only from a blocking
     /// worker (see [`Self::run_bulk_job_read`]).
     pub(crate) fn for_each_matching_job(
@@ -1021,62 +1022,50 @@ impl ServerImpl {
         validate(&JOBS, &spec)?;
         let mut budget = SharedBudget::new(JOB_SEARCH_ROW_BUDGET);
         for (_, shard) in self.store.shards() {
-            spec.cursor = None;
-            loop {
-                let opts = ReadOptions {
-                    budget: budget.next_shard(),
-                    explain: false,
-                };
-                let ((page, stats), rows) = shard
-                    .with_read_conn(|conn| {
-                        // Hot, then cold jobs (#3979): the cold read spends
-                        // what the hot one left.
-                        let hot = select_page_batched(
-                            conn,
-                            &JOBS,
-                            &spec,
-                            opts,
-                            &mut residual,
-                            |_, k| Ok(k.to_vec()),
-                        )?;
-                        let cold_opts = ReadOptions {
-                            budget: RowBudget(opts.budget.0.saturating_sub(
-                                usize::try_from(hot.1.rows_scanned).unwrap_or(usize::MAX),
-                            )),
-                            ..opts
-                        };
-                        let cold = select_page_batched(
-                            conn,
-                            &JOBS_COLD,
-                            &spec,
-                            cold_opts,
-                            &mut residual,
-                            |_, k| Ok(k.to_vec()),
-                        )?;
-                        let page = merge_key_pages(&JOBS, &spec, vec![hot, cold]);
-                        let rows = jobs_on(conn, &page.0.items)?;
-                        Ok((page, rows))
-                    })
-                    .map_err(|e| match e {
-                        ReadModelError::RowBudgetExceeded { .. } => budget.exhausted(),
-                        e => JobsReadError::Store(e),
-                    })?;
-                budget.charge(stats.rows_scanned);
-                let mut rows: std::collections::HashMap<u64, readstore::JobRow> =
-                    rows.into_iter().map(|r| (r.key, r)).collect();
-                for k in &page.items {
-                    if let Some(row) = rows.remove(&(*k as u64)) {
-                        f(row);
-                    }
-                }
-                match page.items.last() {
-                    Some(last) if page.has_more => {
-                        spec.cursor = Some(Cursor {
-                            sort_values: vec![Value::Int(*last)],
-                            key: *last,
+            // Hot, then cold jobs (#3979), each walked to exhaustion with its
+            // own cursor: a table whose rows the residual rejects is scanned
+            // once, never again per page of the other table.
+            for table in [&JOBS, &JOBS_COLD] {
+                spec.cursor = None;
+                loop {
+                    let opts = ReadOptions {
+                        budget: budget.next_shard(),
+                        explain: false,
+                    };
+                    let ((page, stats), rows) = shard
+                        .with_read_conn(|conn| {
+                            let page = select_page_batched(
+                                conn,
+                                table,
+                                &spec,
+                                opts,
+                                &mut residual,
+                                |_, k| Ok(k.to_vec()),
+                            )?;
+                            let rows = jobs_on(conn, &page.0.items)?;
+                            Ok((page, rows))
                         })
+                        .map_err(|e| match e {
+                            ReadModelError::RowBudgetExceeded { .. } => budget.exhausted(),
+                            e => JobsReadError::Store(e),
+                        })?;
+                    budget.charge(stats.rows_scanned);
+                    let mut rows: std::collections::HashMap<u64, readstore::JobRow> =
+                        rows.into_iter().map(|r| (r.key, r)).collect();
+                    for k in &page.items {
+                        if let Some(row) = rows.remove(&(*k as u64)) {
+                            f(row);
+                        }
                     }
-                    _ => break,
+                    match page.items.last() {
+                        Some(last) if page.has_more => {
+                            spec.cursor = Some(Cursor {
+                                sort_values: vec![Value::Int(*last)],
+                                key: *last,
+                            })
+                        }
+                        _ => break,
+                    }
                 }
             }
         }

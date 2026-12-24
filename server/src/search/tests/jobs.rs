@@ -1010,6 +1010,7 @@ async fn bulk_job_read_equals_the_matcher_for_every_filter_and_page_size() {
                     )
                     .expect("bulk read");
             }
+            got.sort_unstable();
             assert_eq!(got, want, "filter {filter:?}, page {page_rows}");
         }
     }
@@ -1113,10 +1114,8 @@ async fn bulk_job_read_does_not_reread_rows_across_shards() {
 async fn job_statistics_read_runs_off_the_tokio_worker() {
     let server = seeded(3, 0, 0).await;
     let me = std::thread::current().id();
-    SEARCH_THREADS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clear();
+    // No clear: the buffer is process-global and parallel tests record into
+    // it (clearing it here races `job_search_runs_off_the_tokio_worker`).
     let r = server
         .get_global_job_statistics_impl(&models::GetGlobalJobStatisticsQueryParams {
             from: chrono::DateTime::<chrono::Utc>::from_timestamp_millis(0).expect("ts"),
@@ -1134,5 +1133,55 @@ async fn job_statistics_read_runs_off_the_tokio_worker() {
     assert!(
         !threads.contains(&me),
         "statistics read ran on the Tokio worker"
+    );
+}
+
+/// Hot and cold jobs are walked with independent cursors (#3949 A): a
+/// residual filter that rejects every hot job and keeps only cold ones must
+/// not rescan the hot table on every page, so the rows scanned stay linear in
+/// the jobs of the shard whatever the page size.
+#[tokio::test]
+async fn bulk_job_read_does_not_rescan_hot_rows_per_cold_page() {
+    let server = seeded(24, 0, 0).await;
+    let done = server
+        .activate_for_stream("demo-work", "worker-b", 6, 60_000, None)
+        .await;
+    assert_eq!(done.len(), 6, "activated");
+    for job in &done {
+        let key: u64 = job.job_key.0.parse().expect("numeric job key");
+        server
+            .complete_job_for_stream(key, Default::default(), None, None)
+            .await
+            .expect("complete commits")
+            .wait()
+            .await;
+    }
+    let completed = || {
+        server
+            .store
+            .jobs()
+            .iter()
+            .filter(|j| j.state == nanobpmn_engine_core::JobState::Completed)
+            .count()
+    };
+    for _ in 0..500 {
+        if completed() == 6 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(server.store.archive_cold_jobs(u64::MAX, 1, 100), 6);
+    let n = server.store.jobs().len();
+    let cold = |j: &readstore::JobRow| j.state == nanobpmn_engine_core::JobState::Completed;
+    let mut got = Vec::new();
+    let scanned = server
+        .for_each_matching_job_paged(Vec::new(), false, &cold, 1, &mut |j| got.push(j.key))
+        .expect("bulk read");
+    assert_eq!(got.len(), 6, "every cold job visited");
+    // Each table is scanned once, plus at most one has-more probe per page.
+    let bound = 2 * n as u64 + 2 * 6 + 4;
+    assert!(
+        scanned <= bound,
+        "scanned {scanned} rows for {n} jobs (bound {bound})"
     );
 }
