@@ -30,6 +30,7 @@ pub const JOBS: ResourceDecl = ResourceDecl {
     name: "jobs",
     table: "jobs",
     key_column: "key",
+    identity: &[],
     fields: &[
         FieldDecl {
             name: "jobKey",

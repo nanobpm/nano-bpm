@@ -55,6 +55,7 @@ pub const MESSAGE_SUBSCRIPTIONS: ResourceDecl = ResourceDecl {
     name: "messageSubscriptions",
     table: "message_subscriptions",
     key_column: "subscription_key",
+    identity: &[],
     fields: &[
         field(
             "messageSubscriptionKey",
@@ -80,6 +81,7 @@ pub const CORRELATED_MESSAGE_SUBSCRIPTIONS: ResourceDecl = ResourceDecl {
     name: "correlatedMessageSubscriptions",
     table: "correlated_message_subscriptions",
     key_column: "rowid",
+    identity: &[],
     fields: &[
         field("messageKey", "message_key", ColumnType::Key),
         field("subscriptionKey", "subscription_key", ColumnType::Key),

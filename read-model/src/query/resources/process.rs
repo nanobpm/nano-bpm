@@ -39,6 +39,7 @@ pub const PROCESS_INSTANCES: ResourceDecl = ResourceDecl {
     name: "process_instances",
     table: "process_instances",
     key_column: "key",
+    identity: &[],
     fields: &[
         field("processInstanceKey", "key", ColumnType::Key, EQ_IN, true),
         field(
@@ -96,6 +97,7 @@ pub const PROCESS_DEFINITIONS: ResourceDecl = ResourceDecl {
     name: "process_definitions",
     table: "process_definitions",
     key_column: "key",
+    identity: &[],
     fields: &[
         field("processDefinitionKey", "key", ColumnType::Key, EQ_IN, true),
         field(

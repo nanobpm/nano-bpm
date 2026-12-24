@@ -841,7 +841,7 @@ impl ServerImpl {
                         match job_on(conn, c.key as i64)?.filter(|r| (c.matches)(r)) {
                             Some(row) => {
                                 spec.cursor = Some(Cursor {
-                                    sort_value: sort_value(&row, spec.sort.as_ref()),
+                                    sort_values: vec![sort_value(&row, spec.sort.first())],
                                     key: row.key as i64,
                                 })
                             }
@@ -1137,7 +1137,7 @@ impl ServerImpl {
         });
         let spec = QuerySpec {
             predicates: predicates.clone(),
-            sort: layer_sort,
+            sort: layer_sort.into_iter().collect(),
             cursor: None,
             direction,
             limit: window.skip.saturating_add(window.limit),
@@ -1176,7 +1176,7 @@ impl ServerImpl {
             // capped count is a lower bound flagged by `hasMoreTotalItems`.
             let count_spec = QuerySpec {
                 predicates: predicates.clone(),
-                sort: None,
+                sort: Vec::new(),
                 cursor: None,
                 direction: PageDirection::After,
                 limit: FALLBACK_MAX_ROWS,

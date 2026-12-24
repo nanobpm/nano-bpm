@@ -50,6 +50,7 @@ pub const DECISION_DEFINITIONS: ResourceDecl = ResourceDecl {
     name: "decision_definitions",
     table: "decision_definitions",
     key_column: "decision_key",
+    identity: &[],
     fields: &[
         field(
             "decisionDefinitionKey",
@@ -100,6 +101,7 @@ pub const DECISION_REQUIREMENTS: ResourceDecl = ResourceDecl {
     name: "decision_requirements",
     table: "decision_requirements",
     key_column: "drg_key",
+    identity: &[],
     fields: &[
         field(
             "decisionRequirementsKey",
@@ -152,6 +154,7 @@ pub const DECISION_INSTANCES: ResourceDecl = ResourceDecl {
     name: "decision_instances",
     table: "decision_instances",
     key_column: "decision_instance_key",
+    identity: &[],
     fields: &[
         di_field(
             "decisionInstanceKey",
@@ -1546,11 +1549,10 @@ mod tests {
                     for limit in [1, 4, 50] {
                         let spec = QuerySpec {
                             predicates: preds.clone(),
-                            sort: sort.clone(),
+                            sort: sort.clone().into_iter().collect(),
                             limit,
                             ..QuerySpec::default()
                         };
-                        let sort_field = sort.as_ref().map(|s| s.field.clone());
                         let outcome = store
                             .with_read_conn(|c| {
                                 Ok(differential_walk(
@@ -1559,11 +1561,7 @@ mod tests {
                                     &spec,
                                     rows,
                                     |r| r.key,
-                                    |r| {
-                                        sort_field
-                                            .as_deref()
-                                            .map_or(Value::Int(r.key), |f| value_of(r, f))
-                                    },
+                                    value_of,
                                     |r| spec_matches(res, r, preds, value_of),
                                     // `$like` is residual (ADR 0073): the
                                     // matcher decides it for the candidate.

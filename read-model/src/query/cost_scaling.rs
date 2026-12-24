@@ -991,7 +991,7 @@ pub fn shape_cost(
         for direction in [PageDirection::After, PageDirection::Before] {
             let spec = QuerySpec {
                 predicates: predicates.clone(),
-                sort: sort.clone(),
+                sort: sort.clone().into_iter().collect(),
                 cursor: None,
                 direction,
                 limit: PAGE,
