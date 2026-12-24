@@ -15,6 +15,7 @@
 
 use rusqlite::{Connection, OptionalExtension, params_from_iter};
 
+use crate::query::testing::QueryShape;
 use crate::query::{
     ColumnType, FieldDecl, IndexDecl, Op, QuerySpec, ReadModelError, ResourceDecl, Value, compile,
 };
@@ -153,30 +154,211 @@ const fn by(name: &'static str, columns: &'static [&'static str]) -> IndexDecl {
     }
 }
 
-/// Indexes the family's fields need; applied idempotently at store open.
-/// Each filter index carries the key last, so a filter on it walks rows in
-/// key order (the default sort) without a temp B-tree.
+/// The default (unsorted) order and the `elementInstanceKey` sort in both
+/// directions: the unsigned key, `(key < 0), key` (#4001).
+pub const IDX_UNSIGNED_KEY: &str = "qx_ei_unsigned_key";
+
+/// Indexes the family's fields need; applied idempotently at store open
+/// (a same-named index with an older shape is rebuilt).
+///
+/// The layer orders a page by `<sort> <dir>, (key < 0) ASC, key ASC`
+/// (engine keys are `u64` stored as `i64`; ties by ascending unsigned key),
+/// and a `searchBefore` page walks the same order backwards. So each index
+/// ends in `(element_instance_key < 0), element_instance_key`: an ascending
+/// sort reads `(col, …)`, a descending one its `(col DESC, …)` twin, and an
+/// `$eq` filter leading the index walks its matches in page order, so a
+/// page reads `LIMIT` rows instead of sorting every match. The admitted
+/// shapes these serve are [`ADMITTED_SHAPES`] (#4001).
 pub const INDEXES: &[IndexDecl] = &[
     by(
+        IDX_UNSIGNED_KEY,
+        &["(element_instance_key < 0)", "element_instance_key"],
+    ),
+    by(
         IDX_DEFINITION_KEY,
-        &["process_definition_key", "element_instance_key"],
+        &[
+            "process_definition_key",
+            "(element_instance_key < 0)",
+            "element_instance_key",
+        ],
     ),
     by(
         IDX_DEFINITION_ID,
-        &["process_definition_id", "element_instance_key"],
+        &[
+            "process_definition_id",
+            "(element_instance_key < 0)",
+            "element_instance_key",
+        ],
     ),
-    by(IDX_ELEMENT_ID, &["element_id", "element_instance_key"]),
-    by(IDX_TYPE, &["element_type", "element_instance_key"]),
-    by(IDX_STATE, &["state", "element_instance_key"]),
-    by(IDX_INCIDENT, &["has_incident", "element_instance_key"]),
+    by(
+        "qx_ei_definition_id_desc",
+        &[
+            "process_definition_id DESC",
+            "(element_instance_key < 0)",
+            "element_instance_key",
+        ],
+    ),
+    by(
+        IDX_ELEMENT_ID,
+        &[
+            "element_id",
+            "(element_instance_key < 0)",
+            "element_instance_key",
+        ],
+    ),
+    by(
+        "qx_ei_element_id_desc",
+        &[
+            "element_id DESC",
+            "(element_instance_key < 0)",
+            "element_instance_key",
+        ],
+    ),
+    by(
+        IDX_TYPE,
+        &[
+            "element_type",
+            "(element_instance_key < 0)",
+            "element_instance_key",
+        ],
+    ),
+    by(
+        "qx_ei_type_desc",
+        &[
+            "element_type DESC",
+            "(element_instance_key < 0)",
+            "element_instance_key",
+        ],
+    ),
+    by(
+        IDX_STATE,
+        &[
+            "state",
+            "(element_instance_key < 0)",
+            "element_instance_key",
+        ],
+    ),
+    by(
+        IDX_INCIDENT,
+        &[
+            "has_incident",
+            "(element_instance_key < 0)",
+            "element_instance_key",
+        ],
+    ),
     IndexDecl {
         name: IDX_INCIDENT_KEY,
         table: "element_instances",
         columns: &["incident_key"],
         where_clause: Some("incident_key IS NOT NULL"),
     },
-    by(IDX_TENANT, &["tenant_id", "element_instance_key"]),
-    by(IDX_START, &["start_date_ms", "element_instance_key"]),
+    by(
+        IDX_TENANT,
+        &[
+            "tenant_id",
+            "(element_instance_key < 0)",
+            "element_instance_key",
+        ],
+    ),
+    by(
+        "qx_ei_tenant_desc",
+        &[
+            "tenant_id DESC",
+            "(element_instance_key < 0)",
+            "element_instance_key",
+        ],
+    ),
+    by(
+        IDX_START,
+        &[
+            "start_date_ms",
+            "(element_instance_key < 0)",
+            "element_instance_key",
+        ],
+    ),
+    by(
+        "qx_ei_start_desc",
+        &[
+            "start_date_ms DESC",
+            "(element_instance_key < 0)",
+            "element_instance_key",
+        ],
+    ),
+    // The `processInstanceKey` sort orders by the unsigned instance key.
+    by(
+        "qx_ei_instance_key_unsigned",
+        &[
+            "(instance_key < 0)",
+            "instance_key",
+            "(element_instance_key < 0)",
+            "element_instance_key",
+        ],
+    ),
+    by(
+        "qx_ei_instance_key_unsigned_desc",
+        &[
+            "(instance_key < 0) DESC",
+            "instance_key DESC",
+            "(element_instance_key < 0)",
+            "element_instance_key",
+        ],
+    ),
+    // A low-cardinality `$eq` filter (`state`, `hasIncident`, `type`)
+    // ordered by `startDate`, ascending and descending.
+    by(
+        "qx_ei_state_start",
+        &[
+            "state",
+            "start_date_ms",
+            "(element_instance_key < 0)",
+            "element_instance_key",
+        ],
+    ),
+    by(
+        "qx_ei_state_start_desc",
+        &[
+            "state",
+            "start_date_ms DESC",
+            "(element_instance_key < 0)",
+            "element_instance_key",
+        ],
+    ),
+    by(
+        "qx_ei_has_incident_start",
+        &[
+            "has_incident",
+            "start_date_ms",
+            "(element_instance_key < 0)",
+            "element_instance_key",
+        ],
+    ),
+    by(
+        "qx_ei_has_incident_start_desc",
+        &[
+            "has_incident",
+            "start_date_ms DESC",
+            "(element_instance_key < 0)",
+            "element_instance_key",
+        ],
+    ),
+    by(
+        "qx_ei_type_start",
+        &[
+            "element_type",
+            "start_date_ms",
+            "(element_instance_key < 0)",
+            "element_instance_key",
+        ],
+    ),
+    by(
+        "qx_ei_type_start_desc",
+        &[
+            "element_type",
+            "start_date_ms DESC",
+            "(element_instance_key < 0)",
+            "element_instance_key",
+        ],
+    ),
     by(
         IDX_INSTANCE_STATS,
         &["instance_key", "element_id", "state", "has_incident"],
@@ -400,110 +582,85 @@ pub fn definition_statistics(
 
 /// This family's resources with an explicitly declared admitted filter ×
 /// sort shape list (#3887); see [`Family::admitted`](super::Family::admitted).
-pub const ADMITTED: &[(&str, &[crate::query::testing::QueryShape])] = &[];
+pub const ADMITTED: &[(&str, &[crate::query::testing::QueryShape])] =
+    &[("element_instances", ADMITTED_SHAPES)];
+
+/// A shape admitted for element instances (#4001): `filter` `$eq`, sorted
+/// by `sort` (`None`: the default key order).
+const fn shape(
+    filter: Option<&'static str>,
+    sort: Option<&'static str>,
+    descending: bool,
+) -> QueryShape {
+    QueryShape {
+        filter,
+        sort,
+        descending,
+    }
+}
+
+/// The filter × sort shapes element instances admit (#4001): the default
+/// order and every sort in both directions unfiltered, and the default,
+/// `elementInstanceKey` and `startDate` orders under a `$eq` on a
+/// low-cardinality filter (`state`, `hasIncident`, `type`, `tenantId`),
+/// where one value can match most of the table. Each is served by an index
+/// in [`INDEXES`] with no temp sort; the plan guard in `resources/tests.rs`
+/// pins it. The rest — high-cardinality filters (instance, definition,
+/// element, incident keys and ids), which narrow the match set themselves,
+/// and the remaining sorts under a filter — stay in the guard's ratchet.
+pub const ADMITTED_SHAPES: &[QueryShape] = &[
+    shape(None, None, false),
+    shape(None, Some("elementInstanceKey"), false),
+    shape(None, Some("elementInstanceKey"), true),
+    shape(None, Some("processInstanceKey"), false),
+    shape(None, Some("processInstanceKey"), true),
+    shape(None, Some("processDefinitionId"), false),
+    shape(None, Some("processDefinitionId"), true),
+    shape(None, Some("elementId"), false),
+    shape(None, Some("elementId"), true),
+    shape(None, Some("type"), false),
+    shape(None, Some("type"), true),
+    shape(None, Some("tenantId"), false),
+    shape(None, Some("tenantId"), true),
+    shape(None, Some("startDate"), false),
+    shape(None, Some("startDate"), true),
+    shape(Some("state"), None, false),
+    shape(Some("state"), Some("elementInstanceKey"), false),
+    shape(Some("state"), Some("elementInstanceKey"), true),
+    shape(Some("state"), Some("startDate"), false),
+    shape(Some("state"), Some("startDate"), true),
+    shape(Some("hasIncident"), None, false),
+    shape(Some("hasIncident"), Some("elementInstanceKey"), false),
+    shape(Some("hasIncident"), Some("elementInstanceKey"), true),
+    shape(Some("hasIncident"), Some("startDate"), false),
+    shape(Some("hasIncident"), Some("startDate"), true),
+    shape(Some("type"), None, false),
+    shape(Some("type"), Some("elementInstanceKey"), false),
+    shape(Some("type"), Some("elementInstanceKey"), true),
+    shape(Some("type"), Some("startDate"), false),
+    shape(Some("type"), Some("startDate"), true),
+    shape(Some("tenantId"), None, false),
+    shape(Some("tenantId"), Some("elementInstanceKey"), false),
+    shape(Some("tenantId"), Some("elementInstanceKey"), true),
+];
 
 /// This family's entries of the plan-guard ratchet (#3887); see
 /// [`Family::unbounded_ratchet`](super::Family::unbounded_ratchet).
 pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[(
     "element_instances",
-    165,
+    110,
     "https://github.com/nanobpm/nano-bpm/issues/4001",
 )];
 
 /// This family's entries of the cost-scaling allow-list (#3982); see
 /// [`Family::cost_gaps`](super::Family::cost_gaps).
-pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[
-    crate::query::cost_scaling::CostGap {
-        resource: "element_instances",
-        shape: "sort elementInstanceKey asc",
-        reason: "the sort reads every row into a temp B-tree: no index in unsigned key order",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4001",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "element_instances",
-        shape: "sort elementInstanceKey desc",
-        reason: "the sort reads every row into a temp B-tree: no index in unsigned key order",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4001",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "element_instances",
-        shape: "sort processInstanceKey asc",
-        reason: "the sort reads every row into a temp B-tree: no index in unsigned key order",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4001",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "element_instances",
-        shape: "sort processInstanceKey desc",
-        reason: "the sort reads every row into a temp B-tree: no index in unsigned key order",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4001",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "element_instances",
-        shape: "sort processDefinitionId asc",
-        reason: "the index cannot order a tie group: a page sorts the whole growing group",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "element_instances",
-        shape: "sort processDefinitionId desc",
-        reason: "the index cannot order a tie group: a page sorts the whole growing group",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "element_instances",
-        shape: "sort elementId asc",
-        reason: "the index cannot order a tie group: a page sorts the whole growing group",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "element_instances",
-        shape: "sort elementId desc",
-        reason: "the index cannot order a tie group: a page sorts the whole growing group",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "element_instances",
-        shape: "sort type asc",
-        reason: "the index cannot order a tie group: a page sorts the whole growing group",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "element_instances",
-        shape: "sort type desc",
-        reason: "the index cannot order a tie group: a page sorts the whole growing group",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "element_instances",
-        shape: "sort tenantId asc",
-        reason: "the index cannot order a tie group: a page sorts the whole growing group",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "element_instances",
-        shape: "sort tenantId desc",
-        reason: "the index cannot order a tie group: a page sorts the whole growing group",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "element_instances",
-        shape: "sort startDate asc",
-        reason: "the index cannot order a tie group: a page sorts the whole growing group",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "element_instances",
-        shape: "sort startDate desc",
-        reason: "the index cannot order a tie group: a page sorts the whole growing group",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
-    },
-];
+pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[];
 
 /// This family's entries of the two-field cost ratchet (#3982); see
 /// [`Family::pair_cost_ratchet`](super::Family::pair_cost_ratchet).
 pub const PAIR_COST_RATCHET: &[(&str, usize, &str)] = &[(
     "element_instances",
-    43,
+    42,
     "https://github.com/nanobpm/nano-bpm/issues/4182",
 )];
 
@@ -793,8 +950,11 @@ mod tests {
                         f.name
                     );
                     match index_of(f.name) {
+                        // A `DESC` twin or a `(filter, sort)` composite of the
+                        // same leading column (#4001) serves the filter too.
                         Some(idx) => assert!(
-                            plan_uses_index(&plan, idx),
+                            plan_uses_index(&plan, idx)
+                                || plan.iter().any(|l| l.contains(&format!("INDEX {idx}_"))),
                             "{} {op:?} must use {idx}: {plan:?}",
                             f.name
                         ),
