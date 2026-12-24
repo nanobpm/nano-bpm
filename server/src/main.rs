@@ -2808,6 +2808,16 @@ pub struct ServerImpl {
     /// Test hook: make the requester's durable hand-off reservation fail.
     #[cfg(test)]
     fail_handoff_reservation: Arc<std::sync::atomic::AtomicBool>,
+    /// #4303 review: per partition, the core last built as a fresh durable
+    /// hand-off receiver (on an emptied member directory). Only that core
+    /// carries the incumbent's lineage; any other durable core (e.g. a
+    /// predecessor whose retirement timed out) is of the old lineage and
+    /// must never receive the vote. Weak: a replaced core drops out.
+    durable_handoff_receiver: Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<u64, std::sync::Weak<crate::raft::RaftPartition>>,
+        >,
+    >,
     /// Bounded ceiling (milliseconds) on the per-partition completion write-pause
     /// during a leadership hand-off catch-up (`NANOBPMN_HANDOFF_WRITE_PAUSE_MS`,
     /// default 2000; `0` disables the completion pause, leaving only the
@@ -3697,6 +3707,9 @@ impl ServerImpl {
             handoff_reservation: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             #[cfg(test)]
             fail_handoff_reservation: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            durable_handoff_receiver: Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
             handoff_write_pause_ms: Arc::new(std::sync::atomic::AtomicU64::new(
                 handoff_write_pause_from_env().as_millis() as u64,
             )),
@@ -27903,7 +27916,8 @@ impl ServerImpl {
                 cur.is_some(),
                 self.i_lead_raft(partition),
                 member_dir.is_some(),
-                cur.as_ref().is_some_and(|c| c.has_durable_log()),
+                cur.as_ref()
+                    .is_some_and(|c| self.is_durable_handoff_receiver(partition, c)),
             ) {
                 let incumbent = incumbent_node.unwrap_or_else(|| {
                     self.promotion_epoch
@@ -27939,7 +27953,7 @@ impl ServerImpl {
         let durable_target = self
             .raft
             .get(partition)
-            .is_some_and(|c| c.has_durable_log());
+            .is_some_and(|c| self.is_durable_handoff_receiver(partition, &c));
         if !handoff_target_may_confirm(member_dir.is_some(), durable_target) {
             tracing::warn!(
                 partition,
@@ -29241,6 +29255,9 @@ impl ServerImpl {
         match rebuilt {
             Ok(part) => {
                 let part = Arc::new(part);
+                if replacement_durable {
+                    self.note_durable_handoff_receiver(p, &part);
+                }
                 // #3704 review: pin, then publish (see the helper).
                 self.publish_rebuilt_receiver(
                     p,
@@ -45707,22 +45724,29 @@ pub(crate) fn discard_member_dir(dir: &Path) -> std::io::Result<()> {
 /// before reserving (#4303). Pure. A missing core, or one leading a competing
 /// group, is always rebuilt (ADR 0019); a non-leader core is rebuilt only to
 /// move it onto a durable log, when this node has a member directory and the
-/// core runs on a volatile one.
+/// core is not a durable receiver built for this hand-off: a volatile one,
+/// or a durable core of the OLD lineage (#4303 review: e.g. a non-leading
+/// predecessor whose retirement timed out), which a restart would otherwise
+/// resume as the transferred lineage.
 pub(crate) fn handoff_receiver_needs_rebuild(
     hosted: bool,
     leads: bool,
     has_member_dir: bool,
-    durable: bool,
+    durable_handoff_receiver: bool,
 ) -> bool {
-    !hosted || leads || (has_member_dir && !durable)
+    !hosted || leads || (has_member_dir && !durable_handoff_receiver)
 }
 
 /// Whether the requester may confirm its hand-off reservation, which is what
 /// moves the vote to it (#4303). Pure. With a durable member directory the
-/// core must run on a durable log; an in-memory deployment has nothing more
+/// core must be a durable receiver built for this hand-off (never a retained
+/// core of the old lineage); an in-memory deployment has nothing more
 /// durable to offer.
-pub(crate) fn handoff_target_may_confirm(has_member_dir: bool, durable: bool) -> bool {
-    !has_member_dir || durable
+pub(crate) fn handoff_target_may_confirm(
+    has_member_dir: bool,
+    durable_handoff_receiver: bool,
+) -> bool {
+    !has_member_dir || durable_handoff_receiver
 }
 
 #[cfg(test)]

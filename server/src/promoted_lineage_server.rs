@@ -920,6 +920,37 @@ impl ServerImpl {
         self.raft_member_dir(p)
     }
 
+    /// Records `part` as the fresh durable hand-off receiver of `p` (#4303
+    /// review), built on an emptied member directory: the only core that
+    /// may receive the vote (see [`Self::is_durable_handoff_receiver`]).
+    pub(crate) fn note_durable_handoff_receiver(
+        &self,
+        p: u64,
+        part: &Arc<crate::raft::RaftPartition>,
+    ) {
+        self.durable_handoff_receiver
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(p, Arc::downgrade(part));
+    }
+
+    /// Whether `core` is the durable receiver built for a hand-off of `p`
+    /// (#4303 review): only that core holds the incumbent's lineage. A
+    /// retained durable core of the old lineage is never one.
+    pub(crate) fn is_durable_handoff_receiver(
+        &self,
+        p: u64,
+        core: &Arc<crate::raft::RaftPartition>,
+    ) -> bool {
+        core.has_durable_log()
+            && self
+                .durable_handoff_receiver
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&p)
+                .is_some_and(|w| std::ptr::eq(w.as_ptr(), Arc::as_ptr(core)))
+    }
+
     /// Whether this node confirmed a hand-off of `p` this process lifetime
     /// (its reservation, [`Self::reserve_handoff_epoch`], is tracked
     /// independently of any adoption record).

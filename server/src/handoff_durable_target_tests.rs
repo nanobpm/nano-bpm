@@ -13,7 +13,7 @@ fn the_vote_moves_only_to_a_durable_target() {
 }
 
 /// Every hosted, non-leading core the confirmation would refuse is
-/// rebuilt, and a durable non-leading receiver is kept (ADR 0019).
+/// rebuilt, and a durable hand-off receiver is kept (ADR 0019).
 #[test]
 fn a_volatile_receiver_is_moved_onto_a_durable_log() {
     for hosted in [false, true] {
@@ -30,4 +30,18 @@ fn a_volatile_receiver_is_moved_onto_a_durable_log() {
             }
         }
     }
+}
+
+/// #4303 review: a durable, non-leading core that was NOT built as the
+/// hand-off receiver (an old-lineage predecessor whose retirement timed out)
+/// is replaced, never confirmed: it would carry the old lineage across a
+/// restart as the transferred one.
+#[test]
+fn a_retained_old_lineage_durable_core_is_replaced_not_confirmed() {
+    // hosted, not leading, member dir, durable log but not the receiver.
+    assert!(handoff_receiver_needs_rebuild(true, false, true, false));
+    assert!(!handoff_target_may_confirm(true, false));
+    // The receiver built for the hand-off is kept and confirmed.
+    assert!(!handoff_receiver_needs_rebuild(true, false, true, true));
+    assert!(handoff_target_may_confirm(true, true));
 }
