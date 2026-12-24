@@ -1236,11 +1236,31 @@ pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[
         30,
         "https://github.com/nanobpm/nano-bpm/issues/4290",
     ),
+    // `value` is unindexed (#4342): its equality walks key order under the
+    // search's row budget until an index is approved.
+    (
+        "variables",
+        1,
+        "https://github.com/nanobpm/nano-bpm/issues/4363",
+    ),
 ];
 
 /// This family's entries of the cost-scaling allow-list (#3982); see
 /// [`Family::cost_gaps`](super::Family::cost_gaps).
-pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[];
+pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[
+    crate::query::cost_scaling::CostGap {
+        resource: "variables",
+        shape: "filter value Eq",
+        reason: "`value` is unindexed: the equality is tested walking key order, under the search's row budget",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4363",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "variables",
+        shape: "filter value In",
+        reason: "`value` is unindexed: the `$in` is tested walking key order, under the search's row budget",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4363",
+    },
+];
 
 /// This family's entries of the two-field cost ratchet (#3982); see
 /// [`Family::pair_cost_ratchet`](super::Family::pair_cost_ratchet).
@@ -1254,6 +1274,11 @@ pub const PAIR_COST_RATCHET: &[(&str, usize, &str)] = &[
         "user_tasks",
         4,
         "https://github.com/nanobpm/nano-bpm/issues/4182",
+    ),
+    (
+        "variables",
+        3,
+        "https://github.com/nanobpm/nano-bpm/issues/4363",
     ),
     (
         "resources",
