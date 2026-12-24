@@ -132,6 +132,11 @@ pub const MSUB_BASE: i64 = 11 << 40;
 pub const MESSAGE_BASE: i64 = 12 << 40;
 /// Variable keys.
 pub const VARIABLE_BASE: i64 = 13 << 40;
+/// Generic deployed resources (`searchResources`, #4139): key base and
+/// count, as [`RESOURCE_IDS`] ids with several versions each.
+pub const RESOURCE_BASE: i64 = 14 << 40;
+pub const RESOURCES: u64 = 2_000;
+pub const RESOURCE_IDS: u64 = 200;
 
 /// Distinct message names subscriptions spread over.
 pub const MESSAGE_NAMES: u64 = 24;
@@ -473,6 +478,24 @@ pub fn build(path: &Path, scale: &Scale) -> rusqlite::Result<ReadStore> {
                     format!("<definitions id=\"process-{def}-v{v}\"/>"),
                 ])?;
             }
+        }
+    }
+    {
+        let mut res = tx.prepare(
+            "INSERT INTO resources (resource_key, resource_id, resource_name, version, \
+             version_tag, content, tenant_id, deployment_key) \
+             VALUES (?1, ?2, ?3, ?4, NULL, ?5, '<default>', ?6)",
+        )?;
+        for i in 0..RESOURCES {
+            let id = i % RESOURCE_IDS;
+            res.execute(params![
+                RESOURCE_BASE + i as i64,
+                format!("resource-{id}"),
+                format!("resource-{id}.json"),
+                (1 + i / RESOURCE_IDS) as i64,
+                format!("{{\"resource\": {i}}}"),
+                RESOURCE_BASE + i as i64,
+            ])?;
         }
     }
     {

@@ -130,12 +130,6 @@ pub fn outcome(scanned: usize, matched: usize) -> ProbeOutcome {
     }
 }
 
-/// An unmigrated route whose handler loads its whole result table (`rows`)
-/// and pages in memory.
-pub fn full_load(rows: usize) -> ProbeOutcome {
-    outcome(rows, rows)
-}
-
 /// The probe of a route this `ReadStore`-only fixture cannot exercise (its
 /// handler reads a store the fixture does not build). It returns no rows, so
 /// the runner reports the route as unbenchmarked rather than as in budget.
