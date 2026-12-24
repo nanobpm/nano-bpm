@@ -40653,7 +40653,16 @@ mod base_copy_trigger {
         dest: String,
     }
 
-    fn options() -> BaseCopyOptions {
+    /// The copy's external stores. A `local` document store is refused until
+    /// the copy captures it: a copy without it would lose every attachment.
+    fn options() -> Result<BaseCopyOptions, &'static str> {
+        if std::env::var("NANOBPM_DOCUMENT_STORE")
+            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("local"))
+        {
+            return Err(
+                "base copy refused: NANOBPM_DOCUMENT_STORE=local is not captured by the copy yet\n",
+            );
+        }
         let mut opts = BaseCopyOptions::default();
         if let Ok(dir) = std::env::var("NANOBPMN_HISTORY_ARCHIVE_DIR") {
             let dir = dir.trim();
@@ -40662,7 +40671,7 @@ mod base_copy_trigger {
                     .push(("history-archive".into(), PathBuf::from(dir)));
             }
         }
-        opts
+        Ok(opts)
     }
 
     pub(crate) async fn route(
@@ -40677,6 +40686,10 @@ mod base_copy_trigger {
                  NANOBPMN_DEBUG_BASE_COPY=1)\n",
             )
                 .into_response();
+        };
+        let opts = match options() {
+            Ok(opts) => opts,
+            Err(msg) => return (StatusCode::CONFLICT, msg).into_response(),
         };
         let started = Instant::now();
         // The compaction hold: no checkpoint or compaction until the copy ends.
@@ -40698,7 +40711,6 @@ mod base_copy_trigger {
         }
         let shared = Arc::clone(&source.shared);
         let dest = PathBuf::from(q.dest);
-        let opts = options();
         let result = tokio::task::spawn_blocking(move || {
             let result = basecopy::create_base_copy(&shared, &permit, &dest, &opts);
             drop(permit);

@@ -59,6 +59,7 @@ impl Drop for Scratch {
 struct Server {
     child: Child,
     port: u16,
+    reaped: bool,
 }
 
 impl Server {
@@ -92,7 +93,11 @@ impl Server {
         let port = rx
             .recv_timeout(PORT_BUDGET)
             .expect("server reported a port");
-        let server = Self { child, port };
+        let server = Self {
+            child,
+            port,
+            reaped: false,
+        };
         let started = Instant::now();
         while request(port, "GET", "/v2/process-instances/0", None).is_none() {
             assert!(
@@ -108,7 +113,13 @@ impl Server {
         request(self.port, method, path, body).expect("request")
     }
 
+    /// Kills and reaps the server once: a second call (e.g. `Drop` after an
+    /// explicit kill) must not signal a process-group id that may be reused.
     fn kill(&mut self) {
+        if self.reaped {
+            return;
+        }
+        self.reaped = true;
         #[cfg(unix)]
         // SAFETY: the child leads its own process group (common::server_command).
         unsafe {

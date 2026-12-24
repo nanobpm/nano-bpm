@@ -313,6 +313,48 @@ fn the_destination_must_be_empty() {
     assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
 }
 
+/// A destination inside a directory the copy reads (the journal directory or
+/// an external source, also through a symlink alias) is refused before any
+/// file is copied: the copy would otherwise read its own output.
+#[test]
+fn a_destination_inside_a_copied_source_is_refused() {
+    let node = Node::loaded("nested-dest", 0);
+    let ext = temp_dir("nested-dest-ext");
+    fs::create_dir_all(&ext).unwrap();
+    fs::write(ext.join("a"), b"x").unwrap();
+    let alias = temp_dir("nested-dest-alias");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&ext, &alias).unwrap();
+    let opts = BaseCopyOptions {
+        external: vec![("history-archive".into(), ext.clone())],
+    };
+    let _ = &alias;
+    let mut dests = vec![ext.join("copy"), node.dir.join("copy")];
+    #[cfg(unix)]
+    dests.push(alias.join("copy"));
+    for dest in dests {
+        let err = create_base_copy(&node.shared, &node.permit(), &dest, &opts).unwrap_err();
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::InvalidInput,
+            "{}: {err}",
+            dest.display()
+        );
+        assert!(verify_base_copy(&dest).is_err(), "no manifest was written");
+        let _ = fs::remove_dir_all(&dest);
+    }
+}
+
+/// A restored copy carries the managed `external/` layout; copying that node
+/// again must not fail its own inventory.
+#[test]
+fn a_restored_copy_with_external_stores_can_be_copied_again() {
+    assert!(classify("external").is_some());
+    let node = Node::loaded("external-layout", 0);
+    fs::create_dir_all(node.dir.join("external/history-archive")).unwrap();
+    assert!(unclassified(&node.dir).unwrap().is_empty());
+}
+
 /// The operator's requirement on #4329: jobs the background archiver moves
 /// from `jobs` to `jobs_cold` while the copy runs are neither lost nor held
 /// twice, because each SQLite copy is one committed state.

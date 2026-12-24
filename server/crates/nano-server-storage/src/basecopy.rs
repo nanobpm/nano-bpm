@@ -126,7 +126,9 @@ pub fn classify(name: &str) -> Option<Disposition> {
     if is_sqlite_store(name) {
         return Some(Sqlite);
     }
-    if name == "raft" || name.ends_with(".promotion-formed-epoch") {
+    // `external/` is the managed layout a restored copy carries (its stores
+    // are copied from their configured locations, not from here).
+    if name == "raft" || name == "external" || name.ends_with(".promotion-formed-epoch") {
         return Some(NotMoved);
     }
     None
@@ -228,6 +230,7 @@ pub fn create_base_copy(
     }
     let src = shared.dir.as_path();
     prepare_dest(dest)?;
+    reject_nested_dest(dest, src, &opts.external)?;
 
     // 1. Inventory: every file must be classified, none may be refused.
     let mut sqlite = Vec::new();
@@ -332,6 +335,30 @@ pub fn create_base_copy(
     };
     write_manifest(dest, &manifest)?;
     Ok(manifest)
+}
+
+/// Refuses a destination equal to or beneath any directory the copy reads (the
+/// journal directory or an external source): copying into one would make the
+/// copy read its own output. Canonical paths cover symlink aliases.
+fn reject_nested_dest(dest: &Path, src: &Path, external: &[(String, PathBuf)]) -> io::Result<()> {
+    let dest = fs::canonicalize(dest)?;
+    let sources = std::iter::once(src).chain(external.iter().map(|(_, d)| d.as_path()));
+    for source in sources {
+        let Ok(source) = fs::canonicalize(source) else {
+            continue;
+        };
+        if dest.starts_with(&source) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "base copy destination {} lies inside the copied source {}",
+                    dest.display(),
+                    source.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn prepare_dest(dest: &Path) -> io::Result<()> {
