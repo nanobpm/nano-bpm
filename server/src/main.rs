@@ -25,6 +25,7 @@ macro_rules! page_or_400 {
     };
 }
 
+mod base_copy_trigger;
 mod capability_latches;
 mod config_file;
 #[cfg(feature = "console")]
@@ -3522,6 +3523,9 @@ impl ServerImpl {
                 .unwrap_or_else(|| " (in-memory)".to_string());
             match varspill::VarSpillStore::open(path.as_deref()) {
                 Ok(store) => {
+                    if let Some(p) = path.as_deref() {
+                        base_copy_trigger::pin_store("var-spill.sqlite", p);
+                    }
                     let config = SpillConfig {
                         store: Arc::new(store),
                         var: var_cfg.map(|(_, cfg)| cfg),
@@ -5658,6 +5662,11 @@ fn build_server(
     // pruner below must keep (with `RETENTION=drop` it is `None` even when an
     // archive is configured), so it must not be shadowed here.
     let cold_target = archive_target_from_env();
+    // The base copy captures the archive this node pinned now, never a path
+    // re-resolved later (a retargeted symlink would name another archive).
+    if let Some(binding) = base_copy_trigger::archive_binding(cold_target.as_ref()) {
+        base_copy_trigger::pin_archive(binding);
+    }
     server.history_cold = cold_source(cold_target.as_ref(), cold_reads_from_env(), |endpoint| {
         ReadExporterCfg::transport_secret(
             endpoint,
@@ -42791,6 +42800,20 @@ async fn main() {
     memory::enable_background_thread();
     // Resolve where the journal (durable event log) and read-model database live.
     let (journal_path, db_path) = resolve_data_paths();
+    // A base copy cut off mid-way, or one that fails its checksums, is refused
+    // before any store is opened or changed (#4329). A verified copy's check is
+    // retired by the check itself, so a crash later in this start is harmless.
+    // Adopting a copy translates its read model's history-archive provenance
+    // to the archive this node is configured with (#4329).
+    let adopt_archive = base_copy_trigger::archive_binding(archive_target_from_env().as_ref());
+    let copy_dirs = base_copy_trigger::copy_dirs(journal_path.as_deref(), db_path.as_deref());
+    for dir in &copy_dirs {
+        if let Err(e) = nano_server_storage::basecopy::startup_check(dir, adopt_archive.as_ref()) {
+            tracing::error!("{}: {e}", dir.display());
+            eprintln!("nanobpm: refusing to start on {}: {e}", dir.display());
+            std::process::exit(2);
+        }
+    }
 
     let server = match journal_path {
         Some(journal_path) => {
@@ -42831,6 +42854,7 @@ async fn main() {
                 let path = dir.join("var-store.sqlite");
                 match varstore::VarStore::open(Some(&path)) {
                     Ok(vs) => {
+                        base_copy_trigger::pin_store("var-store.sqlite", &path);
                         tracing::info!(
                             "lean snapshots enabled: authoritative var store at {} ({} instance(s))",
                             path.display(),
@@ -43241,6 +43265,7 @@ async fn main() {
             }
 
             if let Some(shared) = seg_shared.clone() {
+                base_copy_trigger::register(Arc::clone(&shared), server.store.clone());
                 spawn_storage_usage_sampler(shared, server.engine.all().to_vec());
             }
 
@@ -44026,6 +44051,10 @@ async fn main() {
             .route(
                 "/debug/journal-snapshot",
                 axum::routing::post(journal_snapshot_trigger::route),
+            )
+            .route(
+                "/debug/base-copy",
+                axum::routing::post(base_copy_trigger::route),
             )
             .route(
                 "/debug/instances",

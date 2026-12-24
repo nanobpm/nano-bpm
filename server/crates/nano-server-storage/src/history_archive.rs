@@ -1853,7 +1853,7 @@ fn in_flight_lock() -> std::sync::MutexGuard<'static, InFlight> {
 
 /// The registry key for `dir`: canonical when resolvable, so the pruner and
 /// the sweeper agree however each spelled the path.
-fn in_flight_key(dir: &Path) -> PathBuf {
+pub(crate) fn in_flight_key(dir: &Path) -> PathBuf {
     std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())
 }
 
@@ -1861,7 +1861,7 @@ fn in_flight_key(dir: &Path) -> PathBuf {
 /// waiting while a tombstone sweep holds the directory (#2716): admission is
 /// nonblocking so a sweep stuck in archive filesystem calls can never stall
 /// the pruner thread's WAL checkpoint.
-fn in_flight_try_register(key: &Path) -> bool {
+pub(crate) fn in_flight_try_register(key: &Path) -> bool {
     let mut st = in_flight_lock();
     if st.sweeping.contains(key) {
         return false;
@@ -1871,7 +1871,7 @@ fn in_flight_try_register(key: &Path) -> bool {
     true
 }
 
-fn in_flight_release(key: &Path) {
+pub(crate) fn in_flight_release(key: &Path) {
     let mut st = in_flight_lock();
     if let Some(n) = st.counts.get_mut(key) {
         *n = n.saturating_sub(1);
