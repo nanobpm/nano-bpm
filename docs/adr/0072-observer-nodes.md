@@ -209,6 +209,18 @@ never promotes itself.
     rebuild lock for the still-installed core (an inbound RPC, the hand-off completion before it
     campaigns, and the shutdown recovery before it classifies the core), so a stale read never
     clears a newer adoption's pin; a completion whose entry cannot be removed does not campaign.
+    Proposals on the receiver are held from the durable reservation until that removal, so an
+    automatic election of the transferred voter cannot acknowledge a write while the record still
+    names it a receiver; a failed removal (including an unreadable record, which never counts as
+    removed, and a missing entry, which repeats the directory barrier) shuts the core down, and
+    the shutdown recovery retries the removal and leaves the partition down, rebuilding and
+    discarding nothing, while it fails. A shutdown recovery never rebuilds a `leader-durable`
+    voter whose core ran on a volatile receiver log (a transferred or failover sole voter): as an
+    empty receiver it would drop the group's voter, and the durable member directory holds no
+    copy of its lineage, so the partition stays down for an operator restart. A process crash
+    after the vote transfer loses that volatile lineage whatever the record says; boot then
+    hosts the reserved entry as a receiver of the adopted lineage without deleting the member
+    directory.
     The sole-voter election of a live core supersedes under the partition's rebuild lock after revalidating that the core is still installed, so a concurrent newer
     adoption is never retired. A staged manual observer promotion retires an earlier adoption
     (record entry and pin) only after its promotion marker commits; a failed or crashed staging

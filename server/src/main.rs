@@ -29360,8 +29360,37 @@ impl ServerImpl {
             .unwrap_or(false);
         // #3704 review: a node that adopted another lineage is a receiver of
         // it in every mode, never a voter resuming the old membership.
-        self.reconcile_adoption_pin_before_recovery(p).await; // #4280 review
+        // #4280 review: a retirement that fails leaves `p` down untouched.
+        if !self.reconcile_adoption_pin_before_recovery(p).await {
+            return false;
+        }
         let adopted_receiver = self.is_adopted_receiver(p);
+        let disposable = follower_is_disposable_learner(
+            self.replication_mode == ReplicationMode::LeaderDurable,
+            topology.is_local_observer(),
+        );
+        let (voter, volatile) = match self.raft.get(p) {
+            Some(old) => (
+                crate::promoted_lineage_server::holds_voting_role(&old, me).await,
+                !old.has_durable_log(),
+            ),
+            None => (false, false),
+        };
+        if crate::adopted_lineage_guard::volatile_voter_refuses_recovery(
+            adopted_receiver,
+            disposable,
+            volatile,
+            voter,
+        ) {
+            tracing::error!(
+                partition = p,
+                "raft partition core is SHUTDOWN on this node's voting role, whose lineage is \
+                 on a volatile log: rebuilding it as an empty receiver would drop the group's \
+                 voter and resuming the durable member directory would resume an empty or \
+                 older lineage — NOT auto-recovering (restart the node) (#4280)"
+            );
+            return false;
+        }
         // In `quorum` mode (the default) a followed partition is a VOTER: its
         // durable log + persisted vote back the write quorum, so recovering it
         // onto an empty volatile log would discard committed state and could let
@@ -29377,10 +29406,7 @@ impl ServerImpl {
         // always resyncs fresh after a shutdown or divergence.
         let (fresh_receiver, voter_must_resume) = crate::adopted_lineage_guard::recovery_rebuild(
             adopted_receiver,
-            follower_is_disposable_learner(
-                self.replication_mode == ReplicationMode::LeaderDurable,
-                topology.is_local_observer(),
-            ),
+            disposable,
             i_own,
             peer_leads,
         );

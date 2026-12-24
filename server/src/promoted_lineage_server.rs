@@ -763,7 +763,15 @@ impl ServerImpl {
             offered.saturating_sub(1),
         );
         adopted_lineage::reserve_adoption_for_handoff(&root, me, p, from)
-            .map(|_| ())
+            .map(|reserved| {
+                // #4280 review: hold proposals BEFORE the vote moves, so an
+                // automatic election cannot accept a write while the record
+                // still names this node a receiver; released only after the
+                // durable retirement ([`Self::release_adoption_pin_locked`]).
+                if reserved && let Some(part) = self.raft.get(p) {
+                    part.hold_proposals();
+                }
+            })
             .inspect_err(|e| {
                 tracing::error!(
                     "partition {p}: cannot fence the adoption for the hand-off ({e}); refusing \
@@ -797,6 +805,7 @@ impl ServerImpl {
             return None;
         }
         self.clear_adoption_pin(p);
+        observed.release_proposals();
         if let Err(e) = observed.raft.trigger().elect().await {
             tracing::warn!(
                 partition = p,
@@ -845,9 +854,18 @@ impl ServerImpl {
         let _rebuild_guard = self.partition_rebuild_lock(p).lock_owned().await;
         let still_installed = self.raft.get(p).is_some_and(|cur| Arc::ptr_eq(&cur, &part));
         if still_installed && !self.release_adoption_pin_locked(p, &part).await {
+            // #4280 review: OpenRaft would still elect the sole voter on its
+            // own. Keep proposals held and shut the core down: the shutdown
+            // supervisor retries the retirement independently of inbound
+            // RPCs and leaves the partition down while it fails.
+            part.hold_proposals();
+            if let Err(e) = part.raft.shutdown().await {
+                tracing::warn!(partition = p, "hand-off: core shutdown failed: {e}");
+            }
             tracing::error!(
                 partition = p,
-                "hand-off: the adoption fence of this partition remains; not campaigning (#4280)"
+                "hand-off: the adoption fence of this partition remains; not campaigning, core \
+                 shut down for the recovery supervisor to retry (#4280)"
             );
             return false;
         }
@@ -858,9 +876,13 @@ impl ServerImpl {
     /// hand-off that established this node's voting role retires its
     /// reserved adoption before the core is classified, so a shutdown never
     /// rebuilds the new sole voter as an empty adopted receiver.
-    pub(crate) async fn reconcile_adoption_pin_before_recovery(&self, p: u64) {
-        if let Some(old) = self.raft.get(p) {
-            self.release_adoption_pin_locked(p, &old).await;
+    ///
+    /// `false`: the record could not be updated; the caller leaves `p` down
+    /// (no rebuild, no discard) and the supervisor retries.
+    pub(crate) async fn reconcile_adoption_pin_before_recovery(&self, p: u64) -> bool {
+        match self.raft.get(p) {
+            Some(old) => self.release_adoption_pin_locked(p, &old).await,
+            None => true,
         }
     }
 
@@ -896,15 +918,21 @@ impl ServerImpl {
         let voter = holds_voting_role(part, me).await;
         match pin_release(record, voter) {
             PinRelease::Keep => true,
-            PinRelease::Release => {
-                self.clear_adoption_pin(p);
-                true
+            PinRelease::Refuse => {
+                tracing::error!(
+                    "partition {p}: the adoption record is unreadable; keeping the fence and \
+                     refusing to lead (#4280)"
+                );
+                false
             }
             PinRelease::RetireThenRelease => {
                 if !self.supersede_adoption_before_leading(p, None) {
                     return false;
                 }
                 self.clear_adoption_pin(p);
+                // The proposals held since the hand-off reservation may flow
+                // now that no record can restore the receiver role.
+                part.release_proposals();
                 true
             }
         }
@@ -1089,7 +1117,7 @@ pub(crate) fn promotion_supersedes_pin(
 /// Whether `me` holds a voting role in `part`'s committed membership; a
 /// shut-down core answers from its last published membership (#4280
 /// review: the shutdown recovery reconciles the pin before classifying).
-async fn holds_voting_role(part: &crate::raft::RaftPartition, me: u64) -> bool {
+pub(crate) async fn holds_voting_role(part: &crate::raft::RaftPartition, me: u64) -> bool {
     match part
         .raft
         .with_raft_state(move |s| {

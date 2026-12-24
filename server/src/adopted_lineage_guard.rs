@@ -104,6 +104,23 @@ pub(crate) fn recovery_rebuild(
     (!i_own || peer_leads, !disposable)
 }
 
+/// Whether a shutdown recovery must leave `p` down (#4280 review): a
+/// non-adopted node that holds a VOTING role in the dead core's committed
+/// membership (`voter`), in the mode where a follower is a disposable
+/// learner, while that core ran on a VOLATILE log (`volatile`: a receiver
+/// the hand-off or failover made the voter). Rebuilding it as an empty
+/// receiver drops the group's voter, and resuming the durable member
+/// directory resumes an empty or older lineage: there is nothing of the
+/// voter's lineage to resume, so recovery fails closed. Pure.
+pub(crate) fn volatile_voter_refuses_recovery(
+    adopted_receiver: bool,
+    disposable: bool,
+    volatile: bool,
+    voter: bool,
+) -> bool {
+    !adopted_receiver && disposable && volatile && voter
+}
+
 /// What the adoption record says about a partition, for [`pin_release`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RecordState {
@@ -122,10 +139,13 @@ pub(crate) enum RecordState {
 pub(crate) enum PinRelease {
     /// Keep the pin (and the record).
     Keep,
-    /// The record no longer covers the partition: clear the pin.
-    Release,
-    /// The hand-off established this node's voting role: retire the
-    /// reserved entry durably FIRST, then clear the pin.
+    /// This node holds a voting role but the record cannot be read: keep
+    /// the pin and report failure, so the caller never leads on it.
+    Refuse,
+    /// This node holds a voting role and the record is absent or reserved
+    /// for a hand-off: retire the entry durably FIRST (an absent entry
+    /// repeats the directory barrier, so a retry after a failed fsync never
+    /// skips it), then clear the pin.
     RetireThenRelease,
 }
 
@@ -135,8 +155,8 @@ pub(crate) enum PinRelease {
 /// adoption) is retired by it.
 pub(crate) fn pin_release(record: RecordState, voter: bool) -> PinRelease {
     match (record, voter) {
-        (RecordState::Absent, true) => PinRelease::Release,
-        (RecordState::HandoffReserved, true) => PinRelease::RetireThenRelease,
+        (RecordState::Absent | RecordState::HandoffReserved, true) => PinRelease::RetireThenRelease,
+        (RecordState::Unreadable, true) => PinRelease::Refuse,
         _ => PinRelease::Keep,
     }
 }
@@ -145,18 +165,38 @@ pub(crate) fn pin_release(record: RecordState, voter: bool) -> PinRelease {
 mod tests {
     use super::{
         PinRelease, RecordState, pin_advances, pin_before_publish, pin_release, recovery_rebuild,
-        refuses,
+        refuses, volatile_voter_refuses_recovery,
     };
+
+    /// #4280 review: only a non-adopted disposable-mode voter whose core ran
+    /// on a volatile log is left down; every other shape recovers.
+    #[test]
+    fn a_volatile_sole_voter_is_never_rebuilt_as_an_empty_receiver() {
+        for a in [false, true] {
+            for d in [false, true] {
+                for o in [false, true] {
+                    for v in [false, true] {
+                        assert_eq!(
+                            volatile_voter_refuses_recovery(a, d, o, v),
+                            !a && d && o && v
+                        );
+                    }
+                }
+            }
+        }
+        assert!(volatile_voter_refuses_recovery(false, true, true, true));
+    }
 
     /// #4280 review: an accepted hand-off reservation alone (record retired,
     /// membership still empty) keeps the pin; only the voting role releases
     /// it, and a standing record never does.
     #[test]
     fn the_pin_is_released_only_once_this_node_is_a_voter() {
-        use PinRelease::{Keep, Release, RetireThenRelease};
+        use PinRelease::{Keep, Refuse, RetireThenRelease};
         use RecordState::{Absent, Adopted, HandoffReserved, Unreadable};
         assert_eq!(pin_release(Absent, false), Keep);
-        assert_eq!(pin_release(Absent, true), Release);
+        // An absent entry still runs the retirement (its directory barrier).
+        assert_eq!(pin_release(Absent, true), RetireThenRelease);
         // A standing adoption is never released by a voting role.
         assert_eq!(pin_release(Adopted, true), Keep);
         assert_eq!(pin_release(Adopted, false), Keep);
@@ -164,7 +204,7 @@ mod tests {
         assert_eq!(pin_release(HandoffReserved, false), Keep);
         assert_eq!(pin_release(HandoffReserved, true), RetireThenRelease);
         // Fail closed on an unreadable record.
-        assert_eq!(pin_release(Unreadable, true), Keep);
+        assert_eq!(pin_release(Unreadable, true), Refuse);
         assert_eq!(pin_release(Unreadable, false), Keep);
     }
 

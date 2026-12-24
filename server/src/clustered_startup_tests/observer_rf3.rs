@@ -3348,7 +3348,15 @@ async fn a_reclaim_supersedes_the_adoption_before_a_core_shutdown() {
     );
 
     receiver.raft.shutdown().await.ok();
-    assert!(node.recover_shutdown_partition(p).await);
+    // #4280 review: this node is the sole voter of a partition it does not
+    // own, on a volatile receiver log. Recovery must neither rebuild it as
+    // an empty receiver (dropping the group's voter) nor resume an empty
+    // durable log: it leaves the partition down.
+    assert!(!node.recover_shutdown_partition(p).await);
+    assert!(
+        node.raft_registry().get(p).is_some_and(|c| c.is_shutdown()),
+        "the voter is not replaced by an empty receiver"
+    );
     assert!(!node.is_adopted_receiver(p));
     assert_eq!(node.receiver_adopted_for(p), None, "no adopted pin returns");
     shutdown_cluster(&nodes, handles).await;
@@ -3435,15 +3443,73 @@ async fn a_failed_reservation_keeps_the_adoption() {
 
 /// #4280 review: when the hand-off's last inbound RPC already established
 /// the voting role, no further sender-guard call is guaranteed. A core
-/// shutdown right after the transfer must still resume the voter, not
-/// rebuild it as an empty adopted receiver: the shutdown recovery retires
-/// the reserved entry before classifying. Red before the fix: the pin
-/// survived and `is_adopted_receiver` rebuilt an empty receiver.
+/// shutdown right after the reclaim hand-off must neither rebuild the voter
+/// as an empty adopted receiver (the pin is reconciled first; red before
+/// that fix) nor as an empty receiver or empty durable member of any kind:
+/// the transferred lineage lives on the volatile receiver log, so there is
+/// no log to resume and recovery leaves the partition down (the voter's
+/// core is never replaced). The record is retired and the pin released.
+/// #4280 review: a hand-off completion whose adoption retirement fails (an
+/// unreadable record) never lets the transferred voter accept a write:
+/// proposals are held from the reservation on, the completion reports
+/// failure, and the core is shut down so the recovery supervisor retries
+/// the retirement. Recovery leaves the partition down while the record is
+/// unreadable, and never discards anything. Red before the fix: an
+/// unreadable record counted as a successful retirement and the core kept
+/// running, free to be elected automatically.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_transfer_then_core_shutdown_resumes_the_voter() {
+async fn a_failed_retirement_after_the_transfer_never_serves() {
     let (nodes, _peers, handles) = boot_observer_cluster(ReplicationMode::LeaderDurable).await;
     let node = &nodes[1];
     let p = followed_partition(node);
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(node, root.path());
+    let observer = u64::from(OBSERVER);
+    assert!(node.handle_promotion(p, 99, observer).await, "adopted");
+    node.reserve_handoff_epoch(p, 100, Some(observer))
+        .expect("reserved");
+    let receiver = node.raft_registry().get(p).expect("receiver");
+    assert!(receiver.proposals_held(), "held before the vote moves");
+    let me = 1u64;
+    let mut members = std::collections::BTreeMap::new();
+    members.insert(me, openraft::BasicNode::new(String::new()));
+    receiver.initialize(members).await.expect("voting role");
+    assert!(
+        eventually(|| node.raft_registry().get(p).is_some_and(|r| {
+            r.raft
+                .metrics()
+                .borrow()
+                .membership_config
+                .membership()
+                .voter_ids()
+                .any(|v| v == me)
+        }))
+        .await
+    );
+    std::fs::write(
+        crate::adopted_lineage::record_path(root.path()),
+        b"{not json",
+    )
+    .expect("unreadable record");
+    assert!(!node.release_adoption_after_handoff(p).await);
+    assert!(receiver.proposals_held(), "still held");
+    assert!(receiver.is_shutdown(), "the supervisor retries it");
+    assert_eq!(node.receiver_adopted_for(p), Some((99, observer)));
+    assert!(!node.recover_shutdown_partition(p).await, "left down");
+    let kept = node.raft_registry().get(p).expect("core");
+    assert!(Arc::ptr_eq(&kept, &receiver), "not rebuilt");
+    shutdown_cluster(&nodes, handles).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transfer_then_core_shutdown_never_drops_the_voter() {
+    let (nodes, _peers, handles) = boot_observer_cluster(ReplicationMode::LeaderDurable).await;
+    let node = &nodes[1];
+    // A reclaim hand-off goes to the partition's owner.
+    let topology = node.engine.topology();
+    let p = (0..3u64)
+        .find(|p| topology.leader_of(*p) == topology.node_id)
+        .expect("an owned partition");
     let root = tempfile::tempdir().expect("tempdir");
     set_promotion_root(node, root.path());
     let observer = u64::from(OBSERVER);
@@ -3469,10 +3535,26 @@ async fn a_transfer_then_core_shutdown_resumes_the_voter() {
     );
     // No inbound RPC: the shutdown recovery alone must reconcile the pin.
     receiver.raft.shutdown().await.ok();
-    assert!(node.recover_shutdown_partition(p).await);
+    assert!(
+        !receiver.has_durable_log(),
+        "the voter runs on the receiver log"
+    );
+    assert!(
+        !node.recover_shutdown_partition(p).await,
+        "no log to resume"
+    );
     assert_eq!(node.receiver_adopted_for(p), None, "the pin is released");
-    assert!(!node.is_adopted_receiver(p), "the voter resumes");
+    assert!(!node.is_adopted_receiver(p), "not rebuilt as a receiver");
     assert!(!crate::adopted_lineage::is_recorded(root.path(), p));
+    let kept = node.raft_registry().get(p).expect("core");
+    assert!(
+        Arc::ptr_eq(&kept, &receiver),
+        "the voter's core is not replaced"
+    );
+    assert!(
+        crate::promoted_lineage_server::holds_voting_role(&kept, me).await,
+        "the voter set still names this node"
+    );
     shutdown_cluster(&nodes, handles).await;
 }
 
