@@ -696,7 +696,9 @@ impl ReadModel {
     /// same shard follows, with no shard lock held, and receives the pause
     /// [`ColdJobPacing::pause_after`] computed from the batch's duration.
     /// `backlog` in the result is true when a shard still had full batches
-    /// when it hit `max_batches`, i.e. a later pass has more to move.
+    /// when it hit `max_batches`, i.e. a later pass has more to move;
+    /// `failed` is true when a shard's archival errored, so its remaining
+    /// work is unknown.
     pub fn archive_cold_jobs_paced(
         &self,
         cutoff_ms: u64,
@@ -723,6 +725,7 @@ impl ReadModel {
                     }
                     Err(e) => {
                         full = false;
+                        pass.failed = true;
                         tracing::warn!(error = %e, "cold-job archival failed (#3979); retried next pass");
                         break;
                     }
@@ -2391,6 +2394,10 @@ pub struct ColdJobPass {
     pub moved: usize,
     /// True when a shard stopped at the per-pass batch cap with more to move.
     pub backlog: bool,
+    /// True when a shard's archival errored this pass (#4322): the pass did
+    /// not confirm that shard has nothing left, so `backlog == false` alone
+    /// must not be read as "the backlog is exhausted".
+    pub failed: bool,
     /// How long the last batch's write transaction (lock wait included) took.
     pub last_batch: std::time::Duration,
 }

@@ -76,7 +76,7 @@ fn spawn_cold_job_archiver(store: std::sync::Weak<ReadModel>) {
                     std::thread::sleep,
                 );
                 let moved = pass.moved;
-                match drain.observe(pass.moved, pass.backlog) {
+                match drain.observe(pass.moved, pass.backlog, pass.failed) {
                     Some(BacklogEvent::Started) => tracing::info!(
                         moved,
                         "cold-job archiver: moving a backlog of ended jobs to jobs_cold (#4322); \
@@ -107,14 +107,22 @@ enum BacklogEvent {
 }
 
 /// Tracks a multi-pass cold-job backlog move (#4322): it starts at the first
-/// pass that hit the batch cap and ends at the first pass that did not.
+/// pass that hit the batch cap and ends at the first pass that confirmed
+/// exhaustion: neither hit the cap nor failed on a shard. A failed pass keeps
+/// the drain (and its row count) open, since it proves nothing is left.
 #[derive(Debug, Default)]
 struct BacklogDrain {
     total: Option<usize>,
 }
 
 impl BacklogDrain {
-    fn observe(&mut self, moved: usize, backlog: bool) -> Option<BacklogEvent> {
+    fn observe(&mut self, moved: usize, backlog: bool, failed: bool) -> Option<BacklogEvent> {
+        if failed && !backlog {
+            if let Some(t) = self.total {
+                self.total = Some(t.saturating_add(moved));
+            }
+            return None;
+        }
         match (self.total, backlog) {
             (None, true) => {
                 self.total = Some(moved);
@@ -204,14 +212,31 @@ mod tests {
     #[test]
     fn backlog_drain_logs_start_and_end_once() {
         let mut d = BacklogDrain::default();
-        assert_eq!(d.observe(5, false), None);
-        assert_eq!(d.observe(100, true), Some(BacklogEvent::Started));
-        assert_eq!(d.observe(100, true), None);
+        assert_eq!(d.observe(5, false, false), None);
+        assert_eq!(d.observe(100, true, false), Some(BacklogEvent::Started));
+        assert_eq!(d.observe(100, true, false), None);
         assert_eq!(
-            d.observe(7, false),
+            d.observe(7, false, false),
             Some(BacklogEvent::Ended { total: 207 })
         );
-        assert_eq!(d.observe(3, false), None);
+        assert_eq!(d.observe(3, false, false), None);
+    }
+
+    /// #4322: a pass that failed on a shard does not confirm the backlog is
+    /// exhausted, so it neither ends the drain nor drops its row count, and
+    /// a failed pass with no drain running does not start one.
+    #[test]
+    fn backlog_drain_survives_failed_passes() {
+        let mut d = BacklogDrain::default();
+        assert_eq!(d.observe(4, false, true), None);
+        assert_eq!(d.observe(100, true, false), Some(BacklogEvent::Started));
+        assert_eq!(d.observe(10, false, true), None);
+        assert_eq!(d.observe(0, false, true), None);
+        assert_eq!(d.observe(100, true, true), None);
+        assert_eq!(
+            d.observe(5, false, false),
+            Some(BacklogEvent::Ended { total: 215 })
+        );
     }
 
     #[test]
