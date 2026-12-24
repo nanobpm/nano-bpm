@@ -1562,8 +1562,12 @@ pub(crate) mod variables_layer {
             return Ok(None);
         };
         // A scope that admits nothing answers an empty page without
-        // reading a row.
+        // reading a row. A supplied `after` cursor cannot be in that empty
+        // result, so it is rejected as the in-memory pipeline rejects it.
         if matches!(visible, ReadScope::Only(ids) if ids.is_empty()) {
+            if after.is_some() {
+                return Err(LayerError::Cursor(query::InvalidCursor { field: "after" }));
+            }
             let response = query::page_response::<u64>(0, None, None);
             return Ok(Some((
                 models::VariableSearchQueryResult::new(response, Vec::new()),
@@ -3296,6 +3300,34 @@ mod variables_layer_tests {
         assert!(r.items.is_empty());
         assert_eq!(r.page.total_items, 0);
         assert!(!r.page.has_more_total_items);
+    }
+
+    /// An empty scope still rejects an `after` cursor, as the in-memory
+    /// pipeline does for a cursor absent from its (empty) result.
+    #[test]
+    fn an_empty_scope_rejects_an_after_cursor() {
+        use nanobpmn_engine_core::identity::read_scope::ReadScope;
+        let s = store();
+        let key: u64 = a_key(&s).parse().unwrap();
+        let after = nanobpmn_search::query::encode_cursor(key);
+        let q = body(
+            &json!({}),
+            &Value::Null,
+            json!({ "limit": 2, "after": after }),
+        );
+        assert!(matches!(
+            variables_layer::search_with_budget(&s, true, Some(&q), &ReadScope::none(), 5),
+            Err(layer::LayerError::Cursor(_))
+        ));
+        assert!(
+            nanobpmn_search::variable::search_variables_visible(
+                &s,
+                true,
+                Some(&q),
+                &ReadScope::none()
+            )
+            .is_err()
+        );
     }
 
     /// A search whose residual comes only from the read scope falls back
