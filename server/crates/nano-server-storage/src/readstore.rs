@@ -1896,47 +1896,49 @@ impl ReadModel {
         let mut rows: Vec<T> = Vec::new();
         let mut more = false;
         for shard in &shards {
-            let mut kept = 0usize;
-            let mut scanned = 0usize;
-            let mut cursor = None;
-            loop {
-                let spec = QuerySpec {
-                    predicates: predicates.to_vec(),
-                    sort: Vec::new(),
-                    cursor: cursor.take(),
-                    direction: PageDirection::After,
-                    limit: chunk,
-                };
-                let (page, _) = shard.with_read_conn(|conn| {
-                    select_page(
+            // One read connection — one snapshot — for the whole per-shard
+            // chunk loop: a redeploy landing between chunks must not let a
+            // later chunk see a newer version of an id an earlier chunk read.
+            let shard_more = shard.with_read_conn(|conn| {
+                let mut kept = 0usize;
+                let mut scanned = 0usize;
+                let mut cursor = None;
+                loop {
+                    let spec = QuerySpec {
+                        predicates: predicates.to_vec(),
+                        sort: Vec::new(),
+                        cursor: cursor.take(),
+                        direction: PageDirection::After,
+                        limit: chunk,
+                    };
+                    let (page, _) = select_page(
                         conn,
                         resource,
                         &spec,
                         opts,
                         |_, _, _| Ok(true),
                         |c, keys| fetch(c, keys).map_err(Into::into),
-                    )
-                })?;
-                scanned = scanned.saturating_add(page.items.len());
-                for row in page.items {
-                    if keep(&row) {
-                        kept = kept.saturating_add(1);
-                        rows.push(row);
+                    )?;
+                    scanned = scanned.saturating_add(page.items.len());
+                    for row in page.items {
+                        if keep(&row) {
+                            kept = kept.saturating_add(1);
+                            rows.push(row);
+                        }
                     }
+                    if kept > cap {
+                        return Ok(true);
+                    }
+                    if !page.has_more {
+                        return Ok(false);
+                    }
+                    if scanned >= max_scan {
+                        return Ok(true);
+                    }
+                    cursor = page.last;
                 }
-                if kept > cap {
-                    more = true;
-                    break;
-                }
-                if !page.has_more {
-                    break;
-                }
-                if scanned >= max_scan {
-                    more = true;
-                    break;
-                }
-                cursor = page.last;
-            }
+            })?;
+            more = more || shard_more;
         }
         Ok((rows, more))
     }
@@ -3970,6 +3972,100 @@ mod tests {
             .unwrap();
         assert!(rows.is_empty());
         assert!(!more);
+    }
+
+    /// #4357 review: a bounded matching read pages a shard in chunks, and a
+    /// redeploy landing between two chunks moves an already-read id to a
+    /// higher key. Every chunk must read the same snapshot, so the search
+    /// fallbacks never return both versions of an id (a single shard skips
+    /// the cross-shard reconciliation) — for definitions and requirements.
+    #[test]
+    fn matching_reads_one_snapshot_across_chunks() {
+        use std::cell::Cell;
+
+        use nanobpmn_engine_core::dmn::DecisionRequirementsGraph;
+        let dmn = |key: u64, id: &str, version: i32| {
+            vec![
+                Event::DecisionRequirementsDeployed {
+                    deployment_key: key,
+                    decision_requirements_key: key,
+                    version,
+                    drg: DecisionRequirementsGraph {
+                        id: format!("drg-{id}"),
+                        name: id.to_string(),
+                        namespace: String::new(),
+                        decisions: Vec::new(),
+                        xml: String::new(),
+                    },
+                },
+                Event::DecisionDeployed {
+                    deployment_key: key,
+                    decision_requirements_key: key,
+                    decision_key: key + 1,
+                    decision_id: id.to_string(),
+                    decision_name: id.to_string(),
+                    version,
+                },
+            ]
+        };
+        let path = std::env::temp_dir().join(format!(
+            "nano-matching-snapshot-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let store = Arc::new(ReadStore::open(Some(&path)).expect("open file store"));
+        // `d` first, then fillers, so the first chunk (cap 2 -> chunk 3)
+        // holds `d` v1 and the redeploy lands after it.
+        for (key, id) in [(10u64, "d"), (20, "x1"), (30, "x2"), (40, "x3")] {
+            store
+                .export(&dmn(key, id, 1).iter().collect::<Vec<_>>())
+                .unwrap();
+        }
+        let model = ReadModel::from_shards(vec![(0, Arc::clone(&store))]);
+        let redeploy = |done: &Cell<bool>| {
+            if !done.replace(true) {
+                store
+                    .export(&dmn(100, "d", 2).iter().collect::<Vec<_>>())
+                    .unwrap();
+            }
+        };
+        let done = Cell::new(false);
+        let (rows, _) = model
+            .decision_definitions_matching(&[], 2, &|r| {
+                redeploy(&done);
+                r.decision_id == "d"
+            })
+            .unwrap();
+        assert!(done.get());
+        assert_eq!(rows.len(), 1, "one version of `d`, never both");
+
+        let done = Cell::new(false);
+        store
+            .export(&dmn(50, "x4", 1).iter().collect::<Vec<_>>())
+            .unwrap();
+        let redeploy_drg = |done: &Cell<bool>| {
+            if !done.replace(true) {
+                store
+                    .export(&dmn(200, "x1", 2).iter().collect::<Vec<_>>())
+                    .unwrap();
+            }
+        };
+        let (rows, _) = model
+            .decision_requirements_matching(&[], 2, &|r| {
+                redeploy_drg(&done);
+                r.drg_id == "drg-x1"
+            })
+            .unwrap();
+        assert!(done.get());
+        assert_eq!(rows.len(), 1, "one version of `drg-x1`, never both");
+        drop(model);
+        drop(store);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
     }
 
     /// The bounded newest-first page merges shards exactly like a full
