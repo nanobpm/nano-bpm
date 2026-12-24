@@ -1272,12 +1272,23 @@ mod tests {
     #[test]
     fn a_count_preserving_drift_fails() {
         use crate::query::resources::process::PROCESS_DEFINITIONS;
-        let drifted = with_column(
-            PROCESS_DEFINITIONS,
-            "isLatestVersion",
-            "version = (SELECT MIN(l.version) FROM process_definitions l \
-             WHERE l.process_id = process_definitions.process_id)",
-        );
+        // `isLatestVersion` is a projected column since #4236; re-declare it
+        // as the latest-in-group expression, drifted to MIN, with its seed.
+        let drifted = ResourceDecl {
+            seeds: &[super::super::field::FieldSeed {
+                field: "isLatestVersion",
+                seed: ExprSeed::LatestInGroup {
+                    group: "process_id",
+                    version: "version",
+                },
+            }],
+            ..with_column(
+                PROCESS_DEFINITIONS,
+                "isLatestVersion",
+                "version = (SELECT MIN(l.version) FROM process_definitions l \
+                 WHERE l.process_id = process_definitions.process_id)",
+            )
+        };
         let pair = CostShape::Pair {
             a: "version",
             b: "isLatestVersion",

@@ -480,9 +480,10 @@ fn definition_store(rows: &[Def]) -> ReadStore {
         .with_read_conn(|c| {
             for r in rows {
                 c.execute(
-                    "INSERT INTO process_definitions (key, process_id, version, suspended) \
-                     VALUES (?1, ?2, ?3, ?4)",
-                    rusqlite::params![r.key, r.id, r.version, r.suspended],
+                    "INSERT INTO process_definitions \
+                     (key, process_id, version, suspended, is_latest) \
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    rusqlite::params![r.key, r.id, r.version, r.suspended, r.latest],
                 )?;
             }
             Ok(())
@@ -554,11 +555,14 @@ fn process_definition_filters_read_their_index() {
                 plan.iter().any(|l| l.contains("INTEGER PRIMARY KEY")),
                 "{p:?}: {plan:?}"
             ),
-            "processDefinitionId" | "version" | "isLatestVersion" => {
-                // `version` alone narrows nothing without its id, and the
-                // latest-version flag is per-id; both still resolve the
-                // per-id maximum by a seek on the (id, version) index. The
-                // table is bounded by deployments, not by run volume.
+            "isLatestVersion" => assert!(
+                plan_uses_index(&plan, "qx_process_definitions_is_latest"),
+                "{p:?}: {plan:?}"
+            ),
+            "processDefinitionId" | "version" => {
+                // `version` alone narrows nothing without its id; the id
+                // filter seeks the (id, version) index. The table is
+                // bounded by deployments, not by run volume.
                 assert!(
                     plan_uses_index(&plan, "idx_process_definitions_id_version")
                         || (p.field == "processDefinitionId"
