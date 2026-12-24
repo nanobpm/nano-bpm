@@ -16,6 +16,7 @@ mod boundary;
 mod boundary_canceling_listeners;
 mod bounds_fuzz;
 mod call_activity;
+mod capability_activation;
 mod cluster_variables;
 mod compensation_activity_ref;
 mod compensation_escalation;

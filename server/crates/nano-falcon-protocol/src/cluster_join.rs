@@ -337,6 +337,18 @@ pub const FEATURE_DEPLOYMENT_REUSED_DEFINITION: &str = "deployment-reused-defini
 /// (`nano_server_raft::raft::CLUSTER_VERSION_ADHOC_CONTAINER_OUTPUTS`), which a
 /// previous release refuses on log reload.
 pub const FEATURE_ADHOC_CONTAINER_OUTPUTS: &str = "adhoc-container-outputs-v1";
+/// The generic one-way capability activation latch (#4237): this binary
+/// decodes an entry's `activate_capabilities` list, journals the partition's
+/// `CapabilitiesActivated` record, and from then on applies every entry under
+/// each activated capability whatever a later entry's envelope says, so a
+/// member that restarts or is unreachable no longer switches a fully upgraded
+/// cluster back to the previous release's behaviour. The Raft leader
+/// activates a capability only while every member advertises it AND this, an
+/// activating entry never ships to a peer that does not advertise both, and
+/// it carries `CLUSTER_VERSION` 23
+/// (`nano_server_raft::raft::CLUSTER_VERSION_CAPABILITY_ACTIVATION`), which a
+/// previous release refuses on log reload.
+pub const FEATURE_CAPABILITY_ACTIVATION_LATCH: &str = "capability-activation-latch-v1";
 /// Disk-pressure start admission (#2277): this binary honours an entry's
 /// `start_admission_shed` stamp, withholding the engine-internal starts
 /// (message starts, timer starts, routed start dispatches) of a command the
@@ -763,6 +775,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_FANOUT_BYTE_BOUNDS,
     FEATURE_DEPLOYMENT_REUSED_DEFINITION,
     FEATURE_ADHOC_CONTAINER_OUTPUTS,
+    FEATURE_CAPABILITY_ACTIVATION_LATCH,
     FEATURE_PAGED_COLLECTION,
     FEATURE_PAGED_INSTANCE_FACTS,
     FEATURE_INSTANCE_LESS_CREATE_FORWARD,
