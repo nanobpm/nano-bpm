@@ -743,8 +743,20 @@ mod definition_reads_tests {
                 let keys: Vec<(u64, bool)> = got.iter().map(|d| (d.key, d.is_latest)).collect();
                 assert_eq!(keys, [(10, false), (12, false), (15, true)]);
                 assert!(process_definitions_by_process_ids(c, &[])?.is_empty());
-                let many = vec!["p1".to_string(); PROCESS_ID_CHUNK + 1];
-                assert_eq!(process_definitions_by_process_ids(c, &many)?.len(), 2);
+                // PROCESS_ID_CHUNK + 1 distinct ids that sort as `p0`, the
+                // fillers, then `p1`: `p0` lands in the first chunk and `p1`
+                // alone in the second, so both chunks must contribute.
+                let mut many = vec!["p0".to_string()];
+                many.extend((0..PROCESS_ID_CHUNK - 1).map(|i| format!("p0-filler-{i:03}")));
+                many.push("p1".to_string());
+                assert_eq!(many.len(), PROCESS_ID_CHUNK + 1);
+                let mut sorted = many.clone();
+                sorted.sort_unstable();
+                assert_eq!(sorted, many);
+                let mut got = process_definitions_by_process_ids(c, &many)?;
+                got.sort_by_key(|d| d.key);
+                let keys: Vec<u64> = got.iter().map(|d| d.key).collect();
+                assert_eq!(keys, [10, 11, 12, 14, 15]);
                 let plan = crate::query::read::explain(
                     c,
                     "SELECT key FROM process_definitions WHERE process_id IN (?)",
