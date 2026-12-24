@@ -641,15 +641,7 @@ fn write(
         0 => DEFAULT_WAL_BUDGET_BYTES,
         b => b,
     };
-    fs::create_dir_all(dest)?;
-    if fs::read_dir(dest)?.next().is_some() {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!("base copy destination {} is not empty", dest.display()),
-        ));
-    }
-    write_synced(&dest.join(IN_PROGRESS_NAME), b"")?;
-    seglog::fsync_dir(dest);
+    claim_dest(dest)?;
 
     let mut files = Vec::new();
     // The read model first; every store stays pinned until its own backup is
@@ -868,6 +860,48 @@ fn exported_position_in(conn: &Connection) -> io::Result<u64> {
     Ok(u64::try_from(v).unwrap_or(0))
 }
 
+/// Claims `dest` for one copy: the in-progress marker is created exclusively
+/// (a copy already running there holds it), then the directory is rechecked
+/// under the claim, so a contender that passed the early emptiness check and
+/// resumes after another copy finished (and removed its marker) still finds
+/// that copy's files and backs off. The claim is held until publication.
+fn claim_dest(dest: &Path) -> io::Result<()> {
+    fs::create_dir_all(dest)?;
+    let marker = dest.join(IN_PROGRESS_NAME);
+    let not_empty = || {
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("base copy destination {} is not empty", dest.display()),
+        )
+    };
+    let f = match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&marker)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(not_empty()),
+        Err(e) => return Err(e),
+    };
+    f.sync_all()?;
+    drop(f);
+    seglog::fsync_dir(dest);
+    let mut others = false;
+    for entry in fs::read_dir(dest)? {
+        if entry?.file_name() != IN_PROGRESS_NAME {
+            others = true;
+            break;
+        }
+    }
+    if others {
+        // Ours alone: no other copy can hold the marker while we do.
+        let _ = fs::remove_file(&marker);
+        seglog::fsync_dir(dest);
+        return Err(not_empty());
+    }
+    Ok(())
+}
+
 fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut f = File::create(path)?;
     f.write_all(bytes)?;
@@ -1002,10 +1036,13 @@ pub fn verify_base_copy(dir: &Path) -> Result<Manifest, BaseCopyError> {
     Ok(manifest)
 }
 
-/// Verifies a base copy, then recovers its engine with the normal
+/// Verifies a base copy, retires its startup check, then recovers its engine with the normal
 /// [`recover`](seglog::recover) and checks the journal ends at `B`.
 pub fn recover_base_copy(dir: &Path) -> io::Result<(Engine, SegRecovery, Manifest)> {
     let manifest = verify_base_copy(dir)?;
+    // Recovery may rewrite the snapshot and prune cold files (a format
+    // migration), so retire the manifest first, as a normal start does.
+    retire_startup_check(dir)?;
     let (engine, recovery) = seglog::recover(dir)?;
     if recovery.total_events != manifest.base_position {
         return Err(invalid(format!(

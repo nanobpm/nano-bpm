@@ -838,3 +838,46 @@ fn the_copy_barrier_stops_the_writers() {
     });
     assert!(done.load(Ordering::SeqCst));
 }
+
+/// Recovery can rewrite the snapshot (a format migration), so the helper
+/// retires the manifest before recovering: the next normal start must not
+/// check the copy against a manifest that no longer describes it.
+#[test]
+fn recovering_a_copy_retires_its_manifest() {
+    let node = Node::loaded("recover-retires", 0);
+    let dest = temp_dir("recover-retires-dest");
+    node.copy(&dest).unwrap();
+    recover_base_copy(&dest).unwrap();
+    assert!(!dest.join(MANIFEST_NAME).exists(), "manifest retired");
+    startup_check(&dest).unwrap();
+}
+
+/// A copy already running in the destination holds the marker: a second copy
+/// is refused and leaves that marker in place.
+#[test]
+fn a_running_copy_keeps_the_destination() {
+    let node = Node::loaded("dest-claimed", 0);
+    let dest = temp_dir("dest-claimed-dest");
+    fs::create_dir_all(&dest).unwrap();
+    fs::write(dest.join(IN_PROGRESS_NAME), b"").unwrap();
+    let err = node.copy(&dest).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+    assert!(
+        dest.join(IN_PROGRESS_NAME).exists(),
+        "the other copy's claim stays"
+    );
+}
+
+/// A delayed contender that claims the destination after another copy has
+/// finished (and removed its marker) finds that copy's files and backs off
+/// without disturbing it.
+#[test]
+fn a_delayed_contender_backs_off_a_finished_copy() {
+    let node = Node::loaded("dest-delayed", 0);
+    let dest = temp_dir("dest-delayed-dest");
+    node.copy(&dest).unwrap();
+    let err = claim_dest(&dest).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+    assert!(!dest.join(IN_PROGRESS_NAME).exists());
+    verify_base_copy(&dest).unwrap();
+}
