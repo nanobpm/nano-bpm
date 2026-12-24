@@ -680,27 +680,62 @@ impl ReadModel {
     /// Moves every shard's completed / canceled jobs that ended at or before
     /// `cutoff_ms` to its cold jobs table (#3979), in batches of at most
     /// `batch` (one short write transaction each) and at most `max_batches`
-    /// per shard per call. Returns the jobs moved; a shard error is logged
-    /// and that shard is retried on the next call.
+    /// per shard per call, pausing between batches as
+    /// [`ColdJobPacing::pause_after`] says (#4322) so reads queued on the
+    /// shard's connection get it between two batches. Returns the jobs moved;
+    /// a shard error is logged and that shard is retried on the next call.
     pub fn archive_cold_jobs(&self, cutoff_ms: u64, batch: usize, max_batches: usize) -> usize {
-        let mut moved = 0usize;
+        self.archive_cold_jobs_paced(cutoff_ms, batch, max_batches, |d| {
+            std::thread::sleep(d);
+        })
+        .moved
+    }
+
+    /// [`Self::archive_cold_jobs`] with the between-batch pause injected
+    /// (#4322): `pause` runs after every full batch that another batch on the
+    /// same shard follows, with no shard lock held, and receives the pause
+    /// [`ColdJobPacing::pause_after`] computed from the batch's duration.
+    /// `backlog` in the result is true when a shard still had full batches
+    /// when it hit `max_batches`, i.e. a later pass has more to move;
+    /// `failed` is true when a shard's archival errored, so its remaining
+    /// work is unknown.
+    pub fn archive_cold_jobs_paced(
+        &self,
+        cutoff_ms: u64,
+        batch: usize,
+        max_batches: usize,
+        mut pause: impl FnMut(std::time::Duration),
+    ) -> ColdJobPass {
+        let mut pass = ColdJobPass::default();
         for shard in &self.shards {
-            for _ in 0..max_batches {
+            let mut full = false;
+            for i in 0..max_batches {
+                if i > 0 {
+                    pause(ColdJobPacing::DEFAULT.pause_after(pass.last_batch));
+                }
+                let started = std::time::Instant::now();
                 match shard.archive_cold_jobs(cutoff_ms, batch) {
                     Ok(n) => {
-                        moved = moved.saturating_add(n);
-                        if n < batch {
+                        pass.last_batch = started.elapsed();
+                        pass.moved = pass.moved.saturating_add(n);
+                        full = n >= batch && batch > 0;
+                        if !full {
                             break;
                         }
                     }
                     Err(e) => {
+                        full = false;
+                        pass.failed = true;
                         tracing::warn!(error = %e, "cold-job archival failed (#3979); retried next pass");
                         break;
                     }
                 }
             }
+            if full {
+                pass.backlog = true;
+            }
         }
-        moved
+        pass
     }
 
     /// Fixes every shard's archived-correlation GC floor (#2291) — the durable
@@ -1130,6 +1165,19 @@ impl ReadModel {
         let mut out = Vec::new();
         for shard in &self.shards {
             out.extend(shard.try_process_instances_any()?);
+        }
+        Ok(out)
+    }
+
+    /// Routes [`ReadStore::try_process_instances_any_matching`] (live +
+    /// terminal archive, narrowed by `pushdown`, #4308) over every shard.
+    pub fn try_process_instances_any_matching(
+        &self,
+        pushdown: &RowPushdown,
+    ) -> rusqlite::Result<Vec<ProcessInstanceRow>> {
+        let mut out = Vec::new();
+        for shard in &self.shards {
+            out.extend(shard.try_process_instances_any_matching(pushdown)?);
         }
         Ok(out)
     }
@@ -2352,6 +2400,56 @@ fn globalise(
         .collect()
 }
 
+/// The outcome of one cold-job archiver pass (#3979, #4322).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ColdJobPass {
+    /// Jobs moved to the cold table in this pass.
+    pub moved: usize,
+    /// True when a shard stopped at the per-pass batch cap with more to move.
+    pub backlog: bool,
+    /// True when a shard's archival errored this pass (#4322): the pass did
+    /// not confirm that shard has nothing left, so `backlog == false` alone
+    /// must not be read as "the backlog is exhausted".
+    pub failed: bool,
+    /// How long the last batch's write transaction (lock wait included) took.
+    pub last_batch: std::time::Duration,
+}
+
+/// How long the cold-job archiver yields a shard between two batches (#4322).
+/// Batches ran back to back, so on a large post-upgrade backlog the archiver
+/// re-took the shard's `write_lock` and `conn` mutex (which are not fair)
+/// right after releasing them and reads on that connection waited for most of
+/// a pass. Pausing for `factor` times the batch's duration caps the archiver's
+/// share of the connection at `1 / (1 + factor)`, and the floor hands the
+/// mutex over even when a batch was instant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ColdJobPacing {
+    /// Pause as a multiple of the batch's duration.
+    pub factor: u32,
+    /// Shortest pause.
+    pub min: std::time::Duration,
+    /// Longest pause, so one slow batch cannot stall the drain.
+    pub max: std::time::Duration,
+}
+
+impl ColdJobPacing {
+    /// The archiver's pacing: at most half the connection's time, a 5 ms floor
+    /// and a 2 s ceiling.
+    pub const DEFAULT: Self = Self {
+        factor: 1,
+        min: std::time::Duration::from_millis(5),
+        max: std::time::Duration::from_secs(2),
+    };
+
+    /// The pause after a batch that took `batch`. Total: saturates.
+    #[must_use]
+    pub fn pause_after(self, batch: std::time::Duration) -> std::time::Duration {
+        batch
+            .saturating_mul(self.factor)
+            .clamp(self.min, self.max.max(self.min))
+    }
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -2748,6 +2846,31 @@ mod tests {
         signal_past_first_cancel_check(&b);
         assert!(rx_a.try_recv().is_ok(), "model a's hook was overwritten");
         assert!(rx_b.try_recv().is_ok(), "model b's hook was overwritten");
+    }
+
+    /// #4322: the pause between cold-job batches scales with the batch, is
+    /// floored so the shard's mutex is handed over even after an instant
+    /// batch, is capped, and never overflows.
+    #[test]
+    fn cold_job_pacing_scales_floors_and_caps_the_pause() {
+        use std::time::Duration;
+        let p = ColdJobPacing::DEFAULT;
+        assert_eq!(p.pause_after(Duration::ZERO), p.min);
+        assert_eq!(
+            p.pause_after(Duration::from_millis(300)),
+            Duration::from_millis(300)
+        );
+        assert_eq!(p.pause_after(Duration::from_secs(60)), p.max);
+        assert_eq!(p.pause_after(Duration::MAX), p.max);
+        let odd = ColdJobPacing {
+            factor: u32::MAX,
+            min: Duration::from_secs(3),
+            max: Duration::from_secs(1),
+        };
+        assert_eq!(
+            odd.pause_after(Duration::from_secs(1)),
+            Duration::from_secs(3)
+        );
     }
 
     fn shard() -> Arc<ReadStore> {

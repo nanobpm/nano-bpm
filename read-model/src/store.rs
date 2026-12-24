@@ -8496,20 +8496,63 @@ impl ReadStore {
     /// retention already pruned into the archive — the same existence domain
     /// [`Self::try_process_instance_any`] resolves for a single key.
     pub fn try_process_instances_any(&self) -> rusqlite::Result<Vec<ProcessInstanceRow>> {
-        let mut rows = self.process_instances();
+        self.try_process_instances_any_matching(&RowPushdown::default())
+    }
+
+    /// [`Self::try_process_instances_any`] narrowed by the indexed predicates
+    /// of `pushdown` (#4308), applied to the live store AND the terminal
+    /// archive with the one canonical pushdown SELECT. Superset-safe: the
+    /// caller still applies its full matcher.
+    pub fn try_process_instances_any_matching(
+        &self,
+        pushdown: &RowPushdown,
+    ) -> rusqlite::Result<Vec<ProcessInstanceRow>> {
+        let mut rows = self.process_instances_matching(pushdown);
+        if pushdown.is_empty_result() {
+            return Ok(rows);
+        }
         let Some(archive) = self.archive_path.as_deref().filter(|a| a.exists()) else {
             return Ok(rows);
         };
-        let live: std::collections::HashSet<Key> = rows.iter().map(|r| r.key).collect();
+        let matched: std::collections::HashSet<Key> = rows.iter().map(|r| r.key).collect();
         let conn =
             Connection::open_with_flags(archive, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let mut stmt = conn.prepare(PROCESS_INSTANCES_SQL)?;
-        for row in stmt.query_map([], map_instance)? {
+        let (sql, args) = pushdown.select_sql(PushdownTable::ProcessInstances);
+        let mut stmt = conn.prepare(&sql)?;
+        let mut archived = Vec::new();
+        for row in stmt.query_map(rusqlite::params_from_iter(args), map_instance)? {
             let row = row?;
-            if !live.contains(&row.key) {
-                rows.push(row);
+            if !matched.contains(&row.key) {
+                archived.push(row);
             }
         }
+        if archived.is_empty() {
+            return Ok(rows);
+        }
+        // Live-row precedence holds regardless of the pushdown: a key present in
+        // the live store in ANY state shadows its archived copy, so an archive
+        // row may only surface when the key is absent live (keyed lookups).
+        // The shadowing live keys are fetched in `PUSHDOWN_MAX_IN`-sized
+        // batches (primary-key `IN`), never one query per archived row.
+        let archived_keys: Vec<Key> = archived.iter().map(|r| r.key).collect();
+        let mut shadowed: std::collections::HashSet<Key> = std::collections::HashSet::new();
+        {
+            let live = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            for chunk in archived_keys.chunks(PUSHDOWN_MAX_IN) {
+                let placeholders = vec!["?"; chunk.len()].join(",");
+                let sql =
+                    format!("SELECT key FROM process_instances WHERE key IN ({placeholders})");
+                let mut stmt = live.prepare(&sql)?;
+                let keys = stmt.query_map(
+                    rusqlite::params_from_iter(chunk.iter().map(|k| *k as i64)),
+                    |r| r.get::<_, i64>(0),
+                )?;
+                for key in keys {
+                    shadowed.insert(key? as Key);
+                }
+            }
+        }
+        rows.extend(archived.into_iter().filter(|r| !shadowed.contains(&r.key)));
         Ok(rows)
     }
 
@@ -38610,6 +38653,74 @@ mod history_deletion_tests {
                 .map(|r| r.key)
                 .collect();
             assert_eq!(keys, vec![30]);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #4308: the narrowed live + archive listing applies the pushdown to
+    /// BOTH stores — an archived (pruned) instance is still found by state
+    /// and key, and a live ACTIVE instance is excluded by an ended-state
+    /// pushdown.
+    #[test]
+    fn process_instances_any_matching_narrows_live_and_archive() {
+        let dir = history_del_dir("list-any-matching");
+        let path = dir.join("read-model.sqlite");
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            let events = [
+                created(10, None),
+                created(20, None),
+                created(30, None),
+                Event::ProcessInstanceCompleted { instance_key: 10 },
+                Event::ProcessInstanceCompleted { instance_key: 30 },
+            ];
+            store.export(&events.iter().collect::<Vec<_>>()).unwrap();
+            store.prune_terminal_instances(1, 0).unwrap();
+            assert!(store.process_instance(10).is_none(), "10 not pruned");
+            let keys = |p: &super::RowPushdown| {
+                let mut k: Vec<u64> = store
+                    .try_process_instances_any_matching(p)
+                    .unwrap()
+                    .into_iter()
+                    .map(|r| r.key)
+                    .collect();
+                k.sort_unstable();
+                k
+            };
+            let ended = super::RowPushdown {
+                states: Some(vec![
+                    nanobpmn_engine_core::ProcessInstanceState::Completed,
+                    nanobpmn_engine_core::ProcessInstanceState::Terminated,
+                ]),
+                ..super::RowPushdown::default()
+            };
+            assert_eq!(keys(&ended), vec![10, 30]);
+            let active = super::RowPushdown {
+                states: Some(vec![nanobpmn_engine_core::ProcessInstanceState::Active]),
+                ..super::RowPushdown::default()
+            };
+            assert_eq!(keys(&active), vec![20]);
+            let by_key = super::RowPushdown {
+                keys: Some(vec![10]),
+                ..super::RowPushdown::default()
+            };
+            assert_eq!(keys(&by_key), vec![10]);
+            assert_eq!(keys(&super::RowPushdown::default()), vec![10, 20, 30]);
+            // A stale archived COMPLETED copy of a key that is live ACTIVE must
+            // never surface under an ended-state pushdown (live row wins).
+            {
+                let archive =
+                    rusqlite::Connection::open(store.archive_path.as_deref().unwrap()).unwrap();
+                archive
+                    .execute_batch(
+                        "CREATE TEMP TABLE t AS SELECT * FROM process_instances WHERE key = 10;
+                         UPDATE t SET key = 20;
+                         INSERT INTO process_instances SELECT * FROM t;",
+                    )
+                    .unwrap();
+            }
+            assert_eq!(keys(&ended), vec![10, 30]);
+            assert_eq!(keys(&active), vec![20]);
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
