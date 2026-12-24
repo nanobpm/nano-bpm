@@ -542,7 +542,13 @@ impl ServerImpl {
                 // incidents keyed by instance (#4308): never a scan of every
                 // incident, and never a per-incident point lookup (#3286).
                 let instances = self.active_instances();
-                let keys: Vec<u64> = instances.iter().map(|inst| inst.key).collect();
+                // Only instances flagged `has_incident` can own an ACTIVE
+                // incident: healthy instances cost no incident lookup.
+                let keys: Vec<u64> = instances
+                    .iter()
+                    .filter(|inst| inst.has_incident)
+                    .map(|inst| inst.key)
+                    .collect();
                 let incidents: Vec<((u64, String), u64)> = self
                     .incidents_of_instances(&keys)
                     .into_iter()

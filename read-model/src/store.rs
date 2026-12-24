@@ -8532,13 +8532,27 @@ impl ReadStore {
         // Live-row precedence holds regardless of the pushdown: a key present in
         // the live store in ANY state shadows its archived copy, so an archive
         // row may only surface when the key is absent live (keyed lookups).
-        let live = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let mut exists = live.prepare_cached("SELECT 1 FROM process_instances WHERE key = ?1")?;
-        for row in archived {
-            if !exists.exists(params![row.key as i64])? {
-                rows.push(row);
+        // The shadowing live keys are fetched in `PUSHDOWN_MAX_IN`-sized
+        // batches (primary-key `IN`), never one query per archived row.
+        let archived_keys: Vec<Key> = archived.iter().map(|r| r.key).collect();
+        let mut shadowed: std::collections::HashSet<Key> = std::collections::HashSet::new();
+        {
+            let live = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            for chunk in archived_keys.chunks(PUSHDOWN_MAX_IN) {
+                let placeholders = vec!["?"; chunk.len()].join(",");
+                let sql =
+                    format!("SELECT key FROM process_instances WHERE key IN ({placeholders})");
+                let mut stmt = live.prepare(&sql)?;
+                let keys = stmt.query_map(
+                    rusqlite::params_from_iter(chunk.iter().map(|k| *k as i64)),
+                    |r| r.get::<_, i64>(0),
+                )?;
+                for key in keys {
+                    shadowed.insert(key? as Key);
+                }
             }
         }
+        rows.extend(archived.into_iter().filter(|r| !shadowed.contains(&r.key)));
         Ok(rows)
     }
 
