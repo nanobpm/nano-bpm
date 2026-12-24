@@ -616,3 +616,234 @@ pub const PAIR_COST_RATCHET: &[(&str, usize, &str)] = &[(
     8,
     "https://github.com/nanobpm/nano-bpm/issues/4182",
 )];
+
+/// Bound on `?` parameters per keyed process-id fetch statement.
+const PROCESS_ID_CHUNK: usize = 500;
+
+/// Every deployed version of the process ids in `process_ids` on this shard
+/// (with `is_latest`), read through `idx_process_definitions_id_version` in
+/// bounded chunks. Unknown ids contribute nothing; duplicates are read once.
+pub fn process_definitions_by_process_ids(
+    conn: &rusqlite::Connection,
+    process_ids: &[String],
+) -> Result<Vec<crate::ProcessDefinitionRow>, crate::query::ReadModelError> {
+    let mut ids = process_ids.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+    let mut out = Vec::new();
+    for chunk in ids.chunks(PROCESS_ID_CHUNK) {
+        let marks = vec!["?"; chunk.len()].join(", ");
+        let mut stmt = conn.prepare(&format!(
+            "{} WHERE pd.process_id IN ({marks})",
+            crate::store::PROCESS_DEFINITION_SELECT_SQL
+        ))?;
+        for row in stmt.query_map(
+            rusqlite::params_from_iter(chunk.iter()),
+            crate::store::map_process_definition,
+        )? {
+            out.push(row?);
+        }
+    }
+    Ok(out)
+}
+
+/// At most `cap` deployed definitions on this shard (with `is_latest`), in
+/// key order, read as one bounded `LIMIT` statement over the primary key. The
+/// unrestricted definition search fallback asks for `cap + 1` rows to learn
+/// whether the table fits its window without materialising it (#4325).
+pub fn process_definitions_window(
+    conn: &rusqlite::Connection,
+    cap: usize,
+) -> Result<Vec<crate::ProcessDefinitionRow>, crate::query::ReadModelError> {
+    let limit = i64::try_from(cap).unwrap_or(i64::MAX);
+    let mut stmt = conn.prepare(&format!(
+        "{} ORDER BY pd.key LIMIT ?1",
+        crate::store::PROCESS_DEFINITION_SELECT_SQL
+    ))?;
+    let mut out = Vec::new();
+    for row in stmt.query_map([limit], crate::store::map_process_definition)? {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+/// One process id's deployed versions, summarised: the latest version's key,
+/// version and name, and how many versions are deployed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcessDefinitionGroupRow {
+    pub process_id: String,
+    pub latest_key: u64,
+    pub latest_version: i32,
+    pub latest_name: Option<String>,
+    pub version_count: u64,
+}
+
+/// One summary row per deployed process id on this shard, ordered by
+/// `process_id` (binary collation). The grouping, count and latest-version
+/// lookup run in SQL over `idx_process_definitions_id_version`, so no
+/// definition row is materialised.
+pub fn process_definition_groups(
+    conn: &rusqlite::Connection,
+) -> Result<Vec<ProcessDefinitionGroupRow>, crate::query::ReadModelError> {
+    let mut stmt = conn.prepare(
+        "SELECT g.process_id, pd.key, pd.version, pd.name, g.n \
+         FROM (SELECT process_id, COUNT(*) AS n, MAX(version) AS v \
+               FROM process_definitions GROUP BY process_id) g \
+         JOIN process_definitions pd \
+           ON pd.process_id = g.process_id AND pd.version = g.v \
+         ORDER BY g.process_id",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(ProcessDefinitionGroupRow {
+            process_id: r.get(0)?,
+            latest_key: r.get::<_, i64>(1)? as u64,
+            latest_version: r.get(2)?,
+            latest_name: r.get(3)?,
+            version_count: u64::try_from(r.get::<_, i64>(4)?).unwrap_or(0),
+        })
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+/// Every `(process_id, key)` pair, key columns only (no XML or model), for
+/// counting distinct versions across definition shards whose version sets are
+/// not nested (a deletion on one shard while another lags, #4326 review).
+pub fn process_definition_id_keys(
+    conn: &rusqlite::Connection,
+) -> Result<Vec<(String, u64)>, crate::query::ReadModelError> {
+    let mut stmt = conn.prepare("SELECT process_id, key FROM process_definitions")?;
+    let rows = stmt.query_map([], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod definition_reads_tests {
+    use super::*;
+    use crate::ReadStore;
+
+    /// `p0` v1..v3, `p1` v1..v2, `Ä` v1, named per version.
+    fn seed(c: &rusqlite::Connection) -> Result<(), crate::query::ReadModelError> {
+        let rows: &[(i64, &str, i64)] = &[
+            (10, "p0", 1),
+            (11, "p1", 1),
+            (12, "p0", 2),
+            (13, "Ä", 1),
+            (14, "p1", 2),
+            (15, "p0", 3),
+        ];
+        for (key, id, version) in rows {
+            c.execute(
+                "INSERT INTO process_definitions (key, process_id, version, name) \
+                 VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![key, id, version, format!("{id} v{version}")],
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn window_reads_at_most_cap_rows_in_key_order_with_is_latest() {
+        let store = ReadStore::open(None).unwrap();
+        store
+            .with_read_conn(|c| {
+                seed(c)?;
+                let all = process_definitions_window(c, 100)?;
+                let keys: Vec<u64> = all.iter().map(|r| r.key).collect();
+                assert_eq!(keys, vec![10, 11, 12, 13, 14, 15]);
+                let latest: Vec<u64> = all.iter().filter(|r| r.is_latest).map(|r| r.key).collect();
+                assert_eq!(latest, vec![13, 14, 15]);
+                let capped = process_definitions_window(c, 4)?;
+                assert_eq!(
+                    capped.iter().map(|r| r.key).collect::<Vec<_>>(),
+                    vec![10, 11, 12, 13]
+                );
+                assert!(process_definitions_window(c, 0)?.is_empty());
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn by_process_ids_returns_every_version_of_only_the_requested_ids() {
+        let store = ReadStore::open(None).unwrap();
+        store
+            .with_read_conn(|c| {
+                seed(c)?;
+                let ids = vec!["p0".to_string(), "missing".to_string(), "p0".to_string()];
+                let mut got = process_definitions_by_process_ids(c, &ids)?;
+                got.sort_by_key(|d| d.key);
+                let keys: Vec<(u64, bool)> = got.iter().map(|d| (d.key, d.is_latest)).collect();
+                assert_eq!(keys, [(10, false), (12, false), (15, true)]);
+                assert!(process_definitions_by_process_ids(c, &[])?.is_empty());
+                // PROCESS_ID_CHUNK + 1 distinct ids that sort as `p0`, the
+                // fillers, then `p1`: `p0` lands in the first chunk and `p1`
+                // alone in the second, so both chunks must contribute.
+                let mut many = vec!["p0".to_string()];
+                many.extend((0..PROCESS_ID_CHUNK - 1).map(|i| format!("p0-filler-{i:03}")));
+                many.push("p1".to_string());
+                assert_eq!(many.len(), PROCESS_ID_CHUNK + 1);
+                let mut sorted = many.clone();
+                sorted.sort_unstable();
+                assert_eq!(sorted, many);
+                let mut got = process_definitions_by_process_ids(c, &many)?;
+                got.sort_by_key(|d| d.key);
+                let keys: Vec<u64> = got.iter().map(|d| d.key).collect();
+                assert_eq!(keys, [10, 11, 12, 14, 15]);
+                let plan = crate::query::read::explain(
+                    c,
+                    "SELECT key FROM process_definitions WHERE process_id IN (?)",
+                    &[crate::query::Value::Text("p0".into())],
+                )?;
+                assert!(
+                    !crate::query::testing::plan_scans(&plan, "process_definitions"),
+                    "process-id read must be keyed: {plan:?}"
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn groups_summarise_each_process_id_like_the_full_listing() {
+        let store = ReadStore::open(None).unwrap();
+        store
+            .with_read_conn(|c| {
+                seed(c)?;
+                Ok(())
+            })
+            .unwrap();
+        let all = store.process_definitions();
+        // Reference: the fold the console listing did over every row.
+        let mut want: std::collections::BTreeMap<String, ProcessDefinitionGroupRow> =
+            std::collections::BTreeMap::new();
+        for r in &all {
+            let g = want
+                .entry(r.process_id.clone())
+                .or_insert_with(|| ProcessDefinitionGroupRow {
+                    process_id: r.process_id.clone(),
+                    latest_key: r.key,
+                    latest_version: r.version,
+                    latest_name: r.name.clone(),
+                    version_count: 0,
+                });
+            g.version_count += 1;
+            if r.version > g.latest_version {
+                g.latest_version = r.version;
+                g.latest_key = r.key;
+                g.latest_name = r.name.clone();
+            }
+        }
+        let got = store.with_read_conn(process_definition_groups).unwrap();
+        assert_eq!(got, want.into_values().collect::<Vec<_>>());
+    }
+}

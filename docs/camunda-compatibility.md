@@ -668,13 +668,21 @@ The identity endpoints answer in Camunda's shapes, with these differences:
   principal key on the bare username. Groups, roles and tenants are resolved
   transitively from the engine memberships, the token's groups claim and the
   mapping rules whose claim the token carries.
-- **Spec-only deviation: 409 on identity conflicts.** Camunda returns 409
-  at runtime for every `ALREADY_EXISTS` and `INVALID_STATE` rejection
-  (`GatewayErrorMapper`), but its published spec omits 409 on
-  `createAuthorization`, `updateAuthorization`, `deleteAuthorization`,
-  `updateRole`, `deleteRole`, `updateMappingRule` and the `assign*ToTenant`
-  operations. Nano declares it there (`spec-patches/patches.yaml`) and
-  answers 409, never 500, as Camunda does.
+- **Spec-only deviation: undeclared identity rejection statuses.** Camunda
+  answers every rejection with its `GatewayErrorMapper` status at runtime
+  (`NOT_FOUND` 404, `INVALID_ARGUMENT` 400, `ALREADY_EXISTS` /
+  `INVALID_STATE` 409, `FORBIDDEN` 403), but its published spec omits some
+  of them on identity writes (for example 409 on `createAuthorization`,
+  `updateRole`, the `assign*ToTenant` and `unassign*` operations, 404 on
+  the `create*` operations, 403 on `deleteUser`). Nano declares them
+  (`spec-patches/patches.yaml`) and answers them, never 500, as Camunda
+  does; `identity_rejections_answer_camunda_status` guards every identity
+  write against every kind (#2832), and every identity read against the
+  kinds it can return (#4362). The reads that needed it are the five
+  `search*ForTenant` member searches, which upstream declares with only a
+  200 (Nano adds 400, 401, 403, 404 and 500, as on the group and role
+  member searches), and `getAuthorization`, which lacks the 400 of a
+  malformed key.
 - **Users are not required to exist** (`local_users_enabled` is false, see
   *Identity entities are engine state*): memberships and authorization owners
   may name identity-provider users. A user created through `POST /v2/users`

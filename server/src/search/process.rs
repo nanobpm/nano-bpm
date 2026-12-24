@@ -9,6 +9,7 @@
 //! incident predicates, range operators, multi-field sorts, offsets) falls
 //! back to the in-memory matcher, which stays the reference.
 
+use nanobpmn_engine_core::identity::read_scope::ReadScope;
 use nanobpmn_search::readstore::query::resources::process::{
     PROCESS_DEFINITIONS, PROCESS_INSTANCES,
 };
@@ -520,6 +521,17 @@ impl ServerImpl {
         &self,
         body: &Option<models::ProcessDefinitionSearchQuery>,
     ) -> Result<apis::process_definition::SearchProcessDefinitionsResponse, ()> {
+        self.search_process_definitions_windowed(body, DEFINITION_WINDOW)
+            .await
+    }
+
+    /// [`Self::search_process_definitions_impl`] with the unrestricted
+    /// fallback's definition window as a parameter (tests shrink it).
+    async fn search_process_definitions_windowed(
+        &self,
+        body: &Option<models::ProcessDefinitionSearchQuery>,
+        window: usize,
+    ) -> Result<apis::process_definition::SearchProcessDefinitionsResponse, ()> {
         use apis::process_definition::SearchProcessDefinitionsResponse as Resp;
 
         let filter = body.as_ref().and_then(|q| q.filter.as_ref());
@@ -557,7 +569,36 @@ impl ServerImpl {
                 )),
             });
         }
-        let definitions = self.store.process_definitions();
+        // A restricted caller sees only its granted process ids: read just
+        // those, keyed by process id (#4309). An unrestricted request the
+        // layer cannot express reads a bounded window of definitions (#4325):
+        // never more than the window's rows, and a deployment past it is
+        // asked to narrow the request rather than loading the whole table.
+        let definitions = match &visible {
+            ReadScope::Only(ids) => {
+                let ids: Vec<String> = ids.iter().cloned().collect();
+                match self.store.process_definitions_by_process_ids(&ids) {
+                    Ok(rows) => rows,
+                    Err(e) => {
+                        tracing::error!(error = %e, "searchProcessDefinitions: keyed read failed");
+                        return Err(());
+                    }
+                }
+            }
+            ReadScope::All => match self.store.process_definitions_within(window) {
+                Ok(Some(rows)) => rows,
+                Ok(None) => {
+                    return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                        ProblemKind::InvalidArgument,
+                        definition_window_exceeded(window),
+                    )));
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, "searchProcessDefinitions: windowed read failed");
+                    return Err(());
+                }
+            },
+        };
         let mut matched: Vec<&readstore::ProcessDefinitionRow> = definitions
             .iter()
             .filter(|d| visible.admits(&d.process_id))
@@ -666,6 +707,23 @@ impl ServerImpl {
             response, items,
         )))
     }
+}
+
+/// Most definitions the in-memory definition search reads for a request the
+/// query layer cannot express (#4325): the shared capped-total window.
+const DEFINITION_WINDOW: usize = crate::search::remaining::layer::TOTAL_CAP;
+
+/// The rejection detail when the deployed definitions exceed
+/// the fallback window for a request the query layer cannot serve.
+fn definition_window_exceeded(window: usize) -> String {
+    format!(
+        "more than {window} process definitions are deployed; this search \
+         (offset paging, isLatestVersion, or a filter or sort the query layer does not \
+         support) cannot be served over them. Send the request to a node that owns \
+         partitions, using cursor paging and only the filters and sorts the query \
+         layer supports (processDefinitionId, processDefinitionKey, version or state); \
+         a shard-less observer always serves this search from the bounded window"
+    )
 }
 
 /// The reference definition sort projection (every spec sort field).

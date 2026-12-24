@@ -531,9 +531,13 @@ impl apis::instances::Instances for ServerImpl {
         _cookies: &CookieJar,
         query_params: &models::ListProcessDefinitionsQueryParams,
     ) -> Result<apis::instances::ListProcessDefinitionsResponse, ()> {
-        let rows = self.store.process_definitions();
+        // One summary per process id, aggregated in SQL (#4309): the
+        // version rows are never materialised.
+        let groups = self.store.process_definition_groups().map_err(|e| {
+            tracing::error!(error = %e, "console: reading process definition groups failed");
+        })?;
         let dto = nano_server_console::process_definition_groups(
-            &rows,
+            &groups,
             query_params.page.map(i64::from).unwrap_or(0),
             query_params.page_size.map(i64::from).unwrap_or(50),
             query_params.search.as_deref(),
@@ -552,7 +556,15 @@ impl apis::instances::Instances for ServerImpl {
         _cookies: &CookieJar,
         query_params: &models::ListProcessDefinitionVersionsQueryParams,
     ) -> Result<apis::instances::ListProcessDefinitionVersionsResponse, ()> {
-        let rows = self.store.process_definitions();
+        // Only the requested id's versions, read keyed by process id (#4309).
+        let rows = self
+            .store
+            .process_definitions_by_process_ids(std::slice::from_ref(
+                &query_params.process_definition_id,
+            ))
+            .map_err(|e| {
+                tracing::error!(error = %e, "console: reading process definition versions failed");
+            })?;
         let dto = nano_server_console::process_definition_versions(
             &rows,
             &query_params.process_definition_id,

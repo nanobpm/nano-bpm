@@ -3642,41 +3642,28 @@ pub(crate) fn page_window(page: i64, page_size: i64) -> (i64, i64, usize, usize)
     (page, page_size, offset, limit)
 }
 
-/// Groups deployed definitions by BPMN process id (ordered by id), filters by a
-/// case-insensitive substring of the id or latest name, and returns one page.
-/// `total` counts process ids. Pure, for unit tests.
+/// One page of process groups from the per-id summaries the read model
+/// aggregates in SQL (ordered by id), filtered by a case-insensitive substring
+/// of the id or latest name. `total` counts process ids. Pure, for unit tests.
 pub fn process_definition_groups(
-    rows: &[nano_server_storage::readstore::ProcessDefinitionRow],
+    groups: &[nano_server_storage::readstore::query::resources::process::ProcessDefinitionGroupRow],
     page: i64,
     page_size: i64,
     search: Option<&str>,
 ) -> ProcessDefinitionGroupPage {
     let (page, page_size, offset, limit) = page_window(page, page_size);
-    let mut groups: std::collections::BTreeMap<&str, ProcessDefinitionGroupDto> =
-        std::collections::BTreeMap::new();
-    for r in rows {
-        let g = groups
-            .entry(r.process_id.as_str())
-            .or_insert_with(|| ProcessDefinitionGroupDto {
-                process_definition_id: r.process_id.clone(),
-                name: r.name.clone(),
-                latest_version: r.version,
-                latest_key: r.key.to_string(),
-                version_count: 0,
-            });
-        g.version_count = g.version_count.saturating_add(1);
-        if r.version > g.latest_version {
-            g.latest_version = r.version;
-            g.latest_key = r.key.to_string();
-            g.name = r.name.clone();
-        }
-    }
+    let groups = groups.iter().map(|g| ProcessDefinitionGroupDto {
+        process_definition_id: g.process_id.clone(),
+        name: g.latest_name.clone(),
+        latest_version: g.latest_version,
+        latest_key: g.latest_key.to_string(),
+        version_count: i32::try_from(g.version_count).unwrap_or(i32::MAX),
+    });
     let needle = search
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_lowercase);
     let matched: Vec<ProcessDefinitionGroupDto> = groups
-        .into_values()
         .filter(|g| match &needle {
             None => true,
             Some(n) => {
@@ -3731,6 +3718,7 @@ pub fn process_definition_versions(
 #[cfg(test)]
 mod process_definition_list_tests {
     use nano_server_storage::readstore::ProcessDefinitionRow;
+    use nano_server_storage::readstore::query::resources::process::ProcessDefinitionGroupRow;
 
     use super::*;
 
@@ -3743,6 +3731,32 @@ mod process_definition_list_tests {
             is_latest: false,
             suspended: false,
         }
+    }
+
+    /// The per-id summaries the read model aggregates in SQL, folded here
+    /// from version rows (latest version's key and name, version count).
+    fn summarise(rows: &[ProcessDefinitionRow]) -> Vec<ProcessDefinitionGroupRow> {
+        let mut groups: std::collections::BTreeMap<&str, ProcessDefinitionGroupRow> =
+            std::collections::BTreeMap::new();
+        for r in rows {
+            let g =
+                groups
+                    .entry(r.process_id.as_str())
+                    .or_insert_with(|| ProcessDefinitionGroupRow {
+                        process_id: r.process_id.clone(),
+                        latest_key: r.key,
+                        latest_version: r.version,
+                        latest_name: r.name.clone(),
+                        version_count: 0,
+                    });
+            g.version_count += 1;
+            if r.version > g.latest_version {
+                g.latest_version = r.version;
+                g.latest_key = r.key;
+                g.latest_name = r.name.clone();
+            }
+        }
+        groups.into_values().collect()
     }
 
     /// 7 processes, `p0`..`p6`, where `pN` has N+1 versions.
@@ -3765,7 +3779,7 @@ mod process_definition_list_tests {
 
     #[test]
     fn groups_by_process_id_with_latest_version_and_count() {
-        let page = process_definition_groups(&corpus(), 0, 50, None);
+        let page = process_definition_groups(&summarise(&corpus()), 0, 50, None);
         assert_eq!(page.total, 7);
         let p3 = &page.items[3];
         assert_eq!(p3.process_definition_id, "p3");
@@ -3776,7 +3790,7 @@ mod process_definition_list_tests {
 
     #[test]
     fn pages_over_more_than_one_page_of_processes() {
-        let rows = corpus();
+        let rows = summarise(&corpus());
         let ids = |p: &ProcessDefinitionGroupPage| -> Vec<String> {
             p.items
                 .iter()
@@ -3804,6 +3818,7 @@ mod process_definition_list_tests {
             def(2, "order-flow", 2, Some("Checkout")),
             def(3, "invoice", 1, None),
         ];
+        let rows = summarise(&rows);
         let ids = |q: &str| -> Vec<String> {
             process_definition_groups(&rows, 0, 50, Some(q))
                 .items

@@ -1246,6 +1246,13 @@ impl RaftPartition {
         self.sm_volatile_snap
     }
 
+    /// Whether this member's log (and snapshot) are crash-durable, i.e. it
+    /// was built over a log directory. A fresh receiver is volatile: a
+    /// shutdown loses its log, so a recovery has nothing of it to resume.
+    pub fn has_durable_log(&self) -> bool {
+        !self.sm_volatile_snap
+    }
+
     /// This partition's live (non-purged) Raft log byte footprint. `0` for a
     /// volatile (in-memory-log) partition. Read by the compaction governor.
     pub fn log_bytes(&self) -> i64 {
