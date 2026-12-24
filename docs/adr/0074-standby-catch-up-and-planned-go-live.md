@@ -146,7 +146,7 @@ catch-up by the event tail. "Not moved" means documented as staying behind.
 | Item | Where | Decision | Reason |
 |---|---|---|---|
 | Engine snapshot (`snapshot.*.bin`, `msnapshot.bin`) | data dir (`seglog.rs:56`, `:2280`) | Copied | The base of engine state. |
-| Sealed segments after the snapshot, and the active segment up to the base position | data dir | Copied | The tail between the snapshot and the base position. |
+| Sealed segments from the lowest copied read-model shard cursor `R_min` (or the snapshot, if lower) through the base position | data dir | Copied | The tail between the snapshot and `B`, plus the events from each shard's cursor to `B`, which the standby projects into that shard without reapplying them to the engine (section 3). |
 | Events after the base position | source journal | Replicated | The tail stream. |
 | Cold archive `journal.cold.*.jsonl.z` | data dir (`seglog.rs:2425-2431`) | Copied | `migrate_by_replay` needs it to rebuild on a format break. Without it, the standby's first breaking upgrade fails closed. |
 | Journal sidecars: `journal.head`, `journal.pphead`, `.ppmeta`, `journal.incarnation`, rebase and backfill floors, reseed markers (`seglog.rs:54-62`, `:1084`, `:1129`, `:1198`, `:4366`, `:4577`) | data dir | **Not copied, regenerated** | They describe the source's own files. The standby writes its own when it lays down the copy. **(open)** Whether the rebase floor must carry over. Issue I2 decides, with a test that recovery accepts the copy. |
@@ -161,8 +161,8 @@ catch-up by the event tail. "Not moved" means documented as staying behind.
 | Stored secrets | environment only (`server/src/secrets.rs:80-104`) | Not moved | Nothing on disk. The operator must configure the same environment on the standby. Attach reports whether secret resolution is enabled on each side. |
 | Console settings `console-settings.json` | data dir (`nano-server-console/src/terminal_settings.rs:27`, `:180`) | Copied | Small, operator-facing. |
 | Console workspace and projects (`NANOBPMN_WORKSPACE_DIR`, default `./nanobpm-workspace`) | outside the data dir (`nano-server-console/src/workspace.rs:1-26`; `projects.rs:755`, `extensions.rs:708`, `app_log.rs:60`) | Not moved | It is a separate directory by design, and is source code under the operator's own version control. Documented. |
-| Document store (`NANOBPM_DOCUMENT_STORE_PATH`) | outside the data dir (`server/src/documents.rs:95-123`) | **Copied** when configured | Running instances refer to documents by id. Without them, completed jobs lose their attachments. It is copied at the base position and then tailed by listing new ids. **(open)** Whether document writes are ordered with the journal at all. |
-| History archive (`NANOBPMN_HISTORY_ARCHIVE_DIR`) | outside the data dir (`main.rs:9189`; `history_archive.rs:101`) | Not moved | It is an export written by `nano-exporter` and already durable elsewhere. The standby continues from its manifest. **(open)** Whether two writers on one archive directory are safe. Go-live must stop the source's writer first. |
+| Document store (`NANOBPM_DOCUMENT_STORE_PATH`) | outside the data dir (`server/src/documents.rs:95-123`) | **Copied** when configured | Running instances refer to documents by id. Without them, completed jobs lose their attachments. It is copied at the base position. Catch-up must carry **additions, deletions (`documents.rs:403-432`) and same-id replacements (delete then `create`, `documents.rs:295-335`)**, not only new ids, so a deleted document cannot reappear and a reused id cannot keep stale content after takeover. A final reconciliation pass (id plus content hash, both sides) runs in S1 before `F` is recorded. **(open)** Whether document writes are ordered with the journal at all; the mechanism (change log or full diff) is issue I3. |
+| History archive target | `NANOBPMN_HISTORY_ARCHIVE_DIR` is a local or mounted directory the server writes itself (`ArchiveTarget::Dir`, `main.rs:6894-6898`, `:9094-9102`); the endpoint and S3 targets are remote | Dir: **Copied, then replicated**, unless the operator mounts the same storage on the standby. Endpoint/S3: not moved | A source-local directory is lost with the old host. Attach requires either copying it (base copy plus new archive segments during catch-up) or an operator assertion that the destination mounts the same archive; it refuses otherwise. **(open)** Whether two writers on one shared archive are safe; go-live must stop the source's writer in S1 first. |
 | Raft dirs `raft/p<N>/`, promotion files | data dir (`main.rs:45510`; `server/src/promoted_lineage.rs:32-34`) | Not moved | A single-node source has none. Step 6 creates them fresh on the new leader. |
 | Cluster CA and TLS files | CLI `--out` directory (`nano-server-net/src/cluster_ca.rs:647-649`) | Not moved | The operator provisions them. The standby needs the cluster secret to attach anyway. |
 | Trace store (`NANOBPMN_TRACE_FILE`) | outside the data dir (`nano-trace-store/src/sink.rs:98`) | Not moved | Diagnostics only. |
@@ -182,7 +182,7 @@ that this table does not classify, so a new file cannot silently stay behind.
   multi-node node. The source needs no Raft and no restart.
 - **Base copy.** The source pins one journal position `B`: it takes a snapshot covering `B`, holds
   compaction at or below `B`, and streams the files marked Copied, each with a checksum. The read
-  model and the SQLite stores are copied with SQLite's online backup, at an `exported_position` ≤ `B`.
+  model and the SQLite stores are copied with SQLite's online backup, at an `exported_position` `R` ≤ `B` per shard. The source pins and sends the journal events from each shard's `R` through `B`; the standby projects them into that shard only (they are already in the engine snapshot at `B`), so no history gap opens between `R` and `B`. Alternatively the source may align every shard at `B` before the copy; either way, the copy is rejected if any shard's cursor is below the lowest pinned event.
   The copy is resumable per file and rate-limited (bytes per second, set by the operator).
 - **Offline migration.** The standby lays down the copy and runs its own normal `recover` once. On a
   newer release this is where `migrate_by_replay` and any read-model migration run, **while the
@@ -239,12 +239,25 @@ What each side does after a crash, by the state it finds in its own file:
   not fenced, aborts the go-live after a timeout (default 30 s) and resumes writes.
 - **Standby crashes between S3 and S4** (the source is fenced, the standby has not written
   `leading`): on restart it finds the source's fence through the internal listener, or, if the source
-  is down, from its own record of `applied(F)`. It may lead only when its own applied position is
+  is down, from its own durably recorded fence proof (below). If it recorded `applied(F)` but no proof,
+  it stays non-serving. It may lead only when its own applied position is
   ≥ `F`, which it is, because S2 fsynced it. It then writes `leading` and leads.
 - **Fence acknowledgement lost** (the source wrote the fence but the reply did not arrive): the
   standby keeps asking the source. A fenced source answers `fenced(F, this standby)`. If the source
   is unreachable, the standby does **not** lead on its own: the operator runs
   `go-live --source-unreachable`, which is the same command and path as observer promotion (section 7).
+  Failed reachability does not stop a standalone source from serving or restarting, so this command
+  also requires **independent fencing**: the operator confirms the source host is stopped and its data
+  directory is fenced (power off, volume detached, or `handover.json` written `fenced` by hand), and
+  moves the client address. The command refuses without that confirmation. **(open)** Whether a
+  machine-checkable fence (e.g. a storage lease) is available; issue I4 decides.
+- **Automatic leadership requires proof of the source's durable fence.** `applied(F)` proves only S2
+  on the standby, not S3 on the source. The standby therefore leads automatically only after it holds
+  the source's `fenced(F, standby id)` reply (which the source sends after its fsync), and records that
+  proof in its own `handover.json` before `leading(F)`. Without the proof it stays non-serving in
+  `Applied` and keeps asking; the only other way out is the independently fenced
+  `--source-unreachable` path above. The case "standby crashes between S3 and S4" above uses this
+  recorded proof, not `applied(F)`, when the source is down.
 
 So exactly one node can lead at any time: before the fence, only the source; after the fence, only a
 standby that has applied through `F`. Killing either process at any point never yields two leaders,
@@ -307,7 +320,12 @@ behind the shared kernel, so there is one implementation and two triggers, not t
 
 - **Before the fence:** abort, and the source resumes. No data moves.
 - **After the fence, before any write on the standby:** the operator can run go-live in reverse, with
-  the old source as a standby. It must first catch up, which is cheap because nothing changed.
+  the old source as a standby, **only for a compatible reverse release pair** (the old source's
+  release may attach to the new node under section 1). For an upgrade it may not: the old release
+  would be a standby of a newer one, which section 1 refuses even if no write happened. In that case
+  the rollback is a separate no-write protocol: fence the new node durably (its `handover.json` says
+  `fenced`), verify its journal end is still `F`, then clear the old source's fence with the explicit
+  command and restart it as leader. **(open)** This protocol is not designed in detail; issue I4 owns it.
 - **After the standby has accepted writes:** going back means a new handover in the other direction.
   The old source becomes a standby of the new leader and must apply the new events. If the new leader
   runs a newer release than the old source, this is a downgrade and is refused (section 1). Then the
