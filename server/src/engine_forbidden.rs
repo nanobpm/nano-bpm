@@ -130,6 +130,50 @@ pub(crate) fn problem_status(variant_status: u16, problem_status: u16, title: &s
     }
 }
 
+/// The catch-all problem for an engine error an adapter has no dedicated
+/// variant for: the engine's own `FORBIDDEN` problem for an authorization
+/// rejection (lifted to `403` by `layer`, #3440), else a
+/// `500` titled `title`.
+pub(crate) fn engine_problem(e: &EngineError, title: &str) -> crate::models::ProblemDetail {
+    or_forbidden(engine_status(e).unwrap_or(500), e.to_string(), |d| {
+        crate::problem(title, 500, d)
+    })
+}
+
+/// A forwarded user-task problem as `(status, detail)` for the gateway: a
+/// typed variant carrying the engine's denial is reported as `403`, whatever
+/// variant held it (#3440).
+pub(crate) fn forwarded_problem(
+    variant_status: u16,
+    p: crate::models::ProblemDetail,
+) -> (u16, Option<String>) {
+    (
+        problem_status(variant_status, p.status, &p.title),
+        Some(p.detail),
+    )
+}
+
+/// The problem for a refused publish / correlate (`status`, `detail`): the
+/// engine's `FORBIDDEN` problem for an authorization denial (answered `403`
+/// by `layer`, #3440), else `INVALID_ARGUMENT`.
+pub(crate) fn correlate_rejection(status: u16, detail: String) -> crate::models::ProblemDetail {
+    or_forbidden(status, detail, |d| {
+        crate::rejection(ProblemKind::InvalidArgument, d)
+    })
+}
+
+/// A `500 Internal error` problem, or the engine's `FORBIDDEN` problem for an
+/// authorization denial (#3440).
+pub(crate) fn internal_or_forbidden(status: u16, detail: String) -> crate::models::ProblemDetail {
+    or_forbidden(status, detail, |d| crate::problem("Internal error", 500, d))
+}
+
+/// A `500 Peer error` problem for a forwarded peer reply, or the engine's
+/// `FORBIDDEN` problem when the peer denied it (#3440).
+pub(crate) fn peer_or_forbidden(status: u16, detail: String) -> crate::models::ProblemDetail {
+    or_forbidden(status, detail, |d| crate::problem("Peer error", 500, d))
+}
+
 /// Axum middleware answering the engine's `FORBIDDEN` problem with `403`,
 /// whatever error status the adapter's typed variant carried.
 pub(crate) async fn guard(req: Request, next: Next) -> Response {

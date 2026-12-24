@@ -64,6 +64,7 @@ mod definition_catalogue;
 mod deploy_leader_probe;
 mod documents;
 mod engine_forbidden;
+use engine_forbidden::{correlate_rejection, engine_problem, forwarded_problem};
 mod error_parity;
 mod falcon;
 #[cfg(test)]
@@ -7360,28 +7361,6 @@ async fn settle_job_proposal(
 
 #[cfg(test)]
 mod await_job_command_durable_tests;
-
-/// The catch-all problem for an engine error an adapter has no dedicated
-/// variant for: the engine's own `FORBIDDEN` problem for an authorization
-/// rejection (lifted to `403` by `engine_forbidden::layer`, #3440), else a
-/// `500` titled `title`.
-fn engine_problem(e: &EngineError, title: &str) -> models::ProblemDetail {
-    engine_forbidden::or_forbidden(
-        engine_forbidden::engine_status(e).unwrap_or(500),
-        e.to_string(),
-        |d| problem(title, 500, d),
-    )
-}
-
-/// A forwarded user-task problem as `(status, detail)` for the gateway: a
-/// typed variant carrying the engine's denial is reported as `403`, whatever
-/// variant held it (#3440).
-fn forwarded_problem(variant_status: u16, p: models::ProblemDetail) -> (u16, Option<String>) {
-    (
-        engine_forbidden::problem_status(variant_status, p.status, &p.title),
-        Some(p.detail),
-    )
-}
 
 /// The 400 body for a page cursor the search did not issue.
 pub(crate) fn invalid_cursor_problem(e: &query::InvalidCursor) -> models::ProblemDetail {
@@ -15998,9 +15977,7 @@ impl ServerImpl {
             ))),
             Err((status, detail)) => Ok(
                 Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                    engine_forbidden::or_forbidden(status, detail, |d| {
-                        problem("Internal error", 500, d)
-                    }),
+                    engine_forbidden::internal_or_forbidden(status, detail),
                 ),
             ),
         }
@@ -16143,9 +16120,7 @@ impl ServerImpl {
                 )
             }
             Ok(r) => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                engine_forbidden::or_forbidden(r.status, peer_detail(&r), |d| {
-                    problem("Peer error", 500, d)
-                }),
+                engine_forbidden::peer_or_forbidden(r.status, peer_detail(&r)),
             ),
             Err(e) => peer_transport_failure(
                 node,
@@ -16217,9 +16192,7 @@ impl ServerImpl {
                 )
             }
             Ok(r) => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                engine_forbidden::or_forbidden(r.status, peer_detail(&r), |d| {
-                    problem("Peer error", 500, d)
-                }),
+                engine_forbidden::peer_or_forbidden(r.status, peer_detail(&r)),
             ),
             Err(e) => peer_transport_failure(
                 node,
@@ -16295,9 +16268,7 @@ impl ServerImpl {
                 )
             }
             Ok(r) => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                engine_forbidden::or_forbidden(r.status, peer_detail(&r), |d| {
-                    problem("Peer error", 500, d)
-                }),
+                engine_forbidden::peer_or_forbidden(r.status, peer_detail(&r)),
             ),
             Err(e) => peer_transport_failure(
                 node,
@@ -17751,9 +17722,7 @@ impl ServerImpl {
             ))),
             Err((status, detail)) => Ok(
                 Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                    engine_forbidden::or_forbidden(status, detail, |d| {
-                        problem("Internal error", 500, d)
-                    }),
+                    engine_forbidden::internal_or_forbidden(status, detail),
                 ),
             ),
         }
@@ -19468,9 +19437,7 @@ impl ServerImpl {
             ))),
             Err((status, detail)) => Ok(
                 Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                    engine_forbidden::or_forbidden(status, detail, |d| {
-                        problem("Internal error", 500, d)
-                    }),
+                    engine_forbidden::internal_or_forbidden(status, detail),
                 ),
             ),
         }
@@ -19581,9 +19548,7 @@ impl ServerImpl {
             ))),
             Err((status, detail)) => Ok(
                 Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                    engine_forbidden::or_forbidden(status, detail, |d| {
-                        problem("Internal error", 500, d)
-                    }),
+                    engine_forbidden::internal_or_forbidden(status, detail),
                 ),
             ),
         }
@@ -19915,9 +19880,7 @@ impl ServerImpl {
             ))),
             Err((status, detail)) => Ok(
                 Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                    engine_forbidden::or_forbidden(status, detail, |d| {
-                        problem("Internal error", 500, d)
-                    }),
+                    engine_forbidden::internal_or_forbidden(status, detail),
                 ),
             ),
         }
@@ -20073,9 +20036,7 @@ impl ServerImpl {
             ))),
             Err((status, detail)) => Ok(
                 Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                    engine_forbidden::or_forbidden(status, detail, |d| {
-                        problem("Internal error", 500, d)
-                    }),
+                    engine_forbidden::internal_or_forbidden(status, detail),
                 ),
             ),
         }
@@ -24139,9 +24100,7 @@ impl ServerImpl {
                 detail,
             )),
             other => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                engine_forbidden::or_forbidden(other, detail, |d| {
-                    problem("Internal error", 500, d)
-                }),
+                engine_forbidden::internal_or_forbidden(other, detail),
             ),
         };
         let (event, forwarded_meta) = match self
@@ -38661,15 +38620,6 @@ pub(crate) fn publish_rejection_status(e: &EngineError) -> u16 {
             .or_else(|| engine_forbidden::engine_status(e))
             .unwrap_or(400),
     }
-}
-
-/// The problem for a refused publish / correlate (`status`, `detail`): the
-/// engine's `FORBIDDEN` problem for an authorization denial (answered `403`
-/// by `engine_forbidden::layer`, #3440), else `INVALID_ARGUMENT`.
-fn correlate_rejection(status: u16, detail: String) -> models::ProblemDetail {
-    engine_forbidden::or_forbidden(status, detail, |d| {
-        rejection(ProblemKind::InvalidArgument, d)
-    })
 }
 
 /// HTTP status for a job-completion business-id rejection (Camunda 8.10
