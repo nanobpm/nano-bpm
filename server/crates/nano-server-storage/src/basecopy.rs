@@ -20,10 +20,16 @@
 //!    pinned, a WAL cannot be checkpointed past the pin; the copy aborts if a
 //!    WAL grows past a byte budget.
 //! 3. The journal is copied through exactly `B`, from its first retained
-//!    event (the cold archive and every hot segment, so a snapshot-format
-//!    migration can replay the copy): whole sealed segments that end at or
-//!    below `B` byte for byte, and the segment holding `B` streamed record by
-//!    record into the copy's active segment.
+//!    event (every retained cold generation and every hot segment). The
+//!    retained journal must be contiguous from that event through `B` and
+//!    the snapshot must cover every event before it; a gap refuses the copy.
+//!    The first retained event is recorded in the manifest. Older cold
+//!    generations may have been pruned, so it need not be event 0: like its
+//!    source node, the copy then cannot be migrated by replay from event 0,
+//!    and starts only on a binary that reads its snapshot format. Whole
+//!    sealed segments that end at or below `B` are copied byte for byte, and
+//!    the segment holding `B` is streamed record by record into the copy's
+//!    active segment.
 //! 4. The in-progress marker is written first and removed last; the manifest
 //!    (SHA-256 and size per file) is written next to last with an atomic
 //!    rename. [`verify_base_copy`] and [`startup_check`] refuse a directory
@@ -38,6 +44,12 @@
 //! The data-directory inventory ([`classify`]) names what happens to every
 //! file the node writes. A file it does not know fails the copy, so a new
 //! durable file cannot silently stay behind on the source.
+//!
+//! Supported surface (ruling R9133): the copy reads what the default or an
+//! explicitly configured layout holds, as regular files and directories.
+//! Everything else (a symlink, a socket, a device, a pipe, an unreadable or
+//! missing configured path, a name the inventory does not know) refuses the
+//! copy while it is pinned, before anything is written.
 //!
 //! Scope: the single-partition segmented layout. The multi-partition layout
 //! (`msnapshot.bin`, `*.ppmeta`) is refused; see ADR 0074 step I2.
@@ -229,6 +241,12 @@ pub struct Manifest {
     pub base_position: u64,
     /// Events covered by the copied engine snapshot (`C <= B`), 0 without one.
     pub snapshot_covered: u64,
+    /// The first event the copied journal holds (#4329): the cold generations
+    /// and hot segments are contiguous from it through `B`, and the snapshot
+    /// covers every event before it (`first_retained_event <= C`). 0 only
+    /// when nothing was ever pruned.
+    #[serde(default)]
+    pub first_retained_event: u64,
     /// The read-model shard's cursor `R` in the copy (`== B`).
     pub read_model_position: u64,
     /// The id of the source's history archive, copied to
@@ -279,6 +297,21 @@ pub enum CopyStage {
     /// The destination holds the in-progress marker and the read model, and
     /// the rest is still being copied.
     Copying,
+}
+
+/// A persisted step of the copy or of the adoption: the point right after one
+/// durable change on disk. In tests, [`tests::crash_at`] makes the n-th step
+/// fail as a crash would (the step's change stays on disk, nothing after it
+/// runs), so one table-driven test stops at every step and restarts. In
+/// production it does nothing.
+#[cfg(not(test))]
+fn persisted(_step: &'static str) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(test)]
+fn persisted(step: &'static str) -> io::Result<()> {
+    tests::persisted_step(step)
 }
 
 fn invalid(msg: impl Into<String>) -> io::Error {
@@ -413,12 +446,7 @@ struct PinnedDb {
 impl PinnedDb {
     fn open(src: &Path) -> io::Result<Self> {
         let to_io = |e: rusqlite::Error| io::Error::other(format!("{}: {e}", src.display()));
-        if !src.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("base copy: SQLite store {} is missing", src.display()),
-            ));
-        }
+        require_regular(src)?;
         let conn = Connection::open_with_flags(
             src,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -487,10 +515,96 @@ struct PinnedFile {
 
 impl PinnedFile {
     fn open(path: &Path, name: String) -> io::Result<Self> {
+        require_regular(path)?;
         let file = File::open(path)?;
         let len = file.metadata()?.len();
         Ok(Self { name, file, len })
     }
+}
+
+/// The one surface rule (#4329, ruling R9133): the copy reads only regular
+/// files and directories. A missing path, a symlink, a socket, a device or a
+/// pipe refuses the copy, before anything is written.
+fn require_regular(path: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("base copy refused: {} cannot be read: {e}", path.display()),
+        )
+    })?;
+    if meta.file_type().is_file() {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "base copy refused: {} is not a regular file",
+            path.display()
+        ),
+    ))
+}
+
+/// Like [`require_regular`], for a configured directory.
+fn require_dir(path: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("base copy refused: {} cannot be read: {e}", path.display()),
+        )
+    })?;
+    if meta.file_type().is_dir() {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("base copy refused: {} is not a directory", path.display()),
+    ))
+}
+
+/// The first event the journal retains, checked against the copy's needs
+/// (#4329, ruling R9133): the cold generations and the hot segments must be
+/// contiguous from their first event through `base`, and the snapshot must
+/// cover every event before that first one. A gap refuses the copy. Older
+/// cold generations may have been pruned, so the first retained event need
+/// not be 0.
+fn first_retained_event(
+    cold: &[(u64, u64)],
+    hot: &[(u64, u64)],
+    active_start: u64,
+    covered: u64,
+    base: u64,
+) -> io::Result<u64> {
+    let hot_first = hot.first().map_or(active_start, |s| s.0);
+    let mut ranges: Vec<(u64, u64)> = cold.to_vec();
+    ranges.sort_unstable();
+    ranges.extend_from_slice(hot);
+    ranges.push((active_start, u64::MAX));
+    let first = ranges.first().map_or(hot_first, |r| r.0);
+    let mut cursor = first;
+    for &(start, end) in &ranges {
+        if cursor >= base {
+            break;
+        }
+        if start > cursor {
+            return Err(invalid(format!(
+                "base copy refused: the retained journal has a gap [{cursor}, {start})"
+            )));
+        }
+        cursor = cursor.max(end);
+    }
+    if cursor < base {
+        return Err(invalid(format!(
+            "base copy refused: the retained journal ends at {cursor}, before the base position \
+             {base}"
+        )));
+    }
+    if first > covered {
+        return Err(invalid(format!(
+            "base copy refused: events [{covered}, {first}) are neither in the snapshot nor in the \
+             retained journal"
+        )));
+    }
+    Ok(first)
 }
 
 /// A sealed segment the copy needs.
@@ -504,6 +618,7 @@ struct PinnedSeg {
 struct Pinned {
     base: u64,
     covered: u64,
+    first_retained: u64,
     read_model: PinnedDb,
     sqlite: Vec<(String, PinnedDb)>,
     snapshot: Option<PinnedFile>,
@@ -560,7 +675,11 @@ fn pin(shared: &SegShared, sources: &BaseCopySources) -> io::Result<Pinned> {
                      or the layout is multi-partition)"
                 )));
             }
-            Some(Disposition::Copied) => small.push((name.clone(), fs::read(src.join(name))?)),
+            Some(Disposition::Copied) => {
+                require_regular(&src.join(name))?;
+                small.push((name.clone(), fs::read(src.join(name))?));
+            }
+            Some(Disposition::Journal | Disposition::Sqlite) => require_regular(&src.join(name))?,
             Some(_) => {}
         }
     }
@@ -601,12 +720,15 @@ fn pin(shared: &SegShared, sources: &BaseCopySources) -> io::Result<Pinned> {
         None => None,
     };
 
-    // 4. The whole journal a replay needs: the cold archive and every hot
-    // segment below B, not only those past the snapshot, so a snapshot-format
-    // migration on the copy can replay from event 0.
+    // 4. The whole retained journal: every retained cold generation and every
+    // hot segment below B, checked contiguous through B (see the module doc).
     let mut cold = Vec::new();
-    for name in names.iter().filter(|n| seglog::is_cold_file(n).is_some()) {
-        cold.push(PinnedFile::open(&src.join(name), name.clone())?);
+    let mut cold_ranges = Vec::new();
+    for name in &names {
+        if let Some(range) = seglog::is_cold_file(name) {
+            cold_ranges.push(range);
+            cold.push(PinnedFile::open(&src.join(name), name.clone())?);
+        }
     }
     let listed = shared
         .sealed
@@ -625,18 +747,22 @@ fn pin(shared: &SegShared, sources: &BaseCopySources) -> io::Result<Pinned> {
     // file belong together.
     let active_start = shared.active_start.load(Ordering::Acquire);
     let active = PinnedFile::open(&shared.active_path, ACTIVE_NAME.to_string())?;
+    let hot: Vec<(u64, u64)> = sealed.iter().map(|s| (s.start, s.end)).collect();
+    let first_retained = first_retained_event(&cold_ranges, &hot, active_start, covered, base)?;
 
     // 5. External directories, as they stand now: the pruner appends to the
     // history archive only between barriers, so each file's length now is a
     // committed prefix (segments and the manifest lines naming them).
     let mut external = Vec::new();
     for (label, dir) in &sources.external {
+        require_dir(dir)?;
         pin_tree(dir, &format!("external/{label}"), &mut external)?;
     }
 
     Ok(Pinned {
         base,
         covered,
+        first_retained,
         read_model,
         sqlite,
         snapshot,
@@ -696,6 +822,7 @@ fn write(
     let Pinned {
         base,
         covered,
+        first_retained,
         read_model,
         sqlite,
         snapshot,
@@ -711,6 +838,7 @@ fn write(
         b => b,
     };
     claim_dest(dest)?;
+    persisted("in-progress marker")?;
 
     let mut files = Vec::new();
     // The read model first; every store stays pinned until its own backup is
@@ -767,13 +895,16 @@ fn write(
         version: MANIFEST_VERSION,
         base_position: base,
         snapshot_covered: covered,
+        first_retained_event: first_retained,
         read_model_position: base,
         source_history_archive_id: sources.history_archive_id,
         files,
     };
     write_manifest(dest, &manifest)?;
+    persisted("manifest")?;
     fs::remove_file(dest.join(IN_PROGRESS_NAME))?;
     seglog::fsync_dir(dest);
+    persisted("in-progress marker removed")?;
     Ok(manifest)
 }
 
@@ -1054,6 +1185,8 @@ fn sha256_file(path: &Path) -> io::Result<(u64, String)> {
 }
 
 fn manifest_entry(root: &Path, rel: &str) -> io::Result<ManifestFile> {
+    // Every copied file passes here once it is written and synced.
+    persisted("copied file")?;
     let (bytes, sha256) = sha256_file(&root.join(rel))?;
     Ok(ManifestFile {
         path: rel.to_string(),
@@ -1156,10 +1289,14 @@ pub fn verify_base_copy(dir: &Path) -> Result<Manifest, BaseCopyError> {
     if r != manifest.read_model_position
         || r != manifest.base_position
         || manifest.snapshot_covered > manifest.base_position
+        || manifest.first_retained_event > manifest.snapshot_covered
     {
         return Err(BaseCopyError::Corrupt(format!(
-            "positions disagree: read model {r}, manifest B={} R={} C={}",
-            manifest.base_position, manifest.read_model_position, manifest.snapshot_covered
+            "positions disagree: read model {r}, manifest B={} R={} C={} first={}",
+            manifest.base_position,
+            manifest.read_model_position,
+            manifest.snapshot_covered,
+            manifest.first_retained_event
         )));
     }
     Ok(manifest)
@@ -1285,8 +1422,10 @@ pub fn startup_check(dir: &Path, archive: Option<&ArchiveBinding>) -> Result<(),
                 .map_err(|e| BaseCopyError::Io(invalid(e.to_string())))?;
                 let tmp = dir.join(ADOPTING_TMP_NAME);
                 write_synced(&tmp, &json).map_err(BaseCopyError::Io)?;
+                persisted("adoption marker staged").map_err(BaseCopyError::Io)?;
                 fs::rename(&tmp, &marker).map_err(BaseCopyError::Io)?;
                 seglog::fsync_dir(dir);
+                persisted("adoption marker").map_err(BaseCopyError::Io)?;
             }
             manifest.source_history_archive_id
         }
@@ -1295,10 +1434,13 @@ pub fn startup_check(dir: &Path, archive: Option<&ArchiveBinding>) -> Result<(),
     // copied store changes its bytes, so a crash later in this start must not
     // leave a manifest that every following start would refuse.
     retire_startup_check(dir).map_err(BaseCopyError::Io)?;
+    persisted("manifest retired").map_err(BaseCopyError::Io)?;
     if let Some(source_id) = source_id {
         adopt_history_archive(dir, source_id, archive)?;
+        persisted("archive provenance translated").map_err(BaseCopyError::Io)?;
         fs::remove_file(&marker).map_err(BaseCopyError::Io)?;
         seglog::fsync_dir(dir);
+        persisted("adoption marker removed").map_err(BaseCopyError::Io)?;
     }
     Ok(())
 }

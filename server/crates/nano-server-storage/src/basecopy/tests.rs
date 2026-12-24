@@ -1265,6 +1265,7 @@ fn a_symlinked_external_entry_refuses_the_copy() {
     let ext = temp_dir("ext-symlink-src");
     fs::create_dir_all(ext.join("p0")).unwrap();
     let target = temp_dir("ext-symlink-target").join("seg");
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
     fs::write(&target, b"segment").unwrap();
     std::os::unix::fs::symlink(&target, ext.join("p0/seg-1.ndjson.gz")).unwrap();
     let sources = BaseCopySources {
@@ -1273,4 +1274,214 @@ fn a_symlinked_external_entry_refuses_the_copy() {
     };
     let dest = temp_dir("ext-symlink-dest");
     assert!(node.copy_with(&dest, &sources, &|_| {}).is_err());
+}
+
+/// Ruling R9133: a source whose older cold generation was pruned is copied
+/// from its first retained event, recorded in the manifest; the snapshot
+/// covers everything before it, so the copy recovers to `B`.
+#[test]
+fn a_pruned_cold_prefix_is_copied_from_its_first_retained_event() {
+    let node = Node::loaded("pruned-cold", 0);
+    let cold: Vec<String> = listing(&node.dir)
+        .into_iter()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| seglog::is_cold_file(n).is_some())
+        .collect();
+    assert!(!cold.is_empty(), "the fixture has a cold generation");
+    let mut retained_from = 0;
+    for name in &cold {
+        retained_from = retained_from.max(seglog::is_cold_file(name).unwrap().1);
+        fs::remove_file(node.dir.join(name)).unwrap();
+    }
+    let dest = temp_dir("pruned-cold-dest");
+    let manifest = node.copy(&dest).unwrap();
+    assert_eq!(manifest.first_retained_event, retained_from);
+    assert!(manifest.first_retained_event > 0);
+    assert!(manifest.first_retained_event <= manifest.snapshot_covered);
+    let (_, recovery, _) = recover_base_copy(&dest, None).unwrap();
+    assert_eq!(recovery.total_events, manifest.base_position);
+
+    // An unpruned copy records the cold archive's first event.
+    let full = Node::loaded("full-cold", 0);
+    let full_dest = temp_dir("full-cold-dest");
+    assert_eq!(full.copy(&full_dest).unwrap().first_retained_event, 0);
+}
+
+/// Ruling R9133: a gap in the retained journal refuses the copy before
+/// anything is written.
+#[test]
+fn a_gap_in_the_retained_journal_refuses_the_copy() {
+    let node = Node::loaded("cold-gap", 0);
+    let cold = listing(&node.dir)
+        .into_iter()
+        .map(|n| n.to_string_lossy().into_owned())
+        .find(|n| seglog::is_cold_file(n).is_some())
+        .unwrap();
+    let (start, end) = seglog::is_cold_file(&cold).unwrap();
+    assert!(end > start + 1);
+    // The generation now ends one event early: [end - 1, end) is missing.
+    let short = format!("journal.cold.{start:020}.{:020}.jsonl.z", end - 1);
+    fs::rename(node.dir.join(&cold), node.dir.join(short)).unwrap();
+    let dest = temp_dir("cold-gap-dest");
+    let err = node.copy(&dest).unwrap_err();
+    assert!(err.to_string().contains("gap"), "{err}");
+    assert!(!dest.exists(), "nothing written");
+}
+
+/// The pure retained-journal check, case by case.
+#[test]
+fn the_retained_journal_check_refuses_every_gap() {
+    // (cold, hot, active_start, covered, base) -> Ok(first) / Err
+    type Ranges = &'static [(u64, u64)];
+    type Case = (Ranges, Ranges, u64, u64, u64, Option<u64>);
+    let cases: &[Case] = &[
+        (&[(0, 10)], &[(10, 20)], 20, 10, 25, Some(0)),
+        (&[], &[(10, 20)], 20, 10, 25, Some(10)),
+        (&[], &[(10, 20)], 20, 9, 25, None),
+        (&[(0, 9)], &[(10, 20)], 20, 10, 25, None),
+        (&[(0, 5), (6, 10)], &[(10, 20)], 20, 10, 25, None),
+        (&[(0, 5), (5, 10)], &[(10, 20)], 20, 10, 25, Some(0)),
+        (&[], &[(10, 20)], 21, 10, 25, None),
+        (&[], &[], 30, 30, 30, Some(30)),
+    ];
+    for &(cold, hot, active, covered, base, want) in cases {
+        let got = first_retained_event(cold, hot, active, covered, base).ok();
+        assert_eq!(got, want, "{cold:?} {hot:?} {active} {covered} {base}");
+    }
+}
+
+/// Ruling R9133: the copy reads only regular files and directories. A
+/// symlink in the journal directory, a symlinked store or a symlinked
+/// external directory refuses the copy before anything is written.
+#[cfg(unix)]
+#[test]
+fn every_non_regular_input_refuses_the_copy_before_writing() {
+    use std::os::unix::fs::symlink;
+    type Setup = fn(&Node, &mut BaseCopySources);
+    let cases: &[(&str, Setup)] = &[
+        ("journal-file", |node, _| {
+            let target = temp_dir("nonreg-target-1");
+            fs::write(&target, b"x").unwrap();
+            symlink(&target, node.dir.join("console-settings.json")).unwrap();
+        }),
+        ("store", |node, sources| {
+            let link = temp_dir("nonreg-store").join("var-store.sqlite");
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            symlink(node.dir.join("read-model.sqlite"), &link).unwrap();
+            sources.sqlite.push(("var-store.sqlite".into(), link));
+        }),
+        ("external-dir", |_, sources| {
+            let real = temp_dir("nonreg-ext-real");
+            fs::create_dir_all(&real).unwrap();
+            let link = temp_dir("nonreg-ext-link");
+            symlink(&real, &link).unwrap();
+            sources.external.push((HISTORY_ARCHIVE_LABEL.into(), link));
+        }),
+    ];
+    for (tag, setup) in cases {
+        let node = Node::loaded(&format!("nonreg-{tag}"), 0);
+        let mut sources = node.sources();
+        setup(&node, &mut sources);
+        let dest = temp_dir(&format!("nonreg-{tag}-dest"));
+        let err = node.copy_with(&dest, &sources, &|_| {}).unwrap_err();
+        assert!(err.to_string().contains("refused"), "{tag}: {err}");
+        assert!(!dest.exists(), "{tag}: nothing written");
+    }
+}
+
+thread_local! {
+    /// The persisted step that fails as a crash would, counted from 0.
+    static CRASH_AT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// Persisted steps passed since [`crash_at`].
+    static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Arms (or with `None` disarms) the crash at the n-th persisted step.
+pub(super) fn crash_at(n: Option<usize>) {
+    CRASH_AT.with(|c| c.set(n));
+    STEPS.with(|s| s.set(0));
+}
+
+pub(super) fn persisted_step(step: &'static str) -> io::Result<()> {
+    let n = STEPS.with(|s| {
+        let n = s.get();
+        s.set(n + 1);
+        n
+    });
+    if CRASH_AT.with(|c| c.get()) == Some(n) {
+        return Err(io::Error::other(format!("injected crash after {step}")));
+    }
+    Ok(())
+}
+
+fn injected(e: &impl std::fmt::Display) -> bool {
+    e.to_string().contains("injected crash")
+}
+
+/// Ruling R9133: crash windows as a class. The copy and then the adoption
+/// stop at every persisted step in turn, and the node restarts:
+/// - a copy stopped before its last step is refused at startup (never an
+///   incomplete copy started), and the source still copies afterwards;
+/// - a copy stopped at its last step is complete and verifies;
+/// - an adoption stopped at any step completes on the next start and serves
+///   the copied data, at the same state as the source at `B`.
+#[test]
+fn every_persisted_step_of_the_copy_and_adoption_survives_a_crash() {
+    let (node, sources) = archived_node("crash-table");
+    let binding = |dest: &Path| copied_binding(dest);
+
+    // The copy.
+    let mut copy_steps = 0;
+    loop {
+        let dest = temp_dir(&format!("crash-copy-{copy_steps}"));
+        crash_at(Some(copy_steps));
+        let out = node.copy_with(&dest, &sources, &|_| {});
+        crash_at(None);
+        match out {
+            Err(e) if injected(&e) => {
+                let finished = !dest.join(IN_PROGRESS_NAME).exists();
+                if finished {
+                    verify_base_copy(&dest).unwrap();
+                } else {
+                    assert!(
+                        matches!(
+                            startup_check(&dest, Some(&binding(&dest))),
+                            Err(BaseCopyError::Incomplete)
+                        ),
+                        "step {copy_steps}: a cut-off copy is refused"
+                    );
+                    assert!(recover_base_copy(&dest, None).is_err());
+                }
+                copy_steps += 1;
+            }
+            Err(e) => panic!("step {copy_steps}: {e}"),
+            Ok(_) => break,
+        }
+    }
+    assert!(copy_steps >= 5, "the copy has {copy_steps} persisted steps");
+
+    // The adoption.
+    let mut adopt_steps = 0;
+    loop {
+        let dest = temp_dir(&format!("crash-adopt-{adopt_steps}"));
+        node.copy_with(&dest, &sources, &|_| {}).unwrap();
+        crash_at(Some(adopt_steps));
+        let out = startup_check(&dest, Some(&binding(&dest)));
+        crash_at(None);
+        match out {
+            Err(e) if injected(&e) => adopt_steps += 1,
+            Err(e) => panic!("adoption step {adopt_steps}: {e}"),
+            Ok(()) => break,
+        }
+        // Restart.
+        startup_check(&dest, Some(&binding(&dest))).unwrap();
+        assert_eq!(provenance(&dest), [Some(COPIED_ARCHIVE); 2]);
+        assert!(!dest.join(ADOPTING_NAME).exists());
+        assert!(!dest.join(MANIFEST_NAME).exists());
+        let (journal, recovery) = Journal::open_segmented(&dest).unwrap();
+        assert_eq!(recovery.total_events, node.events.len() as u64);
+        drop(journal);
+        assert_serves_copied_archive(&dest);
+    }
+    assert_eq!(adopt_steps, 5, "every persisted step of the adoption");
 }
