@@ -843,6 +843,19 @@ impl ServerImpl {
         if !sole_voter_core_unchanged(installed.as_ref(), observed, me) {
             return Some(false);
         }
+        // #4303 review: while a hand-off is being prepared the installed core
+        // may be the competing OLD-lineage core, and superseding would drop the
+        // preparing reservation while its directory survives. Refuse without
+        // falling through to self-promotion; the next tick re-evaluates.
+        if crate::adopted_lineage_guard::sole_voter_election_blocked(self.adoption_record_state(p))
+        {
+            tracing::warn!(
+                partition = p,
+                "leader-durable: a hand-off of this partition is still being prepared; not \
+                 electing the sole voter (#4303)"
+            );
+            return Some(false);
+        }
         if !self.supersede_adoption_before_leading(p, None) {
             return None;
         }
@@ -855,6 +868,31 @@ impl ServerImpl {
             );
         }
         Some(true)
+    }
+
+    /// What the adoption record says about `p` (#4303 review): the single
+    /// reader behind every [`RecordState`] decision. No data root: `Absent`.
+    pub(crate) fn adoption_record_state(
+        &self,
+        p: u64,
+    ) -> crate::adopted_lineage_guard::RecordState {
+        use crate::adopted_lineage_guard::RecordState;
+        match self
+            .observer_promotion_root()
+            .as_deref()
+            .map(adopted_lineage::read_record)
+        {
+            None | Some(Ok(None)) => RecordState::Absent,
+            Some(Ok(Some(r))) => match r.of(p) {
+                None => RecordState::Absent,
+                Some(e) if e.handoff_reserved && e.handoff_preparing => {
+                    RecordState::HandoffPreparing
+                }
+                Some(e) if e.handoff_reserved => RecordState::HandoffReserved,
+                Some(_) => RecordState::Adopted,
+            },
+            Some(Err(_)) => RecordState::Unreadable,
+        }
     }
 
     /// Inbound-RPC entry of [`Self::release_adoption_pin_locked`]: takes the
@@ -1037,19 +1075,7 @@ impl ServerImpl {
             return true;
         }
         let me = u64::from(self.engine.topology().node_id);
-        let root = self.observer_promotion_root();
-        let record = match root.as_deref().map(adopted_lineage::read_record) {
-            None | Some(Ok(None)) => RecordState::Absent,
-            Some(Ok(Some(r))) => match r.of(p) {
-                None => RecordState::Absent,
-                Some(e) if e.handoff_reserved && e.handoff_preparing => {
-                    RecordState::HandoffPreparing
-                }
-                Some(e) if e.handoff_reserved => RecordState::HandoffReserved,
-                Some(_) => RecordState::Adopted,
-            },
-            Some(Err(_)) => RecordState::Unreadable,
-        };
+        let record = self.adoption_record_state(p);
         // #4280 review: a shut-down core whose membership is not provably
         // committed gives no evidence; a reserved hand-off then stays fenced
         // and the partition stays down rather than retire on an uncommitted
@@ -1200,6 +1226,7 @@ impl ServerImpl {
         } else {
             None
         };
+        let handoff_receiver = resume_dir.is_some() && !adopted.handoff_preparing;
         let hosted = match resume_dir {
             // #4303 review: classify the directory FALLIBLY. Only a
             // positively unseeded one (no published snapshot, no replicated
@@ -1261,10 +1288,18 @@ impl ServerImpl {
         };
         match hosted {
             Ok(part) => {
+                let part = Arc::new(part);
+                // #4303 review: boot finished any pending preparation (the old
+                // directory discarded) before hosting, so a receiver built on
+                // the reserved member directory IS the hand-off receiver:
+                // register it before publication, so a retry never rebuilds it.
+                if handoff_receiver {
+                    self.note_durable_handoff_receiver(p, &part);
+                }
                 // #4280 review: a reserved hand-off may complete on this
                 // replacement; it accepts no proposal until the durable
                 // retirement ([`Self::release_adoption_pin_locked`]).
-                self.install_recovered_receiver(p, Arc::new(part), adopted.epoch, adopted.leader);
+                self.install_recovered_receiver(p, part, adopted.epoch, adopted.leader);
                 tracing::warn!(
                     "node {me} hosts partition {p} as a receiver of node {}'s lineage (epoch \
                      {}) it adopted before the restart; it does not resume its old voting \

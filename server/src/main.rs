@@ -29406,6 +29406,12 @@ impl ServerImpl {
             .and_then(|old| old.raft.metrics().borrow().current_leader)
             .map(|l| l != me)
             .unwrap_or(false);
+        // #4303 review: a resumed log keeps the hand-off registration of the
+        // shut-down core it replaces (read before the swap).
+        let predecessor_was_receiver = self
+            .raft
+            .get(p)
+            .is_some_and(|old| self.is_durable_handoff_receiver(p, &old));
         let Some((adopted_receiver, disposable, durable_voter)) =
             self.adopted_recovery_gate(p, me).await
         else {
@@ -29509,6 +29515,11 @@ impl ServerImpl {
             None
         };
         let replacement_durable = log_dir.is_some() || fresh_durable_dir.is_some();
+        let handoff_receiver = crate::adopted_lineage_guard::recovered_core_is_handoff_receiver(
+            fresh_durable_dir.is_some(),
+            log_dir.is_some(),
+            predecessor_was_receiver,
+        );
         let rebuilt = match (log_dir, fresh_durable_dir) {
             (None, Some(dir)) => match discard_member_dir(&dir) {
                 Ok(()) => {
@@ -29546,6 +29557,9 @@ impl ServerImpl {
                     recovery_install_adoption_token(rebuilt_fresh, adoption_token),
                 );
                 let part = Arc::new(part);
+                if handoff_receiver {
+                    self.note_durable_handoff_receiver(p, &part);
+                }
                 // #3704 / #4280 review: pin, hold, then publish (see the helper).
                 self.publish_recovered_group(
                     p,

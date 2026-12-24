@@ -208,12 +208,36 @@ pub(crate) fn pin_release(record: RecordState, voter: bool, staged: bool) -> Pin
     }
 }
 
+/// Whether a leader-durable sole-voter election of a partition must wait
+/// (#4303 review): a hand-off still being prepared (or an unreadable record,
+/// fail closed) may leave the competing OLD-lineage core installed, so no
+/// election may supersede the reservation. Pure.
+pub(crate) fn sole_voter_election_blocked(record: RecordState) -> bool {
+    matches!(
+        record,
+        RecordState::HandoffPreparing | RecordState::Unreadable
+    )
+}
+
+/// Whether a core rebuilt by shutdown recovery is the durable hand-off
+/// receiver of its partition (#4303 review): a fresh durable receiver built
+/// for a reserved target, or the resumed log of a core that already was the
+/// registered receiver. Pure.
+pub(crate) fn recovered_core_is_handoff_receiver(
+    fresh_durable: bool,
+    resumed_log: bool,
+    predecessor_was_receiver: bool,
+) -> bool {
+    fresh_durable || (resumed_log && predecessor_was_receiver)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         PinRelease, RecordState, discard_old_log_after_publish, fresh_receiver_goes_durable,
-        is_durable_handoff_target, pin_advances, pin_before_publish, pin_release, recovery_rebuild,
-        refuses, volatile_voter_refuses_recovery,
+        is_durable_handoff_target, pin_advances, pin_before_publish, pin_release,
+        recovered_core_is_handoff_receiver, recovery_rebuild, refuses, sole_voter_election_blocked,
+        volatile_voter_refuses_recovery,
     };
 
     /// #4280 review: only a non-adopted disposable-mode voter whose core ran
@@ -419,6 +443,31 @@ mod tests {
                             "{pinned} {reg:?} {m:?} {s:?}"
                         );
                     }
+                }
+            }
+        }
+    }
+
+    /// #4303 review: no sole-voter election supersedes a hand-off still
+    /// being prepared (or an unreadable record).
+    #[test]
+    fn sole_voter_election_waits_for_handoff_preparation() {
+        use RecordState::*;
+        assert!(sole_voter_election_blocked(HandoffPreparing));
+        assert!(sole_voter_election_blocked(Unreadable));
+        assert!(!sole_voter_election_blocked(Absent));
+        assert!(!sole_voter_election_blocked(Adopted));
+        assert!(!sole_voter_election_blocked(HandoffReserved));
+    }
+
+    /// #4303 review: shutdown recovery registers a fresh durable receiver
+    /// and a resumed registered receiver, never a resumed old-lineage core.
+    #[test]
+    fn recovered_receivers_keep_their_handoff_registration() {
+        for f in [false, true] {
+            for r in [false, true] {
+                for w in [false, true] {
+                    assert_eq!(recovered_core_is_handoff_receiver(f, r, w), f || (r && w));
                 }
             }
         }
