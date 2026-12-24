@@ -1419,7 +1419,7 @@ pub(crate) fn search_resources_in_memory(
 /// answers it.
 pub(crate) mod resources_layer {
     use nanobpmn_read_model::ResourceMetaRow;
-    use nanobpmn_read_model::query::resources::remaining::RESOURCE_META;
+    use nanobpmn_read_model::query::resources::remaining::{ADMITTED, RESOURCE_META};
     use nanobpmn_read_model::query::{Op, Predicate, QueryStats, Sort, Value};
     use nanobpmn_search::source::ReadSource;
     use nanobpmn_search::{models, query};
@@ -1498,18 +1498,36 @@ pub(crate) mod resources_layer {
         if let Some(t) = tenant_id {
             preds.push(text("tenantId", t));
         }
-        // Every index leads with one column (bar the `resourceId` +
-        // `version` pair), so two other equalities would walk the first
-        // one's population rejecting the second, and on a long history
-        // exhaust the selection budget. Unless the key pins one row, defer
-        // such combinations to the in-memory pipeline.
-        let pinned = preds.iter().any(|p| p.field == "resourceKey");
-        let fields: Vec<&str> = preds.iter().map(|p| p.field.as_str()).collect();
-        let indexed = matches!(fields.as_slice(), [] | [_] | ["resourceId", "version"]);
-        if !pinned && !indexed {
-            return None;
-        }
+        // Filter × sort admission is checked together in `admitted`.
         Some(preds)
+    }
+
+    /// Whether the filter × sort combination is one an index bounds, so
+    /// page selection cannot exhaust its step budget: a `resourceKey` pin
+    /// or the `resourceId` + `version` pair (at most one row per tenant),
+    /// else exactly a shape in the read model's declared admitted list
+    /// (the single source of truth the read-model plan tests prove). Any
+    /// other combination (e.g. `resourceId` sorted by `resourceName`)
+    /// defers to the in-memory pipeline.
+    pub(super) fn admitted(preds: &[Predicate], sort: &Option<Sort>) -> bool {
+        let fields: Vec<&str> = preds.iter().map(|p| p.field.as_str()).collect();
+        if fields.contains(&"resourceKey") || fields.as_slice() == ["resourceId", "version"] {
+            return true;
+        }
+        let filter = match fields.as_slice() {
+            [] => None,
+            [f] => Some(*f),
+            _ => return false,
+        };
+        let (sort_field, descending) = match sort {
+            None => (None, false),
+            Some(s) => (Some(s.field.as_str()), s.descending),
+        };
+        ADMITTED
+            .iter()
+            .filter(|(name, _)| *name == RESOURCE_META.name)
+            .flat_map(|(_, shapes)| shapes.iter())
+            .any(|s| s.filter == filter && s.sort == sort_field && s.descending == descending)
     }
 
     /// The single sort, if the layer serves it exactly: none or
@@ -1568,6 +1586,9 @@ pub(crate) mod resources_layer {
         let Some(sort) = sort(body.and_then(|q| q.sort.as_ref())) else {
             return Ok(None);
         };
+        if !admitted(&predicates, &sort) {
+            return Ok(None);
+        }
         // Forward keyset paging (and the first positional page); backward or
         // offset paging stays on the in-memory pipeline.
         let Some((after, limit)) = query::keyset_window::<u64>(body.and_then(|q| q.page.as_ref()))
@@ -3676,6 +3697,76 @@ mod resources_layer_tests {
         }
     }
 
+    /// Filter and sort are admitted together: a single equality whose index
+    /// cannot bound the requested sort (`resourceId` sorted by
+    /// `resourceName`, …) would sort every match and exhaust the selection
+    /// budget on a long history, so it defers; the declared admitted shapes
+    /// are still served.
+    #[test]
+    fn filter_sort_admission_follows_the_declared_shapes() {
+        let s = ReadStore::open(None).unwrap();
+        for k in 1..=4_000u64 {
+            insert(&s, k, k);
+        }
+        let page = || json!({ "limit": 2 });
+        for (filter, sort) in [
+            (
+                json!({ "resourceId": "alpha" }),
+                json!([{ "field": "resourceName" }]),
+            ),
+            (
+                json!({ "resourceId": "alpha" }),
+                json!([{ "field": "tenantId", "order": "DESC" }]),
+            ),
+            (
+                json!({ "resourceName": "a.json" }),
+                json!([{ "field": "version" }]),
+            ),
+            (
+                json!({ "tenantId": "t1" }),
+                json!([{ "field": "resourceId" }]),
+            ),
+            (
+                json!({ "version": 2 }),
+                json!([{ "field": "resourceName" }]),
+            ),
+            (
+                json!({ "versionTag": "v1" }),
+                json!([{ "field": "version" }]),
+            ),
+        ] {
+            let q = body(&filter, &sort, page());
+            assert!(
+                matches!(resources_layer::search(&s, Some(&q)), Ok(None)),
+                "{filter} {sort}"
+            );
+            let mem = search_resources_in_memory(&s.resources_meta(), Some(&q));
+            assert!(mem.is_ok(), "in-memory answers {filter} {sort}");
+        }
+        for (filter, sort) in [
+            (
+                Value::Null,
+                json!([{ "field": "resourceName", "order": "DESC" }]),
+            ),
+            (json!({ "resourceId": "alpha" }), Value::Null),
+            (
+                json!({ "resourceId": "alpha" }),
+                json!([{ "field": "version", "order": "DESC" }]),
+            ),
+            (json!({ "tenantId": "t1" }), Value::Null),
+            (
+                json!({ "resourceKey": "3" }),
+                json!([{ "field": "resourceName" }]),
+            ),
+        ] {
+            let q = body(&filter, &sort, page());
+            assert!(
+                matches!(resources_layer::search(&s, Some(&q)), Ok(Some(_))),
+                "{filter} {sort}"
+            );
+        }
+    }
+
     fn sorts() -> Vec<Value> {
         let mut out = vec![Value::Null, json!([]), json!([{ "field": "resourceKey" }])];
         for f in ["resourceId", "resourceName", "version", "tenantId"] {
@@ -3687,8 +3778,12 @@ mod resources_layer_tests {
 
     /// Follows every page of `run(page)` comparing layer and in-memory.
     fn follow(what: &str, limit: u64, run: &dyn Fn(Value) -> Option<(Value, Value)>) {
-        let (l, r) =
-            run(json!({ "limit": limit })).unwrap_or_else(|| panic!("layer deferred {what}"));
+        // A combination outside the admitted shapes defers (the in-memory
+        // pipeline answers it); which ones are served is pinned by
+        // `filter_sort_admission_follows_the_declared_shapes`.
+        let Some((l, r)) = run(json!({ "limit": limit })) else {
+            return;
+        };
         assert_eq!(l, r, "{what} limit {limit}");
         let mut end = l["page"]["endCursor"].clone();
         let mut pages = 0;
@@ -3866,7 +3961,7 @@ mod resources_layer_tests {
         let r = racy(1);
         let q = body(
             &json!({ "tenantId": "t1" }),
-            &json!([{ "field": "resourceName", "order": "DESC" }]),
+            &json!([{ "field": "tenantId", "order": "DESC" }]),
             json!({ "limit": 2 }),
         );
         let (res, _) = resources_layer::search(&r, Some(&q)).unwrap().unwrap();
