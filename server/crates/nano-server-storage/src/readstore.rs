@@ -1134,6 +1134,19 @@ impl ReadModel {
         Ok(out)
     }
 
+    /// Routes [`ReadStore::try_process_instances_any_matching`] (live +
+    /// terminal archive, narrowed by `pushdown`, #4308) over every shard.
+    pub fn try_process_instances_any_matching(
+        &self,
+        pushdown: &RowPushdown,
+    ) -> rusqlite::Result<Vec<ProcessInstanceRow>> {
+        let mut out = Vec::new();
+        for shard in &self.shards {
+            out.extend(shard.try_process_instances_any_matching(pushdown)?);
+        }
+        Ok(out)
+    }
+
     /// Routes [`ReadStore::suspended_process_instance_keys`] over every shard.
     pub fn suspended_process_instance_keys(&self) -> Vec<Key> {
         self.shards
