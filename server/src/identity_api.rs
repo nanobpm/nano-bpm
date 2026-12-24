@@ -531,7 +531,9 @@ impl ServerImpl {
 
 #[cfg(test)]
 mod tests {
-    use nanobpm_gateway_rest::apis::{authorization, group, mapping_rule, role, tenant, user};
+    use nanobpm_gateway_rest::apis::{
+        authentication, authorization, group, mapping_rule, role, tenant, user,
+    };
     use nanobpmn_engine_core::ProblemKind;
 
     use super::*;
@@ -609,12 +611,21 @@ mod tests {
     /// status. The table covers every identity write × every kind, a
     /// superset of what each validator returns today, so a new rejection in
     /// a validator cannot reintroduce the 500.
+    ///
+    /// #4362: the identity reads are checked against the kinds each can
+    /// return: a get misses (NOT_FOUND; `getAuthorization` also refuses a
+    /// malformed key, INVALID_ARGUMENT), a search refuses a bad query
+    /// (INVALID_ARGUMENT), a member search does both, and also declares the
+    /// authorization gate's FORBIDDEN. `getAuthentication` rejects nothing.
     #[test]
     fn identity_rejections_answer_camunda_status() {
         let mut wrong = Vec::new();
         macro_rules! check {
-            ($($t:ty),* $(,)?) => {$(
+            ($can_return:expr; $($t:ty),* $(,)?) => {$(
                 for (kind, want) in CAMUNDA_STATUS {
+                    if !$can_return.contains(&kind) {
+                        continue;
+                    }
                     let got = mapped_status::<$t>(kind);
                     if got != want {
                         wrong.push(format!("{} {kind:?}: {got}, want {want}", stringify!($t)));
@@ -623,6 +634,7 @@ mod tests {
             )*};
         }
         check!(
+            CAMUNDA_STATUS.map(|(kind, _)| kind);
             user::CreateUserResponse,
             user::UpdateUserResponse,
             user::DeleteUserResponse,
@@ -665,6 +677,44 @@ mod tests {
             authorization::CreateAuthorizationResponse,
             authorization::UpdateAuthorizationResponse,
             authorization::DeleteAuthorizationResponse,
+        );
+        check!(
+            [ProblemKind::NotFound];
+            user::GetUserResponse,
+            group::GetGroupResponse,
+            role::GetRoleResponse,
+            tenant::GetTenantResponse,
+            mapping_rule::GetMappingRuleResponse,
+        );
+        check!(
+            [ProblemKind::NotFound, ProblemKind::InvalidArgument];
+            authorization::GetAuthorizationResponse,
+        );
+        check!(
+            [ProblemKind::InvalidArgument];
+            user::SearchUsersResponse,
+            group::SearchGroupsResponse,
+            role::SearchRolesResponse,
+            tenant::SearchTenantsResponse,
+            mapping_rule::SearchMappingRuleResponse,
+            authorization::SearchAuthorizationsResponse,
+            authentication::SearchOwnAuthorizationsResponse,
+        );
+        check!(
+            [ProblemKind::NotFound, ProblemKind::InvalidArgument, ProblemKind::Forbidden];
+            group::SearchUsersForGroupResponse,
+            group::SearchClientsForGroupResponse,
+            group::SearchRolesForGroupResponse,
+            group::SearchMappingRulesForGroupResponse,
+            role::SearchUsersForRoleResponse,
+            role::SearchClientsForRoleResponse,
+            role::SearchGroupsForRoleResponse,
+            role::SearchMappingRulesForRoleResponse,
+            tenant::SearchUsersForTenantResponse,
+            tenant::SearchClientsForTenantResponse,
+            tenant::SearchGroupIdsForTenantResponse,
+            tenant::SearchRolesForTenantResponse,
+            tenant::SearchMappingRulesForTenantResponse,
         );
         assert!(
             wrong.is_empty(),
