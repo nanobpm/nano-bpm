@@ -856,6 +856,21 @@ impl ServerImpl {
         }
     }
 
+    /// The durable member directory a rebuilt receiver of `p` must live in
+    /// (#4303 review): `Some` iff this node is a leader-durable hand-off
+    /// target with a reservation still recorded (an unreadable record counts,
+    /// fail-closed). The incumbent may hold this node's confirmation and move
+    /// the vote to whatever core is installed, so every replacement receiver
+    /// is built on a durable log, never a volatile one.
+    pub(crate) fn handoff_target_rebuild_dir(&self, p: u64) -> Option<PathBuf> {
+        if self.replication_mode != crate::ReplicationMode::LeaderDurable
+            || !self.replacement_must_hold_proposals(p)
+        {
+            return None;
+        }
+        self.raft_member_dir(p)
+    }
+
     /// The single proposal-hold gate for every published replacement
     /// receiver (#4246 review): each receiver publisher (boot recovery's
     /// `install_recovered_receiver`, and `publish_rebuilt_receiver` /
@@ -1087,40 +1102,53 @@ impl ServerImpl {
             None
         };
         let hosted = match resume_dir {
-            // No installed seed snapshot yet: nothing of the transferred
-            // lineage is applied, and the engine journal still names the old
-            // one, so resuming would seed the wrong applied position. Start
-            // the durable receiver afresh; the incumbent kept the vote.
-            Some(dir) if crate::raft::durable_snapshot_index(&dir).is_none() => {
-                match crate::discard_member_dir(&dir) {
-                    Ok(()) => {
-                        crate::raft::RaftPartition::bootstrap_fresh_durable_receiver(
-                            me,
-                            p,
-                            engine,
-                            transport,
-                            dir,
-                            evict_terminal,
-                        )
-                        .await
+            // #4303 review: classify the directory FALLIBLY. Only a
+            // positively unseeded one (no published snapshot, no replicated
+            // entry, no commit) is discarded and restarted afresh: nothing of
+            // the transferred lineage is applied and the incumbent kept the
+            // vote. Unreadable, corrupt or ambiguous state may be the sole
+            // voter's log, so it is left untouched and the partition stays
+            // down for an operator.
+            Some(dir) => match crate::raft::probe_handoff_target_dir(&dir) {
+                Ok(crate::raft::HandoffTargetDir::Unseeded) => {
+                    match crate::discard_member_dir(&dir) {
+                        Ok(()) => {
+                            crate::raft::RaftPartition::bootstrap_fresh_durable_receiver(
+                                me,
+                                p,
+                                engine,
+                                transport,
+                                dir,
+                                evict_terminal,
+                            )
+                            .await
+                        }
+                        Err(e) => Err(anyhow::anyhow!(
+                            "cannot discard the unseeded hand-off log {}: {e}",
+                            dir.display()
+                        )),
                     }
-                    Err(e) => Err(anyhow::anyhow!(
-                        "cannot discard the unseeded hand-off log {}: {e}",
-                        dir.display()
-                    )),
                 }
-            }
-            Some(dir) => {
-                crate::raft::RaftPartition::bootstrap_member(
-                    me,
-                    p,
-                    engine,
-                    transport,
-                    Some(dir),
-                    evict_terminal,
-                )
-                .await
-            }
+                // Seeded: resume from the transferred lineage's snapshot, never
+                // from an engine journal that may still name the old lineage
+                // (a crash between pointer publication and adoption).
+                Ok(crate::raft::HandoffTargetDir::Seeded(_)) => {
+                    crate::raft::RaftPartition::bootstrap_handoff_target_member(
+                        me,
+                        p,
+                        engine,
+                        transport,
+                        dir,
+                        evict_terminal,
+                    )
+                    .await
+                }
+                Err(e) => Err(anyhow::anyhow!(
+                    "refusing to host the reserved hand-off of partition {p}: its member \
+                     directory {} cannot be classified ({e}); it is left untouched",
+                    dir.display()
+                )),
+            },
             None => {
                 crate::raft::RaftPartition::bootstrap_receiver_healing(
                     me,

@@ -225,9 +225,16 @@ never promotes itself.
     vote and keeps leading. Once the vote moves, the sole voter's log, vote and snapshot of the
     lineage are on disk: a shutdown recovery resumes a voter on a durable log from that log (it
     is the lineage's durability point, never a disposable learner), and boot hosts a reserved
-    entry by resuming the member directory when it holds an installed seed snapshot (the vote
-    may already have moved) and otherwise as a fresh durable receiver (nothing of the new
-    lineage was applied; the incumbent still holds the vote). So a crash at any point of the
+    entry by classifying the member directory fallibly (`probe_handoff_target_dir`): a
+    published, readable seed snapshot is resumed from that snapshot, never from an engine
+    journal that may still name the superseded lineage (a crash between the pointer's
+    publication and the engine's adoption), and the durable log after it is replayed; a
+    positively unseeded directory (no published snapshot, no replicated entry, no commit)
+    becomes a fresh durable receiver (the incumbent still holds the vote); anything unreadable,
+    corrupt or ambiguous is left untouched and the node refuses to start. While a reservation
+    is recorded, every rebuilt receiver of the partition (an accepted hand-off, a promotion
+    announcement, a shutdown recovery) is built on an empty durable log, never a volatile one,
+    because the incumbent may still hold this node's confirmation. So a crash at any point of the
     hand-off leaves exactly one member able to resume the lineage: the incumbent until the vote
     moves, the durable requester after. Only an in-memory deployment (no member directory) still
     transfers to a volatile receiver; a shutdown recovery never rebuilds such a voter (as an

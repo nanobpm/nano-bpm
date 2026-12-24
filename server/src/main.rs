@@ -29180,6 +29180,10 @@ impl ServerImpl {
         let evict_terminal = self.engine.local_for_partition(p).is_none();
         // A fresh receiver: empty log, vote and committed state, so the new leader
         // never meets a divergent committed prefix (issue #1454).
+        // #4303 review: a reserved hand-off target never gets a volatile
+        // receiver, whichever path rebuilds it: the incumbent may still hold
+        // its confirmation and move the vote to it.
+        let durable_dir = durable_dir.or_else(|| self.handoff_target_rebuild_dir(p));
         let rebuilt = match durable_dir {
             None => {
                 RaftPartition::bootstrap_receiver_healing(me, p, engine, transport, evict_terminal)
@@ -29439,12 +29443,39 @@ impl ServerImpl {
         // committed, applied or snapshot state, so a recovered follower can never
         // present the leader with a divergent committed prefix.
         let rebuilt_fresh = log_dir.is_none();
-        let rebuilt = match log_dir {
-            None => {
+        // #4303 review: a fresh receiver of a reserved hand-off target goes
+        // onto an EMPTY durable log (never a volatile one): the incumbent may
+        // still hold this node's confirmation and move the vote to it.
+        let fresh_durable_dir = if rebuilt_fresh {
+            self.handoff_target_rebuild_dir(p).filter(|_| {
+                crate::adopted_lineage_guard::fresh_receiver_goes_durable(true, durable_voter)
+            })
+        } else {
+            None
+        };
+        let rebuilt = match (log_dir, fresh_durable_dir) {
+            (None, Some(dir)) => match discard_member_dir(&dir) {
+                Ok(()) => {
+                    RaftPartition::bootstrap_fresh_durable_receiver(
+                        me,
+                        p,
+                        engine,
+                        transport,
+                        dir,
+                        evict_terminal,
+                    )
+                    .await
+                }
+                Err(e) => Err(anyhow::anyhow!(
+                    "cannot discard the superseded member directory {}: {e}",
+                    dir.display()
+                )),
+            },
+            (None, None) => {
                 RaftPartition::bootstrap_receiver_healing(me, p, engine, transport, evict_terminal)
                     .await
             }
-            dir @ Some(_) => {
+            (dir @ Some(_), _) => {
                 RaftPartition::bootstrap_member(me, p, engine, transport, dir, evict_terminal).await
             }
         };
@@ -45616,17 +45647,6 @@ fn resolve_data_paths() -> (Option<PathBuf>, Option<PathBuf>) {
     }
 }
 
-/// The per-partition Raft log directory for this node, or `None` when no data
-/// directory is configured (an in-memory deployment, where the Raft log stays in
-/// [`MemLogStore`](crate::raft::MemLogStore) like the engine journal).
-///
-/// Derived from the same root as the engine journal/read-model (see
-/// [`resolve_data_paths`]): each partition replica gets its own subdirectory
-/// `<data_dir>/raft/p<partition>`, so a node hosting several replicas keeps their
-/// durable logs separated. Returning `Some(dir)` routes the multi-voter path
-/// through the crash-durable [`RaftLogStore`](crate::raft_logstore::RaftLogStore),
-/// so a follower recovers its replicated log after a restart instead of losing
-/// everything it had replicated.
 /// Durably removes a superseded Raft member directory (#4303), so a fresh
 /// durable receiver can be built on it: the removal is fsynced on the parent
 /// before the new log is created, so a crash never resumes a mix of both.
@@ -45661,40 +45681,19 @@ pub(crate) fn handoff_target_may_confirm(has_member_dir: bool, durable: bool) ->
 }
 
 #[cfg(test)]
-mod handoff_durable_target_tests {
-    use super::{handoff_receiver_needs_rebuild, handoff_target_may_confirm};
+mod handoff_durable_target_tests;
 
-    /// #4303: with a member directory, the vote never moves to a volatile
-    /// core; without one (in-memory) nothing more durable exists.
-    #[test]
-    fn the_vote_moves_only_to_a_durable_target() {
-        assert!(handoff_target_may_confirm(true, true));
-        assert!(!handoff_target_may_confirm(true, false));
-        assert!(handoff_target_may_confirm(false, false));
-        assert!(handoff_target_may_confirm(false, true));
-    }
-
-    /// Every hosted, non-leading core the confirmation would refuse is
-    /// rebuilt, and a durable non-leading receiver is kept (ADR 0019).
-    #[test]
-    fn a_volatile_receiver_is_moved_onto_a_durable_log() {
-        for hosted in [false, true] {
-            for leads in [false, true] {
-                for dir in [false, true] {
-                    for durable in [false, true] {
-                        let rebuild = handoff_receiver_needs_rebuild(hosted, leads, dir, durable);
-                        if !hosted || leads {
-                            assert!(rebuild);
-                        } else {
-                            assert_eq!(rebuild, !handoff_target_may_confirm(dir, durable));
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
+/// The per-partition Raft log directory for this node, or `None` when no data
+/// directory is configured (an in-memory deployment, where the Raft log stays in
+/// [`MemLogStore`](crate::raft::MemLogStore) like the engine journal).
+///
+/// Derived from the same root as the engine journal/read-model (see
+/// [`resolve_data_paths`]): each partition replica gets its own subdirectory
+/// `<data_dir>/raft/p<partition>`, so a node hosting several replicas keeps their
+/// durable logs separated. Returning `Some(dir)` routes the multi-voter path
+/// through the crash-durable [`RaftLogStore`](crate::raft_logstore::RaftLogStore),
+/// so a follower recovers its replicated log after a restart instead of losing
+/// everything it had replicated.
 fn raft_log_dir_for(partition: u64) -> Option<PathBuf> {
     let (journal, _) = resolve_data_paths();
     let root = journal?.parent()?.to_path_buf();

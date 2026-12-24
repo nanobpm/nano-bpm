@@ -85,6 +85,14 @@ pub(crate) fn pin_before_publish(
     }
 }
 
+/// Whether a fresh receiver rebuilt for a reserved hand-off target goes onto
+/// an EMPTY durable log (#4303 review). Pure. Always, unless the node is a
+/// durable voter (whose log is resumed, never discarded): a volatile
+/// replacement could receive the vote the incumbent still has confirmed.
+pub(crate) fn fresh_receiver_goes_durable(fresh: bool, durable_voter: bool) -> bool {
+    fresh && !durable_voter
+}
+
 /// How a shutdown recovery rebuilds a partition (#3704 review):
 /// `(fresh_receiver, voter_must_resume)`. A node that adopted another
 /// lineage (`adopted_receiver`) is a receiver of it in every mode: it is
@@ -176,8 +184,8 @@ pub(crate) fn pin_release(record: RecordState, voter: bool, staged: bool) -> Pin
 #[cfg(test)]
 mod tests {
     use super::{
-        PinRelease, RecordState, pin_advances, pin_before_publish, pin_release, recovery_rebuild,
-        refuses, volatile_voter_refuses_recovery,
+        PinRelease, RecordState, fresh_receiver_goes_durable, pin_advances, pin_before_publish,
+        pin_release, recovery_rebuild, refuses, volatile_voter_refuses_recovery,
     };
 
     /// #4280 review: only a non-adopted disposable-mode voter whose core ran
@@ -279,6 +287,16 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// #4303 review: a reserved hand-off target's fresh receiver is durable,
+    /// and a durable voter's log is never discarded for one.
+    #[test]
+    fn a_reserved_targets_fresh_receiver_is_durable() {
+        assert!(fresh_receiver_goes_durable(true, false));
+        assert!(!fresh_receiver_goes_durable(true, true));
+        assert!(!fresh_receiver_goes_durable(false, false));
+        assert!(!fresh_receiver_goes_durable(false, true));
     }
 
     /// #4303: a voter on a durable log (a hand-off target) resumes it in

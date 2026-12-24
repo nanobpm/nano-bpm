@@ -605,6 +605,100 @@ pub fn durable_snapshot_index(log_dir: &Path) -> Option<u64> {
     read_snapshot_ptr(&snapshot_dir_of(log_dir)).and_then(|s| s.meta.last_log_id.map(|id| id.index))
 }
 
+/// What a hand-off target's durable member directory positively holds
+/// (#4303), as decided by [`probe_handoff_target_dir`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HandoffTargetDir {
+    /// Nothing of any lineage was installed or replicated: no published
+    /// snapshot pointer, no log entry and no commit marker. The member never
+    /// held a voting membership, so the directory may be discarded.
+    Unseeded,
+    /// A published, readable snapshot of the transferred lineage (at this
+    /// log index) whose body is present: the member must be resumed from it.
+    Seeded(u64),
+}
+
+/// Fallible, fail-closed probe of a hand-off target's durable member
+/// directory `log_dir` (#4303). Unlike [`durable_snapshot_index`], which
+/// folds every read error into `None`, this returns `Err` for anything it
+/// cannot positively classify — an unreadable or malformed snapshot pointer,
+/// a pointer naming a missing body, an unreadable directory or commit
+/// marker, or replicated log entries without a published snapshot — so the
+/// caller leaves such state untouched instead of discarding a directory that
+/// may hold the sole voter's log.
+pub fn probe_handoff_target_dir(log_dir: &Path) -> std::io::Result<HandoffTargetDir> {
+    use std::io::{Error, ErrorKind};
+    let entries = match std::fs::read_dir(log_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(HandoffTargetDir::Unseeded),
+        Err(e) => return Err(e),
+    };
+    let snap_dir = snapshot_dir_of(log_dir);
+    match std::fs::read(snapshot_ptr_path(&snap_dir)) {
+        Ok(bytes) => {
+            let ptr: PersistedSnapshotPtr = serde_json::from_slice(&bytes)
+                .map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
+            if !snap_dir.join(&ptr.file).is_file() {
+                return Err(Error::new(
+                    ErrorKind::InvalidData,
+                    format!(
+                        "the snapshot pointer in {} names a missing body {}",
+                        snap_dir.display(),
+                        ptr.file
+                    ),
+                ));
+            }
+            let Some(id) = ptr.last_log_id else {
+                return Err(Error::new(
+                    ErrorKind::InvalidData,
+                    format!(
+                        "the snapshot pointer in {} has no log id",
+                        snap_dir.display()
+                    ),
+                ));
+            };
+            return Ok(HandoffTargetDir::Seeded(id.index));
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    // No published snapshot: the directory is unseeded only if it holds no
+    // replicated log entry and no commit marker either.
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let is_log =
+            name == "log.ndjson" || (name.starts_with("seg-") && name.ends_with(".ndjson"));
+        if is_log && entry.metadata()?.len() > 0 {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                format!(
+                    "{} holds replicated log entries but no published snapshot",
+                    log_dir.display()
+                ),
+            ));
+        }
+        if name == "state.json" {
+            let bytes = std::fs::read(entry.path())?;
+            if !bytes.is_empty() {
+                let state: serde_json::Value = serde_json::from_slice(&bytes)
+                    .map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
+                if state.get("committed").is_some_and(|c| !c.is_null()) {
+                    return Err(Error::new(
+                        ErrorKind::InvalidData,
+                        format!(
+                            "{} records a commit but no published snapshot",
+                            log_dir.display()
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(HandoffTargetDir::Unseeded)
+}
+
 /// Whether hosting `log_dir`'s durable on-disk log would hit a **purge-hole** —
 /// the case where a node that was down longer than the leader's log-retention
 /// window rejoins with a committed index beyond what its local snapshot covers,
