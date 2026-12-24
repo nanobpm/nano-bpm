@@ -197,7 +197,14 @@ never promotes itself.
     refuses the leadership. A hand-off supersedes only after its epoch reservation is durable,
     under the partition's rebuild lock, and only when the incumbent is the adopted lineage's
     leader at an epoch no older than the adoption, so a delayed acknowledgement from an earlier
-    incumbent keeps a newer adoption. Otherwise voting stays with the promoted lineage until the operator
+    incumbent keeps a newer adoption. A hand-off keeps the in-memory sender pin until the
+    receiver's committed membership names this node a voter (the accepted acknowledgement precedes
+    catch-up and the vote transfer, so the receiver may still be empty and only the pin keeps the
+    original leader out). The sole-voter election of a live core supersedes under the partition's
+    rebuild lock after revalidating that the core is still installed, so a concurrent newer
+    adoption is never retired. A staged manual observer promotion retires an earlier adoption
+    (record entry and pin) only after its promotion marker commits; a failed or crashed staging
+    keeps it, and boot drops any entry a committed marker supersedes. Otherwise voting stays with the promoted lineage until the operator
     re-forms the cluster (https://github.com/nanobpm/nano-bpm/issues/4104).
   - **One promotion at a time, per observer.** A node-wide guard serializes requests on one
     observer, and each partition is staged under its own rebuild lock. There is no single lock

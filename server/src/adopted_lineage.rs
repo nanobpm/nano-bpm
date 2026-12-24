@@ -322,6 +322,30 @@ pub(crate) fn recover_at_boot(
     Ok(Some(record))
 }
 
+/// Durably drops every entry of node `me`'s adoption record that its
+/// COMMITTED promotion marker supersedes (#4280 review), WITHOUT discarding
+/// any voting log: the promoted lineage lives in the member directory. Call
+/// it only after the marker committed. A no-op without a record or marker.
+pub(crate) fn retire_superseded_by_marker(root: &Path, me: u64) -> std::io::Result<()> {
+    let _guard = RECORD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(record) = read_record(root).map_err(std::io::Error::other)? else {
+        return Ok(());
+    };
+    let marker = crate::promoted_lineage::read_marker(root).map_err(std::io::Error::other)?;
+    let before = record.partitions.len();
+    let record = reconcile_with_promotion(record, marker.as_ref(), me);
+    if record.partitions.len() == before {
+        return Ok(());
+    }
+    if record.partitions.is_empty() {
+        crate::promoted_lineage::remove_file_if_present(&record_path(root))?;
+        sync_dir(&raft_dir(root))
+    } else {
+        let bytes = serde_json::to_vec_pretty(&record).map_err(std::io::Error::other)?;
+        write_atomic(&record_path(root), &bytes)
+    }
+}
+
 /// Drops every adoption a committed local promotion of `me` supersedes:
 /// the marker's `(epoch, me)` wins over (or equals) the adopted value. Pure.
 pub(crate) fn reconcile_with_promotion(

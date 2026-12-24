@@ -2483,6 +2483,17 @@ async fn promoted_observer_lineage_survives_a_restart() {
             .unwrap_or_else(|e| panic!("observer p{p} up to {idx:?}: {e}"));
     }
     kill_every_voter(&nodes).await;
+    // #4280 review: the observer already adopted an earlier lineage of p0.
+    // A staged promotion must keep that adoption (record and sender pin)
+    // until its marker commits. Red before the fix: staging retired both.
+    let observer_id = u64::from(OBSERVER);
+    crate::adopted_lineage::record_adoption(root.path(), observer_id, 0, 1, 0)
+        .expect("earlier adoption");
+    observer
+        .receiver_adopted
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(0, (1, 0));
 
     // A promotion that fails part-way commits no marker and discards its
     // staged directories: the node stays an observer.
@@ -2507,6 +2518,15 @@ async fn promoted_observer_lineage_survives_a_restart() {
             "p{p}'s staged lineage is discarded"
         );
     }
+    assert!(
+        crate::adopted_lineage::is_recorded(root.path(), 0),
+        "a failed staging keeps the earlier adoption record"
+    );
+    assert_eq!(
+        observer.receiver_adopted_for(0),
+        Some((1, 0)),
+        "and its pin"
+    );
 
     let report = observer
         .promote_observer(1)
@@ -2518,6 +2538,11 @@ async fn promoted_observer_lineage_survives_a_restart() {
         .expect("committed marker");
     assert_eq!(marker.node, u64::from(OBSERVER));
     assert_eq!(marker.generation, 1);
+    assert!(
+        !crate::adopted_lineage::is_recorded(root.path(), 0),
+        "the committed promotion retires the earlier adoption"
+    );
+    assert_eq!(observer.receiver_adopted_for(0), None);
     for p in 0..3u64 {
         let part = observer.raft_registry().get(p).expect("promoted group");
         create_obs_instance(&part, p).await;
@@ -3243,15 +3268,20 @@ async fn an_unsupersedable_adoption_refuses_the_takeover() {
     shutdown_cluster(&nodes, handles).await;
 }
 
-/// #4280: a reclaim hand-off reservation supersedes the adoption before the
-/// vote can move, so a later Raft core shutdown resumes the node as a voter
-/// of its own lineage instead of installing an empty receiver of the
-/// adopted one. Red before the fix: `is_adopted_receiver` stayed true.
+/// #4280: a reclaim hand-off reservation supersedes the adoption record
+/// before the vote can move, but KEEPS the sender pin while the receiver's
+/// membership is still empty, so the original leader cannot populate it
+/// before the transfer (#4280 review; red before: the reservation cleared
+/// the pin and the original leader was admitted). Once the transfer names
+/// this node a voter the pin is released, and a later Raft core shutdown
+/// resumes the node as a voter of its own lineage instead of installing an
+/// empty receiver of the adopted one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_reclaim_supersedes_the_adoption_before_a_core_shutdown() {
     let (nodes, _peers, handles) = boot_observer_cluster(ReplicationMode::LeaderDurable).await;
     let node = &nodes[1];
     let p = followed_partition(node);
+    let original = leader_view(&nodes[0], p).expect("original leader");
     let root = tempfile::tempdir().expect("tempdir");
     set_promotion_root(node, root.path());
     let observer = u64::from(OBSERVER);
@@ -3261,18 +3291,86 @@ async fn a_reclaim_supersedes_the_adoption_before_a_core_shutdown() {
     node.reserve_handoff_epoch(p, 100, Some(observer))
         .expect("the reservation supersedes the adoption");
     assert!(!crate::adopted_lineage::is_recorded(root.path(), p));
+    assert_eq!(
+        node.receiver_adopted_for(p),
+        Some((99, observer)),
+        "the pin stays until this node is a voter"
+    );
+    let receiver = node.raft_registry().get(p).expect("receiver");
+    assert!(
+        node.refuse_unadopted_raft_sender(p, &receiver, &vote_from(original, 1_000))
+            .await
+            .is_err(),
+        "the original leader cannot populate the empty receiver"
+    );
+
+    // The incumbent's vote transfer names this node a voter.
+    let me = 1u64;
+    let mut members = std::collections::BTreeMap::new();
+    members.insert(me, openraft::BasicNode::new(String::new()));
+    receiver.initialize(members).await.expect("voting role");
+    assert!(
+        eventually(|| node.raft_registry().get(p).is_some_and(|r| {
+            r.raft
+                .metrics()
+                .borrow()
+                .membership_config
+                .membership()
+                .voter_ids()
+                .any(|v| v == me)
+        }))
+        .await
+    );
+    assert!(
+        node.refuse_unadopted_raft_sender(p, &receiver, &vote_from(observer, 1_000))
+            .await
+            .is_ok()
+    );
+    assert_eq!(
+        node.receiver_adopted_for(p),
+        None,
+        "the voting role releases the pin"
+    );
     assert!(!node.is_adopted_receiver(p), "the voter is not a receiver");
 
-    node.raft_registry()
-        .get(p)
-        .expect("hosted")
-        .raft
-        .shutdown()
-        .await
-        .ok();
+    receiver.raft.shutdown().await.ok();
     assert!(node.recover_shutdown_partition(p).await);
     assert!(!node.is_adopted_receiver(p));
     assert_eq!(node.receiver_adopted_for(p), None, "no adopted pin returns");
+    shutdown_cluster(&nodes, handles).await;
+}
+
+/// #4280 review: the leader-durable sole-voter election runs under the
+/// rebuild lock and revalidates the installed core. A newer adoption
+/// installed after the sole-voter check replaces the core, so the stale
+/// check retires neither the new adoption record nor its sender pin. Red
+/// before the fix: the shortcut superseded the newer adoption and cleared
+/// its pin while electing on the retired core.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stale_sole_voter_check_never_retires_a_newer_adoption() {
+    let (nodes, _peers, handles) = boot_observer_cluster(ReplicationMode::LeaderDurable).await;
+    let node = &nodes[1];
+    let p = followed_partition(node);
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(node, root.path());
+    let observer = u64::from(OBSERVER);
+    node.peers.fail_node(OBSERVER).await;
+    node.promote_partition(p, 100).await;
+    assert!(eventually(|| node.i_lead_raft(p)).await, "sole voter");
+    let stale = node.raft_registry().get(p).expect("sole-voter core");
+    assert!(crate::promoted_lineage_server::is_live_sole_voter(
+        &stale, 1
+    ));
+
+    // A newer promotion is adopted between the check and the election.
+    assert!(node.handle_promotion(p, 200, observer).await, "adopted");
+    assert!(crate::adopted_lineage::is_recorded(root.path(), p));
+    assert_eq!(node.elect_sole_voter_core(p, &stale).await, Some(false));
+    assert!(
+        crate::adopted_lineage::is_recorded(root.path(), p),
+        "the newer adoption record stands"
+    );
+    assert_eq!(node.receiver_adopted_for(p), Some((200, observer)));
     shutdown_cluster(&nodes, handles).await;
 }
 

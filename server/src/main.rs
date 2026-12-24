@@ -26656,25 +26656,18 @@ impl ServerImpl {
             // would discard that log and form a competing lineage at a term that
             // ties the incumbent's (the two-lineage split). Elect instead.
             if let Some(part) = self.raft.get(p)
-                && !part.is_shutdown()
-                && {
-                    let metrics = part.raft.metrics();
-                    let m = metrics.borrow();
-                    let voters: Vec<u64> = m.membership_config.membership().voter_ids().collect();
-                    voters == [me]
-                }
-                // #4280: never lead while the adoption record stands.
-                && self.supersede_adoption_before_leading(p, None)
+                && crate::promoted_lineage_server::is_live_sole_voter(&part, me)
             {
-                self.clear_adoption_pin(p);
-                if let Err(e) = part.raft.trigger().elect().await {
-                    tracing::warn!(
-                        partition = p,
-                        "leader-durable: could not trigger election: {e}"
-                    );
+                // #4280: never lead while the adoption record stands; the
+                // rebuild lock serializes this with a concurrent adoption.
+                match self.elect_sole_voter_core(p, &part).await {
+                    Some(true) => {
+                        state.misses.remove(&p);
+                        continue;
+                    }
+                    Some(false) => continue,
+                    None => {}
                 }
-                state.misses.remove(&p);
-                continue;
             }
             if self.designated_successor(p).await == Some(me as u32) {
                 let next_epoch = self.next_promotion_epoch(p);
@@ -26975,8 +26968,9 @@ impl ServerImpl {
     ) -> Option<Arc<crate::raft::RaftPartition>> {
         let topology = self.engine.topology().clone();
         let me = topology.node_id as u64;
-        // #4280: supersede an adoption durably before the new group exists.
-        if !self.supersede_adoption_before_leading(p, None) {
+        // #4280: supersede an adoption durably before the new group exists;
+        // a staged observer promotion retires it only once it commits.
+        if !require_seeded && !self.supersede_adoption_before_leading(p, None) {
             return None;
         }
 
@@ -27041,7 +27035,9 @@ impl ServerImpl {
             part.raft.shutdown().await.ok();
             return None;
         }
-        self.clear_adoption_pin(p);
+        if !require_seeded {
+            self.clear_adoption_pin(p);
+        }
         metrics::record_promote(p);
         // Block until this fresh single-voter group has actually elected itself
         // (its `current_leader` metric reads `me`) before returning. A sole voter
@@ -27321,6 +27317,9 @@ impl ServerImpl {
             &reserved,
         )
         .await?;
+        // #4280 review: the marker committed; only now retire the adoptions.
+        let committed: Vec<u64> = promoted_parts.iter().map(|(p, _, _)| *p).collect();
+        self.retire_adoptions_after_promotion_commit(&committed);
         // Phase 2: every partition is promoted. Publish them (unstage), then
         // announce each and re-add the members as learners, then fence
         // returning voters.

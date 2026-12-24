@@ -647,6 +647,7 @@ impl ServerImpl {
         part: &crate::raft::RaftPartition,
         req: &crate::raft_net::RaftRpcRequest,
     ) -> Result<(), String> {
+        self.release_adoption_pin_once_voter(p, part).await;
         let pinned = self.receiver_adopted_for(p).is_some();
         if !pinned {
             return Ok(());
@@ -757,8 +758,106 @@ impl ServerImpl {
                 "cannot supersede the adoption record (#4280)",
             ));
         }
-        self.clear_adoption_pin(p);
+        // The pin stays: the accepted ack precedes catch-up and the vote
+        // transfer, so the receiver may still hold an empty membership, and
+        // only the pin keeps the original leader out of it until this node
+        // is a voter (#4280 review, [`Self::release_adoption_pin_once_voter`]).
         Ok(())
+    }
+
+    /// Leader-durable sole-voter election (#4280 review): `observed` is the
+    /// live core of `p` whose committed membership named this node the sole
+    /// voter. Under the rebuild lock of `p` (so a concurrent adoption cannot
+    /// install a newer receiver in between) it revalidates that `observed`
+    /// is still the installed core and still the sole voter, supersedes the
+    /// adoption durably, clears the pin and triggers the election.
+    ///
+    /// `Some(true)`: elected. `Some(false)`: the core changed meanwhile, so
+    /// nothing was retired; the next tick re-evaluates. `None`: the adoption
+    /// could not be superseded; the caller falls through (and never leads).
+    pub(crate) async fn elect_sole_voter_core(
+        &self,
+        p: u64,
+        observed: &Arc<crate::raft::RaftPartition>,
+    ) -> Option<bool> {
+        let me = u64::from(self.engine.topology().node_id);
+        let _rebuild_guard = self.partition_rebuild_lock(p).lock_owned().await;
+        let installed = self.raft.get(p);
+        if !sole_voter_core_unchanged(installed.as_ref(), observed, me) {
+            return Some(false);
+        }
+        if !self.supersede_adoption_before_leading(p, None) {
+            return None;
+        }
+        self.clear_adoption_pin(p);
+        if let Err(e) = observed.raft.trigger().elect().await {
+            tracing::warn!(
+                partition = p,
+                "leader-durable: could not trigger election: {e}"
+            );
+        }
+        Some(true)
+    }
+
+    /// Releases the adopted-lineage pin of `p` once the adoption record no
+    /// longer covers `p` (a hand-off reservation retired it) AND the
+    /// receiver's committed membership names this node a voter (#4280
+    /// review): the incumbent's vote transfer established this node's own
+    /// voting role, so the generic lineage guard takes over. Before that the
+    /// pin keeps the original leader out of the empty receiver.
+    pub(crate) async fn release_adoption_pin_once_voter(
+        &self,
+        p: u64,
+        part: &crate::raft::RaftPartition,
+    ) {
+        if self.receiver_adopted_for(p).is_none() {
+            return;
+        }
+        let me = u64::from(self.engine.topology().node_id);
+        // Fail closed: an unreadable record still covers `p`.
+        let recorded = self.observer_promotion_root().is_some_and(|root| {
+            match adopted_lineage::read_record(&root) {
+                Ok(Some(r)) => r.of(p).is_some(),
+                Ok(None) => false,
+                Err(_) => true,
+            }
+        });
+        let voter = part
+            .raft
+            .with_raft_state(move |s| {
+                s.membership_state
+                    .committed()
+                    .membership()
+                    .voter_ids()
+                    .any(|v| v == me)
+            })
+            .await
+            .unwrap_or(false);
+        if crate::adopted_lineage_guard::pin_released(recorded, voter) {
+            self.clear_adoption_pin(p);
+        }
+    }
+
+    /// After a staged observer promotion COMMITTED its marker (#4280
+    /// review): retires every adoption entry the marker supersedes and clears
+    /// those pins. Never before the commit, so a failed or crashed staging
+    /// keeps the previous adoption (record and pin) intact. A failure to
+    /// rewrite the record is safe: boot drops entries the committed marker
+    /// supersedes ([`adopted_lineage::reconcile_with_promotion`]) without
+    /// discarding the promoted lineage's log.
+    pub(crate) fn retire_adoptions_after_promotion_commit(&self, partitions: &[u64]) {
+        if let Some(root) = self.observer_promotion_root() {
+            let me = u64::from(self.engine.topology().node_id);
+            if let Err(e) = adopted_lineage::retire_superseded_by_marker(&root, me) {
+                tracing::warn!(
+                    "observer promotion: cannot retire the superseded adoption record ({e}); \
+                     boot retires it (#4280)"
+                );
+            }
+        }
+        for &p in partitions {
+            self.clear_adoption_pin(p);
+        }
     }
 
     /// Clears the adopted-lineage pin of `p` (#4280): this node now leads,
@@ -891,4 +990,26 @@ pub(crate) fn recovered_receiver_clears_mark(
     leader: u64,
 ) -> bool {
     register == Some((epoch, leader))
+}
+
+/// Whether `part` is a live core whose committed membership names `me` the
+/// sole voter (the leader-durable sole-voter election, #4280).
+pub(crate) fn is_live_sole_voter(part: &crate::raft::RaftPartition, me: u64) -> bool {
+    if part.is_shutdown() {
+        return false;
+    }
+    let metrics = part.raft.metrics();
+    let m = metrics.borrow();
+    let voters: Vec<u64> = m.membership_config.membership().voter_ids().collect();
+    voters == [me]
+}
+
+/// Whether the core `installed` for a partition is still the `observed`
+/// live sole-voter core (#4280 review): a concurrent adoption replaces it.
+pub(crate) fn sole_voter_core_unchanged(
+    installed: Option<&Arc<crate::raft::RaftPartition>>,
+    observed: &Arc<crate::raft::RaftPartition>,
+    me: u64,
+) -> bool {
+    installed.is_some_and(|cur| Arc::ptr_eq(cur, observed)) && is_live_sole_voter(observed, me)
 }

@@ -104,9 +104,30 @@ pub(crate) fn recovery_rebuild(
     (!i_own || peer_leads, !disposable)
 }
 
+/// Whether a receiver's adopted-lineage pin is released (#4280 review):
+/// only once the adoption record no longer covers the partition
+/// (`recorded == false`: a hand-off reservation retired it) AND the
+/// committed membership names this node a voter (`voter`: the incumbent's
+/// vote transfer established its own voting role). Until then the pin keeps
+/// the original leader out of the (possibly empty) receiver.
+pub(crate) fn pin_released(recorded: bool, voter: bool) -> bool {
+    !recorded && voter
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{pin_advances, pin_before_publish, recovery_rebuild, refuses};
+    use super::{pin_advances, pin_before_publish, pin_released, recovery_rebuild, refuses};
+
+    /// #4280 review: an accepted hand-off reservation alone (record retired,
+    /// membership still empty) keeps the pin; only the voting role releases
+    /// it, and a standing record never does.
+    #[test]
+    fn the_pin_is_released_only_once_this_node_is_a_voter() {
+        assert!(!pin_released(false, false));
+        assert!(!pin_released(true, true));
+        assert!(!pin_released(true, false));
+        assert!(pin_released(false, true));
+    }
 
     const NL: u64 = u64::MAX;
 
