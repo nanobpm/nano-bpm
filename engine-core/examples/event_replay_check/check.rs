@@ -6,7 +6,7 @@
 
 use std::collections::BTreeSet;
 
-use nanobpmn_engine_core::{Engine, EngineSnapshot, Event, Replay};
+use nanobpmn_engine_core::{Engine, EngineSnapshot, Event, Replay, State};
 
 /// Event kinds the standby must carry (ADR 0074 section 2 and issue #4334),
 /// by area. The check fails if the applied events contain none of an area's
@@ -211,6 +211,46 @@ fn compare(
     }
 }
 
+/// The snapshot projection omits the in-memory indexes (`serde(skip)`
+/// fields such as `armed_timers_by_due`), so equal projections can hide a
+/// wrongly maintained index. Every replayed engine's whole `State`, indexes
+/// included, must therefore equal the `State` rebuilt from its own snapshot
+/// (the restore path rebuilds every index from the persisted state). Compares
+/// whole states, so a new index is covered without being listed here.
+pub fn check_indexes(name: &str, replayed: &State, rebuilt: &State) -> Result<(), String> {
+    if replayed == rebuilt {
+        return Ok(());
+    }
+    let a = format!("{replayed:#?}");
+    let b = format!("{rebuilt:#?}");
+    let (al, bl): (Vec<&str>, Vec<&str>) = (a.lines().collect(), b.lines().collect());
+    let at = al
+        .iter()
+        .zip(&bl)
+        .position(|(x, y)| x != y)
+        .unwrap_or(al.len().min(bl.len()));
+    // The enclosing field: the nearest less-indented line above the change.
+    let indent = |l: &str| l.len() - l.trim_start().len();
+    let here = al.get(at).or(bl.get(at)).copied().unwrap_or("");
+    let field = al[..at.min(al.len())]
+        .iter()
+        .rev()
+        .find(|l| indent(l) <= 4 && indent(l) < indent(here).max(1))
+        .map_or("?", |l| l.trim());
+    Err(format!(
+        "{name}: this build's in-memory indexes after replay differ from the ones rebuilt \
+         from the replayed state (an event's index maintenance changed), near `{field}`:\n  \
+         replayed: {}\n  rebuilt:  {}",
+        al.get(at).map_or("<end>", |l| l.trim()),
+        bl.get(at).map_or("<end>", |l| l.trim()),
+    ))
+}
+
+fn indexes(name: &str, engine: &Engine) -> Result<(), String> {
+    let rebuilt = Engine::from_snapshot(engine.snapshot());
+    check_indexes(name, engine.state(), rebuilt.state())
+}
+
 fn kind(event: &Event) -> Result<String, String> {
     let v = serde_json::to_value(event).map_err(|e| e.to_string())?;
     match v {
@@ -273,11 +313,9 @@ pub fn run(input: &Input) -> Result<String, String> {
         }
         tail_len += r.events.len();
         standby.apply_replayed_events(r.events.iter().cloned());
-        compare(
-            &format!("snapshot + tail, after entry {}", r.i),
-            &projection(&standby)?,
-            at,
-        )?;
+        let name = format!("snapshot + tail, after entry {}", r.i);
+        compare(&name, &projection(&standby)?, at)?;
+        indexes(&name, &standby)?;
     }
 
     // 2. Full replay from empty: the no-snapshot recovery path, compared
@@ -288,11 +326,10 @@ pub fn run(input: &Input) -> Result<String, String> {
         for e in &r.events {
             full.push(e);
         }
-        compare(
-            &format!("full replay, after entry {}", r.i),
-            &projection(&full.engine())?,
-            at,
-        )?;
+        let name = format!("full replay, after entry {}", r.i);
+        let engine = full.engine();
+        compare(&name, &projection(&engine)?, at)?;
+        indexes(&name, &engine)?;
     }
 
     Ok(format!(

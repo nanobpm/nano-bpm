@@ -205,3 +205,26 @@ fn reused_key_is_detected() {
     let err = check::run(&input).unwrap_err();
     assert!(err.contains("would re-mint a live key"), "{err}");
 }
+
+/// The snapshot projection omits `serde(skip)` indexes, so a replay that
+/// leaves an index wrong while the persisted state is right must still fail
+/// (review of https://github.com/nanobpm/nano-bpm/pull/4350).
+#[test]
+fn wrong_index_alone_is_detected() {
+    let input = generate();
+    let live = Engine::from_snapshot(serde_json::from_slice(&input.live).unwrap());
+    let rebuilt = live.state().clone();
+    check::check_indexes("same", live.state(), &rebuilt).unwrap();
+    // A due-timer entry whose timer the persisted state does not hold.
+    let mut broken = rebuilt.clone();
+    broken.armed_timers_by_due.insert((1, u64::MAX));
+    let err = check::check_indexes("broken", &broken, &rebuilt).unwrap_err();
+    assert!(err.contains("armed_timers_by_due"), "{err}");
+    // A parent -> child entry the persisted state does not hold.
+    let mut broken = rebuilt.clone();
+    broken
+        .children_by_parent
+        .insert(u64::MAX, Default::default());
+    let err = check::check_indexes("broken", &broken, &rebuilt).unwrap_err();
+    assert!(err.contains("children_by_parent"), "{err}");
+}
