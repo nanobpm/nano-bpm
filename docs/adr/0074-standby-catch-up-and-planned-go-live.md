@@ -219,7 +219,15 @@ The standby reports lag in events and bytes, and `ready` only when:
   and, per read-model table, row counts plus a digest of row values (including timestamps such as
   `end_date_ms`), so a history that has the right rows with wrong dates fails the check. Across releases the engine digest can differ only by format;
   the check then compares a release-neutral projection (instance, job, timer, incident and message
-  keys with their states). **(open)** Defining that projection is issue I3.
+  keys with their states). The read-model side needs the same treatment: offline migration
+  rewrites storage metadata (`meta.schema_version`, `meta.schema_fingerprint`, backfill keys,
+  `read-model/src/store.rs:6440-6465`) and can add or backfill columns, so raw row-value equality
+  would reject a valid upgrade. The read-model digest is therefore computed over a schema-normalized
+  history projection: the `meta` table and other storage bookkeeping are excluded, and each table
+  contributes only the columns both release schemas define, with columns a migration backfills
+  compared after the same backfill runs on both sides. Same-release checks use the full digest.
+  **(open)** Defining both projections (engine and read-model), and how a migration declares which
+  columns it changes, is issue I3.
 
 ### 5. Go-live state machine and the durable fence
 
@@ -367,7 +375,9 @@ behind the shared kernel, so there is one implementation and two triggers, not t
   the standby's recovery accepts it, engine digest and read-model counts match at `B`; a test that
   fails on any unclassified file in a real data directory; measured source cost on 9 GB.
 - **I3. Tail, lag and ready.** Event tail with journal-first apply, exporter projection, lag metrics,
-  segment hold with byte budget, and the release-neutral consistency projection. Acceptance: under
+  segment hold with byte budget, and the release-neutral consistency projections (engine, and
+  schema-normalized read-model history). Acceptance: across a read-model schema migration the
+  normalized digests match while metadata differs; under
   load, the standby's digest equals the source's at matching positions; a standby that falls behind
   the budget is told to re-copy and the source's disk stays bounded; an unknown event variant stops
   the tail.
