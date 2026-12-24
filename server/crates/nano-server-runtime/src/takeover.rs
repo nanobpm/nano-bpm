@@ -151,8 +151,14 @@ pub enum SourcePhase {
 pub enum SourceAction {
     /// The operator starts the go-live (S0 -> S1).
     BeginDrain,
-    /// The standby's `applied(F)` arrived: write the fence durably (S1 -> S3).
-    Fence,
+    /// An `applied(F)` arrived: write the fence durably (S1 -> S3) only when
+    /// it acknowledges THIS drain attempt's `F` (`ack_current`). A stale
+    /// acknowledgement from an aborted attempt (an older, smaller `F`) never
+    /// fences.
+    Fence {
+        /// The acknowledgement names the current attempt's fence position.
+        ack_current: bool,
+    },
     /// The go-live timed out before the fence: resume writes (S1 -> S0).
     Abort,
     /// Crash and restart: only the durable fence survives.
@@ -163,7 +169,7 @@ pub enum SourceAction {
 pub fn source_step(phase: SourcePhase, action: SourceAction) -> SourcePhase {
     match (phase, action) {
         (SourcePhase::Serving, SourceAction::BeginDrain) => SourcePhase::Draining,
-        (SourcePhase::Draining, SourceAction::Fence) => SourcePhase::Fenced,
+        (SourcePhase::Draining, SourceAction::Fence { ack_current: true }) => SourcePhase::Fenced,
         (SourcePhase::Draining, SourceAction::Abort) => SourcePhase::Serving,
         (SourcePhase::Fenced, _) => SourcePhase::Fenced,
         (_, SourceAction::Restart) => SourcePhase::Serving,
@@ -192,15 +198,21 @@ pub enum StandbyPhase {
 /// What happens to the standby.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StandbyAction {
-    /// It applied and fsynced through the source's final position `F`.
+    /// It applied and fsynced through the source's final position `F` (also
+    /// from `Applied`, when a new drain attempt announces a later `F`).
     ApplyThroughFence,
-    /// The source's `fenced(F, this standby)` reply arrived: record it.
-    RecordFenceProof,
+    /// The source's `fenced(F, this standby)` reply arrived: record it only
+    /// when its `F` is the one this standby applied through (`matches_applied`).
+    RecordFenceProof {
+        /// The reply's fence position equals the standby's applied position.
+        matches_applied: bool,
+    },
     /// Try to lead (through [`decide_takeover`]).
     Lead,
     /// It saw the source serve again (aborted go-live): back to tailing.
     SourceResumed,
-    /// Crash and restart: every recorded phase survives.
+    /// Crash and restart (ADR 0074 section 5): before the fence proof the
+    /// standby restarts in `Tailing`; the recorded proof and `Leading` survive.
     Restart,
 }
 
@@ -211,9 +223,18 @@ pub fn standby_step(
     num_partitions: u64,
 ) -> StandbyPhase {
     match (phase, action) {
-        (StandbyPhase::Tailing, StandbyAction::ApplyThroughFence) => StandbyPhase::Applied,
-        (StandbyPhase::Applied, StandbyAction::RecordFenceProof) => StandbyPhase::FenceProof,
-        (StandbyPhase::Applied, StandbyAction::SourceResumed) => StandbyPhase::Tailing,
+        (StandbyPhase::Tailing | StandbyPhase::Applied, StandbyAction::ApplyThroughFence) => {
+            StandbyPhase::Applied
+        }
+        (
+            StandbyPhase::Applied,
+            StandbyAction::RecordFenceProof {
+                matches_applied: true,
+            },
+        ) => StandbyPhase::FenceProof,
+        (StandbyPhase::Applied, StandbyAction::SourceResumed | StandbyAction::Restart) => {
+            StandbyPhase::Tailing
+        }
         (StandbyPhase::Applied | StandbyPhase::FenceProof, StandbyAction::Lead) => {
             let planned = TakeoverTrigger::Planned {
                 fence_proof: phase == StandbyPhase::FenceProof,
@@ -240,67 +261,87 @@ pub fn standby_may_lead(phase: StandbyPhase) -> bool {
 pub(crate) mod model {
     use super::*;
 
+    /// The highest drain attempt modelled (attempts are numbered 1..=MAX;
+    /// 0 is "none"). Each attempt has a larger fence position `F`.
+    pub(crate) const MAX_ATTEMPT: u8 = 3;
+
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     pub(crate) struct System {
         pub source: SourcePhase,
         pub standby: StandbyPhase,
-        /// `Draining` announced to the standby (it may apply through `F`).
-        pub drain_msg: bool,
-        /// `applied(F)` in flight to the source.
-        pub applied_msg: bool,
-        /// `fenced(F, standby)` in flight to the standby.
-        pub fenced_msg: bool,
+        /// The source's current (or last) drain attempt; its `F`.
+        pub attempt: u8,
+        /// The attempt whose `F` the standby applied through (0: none).
+        pub applied_at: u8,
+        /// `Draining(F of attempt)` announced to the standby (0: none).
+        pub drain_msg: u8,
+        /// `applied(F of attempt)` in flight to the source (0: none).
+        pub applied_msg: u8,
+        /// `fenced(F of attempt, standby)` in flight to the standby (0: none).
+        pub fenced_msg: u8,
     }
 
     pub(crate) const INITIAL: System = System {
         source: SourcePhase::Serving,
         standby: StandbyPhase::Tailing,
-        drain_msg: false,
-        applied_msg: false,
-        fenced_msg: false,
+        attempt: 0,
+        applied_at: 0,
+        drain_msg: 0,
+        applied_msg: 0,
+        fenced_msg: 0,
     };
 
     /// Number of distinct system steps.
-    pub(crate) const STEPS: u8 = 12;
+    pub(crate) const STEPS: u8 = 13;
 
-    /// Applies step `k` (0..STEPS). Messages may be lost or arrive late.
+    /// Applies step `k` (0..STEPS). Messages may be lost, re-sent or arrive
+    /// late, including after the attempt they belong to was aborted.
     pub(crate) fn step(s: System, k: u8) -> System {
         let mut n = s;
         match k {
-            0 => {
+            0 if s.attempt < MAX_ATTEMPT => {
                 n.source = source_step(s.source, SourceAction::BeginDrain);
                 if n.source == SourcePhase::Draining && s.source == SourcePhase::Serving {
-                    n.drain_msg = true;
+                    n.attempt = s.attempt.saturating_add(1);
+                    n.drain_msg = n.attempt;
                 }
             }
-            1 if s.applied_msg => {
-                n.applied_msg = false;
+            1 if s.applied_msg != 0 => {
+                n.applied_msg = 0;
                 let before = s.source;
-                n.source = source_step(s.source, SourceAction::Fence);
+                n.source = source_step(
+                    s.source,
+                    SourceAction::Fence {
+                        ack_current: s.applied_msg == s.attempt,
+                    },
+                );
                 if before == SourcePhase::Draining && n.source == SourcePhase::Fenced {
-                    n.fenced_msg = true;
+                    n.fenced_msg = s.attempt;
                 }
             }
-            2 => {
-                n.source = source_step(s.source, SourceAction::Abort);
-            }
-            3 => {
-                n.source = source_step(s.source, SourceAction::Restart);
-            }
+            2 => n.source = source_step(s.source, SourceAction::Abort),
+            3 => n.source = source_step(s.source, SourceAction::Restart),
             // A fenced source answers a re-asking standby again.
-            4 if s.source == SourcePhase::Fenced => n.fenced_msg = true,
-            5 if s.drain_msg => {
-                n.drain_msg = false;
+            4 if s.source == SourcePhase::Fenced => n.fenced_msg = s.attempt,
+            5 if s.drain_msg != 0 => {
+                n.drain_msg = 0;
                 n.standby = standby_step(s.standby, StandbyAction::ApplyThroughFence, 1);
-                if n.standby == StandbyPhase::Applied && s.standby == StandbyPhase::Tailing {
-                    n.applied_msg = true;
+                if n.standby == StandbyPhase::Applied {
+                    n.applied_at = s.drain_msg;
+                    n.applied_msg = s.drain_msg;
                 }
             }
             // The standby re-sends `applied(F)` while it waits.
-            6 if s.standby == StandbyPhase::Applied => n.applied_msg = true,
-            7 if s.fenced_msg => {
-                n.fenced_msg = false;
-                n.standby = standby_step(s.standby, StandbyAction::RecordFenceProof, 1);
+            6 if s.standby == StandbyPhase::Applied => n.applied_msg = s.applied_at,
+            7 if s.fenced_msg != 0 => {
+                n.fenced_msg = 0;
+                n.standby = standby_step(
+                    s.standby,
+                    StandbyAction::RecordFenceProof {
+                        matches_applied: s.fenced_msg == s.applied_at,
+                    },
+                    1,
+                );
             }
             8 => n.standby = standby_step(s.standby, StandbyAction::Lead, 1),
             9 if s.source == SourcePhase::Serving => {
@@ -309,27 +350,51 @@ pub(crate) mod model {
             10 => n.standby = standby_step(s.standby, StandbyAction::Restart, 1),
             // Lose any in-flight message.
             11 => {
-                n.drain_msg = false;
-                n.applied_msg = false;
-                n.fenced_msg = false;
+                n.drain_msg = 0;
+                n.applied_msg = 0;
+                n.fenced_msg = 0;
             }
+            // A draining source re-announces its `F`.
+            12 if s.source == SourcePhase::Draining => n.drain_msg = s.attempt,
             _ => {}
+        }
+        if n.standby == StandbyPhase::Tailing {
+            n.applied_at = 0;
         }
         n
     }
 
-    /// The inductive invariant: a fence proof (held, in flight or acted on)
-    /// exists only once the source is durably fenced. It implies [`safe`].
+    /// The inductive invariant. Messages only name attempts that exist, and a
+    /// fence proof (in flight, held or acted on) exists only once the source
+    /// is durably fenced at the SAME attempt's `F` the standby applied.
+    /// It implies [`safe`].
     pub(crate) fn inv(s: System) -> bool {
-        let proof_exists = s.fenced_msg
-            || s.standby == StandbyPhase::FenceProof
-            || s.standby == StandbyPhase::Leading;
-        !proof_exists || s.source == SourcePhase::Fenced
+        if s.attempt > MAX_ATTEMPT
+            || s.drain_msg > s.attempt
+            || s.applied_msg > s.attempt
+            || s.applied_at > s.attempt
+        {
+            return false;
+        }
+        let applied = matches!(
+            s.standby,
+            StandbyPhase::Applied | StandbyPhase::FenceProof | StandbyPhase::Leading
+        );
+        if applied != (s.applied_at != 0) {
+            return false;
+        }
+        if s.fenced_msg != 0 && !(s.source == SourcePhase::Fenced && s.fenced_msg == s.attempt) {
+            return false;
+        }
+        let proof_held = matches!(s.standby, StandbyPhase::FenceProof | StandbyPhase::Leading);
+        !proof_held || (s.source == SourcePhase::Fenced && s.applied_at == s.attempt)
     }
 
-    /// Never two nodes able to lead.
+    /// Never two nodes able to lead, and a leading standby applied through
+    /// the fence the source actually wrote.
     pub(crate) fn safe(s: System) -> bool {
         !(source_may_lead(s.source) && standby_may_lead(s.standby))
+            && (!standby_may_lead(s.standby) || s.applied_at == s.attempt)
     }
 }
 
@@ -419,7 +484,8 @@ mod tests {
             }),
             Err(TakeoverRefusal::NoFenceProof)
         );
-        // Lead, restart, lead again: still not serving without the proof.
+        // Lead, restart, lead again: still not serving without the proof,
+        // and the restart before the fence returns to Tailing (ADR 0074 s5).
         let mut p = StandbyPhase::Applied;
         for a in [
             StandbyAction::Lead,
@@ -429,7 +495,7 @@ mod tests {
             p = standby_step(p, a, 1);
             assert!(!standby_may_lead(p));
         }
-        assert_eq!(p, StandbyPhase::Applied);
+        assert_eq!(p, StandbyPhase::Tailing);
     }
 
     #[test]
@@ -468,13 +534,38 @@ mod tests {
         );
         // Abort only before the fence; fence only while draining.
         assert_eq!(
-            source_step(SourcePhase::Serving, SourceAction::Fence),
+            source_step(
+                SourcePhase::Serving,
+                SourceAction::Fence { ack_current: true }
+            ),
             SourcePhase::Serving
         );
-        // Standby: recorded phases survive a restart; a proof leads.
+        // A stale acknowledgement never fences.
+        assert_eq!(
+            source_step(
+                SourcePhase::Draining,
+                SourceAction::Fence { ack_current: false }
+            ),
+            SourcePhase::Draining
+        );
+        assert_eq!(
+            standby_step(
+                StandbyPhase::Applied,
+                StandbyAction::RecordFenceProof {
+                    matches_applied: false
+                },
+                1
+            ),
+            StandbyPhase::Applied
+        );
+        // Standby: before the fence proof a restart returns to Tailing
+        // (ADR 0074 section 5); the proof and Leading survive.
+        assert_eq!(
+            standby_step(StandbyPhase::Applied, StandbyAction::Restart, 1),
+            StandbyPhase::Tailing
+        );
         for p in [
             StandbyPhase::Tailing,
-            StandbyPhase::Applied,
             StandbyPhase::FenceProof,
             StandbyPhase::Leading,
         ] {
@@ -489,6 +580,41 @@ mod tests {
             standby_step(StandbyPhase::Tailing, StandbyAction::Lead, 1),
             StandbyPhase::Tailing
         );
+    }
+
+    /// Copilot's trace `[0, 5, 2, 0, 1, 7, 8]`: apply at F1, abort, drain
+    /// again (F2), then the stale `applied(F1)` arrives. It must not fence,
+    /// so the standby never leads on F1.
+    #[test]
+    fn stale_ack_from_aborted_attempt_never_fences() {
+        let mut s = INITIAL;
+        for k in [0u8, 5, 2, 0, 1, 7, 8] {
+            s = step(s, k);
+            assert!(safe(s) && inv(s), "{s:?}");
+        }
+        assert_eq!(s.source, SourcePhase::Draining);
+        assert_ne!(s.standby, StandbyPhase::Leading);
+        // Re-applying through F2 then completes the handover.
+        for k in [12u8, 5, 1, 7, 8] {
+            s = step(s, k);
+        }
+        assert_eq!(s.standby, StandbyPhase::Leading);
+        assert_eq!(s.applied_at, s.attempt);
+    }
+
+    /// A standby that crashes after `applied(F)` but before the fence
+    /// restarts in Tailing; a re-announce lets the go-live finish.
+    #[test]
+    fn standby_restart_before_fence_retails() {
+        let mut s = INITIAL;
+        for k in [0u8, 5, 10] {
+            s = step(s, k);
+        }
+        assert_eq!(s.standby, StandbyPhase::Tailing);
+        for k in [11u8, 12, 5, 1, 7, 8] {
+            s = step(s, k);
+        }
+        assert_eq!(s.standby, StandbyPhase::Leading);
     }
 
     /// Exhaustive search of every reachable state of the go-live model
@@ -556,6 +682,8 @@ mod proofs {
         let s = System {
             source: any_source(),
             standby: any_standby(),
+            attempt: kani::any(),
+            applied_at: kani::any(),
             drain_msg: kani::any(),
             applied_msg: kani::any(),
             fenced_msg: kani::any(),
@@ -570,6 +698,7 @@ mod proofs {
         kani::cover!(
             s.standby == StandbyPhase::Applied && n.standby == StandbyPhase::Applied && k == 8
         );
+        kani::cover!(k == 1 && s.applied_msg != 0 && s.applied_msg != s.attempt);
     }
     /// `decide_takeover` is total, and a planned takeover succeeds exactly
     /// with both the fence proof and the applied position.
