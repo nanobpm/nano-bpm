@@ -677,7 +677,12 @@ The identity endpoints answer in Camunda's shapes, with these differences:
   the `create*` operations, 403 on `deleteUser`). Nano declares them
   (`spec-patches/patches.yaml`) and answers them, never 500, as Camunda
   does; `identity_rejections_answer_camunda_status` guards every identity
-  write against every kind (#2832).
+  write against every kind (#2832), and every identity read against the
+  kinds it can return (#4362). The reads that needed it are the five
+  `search*ForTenant` member searches, which upstream declares with only a
+  200 (Nano adds 400, 401, 403, 404 and 500, as on the group and role
+  member searches), and `getAuthorization`, which lacks the 400 of a
+  malformed key.
 - **Users are not required to exist** (`local_users_enabled` is false, see
   *Identity entities are engine state*): memberships and authorization owners
   may name identity-provider users. A user created through `POST /v2/users`
