@@ -209,21 +209,44 @@ pub(super) async fn live_latchable_gate(
 /// log would otherwise see the latch unset while a member is down, and
 /// strip or downgrade its first batch irreversibly. Returns at once on a
 /// non-leader (its proposal is refused) or once Raft shuts down.
-async fn wait_for_current_term_applied(raft: &openraft::Raft<RaftConfig>) {
+///
+/// Returns the leadership term the gates are gathered for: `Some(term)`
+/// only when this node is leader of `term` and applied its entry.
+async fn wait_for_current_term_applied(raft: &openraft::Raft<RaftConfig>) -> Option<u64> {
     let mut rx = raft.metrics();
     loop {
-        let ready = {
+        let (ready, term) = {
             let m = rx.borrow_and_update();
-            super::capability_activation::latch_state_current(
-                m.state == openraft::ServerState::Leader,
+            let leader = m.state == openraft::ServerState::Leader;
+            let ready = super::capability_activation::latch_state_current(
+                leader,
                 m.current_term,
                 m.last_applied.map(|l| l.leader_id.term),
-            )
+            );
+            (ready, leader.then_some(m.current_term))
         };
-        if ready || rx.changed().await.is_err() {
-            return;
+        if ready {
+            return term;
+        }
+        if rx.changed().await.is_err() {
+            return None;
         }
     }
+}
+
+/// Whether gates gathered for `gathered_term` may still gate a proposal
+/// from this node now (#4237 review): see
+/// [`super::capability_activation::gates_bound_to_term`].
+pub(super) fn latchable_gates_bound(
+    raft: &openraft::Raft<RaftConfig>,
+    gathered_term: Option<u64>,
+) -> bool {
+    let m = raft.metrics().borrow().clone();
+    super::capability_activation::gates_bound_to_term(
+        gathered_term,
+        m.state == openraft::ServerState::Leader,
+        m.current_term,
+    )
 }
 
 /// One batch's verdict for every [`LATCHABLE_FEATURES`] gate (#4237): open
@@ -233,6 +256,9 @@ async fn wait_for_current_term_applied(raft: &openraft::Raft<RaftConfig>) {
 pub(super) struct LatchableGates {
     open: [bool; LATCHABLE_FEATURES.len()],
     due: Vec<&'static str>,
+    /// The leadership term the verdicts were gathered for (`None`: not
+    /// leader at gather time); a proposal is refused unless still bound.
+    term: Option<u64>,
 }
 
 impl LatchableGates {
@@ -243,7 +269,7 @@ impl LatchableGates {
         transport: &dyn RaftTransport,
         engine: &DeepthiHandle,
     ) -> Self {
-        wait_for_current_term_applied(raft).await;
+        let term = wait_for_current_term_applied(raft).await;
         let latched: [bool; LATCHABLE_FEATURES.len()] = engine
             .with(|journal| LATCHABLE_FEATURES.map(|f| journal.capability_activated(f)))
             .await;
@@ -252,6 +278,19 @@ impl LatchableGates {
             if !latched[i] {
                 live[i] = live_latchable_gate(raft, transport, feature).await;
             }
+        }
+        // A dependent opens only alongside its prerequisite in this same
+        // verdict (latched or live), so v2 never activates without v1.
+        let mut either = [false; LATCHABLE_FEATURES.len()];
+        for i in 0..either.len() {
+            either[i] = latched[i] || live[i];
+        }
+        super::capability_activation::close_unmet_dependencies(
+            &mut either,
+            &super::capability_activation::latchable_requirements(),
+        );
+        for i in 0..live.len() {
+            live[i] = live[i] && either[i];
         }
         let latch_gate = live.iter().any(|open| *open)
             && cluster_capability_gate(raft, transport, FEATURE_CAPABILITY_ACTIVATION_LATCH).await;
@@ -263,7 +302,12 @@ impl LatchableGates {
         for i in 0..open.len() {
             open[i] = latched[i] || live[i];
         }
-        Self { open, due }
+        Self { open, due, term }
+    }
+
+    /// Whether these verdicts may still gate a proposal from this node.
+    pub(super) fn bound(&self, raft: &openraft::Raft<RaftConfig>) -> bool {
+        latchable_gates_bound(raft, self.term)
     }
 
     /// Whether `feature`'s gate is open for this batch. A feature outside
@@ -969,6 +1013,16 @@ impl Batcher {
                 let batch = ReplicatedBatch::new(items)
                     .with_digest(claim)
                     .with_digest_cutover(cutover);
+                // #4237 review: the latchable verdicts are only valid for
+                // the leadership term they were gathered in. A node promoted
+                // (or re-elected) since may hold a stale latch view, so
+                // refuse the batch retryably rather than propose it.
+                if !latchable.bound(&raft) {
+                    for s in subs {
+                        let _ = s.resp.send(Err(ProposeError::Leader));
+                    }
+                    continue;
+                }
                 let written = raft.client_write(batch).await;
                 cutover_done = next_cutover_latch(
                     cutover_done,

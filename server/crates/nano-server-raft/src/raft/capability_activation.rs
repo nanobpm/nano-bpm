@@ -101,9 +101,91 @@ pub fn latch_state_current(
     !is_leader || last_applied_term == Some(current_term)
 }
 
+/// The gate-to-proposal term binding (#4237 review): a batch's latchable
+/// gates were gathered for leadership term `gathered_term` (`None` when the
+/// node was not leader, so the applied-state barrier was skipped). They may
+/// gate a proposal only while the node is still leader of that same term: a
+/// node promoted, or re-elected, after the gather may hold a stale latch view
+/// that would strip data an intervening activation now requires. Total.
+pub fn gates_bound_to_term(gathered_term: Option<u64>, is_leader: bool, current_term: u64) -> bool {
+    is_leader && gathered_term == Some(current_term)
+}
+
+/// The capability dependency rule (#4237 review): a feature in
+/// [`LATCHABLE_FEATURES`] may open (and so activate) only while every
+/// feature it builds on is open in the same verdict. `requires[i]` is the
+/// index `i` depends on, if any. Applied in index order so a chain resolves
+/// when prerequisites precede dependents. Total: out-of-range indices are
+/// treated as closed.
+pub fn close_unmet_dependencies(open: &mut [bool], requires: &[Option<usize>]) {
+    let mut i = 0;
+    while i < open.len() && i < requires.len() {
+        if let Some(dep) = requires[i] {
+            let dep_open = dep < open.len() && dep != i && open[dep];
+            if !dep_open {
+                open[i] = false;
+            }
+        }
+        i += 1;
+    }
+}
+
+/// For each [`LATCHABLE_FEATURES`] entry, the index of the feature it
+/// requires: `stored-value-bounds-v2` refines the v1 bounds and is applied
+/// only on an entry that also carries v1, so it must never open alone.
+pub fn latchable_requirements() -> [Option<usize>; LATCHABLE_FEATURES.len()] {
+    let mut req = [None; LATCHABLE_FEATURES.len()];
+    let v1 = LATCHABLE_FEATURES
+        .iter()
+        .position(|f| *f == FEATURE_STORED_VALUE_BOUNDS);
+    let v2 = LATCHABLE_FEATURES
+        .iter()
+        .position(|f| *f == FEATURE_STORED_VALUE_BOUNDS_V2);
+    if let (Some(v1), Some(v2)) = (v1, v2)
+        && let Some(slot) = req.get_mut(v2)
+    {
+        *slot = Some(v1);
+    }
+    req
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A follower-started gather, or one from an earlier term, never gates
+    /// a proposal of the node's current leadership.
+    #[test]
+    fn gates_are_bound_to_the_gathering_leader_term() {
+        assert!(gates_bound_to_term(Some(5), true, 5));
+        assert!(!gates_bound_to_term(None, true, 5), "promoted after gather");
+        assert!(!gates_bound_to_term(Some(4), true, 5), "re-elected");
+        assert!(!gates_bound_to_term(Some(5), false, 5), "lost leadership");
+        assert!(!gates_bound_to_term(None, false, 5));
+    }
+
+    /// v1 down, v2 up (a member reconnected between the probes): v2 must
+    /// not open, so it is never activated alone.
+    #[test]
+    fn stored_value_bounds_v2_never_opens_without_v1() {
+        let req = latchable_requirements();
+        let pos = |f: &str| LATCHABLE_FEATURES.iter().position(|x| *x == f).unwrap();
+        let (v1, v2) = (
+            pos(FEATURE_STORED_VALUE_BOUNDS),
+            pos(FEATURE_STORED_VALUE_BOUNDS_V2),
+        );
+        for (o1, o2) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut open = [false; LATCHABLE_FEATURES.len()];
+            open[v1] = o1;
+            open[v2] = o2;
+            close_unmet_dependencies(&mut open, &req);
+            assert_eq!(open[v1], o1);
+            assert_eq!(open[v2], o1 && o2);
+        }
+        let mut open = [true, true];
+        close_unmet_dependencies(&mut open, &[None, Some(7)]);
+        assert_eq!(open, [true, false], "out-of-range dependency is closed");
+    }
 
     /// A leader whose log caught up but whose apply lags behind its own
     /// term (an earlier leader's activation committed, not yet applied)
