@@ -294,12 +294,16 @@ export function severityLevel(score) {
  */
 function resolveSarifRule(res, component, extensions) {
   const rules = component?.rules ?? [];
-  const rawIndex = res.ruleIndex !== undefined ? res.ruleIndex : res.rule?.index;
-  const id = res.ruleId ?? res.rule?.id;
+  // Every alias is a reference in its own right: `ruleIndex` and `rule.index`,
+  // `ruleId` and `rule.id` are each checked, never one in place of the other,
+  // so a nested reference to a critical rule cannot hide behind a top-level one.
+  const indexes = [res.ruleIndex, res.rule?.index].filter((i) => i !== undefined && i !== -1);
+  const ids = [res.ruleId, res.rule?.id].filter((i) => i !== undefined);
+  const id = ids[0];
   const guid = res.rule?.guid;
   const found = [];
   let ok = Boolean(component);
-  if (rawIndex !== undefined && rawIndex !== -1) {
+  for (const rawIndex of indexes) {
     const rule = Number.isInteger(rawIndex) && rawIndex >= 0 ? rules[rawIndex] : undefined;
     if (rule) found.push(rule);
     else ok = false;
@@ -313,7 +317,7 @@ function resolveSarifRule(res, component, extensions) {
     if (rule) found.push(rule);
     else ok = false;
   };
-  if (id !== undefined) lookup("id", id);
+  for (const each of ids) lookup("id", each);
   if (guid !== undefined) lookup("guid", guid);
   const rule = found[0];
   const resolved = ok && found.length > 0 && found.every((r) => r === rule);

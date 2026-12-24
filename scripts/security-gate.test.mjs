@@ -257,6 +257,11 @@ describe("sarifAlerts", () => {
       ["ruleIndex, ruleId and guid agreeing", { ruleIndex: 1, ruleId: "r/crit", rule: { guid: CRIT.guid } }, "critical"],
       ["scoped index and id agreeing", { rule: { index: 0, id: "r/ext", toolComponent: { index: 0 } } }, "high"],
       ["ruleIndex of an unrated rule, ruleId of a critical one", { ruleIndex: 0, ruleId: "r/crit" }, "critical"],
+      ["ruleIndex of an unrated rule, rule.index of a critical one", { ruleIndex: 0, rule: { index: 1 } }, "critical"],
+      ["ruleId of an unrated rule, rule.id of a critical one", { ruleId: "r/quality", rule: { id: "r/crit" } }, "critical"],
+      ["ruleIndex -1 with rule.index of a critical one", { ruleIndex: -1, rule: { index: 1 } }, "critical"],
+      ["ruleIndex and rule.index agreeing", { ruleIndex: 0, rule: { index: 0 } }, null],
+      ["ruleId and rule.id agreeing", { ruleId: "r/quality", rule: { id: "r/quality" } }, null],
       ["ruleIndex of a low rule, ruleId of a critical one", { ruleIndex: 2, ruleId: "r/crit" }, "critical"],
       ["ruleId and guid naming different rules", { ruleId: "r/low", rule: { guid: CRIT.guid } }, "critical"],
       // invalid
