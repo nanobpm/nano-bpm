@@ -260,6 +260,7 @@ pub const RESOURCE_META: ResourceDecl = ResourceDecl {
     name: "resources",
     table: "resources",
     key_column: "resource_key",
+    identity: &[],
     fields: &[
         FieldDecl {
             name: "resourceKey",
@@ -2683,7 +2684,7 @@ mod tests {
                 for cursor in [
                     None,
                     Some(Cursor {
-                        sort_value: Value::Int(1),
+                        sort_values: vec![Value::Int(1)],
                         key: 10,
                     }),
                 ] {
@@ -2691,13 +2692,13 @@ mod tests {
                         if let Some(Sort { field, .. }) = sort
                             && field != "version"
                         {
-                            c.sort_value = Value::Text("id-1".into());
+                            c.sort_values = vec![Value::Text("id-1".into())];
                         }
                         c
                     });
                     let spec = QuerySpec {
                         predicates: predicates.clone(),
-                        sort: sort.clone(),
+                        sort: sort.clone().into_iter().collect(),
                         cursor: cursor.clone(),
                         direction: PageDirection::After,
                         limit: 10,
@@ -2737,10 +2738,10 @@ mod tests {
                     Op::Eq,
                     vec![Value::Text("id-1".into())],
                 )],
-                sort: Some(Sort {
+                sort: vec![Sort {
                     field: "version".into(),
                     descending,
-                }),
+                }],
                 limit: 10,
                 ..QuerySpec::default()
             };
@@ -2786,10 +2787,10 @@ mod tests {
                     assert_eq!(k, 1, "{n} missing after reopen");
                 }
                 let spec = QuerySpec {
-                    sort: Some(Sort {
+                    sort: vec![Sort {
                         field: "resourceName".into(),
                         descending: true,
-                    }),
+                    }],
                     limit: 10,
                     ..QuerySpec::default()
                 };

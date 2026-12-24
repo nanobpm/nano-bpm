@@ -1295,7 +1295,13 @@ pub(crate) mod variables_layer {
         );
         match keys.as_slice() {
             [] => true,
-            [k] => k.field == "variableKey" && !k.descending,
+            [k] => match k.field.as_str() {
+                "variableKey" => !k.descending,
+                // Honoured by the in-memory pipeline (`nanobpmn_search::
+                // variable`), which `false` routes the search to.
+                "name" | "value" | "scopeKey" | "processInstanceKey" | "tenantId" => false,
+                _ => false,
+            },
             _ => false,
         }
     }
@@ -1552,7 +1558,9 @@ pub(crate) mod resources_layer {
                     descending: k.descending,
                 }))
             }
-            // Honoured by the in-memory pipeline (`resource_sort_val`).
+            // Honoured by the in-memory pipeline (`resource_sort_val`),
+            // which `None` routes the search to; so are multi-field sorts.
+            [k] if matches!(k.field.as_str(), "versionTag" | "deploymentKey") => None,
             _ => None,
         }
     }
@@ -3766,6 +3774,70 @@ mod resources_layer_tests {
                 matches!(resources_layer::search(&s, Some(&q)), Ok(Some(_))),
                 "{filter} {sort}"
             );
+        }
+    }
+
+    /// Defect-class guard (#4139): every filter × sort × direction on a
+    /// store large enough that an unbounded page selection exhausts the
+    /// step budget. Each combination either defers (the in-memory pipeline
+    /// answers it) or returns exactly the in-memory page; none may error.
+    /// Covers every filter field alone and every pair, every sort field
+    /// (served by the layer or not) both ways, and multi-field sorts.
+    #[test]
+    fn every_filter_sort_direction_matches_in_memory_without_budget_errors() {
+        let s = ReadStore::open(None).unwrap();
+        for k in 1..=4_000u64 {
+            insert(&s, k, k);
+        }
+        let single: Vec<(&str, Value)> = vec![
+            ("resourceKey", json!("3")),
+            ("resourceId", json!("alpha")),
+            ("resourceName", json!("a.json")),
+            ("version", json!(2)),
+            ("versionTag", json!("v1")),
+            ("tenantId", json!("t1")),
+        ];
+        let mut filters = vec![Value::Null];
+        for (i, (f, v)) in single.iter().enumerate() {
+            filters.push(json!({ *f: v }));
+            for (g, w) in &single[i + 1..] {
+                filters.push(json!({ *f: v, *g: w }));
+            }
+        }
+        let fields = [
+            "resourceKey",
+            "resourceId",
+            "resourceName",
+            "version",
+            "versionTag",
+            "tenantId",
+            "deploymentKey",
+        ];
+        let mut sorts = vec![Value::Null];
+        for f in fields {
+            for order in ["ASC", "DESC"] {
+                sorts.push(json!([{ "field": f, "order": order }]));
+                for g in ["resourceKey", "version"] {
+                    if g != f {
+                        sorts.push(json!([
+                            { "field": f, "order": order },
+                            { "field": g, "order": order }
+                        ]));
+                    }
+                }
+            }
+        }
+        let meta = s.resources_meta();
+        for filter in &filters {
+            for sort in &sorts {
+                let q = body(filter, sort, json!({ "limit": 2 }));
+                let layer = resources_layer::search(&s, Some(&q));
+                assert!(layer.is_ok(), "{filter} {sort}: {:?}", layer.err());
+                let mem = search_resources_in_memory(&meta, Some(&q));
+                if let Some((l, r)) = compare(layer, mem) {
+                    assert_eq!(l, r, "{filter} {sort}");
+                }
+            }
         }
     }
 
