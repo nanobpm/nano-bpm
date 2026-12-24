@@ -68,6 +68,9 @@ impl Server {
             .env("NANOBPMN_JOURNAL", data.join("journal.jsonl"))
             .env("PORT", "0")
             .env("NANOBPMN_DEBUG_BASE_COPY", "1")
+            // Disk-pressure admission is not under test: never let the host's
+            // free space reject the load.
+            .env("NANOBPMN_HISTORY_RESERVE_MB", "0")
             // No periodic checkpoint during the test: the source journal keeps
             // every event, so the reference engine at B is a plain replay.
             .env("NANOBPMN_SNAPSHOT_INTERVAL_MS", "3600000");
