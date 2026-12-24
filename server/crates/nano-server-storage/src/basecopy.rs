@@ -529,8 +529,25 @@ fn pin(shared: &SegShared, sources: &BaseCopySources) -> io::Result<Pinned> {
         .filter(|p| p.parent().is_some_and(|d| same_dir(d, src)))
         .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
         .collect();
+    // External source directories configured inside the journal directory
+    // (`NANOBPMN_HISTORY_ARCHIVE_DIR=<journal-dir>/history`) are copied under
+    // `external/`, not moved with the journal.
+    let external_here: Vec<String> = sources
+        .external
+        .iter()
+        .map(|(_, d)| d)
+        .filter(|d| d.parent().is_some_and(|p| same_dir(p, src)))
+        .filter_map(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .collect();
     for name in &names {
-        let kind = classify(name).or_else(|| classify_configured(name, &configured));
+        let kind = classify(name)
+            .or_else(|| classify_configured(name, &configured))
+            .or_else(|| {
+                external_here
+                    .iter()
+                    .any(|e| e == name)
+                    .then_some(Disposition::NotMoved)
+            });
         match kind {
             None => unknown.push(name.clone()),
             Some(Disposition::Refused) => {
@@ -724,6 +741,13 @@ fn write(
     for file in external {
         files.push(copy_pinned(file, dest)?);
     }
+    // Make every created directory entry durable before the manifest
+    // publishes the copy: each directory under `external/`, then `dest`'s
+    // own parent (a newly created destination).
+    sync_dirs_under(&dest.join("external"))?;
+    if let Some(parent) = dest.parent() {
+        seglog::fsync_dir(parent);
+    }
 
     let manifest = Manifest {
         version: MANIFEST_VERSION,
@@ -737,6 +761,33 @@ fn write(
     fs::remove_file(dest.join(IN_PROGRESS_NAME))?;
     seglog::fsync_dir(dest);
     Ok(manifest)
+}
+
+/// Fsyncs every directory under `root` (children before parents), then
+/// `root` and its parent, so the entries the copy created survive a power
+/// loss. A missing `root` is nothing to sync.
+fn sync_dirs_under(root: &Path) -> io::Result<()> {
+    if !root.exists() {
+        return Ok(());
+    }
+    let mut dirs = vec![root.to_path_buf()];
+    let mut i = 0;
+    while let Some(at) = dirs.get(i).cloned() {
+        for entry in fs::read_dir(&at)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                dirs.push(entry.path());
+            }
+        }
+        i += 1;
+    }
+    for dir in dirs.iter().rev() {
+        seglog::fsync_dir(dir);
+    }
+    if let Some(parent) = root.parent() {
+        seglog::fsync_dir(parent);
+    }
+    Ok(())
 }
 
 /// Copies the pinned bytes of `file` into `dest/<name>`.

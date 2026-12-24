@@ -496,7 +496,7 @@ fn a_copy_whose_snapshot_cannot_be_loaded_migrates_by_replay() {
         seglog::is_seg_file(&f.path).is_some_and(|start| start < manifest.snapshot_covered)
     });
     assert!(hot_before_c, "{:?}", manifest.files);
-    retire_startup_check(&dest, None).unwrap();
+    retire_startup_check(&dest).unwrap();
     crate::seglog::tests::bump_snapshot_header_to_future(
         &dest.join(format!("snapshot.{:020}.bin", manifest.snapshot_covered)),
     );
@@ -817,6 +817,38 @@ fn an_external_directory_is_copied_as_it_stood_at_the_barrier() {
     assert!(copied.join("seg-1.ndjson.gz").exists());
     assert!(!copied.join("seg-2.ndjson.gz").exists());
     verify_base_copy(&dest).unwrap();
+}
+
+/// A history archive configured inside the journal directory passes the
+/// inventory and is copied under `external/`.
+#[test]
+fn an_external_directory_inside_the_journal_directory_is_classified() {
+    let node = Node::loaded("ext-inside", 0);
+    let ext = node.dir.join("history");
+    fs::create_dir_all(ext.join("p0")).unwrap();
+    fs::write(ext.join("p0/manifest.ndjson"), b"{\"seg\":1}\n").unwrap();
+    let sources = BaseCopySources {
+        external: vec![("history-archive".into(), ext.clone())],
+        ..node.sources()
+    };
+    let dest = temp_dir("ext-inside-dest");
+    node.copy_with(&dest, &sources, &|_| {}).unwrap();
+    assert!(
+        dest.join("external/history-archive/p0/manifest.ndjson")
+            .exists()
+    );
+    assert!(!dest.join("history").exists());
+    verify_base_copy(&dest).unwrap();
+}
+
+/// An unrelated directory in the journal directory is still refused.
+#[test]
+fn an_unconfigured_directory_in_the_journal_directory_is_refused() {
+    let node = Node::loaded("ext-unknown", 0);
+    fs::create_dir_all(node.dir.join("history")).unwrap();
+    let dest = temp_dir("ext-unknown-dest");
+    let err = node.copy(&dest).unwrap_err();
+    assert!(err.to_string().contains("history"), "{err}");
 }
 
 /// ADR 0074 (a): the barrier stops the cold-jobs archiver and projection.
