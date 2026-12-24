@@ -574,3 +574,72 @@ fn fetch_selected_refuses_a_misaligned_selection() {
         None
     );
 }
+
+fn offset_query(filter: serde_json::Value) -> Option<models::ProcessDefinitionSearchQuery> {
+    Some(models::ProcessDefinitionSearchQuery {
+        filter: Some(serde_json::from_value(filter).unwrap()),
+        sort: None,
+        page: Some(serde_json::from_value(serde_json::json!({"from": 0, "limit": 100})).unwrap()),
+    })
+}
+
+/// #4325: an unrestricted request the layer cannot express (here
+/// `isLatestVersion` with offset paging) is served from a bounded window of
+/// definitions, with the same items as the reference over every definition.
+#[tokio::test]
+async fn unrestricted_fallback_within_the_window_matches_reference() {
+    let server = seeded().await;
+    let total = server.store.process_definitions().len();
+    for fv in [
+        serde_json::json!({"isLatestVersion": true}),
+        serde_json::json!({"isLatestVersion": false}),
+        serde_json::json!({"name": "c"}),
+        serde_json::json!({}),
+    ] {
+        let filter: models::ProcessDefinitionFilter = serde_json::from_value(fv.clone()).unwrap();
+        let mut expected: Vec<u64> = server
+            .store
+            .process_definitions()
+            .iter()
+            .filter(|d| definition_matches(&filter, d))
+            .map(|d| d.key)
+            .collect();
+        expected.sort_unstable();
+        // Exactly at the window: served.
+        match server
+            .search_process_definitions_windowed(&offset_query(fv.clone()), total)
+            .await
+        {
+            Ok(apis::process_definition::SearchProcessDefinitionsResponse::Status200_TheProcessDefinitionSearchResult(r)) => {
+                let got: Vec<u64> = r
+                    .items
+                    .iter()
+                    .map(|d| d.process_definition_key.0.parse().unwrap())
+                    .collect();
+                assert_eq!(got, expected, "{fv}");
+            }
+            other => panic!("expected 200 for {fv}, got {other:?}"),
+        }
+    }
+}
+
+/// #4325: past the window the fallback refuses with a 400 naming the
+/// narrowing to use, instead of loading every definition.
+#[tokio::test]
+async fn unrestricted_fallback_past_the_window_is_rejected() {
+    let server = seeded().await;
+    let total = server.store.process_definitions().len();
+    match server
+        .search_process_definitions_windowed(
+            &offset_query(serde_json::json!({"isLatestVersion": true})),
+            total - 1,
+        )
+        .await
+    {
+        Ok(apis::process_definition::SearchProcessDefinitionsResponse::Status400_TheProvidedDataIsNotValid(p)) => {
+            let detail = format!("{p:?}");
+            assert!(detail.contains("process definitions are deployed"), "{detail}");
+        }
+        other => panic!("expected 400, got {other:?}"),
+    }
+}
