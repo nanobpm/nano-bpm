@@ -3552,6 +3552,249 @@ fn meta_archive_id(conn: &Connection, key: &str) -> rusqlite::Result<Option<u64>
     Ok(v.map(|v| u64::from_ne_bytes(v.to_ne_bytes())))
 }
 
+/// The decision for one stored archive id when a copied shard is adopted
+/// under a new archive path (#4329): see [`translate_archive_id`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArchiveIdTranslation {
+    /// Absent, or already the destination id (a repeated adoption): keep it.
+    Keep,
+    /// The recorded source id: rewrite it to the destination id.
+    Rewrite,
+    /// Any other id: the copy names an archive that is neither the source's
+    /// nor the destination's, so adoption must refuse rather than overwrite.
+    Refuse,
+}
+
+/// Decides how one stored archive id is translated from `from` (the source
+/// archive) to `to` (the copied archive at its final path). Pure.
+pub fn translate_archive_id(stored: Option<u64>, from: u64, to: u64) -> ArchiveIdTranslation {
+    match stored {
+        None => ArchiveIdTranslation::Keep,
+        Some(v) if v == to => ArchiveIdTranslation::Keep,
+        Some(v) if v == from => ArchiveIdTranslation::Rewrite,
+        Some(_) => ArchiveIdTranslation::Refuse,
+    }
+}
+
+/// The `meta` keys holding a history-archive id (#3051) that a copied shard
+/// adopted under a new archive path must translate (#4329).
+const ARCHIVE_PROVENANCE_KEYS: [&str; 2] = [
+    INSTANCE_HISTORY_DELETION_ARCHIVE_KEY,
+    INSTANCE_HISTORY_TOMBSTONE_ARCHIVE_KEY,
+];
+
+/// Why [`translate_instance_history_archive_provenance`] refused.
+#[derive(Debug)]
+pub enum ArchiveProvenanceError {
+    /// `key` holds `value`, which is neither the source nor the destination
+    /// archive id. Nothing was written.
+    UnknownArchive {
+        key: &'static str,
+        value: u64,
+    },
+    Sqlite(rusqlite::Error),
+}
+
+impl std::fmt::Display for ArchiveProvenanceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownArchive { key, value } => write!(
+                f,
+                "read-model meta {key} names history archive {value:#018x}, which is neither \
+                 the copied source archive nor the configured one; refusing to overwrite it"
+            ),
+            Self::Sqlite(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for ArchiveProvenanceError {}
+
+impl From<rusqlite::Error> for ArchiveProvenanceError {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::Sqlite(e)
+    }
+}
+
+/// Translates the history-archive provenance of the read-model database `db`
+/// from archive id `from` to `to`, in one transaction, before the store is
+/// opened (#4329: a base copy restored under another directory). The
+/// deletion-coverage and tombstone archive ids are each decided by
+/// [`translate_archive_id`]: an
+/// absent value stays absent, a value already `to` counts as done (so a
+/// repeat after a crash is a no-op), and any other value refuses with nothing
+/// written. Returns how many values were rewritten.
+pub fn translate_instance_history_archive_provenance(
+    db: &Path,
+    from: u64,
+    to: u64,
+) -> Result<usize, ArchiveProvenanceError> {
+    let mut conn = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let mut rewrite = Vec::new();
+    for key in ARCHIVE_PROVENANCE_KEYS {
+        let stored = meta_archive_id(&tx, key)?;
+        match translate_archive_id(stored, from, to) {
+            ArchiveIdTranslation::Keep => {}
+            ArchiveIdTranslation::Rewrite => rewrite.push(key),
+            ArchiveIdTranslation::Refuse => {
+                return Err(ArchiveProvenanceError::UnknownArchive {
+                    key,
+                    value: stored.unwrap_or_default(),
+                });
+            }
+        }
+    }
+    for &key in &rewrite {
+        tx.execute(
+            "UPDATE meta SET v = ?2 WHERE k = ?1",
+            params![key, i64::from_ne_bytes(to.to_ne_bytes())],
+        )?;
+    }
+    tx.commit()?;
+    Ok(rewrite.len())
+}
+
+#[cfg(test)]
+mod archive_translation_tests {
+    use super::*;
+
+    /// #4329: every stored value is kept, rewritten or refused, never
+    /// overwritten unless it is the source id.
+    #[test]
+    fn archive_ids_translate_only_from_the_source() {
+        use ArchiveIdTranslation::*;
+        assert_eq!(translate_archive_id(None, 1, 2), Keep);
+        assert_eq!(translate_archive_id(Some(2), 1, 2), Keep);
+        assert_eq!(translate_archive_id(Some(1), 1, 2), Rewrite);
+        assert_eq!(translate_archive_id(Some(3), 1, 2), Refuse);
+        assert_eq!(translate_archive_id(Some(1), 1, 1), Keep);
+    }
+
+    /// #4329: both keys are translated in one transaction; an unknown id on
+    /// either refuses with nothing written; a repeat is a no-op.
+    #[test]
+    fn provenance_translation_is_atomic_and_repeatable() {
+        let dir = std::env::temp_dir().join(format!("rm-provenance-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("rm.sqlite");
+        let store = ReadStore::open(Some(&db)).unwrap();
+        assert!(
+            store
+                .bind_instance_history_deletion_coverage_archive(7)
+                .unwrap()
+        );
+        {
+            let conn = store.conn.lock().unwrap();
+            set_instance_history_deletion_archive(&conn, 7).unwrap();
+        }
+        drop(store);
+        assert_eq!(
+            instance_history_archive_provenance(&db).unwrap(),
+            [Some(7); 2]
+        );
+        assert_eq!(
+            translate_instance_history_archive_provenance(&db, 7, 8).unwrap(),
+            2
+        );
+        assert_eq!(
+            instance_history_archive_provenance(&db).unwrap(),
+            [Some(8); 2]
+        );
+        assert_eq!(
+            translate_instance_history_archive_provenance(&db, 7, 8).unwrap(),
+            0
+        );
+        {
+            let conn = Connection::open(&db).unwrap();
+            set_instance_history_deletion_archive(&conn, 7).unwrap();
+            conn.execute(
+                "UPDATE meta SET v = 9 WHERE k = ?1",
+                params![INSTANCE_HISTORY_TOMBSTONE_ARCHIVE_KEY],
+            )
+            .unwrap();
+        }
+        assert!(matches!(
+            translate_instance_history_archive_provenance(&db, 7, 8),
+            Err(ArchiveProvenanceError::UnknownArchive { value: 9, .. })
+        ));
+        assert_eq!(
+            instance_history_archive_provenance(&db).unwrap(),
+            [Some(7), Some(9)],
+            "nothing written"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// #4329 review: a crash during the provenance translation leaves a hot
+    /// rollback journal; the probe rolls it back instead of failing.
+    #[test]
+    fn archive_provenance_probe_recovers_a_hot_rollback_journal() {
+        let dir = std::env::temp_dir().join(format!("rm-hot-journal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("crashed")).unwrap();
+        let db = dir.join("rm.sqlite");
+        let store = ReadStore::open(Some(&db)).unwrap();
+        {
+            let conn = store.conn.lock().unwrap();
+            set_instance_history_deletion_archive(&conn, 7).unwrap();
+        }
+        drop(store);
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.pragma_update(None, "journal_mode", "DELETE").unwrap();
+        }
+        // Snapshot the files mid-transaction: a crash before the commit.
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch("PRAGMA cache_size = 1; BEGIN IMMEDIATE;")
+            .unwrap();
+        conn.execute(
+            "UPDATE meta SET v = 8 WHERE k = ?1",
+            params![INSTANCE_HISTORY_DELETION_ARCHIVE_KEY],
+        )
+        .unwrap();
+        // Spill dirty pages so the database file itself is modified and the
+        // journal is hot.
+        conn.execute_batch(
+            "CREATE TABLE spill (b BLOB); \
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000) \
+             INSERT INTO spill SELECT randomblob(4000) FROM n;",
+        )
+        .unwrap();
+        let journal = dir.join("rm.sqlite-journal");
+        assert!(journal.exists(), "rollback journal written");
+        let crashed = dir.join("crashed").join("rm.sqlite");
+        std::fs::copy(&db, &crashed).unwrap();
+        std::fs::copy(&journal, dir.join("crashed").join("rm.sqlite-journal")).unwrap();
+        conn.execute_batch("ROLLBACK").unwrap();
+        drop(conn);
+
+        assert_eq!(
+            instance_history_archive_provenance(&crashed).unwrap()[0],
+            Some(7)
+        );
+        assert!(!dir.join("crashed").join("rm.sqlite-journal").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The stored history-archive ids of the read-model database `db` (#4329):
+/// the deletion-coverage archive, then the tombstone archive.
+///
+/// Opened read/write (never created): a crash mid-transaction can leave a hot
+/// rollback journal, which only a writable connection can roll back; a
+/// read-only one fails with `SQLITE_READONLY_ROLLBACK` on every start.
+pub fn instance_history_archive_provenance(db: &Path) -> rusqlite::Result<[Option<u64>; 2]> {
+    let conn = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    let [deletion, tombstone] = ARCHIVE_PROVENANCE_KEYS;
+    Ok([
+        meta_archive_id(&conn, deletion)?,
+        meta_archive_id(&conn, tombstone)?,
+    ])
+}
+
 /// Writes the archive `conn`'s coverage boundary was counted in (#3051),
 /// bit-preserving the fingerprint in an SQLite `INTEGER`.
 fn set_instance_history_deletion_archive(conn: &Connection, id: u64) -> rusqlite::Result<()> {
@@ -3701,6 +3944,7 @@ fn retract_history_tree(
     archived: bool,
     enqueue: bool,
     key: Key,
+    now_ms: u64,
 ) -> rusqlite::Result<()> {
     // Every retraction path (the archive-aware export retracts BEFORE it
     // projects the deletion record) first copies the instance's definition
@@ -3732,7 +3976,7 @@ fn retract_history_tree(
         conn.execute(
             "INSERT OR IGNORE INTO main.deleted_process_instances (key, deleted_at_ms) \
              VALUES (?1, ?2)",
-            params![k as i64, now_ms() as i64],
+            params![k as i64, now_ms as i64],
         )?;
         for (table, column) in PROCESS_INSTANCE_HISTORY_TABLES {
             conn.execute(
@@ -3769,11 +4013,12 @@ fn delete_history_from_archive(
         }
         _ => false,
     };
+    let now = now_ms();
     let result = (|| -> rusqlite::Result<()> {
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let body = deletions
             .iter()
-            .try_for_each(|&key| retract_history_tree(conn, archived, archive.is_some(), key));
+            .try_for_each(|&key| retract_history_tree(conn, archived, archive.is_some(), key, now));
         commit_or_rollback(conn, body)
     })();
     if archived {
@@ -5829,6 +6074,12 @@ fn recapture_candidates(
     ))
 }
 
+/// The guard [`ReadStore::copy_barrier`] returns.
+pub struct CopyBarrier<'a> {
+    _write: std::sync::MutexGuard<'a, ()>,
+    _gate: std::sync::RwLockWriteGuard<'a, ()>,
+}
+
 /// [`prune_oldest_terminal_gated`] without a terminal archive (test shorthand).
 #[cfg(all(test, feature = "native"))]
 fn prune_oldest_terminal(
@@ -5894,6 +6145,11 @@ pub struct ReadStore {
     /// acquires it per delete chunk) that neither side is starved; reads
     /// (`page_stats`, request-handler queries) never take it.
     write_lock: Mutex<()>,
+    /// The base-copy barrier (#4329): every prune chunk (archive append then
+    /// delete) holds it shared, so [`Self::copy_barrier`] (exclusive) never
+    /// sees a chunk half done, with rows in the history archive that the read
+    /// model still holds, or deleted from the read model and not archived yet.
+    prune_gate: std::sync::RwLock<()>,
     /// Engine deletions whose reconcile boot catch-up deferred (#3448): the
     /// boot tail was handed to the exporting-phase gate, so the suffix the
     /// engine state reflects has not replayed yet. Applied by
@@ -5973,7 +6229,7 @@ impl ReadStore {
 
     /// Co-located durable terminal-audit archive path for a read-model file:
     /// `read-model.sqlite` -> `read-model.terminal-archive.sqlite` (issue #831).
-    fn terminal_archive_path(base: &Path) -> PathBuf {
+    pub fn terminal_archive_path(base: &Path) -> PathBuf {
         let stem = base
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
@@ -6005,6 +6261,7 @@ impl ReadStore {
         let store = Self {
             conn: Mutex::new(conn),
             write_lock: Mutex::new(()),
+            prune_gate: std::sync::RwLock::new(()),
             deferred_deletions: Mutex::new(None),
             coverage_archive: Mutex::new(None),
             active_count_snapshot: std::sync::atomic::AtomicUsize::new(0),
@@ -6867,6 +7124,23 @@ impl ReadStore {
         base: Option<u64>,
         events: &[&Event],
     ) -> rusqlite::Result<ExportOutcome> {
+        self.export_at_time(base, events, now_ms())
+    }
+
+    /// [`Self::export_at`] with the batch's projection time supplied by the
+    /// caller instead of read from this process's clock (ADR 0074 section 3,
+    /// option b). Every row timestamp the projection derives from "now" (for
+    /// example a completion's `end_date_ms`, a history deletion's
+    /// `deleted_at_ms`) takes `now_ms`, so a standby that projects events it
+    /// received from a source, stamped with the source exporter's time for
+    /// that batch, writes the same dates as the source did. This is the only
+    /// clock the event projection reads.
+    pub fn export_at_time(
+        &self,
+        base: Option<u64>,
+        events: &[&Event],
+        now_ms: u64,
+    ) -> rusqlite::Result<ExportOutcome> {
         // Serialize against the adaptive pruner's separate connection in-process
         // (see `write_lock`) so the two WAL writers never race SQLite's lock and
         // trip `database is locked`; this is a cheap uncontended lock on the
@@ -6893,7 +7167,7 @@ impl ReadStore {
             _ => false,
         };
         let enqueue = self.archive_path.is_some();
-        let result = Self::export_in(&mut conn, base, events, archived, enqueue);
+        let result = Self::export_in(&mut conn, base, events, archived, enqueue, now_ms);
         if archived {
             let _ = conn.execute_batch("DETACH DATABASE terminal_archive");
         }
@@ -6961,11 +7235,11 @@ impl ReadStore {
         events: &[&Event],
         archived: bool,
         enqueue: bool,
+        now: u64,
     ) -> rusqlite::Result<(Vec<Key>, i64)> {
         let tx = conn.transaction()?;
         let mut terminal_keys = Vec::new();
         let mut inflight_delta: i64 = 0;
-        let now = now_ms();
         // #1347: each event's durable identity is its absolute, 1-based journal
         // position — the cursor before this batch plus its offset. Read inside
         // the same transaction that advances the cursor, so it is exact.
@@ -7005,7 +7279,7 @@ impl ReadStore {
             if (archived || enqueue)
                 && let Event::ProcessInstanceHistoryDeleted { instance_key } = event
             {
-                retract_history_tree(&tx, archived, enqueue, *instance_key)?;
+                retract_history_tree(&tx, archived, enqueue, *instance_key, now)?;
             }
             // #2478: queue the archived copy of a deleted evaluation for
             // retraction in the same transaction that projects the deletion.
@@ -7888,6 +8162,23 @@ impl ReadStore {
     /// prune-threshold's worth of new completions exceed `max_keep`) delete a
     /// small batch and the store holds flat. After a non-empty sweep the WAL is
     /// checkpoint-truncated so it does not accumulate the freed pages.
+    /// Stops this store's writers for a base copy (#4329, ADR 0074): while
+    /// the guard lives no projection, prune chunk, cold-jobs move or terminal
+    /// archive write runs, so the read model, its terminal archive and a
+    /// directory history archive the pruner appends to are one consistent
+    /// state. Hold it only to pin that state (open read transactions, record
+    /// file lengths), never for the copy itself.
+    pub fn copy_barrier(&self) -> CopyBarrier<'_> {
+        // Lock order: the prune gate, then the write lock (a prune chunk takes
+        // them in the same order).
+        let gate = self.prune_gate.write().unwrap_or_else(|e| e.into_inner());
+        let write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        CopyBarrier {
+            _write: write,
+            _gate: gate,
+        }
+    }
+
     #[cfg(feature = "native")]
     pub fn prune_terminal_instances(
         &self,
@@ -7999,6 +8290,11 @@ impl ReadStore {
         self.path.as_deref()
     }
 
+    /// The durable terminal archive this store writes, when it has one.
+    pub fn terminal_archive(&self) -> Option<&Path> {
+        self.archive_path.as_deref()
+    }
+
     /// Opens a second connection to this shard's database file for the decoupled
     /// adaptive pruner (see [`prune_oldest_terminal`]). Returns `Ok(None)` for an
     /// in-memory store (a second connection would be a distinct empty database),
@@ -8058,6 +8354,7 @@ impl ReadStore {
             // The write lock is taken inside, for the delete only: archive I/O
             // runs outside it so it never blocks the exporter (#1781).
             let evicted = {
+                let _gate = self.prune_gate.read().unwrap_or_else(|e| e.into_inner());
                 match prune_oldest_terminal_gated(
                     conn,
                     want,
@@ -16837,7 +17134,7 @@ fn project_event(
             // this only ever retracts finished history. Idempotent: a replay,
             // or a shard that never held the instance, deletes nothing. One
             // canonical implementation, shared with the archive-aware export.
-            retract_history_tree(tx, false, false, *instance_key)?;
+            retract_history_tree(tx, false, false, *instance_key, now_ms)?;
         }
 
         Event::ProcessInstanceMigrated {
@@ -24409,6 +24706,73 @@ mod definition_xml_tests {
         let live = std::collections::BTreeSet::new();
         store.reconcile_orphaned_active(&store.active_instance_candidates(), &live);
         assert!(end(3).is_some());
+    }
+
+    /// ADR 0074 section 3 (option b), #4329: a batch projected with an
+    /// explicit time stamps every time-derived column with THAT time, never
+    /// with this process's clock, so a standby projecting a transferred batch
+    /// writes the dates the source wrote. The thread clock is pinned to a
+    /// different value to prove no site falls back to it.
+    #[test]
+    fn export_at_time_stamps_the_supplied_batch_time_not_the_clock() {
+        const LOCAL: u64 = 1_111_111_111_111;
+        const SOURCE: u64 = 1_700_000_000_000;
+        super::test_clock::set(Some(LOCAL));
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export_at_time(
+                None,
+                &[&created_event(1), &created_event(2), &created_event(3)],
+                SOURCE - 10,
+            )
+            .unwrap();
+        store
+            .export_at_time(
+                None,
+                &[
+                    &Event::ProcessInstanceCompleted { instance_key: 1 },
+                    &Event::ProcessInstanceTerminated { instance_key: 2 },
+                    &Event::ProcessInstanceCompleted { instance_key: 3 },
+                ],
+                SOURCE,
+            )
+            .unwrap();
+        let end = |k| store.process_instance(k).unwrap().end_date_ms;
+        assert_eq!(end(1), Some(SOURCE), "completion end date");
+        assert_eq!(end(2), Some(SOURCE), "termination end date");
+        // A history deletion stamps its tombstone with the batch time too.
+        store
+            .export_at_time(
+                None,
+                &[&Event::ProcessInstanceHistoryDeleted { instance_key: 3 }],
+                SOURCE + 5,
+            )
+            .unwrap();
+        let deleted_at: i64 = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT deleted_at_ms FROM deleted_process_instances WHERE key = 3",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(deleted_at, (SOURCE + 5) as i64, "deletion tombstone time");
+        // Nothing the batches wrote carries the local clock.
+        let local_hits: i64 = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM process_instances \
+                 WHERE start_date_ms = ?1 OR end_date_ms = ?1",
+                rusqlite::params![LOCAL as i64],
+                |r| r.get(0),
+            )
+            .unwrap();
+        super::test_clock::set(None);
+        assert_eq!(local_hits, 0, "no row was stamped from the local clock");
     }
 
     /// #3708 (review): an instance seeded as `Terminating` from a snapshot
