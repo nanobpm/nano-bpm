@@ -99,3 +99,22 @@ async fn the_rejection_is_a_camunda_problem_detail() {
         "{detail}"
     );
 }
+
+#[tokio::test]
+async fn a_deeply_nested_unknown_property_cannot_hide_the_offset() {
+    let body = format!(
+        r#"{{"x":{}{},"page":{{"from":20000}}}}"#,
+        "[".repeat(130),
+        "]".repeat(130)
+    );
+    let (status, body) = post(&app(), "/v2/jobs/search", body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("maximum result window"), "{body}");
+}
+
+#[tokio::test]
+async fn an_oversized_search_body_keeps_its_413() {
+    let body = format!(r#"{{"x":"{}"}}"#, "a".repeat(3 * 1024 * 1024));
+    let (status, body) = post(&app(), "/v2/jobs/search", body).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+}

@@ -32,16 +32,37 @@ pub(crate) fn is_search_route(method: &Method, path: &str) -> bool {
         && path.trim_end_matches('/').ends_with("/search")
 }
 
+/// The paging fields of a search request; every other property is ignored.
+#[derive(serde::Deserialize)]
+struct SearchEnvelope {
+    #[serde(default)]
+    page: Option<PageEnvelope>,
+}
+
+#[derive(serde::Deserialize)]
+struct PageEnvelope {
+    #[serde(default)]
+    from: Option<serde_json::Value>,
+    #[serde(default)]
+    limit: Option<serde_json::Value>,
+}
+
 /// The `detail` of the rejection when `body`'s offset page reaches past the
 /// maximum result window, `None` when the request is within it (or is not an
 /// offset page, or is not JSON the handler will decode: the handler answers
 /// that as usual).
 pub(crate) fn window_violation(body: &[u8]) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
-    let page = value.get("page")?;
-    let from = page.get("from")?.as_u64()?;
+    // A typed envelope, not a `Value`: unrelated properties are skipped
+    // through `IgnoredAny` exactly as the handler's non-strict extractor
+    // skips them, so a body the extractor accepts (e.g. one with a deeply
+    // nested unknown property past `Value`'s recursion limit) is always
+    // inspected here too.
+    let envelope: SearchEnvelope = serde_json::from_slice(body).ok()?;
+    let page = envelope.page?;
+    let from = page.from.as_ref()?.as_u64()?;
     let limit = page
-        .get("limit")
+        .limit
+        .as_ref()
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(DEFAULT_PAGE_LIMIT)
         // The handlers clamp `limit` to the window, so a lone large limit
@@ -65,8 +86,13 @@ pub(crate) async fn layer(req: Request, next: Next) -> Response {
     }
     let path = req.uri().path().to_string();
     let (parts, body) = req.into_parts();
-    let bytes = match axum::body::to_bytes(body, BODY_CAP).await {
-        Ok(b) => b,
+    // An oversized body is forwarded losslessly so the handler's extractor
+    // answers it (413) as before; only a stream-read failure is ours.
+    let bytes = match crate::error_parity::read_prefix(body, BODY_CAP).await {
+        Ok(crate::error_parity::Prefix::Complete(b)) => b,
+        Ok(crate::error_parity::Prefix::Partial(rest)) => {
+            return next.run(Request::from_parts(parts, rest)).await;
+        }
         Err(_) => return crate::error_parity::body_read_failure(&path),
     };
     if let Some(detail) = window_violation(&bytes) {
@@ -101,6 +127,14 @@ mod tests {
         assert!(ok("{}"));
         assert!(ok("not json"));
         assert!(!ok(&format!(r#"{{"page":{{"from":{}}}}}"#, u64::MAX)));
+        // A deeply nested unknown property the extractor skips cannot hide
+        // the offset from the guard.
+        let deep = format!(
+            r#"{{"x":{}{},"page":{{"from":20000}}}}"#,
+            "[".repeat(130),
+            "]".repeat(130)
+        );
+        assert!(!ok(&deep));
     }
 
     #[test]
