@@ -55,6 +55,15 @@ pub(crate) struct AdoptedPartition {
     /// holds the transferred voting role ([`supersede_adoption`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) handoff_reserved: bool,
+    /// The reserved hand-off is still being PREPARED (#4303 review): the
+    /// member directory may still hold the competing durable core of the
+    /// OLD lineage, and the confirmation that moves the vote has not been
+    /// sent. Boot must never resume that directory as the transferred
+    /// lineage: it discards it and hosts a fresh durable receiver (the vote
+    /// cannot have moved). Cleared durably right before the confirmation
+    /// ([`complete_handoff_preparation`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) handoff_preparing: bool,
 }
 
 /// The adoption record of `node`.
@@ -141,6 +150,7 @@ pub(crate) fn record_adoption(
         epoch,
         leader,
         handoff_reserved: false,
+        handoff_preparing: false,
     };
     match record.partitions.iter_mut().find(|e| e.partition == p) {
         // An exact duplicate is readable, but not necessarily durable: a prior
@@ -153,6 +163,7 @@ pub(crate) fn record_adoption(
         Some(e) if (e.epoch, e.leader) == (epoch, leader) => {
             *e = AdoptedPartition {
                 handoff_reserved: e.handoff_reserved,
+                handoff_preparing: e.handoff_preparing,
                 ..entry
             }
         }
@@ -379,6 +390,7 @@ fn record_handoff_intent(
         epoch,
         leader,
         handoff_reserved: true,
+        handoff_preparing: !intent.discard_old,
     });
     let bytes = serde_json::to_vec_pretty(&record).map_err(std::io::Error::other)?;
     if !raft_dir(root).is_dir() {
@@ -387,6 +399,36 @@ fn record_handoff_intent(
     }
     write_atomic(&record_path(root), &bytes)?;
     Ok(true)
+}
+
+/// Ends the preparation of node `me`'s reserved hand-off of `p` (#4303
+/// review): called right before the confirmation that moves the vote, once
+/// the competing core is retired and the target runs on the durable member
+/// directory. From here on boot resumes the directory as the transferred
+/// lineage. `Err`: the confirmation must not be sent. A no-op when there is
+/// no preparing entry.
+pub(crate) fn complete_handoff_preparation(root: &Path, me: u64, p: u64) -> std::io::Result<()> {
+    let _guard = RECORD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut record) = read_record(root).map_err(std::io::Error::other)? else {
+        return Ok(());
+    };
+    if record.node != me {
+        return Err(std::io::Error::other(format!(
+            "the adopted receiver lineage record {} names node {} but this is node {me}",
+            record_path(root).display(),
+            record.node
+        )));
+    }
+    let Some(entry) = record
+        .partitions
+        .iter_mut()
+        .find(|e| e.partition == p && e.handoff_preparing)
+    else {
+        return Ok(());
+    };
+    entry.handoff_preparing = false;
+    let bytes = serde_json::to_vec_pretty(&record).map_err(std::io::Error::other)?;
+    write_atomic(&record_path(root), &bytes)
 }
 
 /// The directory barrier every no-op [`supersede_adoption`] return runs, so
@@ -446,12 +488,26 @@ pub(crate) fn recover_at_boot(
     // lineage lives in the member directory, so it must never be discarded
     // (#4246 review). Drop the superseded entries durably first.
     let marker = crate::promoted_lineage::read_marker(root)?;
-    let record = reconcile_with_promotion(record, marker.as_ref(), me);
+    let mut record = reconcile_with_promotion(record, marker.as_ref(), me);
     if record.partitions.is_empty() {
         crate::promoted_lineage::remove_file_if_present(&record_path(root))
             .and_then(|()| sync_dir(&raft_dir(root)))
             .map_err(|e| format!("cannot retire the superseded adoption record: {e}"))?;
         return Ok(None);
+    }
+    // #4303 review: a hand-off still being prepared never sent the
+    // confirmation, so the vote did not move and its member directory may
+    // hold the competing core of the OLD lineage. Finish the preparation
+    // durably (discard first, then clear the flag below): boot then hosts a
+    // fresh durable receiver, never the old voting membership.
+    for e in record.partitions.iter_mut().filter(|e| e.handoff_preparing) {
+        discard_voting_log(root, e.partition).map_err(|err| {
+            format!(
+                "cannot discard the prepared hand-off log of partition {}: {err}",
+                e.partition
+            )
+        })?;
+        e.handoff_preparing = false;
     }
     let bytes = serde_json::to_vec_pretty(&record).map_err(|e| e.to_string())?;
     write_atomic(&record_path(root), &bytes)
@@ -575,12 +631,14 @@ mod tests {
                     epoch: 9,
                     leader: 3,
                     handoff_reserved: false,
+                    handoff_preparing: false,
                 },
                 AdoptedPartition {
                     partition: 1,
                     epoch: 12,
                     leader: 2,
                     handoff_reserved: false,
+                    handoff_preparing: false,
                 },
             ]
         );
@@ -844,6 +902,61 @@ mod tests {
         let r = read_record(root.path()).expect("read").expect("record");
         assert!(r.of(0).is_some_and(|e| !e.handoff_reserved));
         assert!(r.of(1).is_some_and(|e| e.handoff_reserved));
+    }
+
+    /// #4303 review: a hand-off prepared next to a competing durable core
+    /// (no discard) is recorded as PREPARING. A crash before the competing
+    /// core is retired restarts on a discarded directory (the vote never
+    /// moved), never on the old voting membership; once the preparation is
+    /// completed (right before the confirmation) boot keeps the directory.
+    #[test]
+    fn a_preparing_handoff_never_resumes_the_old_membership_at_boot() {
+        let keep = Some(HandoffIntent { discard_old: false });
+        let root = tempfile::tempdir().expect("tempdir");
+        let dir = member_dir(root.path(), 1);
+        std::fs::create_dir_all(&dir).expect("old core");
+        std::fs::write(dir.join("old-snapshot"), b"x").expect("old core");
+        assert!(reserve_adoption_for_handoff(root.path(), 0, 1, (2, 10), keep).expect("intent"));
+        let e = read_record(root.path())
+            .expect("read")
+            .and_then(|r| r.of(1));
+        assert!(e.is_some_and(|e| e.handoff_reserved && e.handoff_preparing));
+        // Crash before the rebuild: boot discards the old lineage durably and
+        // clears the preparation, keeping the reserved fence.
+        let boot = recover_at_boot(root.path(), 0, 2)
+            .expect("boot")
+            .expect("record");
+        assert!(!dir.exists(), "the old voting membership is never resumed");
+        assert!(
+            boot.of(1)
+                .is_some_and(|e| e.handoff_reserved && !e.handoff_preparing)
+        );
+        let e = read_record(root.path())
+            .expect("read")
+            .and_then(|r| r.of(1));
+        assert!(e.is_some_and(|e| !e.handoff_preparing), "cleared durably");
+
+        // Completed preparation: the directory (now the transferred lineage)
+        // survives boot.
+        let root = tempfile::tempdir().expect("tempdir");
+        let dir = member_dir(root.path(), 1);
+        std::fs::create_dir_all(&dir).expect("old core");
+        assert!(reserve_adoption_for_handoff(root.path(), 0, 1, (2, 10), keep).expect("intent"));
+        complete_handoff_preparation(root.path(), 0, 1).expect("complete");
+        assert!(complete_handoff_preparation(root.path(), 1, 1).is_err());
+        let e = read_record(root.path())
+            .expect("read")
+            .and_then(|r| r.of(1));
+        assert!(e.is_some_and(|e| e.handoff_reserved && !e.handoff_preparing));
+        std::fs::write(dir.join("new-lineage"), b"x").expect("new lineage");
+        recover_at_boot(root.path(), 0, 2).expect("boot");
+        assert!(
+            dir.join("new-lineage").exists(),
+            "the transferred lineage is kept"
+        );
+        // No record: completing is a no-op.
+        let root = tempfile::tempdir().expect("tempdir");
+        complete_handoff_preparation(root.path(), 0, 1).expect("noop");
     }
 
     /// #4280 review: a hand-off reservation keeps a durable fence (the

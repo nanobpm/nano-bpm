@@ -27934,6 +27934,15 @@ impl ServerImpl {
             );
             return;
         }
+        // #4303 review: the competing core is retired and the target is
+        // durable, so boot may now resume the member directory as the
+        // transferred lineage. Recorded BEFORE the confirmation moves the vote.
+        {
+            let _rebuild_guard = self.partition_rebuild_lock(partition).lock_owned().await;
+            if !self.complete_handoff_preparation(partition) {
+                return;
+            }
+        }
         // Confirm the durable reservation to the incumbent (#3479 review),
         // which transfers the vote only after this arrives.
         if let Some(incumbent) = incumbent_node

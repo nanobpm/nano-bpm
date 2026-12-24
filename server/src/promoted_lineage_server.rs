@@ -800,6 +800,28 @@ impl ServerImpl {
             })
     }
 
+    /// Ends the preparation of a reserved hand-off of `p` right before the
+    /// confirmation that moves the vote (#4303 review), once the target runs
+    /// on the durable member directory. `false`: it could not be recorded
+    /// durably, so the confirmation must not be sent (the incumbent keeps
+    /// the vote). Without a data root there is nothing to record.
+    pub(crate) fn complete_handoff_preparation(&self, p: u64) -> bool {
+        let Some(root) = self.observer_promotion_root() else {
+            return true;
+        };
+        let me = u64::from(self.engine.topology().node_id);
+        match adopted_lineage::complete_handoff_preparation(&root, me, p) {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::error!(
+                    "partition {p}: cannot record the end of the hand-off preparation ({e}); \
+                     not confirming it (#4303)"
+                );
+                false
+            }
+        }
+    }
+
     /// Leader-durable sole-voter election (#4280 review): `observed` is the
     /// live core of `p` whose committed membership named this node the sole
     /// voter. Under the rebuild lock of `p` (so a concurrent adoption cannot

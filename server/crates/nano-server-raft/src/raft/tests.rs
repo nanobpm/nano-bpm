@@ -13421,9 +13421,6 @@ fn ensure_path_names_handle_accepts_the_same_file_and_refuses_a_replacement() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The pointer's directory barrier propagates its failure instead of
-/// reporting a non-durable publication as durable.
-#[cfg(unix)]
 /// #4303 review: the member-directory barrier syncs the directory and its
 /// parent, and fails closed when the directory is missing.
 #[test]
@@ -13436,6 +13433,9 @@ fn member_dir_barrier_syncs_dir_and_parent_and_fails_closed() {
     assert!(sync_member_dir_barrier(&dir).is_err());
 }
 
+/// The pointer's directory barrier propagates its failure instead of
+/// reporting a non-durable publication as durable.
+#[cfg(unix)]
 #[test]
 fn sync_dir_propagates_failure() {
     let dir = DirGuard(unique_log_dir("syncbarrier"));
