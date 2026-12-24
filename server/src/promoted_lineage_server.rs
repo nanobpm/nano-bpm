@@ -1076,15 +1076,63 @@ impl ServerImpl {
         if self.raft_registry().get(p).is_some() {
             return;
         }
-        match crate::raft::RaftPartition::bootstrap_receiver_healing(
-            me,
-            p,
-            engine,
-            transport,
-            evict_terminal,
-        )
-        .await
-        {
+        // #4303: a reserved hand-off's member directory holds the lineage the
+        // incumbent transferred (or was transferring) onto this node's durable
+        // receiver log, possibly with this node already its sole voter:
+        // resume it, so a crash after the vote moved loses nothing. A plain
+        // adoption never resumes the directory (its old voting log is gone).
+        let resume_dir = if adopted.handoff_reserved {
+            self.raft_member_dir(p)
+        } else {
+            None
+        };
+        let hosted = match resume_dir {
+            // No installed seed snapshot yet: nothing of the transferred
+            // lineage is applied, and the engine journal still names the old
+            // one, so resuming would seed the wrong applied position. Start
+            // the durable receiver afresh; the incumbent kept the vote.
+            Some(dir) if crate::raft::durable_snapshot_index(&dir).is_none() => {
+                match crate::discard_member_dir(&dir) {
+                    Ok(()) => {
+                        crate::raft::RaftPartition::bootstrap_fresh_durable_receiver(
+                            me,
+                            p,
+                            engine,
+                            transport,
+                            dir,
+                            evict_terminal,
+                        )
+                        .await
+                    }
+                    Err(e) => Err(anyhow::anyhow!(
+                        "cannot discard the unseeded hand-off log {}: {e}",
+                        dir.display()
+                    )),
+                }
+            }
+            Some(dir) => {
+                crate::raft::RaftPartition::bootstrap_member(
+                    me,
+                    p,
+                    engine,
+                    transport,
+                    Some(dir),
+                    evict_terminal,
+                )
+                .await
+            }
+            None => {
+                crate::raft::RaftPartition::bootstrap_receiver_healing(
+                    me,
+                    p,
+                    engine,
+                    transport,
+                    evict_terminal,
+                )
+                .await
+            }
+        };
+        match hosted {
             Ok(part) => {
                 // #4280 review: a reserved hand-off may complete on this
                 // replacement; it accepts no proposal until the durable
@@ -1246,8 +1294,13 @@ pub(crate) fn sole_voter_core_unchanged(
 impl ServerImpl {
     /// Recovery gate for an adopted lineage (#3704, #4280), kept out of
     /// `main.rs`: `None` leaves `p` down untouched; otherwise returns
-    /// `(adopted_receiver, disposable)` for the rebuild decision.
-    pub(crate) async fn adopted_recovery_gate(&self, p: u64, me: u64) -> Option<(bool, bool)> {
+    /// `(adopted_receiver, disposable, durable_voter)` for the rebuild
+    /// decision; `durable_voter` is a voting role on a durable log (#4303).
+    pub(crate) async fn adopted_recovery_gate(
+        &self,
+        p: u64,
+        me: u64,
+    ) -> Option<(bool, bool, bool)> {
         let topology = self.engine.topology().clone();
         // #3704 review: a node that adopted another lineage is a receiver of
         // it in every mode, never a voter resuming the old membership.
@@ -1282,7 +1335,7 @@ impl ServerImpl {
             );
             return None;
         }
-        Some((adopted_receiver, disposable))
+        Some((adopted_receiver, disposable, voter && !volatile))
     }
 }
 

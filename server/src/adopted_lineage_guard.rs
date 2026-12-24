@@ -91,15 +91,21 @@ pub(crate) fn pin_before_publish(
 /// always rebuilt fresh and never resumes its old voting log, which would
 /// restore the original voting membership. Otherwise a quorum voter resumes
 /// its durable log and a disposable learner (`disposable`) rebuilds fresh
-/// when another node leads.
+/// when another node leads. A node holding a voting role on a DURABLE log
+/// (`durable_voter`: a hand-off target, #4303) is never disposable: it is
+/// the lineage's durability point, so it resumes its log.
 pub(crate) fn recovery_rebuild(
     adopted_receiver: bool,
     disposable: bool,
     i_own: bool,
     peer_leads: bool,
+    durable_voter: bool,
 ) -> (bool, bool) {
     if adopted_receiver {
         return (true, false);
+    }
+    if durable_voter {
+        return (false, true);
     }
     (!i_own || peer_leads, !disposable)
 }
@@ -260,13 +266,31 @@ mod tests {
         for disposable in [false, true] {
             for i_own in [false, true] {
                 for peer in [false, true] {
+                    for durable_voter in [false, true] {
+                        assert_eq!(
+                            recovery_rebuild(true, disposable, i_own, peer, durable_voter),
+                            (true, false)
+                        );
+                    }
                     assert_eq!(
-                        recovery_rebuild(true, disposable, i_own, peer),
-                        (true, false)
-                    );
-                    assert_eq!(
-                        recovery_rebuild(false, disposable, i_own, peer),
+                        recovery_rebuild(false, disposable, i_own, peer, false),
                         (!i_own || peer, !disposable)
+                    );
+                }
+            }
+        }
+    }
+
+    /// #4303: a voter on a durable log (a hand-off target) resumes it in
+    /// every mode, never rebuilt as an empty receiver that drops the voter.
+    #[test]
+    fn a_durable_voter_always_resumes_its_log() {
+        for disposable in [false, true] {
+            for i_own in [false, true] {
+                for peer in [false, true] {
+                    assert_eq!(
+                        recovery_rebuild(false, disposable, i_own, peer, true),
+                        (false, true)
                     );
                 }
             }

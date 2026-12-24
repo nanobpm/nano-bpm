@@ -3319,15 +3319,20 @@ async fn a_reclaim_supersedes_the_adoption_before_a_core_shutdown() {
     let mut members = std::collections::BTreeMap::new();
     members.insert(me, openraft::BasicNode::new(String::new()));
     receiver.initialize(members).await.expect("voting role");
+    // The pin release reads the COMMITTED membership: wait for the commit,
+    // not only for the effective membership to name this node (#4303: under
+    // load the check otherwise ran before the membership entry applied).
     assert!(
         eventually(|| node.raft_registry().get(p).is_some_and(|r| {
-            r.raft
-                .metrics()
-                .borrow()
-                .membership_config
+            let m = r.raft.metrics().borrow().clone();
+            m.membership_config
                 .membership()
                 .voter_ids()
                 .any(|v| v == me)
+                && crate::promoted_lineage_server::membership_provably_committed(
+                    m.membership_config.log_id().as_ref().map(|l| l.index),
+                    m.last_applied.as_ref().map(|l| l.index),
+                )
         }))
         .await
     );
@@ -3632,6 +3637,90 @@ async fn a_transfer_then_core_shutdown_never_drops_the_voter() {
     assert!(
         crate::promoted_lineage_server::holds_voting_role(&kept, me).await,
         "the voter set still names this node"
+    );
+    shutdown_cluster(&nodes, handles).await;
+}
+
+/// #4303: a hand-off target becomes the sole voter of the transferred
+/// lineage, so it must hold that lineage on a DURABLE log before the vote can
+/// move. Accepting the hand-off rebuilds the receiver on an empty durable log
+/// in the member directory (red before the fix: it stayed on the volatile
+/// adopted receiver), and once it holds the vote a core crash resumes the
+/// voter from that log with everything it committed, instead of leaving the
+/// partition down with the lineage lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_handoff_target_is_durable_before_it_can_hold_the_vote() {
+    let (nodes, _peers, handles) = boot_observer_cluster(ReplicationMode::LeaderDurable).await;
+    let node = &nodes[1];
+    let topology = node.engine.topology();
+    let p = (0..3u64)
+        .find(|p| topology.leader_of(*p) == topology.node_id)
+        .expect("an owned partition");
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(node, root.path());
+    let observer = u64::from(OBSERVER);
+    assert!(node.handle_promotion(p, 99, observer).await, "adopted");
+    let adopted = node.raft_registry().get(p).expect("adopted receiver");
+    assert!(
+        !adopted.has_durable_log(),
+        "adoption hosts a volatile receiver"
+    );
+    node.handle_handoff_ack(p, 99, true, Some(observer)).await;
+    let receiver = node.raft_registry().get(p).expect("hand-off receiver");
+    assert!(
+        receiver.has_durable_log(),
+        "the hand-off target runs on a durable log before it confirms"
+    );
+    receiver
+        .ensure_fresh_receiver_state()
+        .await
+        .expect("it starts empty");
+    let me = 1u64;
+    let mut members = std::collections::BTreeMap::new();
+    members.insert(me, openraft::BasicNode::new(String::new()));
+    receiver.initialize(members).await.expect("voting role");
+    assert!(
+        eventually(|| node.raft_registry().get(p).is_some_and(|r| {
+            let m = r.raft.metrics().borrow().clone();
+            m.membership_config
+                .membership()
+                .voter_ids()
+                .any(|v| v == me)
+                && crate::promoted_lineage_server::membership_provably_committed(
+                    m.membership_config.log_id().as_ref().map(|l| l.index),
+                    m.last_applied.as_ref().map(|l| l.index),
+                )
+        }))
+        .await
+    );
+    let committed = receiver
+        .raft
+        .metrics()
+        .borrow()
+        .last_applied
+        .expect("applied")
+        .index;
+    // Crash the voter's core: recovery resumes it from the durable log.
+    receiver.raft.shutdown().await.ok();
+    assert!(
+        node.recover_shutdown_partition(p).await,
+        "the durable voter is resumed"
+    );
+    let resumed = node.raft_registry().get(p).expect("core");
+    assert!(!Arc::ptr_eq(&resumed, &receiver), "a rebuilt core");
+    assert!(resumed.has_durable_log(), "on the same durable log");
+    assert!(
+        crate::promoted_lineage_server::holds_voting_role(&resumed, me).await,
+        "the voter set still names this node"
+    );
+    assert!(
+        resumed
+            .raft
+            .metrics()
+            .borrow()
+            .last_log_index
+            .is_some_and(|i| i >= committed),
+        "the committed lineage survived the crash"
     );
     shutdown_cluster(&nodes, handles).await;
 }

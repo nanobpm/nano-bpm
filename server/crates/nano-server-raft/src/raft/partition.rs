@@ -637,6 +637,40 @@ impl RaftPartition {
         Ok(part)
     }
 
+    /// Boots a fresh receiver on an EMPTY **durable** log in `log_dir` (#4303):
+    /// the hand-off target of a leader-durable partition. Like
+    /// [`bootstrap_fresh_receiver`](Self::bootstrap_fresh_receiver) it starts
+    /// provably empty (no log, default vote, nothing committed, applied or
+    /// snapshotted), but whatever the incumbent then replicates to it, the vote
+    /// it is handed and every write it acknowledges as the sole voter are
+    /// crash-durable, so a restart resumes the lineage from `log_dir`. Fails
+    /// when `log_dir` already holds anything (the caller discards the
+    /// superseded member directory first) or the partition is
+    /// divergence-marked.
+    pub async fn bootstrap_fresh_durable_receiver(
+        node_id: NodeId,
+        partition_id: u64,
+        engine: DeepthiHandle,
+        transport: Arc<dyn RaftTransport>,
+        log_dir: std::path::PathBuf,
+        evict_eligible: bool,
+    ) -> anyhow::Result<Self> {
+        let part = Self::bootstrap_fresh_durable_member(
+            node_id,
+            partition_id,
+            engine,
+            transport,
+            log_dir,
+            evict_eligible,
+        )
+        .await?;
+        if let Err(e) = part.ensure_fresh_receiver_state().await {
+            part.raft.shutdown().await.ok();
+            return Err(e);
+        }
+        Ok(part)
+    }
+
     /// Boots a **recovery-only receiver** for a partition whose crash-durable
     /// divergence marker (#1691) is present, so a divergence-fenced replica
     /// heals itself from the leader without an operator (#1701).

@@ -27874,31 +27874,58 @@ impl ServerImpl {
                 .remove(&partition);
             return;
         };
-        // Rebuild as a receiver ONLY when we don't already have a receiver in
-        // place: either we hold no member for the partition, or we still lead a
-        // competing group (which would reject the incumbent's log). If we are
-        // already hosting the partition as a non-leader (a learner/follower —
-        // e.g. from the fresh-receiver rejoin path, ADR 0019 part 1, or a prior
-        // ack), we MUST NOT rebuild: `rebuild_as_receiver` shuts the member down
-        // and re-bootstraps it with an empty log store, discarding everything the
-        // incumbent has already replicated. Under sustained load the incumbent's
-        // log outgrows what a from-scratch learner can drain inside a single
-        // catch-up window, so wiping on every retry makes the catch-up livelock
-        // forever. Keeping the receiver lets replication accumulate across
-        // attempts until the learner converges and the vote transfers.
-        let need_rebuild = match self.raft.get(partition) {
-            None => true,
-            Some(_) => self.i_lead_raft(partition),
+        // #4303: the vote may move only to a member whose log, vote and
+        // snapshot of the transferred lineage are crash-durable. So before we
+        // confirm, host the receiver on an
+        // EMPTY durable log in the member directory whenever this node has
+        // one: the incumbent then replicates the lineage onto disk, and once
+        // the vote moves every write this sole voter acknowledges survives a
+        // crash. This runs AFTER the reservation, which discards an adopted
+        // node's old voting log from that same directory (#4280). Only in
+        // leader-durable mode: there the hand-off makes this node the SOLE
+        // voter, and the member directory's old lineage is already superseded
+        // by the incumbent's. A quorum voter's log is never discarded here.
+        let member_dir = if self.replication_mode == ReplicationMode::LeaderDurable {
+            self.raft_member_dir(partition)
+        } else {
+            None
         };
-        if need_rebuild {
-            let incumbent = self
-                .promotion_epoch
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&partition)
-                .map(|(_, leader)| *leader)
-                .unwrap_or(u64::MAX);
-            self.rebuild_as_receiver(partition, incumbent).await;
+        {
+            let cur = self.raft.get(partition);
+            if handoff_receiver_needs_rebuild(
+                cur.is_some(),
+                self.i_lead_raft(partition),
+                member_dir.is_some(),
+                cur.as_ref().is_some_and(|c| c.has_durable_log()),
+            ) {
+                let incumbent = incumbent_node.unwrap_or_else(|| {
+                    self.promotion_epoch
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&partition)
+                        .map(|(_, leader)| *leader)
+                        .unwrap_or(u64::MAX)
+                });
+                let guard = self.partition_rebuild_lock(partition).lock_owned().await;
+                self.rebuild_as_receiver_on(partition, incumbent, None, guard, member_dir.clone())
+                    .await;
+            }
+        }
+        // #4303: confirm only when the core the vote would move to is
+        // durable (or this node has no durable member directory at all: an
+        // in-memory deployment). Without the confirmation the incumbent never
+        // transfers the vote and keeps leading.
+        let durable_target = self
+            .raft
+            .get(partition)
+            .is_some_and(|c| c.has_durable_log());
+        if !handoff_target_may_confirm(member_dir.is_some(), durable_target) {
+            tracing::warn!(
+                partition,
+                "hand-off: the receiver is not on a durable log; not confirming the \
+                 reservation, so the incumbent keeps the vote (#4303)"
+            );
+            return;
         }
         // Confirm the durable reservation to the incumbent (#3479 review),
         // which transfers the vote only after this arrives.
@@ -29076,7 +29103,23 @@ impl ServerImpl {
         p: u64,
         leader_node: u64,
         expected: Option<(u64, u64)>,
+        rebuild_guard: tokio::sync::OwnedMutexGuard<()>,
+    ) -> bool {
+        self.rebuild_as_receiver_on(p, leader_node, expected, rebuild_guard, None)
+            .await
+    }
+
+    /// [`Self::rebuild_as_receiver_locked`] on a chosen log: `durable_dir =
+    /// None` builds the usual volatile fresh receiver; `Some(dir)` discards
+    /// `dir` durably and builds a fresh receiver on an empty durable log there
+    /// (#4303: a hand-off target, which may become the sole voter).
+    async fn rebuild_as_receiver_on(
+        &self,
+        p: u64,
+        leader_node: u64,
+        expected: Option<(u64, u64)>,
         _rebuild_guard: tokio::sync::OwnedMutexGuard<()>,
+        durable_dir: Option<PathBuf>,
     ) -> bool {
         use crate::raft::RaftPartition;
         // #3704 review: the fast path is only for a COMPLETED adoption; while
@@ -29137,9 +29180,30 @@ impl ServerImpl {
         let evict_terminal = self.engine.local_for_partition(p).is_none();
         // A fresh receiver: empty log, vote and committed state, so the new leader
         // never meets a divergent committed prefix (issue #1454).
-        match RaftPartition::bootstrap_receiver_healing(me, p, engine, transport, evict_terminal)
-            .await
-        {
+        let rebuilt = match durable_dir {
+            None => {
+                RaftPartition::bootstrap_receiver_healing(me, p, engine, transport, evict_terminal)
+                    .await
+            }
+            Some(dir) => match discard_member_dir(&dir) {
+                Ok(()) => {
+                    RaftPartition::bootstrap_fresh_durable_receiver(
+                        me,
+                        p,
+                        engine,
+                        transport,
+                        dir,
+                        evict_terminal,
+                    )
+                    .await
+                }
+                Err(e) => Err(anyhow::anyhow!(
+                    "cannot discard the superseded member directory {}: {e}",
+                    dir.display()
+                )),
+            },
+        };
+        match rebuilt {
             Ok(part) => {
                 let part = Arc::new(part);
                 // #3704 review: pin, then publish (see the helper).
@@ -29283,7 +29347,9 @@ impl ServerImpl {
             .and_then(|old| old.raft.metrics().borrow().current_leader)
             .map(|l| l != me)
             .unwrap_or(false);
-        let Some((adopted_receiver, disposable)) = self.adopted_recovery_gate(p, me).await else {
+        let Some((adopted_receiver, disposable, durable_voter)) =
+            self.adopted_recovery_gate(p, me).await
+        else {
             return false;
         };
         // In `quorum` mode (the default) a followed partition is a VOTER: its
@@ -29304,6 +29370,7 @@ impl ServerImpl {
             disposable,
             i_own,
             peer_leads,
+            durable_voter,
         );
         // A DIVERGED quorum voter cannot be resynced in place: the fresh-receiver
         // path rebuilds its voting identity on an empty volatile log, discarding
@@ -29321,6 +29388,10 @@ impl ServerImpl {
         }
         let log_dir = if divergence.is_some() || (fresh_receiver && !voter_must_resume) {
             None
+        } else if durable_voter {
+            // #4303: the member directory the hand-off target's durable log
+            // lives in (the same `raft/p<N>`, honouring the data root).
+            self.raft_member_dir(p)
         } else {
             raft_log_dir_for(p)
         };
@@ -45556,6 +45627,74 @@ fn resolve_data_paths() -> (Option<PathBuf>, Option<PathBuf>) {
 /// through the crash-durable [`RaftLogStore`](crate::raft_logstore::RaftLogStore),
 /// so a follower recovers its replicated log after a restart instead of losing
 /// everything it had replicated.
+/// Durably removes a superseded Raft member directory (#4303), so a fresh
+/// durable receiver can be built on it: the removal is fsynced on the parent
+/// before the new log is created, so a crash never resumes a mix of both.
+pub(crate) fn discard_member_dir(dir: &Path) -> std::io::Result<()> {
+    crate::promoted_lineage::remove_dir_if_present(dir)?;
+    match dir.parent() {
+        Some(parent) => crate::promoted_lineage::sync_dir_if_present(parent),
+        None => Ok(()),
+    }
+}
+
+/// Whether the requester of an accepted hand-off must rebuild its receiver
+/// before reserving (#4303). Pure. A missing core, or one leading a competing
+/// group, is always rebuilt (ADR 0019); a non-leader core is rebuilt only to
+/// move it onto a durable log, when this node has a member directory and the
+/// core runs on a volatile one.
+pub(crate) fn handoff_receiver_needs_rebuild(
+    hosted: bool,
+    leads: bool,
+    has_member_dir: bool,
+    durable: bool,
+) -> bool {
+    !hosted || leads || (has_member_dir && !durable)
+}
+
+/// Whether the requester may confirm its hand-off reservation, which is what
+/// moves the vote to it (#4303). Pure. With a durable member directory the
+/// core must run on a durable log; an in-memory deployment has nothing more
+/// durable to offer.
+pub(crate) fn handoff_target_may_confirm(has_member_dir: bool, durable: bool) -> bool {
+    !has_member_dir || durable
+}
+
+#[cfg(test)]
+mod handoff_durable_target_tests {
+    use super::{handoff_receiver_needs_rebuild, handoff_target_may_confirm};
+
+    /// #4303: with a member directory, the vote never moves to a volatile
+    /// core; without one (in-memory) nothing more durable exists.
+    #[test]
+    fn the_vote_moves_only_to_a_durable_target() {
+        assert!(handoff_target_may_confirm(true, true));
+        assert!(!handoff_target_may_confirm(true, false));
+        assert!(handoff_target_may_confirm(false, false));
+        assert!(handoff_target_may_confirm(false, true));
+    }
+
+    /// Every hosted, non-leading core the confirmation would refuse is
+    /// rebuilt, and a durable non-leading receiver is kept (ADR 0019).
+    #[test]
+    fn a_volatile_receiver_is_moved_onto_a_durable_log() {
+        for hosted in [false, true] {
+            for leads in [false, true] {
+                for dir in [false, true] {
+                    for durable in [false, true] {
+                        let rebuild = handoff_receiver_needs_rebuild(hosted, leads, dir, durable);
+                        if !hosted || leads {
+                            assert!(rebuild);
+                        } else {
+                            assert_eq!(rebuild, !handoff_target_may_confirm(dir, durable));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn raft_log_dir_for(partition: u64) -> Option<PathBuf> {
     let (journal, _) = resolve_data_paths();
     let root = journal?.parent()?.to_path_buf();
