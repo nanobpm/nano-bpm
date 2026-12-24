@@ -583,4 +583,93 @@ mod tests {
             authorization::DeleteAuthorizationResponse,
         );
     }
+
+    /// The Camunda status of each rejection kind (`GatewayErrorMapper`).
+    const CAMUNDA_STATUS: [(ProblemKind, &str); 5] = [
+        (ProblemKind::NotFound, "404"),
+        (ProblemKind::InvalidArgument, "400"),
+        (ProblemKind::AlreadyExists, "409"),
+        (ProblemKind::InvalidState, "409"),
+        (ProblemKind::Forbidden, "403"),
+    ];
+
+    /// The status an operation answers for `kind`, or `"undeclared"` when the
+    /// generated mapping has no variant for it (the server's 501).
+    fn mapped_status<R: FromProblem + std::fmt::Debug>(kind: ProblemKind) -> String {
+        match R::from_problem(rejection(kind, "x".into())) {
+            Ok(r) => format!("{r:?}").chars().skip(6).take(3).collect(),
+            Err(()) => "undeclared".into(),
+        }
+    }
+
+    /// #2832: every identity write answers every rejection kind the identity
+    /// validator (or the authorization gate) can return with Camunda's
+    /// status, declared on the operation (`spec-patches/patches.yaml` adds
+    /// what upstream omits): none falls through to the 500 of an undeclared
+    /// status. The table covers every identity write × every kind, a
+    /// superset of what each validator returns today, so a new rejection in
+    /// a validator cannot reintroduce the 500.
+    #[test]
+    fn identity_rejections_answer_camunda_status() {
+        let mut wrong = Vec::new();
+        macro_rules! check {
+            ($($t:ty),* $(,)?) => {$(
+                for (kind, want) in CAMUNDA_STATUS {
+                    let got = mapped_status::<$t>(kind);
+                    if got != want {
+                        wrong.push(format!("{} {kind:?}: {got}, want {want}", stringify!($t)));
+                    }
+                }
+            )*};
+        }
+        check!(
+            user::CreateUserResponse,
+            user::UpdateUserResponse,
+            user::DeleteUserResponse,
+            group::CreateGroupResponse,
+            group::UpdateGroupResponse,
+            group::DeleteGroupResponse,
+            group::AssignClientToGroupResponse,
+            group::AssignMappingRuleToGroupResponse,
+            group::AssignUserToGroupResponse,
+            group::UnassignClientFromGroupResponse,
+            group::UnassignMappingRuleFromGroupResponse,
+            group::UnassignUserFromGroupResponse,
+            role::CreateRoleResponse,
+            role::UpdateRoleResponse,
+            role::DeleteRoleResponse,
+            role::AssignRoleToClientResponse,
+            role::AssignRoleToGroupResponse,
+            role::AssignRoleToMappingRuleResponse,
+            role::AssignRoleToUserResponse,
+            role::UnassignRoleFromClientResponse,
+            role::UnassignRoleFromGroupResponse,
+            role::UnassignRoleFromMappingRuleResponse,
+            role::UnassignRoleFromUserResponse,
+            tenant::CreateTenantResponse,
+            tenant::UpdateTenantResponse,
+            tenant::DeleteTenantResponse,
+            tenant::AssignClientToTenantResponse,
+            tenant::AssignGroupToTenantResponse,
+            tenant::AssignMappingRuleToTenantResponse,
+            tenant::AssignRoleToTenantResponse,
+            tenant::AssignUserToTenantResponse,
+            tenant::UnassignClientFromTenantResponse,
+            tenant::UnassignGroupFromTenantResponse,
+            tenant::UnassignMappingRuleFromTenantResponse,
+            tenant::UnassignRoleFromTenantResponse,
+            tenant::UnassignUserFromTenantResponse,
+            mapping_rule::CreateMappingRuleResponse,
+            mapping_rule::UpdateMappingRuleResponse,
+            mapping_rule::DeleteMappingRuleResponse,
+            authorization::CreateAuthorizationResponse,
+            authorization::UpdateAuthorizationResponse,
+            authorization::DeleteAuthorizationResponse,
+        );
+        assert!(
+            wrong.is_empty(),
+            "undeclared identity statuses:\n{}",
+            wrong.join("\n")
+        );
+    }
 }
