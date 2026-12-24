@@ -991,6 +991,13 @@ impl VarSpillStore {
         let mut shared_checkpointer = None;
         let wal_limit = Arc::new(AtomicU64::new(wal_limit_bytes()));
         let forget = if let Some(p) = path {
+            match wal_limit.load(Ordering::Relaxed) {
+                u64::MAX => tracing::info!("var-spill WAL limit disabled"),
+                limit => tracing::info!(
+                    wal_limit_mib = limit / (1024 * 1024),
+                    "var-spill WAL limit (NANOBPMN_VARSPILL_WAL_LIMIT_MB)"
+                ),
+            }
             // A dedicated writable connection for write-driven PASSIVE
             // checkpoints (#3188), so they never hold `conn`, which the actor
             // takes to spill and rehydrate. Auto-checkpoint is per connection,
