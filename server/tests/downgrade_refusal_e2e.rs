@@ -533,10 +533,13 @@ fn guard_kill_is_idempotent() {
 #[test]
 fn exited_guard_still_kills_its_group() {
     let mut cmd = Command::new("sh");
-    cmd.args(["-c", "sleep 30 & exit 0"]);
+    // `sleep` inherits the stdout pipe: EOF on it proves the subprocess
+    // stopped, independent of when its zombie is reaped by its adopter.
+    cmd.args(["-c", "sleep 30 & exit 0"])
+        .stdout(std::process::Stdio::piped());
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     let mut guard = Guard::new(cmd.spawn().unwrap());
-    let pgid = guard.child.id();
+    let mut liveness = guard.child.stdout.take().unwrap();
     let started = Instant::now();
     while guard.try_wait().unwrap().is_none() {
         assert!(
@@ -548,15 +551,14 @@ fn exited_guard_still_kills_its_group() {
     assert!(!guard.reaped, "try_wait reaped the child");
     guard.kill();
     assert_eq!(guard.signals_sent, 1);
-    let started = Instant::now();
-    // SAFETY: signal 0 only checks for existence.
-    while unsafe { libc::kill(-(pgid as i32), 0) } == 0 {
-        assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "group survived"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut sink = Vec::new();
+        let _ = tx.send(std::io::Read::read_to_end(&mut liveness, &mut sink).map(|_| ()));
+    });
+    rx.recv_timeout(Duration::from_secs(10))
+        .expect("group survived: subprocess still holds the pipe")
+        .unwrap();
 }
 
 #[test]
