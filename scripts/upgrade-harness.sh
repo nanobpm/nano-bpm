@@ -341,7 +341,7 @@ event_has_variant() {
     }
     END { if (!found) exit 2 }
   ' <<<"$src") || { echo "::error::no 'pub enum Event' in engine-core/src/event.rs at $ref" >&2; return 1; }
-  if printf '%s\n' "$names" | grep -qxF "$variant"; then echo yes; else echo no; fi
+  if grep -qxF "$variant" <<<"$names"; then echo yes; else echo no; fi
 }
 cmd_downgrade_ref() {
   local variant="${1:-$DOWNGRADE_VARIANT}" tag
