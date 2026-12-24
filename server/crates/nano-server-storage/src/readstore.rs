@@ -2508,41 +2508,6 @@ pub struct ColdJobPass {
     pub last_batch: std::time::Duration,
 }
 
-/// How long the cold-job archiver yields a shard between two batches (#4322).
-/// Batches ran back to back, so on a large post-upgrade backlog the archiver
-/// re-took the shard's `write_lock` and `conn` mutex (which are not fair)
-/// right after releasing them and reads on that connection waited for most of
-/// a pass. Pausing for `factor` times the batch's duration caps the archiver's
-/// share of the connection at `1 / (1 + factor)`, and the floor hands the
-/// mutex over even when a batch was instant.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ColdJobPacing {
-    /// Pause as a multiple of the batch's duration.
-    pub factor: u32,
-    /// Shortest pause.
-    pub min: std::time::Duration,
-    /// Longest pause, so one slow batch cannot stall the drain.
-    pub max: std::time::Duration,
-}
-
-impl ColdJobPacing {
-    /// The archiver's pacing: at most half the connection's time, a 5 ms floor
-    /// and a 2 s ceiling.
-    pub const DEFAULT: Self = Self {
-        factor: 1,
-        min: std::time::Duration::from_millis(5),
-        max: std::time::Duration::from_secs(2),
-    };
-
-    /// The pause after a batch that took `batch`. Total: saturates.
-    #[must_use]
-    pub fn pause_after(self, batch: std::time::Duration) -> std::time::Duration {
-        batch
-            .saturating_mul(self.factor)
-            .clamp(self.min, self.max.max(self.min))
-    }
-}
-
 #[cfg(test)]
 mod tests {
 
