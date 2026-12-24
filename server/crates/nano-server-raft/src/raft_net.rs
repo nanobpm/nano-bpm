@@ -1163,6 +1163,26 @@ pub fn required_features_for_with(
             {
                 required.push(FEATURE_ADHOC_CONTAINER_OUTPUTS);
             }
+            // #4237: an activating entry is cluster version 23, and every
+            // replica latches each named capability on applying it, so a
+            // peer must advertise the latch AND every capability it names.
+            if !item.activate_capabilities.is_empty() {
+                let latch = crate::raft::FEATURE_CAPABILITY_ACTIVATION_LATCH;
+                if !required.contains(&latch) {
+                    required.push(latch);
+                }
+                for name in &item.activate_capabilities {
+                    // A name outside the table cannot decode; the decoder
+                    // already refused it, so nothing to map here.
+                    if let Some(feature) = crate::raft::LATCHABLE_FEATURES
+                        .iter()
+                        .find(|f| **f == name.as_str())
+                        && !required.contains(feature)
+                    {
+                        required.push(feature);
+                    }
+                }
+            }
             // #3278 (#3357 review): an entry marked `usage_assigned_at` is
             // cluster version 14, undecodable on a peer without usage
             // metrics; a retained marked entry must not ship to one.
@@ -1941,6 +1961,40 @@ mod codec_tests {
         assert!(required_features_for(&req(false)).is_empty());
     }
 
+    /// #4237: an entry activating capabilities never ships to a peer that
+    /// lacks the latch or any capability it names (the peer would not
+    /// record the latch, or would apply the feature differently); an entry
+    /// activating nothing requires nothing.
+    #[test]
+    fn a_capability_activating_entry_requires_the_latch_and_each_capability() {
+        use nanobpmn_engine_core::Command;
+        use openraft::{Entry, EntryPayload, LogId, Vote};
+        let req = |features: &[&'static str]| {
+            let mut item =
+                crate::raft::ReplicatedCommand::new(Command::TriggerTimers { now: 1 }, 0);
+            item.activate_capabilities(features);
+            RaftRpcRequest::AppendEntries(AppendEntriesRequest {
+                vote: Vote::new_committed(1, 0),
+                prev_log_id: None,
+                entries: vec![Entry::<RaftConfig> {
+                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                    payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![item])),
+                }],
+                leader_commit: None,
+            })
+        };
+        assert!(required_features_for(&req(&[])).is_empty());
+        for feature in crate::raft::LATCHABLE_FEATURES {
+            let mut required = required_features_for(&req(&[feature]));
+            required.sort_unstable();
+            let mut expected = vec![crate::raft::FEATURE_CAPABILITY_ACTIVATION_LATCH, feature];
+            expected.sort_unstable();
+            assert_eq!(required, expected);
+        }
+        let all = required_features_for(&req(&crate::raft::LATCHABLE_FEATURES));
+        assert_eq!(all.len(), crate::raft::LATCHABLE_FEATURES.len() + 1);
+    }
+
     /// #3733: a configuration entry marked for the ordered distribution
     /// semantics never ships to a peer without `config-distribution-v1` (it
     /// would journal the previous release's records and diverge); the same
@@ -2333,6 +2387,7 @@ mod codec_tests {
                     scope_teardown_stages: false,
                     signal_output_staging: false,
                     adhoc_container_outputs: false,
+                    activate_capabilities: Vec::new(),
                     subscription_process_id: false,
                     enforcement_policy_fenced: false,
                     budget_semantics: crate::raft::BUDGET_SEMANTICS_CURRENT,
@@ -3356,6 +3411,7 @@ mod codec_tests {
                         scope_teardown_stages: false,
                         signal_output_staging: false,
                         adhoc_container_outputs: false,
+                        activate_capabilities: Vec::new(),
                         subscription_process_id: false,
                         enforcement_policy_fenced: false,
                         budget_semantics: crate::raft::BUDGET_SEMANTICS_CURRENT,
