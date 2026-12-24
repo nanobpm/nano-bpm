@@ -305,6 +305,35 @@ pub fn classify_enable_failure(status: u16, no_administrator: Option<bool>) -> R
     Err(crate::identity_init::bootstrap_retryable(status))
 }
 
+impl crate::ServerImpl {
+    /// #3519: decides, from every partition's policy (`None` where this node
+    /// has no replica), whether the gateway leaves engine-checked commands to
+    /// the engine, fencing peers that may strip callers first.
+    pub(crate) async fn latch_engine_commands(&self, cluster: &[Option<bool>]) {
+        // #3519 review: an older leader may strip forwarded callers, so the
+        // gateway also needs every peer to retain them; once latched, links
+        // to a peer that does not are refused (it is fenced from this node).
+        let all_enforce = all_partitions_enforce(cluster);
+        let retention = all_enforce
+            && self
+                .peers
+                .all_peers_support(
+                    nano_falcon_protocol::cluster_join::FEATURE_AUTHZ_CALLER_RETENTION,
+                )
+                .await;
+        // The fence goes up BEFORE the bypass latches (#3519 review): a
+        // request racing the latch must never reuse a cached link to a peer
+        // that may strip callers while the gateway already skips its check.
+        let commands = commands_effective(all_enforce, retention);
+        if commands {
+            self.peers
+                .require_feature(nano_falcon_protocol::cluster_join::FEATURE_AUTHZ_CALLER_RETENTION)
+                .await;
+        }
+        self.engine_enforcement.observe_commands(commands);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
