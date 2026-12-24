@@ -972,3 +972,82 @@ async fn fallback_cap_is_combined_across_shards() {
         }
     }
 }
+
+/// `for_each_matching_job` (#3949 A) visits exactly the jobs the in-memory
+/// matcher selects, once each, in key order, for every differential filter,
+/// whatever the page size (one-row pages walk every keyset boundary).
+#[tokio::test]
+async fn bulk_job_read_equals_the_matcher_for_every_filter_and_page_size() {
+    let server = seeded(9, 2, 3).await;
+    let jobs = server.store.jobs();
+    for (filter, _) in filters(&server) {
+        let mut want: Vec<u64> = jobs
+            .iter()
+            .filter(|j| filter.as_ref().is_none_or(|f| job_matches_filter(f, j)))
+            .map(|j| j.key)
+            .collect();
+        want.sort_unstable();
+        let pushdown = match &filter {
+            None => Some(JobPushdown {
+                predicates: Vec::new(),
+                exact: true,
+            }),
+            Some(f) => job_pushdown(f),
+        };
+        for page_rows in [1, 2, 4, JOB_BULK_PAGE_ROWS] {
+            let mut got = Vec::new();
+            if let Some(p) = pushdown.clone() {
+                let matches = |j: &readstore::JobRow| {
+                    filter.as_ref().is_none_or(|f| job_matches_filter(f, j))
+                };
+                server
+                    .for_each_matching_job_paged(
+                        p.predicates,
+                        p.exact,
+                        &matches,
+                        page_rows,
+                        &mut |j| got.push(j.key),
+                    )
+                    .expect("bulk read");
+            }
+            assert_eq!(got, want, "filter {filter:?}, page {page_rows}");
+        }
+    }
+}
+
+/// The job-statistics window read (#3949 A) equals the pre-migration
+/// full-table filter for every window edge and type.
+#[tokio::test]
+async fn created_jobs_in_window_equals_the_full_table_filter() {
+    let server = seeded(6, 1, 2).await;
+    let jobs = server.store.jobs();
+    let mut times: Vec<u64> = jobs.iter().map(|j| j.created_at_ms).collect();
+    times.sort_unstable();
+    let (lo, hi) = (times[0], times[times.len() - 1]);
+    let windows = [
+        (0, u64::MAX / 4),
+        (lo, hi),
+        (lo, lo),
+        (hi, hi),
+        (lo.saturating_add(1), hi),
+        (0, lo.saturating_sub(1)),
+        (hi.saturating_add(1), hi.saturating_add(10)),
+    ];
+    for (from, to) in windows {
+        for ty in [None, Some("demo-work"), Some("no-such-type")] {
+            let mut want: Vec<(String, u64)> = jobs
+                .iter()
+                .filter(|j| j.created_at_ms > 0 && j.created_at_ms >= from && j.created_at_ms <= to)
+                .filter(|j| ty.is_none_or(|t| t == j.job_type))
+                .map(|j| (j.job_type.clone(), j.created_at_ms))
+                .collect();
+            want.sort();
+            let mut got = Vec::new();
+            server
+                .for_each_created_job_in_window(from, to, ty, &mut |t, at| got.push((t, at)))
+                .expect("window read");
+            got.sort();
+            assert_eq!(got, want, "window [{from}, {to}], type {ty:?}");
+        }
+    }
+}

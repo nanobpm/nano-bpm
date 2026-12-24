@@ -59,6 +59,9 @@ const JOB_SEARCH_CONCURRENCY: usize = 4;
 /// (#4111).
 pub(crate) const JOB_TOTAL_COUNT_CAP: u64 = 10_000;
 
+/// Jobs one page of [`ServerImpl::for_each_matching_job`] holds in memory.
+pub(crate) const JOB_BULK_PAGE_ROWS: usize = 5_000;
+
 /// Matches the fallback (a sort no index orders) sorts in memory.
 pub(crate) const FALLBACK_MAX_ROWS: usize = 50_000;
 
@@ -604,7 +607,7 @@ struct CursorAt<'a> {
 
 /// Why a job search read produced no page.
 #[derive(Debug)]
-enum JobsReadError {
+pub(crate) enum JobsReadError {
     /// The cursor job is gone or no longer matches the search.
     BadCursor,
     /// The search read more candidate rows than the per-request budget,
@@ -699,6 +702,30 @@ fn read_failed(e: JobsReadError, cursor: Option<PageDirection>) -> apis::job::Se
                 e.to_string(),
             ))
         }
+    }
+}
+
+/// A failed [`ServerImpl::for_each_matching_job`] as a problem for routes
+/// other than the search: `Ok` carries a 400 problem (the read exceeded the
+/// row budget, so the caller must narrow it), `Err` a 500 storage fault.
+pub(crate) fn bulk_read_problem(
+    e: JobsReadError,
+    what: &str,
+) -> Result<models::ProblemDetail, models::ProblemDetail> {
+    match e {
+        JobsReadError::RowBudget { budget, .. }
+        | JobsReadError::Store(ReadModelError::RowBudgetExceeded { budget }) => {
+            Ok(crate::rejection(
+                crate::ProblemKind::InvalidArgument,
+                format!("{what} reads more than {budget} jobs; narrow the filter or the window"),
+            ))
+        }
+        JobsReadError::BadCursor => Err(problem(
+            "Job read failed",
+            500,
+            "unexpected cursor failure".to_string(),
+        )),
+        JobsReadError::Store(e) => Err(problem("Job read failed", 500, e.to_string())),
     }
 }
 
@@ -930,6 +957,90 @@ impl ServerImpl {
             total,
             total_capped,
         })
+    }
+
+    /// Visits every job that `predicates` (and, when `!exact`, the residual
+    /// `matches`) select, in job-key order, as keyset pages of
+    /// [`JOB_BULK_PAGE_ROWS`] (#3949 A). It replaces the whole-table
+    /// `store.jobs()` load for non-search callers: memory is one page at a
+    /// time, and the rows scanned over all pages are capped by
+    /// [`JOB_SEARCH_ROW_BUDGET`] (a [`JobsReadError::RowBudget`] beyond it).
+    /// Each page is its own read snapshot.
+    pub(crate) fn for_each_matching_job(
+        &self,
+        predicates: Vec<Predicate>,
+        exact: bool,
+        matches: &dyn Fn(&readstore::JobRow) -> bool,
+        f: &mut dyn FnMut(readstore::JobRow),
+    ) -> Result<(), JobsReadError> {
+        self.for_each_matching_job_paged(predicates, exact, matches, JOB_BULK_PAGE_ROWS, f)
+    }
+
+    /// [`Self::for_each_matching_job`] with `page_rows` jobs per page (tests
+    /// use tiny pages to walk many of them).
+    fn for_each_matching_job_paged(
+        &self,
+        mut predicates: Vec<Predicate>,
+        exact: bool,
+        matches: &dyn Fn(&readstore::JobRow) -> bool,
+        page_rows: usize,
+        f: &mut dyn FnMut(readstore::JobRow),
+    ) -> Result<(), JobsReadError> {
+        if !exact {
+            predicates.push(force_residual());
+        }
+        let mut residual = |conn: &nanobpmn_read_model::query::rusqlite::Connection,
+                            keys: &[i64],
+                            _: &[Predicate]|
+         -> Result<Vec<bool>, ReadModelError> {
+            let hits: std::collections::HashSet<u64> = jobs_on(conn, keys)?
+                .iter()
+                .filter(|job| matches(job))
+                .map(|job| job.key)
+                .collect();
+            Ok(keys.iter().map(|k| hits.contains(&(*k as u64))).collect())
+        };
+        let sort = Sort {
+            field: "jobKey".to_string(),
+            descending: false,
+        };
+        let mut budget = SharedBudget::new(JOB_SEARCH_ROW_BUDGET);
+        let mut after: Option<i64> = None;
+        loop {
+            let spec = QuerySpec {
+                predicates: predicates.clone(),
+                sort: vec![sort.clone()],
+                cursor: after.map(|key| Cursor {
+                    sort_values: vec![Value::Int(key)],
+                    key,
+                }),
+                direction: PageDirection::After,
+                limit: page_rows.max(1),
+            };
+            let opts = ReadOptions {
+                budget: budget.next_shard(),
+                explain: false,
+            };
+            let read = match self.read_jobs(&spec, opts, &mut residual, None, None, false) {
+                Ok(read) => read,
+                Err(JobsReadError::RowBudget { .. })
+                | Err(JobsReadError::Store(ReadModelError::RowBudgetExceeded { .. })) => {
+                    return Err(budget.exhausted());
+                }
+                Err(e) => return Err(e),
+            };
+            budget.charge(read.stats.rows_scanned);
+            let mut rows = read.rows;
+            for k in &read.page.items {
+                if let Some(row) = rows.remove(&(*k as u64)) {
+                    f(row);
+                }
+            }
+            match read.page.items.last() {
+                Some(last) if read.page.has_more => after = Some(*last),
+                _ => return Ok(()),
+            }
+        }
     }
 
     /// `POST /v2/jobs/search`. The search reads SQLite synchronously and waits
