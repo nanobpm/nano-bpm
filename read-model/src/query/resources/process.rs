@@ -647,6 +647,26 @@ pub fn process_definitions_by_process_ids(
     Ok(out)
 }
 
+/// At most `cap` deployed definitions on this shard (with `is_latest`), in
+/// key order, read as one bounded `LIMIT` statement over the primary key. The
+/// unrestricted definition search fallback asks for `cap + 1` rows to learn
+/// whether the table fits its window without materialising it (#4325).
+pub fn process_definitions_window(
+    conn: &rusqlite::Connection,
+    cap: usize,
+) -> Result<Vec<crate::ProcessDefinitionRow>, crate::query::ReadModelError> {
+    let limit = i64::try_from(cap).unwrap_or(i64::MAX);
+    let mut stmt = conn.prepare(&format!(
+        "{} ORDER BY pd.key LIMIT ?1",
+        crate::store::PROCESS_DEFINITION_SELECT_SQL
+    ))?;
+    let mut out = Vec::new();
+    for row in stmt.query_map([limit], crate::store::map_process_definition)? {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
 /// One process id's deployed versions, summarised: the latest version's key,
 /// version and name, and how many versions are deployed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -729,6 +749,28 @@ mod definition_reads_tests {
             )?;
         }
         Ok(())
+    }
+
+    #[test]
+    fn window_reads_at_most_cap_rows_in_key_order_with_is_latest() {
+        let store = ReadStore::open(None).unwrap();
+        store
+            .with_read_conn(|c| {
+                seed(c)?;
+                let all = process_definitions_window(c, 100)?;
+                let keys: Vec<u64> = all.iter().map(|r| r.key).collect();
+                assert_eq!(keys, vec![10, 11, 12, 13, 14, 15]);
+                let latest: Vec<u64> = all.iter().filter(|r| r.is_latest).map(|r| r.key).collect();
+                assert_eq!(latest, vec![13, 14, 15]);
+                let capped = process_definitions_window(c, 4)?;
+                assert_eq!(
+                    capped.iter().map(|r| r.key).collect::<Vec<_>>(),
+                    vec![10, 11, 12, 13]
+                );
+                assert!(process_definitions_window(c, 0)?.is_empty());
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]

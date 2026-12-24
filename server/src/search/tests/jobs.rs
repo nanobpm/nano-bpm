@@ -985,3 +985,328 @@ async fn fallback_cap_is_combined_across_shards() {
         }
     }
 }
+
+/// `for_each_matching_job` (#3949 A) visits exactly the jobs the in-memory
+/// matcher selects, once each, in key order, for every differential filter,
+/// whatever the page size (one-row pages walk every keyset boundary).
+#[tokio::test]
+async fn bulk_job_read_equals_the_matcher_for_every_filter_and_page_size() {
+    let server = seeded(9, 2, 3).await;
+    let jobs = server.store.jobs();
+    for (filter, _) in filters(&server) {
+        let mut want: Vec<u64> = jobs
+            .iter()
+            .filter(|j| filter.as_ref().is_none_or(|f| job_matches_filter(f, j)))
+            .map(|j| j.key)
+            .collect();
+        want.sort_unstable();
+        let pushdown = match &filter {
+            None => Some(JobPushdown {
+                predicates: Vec::new(),
+                exact: true,
+            }),
+            Some(f) => job_pushdown(f),
+        };
+        for page_rows in [1, 2, 4, JOB_BULK_PAGE_ROWS] {
+            let mut got = Vec::new();
+            if let Some(p) = pushdown.clone() {
+                let matches = |j: &readstore::JobRow| {
+                    filter.as_ref().is_none_or(|f| job_matches_filter(f, j))
+                };
+                server
+                    .for_each_matching_job_paged(
+                        p.predicates,
+                        p.exact,
+                        &matches,
+                        page_rows,
+                        JOB_SEARCH_ROW_BUDGET,
+                        &mut |j| got.push(j.key),
+                    )
+                    .expect("bulk read");
+            }
+            got.sort_unstable();
+            assert_eq!(got, want, "filter {filter:?}, page {page_rows}");
+        }
+    }
+}
+
+/// The job-statistics `created` groups the full-table filter computes:
+/// `(type, bucket) -> (count, max created)`, for `grouping`.
+fn created_groups_by_filter(
+    jobs: &[readstore::JobRow],
+    from: u64,
+    to: u64,
+    ty: Option<&str>,
+    grouping: CreatedJobGrouping,
+) -> Vec<CreatedJobAgg> {
+    let mut m: std::collections::BTreeMap<(Option<String>, u64), (u64, u64)> =
+        std::collections::BTreeMap::new();
+    for j in jobs {
+        let at = j.created_at_ms;
+        if at == 0 || at < from || at > to || ty.is_some_and(|t| t != j.job_type) {
+            continue;
+        }
+        let t = grouping.by_type.then(|| j.job_type.clone());
+        let b = grouping
+            .buckets
+            .map_or(0, |(res, last)| ((at - from) / res).min(last));
+        let slot = m.entry((t, b)).or_insert((0, 0));
+        slot.0 += 1;
+        slot.1 = slot.1.max(at);
+    }
+    m.into_iter()
+        .map(|((job_type, bucket), (count, last_ms))| CreatedJobAgg {
+            job_type,
+            bucket,
+            count,
+            last_ms,
+        })
+        .collect()
+}
+
+/// The job-statistics `created` aggregates (#3949) equal the pre-migration
+/// full-table filter for every window edge, type and grouping, on one shard
+/// and split over two.
+#[tokio::test]
+async fn created_job_aggregates_equal_the_full_table_filter() {
+    let one = seeded(6, 1, 2).await;
+    let jobs = one.store.jobs();
+    let two = two_shard_jobs(&one, jobs.len() / 2);
+    let mut times: Vec<u64> = jobs.iter().map(|j| j.created_at_ms).collect();
+    times.sort_unstable();
+    let (lo, hi) = (times[0], times[times.len() - 1]);
+    let windows = [
+        (0, u64::MAX / 4),
+        (lo, hi),
+        (lo, lo),
+        (hi, hi),
+        (lo.saturating_add(1), hi),
+        (0, lo.saturating_sub(1)),
+        (hi.saturating_add(1), hi.saturating_add(10)),
+    ];
+    for (from, to) in windows {
+        let span = to.saturating_sub(from);
+        for ty in [None, Some("demo-work"), Some("no-such-type")] {
+            for by_type in [false, true] {
+                for buckets in [None, Some((1, span)), Some((3, span / 3)), Some((1, 0))] {
+                    let grouping = CreatedJobGrouping { by_type, buckets };
+                    let want = created_groups_by_filter(&jobs, from, to, ty, grouping);
+                    for server in [&one, &two] {
+                        let got = server
+                            .created_job_aggregates(from, to, ty, grouping)
+                            .expect("aggregate read");
+                        assert_eq!(
+                            got, want,
+                            "window [{from}, {to}], type {ty:?}, grouping {grouping:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The statistics routes never visit rows, so they have no row budget
+/// (#3949): over a store where a bulk walk exceeds a (small, test) budget,
+/// the global statistics still count every job.
+#[tokio::test]
+async fn job_statistics_succeed_over_more_rows_than_the_budget() {
+    let server = seeded(12, 0, 0).await;
+    let n = server.store.jobs().len();
+    let small = n / 2;
+    let walk =
+        server.for_each_matching_job_paged(Vec::new(), true, &|_| true, 1, small, &mut |_| {});
+    assert!(
+        matches!(walk, Err(JobsReadError::RowBudget { .. })),
+        "the bulk walk exceeds a budget of {small}: {walk:?}"
+    );
+    let r = server
+        .get_global_job_statistics_impl(&models::GetGlobalJobStatisticsQueryParams {
+            from: chrono::DateTime::<chrono::Utc>::from_timestamp_millis(0).expect("ts"),
+            to: chrono::DateTime::<chrono::Utc>::from_timestamp_millis(i64::MAX / 4_000)
+                .expect("ts"),
+            job_type: None,
+        })
+        .await;
+    let Ok(apis::job::GetGlobalJobStatisticsResponse::Status200_GlobalJobMetrics(m)) = r else {
+        panic!("global statistics failed: {r:?}");
+    };
+    assert_eq!(m.created.count, n as i64);
+}
+
+/// The bulk read walks each shard with its own cursor (#3949 A): no shard
+/// rereads rows that another shard's progress discarded, so the rows scanned
+/// stay linear in the jobs visited whatever the page size and shard split.
+#[tokio::test]
+async fn bulk_job_read_does_not_reread_rows_across_shards() {
+    let base = seeded(12, 0, 0).await;
+    let n = base.store.jobs().len();
+    let split = n / 2;
+    let server = two_shard_jobs(&base, split);
+    for page_rows in [1, 2, 3] {
+        let mut got = Vec::new();
+        let scanned = server
+            .for_each_matching_job_paged(
+                Vec::new(),
+                true,
+                &|_| true,
+                page_rows,
+                JOB_SEARCH_ROW_BUDGET,
+                &mut |j| got.push(j.key),
+            )
+            .expect("bulk read");
+        got.sort_unstable();
+        got.dedup();
+        assert_eq!(got.len(), n, "page {page_rows}");
+        // Each page scans its rows plus at most one has-more probe, and each
+        // shard ends on one more probe: linear, not pages × shards.
+        let bound = 2 * n as u64 + 2;
+        assert!(
+            scanned <= bound,
+            "page {page_rows}: scanned {scanned} rows for {n} jobs (bound {bound})"
+        );
+    }
+}
+
+/// The job-statistics and batch routes read SQLite on a blocking worker,
+/// never on the Tokio worker driving the request.
+#[tokio::test(flavor = "current_thread")]
+async fn job_statistics_read_runs_off_the_tokio_worker() {
+    let server = seeded(3, 0, 0).await;
+    let me = std::thread::current().id();
+    // No clear: the buffer is process-global and parallel tests record into
+    // it (clearing it here races `job_search_runs_off_the_tokio_worker`).
+    let r = server
+        .get_global_job_statistics_impl(&models::GetGlobalJobStatisticsQueryParams {
+            from: chrono::DateTime::<chrono::Utc>::from_timestamp_millis(0).expect("ts"),
+            to: chrono::DateTime::<chrono::Utc>::from_timestamp_millis(i64::MAX / 4_000)
+                .expect("ts"),
+            job_type: None,
+        })
+        .await;
+    assert!(matches!(
+        r,
+        Ok(apis::job::GetGlobalJobStatisticsResponse::Status200_GlobalJobMetrics(_))
+    ));
+    let threads = SEARCH_THREADS.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(!threads.is_empty(), "no bulk read recorded");
+    assert!(
+        !threads.contains(&me),
+        "statistics read ran on the Tokio worker"
+    );
+}
+
+/// Hot and cold jobs are walked with independent cursors (#3949 A): a
+/// residual filter that rejects every hot job and keeps only cold ones must
+/// not rescan the hot table on every page, so the rows scanned stay linear in
+/// the jobs of the shard whatever the page size.
+#[tokio::test]
+async fn bulk_job_read_does_not_rescan_hot_rows_per_cold_page() {
+    let server = seeded(24, 0, 0).await;
+    let done = server
+        .activate_for_stream("demo-work", "worker-b", 6, 60_000, None)
+        .await;
+    assert_eq!(done.len(), 6, "activated");
+    for job in &done {
+        let key: u64 = job.job_key.0.parse().expect("numeric job key");
+        server
+            .complete_job_for_stream(key, Default::default(), None, None)
+            .await
+            .expect("complete commits")
+            .wait()
+            .await;
+    }
+    let completed = || {
+        server
+            .store
+            .jobs()
+            .iter()
+            .filter(|j| j.state == nanobpmn_engine_core::JobState::Completed)
+            .count()
+    };
+    for _ in 0..500 {
+        if completed() == 6 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(server.store.archive_cold_jobs(u64::MAX, 1, 100), 6);
+    let n = server.store.jobs().len();
+    let cold = |j: &readstore::JobRow| j.state == nanobpmn_engine_core::JobState::Completed;
+    let mut got = Vec::new();
+    let scanned = server
+        .for_each_matching_job_paged(
+            Vec::new(),
+            false,
+            &cold,
+            1,
+            JOB_SEARCH_ROW_BUDGET,
+            &mut |j| got.push(j.key),
+        )
+        .expect("bulk read");
+    assert_eq!(got.len(), 6, "every cold job visited");
+    // Each table is scanned once, plus at most one has-more probe per page.
+    let bound = 2 * n as u64 + 2 * 6 + 4;
+    assert!(
+        scanned <= bound,
+        "scanned {scanned} rows for {n} jobs (bound {bound})"
+    );
+}
+
+/// A job archived from hot to cold after the hot walk visited it, but before
+/// the cold walk reaches it, is visited once, not twice (#3949 A).
+#[tokio::test]
+async fn bulk_job_read_visits_a_job_archived_between_walks_once() {
+    let server = seeded(8, 0, 0).await;
+    let done = server
+        .activate_for_stream("demo-work", "worker-b", 4, 60_000, None)
+        .await;
+    assert_eq!(done.len(), 4, "activated");
+    for job in &done {
+        let key: u64 = job.job_key.0.parse().expect("numeric job key");
+        server
+            .complete_job_for_stream(key, Default::default(), None, None)
+            .await
+            .expect("complete commits")
+            .wait()
+            .await;
+    }
+    let completed = || {
+        server
+            .store
+            .jobs()
+            .iter()
+            .filter(|j| j.state == nanobpmn_engine_core::JobState::Completed)
+            .count()
+    };
+    for _ in 0..500 {
+        if completed() == 4 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(completed(), 4, "completed jobs projected");
+    let n = server.store.jobs().len();
+    let mut got = Vec::new();
+    let mut archived = false;
+    server
+        .for_each_matching_job_paged(
+            Vec::new(),
+            true,
+            &|_| true,
+            1,
+            JOB_SEARCH_ROW_BUDGET,
+            &mut |j| {
+                got.push(j.key);
+                if !archived {
+                    archived = true;
+                    // The archiver runs mid-walk, after hot jobs were visited.
+                    assert_eq!(server.store.archive_cold_jobs(u64::MAX, 1, 100), 4);
+                }
+            },
+        )
+        .expect("bulk read");
+    let unique: std::collections::HashSet<u64> = got.iter().copied().collect();
+    assert_eq!(unique.len(), got.len(), "a job was visited twice: {got:?}");
+    assert_eq!(got.len(), n, "every job visited");
+}

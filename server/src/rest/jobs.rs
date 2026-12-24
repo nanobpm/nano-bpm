@@ -818,18 +818,29 @@ impl ServerImpl {
     // (the read model discards a job's worker on completion, so those metrics
     // can't be derived from it).
 
-    /// `(job_type, created_at_ms)` for every job created within `[from_ms,
-    /// to_ms]` (inclusive). Jobs with an unknown creation instant (`0`, e.g.
-    /// created before this column existed) are excluded.
-    pub(crate) fn created_jobs_in_window(&self, from_ms: u64, to_ms: u64) -> Vec<(String, u64)> {
-        self.store
-            .jobs()
-            .into_iter()
-            .filter(|j| {
-                j.created_at_ms > 0 && j.created_at_ms >= from_ms && j.created_at_ms <= to_ms
-            })
-            .map(|j| (j.job_type, j.created_at_ms))
-            .collect()
+    /// The `created` aggregates of the jobs created within `[from_ms, to_ms]`
+    /// whose type is `job_type` (any when `None`), grouped as `grouping` says
+    /// (#3949): SQL aggregates on a blocking worker, never a row visit, so no
+    /// row budget applies. The outer `Err(())` only if the worker failed.
+    async fn created_job_stats(
+        &self,
+        from_ms: u64,
+        to_ms: u64,
+        job_type: Option<String>,
+        grouping: nanobpmn_read_model::query::resources::jobs::CreatedJobGrouping,
+    ) -> Result<
+        Result<
+            Vec<nanobpmn_read_model::query::resources::jobs::CreatedJobAgg>,
+            models::ProblemDetail,
+        >,
+        (),
+    > {
+        self.run_bulk_job_read(move |server| {
+            server
+                .created_job_aggregates(from_ms, to_ms, job_type.as_deref(), grouping)
+                .map_err(|e| problem("Job statistics read failed", 500, e.to_string()))
+        })
+        .await
     }
 
     pub(crate) async fn update_jobs_batch_operation_impl(
@@ -907,16 +918,43 @@ impl ServerImpl {
         // the single-job `update_job_core`, via the shared batch seam, with the
         // request's `operationReference` stamped on every per-item record.
         let op_type = models::BatchOperationTypeEnum::UpdateJob;
-        let mut jobs: Vec<BatchItem> = self
-            .store
-            .jobs()
-            .iter()
-            .filter(|job| job_matches_filter(&body.filter, job))
-            .map(|job| BatchItem {
-                item_key: job.key,
-                process_instance_key: Some(job.instance_key),
+        // A bounded, filter-compiled read (#3949 A): the filter's pushdown
+        // (the same compilation `POST /v2/jobs/search` uses) narrows in SQL,
+        // and `job_matches_filter` decides whatever stays residual.
+        let filter = body.filter.clone();
+        let read = self
+            .run_bulk_job_read(move |server| {
+                let mut jobs: Vec<BatchItem> = Vec::new();
+                if let Some(pushdown) = crate::search::jobs::job_pushdown(&filter) {
+                    let matches = |job: &readstore::JobRow| job_matches_filter(&filter, job);
+                    server.for_each_matching_job(
+                        pushdown.predicates,
+                        pushdown.exact,
+                        &matches,
+                        &mut |job| {
+                            jobs.push(BatchItem {
+                                item_key: job.key,
+                                process_instance_key: Some(job.instance_key),
+                            })
+                        },
+                    )?;
+                }
+                Ok(jobs)
             })
-            .collect();
+            .await?;
+        let mut jobs = match read {
+            Ok(jobs) => jobs,
+            Err(e) => {
+                let problem =
+                    match crate::search::jobs::bulk_read_problem(e, "this job batch update") {
+                        Ok(p) => Resp::Status400_TheJobBatchUpdateOperationFailed(p),
+                        Err(p) => {
+                            Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p)
+                        }
+                    };
+                return Ok(problem);
+            }
+        };
         jobs.sort_unstable_by_key(|item| item.item_key);
         let operation_reference = body.operation_reference;
         let key =
@@ -967,9 +1005,21 @@ impl ServerImpl {
         let mut completed = (0u64, None);
         let mut failed = (0u64, None);
 
-        for (t, at) in self.created_jobs_in_window(from_ms, to_ms) {
-            if job_type.map(|jt| jt == t).unwrap_or(true) {
-                bump(&mut created, at);
+        let grouping = nanobpmn_read_model::query::resources::jobs::CreatedJobGrouping {
+            by_type: false,
+            buckets: None,
+        };
+        match self
+            .created_job_stats(from_ms, to_ms, job_type.map(str::to_string), grouping)
+            .await?
+        {
+            Ok(groups) => {
+                for g in groups {
+                    merge_agg(&mut created, g.count, g.last_ms);
+                }
+            }
+            Err(p) => {
+                return Ok(Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p));
             }
         }
         for e in self
@@ -1020,9 +1070,34 @@ impl ServerImpl {
 
         let mut by_type: std::collections::BTreeMap<String, JobTypeAgg> =
             std::collections::BTreeMap::new();
-        for (t, at) in self.created_jobs_in_window(from_ms, to_ms) {
-            if query::match_string(&filter.job_type, &t) {
-                bump(&mut by_type.entry(t).or_default().created, at);
+        // Grouped by type in SQL, with an equality type filter (a plain value
+        // or `$eq`) pushed down into the aggregate; the matcher then decides
+        // the full filter (any operator) over the grouped type names, never
+        // per job.
+        let grouping = nanobpmn_read_model::query::resources::jobs::CreatedJobGrouping {
+            by_type: true,
+            buckets: None,
+        };
+        let pushed_type = job_type_equality(&filter.job_type);
+        match self
+            .created_job_stats(from_ms, to_ms, pushed_type, grouping)
+            .await?
+        {
+            Ok(groups) => {
+                for g in groups {
+                    let Some(t) = g.job_type else { continue };
+                    if !query::match_string(&filter.job_type, &t) {
+                        continue;
+                    }
+                    merge_agg(
+                        &mut by_type.entry(t).or_default().created,
+                        g.count,
+                        g.last_ms,
+                    );
+                }
+            }
+            Err(p) => {
+                return Ok(Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p));
             }
         }
         for e in self.job_statistics.metrics_in_window(from_ms, to_ms, None) {
@@ -1171,11 +1246,6 @@ impl ServerImpl {
             )));
         }
 
-        let created: Vec<(String, u64)> = self
-            .created_jobs_in_window(from_ms, to_ms)
-            .into_iter()
-            .filter(|(t, _)| *t == filter.job_type)
-            .collect();
         let metrics = self
             .job_statistics
             .metrics_in_window(from_ms, to_ms, Some(&filter.job_type));
@@ -1197,8 +1267,26 @@ impl ServerImpl {
         let mut created_acc = vec![(0u64, None); num_buckets];
         let mut done_acc = vec![(0u64, None); num_buckets];
         let mut fail_acc = vec![(0u64, None); num_buckets];
-        for (_, at) in &created {
-            bump(&mut created_acc[bucket_index(*at)], *at);
+        // `created` per bucket is a SQL `GROUP BY` of the same bucket index.
+        let grouping = nanobpmn_read_model::query::resources::jobs::CreatedJobGrouping {
+            by_type: false,
+            buckets: Some((resolution_ms, bucket_count - 1)),
+        };
+        match self
+            .created_job_stats(from_ms, to_ms, Some(filter.job_type.clone()), grouping)
+            .await?
+        {
+            Ok(groups) => {
+                for g in groups {
+                    let i = usize::try_from(g.bucket)
+                        .unwrap_or(usize::MAX)
+                        .min(num_buckets - 1);
+                    merge_agg(&mut created_acc[i], g.count, g.last_ms);
+                }
+            }
+            Err(p) => {
+                return Ok(Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p));
+            }
         }
         for e in &metrics {
             let i = bucket_index(e.at_ms);
@@ -1983,5 +2071,46 @@ impl ServerImpl {
             .collect();
         self.trace_store
             .record_activations(&acts, worker, now_millis());
+    }
+}
+
+/// The job type an equality type filter (a plain value or `$eq`) pins, pushed
+/// down into the statistics aggregate (#3949). `None` for any other shape:
+/// those are decided by the matcher over the grouped types.
+fn job_type_equality(filter: &Option<models::StringFilterProperty>) -> Option<String> {
+    match filter {
+        Some(models::StringFilterProperty::String(v)) => Some(v.clone()),
+        Some(models::StringFilterProperty::AdvancedStringFilter(a)) => a.dollar_eq.clone(),
+        None => None,
+    }
+}
+
+#[cfg(test)]
+mod job_type_equality_tests {
+    use super::*;
+
+    #[test]
+    fn pushes_down_only_equality_filters() {
+        assert_eq!(job_type_equality(&None), None);
+        assert_eq!(
+            job_type_equality(&Some(models::StringFilterProperty::String("a".into()))),
+            Some("a".to_string())
+        );
+        let adv: models::AdvancedStringFilter =
+            serde_json::from_value(serde_json::json!({"$eq": "b", "$neq": "c"})).unwrap();
+        assert_eq!(
+            job_type_equality(&Some(models::StringFilterProperty::AdvancedStringFilter(
+                adv
+            ))),
+            Some("b".to_string())
+        );
+        let like: models::AdvancedStringFilter =
+            serde_json::from_value(serde_json::json!({"$like": "b*"})).unwrap();
+        assert_eq!(
+            job_type_equality(&Some(models::StringFilterProperty::AdvancedStringFilter(
+                like
+            ))),
+            None
+        );
     }
 }

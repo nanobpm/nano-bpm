@@ -866,3 +866,100 @@
       $ref: 'common-responses.yaml#/components/responses/InvalidData'
     "403":
       $ref: 'common-responses.yaml#/components/responses/Forbidden'
+
+# --- identity reads: every rejection kind they can return (#4362) ---------
+#
+# Upstream declares only 200 on the tenant member searches, so the generated
+# mapping had no variant for a missing tenant or a bad query and answered 501.
+# Declare what the group and role member searches declare. getAuthorization
+# refuses a malformed key with INVALID_ARGUMENT, which upstream omits.
+- file: authorizations.yaml
+  target: paths./authorizations/{authorizationKey}.get.responses
+  merge:
+    "400":
+      $ref: 'common-responses.yaml#/components/responses/InvalidData'
+- file: tenants.yaml
+  target: paths./tenants/{tenantId}/users/search.post.responses
+  merge:
+    "400":
+      $ref: 'common-responses.yaml#/components/responses/InvalidData'
+    "401":
+      $ref: 'common-responses.yaml#/components/responses/Unauthorized'
+    "403":
+      $ref: 'common-responses.yaml#/components/responses/Forbidden'
+    "404":
+      description: The tenant with the given ID was not found.
+      content:
+        application/problem+json:
+          schema:
+            $ref: 'problem-detail.yaml#/components/schemas/ProblemDetail'
+    "500":
+      $ref: 'common-responses.yaml#/components/responses/InternalServerError'
+- file: tenants.yaml
+  target: paths./tenants/{tenantId}/clients/search.post.responses
+  merge:
+    "400":
+      $ref: 'common-responses.yaml#/components/responses/InvalidData'
+    "401":
+      $ref: 'common-responses.yaml#/components/responses/Unauthorized'
+    "403":
+      $ref: 'common-responses.yaml#/components/responses/Forbidden'
+    "404":
+      description: The tenant with the given ID was not found.
+      content:
+        application/problem+json:
+          schema:
+            $ref: 'problem-detail.yaml#/components/schemas/ProblemDetail'
+    "500":
+      $ref: 'common-responses.yaml#/components/responses/InternalServerError'
+- file: tenants.yaml
+  target: paths./tenants/{tenantId}/groups/search.post.responses
+  merge:
+    "400":
+      $ref: 'common-responses.yaml#/components/responses/InvalidData'
+    "401":
+      $ref: 'common-responses.yaml#/components/responses/Unauthorized'
+    "403":
+      $ref: 'common-responses.yaml#/components/responses/Forbidden'
+    "404":
+      description: The tenant with the given ID was not found.
+      content:
+        application/problem+json:
+          schema:
+            $ref: 'problem-detail.yaml#/components/schemas/ProblemDetail'
+    "500":
+      $ref: 'common-responses.yaml#/components/responses/InternalServerError'
+- file: tenants.yaml
+  target: paths./tenants/{tenantId}/roles/search.post.responses
+  merge:
+    "400":
+      $ref: 'common-responses.yaml#/components/responses/InvalidData'
+    "401":
+      $ref: 'common-responses.yaml#/components/responses/Unauthorized'
+    "403":
+      $ref: 'common-responses.yaml#/components/responses/Forbidden'
+    "404":
+      description: The tenant with the given ID was not found.
+      content:
+        application/problem+json:
+          schema:
+            $ref: 'problem-detail.yaml#/components/schemas/ProblemDetail'
+    "500":
+      $ref: 'common-responses.yaml#/components/responses/InternalServerError'
+- file: tenants.yaml
+  target: paths./tenants/{tenantId}/mapping-rules/search.post.responses
+  merge:
+    "400":
+      $ref: 'common-responses.yaml#/components/responses/InvalidData'
+    "401":
+      $ref: 'common-responses.yaml#/components/responses/Unauthorized'
+    "403":
+      $ref: 'common-responses.yaml#/components/responses/Forbidden'
+    "404":
+      description: The tenant with the given ID was not found.
+      content:
+        application/problem+json:
+          schema:
+            $ref: 'problem-detail.yaml#/components/schemas/ProblemDetail'
+    "500":
+      $ref: 'common-responses.yaml#/components/responses/InternalServerError'

@@ -80,6 +80,7 @@ mod optional_body_guard;
 mod promoted_lineage;
 mod promoted_lineage_server;
 mod promoted_projection;
+use promoted_projection::{retire_terminal_keys, sweep_inflight_delta};
 #[cfg(feature = "console")]
 mod provisioning;
 mod publication_gate;
@@ -2092,6 +2093,17 @@ fn status_metric(slot: (u64, Option<u64>)) -> models::StatusMetric {
 fn bump(slot: &mut (u64, Option<u64>), at_ms: u64) {
     slot.0 += 1;
     slot.1 = Some(slot.1.map_or(at_ms, |prev| prev.max(at_ms)));
+}
+
+/// Folds an aggregated group (`count` jobs, the latest at `last_ms`) into a
+/// `(count, last)` metric slot: [`bump`] applied `count` times. An empty group
+/// leaves the slot untouched.
+fn merge_agg(slot: &mut (u64, Option<u64>), count: u64, last_ms: u64) {
+    if count == 0 {
+        return;
+    }
+    slot.0 = slot.0.saturating_add(count);
+    slot.1 = Some(slot.1.map_or(last_ms, |prev| prev.max(last_ms)));
 }
 
 /// Whether `events` actually settled a job (a terminal `JobCompleted` /
@@ -5918,83 +5930,6 @@ fn build_server_in_memory(journals: Vec<Journal>, topology: cluster::Topology) -
     build_server(journals, store, topology)
 }
 
-/// Retires exported terminal instance keys: buffers them for the RF>1
-/// follower retirement digest and evicts their hot engine state on the
-/// partition that minted each key. Shared by the steady-state exporter and the
-/// boot-tail redelivery (#2634), so a terminal in the recovered tail is reaped
-/// exactly like one in a live batch.
-fn retire_terminal_keys(
-    completed: Vec<u64>,
-    retirements: Option<&RetirementBuffer>,
-    engine: &Partitions,
-    promoted: Option<&(u64, DeepthiHandle)>,
-) {
-    if completed.is_empty() {
-        return;
-    }
-    // Under RF>1, buffer the same terminal keys for broadcast to
-    // this partition's followers (the retirement digest). Leader-local
-    // completion + this exporter eviction never enter the raft log, so
-    // a follower replica would otherwise pile them up as never-reaped
-    // `Active` shells. Grouped by minting partition (a batch may span
-    // the shard's owned partitions); the ~500 ms tick drains + sends.
-    if let Some(buf) = retirements {
-        let mut buf = buf.lock().unwrap_or_else(|e| e.into_inner());
-        for &key in &completed {
-            buf.entry(nanobpmn_engine_core::partition_of(key))
-                .or_default()
-                .push(key);
-        }
-    }
-    // Reclaim hot state for the whole batch; no per-batch
-    // shrink_to_fit (reallocating every map needlessly throttles
-    // command throughput — capacity is reused by new instances).
-    // Each instance lives on the partition that minted its key, so
-    // route the eviction there. Fire-and-forget: the exporter has
-    // no reply to wait for.
-    if let Some(only) = engine.all().first().filter(|_| engine.is_single()) {
-        only.spawn_job(move |journal| {
-            journal.evict_instances(&completed);
-        });
-    } else {
-        let mut by_partition: std::collections::HashMap<usize, Vec<u64>> =
-            std::collections::HashMap::new();
-        for key in completed {
-            by_partition
-                .entry(nanobpmn_engine_core::partition_of(key) as usize)
-                .or_default()
-                .push(key);
-        }
-        for (idx, keys) in by_partition {
-            // Route by GLOBAL partition id: `all()` is the compacted
-            // slice of owned handles, so it cannot be indexed by id.
-            // A completed instance is always owned locally (it came
-            // from this node's read-store export), so this resolves.
-            if let Some(handle) = eviction_handle(engine, promoted, idx as u64) {
-                handle.spawn_job(move |journal| {
-                    journal.evict_instances(&keys);
-                });
-            }
-        }
-    }
-}
-
-/// The engine handle a terminal key minted on partition `p` is evicted
-/// through: the statically owned handle, else the promoted partition's own
-/// engine (#3732 review) when this exporter projects that promoted partition.
-/// A promoted observer owns no static handle, and Raft apply skips terminal
-/// eviction on the leader, so without the fallback completed instances and
-/// their jobs would accumulate in the promoted engine.
-fn eviction_handle<'a>(
-    engine: &'a Partitions,
-    promoted: Option<&'a (u64, DeepthiHandle)>,
-    p: u64,
-) -> Option<&'a DeepthiHandle> {
-    engine
-        .local_for_partition(p)
-        .or_else(|| promoted.filter(|(pp, _)| *pp == p).map(|(_, h)| h))
-}
-
 /// How boot seeds the in-flight gauge for an exporter mode (#2634).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct BootGaugePlan {
@@ -6166,20 +6101,6 @@ mod orphan_sweep_scope_tests;
 
 /// The gauge delta for `reconciled` retired orphan rows (#2634), per
 /// [`BootGaugePlan::reconcile_adjusts_gauge`].
-/// The orphan sweep's gauge delta (#3732 review): retirements on promoted
-/// (locally projected) shards always count; static-shard retirements count
-/// only when local reconciliation owns the gauge.
-fn sweep_inflight_delta(
-    reconcile_adjusts_gauge: bool,
-    promoted_reconciled: usize,
-    static_reconciled: usize,
-) -> i64 {
-    reconcile_inflight_delta(true, promoted_reconciled).saturating_add(reconcile_inflight_delta(
-        reconcile_adjusts_gauge,
-        static_reconciled,
-    ))
-}
-
 fn reconcile_inflight_delta(reconcile_adjusts_gauge: bool, reconciled: usize) -> i64 {
     if reconcile_adjusts_gauge {
         -(i64::try_from(reconciled).unwrap_or(i64::MAX))
@@ -11970,49 +11891,11 @@ impl ServerImpl {
                 },
             });
         }
-        // #3732: a promoted observer's backfill holds no cold-spilled
-        // instance, so a local miss on a partition it projects is answered
-        // from its engine before reporting 404; a lookup that cannot decide
-        // (fenced journal, unreadable cold row, dead actor) answers 503.
-        if result.is_none() && self.projects_promoted_partition(partition_of(key)) {
-            let chain = match self.process_instance_lookup_from_replica(key).await {
-                Ok(Some(chain)) => chain,
-                Ok(None) => {
-                    return Ok(
-                        Resp::Status404_TheProcessInstanceWithTheGivenKeyWasNotFound(rejection(
-                            ProblemKind::NotFound,
-                            format!("No process instance with key {key}."),
-                        )),
-                    );
-                }
-                // A lookup that could not decide is retryable, never a 404
-                // (lifted to 503 by `engine_forbidden::guard`).
-                Err(e) => {
-                    return Ok(
-                        Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                            rejection(
-                                ProblemKind::Unavailable,
-                                format!("process instance {key} could not be read: {e}"),
-                            ),
-                        ),
-                    );
-                }
-            };
-            if !visible.admits(&chain[0].process_definition_id) {
-                return Ok(forbidden());
-            }
-            return Ok(Resp::Status200_TheProcessInstanceIsSuccessfullyReturned(
-                process_instance_result(
-                    &chain[0],
-                    &readstore::RootResolver::new(|k| {
-                        chain
-                            .iter()
-                            .find(|r| r.key == k)
-                            .cloned()
-                            .or_else(|| self.store.process_instance(k))
-                    }),
-                ),
-            ));
+        // #3732: a local miss on a promoted partition asks its engine.
+        if result.is_none()
+            && let Some(resp) = self.promoted_instance_miss(key, &visible).await
+        {
+            return Ok(resp);
         }
         match result {
             Some(instance) if !visible.admits(&instance.process_id) => Ok(forbidden()),
@@ -21587,11 +21470,12 @@ impl ServerImpl {
             self.owned_partitions_raft_fence(DELETE_HISTORY_PROJECTION_TIMEOUT),
         )
         .await?;
-        let rows = self
-            .store
-            .try_decision_instances_with_archive()
+        // Visited, never collected (#4310): only the key bookkeeping is kept.
+        let mut matcher = DecisionEvaluationMatcher::default();
+        self.store
+            .try_visit_decision_instances_with_archive(&mut |row| matcher.observe(filter, &row))
             .map_err(|e| (503, format!("terminal archive unreadable: {e}")))?;
-        Ok(matching_decision_evaluation_keys(filter, &rows))
+        Ok(matcher.keys())
     }
 
     /// Peer side of `ListDecisionEvaluations` (#3206 review): decodes the
@@ -30653,32 +30537,8 @@ impl ServerImpl {
                  (terminal never exported, e.g. dropped by an adopted snapshot)"
             );
         }
-        // #3732 review: a promoted partition's shard is always projected
-        // locally (teed even in remote mode) and its in-flight count was
-        // seeded locally, so its retirements adjust the gauge regardless of
-        // `inflight_remote_owned`, which only describes the static shards.
-        let (promoted_scope, static_scope): (std::collections::BTreeSet<u64>, _) = collected
-            .iter()
-            .partition(|&&p| self.holds_promoted_shard(p));
-        let mut promoted_candidates = sqlite_candidates.clone();
-        promoted_candidates.retain(|k| orphan_candidate_in_collected(k, &promoted_scope));
-        let mut static_candidates = sqlite_candidates;
-        static_candidates.retain(|k| orphan_candidate_in_collected(k, &static_scope));
-        let promoted_reconciled = if promoted_scope.is_empty() {
-            0
-        } else {
-            self.store.reconcile_orphaned_active_scoped(
-                &promoted_candidates,
-                &live,
-                &promoted_scope,
-            )
-        };
-        let static_reconciled = if static_scope.is_empty() {
-            0
-        } else {
-            self.store
-                .reconcile_orphaned_active_scoped(&static_candidates, &live, &static_scope)
-        };
+        let (promoted_reconciled, static_reconciled) =
+            self.reconcile_orphans_split(sqlite_candidates, &live, &collected);
         let reconciled = promoted_reconciled.saturating_add(static_reconciled);
         if reconciled > 0 {
             let adjusts = !self.inflight_remote_owned.load(Ordering::Relaxed);
@@ -47361,65 +47221,97 @@ enum DecisionHistoryListing {
 /// matched and an unmatched activation — is left alone (fail closed) rather
 /// than deleting unmatched history. A key that is a root-definition alias is
 /// never selected: its wildcard scope can grow before the batch executes.
+#[cfg(test)]
 fn matching_decision_evaluation_keys(
     filter: &models::DecisionInstanceFilter,
     rows: &[readstore::DecisionInstanceRow],
 ) -> Vec<u64> {
-    use std::collections::{BTreeMap, BTreeSet};
-    // (instance, evaluation key) -> activation (element instance) -> does
-    // any of its rows match the filter. Legacy history can share one key
-    // across activations of one instance, told apart only by element instance.
-    let mut evaluations: BTreeMap<(u64, u64), BTreeMap<u64, bool>> = BTreeMap::new();
-    // (instance, root definition key) -> evaluation keys in that instance
-    let mut by_root: BTreeMap<(u64, u64), BTreeSet<u64>> = BTreeMap::new();
-    // evaluation key -> owning instances
-    let mut owners: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+    let mut matcher = DecisionEvaluationMatcher::default();
     for row in rows {
+        matcher.observe(filter, row);
+    }
+    matcher.keys()
+}
+
+/// The streaming form of [`matching_decision_evaluation_keys`] (#4310): it
+/// observes the decision-instance rows one at a time, keeping only key
+/// bookkeeping (never the rows), so the local listing reduces the decision
+/// history as the read model visits it.
+#[derive(Default)]
+struct DecisionEvaluationMatcher {
+    /// (instance, evaluation key) -> activation (element instance) -> does
+    /// any of its rows match the filter. Legacy history can share one key
+    /// across activations of one instance, told apart only by element instance.
+    evaluations: std::collections::BTreeMap<(u64, u64), std::collections::BTreeMap<u64, bool>>,
+    /// (instance, root definition key) -> evaluation keys in that instance
+    by_root: std::collections::BTreeMap<(u64, u64), std::collections::BTreeSet<u64>>,
+    /// evaluation key -> owning instances
+    owners: std::collections::BTreeMap<u64, std::collections::BTreeSet<u64>>,
+}
+
+impl DecisionEvaluationMatcher {
+    /// Records one decision-instance row.
+    fn observe(
+        &mut self,
+        filter: &models::DecisionInstanceFilter,
+        row: &readstore::DecisionInstanceRow,
+    ) {
         let unit = (row.instance_key, row.decision_evaluation_key);
-        let matched = evaluations
+        let matched = self
+            .evaluations
             .entry(unit)
             .or_default()
             .entry(row.element_instance_key)
             .or_insert(false);
         *matched |= decision_instance_matches(filter, row);
-        by_root
+        self.by_root
             .entry((row.instance_key, row.root_decision_key))
             .or_default()
             .insert(row.decision_evaluation_key);
-        owners
+        self.owners
             .entry(row.decision_evaluation_key)
             .or_default()
             .insert(row.instance_key);
     }
-    // Every activation sharing the key in that instance must match.
-    let unit_matches = |unit: (u64, u64)| {
-        evaluations
-            .get(&unit)
-            .is_some_and(|acts| acts.values().all(|&m| m))
-    };
-    owners
-        .iter()
-        .filter(|(key, instances)| {
-            let mut any = false;
-            for &instance in instances.iter() {
-                if !unit_matches((instance, **key)) {
-                    return false;
+
+    /// The sorted, de-duplicated evaluation keys selected by every row
+    /// observed.
+    fn keys(self) -> Vec<u64> {
+        let Self {
+            evaluations,
+            by_root,
+            owners,
+        } = self;
+        // Every activation sharing the key in that instance must match.
+        let unit_matches = |unit: (u64, u64)| {
+            evaluations
+                .get(&unit)
+                .is_some_and(|acts| acts.values().all(|&m| m))
+        };
+        owners
+            .iter()
+            .filter(|(key, instances)| {
+                let mut any = false;
+                for &instance in instances.iter() {
+                    if !unit_matches((instance, **key)) {
+                        return false;
+                    }
+                    any = true;
+                    // A key that is a root-definition alias in this instance is
+                    // deleted with `retract_decision_evaluation`'s root-key
+                    // wildcard, whose scope can GROW between selection and the
+                    // batch item's later (possibly suspended) execution: a new
+                    // evaluation of that root would be deleted though it was
+                    // never matched. Fail closed: never select an alias key.
+                    if by_root.contains_key(&(instance, **key)) {
+                        return false;
+                    }
                 }
-                any = true;
-                // A key that is a root-definition alias in this instance is
-                // deleted with `retract_decision_evaluation`'s root-key
-                // wildcard, whose scope can GROW between selection and the
-                // batch item's later (possibly suspended) execution: a new
-                // evaluation of that root would be deleted though it was
-                // never matched. Fail closed: never select an alias key.
-                if by_root.contains_key(&(instance, **key)) {
-                    return false;
-                }
-            }
-            any
-        })
-        .map(|(key, _)| *key)
-        .collect()
+                any
+            })
+            .map(|(key, _)| *key)
+            .collect()
+    }
 }
 
 /// Evaluation key -> every node that listed it (`None` = this node) for a DRD

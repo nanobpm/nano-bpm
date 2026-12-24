@@ -4703,6 +4703,19 @@ impl Journal {
         self.shared_exporter.is_some()
     }
 
+    /// Whether an exporter is wired to this journal's partition (#3732
+    /// review): a replica actor rebuilt for a newer lineage starts without
+    /// one, so a promoted projection bound to its predecessor must rebind.
+    pub fn has_exporter(&self) -> bool {
+        match self.shared_exporter.as_ref() {
+            Some(cell) => cell
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&self.partition_id),
+            None => self.exporter.is_some(),
+        }
+    }
+
     pub fn set_exporter(&mut self, exporter: Sender<ExportBatch>, queued: Arc<AtomicU64>) {
         if let Some(cell) = self.shared_exporter.as_ref() {
             cell.lock()
@@ -8524,6 +8537,17 @@ impl Drop for Journal {
 
 #[cfg(test)]
 mod tests {
+    /// #3732 review: a fresh (e.g. rebuilt replica) journal reports no
+    /// exporter until one is wired, so a promoted projection can rebind it.
+    #[test]
+    fn has_exporter_tracks_set_exporter() {
+        let mut journal = Journal::in_memory_partition(3);
+        assert!(!journal.has_exporter());
+        let (tx, _rx) = std::sync::mpsc::channel::<ExportBatch>();
+        journal.set_exporter(tx, Arc::new(AtomicU64::new(0)));
+        assert!(journal.has_exporter());
+    }
+
     /// #3558: a local (single-node / log-less) journal always runs the #3049
     /// fan-out teardown continuations, whichever way its engine was built or
     /// replaced; a replicated entry's mark overrides them for that entry only
