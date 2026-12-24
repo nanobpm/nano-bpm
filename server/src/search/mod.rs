@@ -74,10 +74,13 @@ pub(crate) fn slow_query_warning(
     };
     Some(format!(
         "slow search query: route={route} elapsed_ms={} threshold_ms={} rows_scanned={} \
-         rows_returned={} statements={} residual_predicates={} plan={plan}",
+         vm_steps={} fullscan_steps={} rows_returned={} statements={} residual_predicates={} \
+         plan={plan}",
         elapsed.as_millis(),
         threshold.as_millis(),
         stats.rows_scanned,
+        stats.vm_steps,
+        stats.fullscan_steps,
         stats.rows_returned,
         stats.statements,
         stats.residual_predicates,
@@ -131,6 +134,8 @@ mod tests {
     fn stats() -> QueryStats {
         QueryStats {
             rows_scanned: 21,
+            vm_steps: 4_000,
+            fullscan_steps: 300,
             rows_returned: 20,
             statements: 1,
             residual_predicates: 0,
@@ -172,7 +177,10 @@ mod tests {
             line.contains("plan=SEARCH jobs USING INDEX idx (state=?)"),
             "{line}"
         );
-        assert!(line.contains("rows_scanned=21 rows_returned=20"), "{line}");
+        assert!(
+            line.contains("rows_scanned=21 vm_steps=4000 fullscan_steps=300 rows_returned=20"),
+            "{line}"
+        );
         let no_plan = QueryStats {
             plan: vec![],
             ..stats()

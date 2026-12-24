@@ -3023,6 +3023,21 @@ pub enum Event {
     /// carries it as `State::adhoc_container_outputs_latched`.
     /// Partition-level; names no instance.
     AdhocContainerOutputsActivated { partition: u64 },
+    /// A replicated envelope activated the named capabilities on this
+    /// partition for the first time (#4237, `CLUSTER_VERSION` 23): the
+    /// leader confirmed that every member advertises each of them AND the
+    /// generic `capability-activation-latch-v1`. From here on the host
+    /// applies every entry under those capabilities, whatever a later
+    /// entry's envelope says (a member that restarts or becomes unreachable,
+    /// or a new leader that has not yet learnt its peers' capabilities, must
+    /// not switch the semantics back). `features` are stable capability
+    /// names, sorted and never already activated. One-way latch, recorded in
+    /// the journal so replay restores it; the snapshot carries it as
+    /// `State::activated_capabilities`. Partition-level; names no instance.
+    CapabilitiesActivated {
+        partition: u64,
+        features: Vec<String>,
+    },
     /// A process-level message start subscription was opened at deploy time: a
     /// later [`Event::MessagePublished`] with a matching `message_name` creates a
     /// new instance of `process_id`. Carried on the log so replay reconstructs
@@ -3665,6 +3680,7 @@ impl Event {
             | Event::MessageCorrelationAckV2Activated { .. }
             | Event::StartDispatchAckActivated { .. }
             | Event::AdhocContainerOutputsActivated { .. }
+            | Event::CapabilitiesActivated { .. }
             | Event::SignalBroadcast { .. }
             | Event::MessageStartSubscriptionCreated { .. }
             | Event::ProcessStartTimerArmed { .. }
@@ -3928,6 +3944,7 @@ impl Event {
             | Event::DeploymentInstallStagingActivated { partition }
             | Event::StartDispatchAckActivated { partition }
             | Event::AdhocContainerOutputsActivated { partition }
+            | Event::CapabilitiesActivated { partition, .. }
             | Event::ConfigDistributionActivated { partition }
             // #2279: names a FOREIGN (deployment-partition) resource key.
             | Event::ResourceDeletionFenceChanged { partition, .. }

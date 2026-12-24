@@ -1042,7 +1042,7 @@ pub(crate) fn agent_layer_page(
     use nanobpmn_read_model::query::resources::agent_wait::AGENT_INSTANCES;
     use nanobpmn_read_model::query::{
         Cursor, PageDirection, QuerySpec, ReadOptions, RowBudget, count_matching,
-        cursor_sort_value, merge_key_pages, select_page, validate,
+        cursor_sort_values, merge_key_pages, select_page, validate,
     };
     let store_err = |_| AgentLayerError::Store;
     let conns = snapshot.connections().map_err(|_| AgentLayerError::Store)?;
@@ -1055,27 +1055,22 @@ pub(crate) fn agent_layer_page(
             };
             // The cursor row must exist AND match the filter, as in
             // `paginate`: a vanished or filtered-out row cannot be placed.
-            let sort_field = plan.sort.as_ref().map(|s| s.field.as_str());
-            let mut sort_value = None;
+            let sort: Vec<_> = plan.sort.iter().cloned().collect();
+            let mut sort_values = None;
             for conn in &conns {
-                sort_value = cursor_sort_value(
-                    conn,
-                    &AGENT_INSTANCES,
-                    &plan.predicates,
-                    key as i64,
-                    sort_field,
-                )
-                .map_err(store_err)?;
-                if sort_value.is_some() {
+                sort_values =
+                    cursor_sort_values(conn, &AGENT_INSTANCES, &plan.predicates, key as i64, &sort)
+                        .map_err(store_err)?;
+                if sort_values.is_some() {
                     break;
                 }
             }
-            let sort_value = sort_value.ok_or(AgentLayerError::InvalidCursor(
+            let sort_values = sort_values.ok_or(AgentLayerError::InvalidCursor(
                 nanobpmn_search::query::InvalidCursor { field },
             ))?;
             Some((
                 Cursor {
-                    sort_value,
+                    sort_values,
                     key: key as i64,
                 },
                 direction,
@@ -1084,7 +1079,7 @@ pub(crate) fn agent_layer_page(
     };
     let spec = QuerySpec {
         predicates: plan.predicates.clone(),
-        sort: plan.sort.clone(),
+        sort: plan.sort.clone().into_iter().collect(),
         direction: cursor.as_ref().map(|c| c.1).unwrap_or_default(),
         cursor: cursor.map(|c| c.0),
         limit: plan.limit,

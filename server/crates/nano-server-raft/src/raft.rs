@@ -98,6 +98,7 @@ const LOG_TARGET: &str = module_path!();
 mod batch;
 mod batcher;
 mod caller_gate;
+mod capability_activation;
 mod command;
 mod digest_ledger;
 mod install;
@@ -111,6 +112,10 @@ mod tuning;
 
 pub use batch::*;
 pub use batcher::*;
+pub use capability_activation::{
+    FEATURE_CAPABILITY_ACTIVATION_LATCH, LATCHABLE_FEATURES, due_activations, first_unknown,
+    is_latchable,
+};
 pub use command::*;
 pub use digest_ledger::*;
 pub use install::*;

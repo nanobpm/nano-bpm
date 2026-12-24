@@ -1644,6 +1644,7 @@ fn snapshot_without_latch_field_relatches_from_pending_fanouts() {
 /// the pre-#3455 v8 slot; only the downgrade fence selects v12.
 #[test]
 fn snapshot_format_version_orders_the_latches() {
+    use crate::PRE_CAPABILITY_ACTIVATION_SNAPSHOT_FORMAT_VERSION as V17;
     use crate::{
         snapshot_format_version as v, PRE_ADHOC_CONTAINER_OUTPUTS_SNAPSHOT_FORMAT_VERSION as V16,
         PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION as V9,
@@ -1656,9 +1657,10 @@ fn snapshot_format_version_orders_the_latches() {
         PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION as V8,
         PRE_SCOPE_TEARDOWN_STAGES_SNAPSHOT_FORMAT_VERSION as V14,
         PRE_SIGNAL_OUTPUT_STAGING_SNAPSHOT_FORMAT_VERSION as V15,
-        PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION as V5, SNAPSHOT_FORMAT_VERSION as V17,
+        PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION as V5, SNAPSHOT_FORMAT_VERSION as V18,
     };
-    for mask in 0u16..4096 {
+    for mask in 0u16..8192 {
+        let activated = mask & 4096 != 0;
         let staged = mask & 512 != 0;
         let output = mask & 1024 != 0;
         let adhoc = mask & 2048 != 0;
@@ -1673,7 +1675,9 @@ fn snapshot_format_version_orders_the_latches() {
             mask & 128 != 0,
             mask & 256 != 0,
         );
-        let expected = if adhoc {
+        let expected = if activated {
+            V18
+        } else if adhoc {
             V17
         } else if output {
             V16
@@ -1702,9 +1706,9 @@ fn snapshot_format_version_orders_the_latches() {
         };
         let got = v(
             sda, fanout, policy, revision, script, teardown, boundary, fenced, config, staged,
-            output, adhoc,
+            output, adhoc, activated,
         );
-        assert_eq!(got, expected, "{mask:012b}");
+        assert_eq!(got, expected, "{mask:013b}");
     }
     const {
         assert!(
@@ -1720,6 +1724,7 @@ fn snapshot_format_version_orders_the_latches() {
                 && V14 < V15
                 && V15 < V16
                 && V16 < V17
+                && V17 < V18
         )
     };
 }
