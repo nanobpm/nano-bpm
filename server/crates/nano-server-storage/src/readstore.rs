@@ -1014,12 +1014,29 @@ impl ReadModel {
         nanobpmn_read_model::query::ReadModelError,
     > {
         use nanobpmn_read_model::query::resources::process::{
-            ProcessDefinitionGroupRow, process_definition_groups,
+            ProcessDefinitionGroupRow, process_definition_groups, process_definition_id_keys,
         };
         let shards = self.definition_shards();
+        let multi = shards.len() > 1;
         let mut merged: BTreeMap<String, ProcessDefinitionGroupRow> = BTreeMap::new();
+        let mut keys: BTreeMap<String, std::collections::BTreeSet<Key>> = BTreeMap::new();
         for shard in &shards {
-            for row in shard.with_read_conn(process_definition_groups)? {
+            // Summaries and the distinct keys come from ONE read transaction per
+            // shard, so a delete or deploy between them cannot pair stale
+            // latest metadata with a count from a different snapshot.
+            let (groups, id_keys) = shard.with_read_conn(|c| {
+                let groups = process_definition_groups(c)?;
+                let id_keys = if multi {
+                    process_definition_id_keys(c)?
+                } else {
+                    Vec::new()
+                };
+                Ok((groups, id_keys))
+            })?;
+            for (id, key) in id_keys {
+                keys.entry(id).or_default().insert(key);
+            }
+            for row in groups {
                 match merged.get_mut(&row.process_id) {
                     None => {
                         merged.insert(row.process_id.clone(), row);
@@ -1038,15 +1055,7 @@ impl ReadModel {
         // another shard lags ({v1,v2} vs {v2,v3}), so with several shards the
         // count is the distinct keys across all of them, as the key-deduplicated
         // versions listing reports.
-        if shards.len() > 1 {
-            let mut keys: BTreeMap<String, std::collections::BTreeSet<Key>> = BTreeMap::new();
-            for shard in &shards {
-                for (id, key) in shard.with_read_conn(
-                    nanobpmn_read_model::query::resources::process::process_definition_id_keys,
-                )? {
-                    keys.entry(id).or_default().insert(key);
-                }
-            }
+        if multi {
             for (id, g) in merged.iter_mut() {
                 g.version_count = keys.get(id).map_or(0, |k| k.len() as u64);
             }
