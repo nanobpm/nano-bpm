@@ -93,6 +93,29 @@ pub(crate) fn fresh_receiver_goes_durable(fresh: bool, durable_voter: bool) -> b
     fresh && !durable_voter
 }
 
+/// Whether this node is a leader-durable hand-off target whose replacement
+/// receivers must be durable (#4303 review). Pure. A target is one with a
+/// reserved adoption (or an unreadable record, fail closed) OR one that
+/// confirmed a hand-off this process lifetime (`handoff_confirmed`): a
+/// confirmation without an adoption record leaves no reservation on disk,
+/// yet the incumbent may still move the vote using it.
+pub(crate) fn is_durable_handoff_target(
+    leader_durable: bool,
+    reservation_recorded: bool,
+    handoff_confirmed: bool,
+) -> bool {
+    leader_durable && (reservation_recorded || handoff_confirmed)
+}
+
+/// Whether a publisher may discard the adopted member's old voting log after
+/// publishing a replacement (#4303 review). Pure. Only when the adoption
+/// retired that log AND the replacement is volatile: a durable replacement
+/// LIVES in the member directory (its old contents were discarded before it
+/// was built), so a post-publish discard would delete the successor's log.
+pub(crate) fn discard_old_log_after_publish(adopted: bool, replacement_durable: bool) -> bool {
+    adopted && !replacement_durable
+}
+
 /// How a shutdown recovery rebuilds a partition (#3704 review):
 /// `(fresh_receiver, voter_must_resume)`. A node that adopted another
 /// lineage (`adopted_receiver`) is a receiver of it in every mode: it is
@@ -184,8 +207,9 @@ pub(crate) fn pin_release(record: RecordState, voter: bool, staged: bool) -> Pin
 #[cfg(test)]
 mod tests {
     use super::{
-        PinRelease, RecordState, fresh_receiver_goes_durable, pin_advances, pin_before_publish,
-        pin_release, recovery_rebuild, refuses, volatile_voter_refuses_recovery,
+        PinRelease, RecordState, discard_old_log_after_publish, fresh_receiver_goes_durable,
+        is_durable_handoff_target, pin_advances, pin_before_publish, pin_release, recovery_rebuild,
+        refuses, volatile_voter_refuses_recovery,
     };
 
     /// #4280 review: only a non-adopted disposable-mode voter whose core ran
@@ -297,6 +321,27 @@ mod tests {
         assert!(!fresh_receiver_goes_durable(true, true));
         assert!(!fresh_receiver_goes_durable(false, false));
         assert!(!fresh_receiver_goes_durable(false, true));
+    }
+
+    /// #4303 review: a confirmed hand-off with no adoption record is still a
+    /// durable target; only leader-durable mode has targets.
+    #[test]
+    fn durable_handoff_target_covers_confirmation_without_record() {
+        assert!(is_durable_handoff_target(true, false, true));
+        assert!(is_durable_handoff_target(true, true, false));
+        assert!(is_durable_handoff_target(true, true, true));
+        assert!(!is_durable_handoff_target(true, false, false));
+        assert!(!is_durable_handoff_target(false, true, true));
+    }
+
+    /// #4303 review: a durable replacement's directory is never discarded
+    /// after it is published.
+    #[test]
+    fn durable_replacement_is_never_discarded_after_publish() {
+        assert!(discard_old_log_after_publish(true, false));
+        assert!(!discard_old_log_after_publish(true, true));
+        assert!(!discard_old_log_after_publish(false, false));
+        assert!(!discard_old_log_after_publish(false, true));
     }
 
     /// #4303: a voter on a durable log (a hand-off target) resumes it in

@@ -3725,6 +3725,158 @@ async fn a_handoff_target_is_durable_before_it_can_hold_the_vote() {
     shutdown_cluster(&nodes, handles).await;
 }
 
+/// #4303 review: the requester process dies (no cleanup) after the vote
+/// moved and its voting role committed; a fresh process booted from the
+/// same data root resumes the hand-off target's durable lineage: the voting
+/// role and every committed entry survive the restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_handoff_target_survives_a_process_restart() {
+    let (nodes, _peers, handles) = boot_observer_cluster(ReplicationMode::LeaderDurable).await;
+    let node = &nodes[1];
+    let topology = node.engine.topology();
+    let p = (0..3u64)
+        .find(|p| topology.leader_of(*p) == topology.node_id)
+        .expect("an owned partition");
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(node, root.path());
+    let observer = u64::from(OBSERVER);
+    assert!(node.handle_promotion(p, 99, observer).await, "adopted");
+    node.handle_handoff_ack(p, 99, true, Some(observer)).await;
+    let receiver = node.raft_registry().get(p).expect("hand-off receiver");
+    assert!(receiver.has_durable_log());
+    let me = 1u64;
+    let mut members = std::collections::BTreeMap::new();
+    members.insert(me, openraft::BasicNode::new(String::new()));
+    receiver.initialize(members).await.expect("voting role");
+    assert!(
+        eventually(|| node.raft_registry().get(p).is_some_and(|r| {
+            let m = r.raft.metrics().borrow().clone();
+            m.membership_config
+                .membership()
+                .voter_ids()
+                .any(|v| v == me)
+                && crate::promoted_lineage_server::membership_provably_committed(
+                    m.membership_config.log_id().as_ref().map(|l| l.index),
+                    m.last_applied.as_ref().map(|l| l.index),
+                )
+        }))
+        .await
+    );
+    let committed = receiver
+        .raft
+        .metrics()
+        .borrow()
+        .last_applied
+        .expect("applied")
+        .index;
+    // The hand-off completes: the voting role retires the reservation.
+    assert!(node.release_adoption_after_handoff(p).await, "retired");
+    assert!(!crate::adopted_lineage::is_recorded(root.path(), p));
+    // The process dies: every core stops, nothing is cleaned up.
+    for q in 0..3u64 {
+        if let Some(part) = node.raft_registry().get(q) {
+            part.raft.shutdown().await.ok();
+        }
+    }
+    drop(receiver);
+    // A fresh process reopens the partition's durable log. In production the
+    // member directory IS the boot log directory (`<data_dir>/raft/p<N>`,
+    // `raft_log_dir_for`); this in-memory harness has no data dir, so the
+    // restarted process opens the member directory the same way boot does.
+    let restarted = restart_process(node);
+    set_promotion_root(&restarted, root.path());
+    let engine = restarted
+        .engine
+        .local_for_partition(p)
+        .expect("owned engine")
+        .clone();
+    let transport = restarted.raft_transport_for_start().await;
+    let resumed = crate::raft::RaftPartition::bootstrap_member(
+        me,
+        p,
+        engine,
+        transport,
+        Some(crate::promoted_lineage::member_dir(root.path(), p)),
+        false,
+    )
+    .await
+    .expect("the restarted process reopens the durable log");
+    assert!(resumed.has_durable_log(), "resumed from the durable log");
+    assert!(
+        crate::promoted_lineage_server::holds_voting_role(&resumed, me).await,
+        "the voting lineage survives the restart"
+    );
+    assert!(
+        resumed
+            .raft
+            .metrics()
+            .borrow()
+            .last_log_index
+            .is_some_and(|i| i >= committed),
+        "every committed entry survives the restart"
+    );
+    resumed.raft.shutdown().await.ok();
+    shutdown_cluster(&nodes, handles).await;
+}
+
+/// #4303 review: a reserved hand-off target whose durable receiver shuts
+/// down BEFORE it holds the vote is rebuilt on a durable log in the member
+/// directory, and publishing it never deletes that directory (red before
+/// the fix: the publisher's adopted-log discard removed the successor's log).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recovered_handoff_receiver_keeps_its_durable_directory() {
+    let (nodes, _peers, handles) = boot_observer_cluster(ReplicationMode::LeaderDurable).await;
+    let node = &nodes[1];
+    let topology = node.engine.topology();
+    let p = (0..3u64)
+        .find(|p| topology.leader_of(*p) == topology.node_id)
+        .expect("an owned partition");
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(node, root.path());
+    let observer = u64::from(OBSERVER);
+    assert!(node.handle_promotion(p, 99, observer).await, "adopted");
+    node.handle_handoff_ack(p, 99, true, Some(observer)).await;
+    let receiver = node.raft_registry().get(p).expect("hand-off receiver");
+    assert!(receiver.has_durable_log(), "durable before it confirms");
+    receiver.raft.shutdown().await.ok();
+    assert!(
+        node.recover_shutdown_partition(p).await,
+        "the fresh receiver is rebuilt"
+    );
+    let rebuilt = node.raft_registry().get(p).expect("core");
+    assert!(!Arc::ptr_eq(&rebuilt, &receiver), "a rebuilt core");
+    assert!(rebuilt.has_durable_log(), "still on a durable log");
+    let dir = crate::promoted_lineage::member_dir(root.path(), p);
+    assert!(
+        dir.exists(),
+        "publishing the durable replacement never deletes its directory"
+    );
+    shutdown_cluster(&nodes, handles).await;
+}
+
+/// #4303 review: a leader-durable hand-off confirmed with NO adoption record
+/// still marks this node a durable target, so any replacement receiver is
+/// built on a durable log (red before the fix: no record meant volatile).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_confirmed_handoff_without_a_record_stays_a_durable_target() {
+    let (nodes, _peers, handles) = boot_observer_cluster(ReplicationMode::LeaderDurable).await;
+    let node = &nodes[1];
+    let p = followed_partition(node);
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(node, root.path());
+    assert!(!crate::adopted_lineage::is_recorded(root.path(), p));
+    assert_eq!(node.handoff_target_rebuild_dir(p), None, "not a target yet");
+    node.reserve_handoff_epoch(p, 7, Some(u64::from(OBSERVER)))
+        .expect("reserved");
+    assert!(!crate::adopted_lineage::is_recorded(root.path(), p));
+    assert_eq!(
+        node.handoff_target_rebuild_dir(p),
+        Some(crate::promoted_lineage::member_dir(root.path(), p)),
+        "the confirmation alone makes it a durable target"
+    );
+    shutdown_cluster(&nodes, handles).await;
+}
+
 /// #4280 review: a pin release that read a core a concurrent adoption has
 /// since replaced never clears the newer receiver's sender fence: the
 /// release revalidates the installed core under the rebuild lock.

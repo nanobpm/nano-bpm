@@ -29184,6 +29184,7 @@ impl ServerImpl {
         // receiver, whichever path rebuilds it: the incumbent may still hold
         // its confirmation and move the vote to it.
         let durable_dir = durable_dir.or_else(|| self.handoff_target_rebuild_dir(p));
+        let replacement_durable = durable_dir.is_some();
         let rebuilt = match durable_dir {
             None => {
                 RaftPartition::bootstrap_receiver_healing(me, p, engine, transport, evict_terminal)
@@ -29211,7 +29212,14 @@ impl ServerImpl {
             Ok(part) => {
                 let part = Arc::new(part);
                 // #3704 review: pin, then publish (see the helper).
-                self.publish_rebuilt_receiver(p, &part, leader_node, expected, adoption_token);
+                self.publish_rebuilt_receiver(
+                    p,
+                    &part,
+                    leader_node,
+                    expected,
+                    adoption_token,
+                    replacement_durable,
+                );
                 #[cfg(test)]
                 self.rebuild_depth_probe
                     .receiver_rebuilds
@@ -29453,6 +29461,7 @@ impl ServerImpl {
         } else {
             None
         };
+        let replacement_durable = log_dir.is_some() || fresh_durable_dir.is_some();
         let rebuilt = match (log_dir, fresh_durable_dir) {
             (None, Some(dir)) => match discard_member_dir(&dir) {
                 Ok(()) => {
@@ -29491,7 +29500,13 @@ impl ServerImpl {
                 );
                 let part = Arc::new(part);
                 // #3704 / #4280 review: pin, hold, then publish (see the helper).
-                self.publish_recovered_group(p, &part, observed, rebuilt_fresh && adopted_receiver);
+                self.publish_recovered_group(
+                    p,
+                    &part,
+                    observed,
+                    rebuilt_fresh && adopted_receiver,
+                    replacement_durable,
+                );
                 tracing::info!(
                     "raft: node {me} auto-recovered shutdown partition {p} ({})",
                     if divergence.is_some() {

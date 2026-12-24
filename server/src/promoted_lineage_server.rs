@@ -862,13 +862,30 @@ impl ServerImpl {
     /// fail-closed). The incumbent may hold this node's confirmation and move
     /// the vote to whatever core is installed, so every replacement receiver
     /// is built on a durable log, never a volatile one.
+    ///
+    /// A confirmed hand-off with no adoption record leaves no reservation on
+    /// disk, so the in-process confirmation ([`Self::handoff_confirmed`])
+    /// also marks the target (#4303 review).
     pub(crate) fn handoff_target_rebuild_dir(&self, p: u64) -> Option<PathBuf> {
-        if self.replication_mode != crate::ReplicationMode::LeaderDurable
-            || !self.replacement_must_hold_proposals(p)
-        {
+        let leader_durable = self.replication_mode == crate::ReplicationMode::LeaderDurable;
+        if !crate::adopted_lineage_guard::is_durable_handoff_target(
+            leader_durable,
+            leader_durable && self.replacement_must_hold_proposals(p),
+            self.handoff_confirmed(p),
+        ) {
             return None;
         }
         self.raft_member_dir(p)
+    }
+
+    /// Whether this node confirmed a hand-off of `p` this process lifetime
+    /// (its reservation, [`Self::reserve_handoff_epoch`], is tracked
+    /// independently of any adoption record).
+    pub(crate) fn handoff_confirmed(&self, p: u64) -> bool {
+        self.handoff_reservation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&p)
     }
 
     /// The single proposal-hold gate for every published replacement
@@ -1381,6 +1398,7 @@ impl ServerImpl {
         leader_node: u64,
         expected: Option<(u64, u64)>,
         adoption_token: u64,
+        replacement_durable: bool,
     ) {
         let observed = if expected.is_some() {
             adoption_token
@@ -1398,7 +1416,11 @@ impl ServerImpl {
         self.hold_proposals_if_reserved(p, part);
         self.install_raft_group(p, part.clone(), observed);
         self.bind_unseeded_generation(p, part);
-        if expected.is_some() {
+        // #4303 review: a durable replacement lives in the member directory.
+        if crate::adopted_lineage_guard::discard_old_log_after_publish(
+            expected.is_some(),
+            replacement_durable,
+        ) {
             self.discard_adopted_voting_log(p);
         }
     }
@@ -1413,12 +1435,17 @@ impl ServerImpl {
         part: &Arc<crate::raft::RaftPartition>,
         observed: u64,
         adopted_fresh: bool,
+        replacement_durable: bool,
     ) {
         self.pin_adoption_before_publish(p, observed, adopted_fresh);
         self.hold_proposals_if_reserved(p, part);
         self.install_raft_group(p, part.clone(), observed);
         self.bind_unseeded_generation(p, part);
-        if adopted_fresh {
+        // #4303 review: a durable replacement lives in the member directory.
+        if crate::adopted_lineage_guard::discard_old_log_after_publish(
+            adopted_fresh,
+            replacement_durable,
+        ) {
             self.discard_adopted_voting_log(p);
         }
     }
