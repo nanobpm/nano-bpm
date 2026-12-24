@@ -188,6 +188,11 @@ pub struct Principal {
     /// as-is. See [`Self::qualified_id`].
     pub namespace: Option<String>,
     pub groups: Vec<String>,
+    /// Whether the token carried the configured groups claim at all (#2829).
+    /// Camunda uses a present groups claim even when it is empty, and falls
+    /// back to stored memberships only when it is absent, so an explicit
+    /// `[]` must stay distinguishable from no claim.
+    pub groups_claim_present: bool,
     pub tenants: Vec<String>,
     pub claims: serde_json::Map<String, serde_json::Value>,
 }
@@ -210,6 +215,7 @@ impl Principal {
             namespace: Some(provider.clone()),
             provider,
             groups: Vec::new(),
+            groups_claim_present: false,
             tenants: Vec::new(),
             claims: serde_json::Map::new(),
         }

@@ -1573,6 +1573,7 @@ fn build_event_witnesses() -> Vec<Event> {
                     "\"ops\"".to_string(),
                 )]),
                 user_groups_claims: vec!["admins".to_string()],
+                user_groups_claim_present: true,
             },
             records: 3,
         },
