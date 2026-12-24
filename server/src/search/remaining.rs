@@ -208,51 +208,34 @@ impl ServerImpl {
     ) -> Result<apis::resource::SearchResourcesResponse, ()> {
         use apis::resource::SearchResourcesResponse as Resp;
 
-        let filter = body.as_ref().and_then(|q| q.filter.as_ref());
-        let rows = self.store.resources_meta();
-
-        let mut matched: Vec<&readstore::ResourceMetaRow> = rows
-            .iter()
-            .filter(|row| match filter {
-                None => true,
-                Some(f) => {
-                    query::match_resource_key(&f.resource_key, &row.resource_key.to_string())
-                        && query::match_string(&f.resource_name, &row.resource_name)
-                        && query::match_string(&f.resource_id, &row.resource_id)
-                        && query::match_integer(&f.version, Some(row.version as i64))
-                        && query::match_string_opt(&f.version_tag, row.version_tag.as_deref())
-                        && f.tenant_id
-                            .as_ref()
-                            .is_none_or(|want| want == &row.tenant_id)
+        // Generic resources carry no read-authorization family: the route is
+        // not restricted by read scope, so the layer page is served as is. A
+        // shard-less observer reads its definition mirror, which
+        // `select_keys` does not consult: it takes the in-memory path.
+        if self.store.shard_count() != 0 {
+            let started = std::time::Instant::now();
+            match resources_layer::search(&self.read_source(), body.as_ref()) {
+                Ok(Some((result, stats))) => {
+                    super::observe_query("searchResources", &stats, started.elapsed());
+                    return Ok(Resp::Status200_TheResourceSearchResult(result));
                 }
-            })
-            .collect();
-
-        let sort = query::sort_keys(
-            body.as_ref().and_then(|q| q.sort.as_ref()),
-            |r: &models::ResourceSearchQuerySortRequest| (r.field.clone(), r.order),
-        );
-        query::sort_items(
-            &mut matched,
-            &sort,
-            |row, field| resource_sort_val(row, field),
-            |row| row.resource_key,
-        );
-
-        let sorted: Vec<(u64, &readstore::ResourceMetaRow)> = matched
-            .into_iter()
-            .map(|row| (row.resource_key, row))
-            .collect();
-        let page = page_or_400!(
-            query::paginate(sorted, body.as_ref().and_then(|q| q.page.as_ref())),
+                Ok(None) => {}
+                Err(layer::LayerError::Cursor(e)) => {
+                    return Ok(Resp::Status400_TheProvidedDataIsNotValid(
+                        crate::invalid_cursor_problem(&e),
+                    ));
+                }
+                Err(layer::LayerError::Read(e)) => {
+                    tracing::error!(route = "searchResources", "resource search failed: {e}");
+                    return Err(());
+                }
+            }
+        }
+        let rows = self.store.resources_meta();
+        Ok(Resp::Status200_TheResourceSearchResult(page_or_400!(
+            search_resources_in_memory(&rows, body.as_ref()),
             Resp
-        );
-        let items: Vec<models::ResourceResult> =
-            page.items.into_iter().map(resource_result).collect();
-
-        Ok(Resp::Status200_TheResourceSearchResult(
-            models::ResourceSearchQueryResult::new(page.response, items),
-        ))
+        )))
     }
 
     /// `POST /v2/agent-instances/{agentInstanceKey}/history/search` — search an
@@ -1372,6 +1355,243 @@ pub(crate) mod variables_layer {
             .collect();
         Ok(Some((
             models::VariableSearchQueryResult::new(response, items),
+            served.stats,
+        )))
+    }
+}
+
+/// Whether resource `row` matches the `searchResources` filter `f`: the
+/// in-memory pipeline's matcher, and the layer's re-check of fetched rows.
+/// `deploymentKey` is not honoured by either path (the layer defers it).
+pub(crate) fn match_resource_filter(
+    row: &readstore::ResourceMetaRow,
+    f: &models::ResourceFilter,
+) -> bool {
+    query::match_resource_key(&f.resource_key, &row.resource_key.to_string())
+        && query::match_string(&f.resource_name, &row.resource_name)
+        && query::match_string(&f.resource_id, &row.resource_id)
+        && query::match_integer(&f.version, Some(row.version as i64))
+        && query::match_string_opt(&f.version_tag, row.version_tag.as_deref())
+        && f.tenant_id
+            .as_ref()
+            .is_none_or(|want| want == &row.tenant_id)
+}
+
+/// `searchResources` over every resource row in memory: filter, multi-field
+/// sort and cursor/offset pagination. The reference the query layer
+/// ([`resources_layer`]) must equal, and the path for what it defers.
+pub(crate) fn search_resources_in_memory(
+    rows: &[readstore::ResourceMetaRow],
+    body: Option<&models::ResourceSearchQuery>,
+) -> Result<models::ResourceSearchQueryResult, query::InvalidCursor> {
+    let filter = body.and_then(|q| q.filter.as_ref());
+    let mut matched: Vec<&readstore::ResourceMetaRow> = rows
+        .iter()
+        .filter(|row| filter.is_none_or(|f| match_resource_filter(row, f)))
+        .collect();
+    let sort = query::sort_keys(
+        body.and_then(|q| q.sort.as_ref()),
+        |r: &models::ResourceSearchQuerySortRequest| (r.field.clone(), r.order),
+    );
+    query::sort_items(
+        &mut matched,
+        &sort,
+        |row, field| resource_sort_val(row, field),
+        |row| row.resource_key,
+    );
+    let sorted: Vec<(u64, &readstore::ResourceMetaRow)> = matched
+        .into_iter()
+        .map(|row| (row.resource_key, row))
+        .collect();
+    let page = query::paginate(sorted, body.and_then(|q| q.page.as_ref()))?;
+    let items: Vec<models::ResourceResult> =
+        page.items.into_iter().map(resource_result).collect();
+    Ok(models::ResourceSearchQueryResult::new(
+        page.response,
+        items,
+    ))
+}
+
+/// `searchResources` on the read-model query layer (#4139): the same shape
+/// as [`audit_logs_layer`] over the declared
+/// [`RESOURCE_META`](nanobpmn_read_model::query::resources::remaining::RESOURCE_META)
+/// fields. Pushed: plain or `$eq` `resourceKey`, plain `resourceId`,
+/// `resourceName`, `versionTag` and `tenantId`, a plain `version`, sorted by
+/// key or by one of `resourceId`, `resourceName`, `version`, `tenantId`.
+/// Everything else (other operators, `deploymentKey`, other or several sorts,
+/// offset or backward paging) yields `None` and the in-memory pipeline
+/// answers it.
+pub(crate) mod resources_layer {
+    use nanobpmn_read_model::ResourceMetaRow;
+    use nanobpmn_read_model::query::resources::remaining::RESOURCE_META;
+    use nanobpmn_read_model::query::{Op, Predicate, QueryStats, Sort, Value};
+    use nanobpmn_search::source::ReadSource;
+    use nanobpmn_search::{models, query};
+
+    use super::layer::{self, LayerError, canonical_key, eq};
+
+    fn text(field: &str, v: &str) -> Predicate {
+        Predicate::new(field, Op::Eq, vec![Value::Text(v.to_string())])
+    }
+
+    /// A plain string filter as an equality; any advanced form defers.
+    fn plain(f: &Option<models::StringFilterProperty>) -> Option<Option<&str>> {
+        match f {
+            None => Some(None),
+            Some(models::StringFilterProperty::String(s)) => Some(Some(s.as_str())),
+            Some(models::StringFilterProperty::AdvancedStringFilter(_)) => None,
+        }
+    }
+
+    /// The filter as layer predicates, or `None` when some part of it is not
+    /// exactly expressible. Destructured without `..`: a new filter field
+    /// must be classified here.
+    pub(crate) fn predicates(f: &models::ResourceFilter) -> Option<Vec<Predicate>> {
+        let models::ResourceFilter {
+            resource_key,
+            resource_name,
+            resource_id,
+            version,
+            version_tag,
+            deployment_key,
+            tenant_id,
+        } = f;
+        // Not honoured by the in-memory pipeline; deferring keeps the
+        // route's results unchanged.
+        if deployment_key.is_some() {
+            return None;
+        }
+        let mut preds = Vec::new();
+        match resource_key {
+            None => {}
+            Some(models::ResourceKeyFilterProperty::ResourceKey(k)) => {
+                preds.push(eq("resourceKey", canonical_key(&k.0)?))
+            }
+            Some(models::ResourceKeyFilterProperty::AdvancedResourceKeyFilter(a)) => {
+                let models::AdvancedResourceKeyFilter {
+                    dollar_eq,
+                    dollar_neq,
+                    dollar_exists,
+                    dollar_in,
+                    dollar_not_in,
+                } = a;
+                if dollar_neq.is_some()
+                    || dollar_exists.is_some()
+                    || dollar_in.is_some()
+                    || dollar_not_in.is_some()
+                {
+                    return None;
+                }
+                preds.push(eq("resourceKey", canonical_key(&dollar_eq.as_ref()?.0)?))
+            }
+        }
+        for (field, value) in [
+            ("resourceId", plain(resource_id)?),
+            ("resourceName", plain(resource_name)?),
+            ("versionTag", plain(version_tag)?),
+        ] {
+            if let Some(v) = value {
+                preds.push(text(field, v));
+            }
+        }
+        match version {
+            None => {}
+            Some(models::IntegerFilterProperty::I32(v)) => preds.push(eq("version", *v as i64)),
+            Some(models::IntegerFilterProperty::AdvancedIntegerFilter(_)) => return None,
+        }
+        if let Some(t) = tenant_id {
+            preds.push(text("tenantId", t));
+        }
+        Some(preds)
+    }
+
+    /// The single sort, if the layer serves it exactly: none or
+    /// `resourceKey` ascending (key order), or one of the declared sortable
+    /// columns either way.
+    fn sort(sort: Option<&Vec<models::ResourceSearchQuerySortRequest>>) -> Option<Option<Sort>> {
+        let keys = query::sort_keys(sort, |r: &models::ResourceSearchQuerySortRequest| {
+            (r.field.clone(), r.order)
+        });
+        match keys.as_slice() {
+            [] => Some(None),
+            [k] if k.field == "resourceKey" && !k.descending => Some(None),
+            [k] if matches!(
+                k.field.as_str(),
+                "resourceId" | "resourceName" | "version" | "tenantId"
+            ) =>
+            {
+                Some(Some(Sort {
+                    field: k.field.clone(),
+                    descending: k.descending,
+                }))
+            }
+            // Honoured by the in-memory pipeline (`resource_sort_val`).
+            _ => None,
+        }
+    }
+
+    fn sort_value(row: &ResourceMetaRow, sort: &Option<Sort>) -> Value {
+        match sort.as_ref().map(|s| s.field.as_str()) {
+            Some("resourceId") => Value::Text(row.resource_id.clone()),
+            Some("resourceName") => Value::Text(row.resource_name.clone()),
+            Some("version") => Value::Int(row.version as i64),
+            Some("tenantId") => Value::Text(row.tenant_id.clone()),
+            _ => Value::Int(row.resource_key as i64),
+        }
+    }
+
+    fn fetch<S: ReadSource + ?Sized>(store: &S, keys: &[u64]) -> Vec<ResourceMetaRow> {
+        layer::fetch_in_order(
+            keys,
+            |r: &ResourceMetaRow| r.resource_key,
+            |keys| store.resources_meta_by_keys(&keys),
+        )
+    }
+
+    /// Runs `searchResources` on the layer, or `None` for the in-memory
+    /// pipeline.
+    pub(crate) fn search<S: ReadSource + ?Sized>(
+        store: &S,
+        body: Option<&models::ResourceSearchQuery>,
+    ) -> Result<Option<(models::ResourceSearchQueryResult, QueryStats)>, LayerError> {
+        let filter = body.and_then(|q| q.filter.as_ref());
+        let Some(predicates) = filter.map_or(Some(Vec::new()), predicates) else {
+            return Ok(None);
+        };
+        let Some(sort) = sort(body.and_then(|q| q.sort.as_ref())) else {
+            return Ok(None);
+        };
+        // Forward keyset paging (and the first positional page); backward or
+        // offset paging stays on the in-memory pipeline.
+        let Some((after, limit)) =
+            query::keyset_window::<u64>(body.and_then(|q| q.page.as_ref()))
+                .map_err(LayerError::Cursor)?
+        else {
+            return Ok(None);
+        };
+        let served = layer::serve(
+            store,
+            layer::Request {
+                resource: &RESOURCE_META,
+                predicates,
+                sort,
+                after,
+                limit,
+                fetch: &|keys| fetch(store, keys),
+                keep: &|r| filter.is_none_or(|f| super::match_resource_filter(r, f)),
+                position: &|r, sort| (r.resource_key, sort_value(r, sort)),
+            },
+        )?;
+        let rows = served.rows;
+        let mut response = query::page_response(
+            served.total,
+            rows.first().map(|r| r.resource_key),
+            rows.last().map(|r| r.resource_key),
+        );
+        response.has_more_total_items = served.has_more_total;
+        let items = rows.iter().map(super::resource_result).collect();
+        Ok(Some((
+            models::ResourceSearchQueryResult::new(response, items),
             served.stats,
         )))
     }
@@ -3259,6 +3479,375 @@ mod audit_logs_layer_tests {
         let r = racy(usize::MAX / 2);
         let q = body(&Value::Null, &Value::Null, json!({ "limit": 1 }));
         match audit_logs_layer::search(&r, Some(&q)) {
+            Ok(Some((res, _))) => {
+                let v = serde_json::to_value(res).unwrap();
+                assert_eq!(v["items"], json!([]), "{v}");
+                assert!(v["page"]["endCursor"].is_null(), "{v}");
+            }
+            Err(layer::LayerError::Read(ReadModelError::RowBudgetExceeded { budget })) => {
+                assert_eq!(budget, layer::MAX_SELECTIONS)
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(
+            r.calls.get() <= layer::MAX_SELECTIONS + 2,
+            "{}",
+            r.calls.get()
+        );
+    }
+}
+
+#[cfg(test)]
+mod resources_layer_tests {
+    use nano_server_storage::readstore::ReadModel;
+    use nanobpmn_read_model::ReadStore;
+    use nanobpmn_read_model::query::ReadModelError;
+    use nanobpmn_search::models;
+    use serde_json::{Value, json};
+
+    use super::{layer, resources_layer, search_resources_in_memory};
+    use crate::ServerReadSource;
+
+    const IDS: [&str; 4] = ["alpha", "Zeta", "\u{e9}t\u{e9}", "beta"];
+    const NAMES: [&str; 3] = ["a.json", "B.txt", "a.json "];
+
+    /// Inserts resource `key` straight into `store`'s `resources`: ids,
+    /// names, versions and tags collide, some tags are absent, and two
+    /// tenants alternate.
+    fn insert(store: &ReadStore, key: u64, k: u64) {
+        store
+            .with_read_conn(|c| {
+                c.execute(
+                    "INSERT INTO resources (resource_key, resource_id, resource_name, version, \
+                     version_tag, content, tenant_id, deployment_key) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, 'body', ?6, ?7)",
+                    nanobpmn_read_model::query::rusqlite::params![
+                        key as i64,
+                        IDS[(k % 4) as usize],
+                        NAMES[(k % 3) as usize],
+                        1 + (k / 4) as i64,
+                        (!k.is_multiple_of(5)).then(|| format!("v{}", k % 2)),
+                        if k.is_multiple_of(2) { "<default>" } else { "t1" },
+                        (k / 3) as i64,
+                    ],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn seed(store: &ReadStore) {
+        for k in 1..=24u64 {
+            insert(store, k, k);
+        }
+        // A key in the upper half of the key space (unsigned order).
+        insert(store, u64::MAX - 3, 7);
+    }
+
+    fn store() -> ReadStore {
+        let s = ReadStore::open(None).unwrap();
+        seed(&s);
+        s
+    }
+
+    /// Three shards holding the replicated resources, one of them lagging
+    /// (missing some) and one holding an extra row, so a merge must
+    /// deduplicate the replicated keys and union the rest.
+    fn sharded() -> ReadModel {
+        let m = ReadModel::in_memory_partitions(&[0, 1, 2]);
+        for (pid, shard) in m.shards() {
+            match pid {
+                0 => seed(&shard),
+                1 => {
+                    for k in 1..=12u64 {
+                        insert(&shard, k, k);
+                    }
+                }
+                _ => {
+                    seed(&shard);
+                    insert(&shard, 40, 9);
+                }
+            }
+        }
+        m
+    }
+
+    fn body(filter: &Value, sort: &Value, page: Value) -> models::ResourceSearchQuery {
+        let mut q = json!({ "page": page });
+        if !filter.is_null() {
+            q["filter"] = filter.clone();
+        }
+        if !sort.is_null() {
+            q["sort"] = sort.clone();
+        }
+        serde_json::from_value(q).unwrap()
+    }
+
+    type Outcome = Result<
+        Option<(
+            models::ResourceSearchQueryResult,
+            nanobpmn_read_model::query::QueryStats,
+        )>,
+        layer::LayerError,
+    >;
+
+    fn compare(
+        layer: Outcome,
+        legacy: Result<models::ResourceSearchQueryResult, nanobpmn_search::query::InvalidCursor>,
+    ) -> Option<(Value, Value)> {
+        match (layer, legacy) {
+            (Ok(None), _) => None,
+            (Ok(Some((l, _))), Ok(r)) => Some((
+                serde_json::to_value(l).unwrap(),
+                serde_json::to_value(r).unwrap(),
+            )),
+            (Err(layer::LayerError::Cursor(a)), Err(b)) => {
+                assert_eq!(a.field, b.field);
+                Some((Value::Null, Value::Null))
+            }
+            (l, r) => panic!("layer {l:?} vs in-memory {:?}", r.map(|_| ())),
+        }
+    }
+
+    fn filters() -> Vec<Value> {
+        vec![
+            Value::Null,
+            json!({}),
+            json!({ "resourceKey": "3" }),
+            json!({ "resourceKey": { "$eq": "7" } }),
+            json!({ "resourceKey": (u64::MAX - 3).to_string() }),
+            json!({ "resourceKey": "999" }),
+            json!({ "resourceId": "alpha" }),
+            json!({ "resourceId": "\u{e9}t\u{e9}" }),
+            json!({ "resourceId": "nope" }),
+            json!({ "resourceName": "a.json" }),
+            json!({ "version": 2 }),
+            json!({ "versionTag": "v1" }),
+            json!({ "tenantId": "t1" }),
+            json!({ "tenantId": "<default>" }),
+            json!({ "resourceId": "Zeta", "version": 3 }),
+            json!({ "resourceId": "beta", "tenantId": "<default>", "versionTag": "v0" }),
+        ]
+    }
+
+    fn sorts() -> Vec<Value> {
+        let mut out = vec![
+            Value::Null,
+            json!([]),
+            json!([{ "field": "resourceKey" }]),
+        ];
+        for f in ["resourceId", "resourceName", "version", "tenantId"] {
+            out.push(json!([{ "field": f }]));
+            out.push(json!([{ "field": f, "order": "DESC" }]));
+        }
+        out
+    }
+
+    /// Follows every page of `run(page)` comparing layer and in-memory.
+    fn follow(what: &str, limit: u64, run: &dyn Fn(Value) -> Option<(Value, Value)>) {
+        let (l, r) =
+            run(json!({ "limit": limit })).unwrap_or_else(|| panic!("layer deferred {what}"));
+        assert_eq!(l, r, "{what} limit {limit}");
+        let mut end = l["page"]["endCursor"].clone();
+        let mut pages = 0;
+        while let Some(after) = end.as_str().map(str::to_owned) {
+            let (l, r) =
+                run(json!({ "limit": limit, "after": after })).expect("cursor page deferred");
+            assert_eq!(l, r, "{what} limit {limit} after {after}");
+            end = l["page"]["endCursor"].clone();
+            pages += 1;
+            assert!(pages <= 80, "paging does not terminate");
+        }
+    }
+
+    /// Every pushed filter, sort and page size: identical results, order and
+    /// pagination (cursors, totals) to the in-memory pipeline, on a single
+    /// store and on a sharded read model (replicated rows kept once).
+    #[test]
+    fn layer_matches_the_in_memory_pipeline() {
+        let single = store();
+        let model = sharded();
+        let src = ServerReadSource(&model);
+        for filter in filters() {
+            for sort in sorts() {
+                for limit in [1u64, 4, 7, 100] {
+                    let what = format!("{filter} {sort}");
+                    follow(&what, limit, &|page| {
+                        let q = body(&filter, &sort, page);
+                        compare(
+                            resources_layer::search(&single, Some(&q)),
+                            search_resources_in_memory(&single.resources_meta(), Some(&q)),
+                        )
+                    });
+                    follow(&format!("sharded {what}"), limit, &|page| {
+                        let q = body(&filter, &sort, page);
+                        compare(
+                            resources_layer::search(&src, Some(&q)),
+                            search_resources_in_memory(&model.resources_meta(), Some(&q)),
+                        )
+                    });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_cursor_outside_the_result_is_rejected_like_the_in_memory_pipeline() {
+        let s = store();
+        // Key 999 does not exist; key 1 is `Zeta`, not `alpha`.
+        for (filter, key) in [(json!({}), 999u64), (json!({ "resourceId": "alpha" }), 1)] {
+            let after = nanobpmn_search::query::encode_cursor(key);
+            let q = body(&filter, &Value::Null, json!({ "limit": 2, "after": after }));
+            assert_eq!(
+                compare(
+                    resources_layer::search(&s, Some(&q)),
+                    search_resources_in_memory(&s.resources_meta(), Some(&q)),
+                ),
+                Some((Value::Null, Value::Null))
+            );
+        }
+    }
+
+    /// What the layer cannot express exactly defers to the in-memory pipeline.
+    #[test]
+    fn inexpressible_requests_defer() {
+        let s = store();
+        for (filter, sort) in [
+            (json!({ "resourceKey": "03" }), Value::Null),
+            (json!({ "resourceKey": { "$in": ["3"] } }), Value::Null),
+            (json!({ "resourceKey": { "$neq": "3" } }), Value::Null),
+            (json!({ "resourceId": { "$like": "a*" } }), Value::Null),
+            (json!({ "resourceName": { "$eq": "a.json" } }), Value::Null),
+            (json!({ "versionTag": { "$exists": false } }), Value::Null),
+            (json!({ "version": { "$gt": 1 } }), Value::Null),
+            (json!({ "deploymentKey": "1" }), Value::Null),
+            (Value::Null, json!([{ "field": "versionTag" }])),
+            (Value::Null, json!([{ "field": "deploymentKey" }])),
+            (
+                Value::Null,
+                json!([{ "field": "resourceKey", "order": "DESC" }]),
+            ),
+            (
+                Value::Null,
+                json!([{ "field": "resourceId" }, { "field": "version" }]),
+            ),
+        ] {
+            let q = body(&filter, &sort, json!({ "limit": 2 }));
+            assert!(
+                matches!(resources_layer::search(&s, Some(&q)), Ok(None)),
+                "{filter} {sort}"
+            );
+        }
+        let q = body(&Value::Null, &Value::Null, json!({ "from": 2, "limit": 2 }));
+        assert!(matches!(resources_layer::search(&s, Some(&q)), Ok(None)));
+    }
+
+    #[test]
+    fn total_is_capped_with_has_more_total_items() {
+        let s = ReadStore::open(None).unwrap();
+        for k in 1..=(layer::TOTAL_CAP as u64 + 3) {
+            insert(&s, k, k);
+        }
+        let q = body(&Value::Null, &Value::Null, json!({ "limit": 1 }));
+        let (r, stats) = resources_layer::search(&s, Some(&q)).unwrap().unwrap();
+        assert_eq!(r.page.total_items, layer::TOTAL_CAP as i64);
+        assert!(r.page.has_more_total_items);
+        assert_eq!(stats.rows_returned, 1);
+    }
+
+    /// A store that deletes the rows of page key selections (the count is
+    /// the first `select_keys`) right after them, i.e. between selection and
+    /// fetch (as a resource deletion would).
+    struct DeleteAfterSelect {
+        store: ReadStore,
+        delete_selected: usize,
+        calls: std::cell::Cell<usize>,
+    }
+
+    struct Hooked<'a>(&'a DeleteAfterSelect);
+
+    impl std::ops::Deref for Hooked<'_> {
+        type Target = ReadStore;
+        fn deref(&self) -> &ReadStore {
+            &self.0.store
+        }
+    }
+
+    impl Hooked<'_> {
+        fn select_keys(
+            &self,
+            resource: &nanobpmn_read_model::query::ResourceDecl,
+            spec: &nanobpmn_read_model::query::QuerySpec,
+            opts: nanobpmn_read_model::query::ReadOptions,
+            residual: &mut nanobpmn_read_model::query::conn::ResidualFn<'_>,
+        ) -> Result<
+            (
+                nanobpmn_read_model::query::Page<i64>,
+                nanobpmn_read_model::query::QueryStats,
+            ),
+            ReadModelError,
+        > {
+            let this = self.0;
+            let out = this.store.select_keys(resource, spec, opts, residual);
+            this.calls.set(this.calls.get() + 1);
+            if this.calls.get() >= 2
+                && this.calls.get() < 2 + this.delete_selected
+                && let Ok((page, _)) = &out
+            {
+                for k in &page.items {
+                    this.store
+                        .with_read_conn(|c| {
+                            c.execute("DELETE FROM resources WHERE resource_key = ?1", [k])?;
+                            Ok(())
+                        })
+                        .unwrap();
+                }
+            }
+            out
+        }
+    }
+
+    nanobpmn_search::impl_read_source!(DeleteAfterSelect, |s| Hooked(s));
+
+    fn racy(delete_selected: usize) -> DeleteAfterSelect {
+        DeleteAfterSelect {
+            store: store(),
+            delete_selected,
+            calls: std::cell::Cell::new(0),
+        }
+    }
+
+    /// The first selection's rows vanish before the fetch: the page refills
+    /// from the rest and keeps a cursor, serving only live rows.
+    #[test]
+    fn page_refills_when_its_selected_rows_are_deleted() {
+        let r = racy(1);
+        let q = body(
+            &json!({ "tenantId": "t1" }),
+            &json!([{ "field": "resourceName", "order": "DESC" }]),
+            json!({ "limit": 2 }),
+        );
+        let (res, _) = resources_layer::search(&r, Some(&q)).unwrap().unwrap();
+        assert!(r.calls.get() >= 3, "count + selection + refill");
+        let v = serde_json::to_value(res).unwrap();
+        let items = v["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2, "{v}");
+        assert!(!v["page"]["endCursor"].is_null(), "{v}");
+        for item in items {
+            let key: u64 = item["resourceKey"].as_str().unwrap().parse().unwrap();
+            assert_eq!(r.store.resources_meta_by_keys(&[key]).len(), 1, "{v}");
+            assert_eq!(item["tenantId"], "t1", "{v}");
+        }
+    }
+
+    /// Every selection deleted: the request ends with an honest empty page
+    /// or stops at the selection budget, never looping or serving a deleted
+    /// row.
+    #[test]
+    fn page_never_serves_a_deleted_row_and_terminates() {
+        let r = racy(usize::MAX / 2);
+        let q = body(&Value::Null, &Value::Null, json!({ "limit": 1 }));
+        match resources_layer::search(&r, Some(&q)) {
             Ok(Some((res, _))) => {
                 let v = serde_json::to_value(res).unwrap();
                 assert_eq!(v["items"], json!([]), "{v}");
