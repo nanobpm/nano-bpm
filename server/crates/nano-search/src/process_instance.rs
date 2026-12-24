@@ -586,6 +586,26 @@ pub enum ProcessInstanceStatePolicy {
     RunningHonourFilter,
 }
 
+impl ProcessInstanceStatePolicy {
+    /// The process-instance states this policy can ever admit, as a
+    /// superset-safe candidate narrowing pushed into the read model's
+    /// `state` index (#4308). `None` = unconstrained (the caller's `state`
+    /// predicate alone decides). Derived from the same gate as
+    /// [`ProcessInstanceMatcher::matches`]; `candidate_states_cover_the_gate`
+    /// pins the two together.
+    pub fn candidate_states(self) -> Option<Vec<ProcessInstanceState>> {
+        use ProcessInstanceState as S;
+        match self {
+            Self::HonourFilter => None,
+            Self::ActiveOnly | Self::ActiveHonourFilter => Some(vec![S::Active]),
+            Self::LiveOnly => Some(vec![S::Active, S::Suspended]),
+            Self::SuspendedOnly => Some(vec![S::Suspended]),
+            Self::EndedOnly => Some(vec![S::Completed, S::Terminated]),
+            Self::RunningHonourFilter => Some(vec![S::Active, S::Terminating, S::Suspended]),
+        }
+    }
+}
+
 /// One AND-group of a process-instance filter (the top-level fields, or one
 /// `$or` clause). Indexes are NOT per-group: they live once on the
 /// [`ProcessInstanceMatcher`] so N `$or` clauses never build N copies.
@@ -1242,6 +1262,46 @@ mod rows_page_tests {
         );
     }
 
+    /// #4308: every state a policy's gate admits is in its pushed-down
+    /// candidate set, so narrowing the candidates never drops a match.
+    #[test]
+    fn candidate_states_cover_the_gate() {
+        use nanobpmn_engine_core::ProcessInstanceState as S;
+
+        use crate::process_instance::{
+            BatchHierarchyPolicy, ProcessInstanceMatcher, ProcessInstanceStatePolicy as P,
+        };
+        let store = store_with(1..=1);
+        let row = store.process_instances().remove(0);
+        let empty = models::ProcessInstanceFilter::new();
+        let m = ProcessInstanceMatcher::new(&empty, &store);
+        let policies = [
+            P::HonourFilter,
+            P::ActiveOnly,
+            P::LiveOnly,
+            P::SuspendedOnly,
+            P::ActiveHonourFilter,
+            P::EndedOnly,
+            P::RunningHonourFilter,
+        ];
+        let states = [
+            S::Active,
+            S::Completed,
+            S::Terminated,
+            S::Terminating,
+            S::Suspended,
+        ];
+        for p in policies {
+            for state in states {
+                let mut r = row.clone();
+                r.state = state;
+                let admitted = m.matches(&r, p, BatchHierarchyPolicy::HonourFilters);
+                let candidate = p.candidate_states().is_none_or(|c| c.contains(&state));
+                assert_eq!(admitted, candidate, "{p:?} / {state:?}");
+            }
+        }
+    }
+
     /// #3206 review: definition statistics count only running instances —
     /// a COMPLETED or TERMINATED instance never contributes, with or without
     /// a `state` predicate — while the predicate still narrows.
@@ -1470,6 +1530,12 @@ mod scan_guard_tests {
         }
         fn audit_logs_by_keys(&self, keys: &[Key]) -> Vec<nanobpmn_read_model::AuditLogRow> {
             self.inner.audit_logs_by_keys(keys)
+        }
+        fn resources_meta_by_keys(
+            &self,
+            keys: &[Key],
+        ) -> Vec<nanobpmn_read_model::ResourceMetaRow> {
+            self.inner.resources_meta_by_keys(keys)
         }
         fn form_by_key(&self, key: Key) -> Option<nanobpmn_read_model::FormRow> {
             self.inner.form_by_key(key)

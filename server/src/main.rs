@@ -20387,26 +20387,6 @@ impl ServerImpl {
             .map_err(|e| (502u16, format!("malformed suspension response: {e}")))
     }
 
-    /// The keys of the instances of `process_definition_keys` in state `from`
-    /// that THIS node's read model projects (its own partitions), sorted.
-    pub(crate) fn local_definition_instance_keys(
-        &self,
-        process_definition_keys: &[u64],
-        from: ProcessInstanceState,
-    ) -> Vec<u64> {
-        let keys: std::collections::BTreeSet<String> =
-            process_definition_keys.iter().map(u64::to_string).collect();
-        let mut items: Vec<u64> = self
-            .store
-            .process_instances()
-            .into_iter()
-            .filter(|i| i.state == from && keys.contains(&i.process_definition_key))
-            .map(|i| i.key)
-            .collect();
-        items.sort_unstable();
-        items
-    }
-
     /// Fails closed (503) unless every peer can answer
     /// `ListDefinitionInstances` (#2205). Checked BEFORE the definition is
     /// changed, so an `includeProcessInstances` request never reports success
@@ -20466,7 +20446,8 @@ impl ServerImpl {
     ) -> Result<std::collections::BTreeSet<u64>, (u16, String)> {
         let def_keys: Vec<u64> = def_keys.to_vec();
         let mut all: std::collections::BTreeSet<u64> = self
-            .local_definition_instance_keys(&def_keys, from)
+            .local_definition_instance_keys_blocking(def_keys.clone(), from)
+            .await?
             .into_iter()
             .collect();
         let suspended = from == ProcessInstanceState::Suspended;

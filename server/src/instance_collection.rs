@@ -424,14 +424,21 @@ impl ServerImpl {
                 // Deletion selects ended history from the live store AND the
                 // terminal archive (#1948), unless the filter reads facets the
                 // archive does not keep (see the deletion endpoint).
-                let candidates =
-                    if deletion && !ProcessInstanceMatcher::reads_live_secondary_data(&filter) {
-                        self.store.try_process_instances_any().map_err(|e| {
-                            (500, format!("Failed to enumerate process instances: {e}"))
-                        })?
-                    } else {
-                        self.store.process_instances()
-                    };
+                // The policy's state gate is pushed into the `state` index
+                // (#4308): a superset the matcher still narrows.
+                let pushdown = readstore::RowPushdown {
+                    states: state.candidate_states(),
+                    ..readstore::RowPushdown::default()
+                };
+                let candidates = if deletion
+                    && !ProcessInstanceMatcher::reads_live_secondary_data(&filter)
+                {
+                    self.store
+                        .try_process_instances_any_matching(&pushdown)
+                        .map_err(|e| (500, format!("Failed to enumerate process instances: {e}")))?
+                } else {
+                    self.store.process_instances_matching(&pushdown)
+                };
                 let mut known: std::collections::HashMap<u64, Option<u64>> = if deletion {
                     candidates
                         .iter()
@@ -447,13 +454,13 @@ impl ServerImpl {
                     state,
                     BatchHierarchyPolicy::from(*hierarchy),
                 );
-                let wanted: std::collections::HashSet<u64> = keys.iter().copied().collect();
                 let mut incidents: std::collections::HashMap<u64, Vec<u64>> =
                     std::collections::HashMap::new();
-                if *with_incidents && !wanted.is_empty() {
-                    for inc in self.store.incidents() {
-                        if inc.state == IncidentState::Active && wanted.contains(&inc.instance_key)
-                        {
+                if *with_incidents {
+                    // Keyed by the selected instances (`idx_incidents_instance`),
+                    // never a scan of every incident (#4308).
+                    for inc in self.incidents_of_instances(&keys) {
+                        if inc.state == IncidentState::Active {
                             incidents.entry(inc.instance_key).or_default().push(inc.key);
                         }
                     }
@@ -482,9 +489,13 @@ impl ServerImpl {
             } => {
                 let filter = decode_filter(filter)?;
                 let matcher = ProcessInstanceMatcher::new(&filter, &self.read_source());
-                let instances: std::collections::HashSet<u64> = self
+                let running = ProcessInstanceStatePolicy::RunningHonourFilter;
+                let mut instances: Vec<u64> = self
                     .store
-                    .process_instances()
+                    .process_instances_matching(&readstore::RowPushdown {
+                        states: running.candidate_states(),
+                        ..readstore::RowPushdown::default()
+                    })
                     .into_iter()
                     .filter(|inst| {
                         matcher.matches(
@@ -495,61 +506,56 @@ impl ServerImpl {
                     })
                     .map(|inst| inst.key)
                     .collect();
-                let facts: Vec<ElementFact> = self
-                    .store
-                    .element_instances()
+                instances.sort_unstable();
+                // Keyed by the matched instances (`idx_element_instances_instance`).
+                let mut rows = Vec::new();
+                for chunk in crate::pushdown_key_chunks(&instances) {
+                    rows.extend(
+                        self.store
+                            .element_instances_matching(&readstore::RowPushdown {
+                                instance_keys: Some(chunk.to_vec()),
+                                ..readstore::RowPushdown::default()
+                            }),
+                    );
+                }
+                let mut facts: Vec<ElementFact> = rows
                     .iter()
                     // A migrated instance keeps its ended source-definition
                     // element rows under the source key: count only this
                     // definition's rows.
-                    .filter(|row| {
-                        instances.contains(&row.instance_key)
-                            && row.process_definition_key == *process_definition_key
-                    })
+                    .filter(|row| row.process_definition_key == *process_definition_key)
                     .map(ElementFact::of)
                     .collect();
+                facts.sort_by_key(FactKey::fact_key);
                 encode(&facts)
             }
             InstanceFactQuery::ActiveInstances => {
                 let facts: Vec<InstanceFact> = self
-                    .store
-                    .process_instances()
+                    .active_instances()
                     .iter()
-                    .filter(|inst| inst.state == ProcessInstanceState::Active)
                     .map(InstanceFact::of)
                     .collect();
                 encode(&facts)
             }
             InstanceFactQuery::ActiveIncidentErrors => {
-                // One batched read for the owning instances (#3286), never a
-                // per-incident point lookup.
+                // The ACTIVE instances through the `state` index, then their
+                // incidents keyed by instance (#4308): never a scan of every
+                // incident, and never a per-incident point lookup (#3286).
+                let instances = self.active_instances();
+                // Only instances flagged `has_incident` can own an ACTIVE
+                // incident: healthy instances cost no incident lookup.
+                let keys: Vec<u64> = instances
+                    .iter()
+                    .filter(|inst| inst.has_incident)
+                    .map(|inst| inst.key)
+                    .collect();
                 let incidents: Vec<((u64, String), u64)> = self
-                    .store
-                    .incidents()
+                    .incidents_of_instances(&keys)
                     .into_iter()
                     .filter(|inc| inc.state == IncidentState::Active)
                     .map(|inc| ((inc.key, inc.reason), inc.instance_key))
                     .collect();
-                let keys: Vec<u64> = incidents
-                    .iter()
-                    .map(|(_, k)| *k)
-                    .collect::<std::collections::BTreeSet<u64>>()
-                    .into_iter()
-                    .collect();
-                // Chunk at the canonical pushdown limit: a larger key list
-                // would drop the `IN` predicate and scan every instance row.
-                let mut instances = Vec::new();
-                for chunk in crate::pushdown_key_chunks(&keys) {
-                    instances.extend(self.store.process_instances_matching(
-                        &nanobpmn_read_model::RowPushdown {
-                            keys: Some(chunk.to_vec()),
-                            instance_keys: None,
-                            definition_keys: None,
-                            states: None,
-                        },
-                    ));
-                }
-                let facts: Vec<IncidentErrorFact> =
+                let mut facts: Vec<IncidentErrorFact> =
                     crate::join_active_incident_errors(incidents, instances)
                         .into_iter()
                         .map(|((incident_key, message), inst)| IncidentErrorFact {
@@ -558,9 +564,93 @@ impl ServerImpl {
                             instance: InstanceFact::of(&inst),
                         })
                         .collect();
+                facts.sort_by_key(FactKey::fact_key);
                 encode(&facts)
             }
         }
+    }
+
+    /// [`Self::local_instance_facts`] on a blocking worker (#4308): its
+    /// multi-row SQLite reads never run on a Tokio worker.
+    pub(crate) async fn local_instance_facts_blocking(
+        &self,
+        query: &InstanceFactQuery,
+    ) -> Result<Vec<KeyedFact>, (u16, String)> {
+        let server = self.clone();
+        let query = query.clone();
+        tokio::task::spawn_blocking(move || server.local_instance_facts(&query))
+            .await
+            .map_err(|e| (500, format!("instance facts task failed: {e}")))?
+    }
+
+    /// This node's ACTIVE process instances, read through the `state` index
+    /// (#4308) — never every row. `Suspended` shares the stored `Active`
+    /// code, so the candidates are narrowed to exactly `Active` here.
+    fn active_instances(&self) -> Vec<readstore::ProcessInstanceRow> {
+        let mut rows = self
+            .store
+            .process_instances_matching(&readstore::RowPushdown {
+                states: Some(vec![ProcessInstanceState::Active]),
+                ..readstore::RowPushdown::default()
+            });
+        rows.retain(|inst| inst.state == ProcessInstanceState::Active);
+        rows
+    }
+
+    /// Every incident of `instance_keys`, read keyed by owning instance
+    /// (`idx_incidents_instance`) in chunks that keep the exact `IN`
+    /// predicate (#4308).
+    fn incidents_of_instances(&self, instance_keys: &[u64]) -> Vec<readstore::IncidentRow> {
+        let mut out = Vec::new();
+        for chunk in crate::pushdown_key_chunks(instance_keys) {
+            out.extend(self.store.incidents_matching(&readstore::RowPushdown {
+                instance_keys: Some(chunk.to_vec()),
+                ..readstore::RowPushdown::default()
+            }));
+        }
+        out
+    }
+
+    /// The keys of the instances of `process_definition_keys` in state `from`
+    /// that THIS node's read model projects (its own partitions), sorted.
+    /// Keyed by definition (`idx_process_instances_definition`) and state
+    /// (#4308), never a scan of every instance.
+    pub(crate) fn local_definition_instance_keys(
+        &self,
+        process_definition_keys: &[u64],
+        from: ProcessInstanceState,
+    ) -> Vec<u64> {
+        let mut def_keys: Vec<u64> = process_definition_keys.to_vec();
+        def_keys.sort_unstable();
+        def_keys.dedup();
+        let mut items: Vec<u64> = Vec::new();
+        for chunk in crate::pushdown_key_chunks(&def_keys) {
+            let rows = self
+                .store
+                .process_instances_matching(&readstore::RowPushdown {
+                    definition_keys: Some(chunk.iter().map(u64::to_string).collect()),
+                    states: Some(vec![from]),
+                    ..readstore::RowPushdown::default()
+                });
+            items.extend(rows.into_iter().filter(|i| i.state == from).map(|i| i.key));
+        }
+        items.sort_unstable();
+        items.dedup();
+        items
+    }
+
+    /// [`Self::local_definition_instance_keys`] on a blocking worker (#4308).
+    pub(crate) async fn local_definition_instance_keys_blocking(
+        &self,
+        process_definition_keys: Vec<u64>,
+        from: ProcessInstanceState,
+    ) -> Result<Vec<u64>, (u16, String)> {
+        let server = self.clone();
+        tokio::task::spawn_blocking(move || {
+            server.local_definition_instance_keys(&process_definition_keys, from)
+        })
+        .await
+        .map_err(|e| (500, format!("definition instance listing task failed: {e}")))
     }
 
     /// Peer side of `CollectInstanceFacts` (#3282): decodes the wire query
@@ -588,7 +678,7 @@ impl ServerImpl {
         raft_fence: impl std::future::Future<Output = Result<(), (u16, String)>>,
     ) -> Result<Vec<KeyedFact>, (u16, String)> {
         self.raft_fenced_read_model_projection(raft_fence).await?;
-        self.local_instance_facts(query)
+        self.local_instance_facts_blocking(query).await
     }
 
     /// The facts for `query` across EVERY owner (#3282): this node's facts
@@ -604,7 +694,7 @@ impl ServerImpl {
     ) -> Result<Vec<T>, (u16, String)> {
         let peers = self.engine.peer_nodes();
         let local = if peers.is_empty() {
-            self.local_instance_facts(&query)?
+            self.local_instance_facts_blocking(&query).await?
         } else {
             self.local_instance_facts_with(
                 &query,

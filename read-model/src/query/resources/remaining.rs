@@ -7,7 +7,7 @@
 //! Migrated so far: `searchIncidents` ([`INCIDENTS`]) and `searchUserTasks`
 //! ([`USER_TASKS`]) and `searchVariables` ([`VARIABLES`]), and the
 //! audit-log searches `searchAuditLogs` / `searchUserTaskAuditLogs`
-//! ([`AUDIT_LOGS`]).
+//! ([`AUDIT_LOGS`]), and `searchResources` ([`RESOURCE_META`]).
 
 use crate::query::{ColumnType, FieldDecl, IndexDecl, Op, ResourceDecl};
 
@@ -245,6 +245,70 @@ pub const AUDIT_LOGS: ResourceDecl = ResourceDecl {
     guards: &[],
 };
 
+/// `POST /v2/resources/search` (#4139): the generic (non-BPMN/DMN/form)
+/// deployed resources, one row per deployed version, keyed by
+/// `resource_key`. Replicated to every shard like the definitions: a key is
+/// one row, and the shard merge keeps its first occurrence.
+///
+/// Sorts the layer serves: key order (the default) and `resourceId`,
+/// `resourceName`, `version` and `tenantId` (all `NOT NULL`), each ordering
+/// exactly as the in-memory projection (`resource_sort_val` in the server):
+/// strings by their bytes, `version` numerically, ties by the ascending
+/// unsigned key. `versionTag` is nullable; only an equality is pushed, which
+/// a `NULL` never satisfies in SQL or in the matcher.
+pub const RESOURCE_META: ResourceDecl = ResourceDecl {
+    name: "resources",
+    table: "resources",
+    key_column: "resource_key",
+    identity: &[],
+    fields: &[
+        FieldDecl {
+            name: "resourceKey",
+            column: "resource_key",
+            ty: ColumnType::Key,
+            ops: &[Op::Eq],
+            sortable: false,
+        },
+        FieldDecl {
+            name: "resourceId",
+            column: "resource_id",
+            ty: ColumnType::Text,
+            ops: &[Op::Eq],
+            sortable: true,
+        },
+        FieldDecl {
+            name: "resourceName",
+            column: "resource_name",
+            ty: ColumnType::Text,
+            ops: &[Op::Eq],
+            sortable: true,
+        },
+        FieldDecl {
+            name: "version",
+            column: "version",
+            ty: ColumnType::Integer,
+            ops: &[Op::Eq],
+            sortable: true,
+        },
+        FieldDecl {
+            name: "versionTag",
+            column: "version_tag",
+            ty: ColumnType::Text,
+            ops: &[Op::Eq],
+            sortable: false,
+        },
+        FieldDecl {
+            name: "tenantId",
+            column: "tenant_id",
+            ty: ColumnType::Text,
+            ops: &[Op::Eq],
+            sortable: true,
+        },
+    ],
+    seeds: &[],
+    guards: &[],
+};
+
 /// Whether `resource`'s keys are shard-local, so a store holding several
 /// shards must compose each shard's keys with its partition (and translate
 /// key predicates and cursors back) instead of merging raw keys, which would
@@ -254,7 +318,8 @@ pub fn has_shard_local_keys(resource: &ResourceDecl) -> bool {
 }
 
 /// The family's searchable resources.
-pub const RESOURCES: &[ResourceDecl] = &[INCIDENTS, USER_TASKS, VARIABLES, AUDIT_LOGS];
+pub const RESOURCES: &[ResourceDecl] =
+    &[INCIDENTS, USER_TASKS, VARIABLES, AUDIT_LOGS, RESOURCE_META];
 
 /// Indexes the family's fields need; applied idempotently at store open.
 /// `processInstanceKey` equality is served by the schema's
@@ -684,6 +749,94 @@ pub const INDEXES: &[IndexDecl] = &[
         columns: &["instance_key", "name", "(key < 0)", "key"],
         where_clause: None,
     },
+    // `searchResources` (#4139): unsigned key order, unscoped and under each
+    // pushed equality, and each sortable column in both directions (ties by
+    // the ascending unsigned key), so the capped count and every page read in
+    // index order. An ascending sort by a column shares its equality index.
+    // `resourceId` with a `version` sort (every version of one resource) has
+    // its own pair, in both directions.
+    IndexDecl {
+        name: "qx_resources_key_order",
+        table: "resources",
+        columns: &["(resource_key < 0)", "resource_key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_resources_resource_id_key",
+        table: "resources",
+        columns: &["resource_id", "(resource_key < 0)", "resource_key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_resources_resource_name_key",
+        table: "resources",
+        columns: &["resource_name", "(resource_key < 0)", "resource_key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_resources_version_key",
+        table: "resources",
+        columns: &["version", "(resource_key < 0)", "resource_key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_resources_tenant_id_key",
+        table: "resources",
+        columns: &["tenant_id", "(resource_key < 0)", "resource_key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_resources_version_tag_key",
+        table: "resources",
+        columns: &["version_tag", "(resource_key < 0)", "resource_key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_resources_resource_id_desc_key",
+        table: "resources",
+        columns: &["resource_id DESC", "(resource_key < 0)", "resource_key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_resources_resource_name_desc_key",
+        table: "resources",
+        columns: &["resource_name DESC", "(resource_key < 0)", "resource_key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_resources_version_desc_key",
+        table: "resources",
+        columns: &["version DESC", "(resource_key < 0)", "resource_key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_resources_tenant_id_desc_key",
+        table: "resources",
+        columns: &["tenant_id DESC", "(resource_key < 0)", "resource_key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_resources_id_version_key",
+        table: "resources",
+        columns: &[
+            "resource_id",
+            "version",
+            "(resource_key < 0)",
+            "resource_key",
+        ],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_resources_id_version_desc_key",
+        table: "resources",
+        columns: &[
+            "resource_id",
+            "version DESC",
+            "(resource_key < 0)",
+            "resource_key",
+        ],
+        where_clause: None,
+    },
     // The audit-log searches (#4138): unsigned key order and `timestamp`
     // (both directions, ties by the ascending unsigned key), unscoped and
     // under each pushed equality, so the capped count and every page read in
@@ -981,8 +1134,39 @@ pub const INDEXES: &[IndexDecl] = &[
 
 /// This family's resources with an explicitly declared admitted filter ×
 /// sort shape list (#3887); see [`Family::admitted`](super::Family::admitted).
-pub const ADMITTED: &[(&str, &[crate::query::testing::QueryShape])] =
-    &[("incidents", INCIDENTS_ADMITTED_SHAPES)];
+pub const ADMITTED: &[(&str, &[crate::query::testing::QueryShape])] = &[
+    ("incidents", INCIDENTS_ADMITTED_SHAPES),
+    ("resources", RESOURCE_META_ADMITTED_SHAPES),
+];
+
+/// The filter × sort shapes `searchResources` admits (#4139): every sort
+/// unfiltered (both directions), each sortable column's equality under its
+/// own sort, every equality in key order, and `resourceId` sorted by
+/// `version` (every version of one resource). The remaining shapes are
+/// ratcheted (https://github.com/nanobpm/nano-bpm/issues/4290).
+const RESOURCE_META_ADMITTED_SHAPES: &[crate::query::testing::QueryShape] = &[
+    shape(None, None, false),
+    shape(None, Some("resourceId"), false),
+    shape(None, Some("resourceId"), true),
+    shape(None, Some("resourceName"), false),
+    shape(None, Some("resourceName"), true),
+    shape(None, Some("version"), false),
+    shape(None, Some("version"), true),
+    shape(None, Some("tenantId"), false),
+    shape(None, Some("tenantId"), true),
+    shape(Some("resourceKey"), None, false),
+    shape(Some("resourceId"), None, false),
+    shape(Some("resourceName"), None, false),
+    shape(Some("version"), None, false),
+    shape(Some("versionTag"), None, false),
+    shape(Some("tenantId"), None, false),
+    shape(Some("resourceId"), Some("resourceId"), false),
+    shape(Some("resourceName"), Some("resourceName"), true),
+    shape(Some("version"), Some("version"), false),
+    shape(Some("tenantId"), Some("tenantId"), true),
+    shape(Some("resourceId"), Some("version"), false),
+    shape(Some("resourceId"), Some("version"), true),
+];
 
 /// An admitted incident shape (#4002): `filter` `$eq`, sorted by `sort`
 /// (`None`: the default key order).
@@ -1030,11 +1214,18 @@ pub const INCIDENTS_ADMITTED_SHAPES: &[crate::query::testing::QueryShape] = &[
 
 /// This family's entries of the plan-guard ratchet (#3887); see
 /// [`Family::unbounded_ratchet`](super::Family::unbounded_ratchet).
-pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[(
-    "incidents",
-    4,
-    "https://github.com/nanobpm/nano-bpm/issues/4002",
-)];
+pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[
+    (
+        "incidents",
+        4,
+        "https://github.com/nanobpm/nano-bpm/issues/4002",
+    ),
+    (
+        "resources",
+        30,
+        "https://github.com/nanobpm/nano-bpm/issues/4290",
+    ),
+];
 
 /// This family's entries of the cost-scaling allow-list (#3982); see
 /// [`Family::cost_gaps`](super::Family::cost_gaps).
@@ -1052,6 +1243,11 @@ pub const PAIR_COST_RATCHET: &[(&str, usize, &str)] = &[
         "user_tasks",
         4,
         "https://github.com/nanobpm/nano-bpm/issues/4182",
+    ),
+    (
+        "resources",
+        9,
+        "https://github.com/nanobpm/nano-bpm/issues/4290",
     ),
 ];
 
@@ -2419,6 +2615,188 @@ mod tests {
                 let plan = explain_spec(c, &AUDIT_LOGS, &spec)?;
                 assert!(
                     plan_uses_index(&plan, "qx_audit_logs_user_task_time_key_desc"),
+                    "{plan:?}"
+                );
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A store with `n` resource versions over 4 ids, 3 names, 2 tenants and
+    /// some without a version tag.
+    fn resource_store(n: i64) -> ReadStore {
+        let s = ReadStore::open(None).unwrap();
+        s.with_read_conn(|c| {
+            for k in 1..=n {
+                c.execute(
+                    "INSERT INTO resources (resource_key, resource_id, resource_name, version, \
+                     version_tag, content, tenant_id, deployment_key) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, '', ?6, ?7)",
+                    crate::query::rusqlite::params![
+                        k,
+                        format!("id-{}", k % 4),
+                        format!("name-{}", k % 3),
+                        1 + k / 4,
+                        (k % 5 != 0).then(|| format!("v{}", k % 2)),
+                        if k % 2 == 0 { "<default>" } else { "t1" },
+                        k / 3,
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        s
+    }
+
+    fn resource_filters() -> Vec<Vec<Predicate>> {
+        let text = |f: &str, v: &str| Predicate::new(f, Op::Eq, vec![Value::Text(v.into())]);
+        vec![
+            vec![],
+            vec![Predicate::new("resourceKey", Op::Eq, vec![Value::Int(3)])],
+            vec![text("resourceId", "id-1")],
+            vec![text("resourceName", "name-2")],
+            vec![Predicate::new("version", Op::Eq, vec![Value::Int(2)])],
+            vec![text("versionTag", "v1")],
+            vec![text("tenantId", "t1")],
+        ]
+    }
+
+    /// Every pushed resource filter reads by an index (no table scan), and
+    /// every first page in a served sort, unfiltered or under its own
+    /// column's equality, reads in index order (no temporary sort).
+    #[test]
+    fn resource_pages_need_no_temp_sort_or_scan() {
+        let s = resource_store(60);
+        let mut sorts = vec![None];
+        for f in ["resourceId", "resourceName", "version", "tenantId"] {
+            for descending in [false, true] {
+                sorts.push(Some(Sort {
+                    field: f.into(),
+                    descending,
+                }));
+            }
+        }
+        for predicates in resource_filters() {
+            for sort in &sorts {
+                for cursor in [
+                    None,
+                    Some(Cursor {
+                        sort_values: vec![Value::Int(1)],
+                        key: 10,
+                    }),
+                ] {
+                    let cursor = cursor.map(|mut c| {
+                        if let Some(Sort { field, .. }) = sort
+                            && field != "version"
+                        {
+                            c.sort_values = vec![Value::Text("id-1".into())];
+                        }
+                        c
+                    });
+                    let spec = QuerySpec {
+                        predicates: predicates.clone(),
+                        sort: sort.clone().into_iter().collect(),
+                        cursor: cursor.clone(),
+                        direction: PageDirection::After,
+                        limit: 10,
+                    };
+                    let plan = s
+                        .with_read_conn(|c| explain_spec(c, &RESOURCE_META, &spec))
+                        .unwrap();
+                    let name: Vec<&str> = predicates.iter().map(|p| p.field.as_str()).collect();
+                    let sorted_by_own = match (sort, predicates.first()) {
+                        (None, _) | (_, None) => true,
+                        (Some(s), Some(p)) => s.field == p.field,
+                    };
+                    if cursor.is_none() && sorted_by_own {
+                        assert!(plan_is_page_bounded(&plan), "{name:?} {sort:?}: {plan:?}");
+                    }
+                    assert!(
+                        predicates.is_empty() || !plan_scans(&plan, "resources"),
+                        "{name:?} {sort:?}: {plan:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Every version of one resource, newest first: the id + version pair
+    /// index, page-bounded in both directions.
+    #[test]
+    fn resource_id_version_sort_uses_pair_index() {
+        let s = resource_store(60);
+        for (descending, index) in [
+            (false, "qx_resources_id_version_key"),
+            (true, "qx_resources_id_version_desc_key"),
+        ] {
+            let spec = QuerySpec {
+                predicates: vec![Predicate::new(
+                    "resourceId",
+                    Op::Eq,
+                    vec![Value::Text("id-1".into())],
+                )],
+                sort: vec![Sort {
+                    field: "version".into(),
+                    descending,
+                }],
+                limit: 10,
+                ..QuerySpec::default()
+            };
+            let plan = s
+                .with_read_conn(|c| explain_spec(c, &RESOURCE_META, &spec))
+                .unwrap();
+            assert!(plan_uses_index(&plan, index), "{descending}: {plan:?}");
+            assert!(plan_is_page_bounded(&plan), "{descending}: {plan:?}");
+        }
+    }
+
+    /// An existing store (opened before #4139) gains the resource indexes on
+    /// its next open: they are applied at every open, so no schema bump.
+    #[test]
+    fn reopening_an_older_store_adds_the_resource_indexes() {
+        use crate::query::rusqlite::Connection;
+        let dir = std::env::temp_dir().join(format!("qx-upgrade-4139-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rm.sqlite");
+        let new: Vec<&str> = INDEXES
+            .iter()
+            .filter(|i| i.table == "resources")
+            .map(|i| i.name)
+            .collect();
+        assert_eq!(new.len(), 12, "{new:?}");
+        drop(ReadStore::open(Some(&path)).unwrap());
+        {
+            let c = Connection::open(&path).unwrap();
+            for n in &new {
+                c.execute_batch(&format!("DROP INDEX main.\"{n}\""))
+                    .unwrap();
+            }
+        }
+        let store = ReadStore::open(Some(&path)).unwrap();
+        store
+            .with_read_conn(|c| {
+                for n in &new {
+                    let k: i64 = c.query_row(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?1",
+                        [n],
+                        |r| r.get(0),
+                    )?;
+                    assert_eq!(k, 1, "{n} missing after reopen");
+                }
+                let spec = QuerySpec {
+                    sort: vec![Sort {
+                        field: "resourceName".into(),
+                        descending: true,
+                    }],
+                    limit: 10,
+                    ..QuerySpec::default()
+                };
+                let plan = explain_spec(c, &RESOURCE_META, &spec)?;
+                assert!(
+                    plan_uses_index(&plan, "qx_resources_resource_name_desc_key"),
                     "{plan:?}"
                 );
                 Ok(())

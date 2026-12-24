@@ -1098,6 +1098,17 @@ impl ReadModel {
         None
     }
 
+    /// Metadata of the generic resources `keys` (#4139), read from every
+    /// shard holding definitions (a replicated row is kept once); a key
+    /// without a row is skipped.
+    pub fn resources_meta_by_keys(&self, keys: &[Key]) -> Vec<ResourceMetaRow> {
+        union_by_key(
+            &self.definition_shards(),
+            |s| s.resources_meta_by_keys(keys),
+            |r| r.resource_key,
+        )
+    }
+
     pub fn resources_meta(&self) -> Vec<ResourceMetaRow> {
         union_by_key(
             &self.definition_shards(),
@@ -1119,6 +1130,19 @@ impl ReadModel {
         let mut out = Vec::new();
         for shard in &self.shards {
             out.extend(shard.try_process_instances_any()?);
+        }
+        Ok(out)
+    }
+
+    /// Routes [`ReadStore::try_process_instances_any_matching`] (live +
+    /// terminal archive, narrowed by `pushdown`, #4308) over every shard.
+    pub fn try_process_instances_any_matching(
+        &self,
+        pushdown: &RowPushdown,
+    ) -> rusqlite::Result<Vec<ProcessInstanceRow>> {
+        let mut out = Vec::new();
+        for shard in &self.shards {
+            out.extend(shard.try_process_instances_any_matching(pushdown)?);
         }
         Ok(out)
     }
