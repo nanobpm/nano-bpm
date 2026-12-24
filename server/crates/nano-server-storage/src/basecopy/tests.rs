@@ -1076,6 +1076,34 @@ fn an_adoption_cut_off_by_a_crash_completes_on_the_next_start() {
     assert_serves_copied_archive(&after);
 }
 
+/// #4329 review: a crash after the adoption marker is staged and before its
+/// rename leaves only the staging file next to a valid copy; the next start
+/// adopts it. Any other unlisted file is still refused.
+#[test]
+fn an_adoption_cut_off_before_the_marker_rename_completes_on_the_next_start() {
+    let (node, sources) = archived_node("adopt-staged");
+    let dest = temp_dir("adopt-staged-dest");
+    node.copy_with(&dest, &sources, &|_| {}).unwrap();
+    fs::write(
+        dest.join(ADOPTING_TMP_NAME),
+        b"{\"source_history_archive_id\":",
+    )
+    .unwrap();
+    verify_base_copy(&dest).unwrap();
+    startup_check(&dest, Some(&copied_binding(&dest))).unwrap();
+    assert_eq!(provenance(&dest), [Some(COPIED_ARCHIVE); 2]);
+    assert!(!dest.join(ADOPTING_NAME).exists());
+    assert_serves_copied_archive(&dest);
+
+    let other = temp_dir("adopt-staged-other");
+    node.copy_with(&other, &sources, &|_| {}).unwrap();
+    fs::write(other.join("base-copy.adopting.json.tmp2"), b"x").unwrap();
+    assert!(matches!(
+        verify_base_copy(&other),
+        Err(BaseCopyError::Corrupt(_))
+    ));
+}
+
 /// #4329 review: a provenance id that is neither the source's nor the copied
 /// archive's refuses the start and is never overwritten; so does a copy that
 /// names an archive while the node is not configured with the copied one.

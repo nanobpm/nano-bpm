@@ -3606,7 +3606,7 @@ pub fn translate_instance_history_archive_provenance(
             }
         }
     }
-    for key in rewrite.iter().copied() {
+    for &key in &rewrite {
         tx.execute(
             "UPDATE meta SET v = ?2 WHERE k = ?1",
             params![key, i64::from_ne_bytes(to.to_ne_bytes())],
@@ -3687,12 +3687,67 @@ mod archive_translation_tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+    /// #4329 review: a crash during the provenance translation leaves a hot
+    /// rollback journal; the probe rolls it back instead of failing.
+    #[test]
+    fn archive_provenance_probe_recovers_a_hot_rollback_journal() {
+        let dir = std::env::temp_dir().join(format!("rm-hot-journal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("crashed")).unwrap();
+        let db = dir.join("rm.sqlite");
+        let store = ReadStore::open(Some(&db)).unwrap();
+        {
+            let conn = store.conn.lock().unwrap();
+            set_instance_history_deletion_archive(&conn, 7).unwrap();
+        }
+        drop(store);
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.pragma_update(None, "journal_mode", "DELETE").unwrap();
+        }
+        // Snapshot the files mid-transaction: a crash before the commit.
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch("PRAGMA cache_size = 1; BEGIN IMMEDIATE;")
+            .unwrap();
+        conn.execute(
+            "UPDATE meta SET v = 8 WHERE k = ?1",
+            params![INSTANCE_HISTORY_DELETION_ARCHIVE_KEY],
+        )
+        .unwrap();
+        // Spill dirty pages so the database file itself is modified and the
+        // journal is hot.
+        conn.execute_batch(
+            "CREATE TABLE spill (b BLOB); \
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000) \
+             INSERT INTO spill SELECT randomblob(4000) FROM n;",
+        )
+        .unwrap();
+        let journal = dir.join("rm.sqlite-journal");
+        assert!(journal.exists(), "rollback journal written");
+        let crashed = dir.join("crashed").join("rm.sqlite");
+        std::fs::copy(&db, &crashed).unwrap();
+        std::fs::copy(&journal, dir.join("crashed").join("rm.sqlite-journal")).unwrap();
+        conn.execute_batch("ROLLBACK").unwrap();
+        drop(conn);
+
+        assert_eq!(
+            instance_history_archive_provenance(&crashed).unwrap()[0],
+            Some(7)
+        );
+        assert!(!dir.join("crashed").join("rm.sqlite-journal").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// The stored history-archive ids of the read-model database `db` (#4329):
 /// the deletion-coverage archive, then the tombstone archive.
+///
+/// Opened read/write (never created): a crash mid-transaction can leave a hot
+/// rollback journal, which only a writable connection can roll back; a
+/// read-only one fails with `SQLITE_READONLY_ROLLBACK` on every start.
 pub fn instance_history_archive_provenance(db: &Path) -> rusqlite::Result<[Option<u64>; 2]> {
-    let conn = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let conn = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
     let [deletion, tombstone] = ARCHIVE_PROVENANCE_KEYS;
     Ok([
         meta_archive_id(&conn, deletion)?,

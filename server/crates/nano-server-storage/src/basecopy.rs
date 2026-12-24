@@ -67,6 +67,10 @@ pub const MANIFEST_NAME: &str = "base-copy.manifest.json";
 /// verified and before its manifest is retired, removed once the read model
 /// names the copied archive, so a crash in between repeats the translation.
 pub const ADOPTING_NAME: &str = "base-copy.adopting.json";
+/// The staging file the adoption marker is written to before its rename. A
+/// crash between the two leaves it behind next to a still-valid copy, so
+/// verification ignores it and the next start overwrites it.
+pub const ADOPTING_TMP_NAME: &str = "base-copy.adopting.json.tmp";
 
 /// The label of the history archive among [`BaseCopySources::external`]: the
 /// copy holds it at `external/history-archive`.
@@ -1165,7 +1169,7 @@ fn reject_unlisted(dir: &Path, manifest: &Manifest) -> Result<(), BaseCopyError>
             let entry = entry.map_err(BaseCopyError::Io)?;
             let name = entry.file_name().to_string_lossy().into_owned();
             let rel = format!("{prefix}{name}");
-            if prefix.is_empty() && name == MANIFEST_NAME {
+            if prefix.is_empty() && (name == MANIFEST_NAME || name == ADOPTING_TMP_NAME) {
                 continue;
             }
             let ty = entry.file_type().map_err(BaseCopyError::Io)?;
@@ -1269,7 +1273,7 @@ pub fn startup_check(dir: &Path, archive: Option<&ArchiveBinding>) -> Result<(),
                     source_history_archive_id: id,
                 })
                 .map_err(|e| BaseCopyError::Io(invalid(e.to_string())))?;
-                let tmp = dir.join(format!("{ADOPTING_NAME}.tmp"));
+                let tmp = dir.join(ADOPTING_TMP_NAME);
                 write_synced(&tmp, &json).map_err(BaseCopyError::Io)?;
                 fs::rename(&tmp, &marker).map_err(BaseCopyError::Io)?;
                 seglog::fsync_dir(dir);
