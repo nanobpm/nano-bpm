@@ -700,7 +700,8 @@ pub(crate) mod layer {
     }
 
     /// Runs `req`: count, then select and fetch the page (with bounded
-    /// refills when revalidation drops rows).
+    /// refills when revalidation drops rows). The single-sort, forward-keyset
+    /// form of [`serve_window`].
     pub(crate) fn serve<S: ReadSource + ?Sized, R>(
         store: &S,
         req: Request<'_, R>,
@@ -717,6 +718,71 @@ pub(crate) mod layer {
             residual,
             scan_budget,
         } = req;
+        let position = |r: &R| {
+            let (key, value) = position(r, &sort);
+            (key, vec![value])
+        };
+        serve_window(
+            store,
+            WindowRequest {
+                resource,
+                predicates,
+                sort: sort.clone().into_iter().collect(),
+                window: Window::After(after),
+                limit,
+                fetch,
+                keep,
+                position: &position,
+                residual,
+                scan_budget,
+            },
+        )
+    }
+
+    /// Which page of the sorted matches a request reads (the in-memory
+    /// `paginate` window).
+    pub(crate) type Window = query::PageWindow<u64>;
+
+    /// [`Request`] with every sort criterion and any page window.
+    pub(crate) struct WindowRequest<'a, R> {
+        pub(crate) resource: &'a ResourceDecl,
+        pub(crate) predicates: Vec<Predicate>,
+        /// The sort criteria, in order (empty: key order).
+        pub(crate) sort: Vec<Sort>,
+        pub(crate) window: Window,
+        pub(crate) limit: usize,
+        /// The rows of `keys`, in `keys` order (vanished keys skipped).
+        pub(crate) fetch: &'a dyn Fn(&[u64]) -> Vec<R>,
+        /// Whether a fetched row still matches the request's filter.
+        pub(crate) keep: &'a dyn Fn(&R) -> bool,
+        /// The row's key and its values under `sort`, one per criterion
+        /// (with no sort, the key itself): the cursor position.
+        pub(crate) position: &'a dyn Fn(&R) -> (u64, Vec<Value>),
+        /// See [`Request::residual`].
+        pub(crate) residual: Option<&'a Residual<'a>>,
+        /// See [`Request::scan_budget`].
+        pub(crate) scan_budget: Option<usize>,
+    }
+
+    /// Runs `req`: count, skip an offset window's leading rows (key-only),
+    /// then select and fetch the page (with bounded refills when
+    /// revalidation drops rows), walking backwards for a `before` window.
+    pub(crate) fn serve_window<S: ReadSource + ?Sized, R>(
+        store: &S,
+        req: WindowRequest<'_, R>,
+    ) -> Result<Served<R>, LayerError> {
+        let WindowRequest {
+            resource,
+            predicates,
+            sort,
+            window,
+            limit,
+            fetch,
+            keep,
+            position,
+            residual,
+            scan_budget,
+        } = req;
         let mut decide = |c: &nanobpmn_read_model::query::rusqlite::Connection,
                           k: i64,
                           p: &[Predicate]|
@@ -726,21 +792,27 @@ pub(crate) mod layer {
                 None => no_residual(c, k, p),
             }
         };
+        let (direction, anchor) = match window {
+            Window::After(a) => (PageDirection::After, a.map(|k| (k, "after"))),
+            Window::Before(k) => (PageDirection::Before, Some((k, "before"))),
+            Window::Offset(_) => (PageDirection::After, None),
+        };
         // A cursor resumes from its row's sort position; a cursor whose row is
         // gone, or outside the filter, is rejected (as the in-memory paging).
-        let mut cursor = match after {
+        let mut cursor = match anchor {
             None => None,
-            Some(k) => {
+            Some((k, field)) => {
                 let Some(row) = fetch(&[k]).pop().filter(|r| keep(r)) else {
-                    return Err(LayerError::Cursor(query::InvalidCursor { field: "after" }));
+                    return Err(LayerError::Cursor(query::InvalidCursor { field }));
                 };
-                let (key, sort_value) = position(&row, &sort);
+                let (key, sort_values) = position(&row);
                 Some(Cursor {
-                    sort_values: vec![sort_value],
+                    sort_values,
                     key: key as i64,
                 })
             }
         };
+        let budget = |want: usize| RowBudget(scan_budget.unwrap_or(0).max(want.saturating_add(2)));
 
         // Count: key-only, capped. A residual count that would read more
         // candidates than its budget is not an error: the page below still
@@ -754,7 +826,7 @@ pub(crate) mod layer {
             resource,
             &count_spec,
             ReadOptions {
-                budget: RowBudget(scan_budget.unwrap_or(0).max(TOTAL_CAP + 2)),
+                budget: budget(TOTAL_CAP),
                 explain: false,
             },
             &mut decide,
@@ -766,6 +838,42 @@ pub(crate) mod layer {
             }
             Err(e) => return Err(e.into()),
         };
+        let add = |stats: &mut QueryStats, page_stats: &QueryStats| {
+            stats.rows_scanned += page_stats.rows_scanned;
+            stats.statements += page_stats.statements;
+            stats.vm_steps += page_stats.vm_steps;
+            stats.fullscan_steps += page_stats.fullscan_steps;
+        };
+
+        // An offset window first walks past its leading rows, selecting keys
+        // only (none is fetched), and resumes after the last one skipped.
+        let mut skipped_all = false;
+        if let Window::Offset(skip) = window
+            && skip > 0
+            && limit > 0
+        {
+            let spec = QuerySpec {
+                predicates: predicates.clone(),
+                sort: sort.clone(),
+                cursor: None,
+                direction: PageDirection::After,
+                limit: skip,
+            };
+            let (page, page_stats) = store.select_keys(
+                resource,
+                &spec,
+                ReadOptions {
+                    budget: budget(skip),
+                    explain: false,
+                },
+                &mut decide,
+            )?;
+            add(&mut stats, &page_stats);
+            match page.last {
+                Some(last) if page.has_more => cursor = Some(last),
+                _ => skipped_all = true,
+            }
+        }
 
         // Narrow: the page's keys, then fetch only their rows. Key selection
         // and the fetch are separate reads, so a row can change in between.
@@ -773,17 +881,21 @@ pub(crate) mod layer {
         // row that no longer matches is dropped, never served in a state the
         // filter excludes. When that leaves the page short while the selection
         // had more rows, selection resumes after the last selected row
-        // (bounded refill reads), so a revalidation drop never ends paging
-        // early with a null cursor.
+        // (before the first, walking backwards; bounded refill reads), so a
+        // revalidation drop never ends paging early with a null cursor.
         let mut rows: Vec<R> = Vec::new();
         let mut refills = 0usize;
         // The refill cap bounds reads for a short page, but never applies to
         // an empty one: a page that ends empty has no row to carry the end
         // cursor (a cursor must name a live matching row), so the client
         // would stop paging while matching rows remain. Each refill resumes
-        // strictly after the previous selection, so this always terminates.
+        // strictly beyond the previous selection, so this always terminates.
         let mut exhausted = false;
-        while limit > 0 && rows.len() < limit && (refills < MAX_REFILLS || rows.is_empty()) {
+        while !skipped_all
+            && limit > 0
+            && rows.len() < limit
+            && (refills < MAX_REFILLS || rows.is_empty())
+        {
             if refills >= MAX_SELECTIONS {
                 exhausted = true;
                 break;
@@ -792,32 +904,40 @@ pub(crate) mod layer {
             let want = limit - rows.len();
             let spec = QuerySpec {
                 predicates: predicates.clone(),
-                sort: sort.clone().into_iter().collect(),
+                sort: sort.clone(),
                 cursor: cursor.clone(),
-                direction: PageDirection::After,
+                direction,
                 limit: want,
             };
             let (page, page_stats) = store.select_keys(
                 resource,
                 &spec,
                 ReadOptions {
-                    budget: RowBudget(scan_budget.unwrap_or(0).max(want + 2)),
+                    budget: budget(want),
                     explain: false,
                 },
                 &mut decide,
             )?;
-            stats.rows_scanned += page_stats.rows_scanned;
-            stats.statements += page_stats.statements;
-            stats.vm_steps += page_stats.vm_steps;
-            stats.fullscan_steps += page_stats.fullscan_steps;
+            add(&mut stats, &page_stats);
             let keys: Vec<u64> = page.items.into_iter().map(|k| k as u64).collect();
             let fetched = fetch(&keys);
-            // Resume from the selection's own retained cursor (its last
-            // selected position), which survives rows changed or deleted
-            // between selection and fetch.
-            let next = page.last.clone();
             stats.rows_scanned += fetched.len() as u64;
-            rows.extend(fetched.into_iter().filter(|r| keep(r)));
+            let kept = fetched.into_iter().filter(|r| keep(r));
+            // Resume from the selection's own retained cursor (its last
+            // selected position in the walk direction), which survives rows
+            // changed or deleted between selection and fetch.
+            let next = match direction {
+                PageDirection::After => {
+                    rows.extend(kept);
+                    page.last.clone()
+                }
+                PageDirection::Before => {
+                    let mut earlier: Vec<R> = kept.collect();
+                    earlier.append(&mut rows);
+                    rows = earlier;
+                    page.first.clone()
+                }
+            };
             if !page.has_more || next.is_none() {
                 break;
             }
@@ -1276,50 +1396,31 @@ pub(crate) mod user_tasks_layer {
 /// `searchVariables` on the read-model query layer (#4137): the same shape
 /// as [`incidents_layer`] over the declared
 /// [`VARIABLES`](nanobpmn_read_model::query::resources::remaining::VARIABLES)
-/// fields. Pushed: plain or `$eq` equality on `variableKey`,
-/// `processInstanceKey`, `scopeKey` and `name`, and a plain, `$eq` or `$in`
-/// `value` (#4342), in key order. The other `value` operators, `isTruncated`
-/// and a caller's read scope are a residual: the full matcher decides each
-/// candidate SQL admits, under [`VALUE_SCAN_BUDGET`]. Everything else (`$in`
-/// and the other operators on the key and name fields, any explicit sort but
-/// `variableKey` ascending, offset or backward paging) yields `None` and the
-/// in-memory pipeline answers it.
+/// fields (#4364). Pushed: `$eq`, `$neq`, `$in` and `$notIn` (and `$exists`)
+/// on `variableKey`, `processInstanceKey`, `scopeKey` and `name`, a plain,
+/// `$eq` or `$in` `value` (#4342), a caller's read scope as an indexed `$in`
+/// on the process id, every sort (several criteria, either direction) and
+/// forward, backward and offset paging. `$like`, the other `value`
+/// operators, `isTruncated` and an oversized list are a residual: the full
+/// matcher decides each candidate SQL admits, under [`VALUE_SCAN_BUDGET`]. A
+/// `tenantId` other than `<default>` yields `None` (the in-memory pipeline
+/// answers it); so does a search whose sort, paging or read scope runs past
+/// the budget while its filter needs no residual, as the in-memory pipeline
+/// answered every such search before (#4364).
 pub(crate) mod variables_layer {
     use nanobpmn_engine_core::identity::read_scope::ReadScope;
+    use nanobpmn_read_model::PUSHDOWN_MAX_IN;
     use nanobpmn_read_model::query::resources::remaining::VARIABLES;
-    use nanobpmn_read_model::query::{Op, Predicate, QueryStats, Value};
+    use nanobpmn_read_model::query::{Op, Predicate, QueryStats, ReadModelError, Sort, Value};
     use nanobpmn_read_model::{ReadStore, VariablePushdown, VariableRow};
     use nanobpmn_search::source::ReadSource;
     use nanobpmn_search::variable::{match_variable_filter, variable_search_result};
     use nanobpmn_search::{models, query};
 
-    use super::layer::{self, LayerError, canonical_key, eq};
-
-    /// The canonical key an advanced key filter pins with `$eq` alone (any
-    /// other operator defers). Destructured without `..`: a new operator
-    /// must be classified here.
-    macro_rules! key_eq_only {
-        ($a:expr, $ty:path) => {{
-            let $ty {
-                dollar_eq,
-                dollar_neq,
-                dollar_exists,
-                dollar_in,
-                dollar_not_in,
-            } = $a;
-            if dollar_neq.is_some()
-                || dollar_exists.is_some()
-                || dollar_in.is_some()
-                || dollar_not_in.is_some()
-            {
-                return None;
-            }
-            canonical_key(&dollar_eq.as_ref()?.0)?
-        }};
-    }
+    use super::layer::{self, LayerError, Window, canonical_key};
 
     /// Candidate rows one residual selection may read (#4342): a `value`,
-    /// `isTruncated` or read-scoped search that would read more fails with a
+    /// `isTruncated` or `$like` search that would read more fails with a
     /// 400 asking the caller to narrow it, instead of scanning the store.
     pub(crate) const VALUE_SCAN_BUDGET: usize = 200_000;
 
@@ -1331,17 +1432,113 @@ pub(crate) mod variables_layer {
         Predicate::new("value", Op::IsNotNull, Vec::new())
     }
 
-    /// The `value` filter as SQL predicates, and whether SQL decides it
-    /// exactly: a plain value, `$eq` alone, or `$in` alone with at most
-    /// [`PUSHDOWN_MAX_IN`](nanobpmn_read_model::PUSHDOWN_MAX_IN) entries
-    /// (an empty list compiles to SQL `0`) is exact and needs no residual.
-    /// Any other form pushes nothing and is left to the residual matcher, so
-    /// an oversized list never exceeds SQLite's bind limit.
-    fn value_predicates(v: &models::StringFilterProperty) -> (Vec<Predicate>, bool) {
-        let text = |s: &String| Value::Text(s.clone());
-        match v {
+    /// A predicate no row satisfies (an empty `$in` compiles to SQL `0`).
+    fn nothing(field: &str) -> Predicate {
+        Predicate::new(field, Op::In, Vec::new())
+    }
+
+    /// One field's operators (`Ops` of the matcher, whose conjunction every
+    /// stored, never-absent value must satisfy) as SQL predicates, with
+    /// `conv` mapping an operand to the column's value (`None`: no stored
+    /// value can equal it, e.g. a non-canonical key spelling). Returns
+    /// whether SQL decides them exactly: a `$like`, or a list past
+    /// [`PUSHDOWN_MAX_IN`] (which would overflow SQLite's binds), pushes
+    /// nothing and is left to the residual matcher.
+    #[allow(clippy::too_many_arguments)]
+    fn field_predicates(
+        field: &str,
+        eq: Option<&String>,
+        neq: Option<&String>,
+        exists: Option<bool>,
+        in_: Option<&Vec<String>>,
+        not_in: Option<&Vec<String>>,
+        like: bool,
+        conv: fn(&str) -> Option<Value>,
+        out: &mut Vec<Predicate>,
+    ) -> bool {
+        let mut exact = !like;
+        if exists == Some(false) {
+            out.push(nothing(field));
+        }
+        if let Some(e) = eq {
+            out.push(match conv(e) {
+                Some(v) => Predicate::new(field, Op::Eq, vec![v]),
+                None => nothing(field),
+            });
+        }
+        if let Some(v) = neq.and_then(|n| conv(n)) {
+            out.push(Predicate::new(field, Op::Neq, vec![v]));
+        }
+        if let Some(list) = in_ {
+            if list.len() <= PUSHDOWN_MAX_IN {
+                let values = list.iter().filter_map(|s| conv(s)).collect();
+                out.push(Predicate::new(field, Op::In, values));
+            } else {
+                exact = false;
+            }
+        }
+        if let Some(list) = not_in {
+            if list.len() <= PUSHDOWN_MAX_IN {
+                let values: Vec<Value> = list.iter().filter_map(|s| conv(s)).collect();
+                if !values.is_empty() {
+                    out.push(Predicate::new(field, Op::NotIn, values));
+                }
+            } else {
+                exact = false;
+            }
+        }
+        exact
+    }
+
+    fn key_value(s: &str) -> Option<Value> {
+        canonical_key(s).map(Value::Int)
+    }
+
+    fn text_value(s: &str) -> Option<Value> {
+        Some(Value::Text(s.to_owned()))
+    }
+
+    /// An advanced key filter's operators, by [`field_predicates`].
+    /// Destructured without `..`: a new operator must be classified here.
+    macro_rules! key_predicates {
+        ($field:expr, $a:expr, $ty:path, $out:expr) => {{
+            let $ty {
+                dollar_eq,
+                dollar_neq,
+                dollar_exists,
+                dollar_in,
+                dollar_not_in,
+            } = $a;
+            let in_: Option<Vec<String>> = dollar_in
+                .as_ref()
+                .map(|l| l.iter().map(|k| k.0.clone()).collect());
+            let not_in: Option<Vec<String>> = dollar_not_in
+                .as_ref()
+                .map(|l| l.iter().map(|k| k.0.clone()).collect());
+            field_predicates(
+                $field,
+                dollar_eq.as_ref().map(|k| &k.0),
+                dollar_neq.as_ref().map(|k| &k.0),
+                *dollar_exists,
+                in_.as_ref(),
+                not_in.as_ref(),
+                false,
+                key_value,
+                $out,
+            )
+        }};
+    }
+
+    /// A string filter as [`field_predicates`] over `conv`.
+    fn string_predicates(
+        field: &str,
+        f: &models::StringFilterProperty,
+        conv: fn(&str) -> Option<Value>,
+        out: &mut Vec<Predicate>,
+    ) -> bool {
+        match f {
             models::StringFilterProperty::String(s) => {
-                (vec![Predicate::new("value", Op::Eq, vec![text(s)])], true)
+                field_predicates(field, Some(s), None, None, None, None, false, conv, out)
             }
             models::StringFilterProperty::AdvancedStringFilter(a) => {
                 let models::AdvancedStringFilter {
@@ -1352,32 +1549,60 @@ pub(crate) mod variables_layer {
                     dollar_not_in,
                     dollar_like,
                 } = a;
-                if dollar_neq.is_some()
-                    || dollar_exists.is_some()
-                    || dollar_not_in.is_some()
-                    || dollar_like.is_some()
-                {
-                    return (Vec::new(), false);
-                }
-                match (dollar_eq, dollar_in) {
-                    (Some(e), None) => (vec![Predicate::new("value", Op::Eq, vec![text(e)])], true),
-                    (None, Some(list)) if list.len() <= nanobpmn_read_model::PUSHDOWN_MAX_IN => (
-                        vec![Predicate::new(
-                            "value",
-                            Op::In,
-                            list.iter().map(text).collect(),
-                        )],
-                        true,
-                    ),
-                    _ => (Vec::new(), false),
-                }
+                field_predicates(
+                    field,
+                    dollar_eq.as_ref(),
+                    dollar_neq.as_ref(),
+                    *dollar_exists,
+                    dollar_in.as_ref(),
+                    dollar_not_in.as_ref(),
+                    dollar_like.is_some(),
+                    conv,
+                    out,
+                )
             }
         }
     }
 
+    /// The `value` filter as SQL predicates, and whether SQL decides it
+    /// exactly: a plain value, `$eq` alone, or `$in` alone with at most
+    /// [`PUSHDOWN_MAX_IN`] entries (an empty list compiles to SQL `0`) is
+    /// exact and needs no residual. Any other form pushes nothing and is
+    /// left to the residual matcher (`value` declares no other operator).
+    fn value_predicates(v: &models::StringFilterProperty) -> (Vec<Predicate>, bool) {
+        let only_eq_or_in = match v {
+            models::StringFilterProperty::String(_) => true,
+            models::StringFilterProperty::AdvancedStringFilter(a) => {
+                let models::AdvancedStringFilter {
+                    dollar_eq,
+                    dollar_neq,
+                    dollar_exists,
+                    dollar_in,
+                    dollar_not_in,
+                    dollar_like,
+                } = a;
+                dollar_neq.is_none()
+                    && dollar_exists.is_none()
+                    && dollar_not_in.is_none()
+                    && dollar_like.is_none()
+                    && (dollar_eq.is_some() != dollar_in.is_some())
+            }
+        };
+        if !only_eq_or_in {
+            return (Vec::new(), false);
+        }
+        let mut out = Vec::new();
+        if string_predicates("value", v, text_value, &mut out) {
+            (out, true)
+        } else {
+            (Vec::new(), false)
+        }
+    }
+
     /// The filter as layer predicates, or `None` when some part of it is not
-    /// exactly expressible. A `value` filter SQL cannot decide exactly, or an
-    /// `isTruncated` filter, adds the [`residual_marker`]. Destructured without `..`: a new filter field
+    /// exactly expressible. A form SQL cannot decide exactly (`$like`, an
+    /// oversized list, most `value` operators, `isTruncated`) adds the
+    /// [`residual_marker`]. Destructured without `..`: a new filter field
     /// must be classified here.
     pub(crate) fn predicates(f: &models::VariableFilter) -> Option<Vec<Predicate>> {
         let models::VariableFilter {
@@ -1393,97 +1618,144 @@ pub(crate) mod variables_layer {
             return None;
         }
         let mut preds = Vec::new();
-        let mut value_exact = true;
+        let mut exact = true;
         if let Some(v) = value {
-            let (pushed, exact) = value_predicates(v);
+            let (pushed, value_exact) = value_predicates(v);
             preds.extend(pushed);
-            value_exact = exact;
+            exact &= value_exact;
         }
-        if !value_exact || is_truncated.is_some() {
-            preds.push(residual_marker());
-        }
-        match variable_key {
-            None => {}
-            Some(models::VariableKeyFilterProperty::VariableKey(k)) => {
-                preds.push(eq("variableKey", canonical_key(&k.0)?))
-            }
+        exact &= match variable_key {
+            None => true,
+            Some(models::VariableKeyFilterProperty::VariableKey(k)) => field_predicates(
+                "variableKey",
+                Some(&k.0),
+                None,
+                None,
+                None,
+                None,
+                false,
+                key_value,
+                &mut preds,
+            ),
             Some(models::VariableKeyFilterProperty::AdvancedVariableKeyFilter(a)) => {
-                preds.push(eq(
+                key_predicates!(
                     "variableKey",
-                    key_eq_only!(a, models::AdvancedVariableKeyFilter),
-                ))
+                    a,
+                    models::AdvancedVariableKeyFilter,
+                    &mut preds
+                )
             }
-        }
-        match process_instance_key {
-            None => {}
+        };
+        exact &= match process_instance_key {
+            None => true,
             Some(models::ProcessInstanceKeyFilterProperty::ProcessInstanceKey(k)) => {
-                preds.push(eq("processInstanceKey", canonical_key(&k.0)?))
+                field_predicates(
+                    "processInstanceKey",
+                    Some(&k.0),
+                    None,
+                    None,
+                    None,
+                    None,
+                    false,
+                    key_value,
+                    &mut preds,
+                )
             }
             Some(models::ProcessInstanceKeyFilterProperty::AdvancedProcessInstanceKeyFilter(a)) => {
-                preds.push(eq(
+                key_predicates!(
                     "processInstanceKey",
-                    key_eq_only!(a, models::AdvancedProcessInstanceKeyFilter),
-                ))
+                    a,
+                    models::AdvancedProcessInstanceKeyFilter,
+                    &mut preds
+                )
             }
-        }
-        match scope_key {
-            None => {}
-            Some(models::ScopeKeyFilterProperty::ScopeKey(k)) => {
-                preds.push(eq("scopeKey", canonical_key(&k.0)?))
-            }
-            Some(models::ScopeKeyFilterProperty::AdvancedScopeKeyFilter(a)) => preds.push(eq(
+        };
+        exact &= match scope_key {
+            None => true,
+            Some(models::ScopeKeyFilterProperty::ScopeKey(k)) => field_predicates(
                 "scopeKey",
-                key_eq_only!(a, models::AdvancedScopeKeyFilter),
-            )),
-        }
-        match name {
-            None => {}
-            Some(models::StringFilterProperty::String(n)) => {
-                preds.push(Predicate::new("name", Op::Eq, vec![Value::Text(n.clone())]))
+                Some(&k.0),
+                None,
+                None,
+                None,
+                None,
+                false,
+                key_value,
+                &mut preds,
+            ),
+            Some(models::ScopeKeyFilterProperty::AdvancedScopeKeyFilter(a)) => {
+                key_predicates!("scopeKey", a, models::AdvancedScopeKeyFilter, &mut preds)
             }
-            Some(models::StringFilterProperty::AdvancedStringFilter(a)) => {
-                let models::AdvancedStringFilter {
-                    dollar_eq,
-                    dollar_neq,
-                    dollar_exists,
-                    dollar_in,
-                    dollar_not_in,
-                    dollar_like,
-                } = a;
-                if dollar_neq.is_some()
-                    || dollar_exists.is_some()
-                    || dollar_in.is_some()
-                    || dollar_not_in.is_some()
-                    || dollar_like.is_some()
-                {
-                    return None;
-                }
-                preds.push(Predicate::new(
-                    "name",
-                    Op::Eq,
-                    vec![Value::Text(dollar_eq.clone()?)],
-                ))
-            }
+        };
+        exact &= match name {
+            None => true,
+            Some(n) => string_predicates("name", n, text_value, &mut preds),
+        };
+        if !exact || is_truncated.is_some() {
+            preds.push(residual_marker());
         }
         Some(preds)
     }
 
-    /// Key order is the only sort the layer serves: no sort, or
-    /// `variableKey` ascending (the in-memory tie-break).
-    fn key_order(body: Option<&models::VariableSearchQuery>) -> bool {
+    /// The sort as layer criteria, matching the in-memory `sort_items` over
+    /// `variable_sort_val`: `tenantId` is the same for every row, so it
+    /// never decides and is dropped; an unknown field projects the key, so
+    /// it sorts as `variableKey`; criteria after the (unique) key, or
+    /// repeating an earlier field, never decide either. A sort that ends as
+    /// `variableKey` ascending is key order (no criteria).
+    pub(crate) fn sort(body: Option<&models::VariableSearchQuery>) -> Vec<Sort> {
         let keys = query::sort_keys(
             body.and_then(|q| q.sort.as_ref()),
             |r: &models::VariableSearchQuerySortRequest| (r.field.clone(), r.order),
         );
-        match keys.as_slice() {
+        let mut out: Vec<Sort> = Vec::new();
+        for k in keys {
+            let field = match k.field.as_str() {
+                "tenantId" => continue,
+                f @ ("name" | "value" | "scopeKey" | "processInstanceKey" | "variableKey") => f,
+                _ => "variableKey",
+            };
+            if out.iter().any(|s| s.field == field) {
+                continue;
+            }
+            out.push(Sort {
+                field: field.to_owned(),
+                descending: k.descending,
+            });
+            if field == "variableKey" {
+                break;
+            }
+        }
+        if matches!(out.last(), Some(s) if s.field == "variableKey" && !s.descending) {
+            out.pop();
+        }
+        out
+    }
+
+    /// The row's values under `sort` (the cursor position).
+    fn position(row: &VariableRow, sort: &[Sort]) -> (u64, Vec<Value>) {
+        if sort.is_empty() {
+            return (row.key, vec![Value::Int(row.key as i64)]);
+        }
+        let values = sort
+            .iter()
+            .map(|s| match s.field.as_str() {
+                "name" => Value::Text(row.name.clone()),
+                "value" => Value::Text(row.value.clone()),
+                "scopeKey" => Value::Int(row.scope_key as i64),
+                "processInstanceKey" => Value::Int(row.instance_key as i64),
+                _ => Value::Int(row.key as i64),
+            })
+            .collect();
+        (row.key, values)
+    }
+
+    /// Whether the sort reads in an index's order: none, or one criterion
+    /// on an indexed column (`value` is unindexed, #4363).
+    fn index_order(sort: &[Sort]) -> bool {
+        match sort {
             [] => true,
-            [k] => match k.field.as_str() {
-                "variableKey" => !k.descending,
-                // Honoured by the in-memory pipeline (`nanobpmn_search::
-                // variable`), which `false` routes the search to.
-                "name" | "value" | "scopeKey" | "processInstanceKey" | "tenantId" => false,
-                _ => false,
-            },
+            [s] => s.field != "value",
             _ => false,
         }
     }
@@ -1512,8 +1784,9 @@ pub(crate) mod variables_layer {
     }
 
     /// [`search`] for a caller who may read only the variables of the
-    /// processes `visible` admits (#2704): the scope is decided in the
-    /// residual, so totals and pages count only visible variables.
+    /// processes `visible` admits (#2704): the scope is an indexed `$in` on
+    /// the process id (#4364), so totals and pages count only visible
+    /// variables without a residual.
     pub(crate) fn search_visible<S: ReadSource + ?Sized>(
         store: &S,
         truncate: bool,
@@ -1535,13 +1808,24 @@ pub(crate) mod variables_layer {
         let Some(mut predicates) = filter.map_or(Some(Vec::new()), predicates) else {
             return Ok(None);
         };
-        let scoped = !visible.is_all();
-        // Whether the filter itself needs the residual (a `value` or
-        // `isTruncated` form SQL cannot decide); a scope-only residual must
-        // not turn a search that answered before into a budget 400.
+        // Whether the filter itself needs the residual (a form SQL cannot
+        // decide); only such a search may answer the budget 400.
         let filter_residual = predicates.contains(&residual_marker());
-        if scoped && !filter_residual {
-            predicates.push(residual_marker());
+        match visible {
+            ReadScope::All => {}
+            ReadScope::Only(ids) if ids.len() <= PUSHDOWN_MAX_IN => {
+                predicates.push(Predicate::new(
+                    "processDefinitionId",
+                    Op::In,
+                    ids.iter().map(|id| Value::Text(id.clone())).collect(),
+                ));
+            }
+            // Past the bind limit the scope is decided by the residual.
+            ReadScope::Only(_) => {
+                if !filter_residual {
+                    predicates.push(residual_marker());
+                }
+            }
         }
         let has_residual = predicates.contains(&residual_marker());
         let matches = |r: &VariableRow| {
@@ -1553,47 +1837,33 @@ pub(crate) mod variables_layer {
             super::variable_search_tests::residual_hook();
             Ok(ReadStore::variable_on(conn, key)?.is_some_and(|r| matches(&r)))
         };
-        if !key_order(body) {
-            return Ok(None);
-        }
-        let Some((after, limit)) = query::keyset_window::<u64>(body.and_then(|q| q.page.as_ref()))
-            .map_err(LayerError::Cursor)?
-        else {
-            return Ok(None);
-        };
-        // A scope that admits nothing answers an empty page without
-        // reading a row. A supplied `after` cursor cannot be in that empty
-        // result, so it is rejected as the in-memory pipeline rejects it.
-        if matches!(visible, ReadScope::Only(ids) if ids.is_empty()) {
-            if after.is_some() {
-                return Err(LayerError::Cursor(query::InvalidCursor { field: "after" }));
-            }
-            let response = query::page_response::<u64>(0, None, None);
-            return Ok(Some((
-                models::VariableSearchQueryResult::new(response, Vec::new()),
-                QueryStats::default(),
-            )));
-        }
-        let served = match layer::serve(
+        let sort = sort(body);
+        let (window, limit) = query::page_window::<u64>(body.and_then(|q| q.page.as_ref()))
+            .map_err(LayerError::Cursor)?;
+        // Shapes the in-memory pipeline answered before they moved to the
+        // layer (#4364): past the budget they fall back to it rather than
+        // turn a search that answered into a 400.
+        let shape_fallback = !index_order(&sort)
+            || matches!(window, Window::Before(_) | Window::Offset(1..))
+            || !visible.is_all();
+        let served = match layer::serve_window(
             store,
-            layer::Request {
+            layer::WindowRequest {
                 resource: &VARIABLES,
                 predicates,
-                sort: None,
-                after,
+                sort: sort.clone(),
+                window,
                 limit,
                 fetch: &|keys| fetch(store, keys),
                 keep: &|r| matches(r),
-                position: &|r, _| (r.key, Value::Int(r.key as i64)),
+                position: &|r| position(r, &sort),
                 residual: has_residual.then_some(&residual as &layer::Residual<'_>),
                 scan_budget: Some(budget),
             },
         ) {
-            // Over the budget only because of the read scope: the in-memory
-            // path answers it, as before the scope moved to the layer.
-            Err(LayerError::Read(
-                nanobpmn_read_model::query::ReadModelError::RowBudgetExceeded { .. },
-            )) if scoped && !filter_residual => {
+            Err(LayerError::Read(ReadModelError::RowBudgetExceeded { .. }))
+                if shape_fallback && !filter_residual =>
+            {
                 return Ok(None);
             }
             other => other?,
@@ -3120,7 +3390,132 @@ mod variables_layer_tests {
             json!({ "value": "3", "name": "v3" }),
             json!({ "value": { "$in": ["2", "3"] }, "processInstanceKey": "101" }),
             json!({ "value": "2", "tenantId": "<default>" }),
+            // Every operator on the key and name fields (#4364).
+            json!({ "variableKey": "05" }),
+            json!({ "variableKey": { "$in": [key, "05", "999"] } }),
+            json!({ "variableKey": { "$in": [] } }),
+            json!({ "variableKey": { "$neq": key } }),
+            json!({ "variableKey": { "$neq": "05" } }),
+            json!({ "variableKey": { "$notIn": [key, "x"] } }),
+            json!({ "variableKey": { "$notIn": [] } }),
+            json!({ "variableKey": { "$exists": false } }),
+            json!({ "variableKey": { "$exists": true, "$eq": "05" } }),
+            json!({ "processInstanceKey": { "$in": ["101", "102"] } }),
+            json!({ "processInstanceKey": { "$eq": "101", "$exists": true } }),
+            json!({ "processInstanceKey": { "$neq": "101" } }),
+            json!({ "processInstanceKey": { "$notIn": ["100", "101"] } }),
+            json!({ "scopeKey": { "$notIn": ["1001"] } }),
+            json!({ "scopeKey": { "$in": ["1001", "1004", "01003"] } }),
+            json!({ "scopeKey": { "$neq": "1002", "$in": ["1002", "1003"] } }),
+            json!({ "name": { "$like": "v*" } }),
+            json!({ "name": { "$like": "?2" }, "scopeKey": "1003" }),
+            json!({ "name": { "$in": ["x", "v1"] } }),
+            json!({ "name": { "$in": [] } }),
+            json!({ "name": { "$eq": "x", "$neq": "y" } }),
+            json!({ "name": { "$neq": "x" } }),
+            json!({ "name": { "$notIn": ["x", "v0", "v4"] } }),
+            json!({ "name": { "$exists": false } }),
+            json!({ "name": { "$exists": true, "$notIn": ["big"] } }),
         ]
+    }
+
+    /// Every sort the API accepts: each field, both directions, several
+    /// criteria (#4364).
+    fn wide_sorts() -> Vec<Value> {
+        let mut out = sorts();
+        for field in [
+            "name",
+            "value",
+            "scopeKey",
+            "processInstanceKey",
+            "tenantId",
+            "variableKey",
+        ] {
+            out.push(json!([{ "field": field, "order": "DESC" }]));
+            out.push(json!([{ "field": field }]));
+        }
+        out.extend([
+            json!([{ "field": "name" }, { "field": "value", "order": "DESC" }]),
+            json!([{ "field": "processInstanceKey", "order": "DESC" }, { "field": "name" }]),
+            json!([{ "field": "scopeKey" }, { "field": "variableKey", "order": "DESC" }]),
+            json!([{ "field": "tenantId" }, { "field": "value" }, { "field": "name" }]),
+            json!([{ "field": "variableKey" }, { "field": "name" }]),
+            json!([{ "field": "name" }, { "field": "name", "order": "DESC" }]),
+        ]);
+        out
+    }
+
+    /// Every sort, with forward, backward (`before`) and offset (`from`)
+    /// paging: identical pages, order, cursors and totals to the in-memory
+    /// pipeline (#4364).
+    #[test]
+    fn sorts_and_page_windows_match_the_in_memory_pipeline() {
+        let s = store();
+        let key = a_key(&s);
+        let filters = [
+            Value::Null,
+            json!({ "name": { "$in": ["x", "v1", "big"] } }),
+            json!({ "scopeKey": { "$neq": "1002" }, "value": { "$like": "*1*" } }),
+            json!({ "variableKey": { "$notIn": [key] }, "processInstanceKey": "101" }),
+            json!({ "isTruncated": false, "name": { "$like": "v?" } }),
+        ];
+        for filter in &filters {
+            for sort in wide_sorts() {
+                for limit in [3u64, 100] {
+                    let mut starts: Vec<String> = Vec::new();
+                    let mut after: Option<String> = None;
+                    for _ in 0..40 {
+                        let mut page = json!({ "limit": limit });
+                        if let Some(a) = &after {
+                            page["after"] = json!(a);
+                        }
+                        let (l, r) = both(&s, true, &body(filter, &sort, page))
+                            .unwrap_or_else(|| panic!("layer deferred {filter} {sort}"));
+                        assert_eq!(l, r, "{filter} {sort} limit {limit} after {after:?}");
+                        if let Some(c) = l["page"]["startCursor"].as_str() {
+                            starts.push(c.to_owned());
+                        }
+                        match l["page"]["endCursor"].as_str() {
+                            Some(c) => after = Some(c.to_owned()),
+                            None => break,
+                        }
+                    }
+                    for before in &starts {
+                        let page = json!({ "limit": limit, "before": before });
+                        let (l, r) = both(&s, true, &body(filter, &sort, page))
+                            .unwrap_or_else(|| panic!("layer deferred {filter} {sort}"));
+                        assert_eq!(l, r, "{filter} {sort} limit {limit} before {before}");
+                    }
+                    for from in [0u64, 1, 2, 7, 29, 1000] {
+                        let page = json!({ "limit": limit, "from": from });
+                        let (l, r) = both(&s, true, &body(filter, &sort, page))
+                            .unwrap_or_else(|| panic!("layer deferred {filter} {sort}"));
+                        assert_eq!(l, r, "{filter} {sort} limit {limit} from {from}");
+                    }
+                }
+            }
+        }
+        // A backward page without a cursor is the first page; a `before`
+        // cursor outside the result is rejected like the in-memory pipeline.
+        let q = body(
+            &Value::Null,
+            &Value::Null,
+            json!({ "limit": 2, "before": null }),
+        );
+        let (l, r) = both(&s, true, &q).unwrap();
+        assert_eq!(l, r);
+        for (filter, key) in [
+            (json!({}), 999u64),
+            (json!({ "scopeKey": "1001" }), key.parse().unwrap()),
+        ] {
+            let before = nanobpmn_search::query::encode_cursor(key);
+            let q = body(
+                &filter,
+                &Value::Null,
+                json!({ "limit": 2, "before": before }),
+            );
+            assert_eq!(both(&s, true, &q), Some((Value::Null, Value::Null)));
+        }
     }
 
     fn sorts() -> Vec<Value> {
@@ -3330,22 +3725,64 @@ mod variables_layer_tests {
         );
     }
 
-    /// A search whose residual comes only from the read scope falls back
-    /// to the in-memory pipeline past the budget instead of failing.
+    /// A read scope is an indexed predicate (#4364), not a residual: a
+    /// scoped search is served on the layer within any budget, never the
+    /// in-memory fallback.
     #[test]
-    fn a_scope_only_residual_past_its_budget_falls_back() {
+    fn a_read_scope_is_served_without_a_residual() {
         use nanobpmn_engine_core::identity::read_scope::ReadScope;
         let s = store();
-        let visible = ReadScope::Only(["zzz".to_string()].into());
-        let q = body(&json!({}), &Value::Null, json!({ "limit": 2 }));
-        assert!(
-            variables_layer::search_with_budget(&s, true, Some(&q), &visible, 5)
-                .unwrap()
-                .is_none()
-        );
+        for visible in [
+            ReadScope::Only(["zzz".to_string()].into()),
+            ReadScope::Only(process_ids(&s)),
+        ] {
+            for page in [json!({ "limit": 2 }), json!({ "limit": 2, "from": 3 })] {
+                let q = body(&json!({}), &Value::Null, page);
+                let (l, _) = variables_layer::search_with_budget(&s, true, Some(&q), &visible, 1)
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("scoped search fell back {visible:?}"));
+                let r = nanobpmn_search::variable::search_variables_visible(
+                    &s,
+                    true,
+                    Some(&q),
+                    &visible,
+                )
+                .unwrap();
+                assert_eq!(
+                    serde_json::to_value(l).unwrap(),
+                    serde_json::to_value(r).unwrap()
+                );
+            }
+        }
+    }
+
+    /// A scope past the bind limit is decided by the residual and still
+    /// answers like the in-memory pipeline.
+    #[test]
+    fn an_oversized_scope_matches_the_in_memory_pipeline() {
+        use nanobpmn_engine_core::identity::read_scope::ReadScope;
+        let s = store();
+        let mut ids = process_ids(&s);
+        ids.extend((0..=nanobpmn_read_model::PUSHDOWN_MAX_IN).map(|i| format!("p{i}")));
+        let visible = ReadScope::Only(ids);
+        let q = body(&json!({ "name": "x" }), &Value::Null, json!({ "limit": 4 }));
+        let (l, _) = variables_layer::search_visible(&s, true, Some(&q), &visible)
+            .unwrap()
+            .unwrap();
         let r = nanobpmn_search::variable::search_variables_visible(&s, true, Some(&q), &visible)
             .unwrap();
-        assert!(r.items.is_empty());
+        assert_eq!(
+            serde_json::to_value(l).unwrap(),
+            serde_json::to_value(r).unwrap()
+        );
+    }
+
+    /// The stored rows' process ids.
+    fn process_ids(s: &ReadStore) -> std::collections::BTreeSet<String> {
+        s.variables_matching(&nanobpmn_read_model::VariablePushdown::default())
+            .into_iter()
+            .map(|v| v.process_definition_id)
+            .collect()
     }
 
     /// A scoped search whose filter itself needs the residual keeps the
@@ -3354,7 +3791,7 @@ mod variables_layer_tests {
     fn a_scoped_value_search_past_its_budget_fails() {
         use nanobpmn_engine_core::identity::read_scope::ReadScope;
         let s = store();
-        let visible = ReadScope::Only(["zzz".to_string()].into());
+        let visible = ReadScope::Only(process_ids(&s));
         let q = body(
             &json!({ "value": { "$like": "nothing*" } }),
             &Value::Null,
@@ -3438,45 +3875,16 @@ mod variables_layer_tests {
         }
     }
 
-    /// What the layer cannot express exactly defers to the in-memory pipeline.
+    /// Only a tenant the store never holds defers to the in-memory
+    /// pipeline (which answers it with no rows).
     #[test]
     fn inexpressible_requests_defer() {
         let s = store();
-        let page = || json!({ "limit": 2 });
-        for (filter, sort) in [
-            (json!({ "variableKey": "05" }), Value::Null),
-            (json!({ "variableKey": { "$in": ["5"] } }), Value::Null),
-            (json!({ "variableKey": { "$neq": "5" } }), Value::Null),
-            (
-                json!({ "processInstanceKey": { "$in": ["101"] } }),
-                Value::Null,
-            ),
-            (
-                json!({ "processInstanceKey": { "$eq": "101", "$exists": true } }),
-                Value::Null,
-            ),
-            (json!({ "scopeKey": { "$notIn": ["1001"] } }), Value::Null),
-            (json!({ "name": { "$like": "v*" } }), Value::Null),
-            (json!({ "name": { "$in": ["x", "v1"] } }), Value::Null),
-            (json!({ "name": { "$eq": "x", "$neq": "y" } }), Value::Null),
-            (json!({ "tenantId": "other" }), Value::Null),
-            (Value::Null, json!([{ "field": "name" }])),
-            (
-                Value::Null,
-                json!([{ "field": "variableKey", "order": "DESC" }]),
-            ),
-            (
-                Value::Null,
-                json!([{ "field": "variableKey" }, { "field": "name" }]),
-            ),
-        ] {
-            let q = body(&filter, &sort, page());
-            assert!(
-                matches!(variables_layer::search(&s, true, Some(&q)), Ok(None)),
-                "{filter} {sort}"
-            );
-        }
-        let q = body(&Value::Null, &Value::Null, json!({ "from": 2, "limit": 2 }));
+        let q = body(
+            &json!({ "tenantId": "other" }),
+            &Value::Null,
+            json!({ "limit": 2 }),
+        );
         assert!(matches!(
             variables_layer::search(&s, true, Some(&q)),
             Ok(None)
