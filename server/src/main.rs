@@ -27184,6 +27184,15 @@ impl ServerImpl {
             if !self.observer_promotion_live(&prev.report) {
                 *done = None;
             } else if prev.generation == generation {
+                // #3732 review: a repeat retries any projection a transient
+                // failure left pending (a no-op for projected partitions).
+                let parts: Vec<u64> = prev
+                    .report
+                    .iter()
+                    .filter(|r| r.promoted)
+                    .map(|r| r.partition)
+                    .collect();
+                self.project_promoted_partitions(&parts).await;
                 return Ok(prev.report.clone());
             } else {
                 return Err(ObserverPromotionError::AlreadyPromoted {
