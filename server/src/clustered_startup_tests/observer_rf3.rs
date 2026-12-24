@@ -3441,14 +3441,6 @@ async fn a_failed_reservation_keeps_the_adoption() {
     shutdown_cluster(&nodes, handles).await;
 }
 
-/// #4280 review: when the hand-off's last inbound RPC already established
-/// the voting role, no further sender-guard call is guaranteed. A core
-/// shutdown right after the reclaim hand-off must neither rebuild the voter
-/// as an empty adopted receiver (the pin is reconciled first; red before
-/// that fix) nor as an empty receiver or empty durable member of any kind:
-/// the transferred lineage lives on the volatile receiver log, so there is
-/// no log to resume and recovery leaves the partition down (the voter's
-/// core is never replaced). The record is retired and the pin released.
 /// #4280 review: a hand-off completion whose adoption retirement fails (an
 /// unreadable record) never lets the transferred voter accept a write:
 /// proposals are held from the reservation on, the completion reports
@@ -3501,6 +3493,14 @@ async fn a_failed_retirement_after_the_transfer_never_serves() {
     shutdown_cluster(&nodes, handles).await;
 }
 
+/// #4280 review: when the hand-off's last inbound RPC already established
+/// the voting role, no further sender-guard call is guaranteed. A core
+/// shutdown right after the reclaim hand-off must neither rebuild the voter
+/// as an empty adopted receiver (the pin is reconciled first; red before
+/// that fix) nor as an empty receiver or empty durable member of any kind:
+/// the transferred lineage lives on the volatile receiver log, so there is
+/// no log to resume and recovery leaves the partition down (the voter's
+/// core is never replaced). The record is retired and the pin released.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_transfer_then_core_shutdown_never_drops_the_voter() {
     let (nodes, _peers, handles) = boot_observer_cluster(ReplicationMode::LeaderDurable).await;
