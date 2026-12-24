@@ -280,6 +280,14 @@ const MATCHING_CHUNK: usize = 1024;
 const MATCHING_SCAN_FACTOR: usize = 4;
 /// Ids per batched latest-version probe (#4310), under SQLite's bind cap.
 const LATEST_PROBE_CHUNK: usize = 500;
+
+/// What [`ReadModel::latest_matching`] probes: the definition resource, its
+/// id column, and the search's SQL predicates (re-applied to newer rows).
+struct LatestProbe<'a> {
+    resource: &'a nanobpmn_read_model::query::ResourceDecl,
+    id_field: &'a str,
+    predicates: &'a [nanobpmn_read_model::query::Predicate],
+}
 const DEFERRED_RECONCILE_ATTEMPTS: u32 = 6;
 /// The first retry delay; each further retry doubles it (~3 s total).
 const DEFERRED_RECONCILE_BASE_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
@@ -1988,8 +1996,12 @@ impl ReadModel {
         )?;
         let rows = self.latest_matching(
             rows,
-            &nanobpmn_read_model::query::resources::decisions::DECISION_DEFINITIONS,
-            "decisionDefinitionId",
+            LatestProbe {
+                resource: &nanobpmn_read_model::query::resources::decisions::DECISION_DEFINITIONS,
+                id_field: "decisionDefinitionId",
+                predicates,
+            },
+            keep,
             |r| (r.decision_id.clone(), r.version),
             nanobpmn_read_model::fetch_decision_definitions,
         )?;
@@ -2016,8 +2028,12 @@ impl ReadModel {
         )?;
         let rows = self.latest_matching(
             rows,
-            &nanobpmn_read_model::query::resources::decisions::DECISION_REQUIREMENTS,
-            "decisionRequirementsId",
+            LatestProbe {
+                resource: &nanobpmn_read_model::query::resources::decisions::DECISION_REQUIREMENTS,
+                id_field: "decisionRequirementsId",
+                predicates,
+            },
+            keep,
             |r| (r.drg_id.clone(), r.version),
             nanobpmn_read_model::fetch_decision_requirements,
         )?;
@@ -2029,21 +2045,29 @@ impl ReadModel {
     /// matched definition rows (#4310): one row per id (the first of the
     /// highest version seen), and none for an id some definition shard holds
     /// at a newer version — that newer row did not match the filter, and the
-    /// loader would have filtered it, not the stale one. The versions are
-    /// probed in batches of [`LATEST_PROBE_CHUNK`] ids per shard (one `IN`
-    /// query each), and only with several definition shards (a single store
-    /// holds one version per id).
+    /// loader would have filtered it, not the stale one. A shard that moved
+    /// to a newer version after collection contributes its newer row when
+    /// that row still matches `predicates` and `keep` (#4357 review), so a
+    /// concurrent redeploy never drops an id. The versions are probed in
+    /// batches of [`LATEST_PROBE_CHUNK`] ids per shard (two `IN` queries on
+    /// one snapshot), and only with several definition shards (a single
+    /// store holds one version per id).
     fn latest_matching<T>(
         &self,
         rows: Vec<T>,
-        resource: &nanobpmn_read_model::query::ResourceDecl,
-        id_field: &str,
+        probe: LatestProbe<'_>,
+        keep: &dyn Fn(&T) -> bool,
         id_version: impl Fn(&T) -> (String, i32),
         fetch: impl Fn(&rusqlite::Connection, &[i64]) -> rusqlite::Result<Vec<T>>,
     ) -> Result<Vec<T>, nanobpmn_read_model::query::ReadModelError> {
         use nanobpmn_read_model::query::{
             Op, PageDirection, Predicate, QuerySpec, ReadOptions, RowBudget, Value, select_page,
         };
+        let LatestProbe {
+            resource,
+            id_field,
+            predicates,
+        } = probe;
         let shards = self.definition_shards();
         if shards.len() <= 1 {
             return Ok(rows);
@@ -2066,9 +2090,18 @@ impl ReadModel {
                 }
             }
         }
-        // The highest version any definition shard holds per matched id.
-        let ids: Vec<String> = slot.into_keys().collect();
+        // The highest version any definition shard holds per matched id, and
+        // the rows at each probed version that still match. Both probes run
+        // on one read snapshot per shard, so a shard that advanced to a newer
+        // version since collection contributes that newer row (if it
+        // matches) instead of only discarding the collected stale one.
+        let ids: Vec<String> = slot.keys().cloned().collect();
         let mut newest: BTreeMap<String, i32> = BTreeMap::new();
+        for row in &out {
+            let (id, version) = id_version(row);
+            newest.insert(id, version);
+        }
+        let mut replacements: Vec<T> = Vec::new();
         for batch in ids.chunks(LATEST_PROBE_CHUNK) {
             // A shard holds one version per id, so a batch selects at most
             // `batch.len()` rows; the budget is a guard.
@@ -2076,44 +2109,69 @@ impl ReadModel {
                 budget: RowBudget(batch.len().saturating_add(1).saturating_mul(2)),
                 explain: false,
             };
-            let spec = QuerySpec {
-                predicates: vec![Predicate::new(
-                    id_field,
-                    Op::In,
-                    batch.iter().cloned().map(Value::Text).collect(),
-                )],
+            let id_pred = Predicate::new(
+                id_field,
+                Op::In,
+                batch.iter().cloned().map(Value::Text).collect(),
+            );
+            let spec_of = |preds: Vec<Predicate>| QuerySpec {
+                predicates: preds,
                 sort: Vec::new(),
                 cursor: None,
                 direction: PageDirection::After,
                 limit: batch.len(),
             };
+            let version_spec = spec_of(vec![id_pred.clone()]);
+            let mut matching_preds = predicates.to_vec();
+            matching_preds.push(id_pred);
+            let matching_spec = spec_of(matching_preds);
             for shard in &shards {
-                let (page, _) = shard.with_read_conn(|conn| {
-                    select_page(
+                let (versions, matching) = shard.with_read_conn(|conn| {
+                    let (versions, _) = select_page(
                         conn,
                         resource,
-                        &spec,
+                        &version_spec,
                         opts,
                         |_, _, _| Ok(true),
                         |c, keys| fetch(c, keys).map_err(Into::into),
-                    )
+                    )?;
+                    let (matching, _) = select_page(
+                        conn,
+                        resource,
+                        &matching_spec,
+                        opts,
+                        |_, _, _| Ok(true),
+                        |c, keys| fetch(c, keys).map_err(Into::into),
+                    )?;
+                    Ok((versions.items, matching.items))
                 })?;
-                for row in &page.items {
+                for row in &versions {
                     let (id, version) = id_version(row);
                     let v = newest.entry(id).or_insert(version);
                     if version > *v {
                         *v = version;
                     }
                 }
+                replacements.extend(matching.into_iter().filter(|r| keep(r)));
             }
         }
-        Ok(out
-            .into_iter()
-            .filter(|row| {
-                let (id, version) = id_version(row);
-                newest.get(&id).is_none_or(|v| *v <= version)
-            })
-            .collect())
+        // One row per id, at the newest version, if a row at that version
+        // matches; an id whose newest version does not match is dropped.
+        let mut chosen: Vec<Option<T>> = Vec::new();
+        chosen.resize_with(out.len(), || None);
+        for row in out.into_iter().chain(replacements) {
+            let (id, version) = id_version(&row);
+            let (Some(&i), Some(&v)) = (slot.get(&id), newest.get(&id)) else {
+                continue;
+            };
+            if version == v
+                && let Some(c) = chosen.get_mut(i)
+                && c.is_none()
+            {
+                *c = Some(row);
+            }
+        }
+        Ok(chosen.into_iter().flatten().collect())
     }
 
     /// Archive-aware [`Self::decision_evaluation_keys_by_requirements`]
@@ -4065,6 +4123,76 @@ mod tests {
         drop(store);
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    /// #4357 review: both definition shards supply `d` v1, then one moves to
+    /// v2 before reconciliation probes. The id must not vanish: the newer
+    /// row is collected when it matches, for definitions and requirements.
+    #[test]
+    fn matching_reconciliation_keeps_an_id_redeployed_after_collection() {
+        use std::cell::Cell;
+
+        use nanobpmn_engine_core::dmn::DecisionRequirementsGraph;
+        let dmn = |key: u64, version: i32| {
+            vec![
+                Event::DecisionRequirementsDeployed {
+                    deployment_key: key,
+                    decision_requirements_key: key,
+                    version,
+                    drg: DecisionRequirementsGraph {
+                        id: "drg".to_string(),
+                        name: "drg".to_string(),
+                        namespace: String::new(),
+                        decisions: Vec::new(),
+                        xml: String::new(),
+                    },
+                },
+                Event::DecisionDeployed {
+                    deployment_key: key,
+                    decision_requirements_key: key,
+                    decision_key: key + 1,
+                    decision_id: "d".to_string(),
+                    decision_name: "d".to_string(),
+                    version,
+                },
+            ]
+        };
+        for requirements in [false, true] {
+            let a = shard();
+            let b = shard();
+            for s in [&a, &b] {
+                s.export(&dmn(10, 1).iter().collect::<Vec<_>>()).unwrap();
+            }
+            let model = ReadModel::from_shards(vec![(0, Arc::clone(&a)), (1, b)]);
+            let calls = Cell::new(0usize);
+            // The second `keep` call is the last shard's collected v1 row:
+            // advance the first (already collected) shard to v2 then.
+            let advance = || {
+                calls.set(calls.get() + 1);
+                if calls.get() == 2 {
+                    a.export(&dmn(20, 2).iter().collect::<Vec<_>>()).unwrap();
+                }
+            };
+            let versions: Vec<i32> = if requirements {
+                let (rows, _) = model
+                    .decision_requirements_matching(&[], 100, &|_| {
+                        advance();
+                        true
+                    })
+                    .unwrap();
+                rows.iter().map(|r| r.version).collect()
+            } else {
+                let (rows, _) = model
+                    .decision_definitions_matching(&[], 100, &|_| {
+                        advance();
+                        true
+                    })
+                    .unwrap();
+                rows.iter().map(|r| r.version).collect()
+            };
+            assert!(calls.get() >= 2);
+            assert_eq!(versions, vec![2], "requirements={requirements}");
         }
     }
 
