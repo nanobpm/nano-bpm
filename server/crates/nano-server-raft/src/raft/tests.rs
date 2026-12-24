@@ -10555,6 +10555,207 @@ async fn a_mixed_version_group_never_activates_adhoc_container_outputs() {
     }
 }
 
+/// Boots a 3-voter p0 group over `transport` with an exporter per replica,
+/// and waits for node 0 to lead.
+async fn latch_group(
+    cluster: &crate::raft_net::LocalCluster,
+    transport: Arc<dyn RaftTransport>,
+) -> (
+    Vec<RaftPartition>,
+    Vec<std::sync::mpsc::Receiver<nano_server_storage::journal::ExportBatch>>,
+) {
+    let mut parts = Vec::new();
+    let mut exports = Vec::new();
+    for id in 0u64..3 {
+        let mut journal = Journal::in_memory_partition(0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        journal.set_exporter(tx, Arc::new(std::sync::atomic::AtomicU64::new(0)));
+        exports.push(rx);
+        let p = RaftPartition::bootstrap_member(
+            id,
+            0,
+            DeepthiHandle::spawn(journal, 0, None),
+            transport.clone(),
+            None,
+            false,
+        )
+        .await
+        .expect("boot member");
+        cluster.register(0, id, p.raft.clone());
+        parts.push(p);
+    }
+    let mut members = BTreeMap::new();
+    for id in 0u64..3 {
+        members.insert(id, BasicNode::new(format!("local-{id}")));
+    }
+    parts[0].initialize(members).await.expect("form group");
+    assert!(
+        wait_until(3_000, || parts[0].raft.metrics().borrow().current_leader
+            == Some(0))
+        .await
+    );
+    (parts, exports)
+}
+
+/// How many `CallerAttributed` records `rx` exported up to and including
+/// the next `ProcessDeployed`.
+fn attributed_until_deploy(
+    rx: &std::sync::mpsc::Receiver<nano_server_storage::journal::ExportBatch>,
+) -> usize {
+    let mut exported = Vec::new();
+    while let Ok(batch) = rx.recv_timeout(std::time::Duration::from_secs(3)) {
+        exported.extend(batch.events.iter().cloned());
+        if exported
+            .iter()
+            .any(|e| matches!(e, Event::ProcessDeployed { .. }))
+        {
+            break;
+        }
+    }
+    assert!(
+        exported
+            .iter()
+            .any(|e| matches!(e, Event::ProcessDeployed { .. })),
+        "the replica exports the deploy: {exported:?}"
+    );
+    exported
+        .iter()
+        .filter(|e| matches!(e, Event::CallerAttributed { .. }))
+        .count()
+}
+
+/// #4237 (operator ruling on https://github.com/nanobpm/nano-bpm/pull/4256):
+/// every one of the 11 audited capability gates is activated through the
+/// generic one-way latch. Table-driven over `LATCHABLE_FEATURES`: an idle
+/// entry activates each on every replica; then the leader dies, so the NEW
+/// leader sees a voter unreachable and each LIVE gate is closed, yet every
+/// gate stays open (the latch, read from applied state the new leader holds
+/// without ever having seen the down peer). End to end for a stripping
+/// gate: a caller-scoped deploy after the leader change still journals its
+/// `CallerAttributed` record on every live replica instead of being
+/// stripped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_latchable_gate_survives_a_voter_down_and_a_leader_change() {
+    use crate::raft_net::LocalCluster;
+    let cluster = LocalCluster::default();
+    let down = Arc::new(std::sync::Mutex::new(None));
+    let transport: Arc<dyn RaftTransport> = Arc::new(VoterDown {
+        inner: cluster.clone(),
+        down: down.clone(),
+    });
+    let (parts, exports) = latch_group(&cluster, transport).await;
+    assert!(
+        parts[0].capability_activation_pending().await,
+        "every gate is open and nothing is latched yet"
+    );
+    // The idle activation entry the server tick proposes.
+    parts[0]
+        .propose(Command::TriggerTimers { now: 1_000 }, 1_000)
+        .await
+        .expect("activation entry");
+    wait_all_applied(&parts).await;
+    for (id, p) in parts.iter().enumerate() {
+        for feature in LATCHABLE_FEATURES {
+            assert!(
+                p.sm_engine()
+                    .with(move |j| j.capability_activated(feature))
+                    .await,
+                "node {id}: {feature} activated on every replica"
+            );
+        }
+    }
+    assert!(
+        !parts[0].capability_activation_pending().await,
+        "nothing left to activate: the idle tick stops proposing"
+    );
+    // The leader goes away: a voter is unavailable and leadership changes.
+    *down.lock().unwrap_or_else(|e| e.into_inner()) = Some(0);
+    parts[0].raft.shutdown().await.ok();
+    let new_leader =
+        |p: &RaftPartition| matches!(p.raft.metrics().borrow().current_leader, Some(1) | Some(2));
+    assert!(wait_until(10_000, || new_leader(&parts[1]) && new_leader(&parts[2])).await);
+    let leader_id = parts[1]
+        .raft
+        .metrics()
+        .borrow()
+        .current_leader
+        .expect("leader");
+    let leader = &parts[leader_id as usize];
+    assert!(
+        wait_until(5_000, || leader.raft.metrics().borrow().state
+            == openraft::ServerState::Leader)
+        .await
+    );
+    for feature in LATCHABLE_FEATURES {
+        assert!(
+            !leader.live_latchable_gate_open(feature).await,
+            "precondition: with a voter down {feature}'s live gate is closed"
+        );
+        assert!(
+            leader.latchable_gate_open(feature).await,
+            "{feature} stays on after a voter down and a leader change"
+        );
+    }
+    crate::caller::scope(
+        Some(nanobpmn_engine_core::CallerClaims::user("oidc:corp:alice")),
+        leader.propose(deploy_command(), 2_000),
+    )
+    .await
+    .expect("deploy");
+    let idx = last_log_index(leader);
+    for p in &parts[1..] {
+        assert!(applied_at_least(p, idx).await, "every live replica applies");
+    }
+    for rx in &exports[1..] {
+        assert_eq!(
+            attributed_until_deploy(rx),
+            1,
+            "the caller is not stripped with a voter down"
+        );
+    }
+    for p in &parts[1..] {
+        p.raft.shutdown().await.ok();
+    }
+}
+
+/// #4237: in a mixed-version group (one member without
+/// `capability-activation-latch-v1`, every per-feature capability
+/// advertised) nothing is latched, so an older member never receives an
+/// activating entry; the per-entry gates keep today's behaviour.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mixed_version_group_never_latches_a_capability() {
+    use crate::raft_net::LocalCluster;
+    let cluster = LocalCluster::default();
+    let transport: Arc<dyn RaftTransport> = Arc::new(LacksFeature {
+        inner: cluster.clone(),
+        legacy: 2,
+        feature: FEATURE_CAPABILITY_ACTIVATION_LATCH,
+    });
+    let (parts, _exports) = latch_group(&cluster, transport).await;
+    assert!(!parts[0].capability_activation_pending().await);
+    parts[0]
+        .propose(Command::TriggerTimers { now: 1_000 }, 1_000)
+        .await
+        .expect("idle entry");
+    wait_all_applied(&parts).await;
+    for p in &parts {
+        let activated = p
+            .sm_engine()
+            .with(|j| j.engine().activated_capabilities().len())
+            .await;
+        assert_eq!(activated, 0, "unlatched on every replica");
+    }
+    for feature in LATCHABLE_FEATURES {
+        assert!(
+            parts[0].latchable_gate_open(feature).await,
+            "{feature}: the live per-entry gate still decides"
+        );
+    }
+    for p in parts {
+        p.raft.shutdown().await.ok();
+    }
+}
+
 /// #2700 mixed-version fence: an older replica ignores the replicated
 /// `caller` and journals no `CallerAttributed` record, so its entry
 /// digest chain would diverge from an upgraded replica's. While any group
@@ -11373,7 +11574,11 @@ fn fanout_cluster_version_is_single_sourced() {
     );
     assert_eq!(
         SUPPORTED_CLUSTER_VERSION,
-        CLUSTER_VERSION_ADHOC_CONTAINER_OUTPUTS
+        CLUSTER_VERSION_CAPABILITY_ACTIVATION
+    );
+    assert_eq!(
+        CLUSTER_VERSION_CAPABILITY_ACTIVATION,
+        CLUSTER_VERSION_ADHOC_CONTAINER_OUTPUTS + 1
     );
     assert_eq!(
         CLUSTER_VERSION_ADHOC_CONTAINER_OUTPUTS,
@@ -12124,6 +12329,92 @@ fn adhoc_container_outputs_entry_is_rejected_by_previous_release_decoder() {
     );
     policy.enable_adhoc_container_outputs();
     assert!(!policy.adhoc_container_outputs);
+}
+
+/// #4237 previous-release decoder regression: a release supporting at most
+/// `CLUSTER_VERSION_ADHOC_CONTAINER_OUTPUTS` ignores the unknown
+/// `activate_capabilities` list (and would never latch the capability), so
+/// an activating entry carries `CLUSTER_VERSION_CAPABILITY_ACTIVATION`
+/// whatever other latch is set. An entry activating nothing keeps its
+/// previous stamp and shape, the charge covers the list's bytes, a stripped
+/// or older stamp is refused, an unknown name fails closed, and a
+/// policy-bearing entry never carries the list.
+#[test]
+fn capability_activation_entry_is_rejected_by_previous_release_decoder() {
+    use nanobpmn_engine_core::identity::{IdentityCommand, authz::AuthorizationPolicy};
+    const PREVIOUS_SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_ADHOC_CONTAINER_OUTPUTS;
+    let cluster_version = |json: &str| -> u32 {
+        serde_json::from_str::<serde_json::Value>(json).unwrap()["cluster_version"]
+            .as_u64()
+            .unwrap_or(0) as u32
+    };
+    for mask in 0u8..16 {
+        let mut entry = ReplicatedCommand::new(Command::TriggerTimers { now: 1 }, 1);
+        if mask & 1 != 0 {
+            entry.enable_adhoc_container_outputs();
+        }
+        if mask & 2 != 0 {
+            entry.enable_fanout_byte_bounds();
+            entry.enable_signal_output_staging();
+        }
+        if mask & 4 != 0 {
+            entry.enable_usage_assigned_at();
+        }
+        let features: &[&'static str] = if mask & 8 != 0 {
+            &LATCHABLE_FEATURES
+        } else {
+            &LATCHABLE_FEATURES[..1]
+        };
+        let unmarked = serde_json::to_string(&entry).unwrap();
+        assert!(!unmarked.contains("activate_capabilities"), "{unmarked}");
+        assert!(cluster_version(&unmarked) <= PREVIOUS_SUPPORTED_CLUSTER_VERSION);
+        let unmarked_bytes = entry.approx_bytes();
+        assert!(entry.activate_capabilities(features));
+        let marked = serde_json::to_string(&entry).unwrap();
+        assert!(marked.contains("activate_capabilities"), "{marked}");
+        assert_eq!(
+            cluster_version(&marked),
+            CLUSTER_VERSION_CAPABILITY_ACTIVATION,
+            "{marked}"
+        );
+        assert!(
+            entry.approx_bytes() - unmarked_bytes >= (marked.len() - unmarked.len()) as u64,
+            "{marked}"
+        );
+        let back: ReplicatedCommand = serde_json::from_str(&marked).unwrap();
+        assert_eq!(back.activate_capabilities.len(), features.len());
+        assert_eq!(
+            back.cluster_version_latches(),
+            entry.cluster_version_latches()
+        );
+        let current = format!(r#","cluster_version":{CLUSTER_VERSION_CAPABILITY_ACTIVATION}"#);
+        for forged in [
+            marked.replace(&current, ""),
+            marked.replace(
+                &current,
+                &format!(r#","cluster_version":{PREVIOUS_SUPPORTED_CLUSTER_VERSION}"#),
+            ),
+            marked.replace(LATCHABLE_FEATURES[0], "made-up-capability-v9"),
+        ] {
+            assert!(
+                serde_json::from_str::<ReplicatedCommand>(&forged).is_err(),
+                "{forged}"
+            );
+        }
+    }
+    let mut policy = ReplicatedCommand::new(
+        Command::Identity {
+            command: IdentityCommand::SetEnforcementPolicy(AuthorizationPolicy {
+                authorizations_enabled: true,
+                multi_tenancy_checks_enabled: true,
+            }),
+            local_users_enabled: false,
+            stamp_revisions: false,
+        },
+        1,
+    );
+    assert!(!policy.activate_capabilities(&LATCHABLE_FEATURES));
+    assert!(policy.activate_capabilities.is_empty());
 }
 
 /// #3733 previous-release decoder regression: a release supporting at most

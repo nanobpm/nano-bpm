@@ -198,10 +198,10 @@ impl ServerImpl {
             };
             let sort_field = spec
                 .sort
-                .as_ref()
+                .first()
                 .map_or("elementInstanceKey", |s| s.field.as_str());
             spec.cursor = Some(rq::Cursor {
-                sort_value: ei_q::field_value(&row, sort_field),
+                sort_values: vec![ei_q::field_value(&row, sort_field)],
                 key: key as i64,
             });
             spec.direction = direction;
@@ -266,7 +266,7 @@ impl ServerImpl {
                 .cloned()
                 .collect(),
             cursor: None,
-            sort: None,
+            sort: Vec::new(),
             direction: rq::PageDirection::After,
             limit: COUNT_SCAN_CAP + 1,
         };
@@ -305,29 +305,27 @@ impl ServerImpl {
         &self,
         key: u64,
     ) -> Result<Vec<models::ProcessElementStatisticsResult>, rq::ReadModelError> {
-        let mut by_element: std::collections::BTreeMap<String, [i64; 4]> =
-            std::collections::BTreeMap::new();
+        let mut counts = Vec::new();
         for (_, shard) in self.store.shards() {
-            for c in shard.with_read_conn(|conn| ei_q::instance_statistics(conn, key as i64))? {
-                let e = by_element.entry(c.element_id).or_default();
-                e[0] += c.active;
-                e[1] += c.canceled;
-                e[2] += c.incidents;
-                e[3] += c.completed;
-            }
+            counts
+                .extend(shard.with_read_conn(|conn| ei_q::instance_statistics(conn, key as i64))?);
         }
-        Ok(by_element
-            .into_iter()
-            .map(|(element_id, [active, canceled, incidents, completed])| {
-                models::ProcessElementStatisticsResult {
-                    element_id,
-                    active,
-                    canceled,
-                    incidents,
-                    completed,
-                }
-            })
-            .collect())
+        Ok(sum_element_counts(counts))
+    }
+
+    /// Definition element statistics of this node's shards, each aggregated
+    /// by [`ei_q::definition_statistics`] and summed per element (#3863).
+    fn local_definition_statistics(
+        &self,
+        process_definition_key: &str,
+    ) -> Result<Vec<models::ProcessElementStatisticsResult>, rq::ReadModelError> {
+        let mut counts = Vec::new();
+        for (_, shard) in self.store.shards() {
+            counts.extend(shard.with_read_conn(|conn| {
+                ei_q::definition_statistics(conn, process_definition_key)
+            })?);
+        }
+        Ok(sum_element_counts(counts))
     }
 
     /// The in-memory path for requests the layer does not serve: the shared
@@ -449,8 +447,26 @@ impl ServerImpl {
                     )));
                 }
             };
-        // Every owner's element instances (#3282), never the receiving
+        // #3863: a single-node cluster with no facet beyond the definition
+        // aggregates in SQL over the definition's running instances, so no
+        // element-instance row is materialised. Any other request collects
+        // every owner's element instances (#3282), never the receiving
         // gateway's shards only.
+        if self.engine.peer_nodes().is_empty()
+            && body
+                .as_ref()
+                .and_then(|q| q.filter.as_ref())
+                .is_none_or(statistics_filter_is_empty)
+        {
+            return Ok(match self.local_definition_statistics(raw) {
+                Ok(stats) => Resp::Status200_TheProcessDefinitionStatisticsResult(
+                    models::ProcessDefinitionElementStatisticsQueryResult::new(stats),
+                ),
+                Err(e) => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                    statistics_unavailable(e.to_string()),
+                ),
+            });
+        }
         let facts = match serde_json::to_value(&filter)
             .map_err(|e| (500, format!("process instance filter: {e}")))
         {
@@ -654,7 +670,7 @@ fn layer_plan(
     Some(Ok(LayerPlan {
         spec: rq::QuerySpec {
             predicates,
-            sort,
+            sort: sort.into_iter().collect(),
             cursor: None,
             direction: rq::PageDirection::After,
             limit,
@@ -789,3 +805,44 @@ fn fallback_pushdown(filter: Option<&models::ElementInstanceFilter>) -> readstor
 #[cfg(test)]
 #[path = "element_instances/tests.rs"]
 mod tests;
+
+/// Sums per-shard element counts per element id, ordered by element id: the
+/// one merge behind both SQL element statistics paths.
+fn sum_element_counts(
+    counts: Vec<ei_q::ElementCounts>,
+) -> Vec<models::ProcessElementStatisticsResult> {
+    let mut by_element: std::collections::BTreeMap<String, [i64; 4]> =
+        std::collections::BTreeMap::new();
+    for c in counts {
+        let e = by_element.entry(c.element_id).or_default();
+        e[0] += c.active;
+        e[1] += c.canceled;
+        e[2] += c.incidents;
+        e[3] += c.completed;
+    }
+    by_element
+        .into_iter()
+        .map(|(element_id, [active, canceled, incidents, completed])| {
+            models::ProcessElementStatisticsResult {
+                element_id,
+                active,
+                canceled,
+                incidents,
+                completed,
+            }
+        })
+        .collect()
+}
+
+/// Whether a definition statistics filter sets no facet (#3863): every field
+/// serializes to null or to an object of only such fields.
+fn statistics_filter_is_empty(f: &models::ProcessDefinitionStatisticsFilter) -> bool {
+    fn empty(v: &serde_json::Value) -> bool {
+        match v {
+            serde_json::Value::Null => true,
+            serde_json::Value::Object(o) => o.values().all(empty),
+            _ => false,
+        }
+    }
+    serde_json::to_value(f).is_ok_and(|v| empty(&v))
+}

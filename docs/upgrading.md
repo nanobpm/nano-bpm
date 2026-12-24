@@ -25,6 +25,7 @@ Each change that needs operator action has its own page under
 file. Add a new page there and link it here, newest first.
 
 - [Cluster version 22: ad-hoc sub-process output mappings (#4222)](upgrading/cluster-version-22.md)
+- [Cluster version 23: capability gates stay on when a member is down (#4237)](upgrading/cluster-version-23.md)
 - [Process id on canonical message subscriptions (#3927)](upgrading/subscription-process-id.md)
 - [`activateJobs` no longer returns `jobs[].leaseToken` (#3230)](upgrading/activate-jobs-lease-token.md)
 - [Cluster version 21: staged signal recipient output (#4052)](upgrading/cluster-version-21.md)

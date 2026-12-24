@@ -33,6 +33,9 @@ pub mod fixture_keys {
 
     /// Process instance 0: element instances `i` with `i % process_instances == 0`.
     pub const PROCESS_INSTANCE: u64 = fixture::PI_BASE as u64;
+    /// The definition key process instance 0 references (version 1 of
+    /// definition 0).
+    pub const PROCESS_DEFINITION: u64 = fixture::DEFINITION_KEY_BASE;
     /// Agent instance 0, with `history_turns` committed history turns.
     pub const AGENT_INSTANCE: u64 = fixture::AGENT_BASE as u64;
     /// The first audited user task.

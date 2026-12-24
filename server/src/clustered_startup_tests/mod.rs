@@ -19247,6 +19247,9 @@ async fn rf3_mixed_version_cutover_gates_replicated_lenience() {
     // (listed once, though the transport latches it too), so all are
     // required too. The #3927 transport latches the subscription
     // process-id envelope for entries it replicates with the envelope bit.
+    // The #4237 capability-activation latch follows, with every latchable
+    // capability the upgraded leader activated, in `LATCHABLE_FEATURES`
+    // order (a name already required above is listed once).
     assert_eq!(
         n0.required_cluster_features().await,
         Some(vec![
@@ -19259,11 +19262,22 @@ async fn rf3_mixed_version_cutover_gates_replicated_lenience() {
             nano_falcon_protocol::cluster_join::FEATURE_START_DISPATCH_ACK,
             nano_falcon_protocol::cluster_join::FEATURE_FANOUT_BOUNDS,
             nano_falcon_protocol::cluster_join::FEATURE_ADHOC_SCRIPT_TOOLS,
+            nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_DRAIN,
             nano_falcon_protocol::cluster_join::FEATURE_FANOUT_TEARDOWN_CONTINUATIONS,
             nano_falcon_protocol::cluster_join::FEATURE_BOUNDARY_CANCELING_LISTENERS,
+            nano_falcon_protocol::cluster_join::FEATURE_CONFIG_DISTRIBUTION,
             nano_falcon_protocol::cluster_join::FEATURE_SCOPE_TEARDOWN_STAGES,
             nano_falcon_protocol::cluster_join::FEATURE_SIGNAL_OUTPUT_STAGING,
             nano_falcon_protocol::cluster_join::FEATURE_ADHOC_CONTAINER_OUTPUTS,
+            nano_falcon_protocol::cluster_join::FEATURE_CAPABILITY_ACTIVATION_LATCH,
+            nano_falcon_protocol::cluster_join::FEATURE_TERMINAL_DEADLINES,
+            nano_falcon_protocol::cluster_join::FEATURE_CANCEL_SUSPENDED_INSTANCE,
+            nano_falcon_protocol::cluster_join::FEATURE_STORED_VALUE_BOUNDS,
+            nano_falcon_protocol::cluster_join::FEATURE_STORED_VALUE_BOUNDS_V2,
+            nano_falcon_protocol::cluster_join::FEATURE_ADHOC_TOOL_BOUNDARIES,
+            nano_falcon_protocol::cluster_join::FEATURE_DEPLOYMENT_REUSED_DEFINITION,
+            nano_falcon_protocol::cluster_join::FEATURE_USAGE_METRICS,
+            nano_falcon_protocol::cluster_join::FEATURE_CALLER_ATTRIBUTION,
         ])
     );
     assert!(

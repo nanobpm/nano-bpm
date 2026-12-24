@@ -120,6 +120,7 @@ pub use memory::{
     snapshot_format_version, PRE_ADHOC_CONTAINER_OUTPUTS_SNAPSHOT_FORMAT_VERSION,
     PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION,
     PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION,
+    PRE_CAPABILITY_ACTIVATION_SNAPSHOT_FORMAT_VERSION,
     PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION,
     PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION,
     PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION,
@@ -583,6 +584,11 @@ pub struct Engine {
     /// command records [`Event::AdhocContainerOutputsActivated`], the
     /// partition's one-way latch. Host-set per command, never persisted.
     adhoc_container_outputs_envelope: bool,
+    /// The capabilities the CURRENT command's replicated envelope activates
+    /// (#4237): the first command applied under it records
+    /// [`Event::CapabilitiesActivated`] for those not yet activated.
+    /// Host-set per command, never persisted.
+    capability_activation_envelope: Vec<String>,
     /// Whether configuration commands run the PREVIOUS release's semantics
     /// instead of the #3606 ordered distribution (#3733): `true` emits the
     /// previous release's records bit-for-bit (revision `0`, last-writer-wins

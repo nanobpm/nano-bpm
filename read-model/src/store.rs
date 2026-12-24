@@ -17031,6 +17031,7 @@ fn project_event(
         | Event::MessageCorrelationAckV2Activated { .. }
         | Event::StartDispatchAckActivated { .. }
         | Event::AdhocContainerOutputsActivated { .. }
+        | Event::CapabilitiesActivated { .. }
         | Event::MessageSubscriptionClosing { .. }
         | Event::MessageSubscriptionOpening { .. }
         | Event::MultiInstanceActivated { .. }

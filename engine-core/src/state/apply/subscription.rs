@@ -516,6 +516,11 @@ pub(super) fn apply_subscription(state: &mut State, event: &Event) {
         Event::AdhocContainerOutputsActivated { .. } => {
             state.adhoc_container_outputs_latched = true;
         }
+        Event::CapabilitiesActivated { features, .. } => {
+            for feature in features {
+                state.activated_capabilities.insert(feature.clone());
+            }
+        }
 
         Event::MessageStartSubscriptionCreated {
             process_definition_key,

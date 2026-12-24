@@ -74,8 +74,16 @@ pub struct FieldDecl {
 pub struct ResourceDecl {
     pub name: &'static str,
     pub table: &'static str,
-    /// The unique INTEGER key column; the keyset tie-breaker.
+    /// The unique INTEGER key column (or [`ROWID`](super::compiler::ROWID)):
+    /// the row handle phase 2 fetches by and, when [`Self::identity`] is
+    /// empty, the keyset tie-breaker.
     pub key_column: &'static str,
+    /// A text or composite row identity (#3759): declared field names whose
+    /// values together are unique and NOT NULL on every row. When non-empty
+    /// they, not the key, break sort ties (each ascending, appended after the
+    /// requested sort), so a cursor is positioned by the identity's values
+    /// and stays valid even when the row's key (e.g. its `rowid`) changes.
+    pub identity: &'static [&'static str],
     pub fields: &'static [FieldDecl],
     /// Literal guards that let SQLite use a partial index (see
     /// [`LiteralGuard`]).
