@@ -191,3 +191,31 @@ ignored silently:
    RELEASE.md §2a).
 
 Self-tests: `tests/determinism_corpus.rs` (`prev_release_gate_*`).
+
+## Event replay across releases (ADR 0074 section 1, #4334)
+
+The gate above re-executes **commands** on both releases. A standby (ADR 0074)
+never re-executes: it loads the source's snapshot and **applies** the source's
+recorded events with `Engine::apply_replayed_events`, as recovery does. So the
+last step of `scripts/determinism-ci.sh prev-release` runs
+`examples/event_replay_check.rs`: HEAD takes the previous release's own
+records with a state checkpoint after every entry (`prev-final.jsonl`, run
+with `--state-every 1`), its snapshot at the mixed-binary split
+(`prev-snap.json`) and its final live snapshot (`prev-final.json`), rebuilds
+the engine twice — snapshot + tail, and a full `Engine::replay` — and requires
+both to equal the previous release's state after **every** entry (and its
+live state at the end). A final-state-only comparison would let a later event
+(a deletion, a lease expiry) erase a wrongly applied effect. Every state is decoded and
+re-encoded by HEAD, so the comparison is release-neutral; `now` is masked
+(replay starts at 0 by design), and the key allocator only has to be `>=` the
+live one (replay advances past a caller-named key, e.g. the cold-orphan
+quarantine incident's instance key, that the live engine never minted).
+
+A change to what `state::apply` does with an event, with its serde shape
+unchanged, fails it. So does a corpus that stops emitting one of the areas a
+standby must carry (`REQUIRED_KINDS`: leased jobs, timers, user tasks,
+messages, incidents, decisions, multi-instance, identity, cluster variables).
+`engine-core/tests/event_replay_check.rs` guards the check itself (green on
+HEAD's own records; red on a changed event effect, an erased wrong value or lease
+deadline, a missing checkpoint, a missing area, a key allocator below the live
+one).

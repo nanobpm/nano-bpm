@@ -1052,6 +1052,39 @@ impl ReadModel {
         Ok(out)
     }
 
+    /// Every deployed definition when there are at most `cap` of them, or
+    /// `None` when the definitions exceed `cap`. Each definition shard is read
+    /// on its read connection with a `LIMIT cap + 1` statement, so the read is
+    /// bounded by the window, never by the table (#4325). Rows are the
+    /// key-deduplicated union with `is_latest` re-derived over it; within the
+    /// window that union holds every version, so the per-id maximum is exact.
+    pub fn process_definitions_within(
+        &self,
+        cap: usize,
+    ) -> Result<Option<Vec<ProcessDefinitionRow>>, nanobpmn_read_model::query::ReadModelError> {
+        let probe = cap.saturating_add(1);
+        let mut seen = std::collections::BTreeSet::new();
+        let mut out = Vec::new();
+        for shard in self.definition_shards() {
+            let rows = shard.with_read_conn(|c| {
+                nanobpmn_read_model::query::resources::process::process_definitions_window(c, probe)
+            })?;
+            if rows.len() > cap {
+                return Ok(None);
+            }
+            for row in rows {
+                if seen.insert(row.key) {
+                    out.push(row);
+                }
+            }
+            if out.len() > cap {
+                return Ok(None);
+            }
+        }
+        recompute_process_latest(&mut out);
+        Ok(Some(out))
+    }
+
     /// One summary per deployed process id (latest version's key, version and
     /// name, and the version count), aggregated in SQL on each definition
     /// shard and merged by `process_id`, ordered by `process_id`. The merge
@@ -2863,41 +2896,6 @@ pub struct ColdJobPass {
     pub last_batch: std::time::Duration,
 }
 
-/// How long the cold-job archiver yields a shard between two batches (#4322).
-/// Batches ran back to back, so on a large post-upgrade backlog the archiver
-/// re-took the shard's `write_lock` and `conn` mutex (which are not fair)
-/// right after releasing them and reads on that connection waited for most of
-/// a pass. Pausing for `factor` times the batch's duration caps the archiver's
-/// share of the connection at `1 / (1 + factor)`, and the floor hands the
-/// mutex over even when a batch was instant.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ColdJobPacing {
-    /// Pause as a multiple of the batch's duration.
-    pub factor: u32,
-    /// Shortest pause.
-    pub min: std::time::Duration,
-    /// Longest pause, so one slow batch cannot stall the drain.
-    pub max: std::time::Duration,
-}
-
-impl ColdJobPacing {
-    /// The archiver's pacing: at most half the connection's time, a 5 ms floor
-    /// and a 2 s ceiling.
-    pub const DEFAULT: Self = Self {
-        factor: 1,
-        min: std::time::Duration::from_millis(5),
-        max: std::time::Duration::from_secs(2),
-    };
-
-    /// The pause after a batch that took `batch`. Total: saturates.
-    #[must_use]
-    pub fn pause_after(self, batch: std::time::Duration) -> std::time::Duration {
-        batch
-            .saturating_mul(self.factor)
-            .clamp(self.min, self.max.max(self.min))
-    }
-}
-
 #[cfg(test)]
 mod tests {
 
@@ -3897,6 +3895,83 @@ mod tests {
         assert_eq!(groups[0].latest_key, 20);
         assert_eq!(groups[0].version_count, versions.len() as u64);
         assert_eq!(groups[0].version_count, 3);
+    }
+
+    /// #4325 review: the bounded definition window is enforced on the
+    /// key-deduplicated union across shards, not per shard. Replicated rows fit
+    /// at the cap after dedup, a union of non-nested shards past the cap is
+    /// rejected even though each shard fits, and `is_latest` is re-derived
+    /// when a lagging shard is read first.
+    #[test]
+    fn definition_window_is_enforced_on_the_deduplicated_union() {
+        use nanobpmn_engine_core::ProcessBuilder;
+        let pd = |key: u64, version: i32| Event::ProcessDeployed {
+            deployment_key: key,
+            process_definition_key: key,
+            version,
+            process: ProcessBuilder::new("p")
+                .start_event("s")
+                .end_event("e")
+                .connect("s", "e")
+                .build()
+                .unwrap(),
+        };
+        // Lagging shard first: {v1, v2} vs {v1, v2, v3}; 3 distinct rows.
+        let lagging = shard();
+        let current = shard();
+        lagging.export(&[&pd(10, 1), &pd(11, 2)]).unwrap();
+        current
+            .export(&[&pd(10, 1), &pd(11, 2), &pd(12, 3)])
+            .unwrap();
+        let model = ReadModel::from_shards(vec![(0, lagging), (1, current)]);
+        let mut got: Vec<(u64, bool)> = model
+            .process_definitions_within(3)
+            .unwrap()
+            .expect("3 distinct rows fit a window of 3 after dedup")
+            .iter()
+            .map(|r| (r.key, r.is_latest))
+            .collect();
+        got.sort();
+        assert_eq!(got, vec![(10, false), (11, false), (12, true)]);
+        assert!(model.process_definitions_within(2).unwrap().is_none());
+
+        // Non-nested shards: each holds 2 (fits a window of 2), the union 3.
+        let a = shard();
+        let b = shard();
+        a.export(&[&pd(10, 1), &pd(11, 2)]).unwrap();
+        b.export(&[&pd(11, 2), &pd(12, 3)]).unwrap();
+        let model = ReadModel::from_shards(vec![(0, a), (1, b)]);
+        assert!(model.process_definitions_within(2).unwrap().is_none());
+        assert_eq!(
+            model.process_definitions_within(3).unwrap().unwrap().len(),
+            3
+        );
+    }
+
+    /// #4325 review: a shard-less observer serves the window from its
+    /// definition mirror, at the cap and rejecting past it.
+    #[test]
+    fn definition_window_reads_the_shardless_mirror() {
+        use nanobpmn_engine_core::ProcessBuilder;
+        let pd = |key: u64, version: i32| Event::ProcessDeployed {
+            deployment_key: key,
+            process_definition_key: key,
+            version,
+            process: ProcessBuilder::new("p")
+                .start_event("s")
+                .end_event("e")
+                .connect("s", "e")
+                .build()
+                .unwrap(),
+        };
+        let model = ReadModel::from_shards(Vec::new());
+        model
+            .replace_definition_mirror(&[pd(10, 1), pd(11, 2)])
+            .unwrap();
+        let rows = model.process_definitions_within(2).unwrap().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.iter().filter(|r| r.is_latest).count(), 1);
+        assert!(model.process_definitions_within(1).unwrap().is_none());
     }
 
     /// #2284 shard lag: one shard holds p v1, another p v1+v2 (and likewise a

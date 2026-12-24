@@ -59,9 +59,7 @@ export const NOT_TABLE_LOADERS = ["connections"];
  */
 export const BASELINE = {
   "server/src/main.rs": { try_process_instances_any: 1, active_instance_candidates: 2 },
-  "server/src/rest/jobs.rs": { jobs: 2 },
   "server/src/mcp/processes_tools.rs": { message_start_subscriptions: 1 },
-  "server/src/search/process.rs": { process_definitions: 1 },
   "server/src/search/remaining.rs": { audit_logs: 1, resources_meta: 1 },
 };
 

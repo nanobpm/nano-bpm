@@ -29,7 +29,10 @@
 //! paged in memory with the shared `nano-search` pipeline.
 
 use nanobpmn_engine_core::identity::read_scope::ReadScope;
-use nanobpmn_read_model::query::resources::jobs::{JOBS, JOBS_COLD, job_on, jobs_on, state_code};
+use nanobpmn_read_model::query::resources::jobs::{
+    CreatedJobAgg, CreatedJobGrouping, JOBS, JOBS_COLD, created_job_aggregates, job_on, jobs_on,
+    state_code,
+};
 use nanobpmn_read_model::query::{
     Cursor, Op, Page, PageDirection, Predicate, QuerySpec, QueryStats, ReadModelError, ReadOptions,
     RowBudget, Sort, Value, count_matching_capped, merge_key_pages, select_page_batched, validate,
@@ -58,6 +61,13 @@ const JOB_SEARCH_CONCURRENCY: usize = 4;
 /// examined: an unseekable filter may still scan non-matching history
 /// (#4111).
 pub(crate) const JOB_TOTAL_COUNT_CAP: u64 = 10_000;
+
+/// Blocking workers job reads (searches and bulk reads) may occupy at once.
+static JOB_READ_PERMITS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(JOB_SEARCH_CONCURRENCY);
+
+/// Jobs one page of [`ServerImpl::for_each_matching_job`] holds in memory.
+pub(crate) const JOB_BULK_PAGE_ROWS: usize = 5_000;
 
 /// Matches the fallback (a sort no index orders) sorts in memory.
 pub(crate) const FALLBACK_MAX_ROWS: usize = 50_000;
@@ -604,7 +614,7 @@ struct CursorAt<'a> {
 
 /// Why a job search read produced no page.
 #[derive(Debug)]
-enum JobsReadError {
+pub(crate) enum JobsReadError {
     /// The cursor job is gone or no longer matches the search.
     BadCursor,
     /// The search read more candidate rows than the per-request budget,
@@ -699,6 +709,30 @@ fn read_failed(e: JobsReadError, cursor: Option<PageDirection>) -> apis::job::Se
                 e.to_string(),
             ))
         }
+    }
+}
+
+/// A failed [`ServerImpl::for_each_matching_job`] as a problem for routes
+/// other than the search: `Ok` carries a 400 problem (the read exceeded the
+/// row budget, so the caller must narrow it), `Err` a 500 storage fault.
+pub(crate) fn bulk_read_problem(
+    e: JobsReadError,
+    what: &str,
+) -> Result<models::ProblemDetail, models::ProblemDetail> {
+    match e {
+        JobsReadError::RowBudget { budget, .. }
+        | JobsReadError::Store(ReadModelError::RowBudgetExceeded { budget }) => {
+            Ok(crate::rejection(
+                crate::ProblemKind::InvalidArgument,
+                format!("{what} reads more than {budget} jobs; narrow the filter or the window"),
+            ))
+        }
+        JobsReadError::BadCursor => Err(problem(
+            "Job read failed",
+            500,
+            "unexpected cursor failure".to_string(),
+        )),
+        JobsReadError::Store(e) => Err(problem("Job read failed", 500, e.to_string())),
     }
 }
 
@@ -932,6 +966,206 @@ impl ServerImpl {
         })
     }
 
+    /// Visits every job that `predicates` (and, when `!exact`, the residual
+    /// `matches`) select, once each, shard by shard and, within a shard, hot
+    /// then cold jobs, each in job-key order (#3949 A). Callers are order-independent. It replaces the
+    /// whole-table `store.jobs()` load for non-search callers: memory is one
+    /// page at a time, and the rows scanned over all shards and pages are
+    /// capped by [`JOB_SEARCH_ROW_BUDGET`] (a [`JobsReadError::RowBudget`]
+    /// beyond it). Each shard is walked with its own keyset cursor, so no
+    /// shard ever rereads rows another shard's progress discarded; likewise
+    /// the hot and cold tables of a shard each have their own cursor. Each page
+    /// is its own read snapshot; a job archived from hot to cold between the
+    /// walks is still visited once. Synchronous: call it only from a blocking
+    /// worker (see [`Self::run_bulk_job_read`]).
+    pub(crate) fn for_each_matching_job(
+        &self,
+        predicates: Vec<Predicate>,
+        exact: bool,
+        matches: &dyn Fn(&readstore::JobRow) -> bool,
+        f: &mut dyn FnMut(readstore::JobRow),
+    ) -> Result<(), JobsReadError> {
+        self.for_each_matching_job_paged(
+            predicates,
+            exact,
+            matches,
+            JOB_BULK_PAGE_ROWS,
+            JOB_SEARCH_ROW_BUDGET,
+            f,
+        )
+        .map(|_| ())
+    }
+
+    /// [`Self::for_each_matching_job`] with `page_rows` jobs per page and a
+    /// `budget_rows` row budget (tests use tiny pages and budgets). Returns
+    /// the rows scanned.
+    pub(super) fn for_each_matching_job_paged(
+        &self,
+        mut predicates: Vec<Predicate>,
+        exact: bool,
+        matches: &dyn Fn(&readstore::JobRow) -> bool,
+        page_rows: usize,
+        budget_rows: usize,
+        f: &mut dyn FnMut(readstore::JobRow),
+    ) -> Result<u64, JobsReadError> {
+        if !exact {
+            predicates.push(force_residual());
+        }
+        let mut residual = |conn: &nanobpmn_read_model::query::rusqlite::Connection,
+                            keys: &[i64],
+                            _: &[Predicate]|
+         -> Result<Vec<bool>, ReadModelError> {
+            let hits: std::collections::HashSet<u64> = jobs_on(conn, keys)?
+                .iter()
+                .filter(|job| matches(job))
+                .map(|job| job.key)
+                .collect();
+            Ok(keys.iter().map(|k| hits.contains(&(*k as u64))).collect())
+        };
+        let mut spec = QuerySpec {
+            predicates,
+            sort: vec![Sort {
+                field: "jobKey".to_string(),
+                descending: false,
+            }],
+            cursor: None,
+            direction: PageDirection::After,
+            limit: page_rows.max(1),
+        };
+        validate(&JOBS, &spec)?;
+        let mut budget = SharedBudget::new(budget_rows);
+        for (_, shard) in self.store.shards() {
+            // Keys visited in this shard's hot walk. Each page is its own
+            // snapshot, so the archiver can move an already-visited hot job
+            // into `jobs_cold` before the cold walk reaches it; skipping these
+            // keys there keeps visitation once-only. Bounded by the row budget.
+            let mut seen_hot: std::collections::HashSet<u64> = std::collections::HashSet::new();
+            // Hot, then cold jobs (#3979), each walked to exhaustion with its
+            // own cursor: a table whose rows the residual rejects is scanned
+            // once, never again per page of the other table.
+            for table in [&JOBS, &JOBS_COLD] {
+                spec.cursor = None;
+                loop {
+                    let opts = ReadOptions {
+                        budget: budget.next_shard(),
+                        explain: false,
+                    };
+                    let ((page, stats), rows) = shard
+                        .with_read_conn(|conn| {
+                            let page = select_page_batched(
+                                conn,
+                                table,
+                                &spec,
+                                opts,
+                                &mut residual,
+                                |_, k| Ok(k.to_vec()),
+                            )?;
+                            let rows = jobs_on(conn, &page.0.items)?;
+                            Ok((page, rows))
+                        })
+                        .map_err(|e| match e {
+                            ReadModelError::RowBudgetExceeded { .. } => budget.exhausted(),
+                            e => JobsReadError::Store(e),
+                        })?;
+                    budget.charge(stats.rows_scanned);
+                    let mut rows: std::collections::HashMap<u64, readstore::JobRow> =
+                        rows.into_iter().map(|r| (r.key, r)).collect();
+                    let is_hot = std::ptr::eq(table, &JOBS);
+                    for k in &page.items {
+                        let key = *k as u64;
+                        if is_hot {
+                            seen_hot.insert(key);
+                        } else if seen_hot.contains(&key) {
+                            continue;
+                        }
+                        if let Some(row) = rows.remove(&key) {
+                            f(row);
+                        }
+                    }
+                    match page.items.last() {
+                        Some(last) if page.has_more => {
+                            spec.cursor = Some(Cursor {
+                                sort_values: vec![Value::Int(*last)],
+                                key: *last,
+                            })
+                        }
+                        _ => break,
+                    }
+                }
+            }
+        }
+        Ok(u64::try_from(budget.scanned).unwrap_or(u64::MAX))
+    }
+
+    /// The job-statistics `created` aggregates (#3949): per shard, one SQL
+    /// aggregate over its hot and cold jobs in one read transaction (see
+    /// [`created_job_aggregates`]), the shards' groups then summed. It visits
+    /// no rows and has no row budget, so a window over any number of jobs
+    /// succeeds. Synchronous: call it only from a blocking worker (see
+    /// [`Self::run_bulk_job_read`]).
+    pub(crate) fn created_job_aggregates(
+        &self,
+        from_ms: u64,
+        to_ms: u64,
+        job_type: Option<&str>,
+        grouping: CreatedJobGrouping,
+    ) -> Result<Vec<CreatedJobAgg>, ReadModelError> {
+        let mut merged: std::collections::BTreeMap<(Option<String>, u64), (u64, u64)> =
+            std::collections::BTreeMap::new();
+        for (_, shard) in self.store.shards() {
+            let groups = shard.with_read_conn(|conn| {
+                created_job_aggregates(conn, from_ms, to_ms, job_type, grouping)
+            })?;
+            for g in groups {
+                let slot = merged.entry((g.job_type, g.bucket)).or_insert((0, 0));
+                slot.0 = slot.0.saturating_add(g.count);
+                slot.1 = slot.1.max(g.last_ms);
+            }
+        }
+        Ok(merged
+            .into_iter()
+            .map(|((job_type, bucket), (count, last_ms))| CreatedJobAgg {
+                job_type,
+                bucket,
+                count,
+                last_ms,
+            })
+            .collect())
+    }
+
+    /// Runs a synchronous bulk job read (`f`) on a blocking worker, never on
+    /// a Tokio worker: it reads SQLite and waits for read-pool connections.
+    /// It shares the job search's permits, so bulk reads and searches
+    /// together occupy at most [`JOB_SEARCH_CONCURRENCY`] blocking workers.
+    /// A caller that disconnects while queued never starts the read.
+    pub(crate) async fn run_bulk_job_read<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&ServerImpl) -> T + Send + 'static,
+    ) -> Result<T, ()> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct CancelOnDrop(Arc<AtomicBool>);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let _cancel = CancelOnDrop(Arc::clone(&cancelled));
+        let permit = JOB_READ_PERMITS.acquire().await.map_err(|_| ())?;
+        let server = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            if cancelled.load(Ordering::SeqCst) {
+                return Err(());
+            }
+            #[cfg(test)]
+            tests::record_search_thread();
+            Ok(f(&server))
+        })
+        .await
+        .map_err(|_| ())?
+    }
+
     /// `POST /v2/jobs/search`. The search reads SQLite synchronously and waits
     /// for read-pool connections, so it runs on a blocking worker, never on a
     /// Tokio worker: a burst of slow searches cannot starve unrelated routes.
@@ -943,8 +1177,6 @@ impl ServerImpl {
         body: &Option<models::JobSearchQuery>,
     ) -> Result<apis::job::SearchJobsResponse, ()> {
         use std::sync::atomic::{AtomicBool, Ordering};
-        static JOB_SEARCH_PERMITS: tokio::sync::Semaphore =
-            tokio::sync::Semaphore::const_new(JOB_SEARCH_CONCURRENCY);
         struct CancelOnDrop(Arc<AtomicBool>);
         impl Drop for CancelOnDrop {
             fn drop(&mut self) {
@@ -958,7 +1190,7 @@ impl ServerImpl {
         let visible = self
             .read_scope(crate::read_authz::ReadFamily::ProcessInstance)
             .await;
-        let permit = JOB_SEARCH_PERMITS.acquire().await.map_err(|_| ())?;
+        let permit = JOB_READ_PERMITS.acquire().await.map_err(|_| ())?;
         let server = self.clone();
         let body = body.clone();
         // The permit moves into the blocking task, so a cancelled caller still
