@@ -1070,14 +1070,17 @@ impl ServerImpl {
 
         let mut by_type: std::collections::BTreeMap<String, JobTypeAgg> =
             std::collections::BTreeMap::new();
-        // Grouped by type in SQL; the type filter (any operator) is then
-        // decided over the grouped type names, never per job.
+        // Grouped by type in SQL, with an equality type filter (a plain value
+        // or `$eq`) pushed down into the aggregate; the matcher then decides
+        // the full filter (any operator) over the grouped type names, never
+        // per job.
         let grouping = nanobpmn_read_model::query::resources::jobs::CreatedJobGrouping {
             by_type: true,
             buckets: None,
         };
+        let pushed_type = job_type_equality(&filter.job_type);
         match self
-            .created_job_stats(from_ms, to_ms, None, grouping)
+            .created_job_stats(from_ms, to_ms, pushed_type, grouping)
             .await?
         {
             Ok(groups) => {
@@ -2068,5 +2071,46 @@ impl ServerImpl {
             .collect();
         self.trace_store
             .record_activations(&acts, worker, now_millis());
+    }
+}
+
+/// The job type an equality type filter (a plain value or `$eq`) pins, pushed
+/// down into the statistics aggregate (#3949). `None` for any other shape:
+/// those are decided by the matcher over the grouped types.
+fn job_type_equality(filter: &Option<models::StringFilterProperty>) -> Option<String> {
+    match filter {
+        Some(models::StringFilterProperty::String(v)) => Some(v.clone()),
+        Some(models::StringFilterProperty::AdvancedStringFilter(a)) => a.dollar_eq.clone(),
+        None => None,
+    }
+}
+
+#[cfg(test)]
+mod job_type_equality_tests {
+    use super::*;
+
+    #[test]
+    fn pushes_down_only_equality_filters() {
+        assert_eq!(job_type_equality(&None), None);
+        assert_eq!(
+            job_type_equality(&Some(models::StringFilterProperty::String("a".into()))),
+            Some("a".to_string())
+        );
+        let adv: models::AdvancedStringFilter =
+            serde_json::from_value(serde_json::json!({"$eq": "b", "$neq": "c"})).unwrap();
+        assert_eq!(
+            job_type_equality(&Some(models::StringFilterProperty::AdvancedStringFilter(
+                adv
+            ))),
+            Some("b".to_string())
+        );
+        let like: models::AdvancedStringFilter =
+            serde_json::from_value(serde_json::json!({"$like": "b*"})).unwrap();
+        assert_eq!(
+            job_type_equality(&Some(models::StringFilterProperty::AdvancedStringFilter(
+                like
+            ))),
+            None
+        );
     }
 }
