@@ -3786,7 +3786,7 @@ mod resources_layer_tests {
     #[test]
     fn every_filter_sort_direction_matches_in_memory_without_budget_errors() {
         let s = ReadStore::open(None).unwrap();
-        for k in 1..=4_000u64 {
+        for k in 1..=20_000u64 {
             insert(&s, k, k);
         }
         let single: Vec<(&str, Value)> = vec![
@@ -3834,7 +3834,16 @@ mod resources_layer_tests {
                 let layer = resources_layer::search(&s, Some(&q));
                 assert!(layer.is_ok(), "{filter} {sort}: {:?}", layer.err());
                 let mem = search_resources_in_memory(&meta, Some(&q));
-                if let Some((l, r)) = compare(layer, mem) {
+                if let Some((mut l, r)) = compare(layer, mem) {
+                    // Past the layer's count cap the total is a lower bound
+                    // flagged by `hasMoreTotalItems`; everything else, items
+                    // and cursors included, must match exactly.
+                    if l["page"]["hasMoreTotalItems"] == json!(true) {
+                        let (lt, rt) = (&l["page"]["totalItems"], &r["page"]["totalItems"]);
+                        assert!(lt.as_u64() <= rt.as_u64(), "{filter} {sort}: {lt} > {rt}");
+                        l["page"]["totalItems"] = rt.clone();
+                        l["page"]["hasMoreTotalItems"] = json!(false);
+                    }
                     assert_eq!(l, r, "{filter} {sort}");
                 }
             }
