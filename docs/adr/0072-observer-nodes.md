@@ -101,8 +101,9 @@ never promotes itself.
 - **Liveness probe.** A voter that answers the observer's handshake and refuses the link
   (version, observer-set or required-feature mismatch, an HTTP rejection) is alive, so it counts
   as reachable and refuses the promotion. Only a voter that does not answer counts as lost.
-- **Refusal.** One pure kernel (`nano_server_runtime::observer_promotion::decide_promotion`)
-  decides. The request is refused (409) on a node that is not an observer, and while **any**
+- **Refusal.** One pure kernel (`nano_server_runtime::observer_promotion::decide_promotion`, the
+  `Disaster` input of the shared takeover kernel `nano_server_runtime::takeover::decide_takeover`,
+  ADR 0074 section 7) decides. The request is refused (409) on a node that is not an observer, and while **any**
   voter is reachable: a reachable voter means the voting cluster can still recover itself, and a
   second lineage beside it would be a split brain.
 - **All-or-nothing.** Before any lineage changes, a preflight
