@@ -95,14 +95,59 @@ impl Guard {
         }
     }
 
-    /// `Child::try_wait`, recording a reaped child.
+    /// The exit status if the child has exited, WITHOUT reaping it on Unix
+    /// (`waitid(WNOWAIT)`): the zombie keeps holding its ID, so `kill` can
+    /// still signal the whole process group (any subprocess the server left
+    /// behind) before it reaps the child. Off Unix, `Child::try_wait`, which
+    /// reaps and records it.
     fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
-        // std caches a reaped child's status, so this never waits on a
-        // reused ID.
-        let status = self.child.try_wait()?;
-        if status.is_some() {
-            self.reaped = true;
+        if self.reaped {
+            return self.child.try_wait();
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            // SAFETY: `info` is a plain-old-data out-parameter; WNOWAIT leaves
+            // the child waitable, so `kill` still reaps it later.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            let rc = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    self.child.id() as libc::id_t,
+                    &mut info,
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            };
+            if rc != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // SAFETY: valid to read after a successful WEXITED waitid; pid 0
+            // means "not exited yet".
+            let (pid, status) = unsafe { (info.si_pid(), info.si_status()) };
+            if pid == 0 {
+                return Ok(None);
+            }
+            let raw = if info.si_code == libc::CLD_EXITED {
+                (status & 0xff) << 8
+            } else {
+                status & 0x7f
+            };
+            Ok(Some(std::process::ExitStatus::from_raw(raw)))
+        }
+        #[cfg(not(unix))]
+        {
+            let status = self.child.try_wait()?;
+            if status.is_some() {
+                self.reaped = true;
+            }
+            Ok(status)
+        }
+    }
+
+    /// `Child::wait`, recording the reaped child.
+    fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        let status = self.child.wait()?;
+        self.reaped = true;
         Ok(status)
     }
 
@@ -458,14 +503,7 @@ fn reaped_guard_sends_no_signal() {
         cmd.args(["/C", "exit 0"]);
     }
     let mut guard = Guard::new(cmd.spawn().unwrap());
-    let started = Instant::now();
-    while guard.try_wait().unwrap().is_none() {
-        assert!(
-            started.elapsed() < Duration::from_secs(30),
-            "child never exited"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    guard.wait().unwrap();
     guard.kill();
     guard.kill();
     assert_eq!(guard.signals_sent, 0, "signalled a reaped child's ID");
@@ -487,6 +525,38 @@ fn guard_kill_is_idempotent() {
     guard.kill();
     assert_eq!(guard.signals_sent, 1);
     assert!(guard.reaped);
+}
+
+/// An exited but unreaped child (seen by `try_wait`) still has its group
+/// killed: `try_wait` only peeks, so subprocesses cannot outlive the test.
+#[cfg(unix)]
+#[test]
+fn exited_guard_still_kills_its_group() {
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", "sleep 30 & exit 0"]);
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    let mut guard = Guard::new(cmd.spawn().unwrap());
+    let pgid = guard.child.id();
+    let started = Instant::now();
+    while guard.try_wait().unwrap().is_none() {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "child never exited"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!guard.reaped, "try_wait reaped the child");
+    guard.kill();
+    assert_eq!(guard.signals_sent, 1);
+    let started = Instant::now();
+    // SAFETY: signal 0 only checks for existence.
+    while unsafe { libc::kill(-(pgid as i32), 0) } == 0 {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "group survived"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[test]
