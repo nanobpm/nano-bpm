@@ -1465,6 +1465,16 @@ pub fn startup_check(dir: &Path, archive: Option<&ArchiveBinding>) -> Result<(),
     Ok(())
 }
 
+/// The parts of a starting node's configuration that decide which stores it
+/// opens. A base copy is taken from, and opens only as, a single node with one
+/// partition on the segmented journal.
+#[derive(Clone, Copy, Debug)]
+pub struct StoreLayout {
+    pub segmented: bool,
+    pub partitions: usize,
+    pub single_node: bool,
+}
+
 /// Refuses to adopt the copy in `dir` unless the node is configured with the
 /// copy's own stores (#4329): the journal in `dir`, and `dir`'s
 /// `read-model.sqlite`. Any other read-model path would open an empty store
@@ -1472,24 +1482,37 @@ pub fn startup_check(dir: &Path, archive: Option<&ArchiveBinding>) -> Result<(),
 /// completed history would be gone without an error. The node must also run
 /// the segmented journal: the legacy one reads neither the copied snapshot nor
 /// the sealed segments, so it would start an emptier engine and reset the
-/// copied projection to match. Run before
+/// copied projection to match. Several partitions, or a multi-node cluster,
+/// open other read-model files than the copied one. Run before
 /// [`startup_check`], which retires the manifest; a directory holding no copy
 /// awaiting adoption passes.
 pub fn check_store_paths(
     dir: &Path,
     journal: Option<&Path>,
     read_model: Option<&Path>,
-    segmented: bool,
+    layout: StoreLayout,
 ) -> Result<(), BaseCopyError> {
     if !dir.join(MANIFEST_NAME).exists() && !dir.join(ADOPTING_NAME).exists() {
         return Ok(());
     }
-    if !segmented {
+    if !layout.segmented {
         return Err(BaseCopyError::Adoption(
             "NANOBPMN_JOURNAL_SEGMENTED=0 selects the legacy journal, which cannot read the \
              copy's snapshot and segments; unset it (or set it to 1)"
                 .to_string(),
         ));
+    }
+    if layout.partitions != 1 || !layout.single_node {
+        return Err(BaseCopyError::Adoption(format!(
+            "the node is configured with {} partition(s) in a {} cluster; a base copy starts \
+             only as a single node with one partition (NANOBPMN_PARTITIONS, NANOBPMN_NODES)",
+            layout.partitions,
+            if layout.single_node {
+                "single-node"
+            } else {
+                "multi-node"
+            },
+        )));
     }
     let in_copy = |path: &Path| same_dir(parent_dir(path), dir);
     if !journal.is_some_and(in_copy) {

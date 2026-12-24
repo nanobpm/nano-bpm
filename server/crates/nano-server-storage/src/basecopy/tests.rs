@@ -1529,6 +1529,15 @@ fn torn_console_settings_refuse_the_copy() {
 /// retired, so correcting the configuration still adopts the copy.
 #[test]
 fn a_copy_is_refused_unless_the_node_opens_its_stores() {
+    let own = StoreLayout {
+        segmented: true,
+        partitions: 1,
+        single_node: true,
+    };
+    let other = StoreLayout {
+        partitions: 2,
+        ..own
+    };
     let node = Node::loaded("store-paths", 0);
     let dest = temp_dir("store-paths-dest");
     let elsewhere = temp_dir("store-paths-elsewhere");
@@ -1547,27 +1556,43 @@ fn a_copy_is_refused_unless_the_node_opens_its_stores() {
     ] {
         assert!(
             matches!(
-                check_store_paths(&dest, j.as_deref(), d.as_deref(), true),
+                check_store_paths(&dest, j.as_deref(), d.as_deref(), own),
                 Err(BaseCopyError::Adoption(_))
             ),
             "{j:?} {d:?}"
         );
         assert!(dest.join(MANIFEST_NAME).exists());
     }
-    // The legacy journal would ignore the copied snapshot and segments.
-    assert!(matches!(
-        check_store_paths(&dest, Some(&journal), Some(&db), false),
-        Err(BaseCopyError::Adoption(_))
-    ));
-    assert!(dest.join(MANIFEST_NAME).exists());
+    // The legacy journal ignores the copied snapshot and segments; several
+    // partitions or nodes open other read-model files.
+    for layout in [
+        StoreLayout {
+            segmented: false,
+            ..own
+        },
+        other,
+        StoreLayout {
+            single_node: false,
+            ..own
+        },
+    ] {
+        assert!(
+            matches!(
+                check_store_paths(&dest, Some(&journal), Some(&db), layout),
+                Err(BaseCopyError::Adoption(_))
+            ),
+            "{layout:?}"
+        );
+        assert!(dest.join(MANIFEST_NAME).exists());
+    }
     // The same directory under another spelling is still the copy.
     let spelled = dest.join(".").join("read-model.sqlite");
-    check_store_paths(&dest, Some(&journal), Some(&spelled), true).unwrap();
+    check_store_paths(&dest, Some(&journal), Some(&spelled), own).unwrap();
     startup_check(&dest, None).unwrap();
     // An adopted copy, like any ordinary node directory, is not restricted.
     let renamed = dest.join("history.sqlite");
-    check_store_paths(&dest, Some(&journal), Some(&renamed), true).unwrap();
+    check_store_paths(&dest, Some(&journal), Some(&renamed), other).unwrap();
     // A crash part-way through adoption keeps the restriction.
     fs::write(dest.join(ADOPTING_NAME), b"{}").unwrap();
-    assert!(check_store_paths(&dest, Some(&journal), Some(&renamed), true).is_err());
+    assert!(check_store_paths(&dest, Some(&journal), Some(&renamed), other).is_err());
 }

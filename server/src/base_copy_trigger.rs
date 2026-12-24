@@ -258,10 +258,18 @@ fn copy_dirs(journal: Option<&Path>, db: Option<&Path>) -> Vec<PathBuf> {
 /// this node is configured with.
 pub(crate) fn check_restored_copies(journal: Option<&Path>, db: Option<&Path>) {
     let archive = archive_binding(crate::archive_target_from_env().as_ref());
+    let partitions = crate::partition_count_from_env();
+    let layout = basecopy::StoreLayout {
+        segmented: crate::seglog::segmented_enabled(),
+        partitions,
+        // An invalid topology is refused by the start itself; it is no reason
+        // to adopt a copy first.
+        single_node: crate::cluster::Topology::try_from_env(partitions as u64)
+            .is_ok_and(|t| t.is_single_node()),
+    };
     for dir in copy_dirs(journal, db) {
-        let checked =
-            basecopy::check_store_paths(&dir, journal, db, crate::seglog::segmented_enabled())
-                .and_then(|()| basecopy::startup_check(&dir, archive.as_ref()));
+        let checked = basecopy::check_store_paths(&dir, journal, db, layout)
+            .and_then(|()| basecopy::startup_check(&dir, archive.as_ref()));
         if let Err(e) = checked {
             tracing::error!("{}: {e}", dir.display());
             eprintln!("nanobpm: refusing to start on {}: {e}", dir.display());

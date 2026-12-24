@@ -304,20 +304,28 @@ fn a_base_copy_taken_under_load_recovers_the_source_at_b() {
     assert!(ops > 0, "the load ran");
     let b: u64 = fields["base_position"].parse().unwrap();
 
-    // A node configured to open another read model beside the copied one, or
-    // to run the legacy journal, is refused, and the copy stays adoptable (the
-    // recovery below adopts it).
+    // A node whose configuration opens other stores than the copied ones is
+    // refused, and the copy stays adoptable (the recovery below adopts it).
     let listing_before = listing(&dest);
-    for (read_model, segmented) in [("history.sqlite", "1"), ("read-model.sqlite", "0")] {
+    let other_db = dest.join("history.sqlite").display().to_string();
+    for (key, value) in [
+        ("NANOBPMN_READ_DB", other_db.as_str()),
+        ("NANOBPMN_JOURNAL_SEGMENTED", "0"),
+        ("NANOBPMN_PARTITIONS", "2"),
+        (
+            "NANOBPMN_NODES",
+            "http://127.0.0.1:18081,http://127.0.0.1:18082",
+        ),
+    ] {
         let status = common::server_command()
             .env("NANOBPMN_JOURNAL", dest.join("journal.jsonl"))
-            .env("NANOBPMN_READ_DB", dest.join(read_model))
-            .env("NANOBPMN_JOURNAL_SEGMENTED", segmented)
+            .env("NANOBPMN_NODE_ID", "0")
             .env("PORT", "0")
+            .env(key, value)
             .stdout(std::process::Stdio::null())
             .status()
             .expect("run a node with another configuration");
-        assert_eq!(status.code(), Some(2), "{read_model} {segmented}: refused");
+        assert_eq!(status.code(), Some(2), "{key}={value} is refused");
         assert_eq!(listing(&dest), listing_before, "and nothing is changed");
     }
 
