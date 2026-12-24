@@ -5791,6 +5791,12 @@ fn recapture_candidates(
     ))
 }
 
+/// The guard [`ReadStore::copy_barrier`] returns.
+pub struct CopyBarrier<'a> {
+    _write: std::sync::MutexGuard<'a, ()>,
+    _gate: std::sync::RwLockWriteGuard<'a, ()>,
+}
+
 /// [`prune_oldest_terminal_gated`] without a terminal archive (test shorthand).
 #[cfg(all(test, feature = "native"))]
 fn prune_oldest_terminal(
@@ -5856,6 +5862,11 @@ pub struct ReadStore {
     /// acquires it per delete chunk) that neither side is starved; reads
     /// (`page_stats`, request-handler queries) never take it.
     write_lock: Mutex<()>,
+    /// The base-copy barrier (#4329): every prune chunk (archive append then
+    /// delete) holds it shared, so [`Self::copy_barrier`] (exclusive) never
+    /// sees a chunk half done, with rows in the history archive that the read
+    /// model still holds, or deleted from the read model and not archived yet.
+    prune_gate: std::sync::RwLock<()>,
     /// Engine deletions whose reconcile boot catch-up deferred (#3448): the
     /// boot tail was handed to the exporting-phase gate, so the suffix the
     /// engine state reflects has not replayed yet. Applied by
@@ -5967,6 +5978,7 @@ impl ReadStore {
         let store = Self {
             conn: Mutex::new(conn),
             write_lock: Mutex::new(()),
+            prune_gate: std::sync::RwLock::new(()),
             deferred_deletions: Mutex::new(None),
             coverage_archive: Mutex::new(None),
             active_count_snapshot: std::sync::atomic::AtomicUsize::new(0),
@@ -7867,6 +7879,23 @@ impl ReadStore {
     /// prune-threshold's worth of new completions exceed `max_keep`) delete a
     /// small batch and the store holds flat. After a non-empty sweep the WAL is
     /// checkpoint-truncated so it does not accumulate the freed pages.
+    /// Stops this store's writers for a base copy (#4329, ADR 0074): while
+    /// the guard lives no projection, prune chunk, cold-jobs move or terminal
+    /// archive write runs, so the read model, its terminal archive and a
+    /// directory history archive the pruner appends to are one consistent
+    /// state. Hold it only to pin that state (open read transactions, record
+    /// file lengths), never for the copy itself.
+    pub fn copy_barrier(&self) -> CopyBarrier<'_> {
+        // Lock order: the prune gate, then the write lock (a prune chunk takes
+        // them in the same order).
+        let gate = self.prune_gate.write().unwrap_or_else(|e| e.into_inner());
+        let write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        CopyBarrier {
+            _write: write,
+            _gate: gate,
+        }
+    }
+
     #[cfg(feature = "native")]
     pub fn prune_terminal_instances(
         &self,
@@ -7978,6 +8007,11 @@ impl ReadStore {
         self.path.as_deref()
     }
 
+    /// The durable terminal archive this store writes, when it has one.
+    pub fn terminal_archive(&self) -> Option<&Path> {
+        self.archive_path.as_deref()
+    }
+
     /// Opens a second connection to this shard's database file for the decoupled
     /// adaptive pruner (see [`prune_oldest_terminal`]). Returns `Ok(None)` for an
     /// in-memory store (a second connection would be a distinct empty database),
@@ -8037,6 +8071,7 @@ impl ReadStore {
             // The write lock is taken inside, for the delete only: archive I/O
             // runs outside it so it never blocks the exporter (#1781).
             let evicted = {
+                let _gate = self.prune_gate.read().unwrap_or_else(|e| e.into_inner());
                 match prune_oldest_terminal_gated(
                     conn,
                     want,

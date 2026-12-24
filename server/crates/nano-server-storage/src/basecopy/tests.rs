@@ -106,6 +106,33 @@ impl Node {
     fn permit(&self) -> CheckpointPermit {
         self.shared.try_checkpoint_permit().expect("gate free")
     }
+
+    fn sources(&self) -> BaseCopySources {
+        BaseCopySources {
+            read_model: self.dir.join("read-model.sqlite"),
+            ..BaseCopySources::default()
+        }
+    }
+
+    fn copy(&self, dest: &Path) -> io::Result<Manifest> {
+        self.copy_with(dest, &self.sources(), &|_| {})
+    }
+
+    fn copy_with(
+        &self,
+        dest: &Path,
+        sources: &BaseCopySources,
+        stage: &dyn Fn(CopyStage),
+    ) -> io::Result<Manifest> {
+        create_base_copy(
+            &self.shared,
+            self.permit(),
+            &self.store,
+            dest,
+            sources,
+            stage,
+        )
+    }
 }
 
 /// Every table of a SQLite file, row by row, in a stable order.
@@ -175,13 +202,7 @@ fn an_unclassified_file_fails_the_copy() {
     fs::write(node.dir.join("mystery.dat"), b"?").unwrap();
     assert_eq!(unclassified(&node.dir).unwrap(), vec!["mystery.dat"]);
     let dest = temp_dir("unknown-file-dest");
-    let err = create_base_copy(
-        &node.shared,
-        &node.permit(),
-        &dest,
-        &BaseCopyOptions::default(),
-    )
-    .unwrap_err();
+    let err = node.copy(&dest).unwrap_err();
     assert!(err.to_string().contains("mystery.dat"), "{err}");
     assert!(verify_base_copy(&dest).is_err(), "no manifest was written");
 }
@@ -191,13 +212,7 @@ fn a_pending_read_model_reseed_refuses_the_copy() {
     let node = Node::loaded("reseed", 0);
     fs::write(node.dir.join(format!("{RESEED_PENDING_PREFIX}0.1")), b"x").unwrap();
     let dest = temp_dir("reseed-dest");
-    let err = create_base_copy(
-        &node.shared,
-        &node.permit(),
-        &dest,
-        &BaseCopyOptions::default(),
-    )
-    .unwrap_err();
+    let err = node.copy(&dest).unwrap_err();
     assert!(err.to_string().contains("refused"), "{err}");
 }
 
@@ -208,9 +223,11 @@ fn the_copy_needs_the_permit_of_the_journal_it_copies() {
     let foreign = other.try_checkpoint_permit().unwrap();
     let err = create_base_copy(
         &node.shared,
-        &foreign,
+        foreign,
+        &node.store,
         &temp_dir("permit-dest"),
-        &BaseCopyOptions::default(),
+        &node.sources(),
+        &|_| {},
     )
     .unwrap_err();
     assert!(err.to_string().contains("checkpoint permit"), "{err}");
@@ -223,13 +240,7 @@ fn the_copy_recovers_the_source_state_at_the_base_position() {
     for unexported in [0, 7] {
         let node = Node::loaded(&format!("at-b-{unexported}"), unexported);
         let dest = temp_dir(&format!("at-b-{unexported}-dest"));
-        let manifest = create_base_copy(
-            &node.shared,
-            &node.permit(),
-            &dest,
-            &BaseCopyOptions::default(),
-        )
-        .unwrap();
+        let manifest = node.copy(&dest).unwrap();
         let b = (node.events.len() - unexported) as u64;
         assert_eq!(manifest.base_position, b);
         assert!(manifest.snapshot_covered > 0 && manifest.snapshot_covered <= b);
@@ -250,13 +261,7 @@ fn the_copy_recovers_the_source_state_at_the_base_position() {
 fn an_incomplete_or_corrupt_copy_is_refused() {
     let node = Node::loaded("refuse", 3);
     let dest = temp_dir("refuse-dest");
-    let manifest = create_base_copy(
-        &node.shared,
-        &node.permit(),
-        &dest,
-        &BaseCopyOptions::default(),
-    )
-    .unwrap();
+    let manifest = node.copy(&dest).unwrap();
     verify_base_copy(&dest).unwrap();
 
     // Corrupt: one flipped byte in the journal.
@@ -288,6 +293,19 @@ fn an_incomplete_or_corrupt_copy_is_refused() {
     ));
     fs::write(dest.join(&snap.path), saved).unwrap();
 
+    // Incomplete: the in-progress marker is back (cut off after the manifest).
+    fs::write(dest.join(IN_PROGRESS_NAME), b"").unwrap();
+    assert!(matches!(
+        verify_base_copy(&dest),
+        Err(BaseCopyError::Incomplete)
+    ));
+    assert!(matches!(
+        startup_check(&dest),
+        Err(BaseCopyError::Incomplete)
+    ));
+    fs::remove_file(dest.join(IN_PROGRESS_NAME)).unwrap();
+    startup_check(&dest).unwrap();
+
     // Incomplete: no manifest (the copy was cut off before its last step).
     fs::remove_file(dest.join(MANIFEST_NAME)).unwrap();
     assert!(matches!(
@@ -303,13 +321,7 @@ fn the_destination_must_be_empty() {
     let dest = temp_dir("dest-empty-dest");
     fs::create_dir_all(&dest).unwrap();
     fs::write(dest.join("old"), b"x").unwrap();
-    let err = create_base_copy(
-        &node.shared,
-        &node.permit(),
-        &dest,
-        &BaseCopyOptions::default(),
-    )
-    .unwrap_err();
+    let err = node.copy(&dest).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
 }
 
@@ -325,8 +337,9 @@ fn a_destination_inside_a_copied_source_is_refused() {
     let alias = temp_dir("nested-dest-alias");
     #[cfg(unix)]
     std::os::unix::fs::symlink(&ext, &alias).unwrap();
-    let opts = BaseCopyOptions {
+    let opts = BaseCopySources {
         external: vec![("history-archive".into(), ext.clone())],
+        ..node.sources()
     };
     let _ = &alias;
     #[cfg_attr(not(unix), allow(unused_mut))]
@@ -336,7 +349,7 @@ fn a_destination_inside_a_copied_source_is_refused() {
     for dest in dests {
         let before_src = listing(&node.dir);
         let before_ext = listing(&ext);
-        let err = create_base_copy(&node.shared, &node.permit(), &dest, &opts).unwrap_err();
+        let err = node.copy_with(&dest, &opts, &|_| {}).unwrap_err();
         assert_eq!(
             err.kind(),
             io::ErrorKind::InvalidInput,
@@ -418,7 +431,10 @@ fn sqlite_copies_hold_every_job_once_while_the_archiver_moves_them() {
     let mut copies = 0;
     while !archiver.is_finished() || copies < 3 {
         let dest = dir.join(format!("copy-{copies}.sqlite"));
-        backup_sqlite(&db, &dest).unwrap();
+        PinnedDb::open(&db)
+            .unwrap()
+            .backup_to(&dest, u64::MAX)
+            .unwrap();
         let conn = Connection::open(&dest).unwrap();
         let keys = |table: &str| -> Vec<u64> {
             conn.prepare(&format!("SELECT key FROM {table}"))
@@ -448,13 +464,7 @@ fn the_rebase_floor_is_copied_and_recovery_accepts_the_copy() {
     let node = Node::loaded("rebase-floor", 0);
     crate::seglog::write_rebase_floor(&node.dir, None, 1).unwrap();
     let dest = temp_dir("rebase-floor-dest");
-    let manifest = create_base_copy(
-        &node.shared,
-        &node.permit(),
-        &dest,
-        &BaseCopyOptions::default(),
-    )
-    .unwrap();
+    let manifest = node.copy(&dest).unwrap();
     assert_eq!(
         std::fs::read(dest.join("journal.rebase-floor")).unwrap(),
         std::fs::read(node.dir.join("journal.rebase-floor")).unwrap()
@@ -470,4 +480,218 @@ fn listing(dir: &Path) -> Vec<std::ffi::OsString> {
         .collect();
     v.sort();
     v
+}
+
+/// ADR 0074 (b): the copy holds the whole journal a replay needs, so a copy
+/// whose snapshot a newer build cannot load migrates by replay instead of
+/// failing for want of the events before the snapshot.
+#[test]
+fn a_copy_whose_snapshot_cannot_be_loaded_migrates_by_replay() {
+    let node = Node::loaded("migrate", 2);
+    let dest = temp_dir("migrate-dest");
+    let manifest = node.copy(&dest).unwrap();
+    let b = manifest.base_position;
+    // The copy holds the hot segments before the snapshot, too.
+    let hot_before_c = manifest.files.iter().any(|f| {
+        seglog::is_seg_file(&f.path).is_some_and(|start| start < manifest.snapshot_covered)
+    });
+    assert!(hot_before_c, "{:?}", manifest.files);
+    retire_startup_check(&dest).unwrap();
+    crate::seglog::tests::bump_snapshot_header_to_future(
+        &dest.join(format!("snapshot.{:020}.bin", manifest.snapshot_covered)),
+    );
+    let (engine, recovery) = seglog::recover(&dest).unwrap();
+    assert_eq!(recovery.total_events, b);
+    let reference = Engine::replay(node.events[..b as usize].iter().cloned());
+    assert_eq!(engine_json(&engine), engine_json(&reference));
+}
+
+/// ADR 0074 (c): `B` inside a SEALED segment (the read model behind the last
+/// seal): that segment's first events are streamed into the copy's active
+/// segment and the rest of the journal is left out.
+#[test]
+fn a_base_inside_a_sealed_segment_is_cut_record_by_record() {
+    let mut node = Node::loaded("straddle", 0);
+    let active_start = node.shared.active_start.load(Ordering::Acquire) as usize;
+    // Rebuild the read model three events short of the last seal.
+    drop(std::mem::replace(
+        &mut node.store,
+        ReadStore::open(None).unwrap(),
+    ));
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = fs::remove_file(node.dir.join(format!("read-model.sqlite{suffix}")));
+    }
+    node.store = ReadStore::open(Some(&node.dir.join("read-model.sqlite"))).unwrap();
+    node.exported = 0;
+    node.export_up_to(active_start - 3);
+    let dest = temp_dir("straddle-dest");
+    let manifest = node.copy(&dest).unwrap();
+    let b = manifest.base_position;
+    assert_eq!(b as usize, active_start - 3);
+    let (engine, recovery, _) = recover_base_copy(&dest).unwrap();
+    assert_eq!(recovery.total_events, b);
+    let reference = Engine::replay(node.events[..b as usize].iter().cloned());
+    assert_eq!(engine_json(&engine), engine_json(&reference));
+}
+
+/// ADR 0074 (h): the copy is the state at the barrier, whatever the node does
+/// after it: compared with a reference taken at `B`, no exemption for rows the
+/// node touches later.
+#[test]
+fn the_copy_is_the_state_at_the_barrier_while_the_node_keeps_writing() {
+    let node = Node::loaded("at-barrier", 9);
+    let db = node.dir.join("read-model.sqlite");
+    let dest = temp_dir("at-barrier-dest");
+    let reference = std::cell::RefCell::new(None);
+    let store = &node.store;
+    let rest: Vec<&Event> = node.events[node.exported..].iter().collect();
+    let manifest = node
+        .copy_with(&dest, &node.sources(), &|stage| match stage {
+            CopyStage::Pinned => *reference.borrow_mut() = Some(dump_tables(&db)),
+            // The node projects the rest and moves jobs while the copy runs.
+            CopyStage::Copying => {
+                store.export(&rest).unwrap();
+                store.archive_cold_jobs(u64::MAX / 2, 100).unwrap();
+            }
+        })
+        .unwrap();
+    assert_eq!(manifest.base_position, node.exported as u64);
+    let reference = reference.into_inner().expect("reference taken at B");
+    assert_ne!(dump_tables(&db), reference, "the source moved on");
+    assert_eq!(dump_tables(&dest.join("read-model.sqlite")), reference);
+    recover_base_copy(&dest).unwrap();
+}
+
+/// ADR 0074 (e): a copy cut off mid-way holds the in-progress marker and is
+/// refused, by verification and by the startup check, before anything opens it.
+#[test]
+fn a_copy_cut_off_midway_is_refused_at_startup() {
+    let node = Node::loaded("cut-off", 0);
+    let dest = temp_dir("cut-off-dest");
+    let cut = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        node.copy_with(&dest, &node.sources(), &|stage| {
+            if stage == CopyStage::Copying {
+                panic!("killed mid-copy");
+            }
+        })
+    }));
+    assert!(cut.is_err());
+    assert!(dest.join(IN_PROGRESS_NAME).exists());
+    assert!(matches!(
+        startup_check(&dest),
+        Err(BaseCopyError::Incomplete)
+    ));
+    assert!(recover_base_copy(&dest).is_err());
+    // A copy is not a source: the marker refuses a copy of it.
+    assert_eq!(classify(IN_PROGRESS_NAME), Some(Disposition::Refused));
+}
+
+/// ADR 0074 (e): a complete copy passes the startup check until its first
+/// start retires it; an ordinary directory always passes.
+#[test]
+fn the_startup_check_is_retired_after_the_first_start() {
+    let node = Node::loaded("retire", 0);
+    startup_check(&node.dir).unwrap();
+    let dest = temp_dir("retire-dest");
+    node.copy(&dest).unwrap();
+    startup_check(&dest).unwrap();
+    fs::write(dest.join(ACTIVE_NAME), b"tampered\n").unwrap();
+    assert!(matches!(
+        startup_check(&dest),
+        Err(BaseCopyError::Corrupt(_))
+    ));
+    retire_startup_check(&dest).unwrap();
+    startup_check(&dest).unwrap();
+    retire_startup_check(&dest).unwrap();
+}
+
+/// ADR 0074 (a): a pinned store whose WAL grows past the budget aborts the
+/// copy, and the cut-off copy is refused.
+#[test]
+fn a_wal_past_the_budget_aborts_the_copy() {
+    let node = Node::loaded("wal-budget", 0);
+    let spill = node.dir.join("var-spill.sqlite");
+    let writer = Connection::open(&spill).unwrap();
+    writer
+        .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t(v BLOB);")
+        .unwrap();
+    let dest = temp_dir("wal-budget-dest");
+    let sources = BaseCopySources {
+        sqlite: vec![("var-spill.sqlite".into(), spill.clone())],
+        wal_budget_bytes: 256 * 1024,
+        ..node.sources()
+    };
+    // The node keeps writing the pinned store while the copy runs.
+    let err = node
+        .copy_with(&dest, &sources, &|stage| {
+            if stage == CopyStage::Copying {
+                for _ in 0..64 {
+                    writer
+                        .execute("INSERT INTO t VALUES (zeroblob(16384))", [])
+                        .unwrap();
+                }
+            }
+        })
+        .unwrap_err();
+    assert!(err.to_string().contains("budget"), "{err}");
+    assert!(matches!(
+        startup_check(&dest),
+        Err(BaseCopyError::Incomplete)
+    ));
+}
+
+/// ADR 0074 (a), (d): the history archive is copied as it stood at the
+/// barrier: bytes appended after it are not in the copy.
+#[test]
+fn an_external_directory_is_copied_as_it_stood_at_the_barrier() {
+    let node = Node::loaded("ext-prefix", 0);
+    let ext = temp_dir("ext-prefix-src");
+    fs::create_dir_all(ext.join("p0")).unwrap();
+    fs::write(ext.join("p0/manifest.ndjson"), b"{\"seg\":1}\n").unwrap();
+    fs::write(ext.join("p0/seg-1.ndjson.gz"), b"segment").unwrap();
+    let sources = BaseCopySources {
+        external: vec![("history-archive".into(), ext.clone())],
+        ..node.sources()
+    };
+    let dest = temp_dir("ext-prefix-dest");
+    node.copy_with(&dest, &sources, &|stage| {
+        if stage == CopyStage::Copying {
+            use std::io::Write as _;
+            let mut m = OpenOptions::new()
+                .append(true)
+                .open(ext.join("p0/manifest.ndjson"))
+                .unwrap();
+            m.write_all(b"{\"seg\":2}\n").unwrap();
+            fs::write(ext.join("p0/seg-2.ndjson.gz"), b"later").unwrap();
+        }
+    })
+    .unwrap();
+    let copied = dest.join("external/history-archive/p0");
+    assert_eq!(
+        fs::read(copied.join("manifest.ndjson")).unwrap(),
+        b"{\"seg\":1}\n"
+    );
+    assert!(copied.join("seg-1.ndjson.gz").exists());
+    assert!(!copied.join("seg-2.ndjson.gz").exists());
+    verify_base_copy(&dest).unwrap();
+}
+
+/// ADR 0074 (a): the barrier stops the cold-jobs archiver and projection.
+#[test]
+fn the_copy_barrier_stops_the_writers() {
+    let node = Node::loaded("barrier", 0);
+    let store = &node.store;
+    let done = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let barrier = store.copy_barrier();
+        let mover = s.spawn(|| {
+            store.archive_cold_jobs(u64::MAX / 2, 10).unwrap();
+            done.store(true, Ordering::SeqCst);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!done.load(Ordering::SeqCst), "a move ran under the barrier");
+        drop(barrier);
+        mover.join().unwrap();
+    });
+    assert!(done.load(Ordering::SeqCst));
 }

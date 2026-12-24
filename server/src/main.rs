@@ -3501,6 +3501,9 @@ impl ServerImpl {
                 .unwrap_or_else(|| " (in-memory)".to_string());
             match varspill::VarSpillStore::open(path.as_deref()) {
                 Ok(store) => {
+                    if let Some(p) = path.as_deref() {
+                        base_copy_trigger::pin_store("var-spill.sqlite", p);
+                    }
                     let config = SpillConfig {
                         store: Arc::new(store),
                         var: var_cfg.map(|(_, cfg)| cfg),
@@ -40619,14 +40622,22 @@ fn health_response(report: &snapshot_health::HealthReport) -> Response {
 /// no compaction runs while it reads; see
 /// [`nano_server_storage::basecopy`].
 mod base_copy_trigger {
-    use std::path::PathBuf;
-    use std::sync::{Arc, OnceLock};
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
-    use nano_server_storage::basecopy::{self, BaseCopyOptions};
+    use nano_server_storage::basecopy::{self, BaseCopySources, CopyStage};
     use nano_server_storage::seglog::SegShared;
 
     pub(crate) const ENABLE_ENV: &str = "NANOBPMN_DEBUG_BASE_COPY";
+    /// Test hook: the read model as it stood at the barrier is written here.
+    const REFERENCE_ENV: &str = "NANOBPMN_DEBUG_BASE_COPY_REFERENCE";
+    /// Test hook: once the copy has started writing, this file is created and
+    /// the copy waits (at most [`HOLD_MAX`]) until it is removed.
+    const HOLD_ENV: &str = "NANOBPMN_DEBUG_BASE_COPY_HOLD";
+    const HOLD_MAX: Duration = Duration::from_secs(60);
+    /// The WAL budget of a pinned store, in bytes (default 1 GiB).
+    const WAL_BUDGET_ENV: &str = "NANOBPMN_BASE_COPY_WAL_BUDGET_BYTES";
 
     /// How long the copy waits for the read model to project the newest
     /// snapshot's coverage before it gives up.
@@ -40643,9 +40654,22 @@ mod base_copy_trigger {
     /// node's pruner and cold reads use.
     static ARCHIVE_DIR: OnceLock<PathBuf> = OnceLock::new();
 
+    /// The SQLite stores the node opened beside the read model (variable
+    /// spill, variable store), at the paths it opened them: name in the copy,
+    /// path on the source.
+    static STORES: Mutex<Vec<(String, PathBuf)>> = Mutex::new(Vec::new());
+
     /// Pins the startup-resolved archive directory the copy captures.
     pub(crate) fn pin_archive_dir(dir: PathBuf) {
         let _ = ARCHIVE_DIR.set(dir);
+    }
+
+    /// Records a SQLite store the node opened, for the copy.
+    pub(crate) fn pin_store(name: &str, path: &Path) {
+        let mut stores = STORES.lock().unwrap_or_else(|e| e.into_inner());
+        if !stores.iter().any(|(n, _)| n == name) {
+            stores.push((name.to_string(), path.to_path_buf()));
+        }
     }
 
     pub(crate) fn enabled() -> bool {
@@ -40667,21 +40691,69 @@ mod base_copy_trigger {
         dest: String,
     }
 
-    /// The copy's external stores. A `local` document store is refused until
-    /// the copy captures it: a copy without it would lose every attachment.
-    fn options() -> Result<BaseCopyOptions, &'static str> {
+    /// The copy's sources: the paths the running node uses (#4329 review).
+    /// A `local` document store is refused until the copy captures it: a copy
+    /// without it would lose every attachment.
+    fn sources(shard: &nanobpmn_read_model::ReadStore) -> Result<BaseCopySources, String> {
         if std::env::var("NANOBPM_DOCUMENT_STORE")
             .is_ok_and(|v| v.trim().eq_ignore_ascii_case("local"))
         {
             return Err(
-                "base copy refused: NANOBPM_DOCUMENT_STORE=local is not captured by the copy yet\n",
+                "base copy refused: NANOBPM_DOCUMENT_STORE=local is not captured by the copy yet\n"
+                    .into(),
             );
         }
-        let mut opts = BaseCopyOptions::default();
-        if let Some(dir) = ARCHIVE_DIR.get() {
-            opts.external.push(("history-archive".into(), dir.clone()));
+        let Some(read_model) = shard.path() else {
+            return Err("base copy refused: the read model is in memory\n".into());
+        };
+        let mut sources = BaseCopySources {
+            read_model: read_model.to_path_buf(),
+            ..BaseCopySources::default()
+        };
+        if let Some(archive) = shard.terminal_archive() {
+            sources.sqlite.push((
+                "read-model.terminal-archive.sqlite".into(),
+                archive.to_path_buf(),
+            ));
         }
-        Ok(opts)
+        for (name, path) in STORES.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            if path.exists() {
+                sources.sqlite.push((name.clone(), path.clone()));
+            }
+        }
+        if let Some(dir) = ARCHIVE_DIR.get() {
+            sources
+                .external
+                .push(("history-archive".into(), dir.clone()));
+        }
+        sources.wal_budget_bytes = std::env::var(WAL_BUDGET_ENV)
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0);
+        Ok(sources)
+    }
+
+    /// The test hooks (see [`REFERENCE_ENV`], [`HOLD_ENV`]).
+    fn stage(read_model: &Path, stage: CopyStage) {
+        match stage {
+            CopyStage::Pinned => {
+                if let Some(path) = std::env::var_os(REFERENCE_ENV)
+                    && let Err(e) = basecopy::reference_copy(read_model, Path::new(&path))
+                {
+                    tracing::warn!("base copy reference: {e}");
+                }
+            }
+            CopyStage::Copying => {
+                if let Some(path) = std::env::var_os(HOLD_ENV) {
+                    let path = PathBuf::from(path);
+                    let _ = std::fs::write(&path, b"");
+                    let held = Instant::now();
+                    while path.exists() && held.elapsed() < HOLD_MAX {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                }
+            }
+        }
     }
 
     pub(crate) async fn route(
@@ -40697,19 +40769,26 @@ mod base_copy_trigger {
             )
                 .into_response();
         };
-        let opts = match options() {
-            Ok(opts) => opts,
+        let Some(shard) = source.store.shard_for_partition(0) else {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "base copy unavailable: no read-model shard for partition 0\n",
+            )
+                .into_response();
+        };
+        let sources = match sources(&shard) {
+            Ok(sources) => sources,
             Err(msg) => return (StatusCode::CONFLICT, msg).into_response(),
         };
         let started = Instant::now();
-        // The compaction hold: no checkpoint or compaction until the copy ends.
+        // No checkpoint, seal or compaction while the copy pins the journal.
         let permit = source.shared.checkpoint_permit().await;
         // The copy's read model must cover the newest snapshot (R >= C).
         let covered = match basecopy::latest_snapshot_covered(&source.shared.dir) {
             Ok(c) => c,
             Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}\n")).into_response(),
         };
-        while (source.store.exported_position() as u64) < covered {
+        while (shard.exported_position() as u64) < covered {
             if started.elapsed() > EXPORT_WAIT {
                 return (
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -40722,9 +40801,10 @@ mod base_copy_trigger {
         let shared = Arc::clone(&source.shared);
         let dest = PathBuf::from(q.dest);
         let result = tokio::task::spawn_blocking(move || {
-            let result = basecopy::create_base_copy(&shared, &permit, &dest, &opts);
-            drop(permit);
-            result
+            let read_model = sources.read_model.clone();
+            basecopy::create_base_copy(&shared, permit, &shard, &dest, &sources, &|s| {
+                stage(&read_model, s)
+            })
         })
         .await;
         match result {
@@ -42905,6 +42985,17 @@ async fn main() {
     memory::enable_background_thread();
     // Resolve where the journal (durable event log) and read-model database live.
     let (journal_path, db_path) = resolve_data_paths();
+    // A base copy cut off mid-way, or one that fails its checksums, is refused
+    // before any store is opened or changed (#4329). The check is retired after
+    // the first successful start.
+    let copy_dirs = base_copy_dirs(journal_path.as_deref(), db_path.as_deref());
+    for dir in &copy_dirs {
+        if let Err(e) = nano_server_storage::basecopy::startup_check(dir) {
+            tracing::error!("{}: {e}", dir.display());
+            eprintln!("nanobpm: refusing to start on {}: {e}", dir.display());
+            std::process::exit(2);
+        }
+    }
 
     let server = match journal_path {
         Some(journal_path) => {
@@ -42945,6 +43036,7 @@ async fn main() {
                 let path = dir.join("var-store.sqlite");
                 match varstore::VarStore::open(Some(&path)) {
                     Ok(vs) => {
+                        base_copy_trigger::pin_store("var-store.sqlite", &path);
                         tracing::info!(
                             "lean snapshots enabled: authoritative var store at {} ({} instance(s))",
                             path.display(),
@@ -43354,6 +43446,12 @@ async fn main() {
                 tracing::info!("started a fresh journal at {}", journal_path.display());
             }
 
+            // The node recovered the copy: its startup check is retired.
+            for dir in &copy_dirs {
+                if let Err(e) = nano_server_storage::basecopy::retire_startup_check(dir) {
+                    tracing::warn!("retiring the base-copy check in {}: {e}", dir.display());
+                }
+            }
             if let Some(shared) = seg_shared.clone() {
                 base_copy_trigger::register(Arc::clone(&shared), server.store.clone());
                 spawn_storage_usage_sampler(shared, server.engine.all().to_vec());
@@ -45626,6 +45724,22 @@ async fn reap_supervised_projects() {
         tracing::info!("stopping supervised project runs");
         nano_server_console::projects::supervisor().stop_all().await;
     }
+}
+
+/// The directories a base copy may have been restored into: the journal's and
+/// the read model's, once each (#4329).
+fn base_copy_dirs(journal: Option<&Path>, db: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for path in [journal, db].into_iter().flatten() {
+        let dir = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+            _ => PathBuf::from("."),
+        };
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs
 }
 
 /// Resolves the journal and read-model database paths from the environment.

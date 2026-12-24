@@ -64,7 +64,14 @@ struct Server {
 
 impl Server {
     fn boot(data: &Path) -> Self {
+        Self::boot_with(data, &[])
+    }
+
+    fn boot_with(data: &Path, env: &[(&str, &Path)]) -> Self {
         let mut command = common::server_command();
+        for (k, v) in env {
+            command.env(k, v);
+        }
         command
             .env("NANOBPMN_JOURNAL", data.join("journal.jsonl"))
             .env("PORT", "0")
@@ -256,34 +263,28 @@ fn dump(db: &Path) -> BTreeMap<String, (Vec<String>, Vec<String>)> {
                 .collect();
             (t, (names, rows))
         })
-        .fold(BTreeMap::new(), |mut tables, (t, (names, rows))| {
-            // The archiver moves terminal jobs from `jobs` to `jobs_cold`
-            // (same columns) at any time: compare them as one table.
-            let t = if t == "jobs_cold" {
-                "jobs".to_string()
-            } else {
-                t
-            };
-            let entry: &mut (Vec<String>, Vec<String>) = tables.entry(t).or_default();
-            entry.0 = names;
-            entry.1.extend(rows);
-            entry.1.sort();
-            tables
+        .map(|(t, (names, mut rows))| {
+            rows.sort();
+            (t, (names, rows))
         })
+        .collect()
 }
 
 /// The copy taken under load is the source at `B`: the engine state is the
 /// replay of the source's first `B` journal events, and the read model is the
-/// source's read model as it stood at `B`. The source keeps running; its read
-/// model is captured with a second base copy once the load has stopped and the
-/// exporter has drained, and the rows the copy holds must all be in it
-/// unchanged (dates included) unless a later event changed them.
+/// source's read model as it stood at `B`: the server writes a reference of
+/// its read model under the copy barrier, and every table of the copy equals
+/// it row for row, with no exemption for rows the load touched later.
 #[test]
 fn a_base_copy_taken_under_load_recovers_the_source_at_b() {
     let scratch = Scratch::new("under-load");
     let data = scratch.0.join("source");
     std::fs::create_dir_all(&data).unwrap();
-    let mut server = Server::boot(&data);
+    let reference_db = scratch.0.join("reference.sqlite");
+    let mut server = Server::boot_with(
+        &data,
+        &[("NANOBPMN_DEBUG_BASE_COPY_REFERENCE", &reference_db)],
+    );
     // History with end dates before the copy.
     for _ in 0..40 {
         create_instance(&server);
@@ -299,6 +300,7 @@ fn a_base_copy_taken_under_load_recovers_the_source_at_b() {
     stop.store(true, Ordering::Relaxed);
     let ops = load.join().unwrap();
     assert_eq!(status, 200, "base copy: {body}");
+    eprintln!("base copy under load: {body}");
     assert!(ops > 0, "the load ran");
     let b: u64 = fields["base_position"].parse().unwrap();
 
@@ -320,12 +322,7 @@ fn a_base_copy_taken_under_load_recovers_the_source_at_b() {
         "engine state at B"
     );
 
-    // Every read-model table of the copy against the source's read model at
-    // B. The source's read model moved on past B, so bring it to the end of
-    // its journal (restart; the exporter catches up), then compare row by
-    // row: a row that differs, or exists on one side only, must belong to an
-    // entity a journal event at or after B touched. Every other row, dates
-    // included, is identical.
+    // Every read-model table of the copy is the source's read model at B.
     let copy_tables = dump(&dest.join("read-model.sqlite"));
     assert!(
         copy_tables
@@ -333,47 +330,11 @@ fn a_base_copy_taken_under_load_recovers_the_source_at_b() {
             .is_some_and(|(_, r)| !r.is_empty()),
         "history copied"
     );
-    let total = source.total_events;
-    let restarted = Server::boot(&data);
-    let started = Instant::now();
-    while exported_position(&data.join("read-model.sqlite")) < total {
-        assert!(
-            started.elapsed() < Duration::from_secs(60),
-            "exporter caught up"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    drop(restarted);
-    let source_tables = dump(&data.join("read-model.sqlite"));
-    let touched = numbers_in(&source.events[b as usize..]);
-    let mut compared = 0;
-    for (table, (names, rows)) in &copy_tables {
-        if table == "meta" {
-            continue;
-        }
-        let empty = (Vec::new(), Vec::new());
-        let (_, theirs) = source_tables.get(table).unwrap_or(&empty);
-        // The entity a row belongs to: its process instance when the table
-        // has one, else its own key (first column).
-        let entity_col = names
-            .iter()
-            .position(|n| n == "process_instance_key")
-            .or_else(|| names.iter().position(|n| n == "instance_key"))
-            .unwrap_or(0);
-        let only_copy = rows.iter().filter(|r| theirs.binary_search(r).is_err());
-        let only_source = theirs.iter().filter(|r| rows.binary_search(r).is_err());
-        for row in only_copy.chain(only_source) {
-            let key = number_at(row, entity_col);
-            assert!(
-                key.is_some_and(|k| touched.contains(&k)),
-                "table {table}: row {row} differs between the copy and the source at B (in copy: {}, in source: {})",
-                rows.binary_search(row).is_ok(),
-                theirs.binary_search(row).is_ok()
-            );
-        }
-        compared += rows.len();
-    }
-    assert!(compared > 0);
+    assert_eq!(
+        copy_tables,
+        dump(&reference_db),
+        "the read model at B, row for row"
+    );
 
     // A node starts on the copy and serves its history.
     let on_copy = Server::boot(&dest);
@@ -385,67 +346,21 @@ fn a_base_copy_taken_under_load_recovers_the_source_at_b() {
     assert_eq!(status, 200, "{body}");
 }
 
-fn exported_position(db: &Path) -> u64 {
-    rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .and_then(|c| {
-            c.query_row(
-                "SELECT v FROM meta WHERE k = 'exported_position'",
-                [],
-                |r| r.get::<_, i64>(0),
-            )
-        })
-        .map_or(0, |v| v as u64)
-}
-
-/// Every entity key (`*instance_key`, `job_key`) the JSON of `events` names.
-fn numbers_in(events: &[nanobpmn_engine_core::Event]) -> std::collections::BTreeSet<i64> {
-    fn walk(v: &serde_json::Value, out: &mut std::collections::BTreeSet<i64>) {
-        match v {
-            serde_json::Value::Array(a) => a.iter().for_each(|v| walk(v, out)),
-            serde_json::Value::Object(o) => {
-                for (k, v) in o {
-                    if (k.ends_with("instance_key") || k == "job_key")
-                        && let Some(i) = v.as_i64()
-                    {
-                        out.insert(i);
-                    }
-                    walk(v, out);
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut out = std::collections::BTreeSet::new();
-    for e in events {
-        walk(&serde_json::to_value(e).unwrap(), &mut out);
-    }
-    out
-}
-
-/// The integer in column `col` of a dumped row.
-fn number_at(row: &str, col: usize) -> Option<i64> {
-    let first = row.split('|').nth(col)?;
-    let digits: String = first
-        .chars()
-        .skip_while(|c| !c.is_ascii_digit() && *c != '-')
-        .take_while(|c| c.is_ascii_digit() || *c == '-')
-        .collect();
-    digits.parse().ok()
-}
-
 /// Killing the source in the middle of a copy leaves its directory valid,
 /// releases the compaction hold (a new copy after the restart succeeds), and
-/// the cut-off copy is refused.
+/// the cut-off copy is refused: by verification, and by a node started on it,
+/// before it opens any store.
 #[test]
 fn killing_the_source_during_a_copy_leaves_it_valid() {
     let scratch = Scratch::new("kill");
     let data = scratch.0.join("source");
     std::fs::create_dir_all(&data).unwrap();
-    let mut server = Server::boot(&data);
-    for _ in 0..200 {
+    let hold = scratch.0.join("hold");
+    let mut server = Server::boot_with(&data, &[("NANOBPMN_DEBUG_BASE_COPY_HOLD", &hold)]);
+    for _ in 0..50 {
         create_instance(&server);
     }
-    complete_jobs(&server, 100);
+    complete_jobs(&server, 25);
     let port = server.port;
     let dest = scratch.0.join("cut");
     let copier = {
@@ -459,21 +374,34 @@ fn killing_the_source_during_a_copy_leaves_it_valid() {
             )
         })
     };
-    std::thread::sleep(Duration::from_millis(20));
+    // Kill at the barrier in the copy, not after a guessed delay.
+    let started = Instant::now();
+    while !hold.exists() {
+        assert!(started.elapsed() < IO_BUDGET, "the copy reached its hold");
+        std::thread::sleep(Duration::from_millis(10));
+    }
     server.kill();
     let _ = copier.join();
 
-    // Whatever the cut left behind is either a complete copy or refused.
-    match basecopy::verify_base_copy(&dest) {
-        Ok(_) => basecopy::recover_base_copy(&dest).map(|_| ()).unwrap(),
-        Err(e) => assert!(
-            matches!(
-                e,
-                basecopy::BaseCopyError::Incomplete | basecopy::BaseCopyError::Corrupt(_)
-            ),
-            "{e}"
-        ),
-    }
+    // The partial copy is refused.
+    assert!(matches!(
+        basecopy::verify_base_copy(&dest),
+        Err(basecopy::BaseCopyError::Incomplete)
+    ));
+    assert!(matches!(
+        basecopy::startup_check(&dest),
+        Err(basecopy::BaseCopyError::Incomplete)
+    ));
+    let listing_before = listing(&dest);
+    let mut on_cut = common::server_command();
+    on_cut
+        .env("NANOBPMN_JOURNAL", dest.join("journal.jsonl"))
+        .env("PORT", "0")
+        .stdout(std::process::Stdio::null());
+    let status = on_cut.status().expect("run a node on the cut copy");
+    assert_eq!(status.code(), Some(2), "a node refuses the cut copy");
+    assert_eq!(listing(&dest), listing_before, "and changes nothing in it");
+
     // The source directory holds only classified files and recovers.
     assert_eq!(basecopy::unclassified(&data).unwrap(), Vec::<String>::new());
     let server = Server::boot(&data);
@@ -484,4 +412,20 @@ fn killing_the_source_during_a_copy_leaves_it_valid() {
     let b: u64 = fields["base_position"].parse().unwrap();
     let (_, recovery, _) = basecopy::recover_base_copy(&again).unwrap();
     assert_eq!(recovery.total_events, b);
+}
+
+/// Every file under `dir` with its length, sorted.
+fn listing(dir: &Path) -> Vec<(PathBuf, u64)> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        let meta = entry.metadata().unwrap();
+        if meta.is_dir() {
+            out.extend(listing(&entry.path()));
+        } else {
+            out.push((entry.path(), meta.len()));
+        }
+    }
+    out.sort();
+    out
 }

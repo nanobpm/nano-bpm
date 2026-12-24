@@ -5,26 +5,30 @@
 //! [`recover`](crate::seglog::recover) path. It is taken from a live node
 //! without stopping it:
 //!
-//! 1. The caller holds the journal directory's
-//!    [`CheckpointPermit`](crate::seglog::CheckpointPermit), so no checkpoint
-//!    and no compaction runs for the whole copy (the compaction hold). The
-//!    newest snapshot and every journal segment from that snapshot onwards
-//!    therefore stay on disk until the copy has read them.
-//! 2. Every SQLite store is copied with the SQLite online backup API in ONE
-//!    step, which is one read transaction: the copy is the store exactly as one
-//!    commit left it. A job the background archiver moves from `jobs` to
-//!    `jobs_cold` is in exactly one of the two tables of that commit, so the
-//!    copy can neither lose it nor hold it twice.
-//! 3. The read-model shard's cursor `R` (its `exported_position` in the backed
-//!    up file) becomes the base position `B`. The journal is copied up to
-//!    exactly `B`: whole sealed segments that end at or below `B` byte for byte,
-//!    and the remainder re-encoded record by record into the copy's active
-//!    segment. The engine state of the copy is the newest snapshot (covering
-//!    `C <= R`) plus the journal events `[C, B)`, so engine state and read
-//!    model agree at `B` when the copy starts.
-//! 4. Every copied file gets a SHA-256 and a size in the manifest, written
-//!    LAST with an atomic rename. [`verify_base_copy`] refuses a copy without a
-//!    manifest (incomplete) or with a file that does not match it (corrupt).
+//! 1. One short barrier fixes the copy. With the journal's
+//!    [`CheckpointPermit`](crate::seglog::CheckpointPermit) held (no
+//!    checkpoint, seal or compaction) and the read model's
+//!    [`copy_barrier`](nanobpmn_read_model::ReadStore::copy_barrier) held (no
+//!    projection, prune chunk or move of jobs from `jobs` to `jobs_cold`), the
+//!    copy reads the read-model cursor `R` as the base position `B`, opens a
+//!    read transaction on every SQLite store, opens every journal file it
+//!    needs and records the length of every file of the history archive. The
+//!    barrier is then released: the copy itself runs while the node works.
+//! 2. Every SQLite store is backed up from its pinned read transaction, so
+//!    each is exactly the commit it held at the barrier. A job the archiver
+//!    moves to `jobs_cold` is in one of the two tables of that commit. While
+//!    pinned, a WAL cannot be checkpointed past the pin; the copy aborts if a
+//!    WAL grows past a byte budget.
+//! 3. The journal is copied through exactly `B`, from its first retained
+//!    event (the cold archive and every hot segment, so a snapshot-format
+//!    migration can replay the copy): whole sealed segments that end at or
+//!    below `B` byte for byte, and the segment holding `B` streamed record by
+//!    record into the copy's active segment.
+//! 4. The in-progress marker is written first and removed last; the manifest
+//!    (SHA-256 and size per file) is written next to last with an atomic
+//!    rename. [`verify_base_copy`] and [`startup_check`] refuse a directory
+//!    with the marker (incomplete) or with a file that does not match the
+//!    manifest (corrupt).
 //!
 //! The data-directory inventory ([`classify`]) names what happens to every
 //! file the node writes. A file it does not know fails the copy, so a new
@@ -39,7 +43,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use nanobpmn_engine_core::{Engine, encode_record_json};
+use nanobpmn_engine_core::Engine;
+use nanobpmn_read_model::ReadStore;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -85,6 +90,10 @@ pub fn classify(name: &str) -> Option<Disposition> {
     }
     if name == MANIFEST_NAME {
         return Some(Regenerated);
+    }
+    if name == IN_PROGRESS_NAME {
+        // A cut-off copy: never a source.
+        return Some(Refused);
     }
     if name == ACTIVE_NAME
         || seglog::is_seg_file(name).is_some()
@@ -182,11 +191,39 @@ pub struct Manifest {
     pub files: Vec<ManifestFile>,
 }
 
-/// Additional directories to copy (document store, history archive): name in
-/// the copy (`external/<name>`) and source directory.
+/// What the copy reads besides the journal directory. The caller passes the
+/// paths the running node actually uses (#4329 review), never names re-derived
+/// from the journal directory.
 #[derive(Clone, Debug, Default)]
-pub struct BaseCopyOptions {
+pub struct BaseCopySources {
+    /// The read-model shard. Its cursor at the barrier is the base position.
+    pub read_model: PathBuf,
+    /// Other SQLite stores (terminal archive, variable spill, variable store):
+    /// the name the store has in the copy, and its path on the source.
+    pub sqlite: Vec<(String, PathBuf)>,
+    /// Directories copied as they stand at the barrier (history archive): the
+    /// label (`external/<label>` in the copy) and the source directory.
     pub external: Vec<(String, PathBuf)>,
+    /// The most a store's WAL may grow while the copy pins it; past it the copy
+    /// aborts (0 = [`DEFAULT_WAL_BUDGET_BYTES`]).
+    pub wal_budget_bytes: u64,
+}
+
+/// The default [`BaseCopySources::wal_budget_bytes`]: 1 GiB.
+pub const DEFAULT_WAL_BUDGET_BYTES: u64 = 1 << 30;
+
+/// The in-progress marker: written first, removed last. A directory that
+/// holds it is a cut-off copy and is refused.
+pub const IN_PROGRESS_NAME: &str = "base-copy.in-progress";
+
+/// Points of the copy a caller can observe (tests stop the copy at them).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CopyStage {
+    /// The state is pinned and the barrier is still held.
+    Pinned,
+    /// The destination holds the in-progress marker and the read model, and
+    /// the rest is still being copied.
+    Copying,
 }
 
 fn invalid(msg: impl Into<String>) -> io::Error {
@@ -205,18 +242,26 @@ pub fn latest_snapshot_covered(dir: &Path) -> io::Result<u64> {
 }
 
 /// Takes a base copy of the single-partition journal directory behind
-/// `shared` into `dest` (absent or empty). The caller proves it holds the
-/// directory's checkpoint gate with `permit`, so no checkpoint or compaction
-/// runs during the copy.
+/// `shared` and the stores in `sources` into `dest` (absent or empty).
+///
+/// One short barrier fixes the copy: with `permit` held (no checkpoint, seal
+/// or compaction) and `store`'s [`copy_barrier`](ReadStore::copy_barrier)
+/// held (no projection, prune or cold-jobs move), it reads the read model's
+/// cursor as the base position `B`, opens a read transaction on every SQLite
+/// store, opens every journal file the copy needs and records the length of
+/// every file of the external directories. Both are released before any byte
+/// is copied; the copy then reads only what it pinned. A store whose WAL grows
+/// past the budget while pinned aborts the copy.
 ///
 /// The read model must have projected at least the newest snapshot's coverage
-/// (`R >= C`); the caller waits for that before calling (a `R < C` copy is
-/// refused, never produced).
+/// (`R >= C`); the caller waits for that first (a copy with `R < C` is refused).
 pub fn create_base_copy(
     shared: &SegShared,
-    permit: &CheckpointPermit,
+    permit: CheckpointPermit,
+    store: &ReadStore,
     dest: &Path,
-    opts: &BaseCopyOptions,
+    sources: &BaseCopySources,
+    stage: &dyn Fn(CopyStage),
 ) -> io::Result<Manifest> {
     if !permit.is_for(shared) {
         return Err(io::Error::other(
@@ -228,32 +273,167 @@ pub fn create_base_copy(
             "base copy supports the single-partition journal layout only",
         ));
     }
-    let src = shared.dir.as_path();
     // Validate before creating anything: a refused nested destination must
     // leave no directory behind inside a source.
-    reject_nested_dest(dest, src, &opts.external)?;
-    prepare_dest(dest)?;
+    let mut read_dirs = vec![shared.dir.clone()];
+    read_dirs.extend(sources.external.iter().map(|(_, d)| d.clone()));
+    reject_nested_dest(dest, &read_dirs)?;
+    if dest.exists() && fs::read_dir(dest)?.next().is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("base copy destination {} is not empty", dest.display()),
+        ));
+    }
+    let pinned = {
+        let _barrier = store.copy_barrier();
+        let pinned = pin(shared, sources)?;
+        stage(CopyStage::Pinned);
+        pinned
+    };
+    drop(permit);
+    write(pinned, dest, sources, stage)
+}
 
+/// A SQLite store held at one committed state by an open read transaction.
+struct PinnedDb {
+    src: PathBuf,
+    conn: Connection,
+}
+
+impl PinnedDb {
+    fn open(src: &Path) -> io::Result<Self> {
+        let to_io = |e: rusqlite::Error| io::Error::other(format!("{}: {e}", src.display()));
+        if !src.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("base copy: SQLite store {} is missing", src.display()),
+            ));
+        }
+        let conn = Connection::open_with_flags(
+            src,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(to_io)?;
+        conn.busy_timeout(Duration::from_secs(30)).map_err(to_io)?;
+        // The first read of a deferred transaction fixes its snapshot.
+        conn.execute_batch("BEGIN DEFERRED").map_err(to_io)?;
+        conn.query_row("SELECT count(*) FROM sqlite_schema", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .map_err(to_io)?;
+        Ok(Self {
+            src: src.to_path_buf(),
+            conn,
+        })
+    }
+
+    /// The read-model cursor in the pinned state.
+    fn exported_position(&self) -> io::Result<u64> {
+        exported_position_in(&self.conn)
+    }
+
+    /// Writes the pinned state to `dst`, a page batch at a time, aborting when
+    /// the source WAL grows past `budget` bytes: the pinned read keeps every
+    /// later commit in the WAL until the copy ends.
+    fn backup_to(&self, dst: &Path, budget: u64) -> io::Result<()> {
+        let src = &self.src;
+        let to_io = |e: rusqlite::Error| io::Error::other(format!("{}: {e}", src.display()));
+        let wal = PathBuf::from(format!("{}-wal", src.display()));
+        let mut to = Connection::open(dst).map_err(to_io)?;
+        {
+            let backup = rusqlite::backup::Backup::new(&self.conn, &mut to).map_err(to_io)?;
+            loop {
+                // The pinned read transaction stays open across steps, so every
+                // step reads the same committed state (no backup restart).
+                let step = backup.step(BACKUP_PAGES_PER_STEP).map_err(to_io)?;
+                let wal_bytes = fs::metadata(&wal).map_or(0, |m| m.len());
+                if wal_bytes > budget {
+                    return Err(io::Error::other(format!(
+                        "base copy aborted: the WAL of {} grew to {wal_bytes} bytes while the copy \
+                         held it, past the budget of {budget} bytes",
+                        src.display()
+                    )));
+                }
+                match step {
+                    rusqlite::backup::StepResult::Done => break,
+                    rusqlite::backup::StepResult::More => {}
+                    _ => std::thread::sleep(Duration::from_millis(10)),
+                }
+            }
+        }
+        // A self-contained file: no WAL beside it in the copy.
+        to.pragma_update(None, "journal_mode", "DELETE")
+            .map_err(to_io)?;
+        drop(to);
+        // A writable handle: Windows refuses `sync_all` on a read-only one.
+        OpenOptions::new().write(true).open(dst)?.sync_all()
+    }
+}
+
+/// Pages per backup step: small enough to check the WAL budget often.
+const BACKUP_PAGES_PER_STEP: std::ffi::c_int = 1024;
+
+/// One journal file the copy reads through a handle opened at the barrier: a
+/// later seal, compaction or archive prune renames or deletes the path, never
+/// the content behind the handle.
+struct PinnedFile {
+    name: String,
+    file: File,
+    /// The bytes the copy may read (the length at the barrier).
+    len: u64,
+}
+
+impl PinnedFile {
+    fn open(path: &Path, name: String) -> io::Result<Self> {
+        let file = File::open(path)?;
+        let len = file.metadata()?.len();
+        Ok(Self { name, file, len })
+    }
+}
+
+/// A sealed segment the copy needs.
+struct PinnedSeg {
+    start: u64,
+    end: u64,
+    file: PinnedFile,
+}
+
+/// Everything the copy reads, fixed at the barrier.
+struct Pinned {
+    base: u64,
+    covered: u64,
+    read_model: PinnedDb,
+    sqlite: Vec<(String, PinnedDb)>,
+    snapshot: Option<PinnedFile>,
+    cold: Vec<PinnedFile>,
+    sealed: Vec<PinnedSeg>,
+    active_start: u64,
+    active: PinnedFile,
+    small: Vec<(String, Vec<u8>)>,
+    external: Vec<PinnedFile>,
+}
+
+/// Pins the copy's state. Runs under the barrier: keep it to opening handles.
+fn pin(shared: &SegShared, sources: &BaseCopySources) -> io::Result<Pinned> {
+    let src = shared.dir.as_path();
     // 1. Inventory: every file must be classified, none may be refused.
-    let mut sqlite = Vec::new();
-    let mut copied = Vec::new();
     let mut names: Vec<String> = Vec::new();
     for entry in fs::read_dir(src)? {
         names.push(entry?.file_name().to_string_lossy().into_owned());
     }
     names.sort();
     let mut unknown = Vec::new();
+    let mut small = Vec::new();
     for name in &names {
         match classify(name) {
             None => unknown.push(name.clone()),
             Some(Disposition::Refused) => {
                 return Err(io::Error::other(format!(
-                    "base copy refused: {name} is present (a repair is pending or the layout is \
-                     multi-partition)"
+                    "base copy refused: {name} is present (a repair is pending, a copy is cut off \
+                     or the layout is multi-partition)"
                 )));
             }
-            Some(Disposition::Sqlite) => sqlite.push(name.clone()),
-            Some(Disposition::Copied) => copied.push(name.clone()),
+            Some(Disposition::Copied) => small.push((name.clone(), fs::read(src.join(name))?)),
             Some(_) => {}
         }
     }
@@ -263,85 +443,277 @@ pub fn create_base_copy(
         )));
     }
 
-    let mut files = Vec::new();
+    // 2. The SQLite stores, the read model first: its cursor R becomes B.
+    let read_model = PinnedDb::open(&sources.read_model)?;
+    let base = read_model.exported_position()?;
+    let mut sqlite = Vec::new();
+    for (name, path) in &sources.sqlite {
+        sqlite.push((name.clone(), PinnedDb::open(path)?));
+    }
 
-    // 2. The newest snapshot, C. Unchanged while the permit is held.
+    // 3. The newest snapshot, C (no checkpoint runs while the permit is held).
     let snapshot = names
         .iter()
         .filter_map(|n| seglog::is_snap_file(n).map(|c| (c, n.clone())))
         .max_by_key(|(c, _)| *c);
     let covered = snapshot.as_ref().map_or(0, |(c, _)| *c);
-
-    // 3. The read model: backed up first, its cursor R becomes B.
-    let read_model = "read-model.sqlite";
-    if !sqlite.iter().any(|n| n == read_model) {
-        return Err(io::Error::other(
-            "base copy needs a durable read model (read-model.sqlite)",
-        ));
-    }
-    backup_sqlite(&src.join(read_model), &dest.join(read_model))?;
-    let r = exported_position(&dest.join(read_model))?;
-    if r < covered {
+    if base < covered {
         return Err(io::Error::other(format!(
-            "base copy: the read model has projected {r} events, fewer than the snapshot covers \
-             ({covered}); retry once the exporter has caught up"
+            "base copy: the read model has projected {base} events, fewer than the snapshot \
+             covers ({covered}); retry once the exporter has caught up"
         )));
     }
     let total = shared.total_events.load(Ordering::Acquire);
-    if r > total {
+    if base > total {
         return Err(invalid(format!(
-            "read model cursor {r} is past the durable journal end {total}"
+            "read model cursor {base} is past the durable journal end {total}"
         )));
     }
-    let base = r;
-    files.push(manifest_entry(dest, read_model)?);
-    // The terminal archive and the variable stores after the read model: each
-    // is consistent on its own (see the module doc and ADR 0074 section 2).
-    for name in &sqlite {
-        if name != read_model {
-            backup_sqlite(&src.join(name), &dest.join(name))?;
-            files.push(manifest_entry(dest, name)?);
+    let snapshot = match snapshot {
+        Some((_, name)) => Some(PinnedFile::open(&src.join(&name), name)?),
+        None => None,
+    };
+
+    // 4. The whole journal a replay needs: the cold archive and every hot
+    // segment below B, not only those past the snapshot, so a snapshot-format
+    // migration on the copy can replay from event 0.
+    let mut cold = Vec::new();
+    for name in names.iter().filter(|n| seglog::is_cold_file(n).is_some()) {
+        cold.push(PinnedFile::open(&src.join(name), name.clone())?);
+    }
+    let listed = shared
+        .sealed
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let mut sealed = Vec::new();
+    for seg in listed.iter().filter(|s| s.start < base) {
+        sealed.push(PinnedSeg {
+            start: seg.start,
+            end: seg.end,
+            file: PinnedFile::open(&seg.path, file_name(&seg.path)?)?,
+        });
+    }
+    // No seal runs while the permit is held, so the active segment's start and
+    // file belong together.
+    let active_start = shared.active_start.load(Ordering::Acquire);
+    let active = PinnedFile::open(&shared.active_path, ACTIVE_NAME.to_string())?;
+
+    // 5. External directories, as they stand now: the pruner appends to the
+    // history archive only between barriers, so each file's length now is a
+    // committed prefix (segments and the manifest lines naming them).
+    let mut external = Vec::new();
+    for (label, dir) in &sources.external {
+        pin_tree(dir, &format!("external/{label}"), &mut external)?;
+    }
+
+    Ok(Pinned {
+        base,
+        covered,
+        read_model,
+        sqlite,
+        snapshot,
+        cold,
+        sealed,
+        active_start,
+        active,
+        small,
+        external,
+    })
+}
+
+/// Opens every regular file under `dir` (staging files excepted).
+fn pin_tree(dir: &Path, prefix: &str, out: &mut Vec<PinnedFile>) -> io::Result<()> {
+    let mut stack = vec![(dir.to_path_buf(), prefix.to_string())];
+    while let Some((at, rel)) = stack.pop() {
+        if !at.exists() {
+            continue;
+        }
+        let mut entries: Vec<_> = fs::read_dir(&at)?.collect::<Result<_, _>>()?;
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.contains(UNIQUE_TMP_INFIX) || name.ends_with(".tmp") {
+                continue;
+            }
+            let child_rel = format!("{rel}/{name}");
+            let ty = entry.file_type()?;
+            if ty.is_dir() {
+                stack.push((entry.path(), child_rel));
+            } else if ty.is_file() {
+                out.push(PinnedFile::open(&entry.path(), child_rel)?);
+            }
         }
     }
+    Ok(())
+}
 
-    // 4. Snapshot, cold archive and journal up to B.
-    if let Some((_, name)) = &snapshot {
-        copy_file(&src.join(name), &dest.join(name))?;
-        files.push(manifest_entry(dest, name)?);
+/// Writes the pinned state into `dest`: the in-progress marker first, the
+/// manifest next to last, the marker's removal last.
+fn write(
+    pinned: Pinned,
+    dest: &Path,
+    sources: &BaseCopySources,
+    stage: &dyn Fn(CopyStage),
+) -> io::Result<Manifest> {
+    let Pinned {
+        base,
+        covered,
+        read_model,
+        sqlite,
+        snapshot,
+        cold,
+        sealed,
+        active_start,
+        active,
+        small,
+        external,
+    } = pinned;
+    let budget = match sources.wal_budget_bytes {
+        0 => DEFAULT_WAL_BUDGET_BYTES,
+        b => b,
+    };
+    fs::create_dir_all(dest)?;
+    if fs::read_dir(dest)?.next().is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("base copy destination {} is not empty", dest.display()),
+        ));
     }
-    for name in &names {
-        if seglog::is_cold_file(name).is_some() {
-            copy_file(&src.join(name), &dest.join(name))?;
-            files.push(manifest_entry(dest, name)?);
-        }
-    }
-    files.extend(copy_journal(shared, dest, covered, base)?);
+    write_synced(&dest.join(IN_PROGRESS_NAME), b"")?;
+    seglog::fsync_dir(dest);
 
-    // 5. Small durable files copied as they are.
-    for name in &copied {
-        copy_file(&src.join(name), &dest.join(name))?;
-        files.push(manifest_entry(dest, name)?);
+    let mut files = Vec::new();
+    let rm = "read-model.sqlite";
+    read_model.backup_to(&dest.join(rm), budget)?;
+    drop(read_model);
+    files.push(manifest_entry(dest, rm)?);
+    stage(CopyStage::Copying);
+    for (name, db) in sqlite {
+        db.backup_to(&dest.join(&name), budget)?;
+        files.push(manifest_entry(dest, &name)?);
     }
 
-    // 6. External directories (document store, history archive).
-    for (label, dir) in &opts.external {
-        files.extend(copy_tree(dir, dest, &format!("external/{label}"))?);
+    for file in snapshot.into_iter().chain(cold) {
+        files.push(copy_pinned(file, dest)?);
+    }
+    files.extend(copy_journal(
+        sealed,
+        active_start,
+        active,
+        covered,
+        base,
+        dest,
+    )?);
+    for (name, bytes) in small {
+        write_synced(&dest.join(&name), &bytes)?;
+        files.push(manifest_entry(dest, &name)?);
+    }
+    for file in external {
+        files.push(copy_pinned(file, dest)?);
     }
 
     let manifest = Manifest {
         version: MANIFEST_VERSION,
         base_position: base,
         snapshot_covered: covered,
-        read_model_position: r,
+        read_model_position: base,
         files,
     };
     write_manifest(dest, &manifest)?;
+    fs::remove_file(dest.join(IN_PROGRESS_NAME))?;
+    seglog::fsync_dir(dest);
     Ok(manifest)
 }
 
-/// Refuses a destination equal to or beneath any directory the copy reads (the
-/// journal directory or an external source): copying into one would make the
-/// copy read its own output. Canonical paths cover symlink aliases.
+/// Copies the pinned bytes of `file` into `dest/<name>`.
+fn copy_pinned(file: PinnedFile, dest: &Path) -> io::Result<ManifestFile> {
+    let target = dest.join(&file.name);
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut to = File::create(&target)?;
+    let copied = io::copy(&mut (&file.file).take(file.len), &mut to)?;
+    if copied != file.len {
+        return Err(invalid(format!(
+            "{} shrank during the base copy ({copied} of {} bytes)",
+            file.name, file.len
+        )));
+    }
+    to.sync_all()?;
+    drop(to);
+    fs::set_permissions(&target, file.file.metadata()?.permissions())?;
+    manifest_entry(dest, &file.name)
+}
+
+/// Copies the journal through `B`: every sealed segment that ends at or below
+/// `B` byte for byte, then the events of the segment holding `B` (a sealed
+/// one, or the active one) streamed record by record into the copy's active
+/// segment.
+fn copy_journal(
+    sealed: Vec<PinnedSeg>,
+    active_start: u64,
+    active: PinnedFile,
+    covered: u64,
+    base: u64,
+    dest: &Path,
+) -> io::Result<Vec<ManifestFile>> {
+    let mut files = Vec::new();
+    let first = sealed.first().map_or(active_start, |s| s.start);
+    if first > covered {
+        return Err(invalid(format!(
+            "journal events [{covered}, {first}) are no longer on disk; the base copy cannot be \
+             taken"
+        )));
+    }
+    let mut cursor = first;
+    let mut tail: Option<(u64, PinnedFile)> = None;
+    for seg in sealed {
+        if seg.start != cursor {
+            return Err(invalid(format!(
+                "journal gap before segment at {} (expected {cursor})",
+                seg.start
+            )));
+        }
+        if seg.end <= base {
+            files.push(copy_pinned(seg.file, dest)?);
+            cursor = seg.end;
+        } else {
+            tail = Some((seg.start, seg.file));
+            break;
+        }
+    }
+    let (tail_start, tail_file) = match tail {
+        Some(t) => t,
+        None => {
+            if active_start != cursor {
+                return Err(invalid(format!(
+                    "journal gap before the active segment at {active_start} (expected {cursor})"
+                )));
+            }
+            (active_start, active)
+        }
+    };
+    let want = base - tail_start;
+    let target = dest.join(ACTIVE_NAME);
+    {
+        let mut src = io::BufReader::new((&tail_file.file).take(tail_file.len));
+        let mut to = BufWriter::new(File::create(&target)?);
+        let copied = seglog::copy_segment_prefix(&mut src, &mut to, want)?;
+        if copied < want {
+            return Err(invalid(format!(
+                "{} holds {copied} events past {tail_start}, the base copy needs {want}",
+                tail_file.name
+            )));
+        }
+        to.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+    }
+    files.push(manifest_entry(dest, ACTIVE_NAME)?);
+    write_synced(&dest.join(HEAD_NAME), tail_start.to_string().as_bytes())?;
+    files.push(manifest_entry(dest, HEAD_NAME)?);
+    Ok(files)
+}
+
 /// The physical path `path` names now, without creating anything: its
 /// deepest existing ancestor canonicalized, with the not-yet-created tail
 /// appended.
@@ -369,10 +741,12 @@ fn resolve_physical(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
-fn reject_nested_dest(dest: &Path, src: &Path, external: &[(String, PathBuf)]) -> io::Result<()> {
+/// Refuses a destination equal to or beneath any directory the copy reads (the
+/// journal directory or an external source): copying into one would make the
+/// copy read its own output. Canonical paths cover symlink aliases.
+fn reject_nested_dest(dest: &Path, read_dirs: &[PathBuf]) -> io::Result<()> {
     let dest = resolve_physical(dest)?;
-    let sources = std::iter::once(src).chain(external.iter().map(|(_, d)| d.as_path()));
-    for source in sources {
+    for source in read_dirs {
         let Ok(source) = fs::canonicalize(source) else {
             continue;
         };
@@ -390,227 +764,20 @@ fn reject_nested_dest(dest: &Path, src: &Path, external: &[(String, PathBuf)]) -
     Ok(())
 }
 
-fn prepare_dest(dest: &Path) -> io::Result<()> {
-    if dest.exists() && fs::read_dir(dest)?.next().is_some() {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!("base copy destination {} is not empty", dest.display()),
-        ));
-    }
-    fs::create_dir_all(dest)
-}
-
-/// Copies the journal events `[C, B)` into `dest`: whole sealed segments that
-/// end at or below `B` byte for byte, the rest re-encoded into the copy's
-/// active segment.
-fn copy_journal(
-    shared: &SegShared,
-    dest: &Path,
-    covered: u64,
-    base: u64,
-) -> io::Result<Vec<ManifestFile>> {
-    let mut files = Vec::new();
-    let sealed = shared
-        .sealed
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    // The segments the copy needs: every one that holds an event in [C, B).
-    let needed: Vec<_> = sealed
-        .iter()
-        .filter(|s| s.end > covered && s.start < base)
-        .cloned()
-        .collect();
-    let first = needed.first().map(|s| s.start);
-    let mut cursor = match first {
-        Some(start) => start,
-        None => shared.active_start.load(Ordering::Acquire).min(base),
-    };
-    if cursor > covered && base > covered {
-        return Err(invalid(format!(
-            "journal events [{covered}, {cursor}) are no longer on disk; the base copy cannot \
-             be taken (was compaction held?)"
-        )));
-    }
-    let mut tail: Vec<String> = Vec::new();
-    for seg in &needed {
-        if seg.start != cursor {
-            return Err(invalid(format!(
-                "journal gap before segment at {} (expected {cursor})",
-                seg.start
-            )));
-        }
-        if seg.end <= base {
-            let name = file_name(&seg.path)?;
-            copy_file(&seg.path, &dest.join(&name))?;
-            files.push(manifest_entry(dest, &name)?);
-        } else {
-            let records = seglog::read_segment_records(&seg.path)?;
-            tail.extend(encode(&records, base.saturating_sub(seg.start))?);
-        }
-        cursor = seg.end.min(base);
-    }
-    let active_start_of_copy = if needed.iter().any(|s| s.end > base) {
-        needed
-            .iter()
-            .find(|s| s.end > base)
-            .map_or(cursor, |s| s.start)
-    } else {
-        cursor
-    };
-    if cursor < base {
-        // The rest is in the live active segment. Read it through one open file
-        // handle whose start index did not move while it was opened: a seal
-        // renames the file, but the open handle keeps the content.
-        let records = read_active_from(shared, cursor, dest)?;
-        let want = base.saturating_sub(cursor);
-        if (records.len() as u64) < want {
-            return Err(invalid(format!(
-                "active segment holds {} events past {cursor}, the base copy needs {want}",
-                records.len()
-            )));
-        }
-        tail.extend(encode(&records, want)?);
-    }
-    // The copy's active segment, and the head naming where it starts (needed
-    // when no sealed segment precedes it).
-    write_synced(&dest.join(ACTIVE_NAME), tail.concat().as_bytes())?;
-    files.push(manifest_entry(dest, ACTIVE_NAME)?);
-    let has_sealed_copy = needed.iter().any(|s| s.end <= base);
-    if !has_sealed_copy {
-        write_synced(
-            &dest.join(HEAD_NAME),
-            active_start_of_copy.to_string().as_bytes(),
-        )?;
-        files.push(manifest_entry(dest, HEAD_NAME)?);
-    }
-    Ok(files)
-}
-
-/// Reads the live active segment's records from absolute index `from` on.
-fn read_active_from(
-    shared: &SegShared,
-    from: u64,
-    scratch: &Path,
-) -> io::Result<Vec<nanobpmn_engine_core::Record>> {
-    for _ in 0..64 {
-        let start = shared.active_start.load(Ordering::Acquire);
-        if start > from {
-            // Sealed meanwhile: the events are in a sealed segment now.
-            let sealed = shared
-                .sealed
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            let mut out = Vec::new();
-            for seg in sealed.iter().filter(|s| s.end > from) {
-                let records = seglog::read_segment_records(&seg.path)?;
-                let skip = from.saturating_sub(seg.start) as usize;
-                out.extend(records.into_iter().skip(skip));
-            }
-            if out.is_empty() {
-                continue;
-            }
-            return Ok(out);
-        }
-        // Snapshot the file through a private copy taken with an open handle,
-        // then confirm the start did not move under it.
-        let mut bytes = Vec::new();
-        match File::open(&shared.active_path) {
-            Ok(mut f) => {
-                f.read_to_end(&mut bytes)?;
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
-        if shared.active_start.load(Ordering::Acquire) != start {
-            continue;
-        }
-        let tmp = tempfile_in(scratch)?;
-        fs::write(&tmp, &bytes)?;
-        let records = seglog::read_segment_records(&tmp);
-        let _ = fs::remove_file(&tmp);
-        let skip = from.saturating_sub(start) as usize;
-        return Ok(records?.into_iter().skip(skip).collect());
-    }
-    Err(io::Error::other(
-        "the active journal segment kept rotating during the base copy",
-    ))
-}
-
-fn tempfile_in(dir: &Path) -> io::Result<PathBuf> {
-    let name = format!(
-        "base-copy-active{UNIQUE_TMP_INFIX}{}.tmp",
-        std::process::id()
-    );
-    Ok(dir.join(name))
-}
-
-fn encode(records: &[nanobpmn_engine_core::Record], take: u64) -> io::Result<Vec<String>> {
-    let take = usize::try_from(take)
-        .unwrap_or(usize::MAX)
-        .min(records.len());
-    let mut out = Vec::with_capacity(take);
-    for record in &records[..take] {
-        let mut line = encode_record_json(&record.event, record.operation_reference)
-            .map_err(|e| invalid(e.to_string()))?;
-        line.push('\n');
-        out.push(line);
-    }
-    Ok(out)
-}
-
 fn file_name(path: &Path) -> io::Result<String> {
     path.file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .ok_or_else(|| invalid(format!("{} has no file name", path.display())))
 }
 
-/// Copies a live SQLite database with the online backup API in one step (one
-/// read transaction), so the copy is one committed state of the source.
-pub fn backup_sqlite(src: &Path, dst: &Path) -> io::Result<()> {
-    let to_io = |e: rusqlite::Error| io::Error::other(format!("{}: {e}", src.display()));
-    let from = Connection::open_with_flags(
-        src,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(to_io)?;
-    from.busy_timeout(Duration::from_secs(30)).map_err(to_io)?;
-    let mut to = Connection::open(dst).map_err(to_io)?;
-    {
-        let backup = rusqlite::backup::Backup::new(&from, &mut to).map_err(to_io)?;
-        // -1 pages: the whole database in ONE step, so the copy is one read
-        // transaction of the source (one committed state). In WAL mode that
-        // read does not block the source's writers. A busy source is retried.
-        let mut done = false;
-        for _ in 0..3000 {
-            match backup.step(-1).map_err(to_io)? {
-                rusqlite::backup::StepResult::Done => {
-                    done = true;
-                    break;
-                }
-                _ => std::thread::sleep(Duration::from_millis(10)),
-            }
-        }
-        if !done {
-            return Err(io::Error::other(format!(
-                "{}: the online backup did not complete",
-                src.display()
-            )));
-        }
-    }
-    // A self-contained file: no WAL beside it in the copy.
-    to.pragma_update(None, "journal_mode", "DELETE")
-        .map_err(to_io)?;
-    drop(to);
-    // A writable handle: Windows refuses `sync_all` on a read-only one.
-    OpenOptions::new().write(true).open(dst)?.sync_all()
-}
-
 /// The read-model cursor recorded in a (copied) read-model database.
 pub fn exported_position(db: &Path) -> io::Result<u64> {
     let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|e| io::Error::other(e.to_string()))?;
+    exported_position_in(&conn)
+}
+
+fn exported_position_in(conn: &Connection) -> io::Result<u64> {
     let v: i64 = conn
         .query_row(
             "SELECT v FROM meta WHERE k = 'exported_position'",
@@ -624,49 +791,10 @@ pub fn exported_position(db: &Path) -> io::Result<u64> {
     Ok(u64::try_from(v).unwrap_or(0))
 }
 
-fn copy_file(src: &Path, dst: &Path) -> io::Result<()> {
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let mut from = File::open(src)?;
-    let mut to = File::create(dst)?;
-    io::copy(&mut from, &mut to)?;
-    // Sync through the writable handle (Windows refuses `sync_all` on a
-    // read-only one), then carry the source permissions over.
-    to.sync_all()?;
-    drop(to);
-    fs::set_permissions(dst, from.metadata()?.permissions())
-}
-
 fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut f = File::create(path)?;
     f.write_all(bytes)?;
     f.sync_all()
-}
-
-/// Copies every regular file under `dir` into `dest/<prefix>/…`.
-fn copy_tree(dir: &Path, dest: &Path, prefix: &str) -> io::Result<Vec<ManifestFile>> {
-    let mut out = Vec::new();
-    let mut stack = vec![(dir.to_path_buf(), prefix.to_string())];
-    while let Some((at, rel)) = stack.pop() {
-        if !at.exists() {
-            continue;
-        }
-        let mut entries: Vec<_> = fs::read_dir(&at)?.collect::<Result<_, _>>()?;
-        entries.sort_by_key(|e| e.file_name());
-        for entry in entries {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let child_rel = format!("{rel}/{name}");
-            let ty = entry.file_type()?;
-            if ty.is_dir() {
-                stack.push((entry.path(), child_rel));
-            } else if ty.is_file() {
-                copy_file(&entry.path(), &dest.join(&child_rel))?;
-                out.push(manifest_entry(dest, &child_rel)?);
-            }
-        }
-    }
-    Ok(out)
 }
 
 fn sha256_file(path: &Path) -> io::Result<(u64, String)> {
@@ -716,7 +844,8 @@ fn write_manifest(dest: &Path, manifest: &Manifest) -> io::Result<()> {
 /// Why a base copy was refused.
 #[derive(Debug)]
 pub enum BaseCopyError {
-    /// No manifest: the copy never finished.
+    /// The in-progress marker is present, or there is no manifest: the copy
+    /// never finished.
     Incomplete,
     /// A file is missing or does not match the manifest, or the manifest
     /// itself is unreadable.
@@ -727,7 +856,10 @@ pub enum BaseCopyError {
 impl std::fmt::Display for BaseCopyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Incomplete => write!(f, "base copy is incomplete (no {MANIFEST_NAME})"),
+            Self::Incomplete => write!(
+                f,
+                "base copy is incomplete ({IN_PROGRESS_NAME} present or no {MANIFEST_NAME})"
+            ),
             Self::Corrupt(what) => write!(f, "base copy is corrupt: {what}"),
             Self::Io(e) => write!(f, "base copy could not be read: {e}"),
         }
@@ -748,6 +880,9 @@ impl From<BaseCopyError> for io::Error {
 /// Checks a base copy against its manifest: every listed file present with
 /// the recorded size and SHA-256, and the read model at the base position.
 pub fn verify_base_copy(dir: &Path) -> Result<Manifest, BaseCopyError> {
+    if dir.join(IN_PROGRESS_NAME).exists() {
+        return Err(BaseCopyError::Incomplete);
+    }
     let raw = match fs::read(dir.join(MANIFEST_NAME)) {
         Ok(raw) => raw,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(BaseCopyError::Incomplete),
@@ -802,6 +937,44 @@ pub fn recover_base_copy(dir: &Path) -> io::Result<(Engine, SegRecovery, Manifes
         )));
     }
     Ok((engine, recovery, manifest))
+}
+
+/// Writes the committed state of the SQLite store `src` to `dst` (a test
+/// reference: called under the copy barrier, it is the store at `B`).
+pub fn reference_copy(src: &Path, dst: &Path) -> io::Result<()> {
+    let conn = Connection::open_with_flags(src, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    conn.execute("VACUUM INTO ?1", [dst.to_string_lossy()])
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    Ok(())
+}
+
+/// The startup check (#4329): run before any store in `dir` is opened. A
+/// directory holding the in-progress marker is a cut-off copy and is refused;
+/// one holding a manifest is a base copy that has not started yet and must
+/// match it. Any other directory passes (an ordinary node directory, or a copy
+/// whose check [`retire_startup_check`] retired after its first start).
+pub fn startup_check(dir: &Path) -> Result<(), BaseCopyError> {
+    if dir.join(IN_PROGRESS_NAME).exists() {
+        return Err(BaseCopyError::Incomplete);
+    }
+    if !dir.join(MANIFEST_NAME).exists() {
+        return Ok(());
+    }
+    verify_base_copy(dir).map(|_| ())
+}
+
+/// Retires the startup check of a base copy once the node has started on it:
+/// from then on its files change, so the manifest no longer describes them.
+pub fn retire_startup_check(dir: &Path) -> io::Result<()> {
+    match fs::remove_file(dir.join(MANIFEST_NAME)) {
+        Ok(()) => {
+            seglog::fsync_dir(dir);
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 #[cfg(test)]

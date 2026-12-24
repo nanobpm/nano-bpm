@@ -393,6 +393,94 @@ fn decode_segment_bytes(path: &Path, tail: TailPolicy) -> io::Result<Vec<u8>> {
     Ok(records.into_iter().flat_map(|r| r.bytes).collect())
 }
 
+/// Streams the first `want` events of a journal segment from `src` into
+/// `dst` (#4329 base copy), one physical record at a time, so memory stays
+/// bounded by one record whatever the segment size. A record that lies wholly
+/// inside the prefix is copied verbatim (its frame and checksum included);
+/// the record that straddles `want` is cut into its first lines, written as
+/// plaintext journal lines (a format every reader accepts). Returns the events
+/// copied, fewer than `want` only when `src` ends first. A damaged record
+/// before the end of the prefix fails closed.
+pub(crate) fn copy_segment_prefix(
+    src: &mut impl io::BufRead,
+    dst: &mut impl Write,
+    want: u64,
+) -> io::Result<u64> {
+    let mut copied = 0u64;
+    while copied < want {
+        let Some(&first) = src.fill_buf()?.first() else {
+            break;
+        };
+        let mut raw = Vec::new();
+        if first == FRAME_MAGIC {
+            let mut header = [0u8; FRAME_HEADER_LEN + FRAME_CRC_LEN];
+            let header_len = {
+                if src
+                    .by_ref()
+                    .take(FRAME_HEADER_LEN as u64)
+                    .read_to_end(&mut raw)?
+                    < FRAME_HEADER_LEN
+                {
+                    break;
+                }
+                header[..FRAME_HEADER_LEN].copy_from_slice(&raw[..FRAME_HEADER_LEN]);
+                if codec_has_crc(header[1]) {
+                    FRAME_HEADER_LEN + FRAME_CRC_LEN
+                } else {
+                    FRAME_HEADER_LEN
+                }
+            };
+            let rest = (header_len - FRAME_HEADER_LEN) as u64
+                + u64::from(u32::from_le_bytes([
+                    header[6], header[7], header[8], header[9],
+                ]));
+            if src.by_ref().take(rest).read_to_end(&mut raw)? as u64 != rest {
+                break;
+            }
+        } else {
+            src.read_until(b'\n', &mut raw)?;
+            if raw.last() != Some(&b'\n') {
+                break;
+            }
+        }
+        let (records, incomplete) = decode_segment_records(&raw)?;
+        let [record] = records.as_slice() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "journal record could not be decoded during the base copy",
+            ));
+        };
+        if incomplete || !record.intact {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "damaged journal record during the base copy",
+            ));
+        }
+        if !has_content(&record.bytes) {
+            dst.write_all(&raw)?;
+            continue;
+        }
+        let text = std::str::from_utf8(&record.bytes)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let lines: Vec<&str> = text.split('\n').filter(|l| !l.trim().is_empty()).collect();
+        let left = want - copied;
+        if lines.len() as u64 <= left {
+            dst.write_all(&raw)?;
+            copied += lines.len() as u64;
+        } else {
+            for line in lines
+                .iter()
+                .take(usize::try_from(left).unwrap_or(usize::MAX))
+            {
+                dst.write_all(line.as_bytes())?;
+                dst.write_all(b"\n")?;
+            }
+            copied = want;
+        }
+    }
+    Ok(copied)
+}
+
 /// The fail-closed error for an incomplete physical record in a SEALED
 /// segment (#1405).
 fn incomplete_sealed_record(path: &Path) -> io::Error {
@@ -5016,7 +5104,7 @@ fn same_file(_: &fs::Metadata, _: &fs::Metadata) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
@@ -11020,7 +11108,7 @@ mod tests {
     /// INCOMPATIBLE (future) format version, leaving the payload bytes untouched.
     /// The next boot then sees a typed `FormatMismatch` from the loader — the
     /// #1071 migration trigger — without any real corruption.
-    fn bump_snapshot_header_to_future(path: &Path) {
+    pub(crate) fn bump_snapshot_header_to_future(path: &Path) {
         let bytes = fs::read(path).expect("snapshot exists");
         let nl = bytes.iter().position(|&b| b == b'\n').expect("header line");
         let payload = &bytes[nl + 1..];
