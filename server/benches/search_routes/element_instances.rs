@@ -1,17 +1,14 @@
 //! `element_instances` family routes (handlers in `server/src/search/element_instances.rs`); see `mod.rs`.
 //!
 //! Probes run the read(s) the handler issues: the ADR 0073 query layer for the
-//! migrated routes. Definition statistics still collect instance facts
-//! through `instance_collection.rs` (owned by the loader-removal task).
+//! migrated routes, and the single-node `GROUP BY` of definition statistics.
 
 use nanobpmn_read_model::query::{
     self as rq, QuerySpec, ReadOptions, RowBudget, resources::element_instances as ei_q,
 };
 use nanobpmn_read_model::{ReadStore, RowPushdown};
 
-use super::{
-    PAGE, ProbeOutcome, SEARCH_BUDGET_MS, SearchRoute, fixture_keys, outcome, unbenchmarked,
-};
+use super::{PAGE, ProbeOutcome, SEARCH_BUDGET_MS, SearchRoute, fixture_keys, outcome};
 
 /// The handler's unfiltered first page: the capped `totalItems` count, a
 /// keyset key walk, then one primary-key read per returned row.
@@ -49,6 +46,16 @@ fn instance_statistics(s: &ReadStore) -> ProbeOutcome {
     outcome(groups, groups)
 }
 
+/// The handler's single-node `GROUP BY` over the definition's running
+/// instances and their covering element index (#3863).
+fn definition_statistics(s: &ReadStore) -> ProbeOutcome {
+    let key = fixture_keys::PROCESS_DEFINITION.to_string();
+    let groups = s
+        .with_read_conn(|conn| ei_q::definition_statistics(conn, &key))
+        .map_or(0, |g| g.len());
+    outcome(groups, groups)
+}
+
 /// The handler's root point read, the root instance's rows and its incidents.
 fn element_instance_incidents(s: &ReadStore) -> ProbeOutcome {
     let pi = fixture_keys::PROCESS_INSTANCE;
@@ -68,12 +75,8 @@ pub const ROUTES: &[SearchRoute] = &[
         method: "POST",
         path: "/process-definitions/{processDefinitionKey}/statistics/element-instances",
         budget_ms: SEARCH_BUDGET_MS,
-        expected_over_budget: true,
-        // Deferred to https://github.com/nanobpm/nano-bpm/issues/3863.
-        // The handler collects facts through `statistics_instance_facts`
-        // (definition scope + active-owner filter) on `ServerImpl`, which a
-        // `ReadStore` fixture cannot reach.
-        probe: unbenchmarked,
+        expected_over_budget: false,
+        probe: definition_statistics,
     },
     SearchRoute {
         operation_id: "getProcessInstanceStatistics",
