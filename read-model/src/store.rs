@@ -3735,9 +3735,7 @@ fn delete_history_from_archive(
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let body = deletions
             .iter()
-            .try_for_each(|&key| {
-                retract_history_tree(conn, archived, archive.is_some(), key, now)
-            });
+            .try_for_each(|&key| retract_history_tree(conn, archived, archive.is_some(), key, now));
         commit_or_rollback(conn, body)
     })();
     if archived {

@@ -86,11 +86,16 @@ impl Server {
                 line.clear();
             }
         });
-        let port = rx.recv_timeout(PORT_BUDGET).expect("server reported a port");
+        let port = rx
+            .recv_timeout(PORT_BUDGET)
+            .expect("server reported a port");
         let server = Self { child, port };
         let started = Instant::now();
         while request(port, "GET", "/v2/process-instances/0", None).is_none() {
-            assert!(started.elapsed() < READY_BUDGET, "server never became ready");
+            assert!(
+                started.elapsed() < READY_BUDGET,
+                "server never became ready"
+            );
             std::thread::sleep(Duration::from_millis(50));
         }
         server
@@ -141,7 +146,8 @@ fn create_instance(server: &Server) {
 }
 
 fn create_instance_on(port: u16) {
-    let (status, body) = request(port, 
+    let (status, body) = request(
+        port,
         "POST",
         "/v2/process-instances",
         Some(r#"{"processDefinitionId":"demo"}"#),
@@ -168,7 +174,10 @@ fn complete_jobs_on(port: u16, n: usize) {
     for job in json["jobs"].as_array().unwrap() {
         let key = job["jobKey"].as_str().unwrap();
         let (status, resp) = call("POST", &format!("/v2/jobs/{key}/completion"), Some("{}"));
-        assert!((200..300).contains(&status), "complete {key}: {status} {resp}");
+        assert!(
+            (200..300).contains(&status),
+            "complete {key}: {status} {resp}"
+        );
     }
 }
 
@@ -202,11 +211,9 @@ fn spawn_load(port: u16, stop: Arc<AtomicBool>) -> std::thread::JoinHandle<u64> 
 
 /// Every row of every table of a SQLite file, sorted per table.
 fn dump(db: &Path) -> BTreeMap<String, (Vec<String>, Vec<String>)> {
-    let conn = rusqlite::Connection::open_with_flags(
-        db,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .unwrap();
+    let conn =
+        rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
     let tables: Vec<String> = conn
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
         .unwrap()
@@ -223,7 +230,10 @@ fn dump(db: &Path) -> BTreeMap<String, (Vec<String>, Vec<String>)> {
             let rows: Vec<String> = stmt
                 .query_map([], |r| {
                     (0..cols)
-                        .map(|i| r.get::<_, rusqlite::types::Value>(i).map(|v| format!("{v:?}")))
+                        .map(|i| {
+                            r.get::<_, rusqlite::types::Value>(i)
+                                .map(|v| format!("{v:?}"))
+                        })
                         .collect::<Result<Vec<_>, _>>()
                         .map(|v| v.join("|"))
                 })
@@ -235,7 +245,11 @@ fn dump(db: &Path) -> BTreeMap<String, (Vec<String>, Vec<String>)> {
         .fold(BTreeMap::new(), |mut tables, (t, (names, rows))| {
             // The archiver moves terminal jobs from `jobs` to `jobs_cold`
             // (same columns) at any time: compare them as one table.
-            let t = if t == "jobs_cold" { "jobs".to_string() } else { t };
+            let t = if t == "jobs_cold" {
+                "jobs".to_string()
+            } else {
+                t
+            };
             let entry: &mut (Vec<String>, Vec<String>) = tables.entry(t).or_default();
             entry.0 = names;
             entry.1.extend(rows);
@@ -300,14 +314,19 @@ fn a_base_copy_taken_under_load_recovers_the_source_at_b() {
     // included, is identical.
     let copy_tables = dump(&dest.join("read-model.sqlite"));
     assert!(
-        copy_tables.get("process_instances").is_some_and(|(_, r)| !r.is_empty()),
+        copy_tables
+            .get("process_instances")
+            .is_some_and(|(_, r)| !r.is_empty()),
         "history copied"
     );
     let total = source.total_events;
     let restarted = Server::boot(&data);
     let started = Instant::now();
     while exported_position(&data.join("read-model.sqlite")) < total {
-        assert!(started.elapsed() < Duration::from_secs(60), "exporter caught up");
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "exporter caught up"
+        );
         std::thread::sleep(Duration::from_millis(50));
     }
     drop(restarted);
@@ -333,7 +352,9 @@ fn a_base_copy_taken_under_load_recovers_the_source_at_b() {
             let key = number_at(row, entity_col);
             assert!(
                 key.is_some_and(|k| touched.contains(&k)),
-                "table {table}: row {row} differs between the copy and the source at B (in copy: {}, in source: {})", rows.binary_search(row).is_ok(), theirs.binary_search(row).is_ok()
+                "table {table}: row {row} differs between the copy and the source at B (in copy: {}, in source: {})",
+                rows.binary_search(row).is_ok(),
+                theirs.binary_search(row).is_ok()
             );
         }
         compared += rows.len();

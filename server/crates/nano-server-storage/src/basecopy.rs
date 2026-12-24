@@ -395,7 +395,10 @@ fn copy_journal(
         cursor = seg.end.min(base);
     }
     let active_start_of_copy = if needed.iter().any(|s| s.end > base) {
-        needed.iter().find(|s| s.end > base).map_or(cursor, |s| s.start)
+        needed
+            .iter()
+            .find(|s| s.end > base)
+            .map_or(cursor, |s| s.start)
     } else {
         cursor
     };
@@ -488,7 +491,9 @@ fn tempfile_in(dir: &Path) -> io::Result<PathBuf> {
 }
 
 fn encode(records: &[nanobpmn_engine_core::Record], take: u64) -> io::Result<Vec<String>> {
-    let take = usize::try_from(take).unwrap_or(usize::MAX).min(records.len());
+    let take = usize::try_from(take)
+        .unwrap_or(usize::MAX)
+        .min(records.len());
     let mut out = Vec::with_capacity(take);
     for record in &records[..take] {
         let mut line = encode_record_json(&record.event, record.operation_reference)

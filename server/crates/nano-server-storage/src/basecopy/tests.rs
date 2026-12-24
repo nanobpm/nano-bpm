@@ -154,9 +154,18 @@ fn a_loaded_node_directory_holds_only_classified_files() {
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     // The fixture really has every journal shape the copy must handle.
-    assert!(names.iter().any(|n| n.starts_with("journal.cold.")), "{names:?}");
-    assert!(names.iter().any(|n| n.starts_with("snapshot.")), "{names:?}");
-    assert!(names.iter().any(|n| n.starts_with("journal.seg.")), "{names:?}");
+    assert!(
+        names.iter().any(|n| n.starts_with("journal.cold.")),
+        "{names:?}"
+    );
+    assert!(
+        names.iter().any(|n| n.starts_with("snapshot.")),
+        "{names:?}"
+    );
+    assert!(
+        names.iter().any(|n| n.starts_with("journal.seg.")),
+        "{names:?}"
+    );
     assert_eq!(unclassified(&node.dir).unwrap(), Vec::<String>::new());
 }
 
@@ -166,8 +175,13 @@ fn an_unclassified_file_fails_the_copy() {
     fs::write(node.dir.join("mystery.dat"), b"?").unwrap();
     assert_eq!(unclassified(&node.dir).unwrap(), vec!["mystery.dat"]);
     let dest = temp_dir("unknown-file-dest");
-    let err = create_base_copy(&node.shared, &node.permit(), &dest, &BaseCopyOptions::default())
-        .unwrap_err();
+    let err = create_base_copy(
+        &node.shared,
+        &node.permit(),
+        &dest,
+        &BaseCopyOptions::default(),
+    )
+    .unwrap_err();
     assert!(err.to_string().contains("mystery.dat"), "{err}");
     assert!(verify_base_copy(&dest).is_err(), "no manifest was written");
 }
@@ -177,8 +191,13 @@ fn a_pending_read_model_reseed_refuses_the_copy() {
     let node = Node::loaded("reseed", 0);
     fs::write(node.dir.join(format!("{RESEED_PENDING_PREFIX}0.1")), b"x").unwrap();
     let dest = temp_dir("reseed-dest");
-    let err = create_base_copy(&node.shared, &node.permit(), &dest, &BaseCopyOptions::default())
-        .unwrap_err();
+    let err = create_base_copy(
+        &node.shared,
+        &node.permit(),
+        &dest,
+        &BaseCopyOptions::default(),
+    )
+    .unwrap_err();
     assert!(err.to_string().contains("refused"), "{err}");
 }
 
@@ -231,9 +250,13 @@ fn the_copy_recovers_the_source_state_at_the_base_position() {
 fn an_incomplete_or_corrupt_copy_is_refused() {
     let node = Node::loaded("refuse", 3);
     let dest = temp_dir("refuse-dest");
-    let manifest =
-        create_base_copy(&node.shared, &node.permit(), &dest, &BaseCopyOptions::default())
-            .unwrap();
+    let manifest = create_base_copy(
+        &node.shared,
+        &node.permit(),
+        &dest,
+        &BaseCopyOptions::default(),
+    )
+    .unwrap();
     verify_base_copy(&dest).unwrap();
 
     // Corrupt: one flipped byte in the journal.
@@ -242,7 +265,10 @@ fn an_incomplete_or_corrupt_copy_is_refused() {
     let last = bytes.len() - 2;
     bytes[last] ^= 0x01;
     fs::write(&target, &bytes).unwrap();
-    assert!(matches!(verify_base_copy(&dest), Err(BaseCopyError::Corrupt(_))));
+    assert!(matches!(
+        verify_base_copy(&dest),
+        Err(BaseCopyError::Corrupt(_))
+    ));
     assert!(recover_base_copy(&dest).is_err());
     bytes[last] ^= 0x01;
     fs::write(&target, &bytes).unwrap();
@@ -256,12 +282,18 @@ fn an_incomplete_or_corrupt_copy_is_refused() {
         .unwrap();
     let saved = fs::read(dest.join(&snap.path)).unwrap();
     fs::remove_file(dest.join(&snap.path)).unwrap();
-    assert!(matches!(verify_base_copy(&dest), Err(BaseCopyError::Corrupt(_))));
+    assert!(matches!(
+        verify_base_copy(&dest),
+        Err(BaseCopyError::Corrupt(_))
+    ));
     fs::write(dest.join(&snap.path), saved).unwrap();
 
     // Incomplete: no manifest (the copy was cut off before its last step).
     fs::remove_file(dest.join(MANIFEST_NAME)).unwrap();
-    assert!(matches!(verify_base_copy(&dest), Err(BaseCopyError::Incomplete)));
+    assert!(matches!(
+        verify_base_copy(&dest),
+        Err(BaseCopyError::Incomplete)
+    ));
     assert!(recover_base_copy(&dest).is_err());
 }
 
@@ -271,8 +303,13 @@ fn the_destination_must_be_empty() {
     let dest = temp_dir("dest-empty-dest");
     fs::create_dir_all(&dest).unwrap();
     fs::write(dest.join("old"), b"x").unwrap();
-    let err = create_base_copy(&node.shared, &node.permit(), &dest, &BaseCopyOptions::default())
-        .unwrap_err();
+    let err = create_base_copy(
+        &node.shared,
+        &node.permit(),
+        &dest,
+        &BaseCopyOptions::default(),
+    )
+    .unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
 }
 
