@@ -154,6 +154,7 @@ pub const DECISION_INSTANCES: ResourceDecl = ResourceDecl {
     name: "decision_instances",
     table: "decision_instances",
     key_column: "decision_instance_key",
+    identity: &[],
     fields: &[
         di_field(
             "decisionInstanceKey",
