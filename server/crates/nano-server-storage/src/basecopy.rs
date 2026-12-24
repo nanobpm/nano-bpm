@@ -191,6 +191,17 @@ fn invalid(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
 }
 
+/// The event count the newest engine snapshot in `dir` covers (0 without one).
+pub fn latest_snapshot_covered(dir: &Path) -> io::Result<u64> {
+    let mut covered = 0;
+    for entry in fs::read_dir(dir)? {
+        if let Some(c) = seglog::is_snap_file(&entry?.file_name().to_string_lossy()) {
+            covered = covered.max(c);
+        }
+    }
+    Ok(covered)
+}
+
 /// Takes a base copy of the single-partition journal directory behind
 /// `shared` into `dest` (absent or empty). The caller proves it holds the
 /// directory's checkpoint gate with `permit`, so no checkpoint or compaction

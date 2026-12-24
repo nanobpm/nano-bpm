@@ -40606,6 +40606,136 @@ fn health_response(report: &snapshot_health::HealthReport) -> Response {
         .expect("health response builds")
 }
 
+/// `POST /debug/base-copy?dest=<dir>` (#4329, ADR 0074 step I2): writes a
+/// consistent offline base copy of this single node into the local directory
+/// `dest`, without stopping the node. Opt-in (`NANOBPMN_DEBUG_BASE_COPY=1`):
+/// it is an operator/test hook until the standby protocol of ADR 0074 drives
+/// it. The copy holds the journal's checkpoint permit, so no checkpoint and
+/// no compaction runs while it reads; see
+/// [`nano_server_storage::basecopy`].
+mod base_copy_trigger {
+    use std::path::PathBuf;
+    use std::sync::{Arc, OnceLock};
+    use std::time::{Duration, Instant};
+
+    use nano_server_storage::basecopy::{self, BaseCopyOptions};
+    use nano_server_storage::seglog::SegShared;
+
+    pub(crate) const ENABLE_ENV: &str = "NANOBPMN_DEBUG_BASE_COPY";
+
+    /// How long the copy waits for the read model to project the newest
+    /// snapshot's coverage before it gives up.
+    const EXPORT_WAIT: Duration = Duration::from_secs(60);
+
+    pub(crate) struct Source {
+        pub(crate) shared: Arc<SegShared>,
+        pub(crate) store: Arc<crate::ReadModel>,
+    }
+
+    static SOURCE: OnceLock<Source> = OnceLock::new();
+
+    pub(crate) fn enabled() -> bool {
+        matches!(
+            std::env::var(ENABLE_ENV).ok().as_deref().map(str::trim),
+            Some("1") | Some("true")
+        )
+    }
+
+    /// Registers the single-partition segmented journal the copy reads.
+    pub(crate) fn register(shared: Arc<SegShared>, store: Arc<crate::ReadModel>) {
+        if enabled() {
+            let _ = SOURCE.set(Source { shared, store });
+        }
+    }
+
+    #[derive(serde::Deserialize)]
+    pub(crate) struct Query {
+        dest: String,
+    }
+
+    fn options() -> BaseCopyOptions {
+        let mut opts = BaseCopyOptions::default();
+        if let Ok(dir) = std::env::var("NANOBPMN_HISTORY_ARCHIVE_DIR") {
+            let dir = dir.trim();
+            if !dir.is_empty() {
+                opts.external
+                    .push(("history-archive".into(), PathBuf::from(dir)));
+            }
+        }
+        opts
+    }
+
+    pub(crate) async fn route(
+        axum::extract::Query(q): axum::extract::Query<Query>,
+    ) -> axum::response::Response {
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+        let Some(source) = SOURCE.get() else {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "base copy unavailable (needs the segmented single-partition journal and \
+                 NANOBPMN_DEBUG_BASE_COPY=1)\n",
+            )
+                .into_response();
+        };
+        let started = Instant::now();
+        // The compaction hold: no checkpoint or compaction until the copy ends.
+        let permit = source.shared.checkpoint_permit().await;
+        // The copy's read model must cover the newest snapshot (R >= C).
+        let covered = match basecopy::latest_snapshot_covered(&source.shared.dir) {
+            Ok(c) => c,
+            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}\n")).into_response(),
+        };
+        while (source.store.exported_position() as u64) < covered {
+            if started.elapsed() > EXPORT_WAIT {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "the read model has not projected the newest snapshot yet\n",
+                )
+                    .into_response();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let shared = Arc::clone(&source.shared);
+        let dest = PathBuf::from(q.dest);
+        let opts = options();
+        let result = tokio::task::spawn_blocking(move || {
+            let result = basecopy::create_base_copy(&shared, &permit, &dest, &opts);
+            drop(permit);
+            result
+        })
+        .await;
+        match result {
+            Ok(Ok(m)) => {
+                let bytes: u64 = m.files.iter().map(|f| f.bytes).sum();
+                tracing::info!(
+                    base_position = m.base_position,
+                    snapshot_covered = m.snapshot_covered,
+                    files = m.files.len(),
+                    bytes,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "base copy written"
+                );
+                format!(
+                    "base_position={} snapshot_covered={} files={} bytes={} elapsed_ms={}\n",
+                    m.base_position,
+                    m.snapshot_covered,
+                    m.files.len(),
+                    bytes,
+                    started.elapsed().as_millis()
+                )
+                .into_response()
+            }
+            Ok(Err(e)) => (StatusCode::CONFLICT, format!("{e}\n")).into_response(),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("base copy task failed: {e}\n"),
+            )
+                .into_response(),
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 /// `POST /debug/journal-snapshot` (#2058): forces one tick of the clustered
 /// multi-partition journal snapshot/compaction loop and answers with the
@@ -43203,6 +43333,7 @@ async fn main() {
             }
 
             if let Some(shared) = seg_shared.clone() {
+                base_copy_trigger::register(Arc::clone(&shared), server.store.clone());
                 spawn_storage_usage_sampler(shared, server.engine.all().to_vec());
             }
 
@@ -43988,6 +44119,10 @@ async fn main() {
             .route(
                 "/debug/journal-snapshot",
                 axum::routing::post(journal_snapshot_trigger::route),
+            )
+            .route(
+                "/debug/base-copy",
+                axum::routing::post(base_copy_trigger::route),
             )
             .route(
                 "/debug/instances",
