@@ -21511,11 +21511,12 @@ impl ServerImpl {
             self.owned_partitions_raft_fence(DELETE_HISTORY_PROJECTION_TIMEOUT),
         )
         .await?;
-        let rows = self
-            .store
-            .try_decision_instances_with_archive()
+        // Visited, never collected (#4310): only the key bookkeeping is kept.
+        let mut matcher = DecisionEvaluationMatcher::default();
+        self.store
+            .try_visit_decision_instances_with_archive(&mut |row| matcher.observe(filter, &row))
             .map_err(|e| (503, format!("terminal archive unreadable: {e}")))?;
-        Ok(matching_decision_evaluation_keys(filter, &rows))
+        Ok(matcher.keys())
     }
 
     /// Peer side of `ListDecisionEvaluations` (#3206 review): decodes the
@@ -47268,65 +47269,97 @@ enum DecisionHistoryListing {
 /// matched and an unmatched activation — is left alone (fail closed) rather
 /// than deleting unmatched history. A key that is a root-definition alias is
 /// never selected: its wildcard scope can grow before the batch executes.
+#[cfg(test)]
 fn matching_decision_evaluation_keys(
     filter: &models::DecisionInstanceFilter,
     rows: &[readstore::DecisionInstanceRow],
 ) -> Vec<u64> {
-    use std::collections::{BTreeMap, BTreeSet};
-    // (instance, evaluation key) -> activation (element instance) -> does
-    // any of its rows match the filter. Legacy history can share one key
-    // across activations of one instance, told apart only by element instance.
-    let mut evaluations: BTreeMap<(u64, u64), BTreeMap<u64, bool>> = BTreeMap::new();
-    // (instance, root definition key) -> evaluation keys in that instance
-    let mut by_root: BTreeMap<(u64, u64), BTreeSet<u64>> = BTreeMap::new();
-    // evaluation key -> owning instances
-    let mut owners: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+    let mut matcher = DecisionEvaluationMatcher::default();
     for row in rows {
+        matcher.observe(filter, row);
+    }
+    matcher.keys()
+}
+
+/// The streaming form of [`matching_decision_evaluation_keys`] (#4310): it
+/// observes the decision-instance rows one at a time, keeping only key
+/// bookkeeping (never the rows), so the local listing reduces the decision
+/// history as the read model visits it.
+#[derive(Default)]
+struct DecisionEvaluationMatcher {
+    /// (instance, evaluation key) -> activation (element instance) -> does
+    /// any of its rows match the filter. Legacy history can share one key
+    /// across activations of one instance, told apart only by element instance.
+    evaluations: std::collections::BTreeMap<(u64, u64), std::collections::BTreeMap<u64, bool>>,
+    /// (instance, root definition key) -> evaluation keys in that instance
+    by_root: std::collections::BTreeMap<(u64, u64), std::collections::BTreeSet<u64>>,
+    /// evaluation key -> owning instances
+    owners: std::collections::BTreeMap<u64, std::collections::BTreeSet<u64>>,
+}
+
+impl DecisionEvaluationMatcher {
+    /// Records one decision-instance row.
+    fn observe(
+        &mut self,
+        filter: &models::DecisionInstanceFilter,
+        row: &readstore::DecisionInstanceRow,
+    ) {
         let unit = (row.instance_key, row.decision_evaluation_key);
-        let matched = evaluations
+        let matched = self
+            .evaluations
             .entry(unit)
             .or_default()
             .entry(row.element_instance_key)
             .or_insert(false);
         *matched |= decision_instance_matches(filter, row);
-        by_root
+        self.by_root
             .entry((row.instance_key, row.root_decision_key))
             .or_default()
             .insert(row.decision_evaluation_key);
-        owners
+        self.owners
             .entry(row.decision_evaluation_key)
             .or_default()
             .insert(row.instance_key);
     }
-    // Every activation sharing the key in that instance must match.
-    let unit_matches = |unit: (u64, u64)| {
-        evaluations
-            .get(&unit)
-            .is_some_and(|acts| acts.values().all(|&m| m))
-    };
-    owners
-        .iter()
-        .filter(|(key, instances)| {
-            let mut any = false;
-            for &instance in instances.iter() {
-                if !unit_matches((instance, **key)) {
-                    return false;
+
+    /// The sorted, de-duplicated evaluation keys selected by every row
+    /// observed.
+    fn keys(self) -> Vec<u64> {
+        let Self {
+            evaluations,
+            by_root,
+            owners,
+        } = self;
+        // Every activation sharing the key in that instance must match.
+        let unit_matches = |unit: (u64, u64)| {
+            evaluations
+                .get(&unit)
+                .is_some_and(|acts| acts.values().all(|&m| m))
+        };
+        owners
+            .iter()
+            .filter(|(key, instances)| {
+                let mut any = false;
+                for &instance in instances.iter() {
+                    if !unit_matches((instance, **key)) {
+                        return false;
+                    }
+                    any = true;
+                    // A key that is a root-definition alias in this instance is
+                    // deleted with `retract_decision_evaluation`'s root-key
+                    // wildcard, whose scope can GROW between selection and the
+                    // batch item's later (possibly suspended) execution: a new
+                    // evaluation of that root would be deleted though it was
+                    // never matched. Fail closed: never select an alias key.
+                    if by_root.contains_key(&(instance, **key)) {
+                        return false;
+                    }
                 }
-                any = true;
-                // A key that is a root-definition alias in this instance is
-                // deleted with `retract_decision_evaluation`'s root-key
-                // wildcard, whose scope can GROW between selection and the
-                // batch item's later (possibly suspended) execution: a new
-                // evaluation of that root would be deleted though it was
-                // never matched. Fail closed: never select an alias key.
-                if by_root.contains_key(&(instance, **key)) {
-                    return false;
-                }
-            }
-            any
-        })
-        .map(|(key, _)| *key)
-        .collect()
+                any
+            })
+            .map(|(key, _)| *key)
+            .collect()
+    }
 }
 
 /// Evaluation key -> every node that listed it (`None` = this node) for a DRD
