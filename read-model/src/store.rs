@@ -2053,6 +2053,44 @@ pub fn fetch_decision_instances(
     Ok(out)
 }
 
+/// The decision-definition rows holding `keys` (`decision_key`s) on
+/// `conn`, in `keys` order; a key no row holds is skipped (#4310). Phase 2
+/// of a query-layer read of [`crate::query::resources::decisions::DECISION_DEFINITIONS`].
+pub fn fetch_decision_definitions(
+    conn: &Connection,
+    keys: &[i64],
+) -> rusqlite::Result<Vec<DecisionDefinitionRow>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {DECISION_DEFINITION_COLS} FROM decision_definitions WHERE decision_key = ?1"
+    ))?;
+    let mut out = Vec::with_capacity(keys.len());
+    for &k in keys {
+        if let Some(row) = stmt.query_row([k], map_decision_definition).optional()? {
+            out.push(row);
+        }
+    }
+    Ok(out)
+}
+
+/// The decision-requirements rows holding `keys` (`drg_key`s) on `conn`, in
+/// `keys` order; a key no row holds is skipped (#4310). Phase 2 of a
+/// query-layer read of [`crate::query::resources::decisions::DECISION_REQUIREMENTS`].
+pub fn fetch_decision_requirements(
+    conn: &Connection,
+    keys: &[i64],
+) -> rusqlite::Result<Vec<DecisionRequirementsRow>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {DECISION_REQUIREMENTS_COLS} FROM decision_requirements WHERE drg_key = ?1"
+    ))?;
+    let mut out = Vec::with_capacity(keys.len());
+    for &k in keys {
+        if let Some(row) = stmt.query_row([k], map_decision_requirements).optional()? {
+            out.push(row);
+        }
+    }
+    Ok(out)
+}
+
 /// Mints a `decision_instance_key` for every live `decision_instances` row
 /// that has none (`0`, #3871): rows migrated from before
 /// [`DECISION_INSTANCE_KEY_SCHEMA_VERSION`] and rows restored from the
@@ -9497,19 +9535,6 @@ impl ReadStore {
         rows.map(|r| r.or_corrupt("decode row")).collect()
     }
 
-    /// Fallible [`Self::decision_instances`] (#3206 review): an unreadable
-    /// row is an error, never a silently partial list, so a filtered deletion
-    /// batch cannot complete while omitting an evaluation.
-    pub fn try_decision_instances(&self) -> rusqlite::Result<Vec<DecisionInstanceRow>> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let sql = format!("SELECT {DECISION_INSTANCE_COLS} FROM decision_instances");
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt
-            .query_map([], map_decision_instance)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
-    }
-
     /// Fallible [`Self::decision_instances_by_evaluation_key`] (#3206 review):
     /// an unreadable row is an error, never a silently partial owner list.
     pub fn try_decision_instances_by_evaluation_key_live(
@@ -9701,30 +9726,51 @@ impl ReadStore {
     pub fn try_decision_instances_with_archive(
         &self,
     ) -> rusqlite::Result<Vec<DecisionInstanceRow>> {
-        let mut live = self.try_decision_instances()?;
+        let mut out = Vec::new();
+        self.try_visit_decision_instances_with_archive(&mut |row| out.push(row))?;
+        Ok(out)
+    }
+
+    /// [`Self::try_decision_instances_with_archive`] as a visit (#4310):
+    /// `visit` sees each row once, as it is decoded, and nothing is kept but
+    /// the live `(instance, evaluation)` pairs that hide their archived
+    /// copies, so a caller that reduces the rows (e.g. to the matching
+    /// evaluation keys) never holds the decision history in memory. An
+    /// unreadable row or archive is an error; rows already visited stay
+    /// visited, so a caller must discard its reduction on `Err`.
+    pub fn try_visit_decision_instances_with_archive(
+        &self,
+        visit: &mut dyn FnMut(DecisionInstanceRow),
+    ) -> rusqlite::Result<()> {
+        let mut live_pairs: std::collections::HashSet<(Key, Key)> =
+            std::collections::HashSet::new();
+        {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let sql = format!("SELECT {DECISION_INSTANCE_COLS} FROM decision_instances");
+            let mut stmt = conn.prepare(&sql)?;
+            for row in stmt.query_map([], map_decision_instance)? {
+                let row = row?;
+                live_pairs.insert((row.instance_key, row.decision_evaluation_key));
+                visit(row);
+            }
+        }
         let Some(archive) = self.archive_path.as_deref() else {
-            return Ok(live);
+            return Ok(());
         };
         if !archive_present(archive)? {
-            return Ok(live);
+            return Ok(());
         }
         let pending = {
             let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             PendingRetractions::load(&conn)?
         };
-        let live_pairs: std::collections::HashSet<(Key, Key)> = live
-            .iter()
-            .map(|r| (r.instance_key, r.decision_evaluation_key))
-            .collect();
         let conn =
             Connection::open_with_flags(archive, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let sql = format!("SELECT {DECISION_INSTANCE_COLS} FROM decision_instances");
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt
-            .query_map([], map_decision_instance)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        live.extend(rows.into_iter().filter(|r| {
-            !live_pairs.contains(&(r.instance_key, r.decision_evaluation_key))
+        for row in stmt.query_map([], map_decision_instance)? {
+            let r = row?;
+            if !live_pairs.contains(&(r.instance_key, r.decision_evaluation_key))
                 && !archived_row_pending(
                     &pending,
                     r.instance_key,
@@ -9732,8 +9778,11 @@ impl ReadStore {
                     r.element_instance_key,
                     r.root_decision_key,
                 )
-        }));
-        Ok(live)
+            {
+                visit(r);
+            }
+        }
+        Ok(())
     }
 
     /// Archive-aware [`Self::decision_evaluation_keys_by_requirements`]

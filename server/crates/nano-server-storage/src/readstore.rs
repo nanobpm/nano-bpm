@@ -1460,6 +1460,22 @@ impl ReadModel {
         Ok(rows)
     }
 
+    /// The open message subscriptions (MESSAGE wait states) — every one, or
+    /// one process instance's through the `instance_key` index — like
+    /// [`Self::open_jobs`] and [`Self::open_user_tasks`] (#4310). The table
+    /// holds open subscriptions only (a correlated one leaves it), so the
+    /// read is bounded by the live wait states, never the retained history.
+    pub fn open_message_subscriptions(&self, instance: Option<Key>) -> Vec<MessageSubscriptionRow> {
+        match instance {
+            Some(k) => self.message_subscriptions_of_instance(k),
+            None => self
+                .shards
+                .iter()
+                .flat_map(|s| s.message_subscriptions())
+                .collect(),
+        }
+    }
+
     /// Every open message subscription across all shards (MESSAGE wait states).
     pub fn message_subscriptions(&self) -> Vec<MessageSubscriptionRow> {
         self.shards
@@ -1813,10 +1829,222 @@ impl ReadModel {
         &self,
     ) -> rusqlite::Result<Vec<DecisionInstanceRow>> {
         let mut out = Vec::new();
-        for s in &self.shards {
-            out.extend(s.try_decision_instances_with_archive()?);
-        }
+        self.try_visit_decision_instances_with_archive(&mut |row| out.push(row))?;
         Ok(out)
+    }
+
+    /// [`Self::try_decision_instances_with_archive`] as a visit across
+    /// shards (#4310): each row is handed to `visit` as it is read, never
+    /// collected, so a reduction over the decision history holds only its
+    /// own state. Any shard's read failure fails the call.
+    pub fn try_visit_decision_instances_with_archive(
+        &self,
+        visit: &mut dyn FnMut(DecisionInstanceRow),
+    ) -> rusqlite::Result<()> {
+        for s in &self.shards {
+            s.try_visit_decision_instances_with_archive(visit)?;
+        }
+        Ok(())
+    }
+
+    /// The rows of `resource` matching `predicates` (#4310): a query-layer
+    /// read (ADR 0073) of each shard — or, with `definitions`, of each
+    /// definition shard, which on a shard-less observer is its definition
+    /// mirror — in key order, phase 2 `fetch`ing only the matched keys.
+    /// At most `cap` rows are returned over all shards; the flag reports
+    /// that more match. It backs the in-memory search fallbacks (a sort the
+    /// layer does not page, an offset, a restricted caller), so they read
+    /// what the filter selects, bounded, never a whole table.
+    fn select_matching_rows<T>(
+        &self,
+        definitions: bool,
+        resource: &nanobpmn_read_model::query::ResourceDecl,
+        predicates: &[nanobpmn_read_model::query::Predicate],
+        cap: usize,
+        fetch: impl Fn(&rusqlite::Connection, &[i64]) -> rusqlite::Result<Vec<T>>,
+    ) -> Result<(Vec<T>, bool), nanobpmn_read_model::query::ReadModelError> {
+        use nanobpmn_read_model::query::{
+            PageDirection, QuerySpec, ReadOptions, RowBudget, select_page,
+        };
+        let shards = if definitions {
+            self.definition_shards()
+        } else {
+            self.shards.clone()
+        };
+        // Every predicate the decision handlers push is SQL (no residual),
+        // so a shard scans at most `limit + 1` rows; the budget is a guard.
+        let opts = ReadOptions {
+            budget: RowBudget(cap.saturating_add(1).saturating_mul(2)),
+            explain: false,
+        };
+        let mut rows: Vec<T> = Vec::new();
+        let mut more = false;
+        for shard in &shards {
+            let spec = QuerySpec {
+                predicates: predicates.to_vec(),
+                sort: Vec::new(),
+                cursor: None,
+                direction: PageDirection::After,
+                limit: cap.saturating_sub(rows.len()),
+            };
+            let (page, _) = shard.with_read_conn(|conn| {
+                select_page(
+                    conn,
+                    resource,
+                    &spec,
+                    opts,
+                    |_, _, _| Ok(true),
+                    |c, keys| fetch(c, keys).map_err(Into::into),
+                )
+            })?;
+            more |= page.has_more;
+            rows.extend(page.items);
+        }
+        Ok((rows, more))
+    }
+
+    /// The decision-instance rows matching `predicates` over every shard,
+    /// at most `cap`, plus whether more match (#4310). See
+    /// [`Self::select_matching_rows`].
+    pub fn decision_instances_matching(
+        &self,
+        predicates: &[nanobpmn_read_model::query::Predicate],
+        cap: usize,
+    ) -> Result<(Vec<DecisionInstanceRow>, bool), nanobpmn_read_model::query::ReadModelError> {
+        self.select_matching_rows(
+            false,
+            &nanobpmn_read_model::query::resources::decisions::DECISION_INSTANCES,
+            predicates,
+            cap,
+            nanobpmn_read_model::fetch_decision_instances,
+        )
+    }
+
+    /// The latest-version decision definitions matching `predicates`, at
+    /// most `cap`, plus whether more match (#4310) — the same rows
+    /// [`Self::decision_definitions`] holds and the filter selects. With
+    /// several definition shards a lagging shard may still hold an older
+    /// version of an id: that row is dropped when any shard holds a newer
+    /// one, exactly as the loader reconciles before it filters.
+    pub fn decision_definitions_matching(
+        &self,
+        predicates: &[nanobpmn_read_model::query::Predicate],
+        cap: usize,
+    ) -> Result<(Vec<DecisionDefinitionRow>, bool), nanobpmn_read_model::query::ReadModelError>
+    {
+        let (rows, more) = self.select_matching_rows(
+            true,
+            &nanobpmn_read_model::query::resources::decisions::DECISION_DEFINITIONS,
+            predicates,
+            cap,
+            nanobpmn_read_model::fetch_decision_definitions,
+        )?;
+        let rows = self.latest_matching(
+            rows,
+            &nanobpmn_read_model::query::resources::decisions::DECISION_DEFINITIONS,
+            "decisionDefinitionId",
+            "version",
+            |r| (r.decision_id.clone(), r.version),
+        )?;
+        Ok((rows, more))
+    }
+
+    /// [`Self::decision_definitions_matching`] for decision requirements
+    /// (one row per DRG id, the latest version).
+    pub fn decision_requirements_matching(
+        &self,
+        predicates: &[nanobpmn_read_model::query::Predicate],
+        cap: usize,
+    ) -> Result<(Vec<DecisionRequirementsRow>, bool), nanobpmn_read_model::query::ReadModelError>
+    {
+        let (rows, more) = self.select_matching_rows(
+            true,
+            &nanobpmn_read_model::query::resources::decisions::DECISION_REQUIREMENTS,
+            predicates,
+            cap,
+            nanobpmn_read_model::fetch_decision_requirements,
+        )?;
+        let rows = self.latest_matching(
+            rows,
+            &nanobpmn_read_model::query::resources::decisions::DECISION_REQUIREMENTS,
+            "decisionRequirementsId",
+            "version",
+            |r| (r.drg_id.clone(), r.version),
+        )?;
+        Ok((rows, more))
+    }
+
+    /// The latest-version-per-id reconciliation of [`latest_per_id`] over
+    /// matched definition rows (#4310): one row per id (the first of the
+    /// highest version seen), and none for an id some definition shard holds
+    /// at a newer version — that newer row did not match the filter, and the
+    /// loader would have filtered it, not the stale one. One indexed probe per
+    /// id, and only with several definition shards (a single store holds one
+    /// version per id).
+    fn latest_matching<T>(
+        &self,
+        rows: Vec<T>,
+        resource: &nanobpmn_read_model::query::ResourceDecl,
+        id_field: &str,
+        version_field: &str,
+        id_version: impl Fn(&T) -> (String, i32),
+    ) -> Result<Vec<T>, nanobpmn_read_model::query::ReadModelError> {
+        use nanobpmn_read_model::query::{
+            Op, PageDirection, Predicate, QuerySpec, ReadOptions, RowBudget, Value,
+        };
+        let shards = self.definition_shards();
+        if shards.len() <= 1 {
+            return Ok(rows);
+        }
+        let mut slot: BTreeMap<String, usize> = BTreeMap::new();
+        let mut out: Vec<T> = Vec::new();
+        for row in rows {
+            let (id, version) = id_version(&row);
+            match slot.get(&id) {
+                Some(&i) => {
+                    if let Some(existing) = out.get_mut(i)
+                        && version > id_version(existing).1
+                    {
+                        *existing = row;
+                    }
+                }
+                None => {
+                    slot.insert(id, out.len());
+                    out.push(row);
+                }
+            }
+        }
+        let opts = ReadOptions {
+            budget: RowBudget(4),
+            explain: false,
+        };
+        let mut kept = Vec::with_capacity(out.len());
+        for row in out {
+            let (id, version) = id_version(&row);
+            let spec = QuerySpec {
+                predicates: vec![
+                    Predicate::new(id_field, Op::Eq, vec![Value::Text(id)]),
+                    Predicate::new(version_field, Op::Gt, vec![Value::Int(i64::from(version))]),
+                ],
+                sort: Vec::new(),
+                cursor: None,
+                direction: PageDirection::After,
+                limit: 1,
+            };
+            let mut newer = false;
+            for shard in &shards {
+                let (page, _) =
+                    shard.select_keys(resource, &spec, opts, &mut |_, _, _| Ok(true))?;
+                if !page.items.is_empty() {
+                    newer = true;
+                    break;
+                }
+            }
+            if !newer {
+                kept.push(row);
+            }
+        }
+        Ok(kept)
     }
 
     /// Archive-aware [`Self::decision_evaluation_keys_by_requirements`]
@@ -3617,6 +3845,38 @@ mod tests {
         let drgs = model.decision_requirements();
         assert_eq!(drgs.len(), 1);
         assert_eq!(drgs[0].version, 2);
+
+        // #4310: the bounded query-layer reads the search fallbacks use agree
+        // with the loader reconciled THEN filtered — the lagging shard's v1
+        // never surfaces, not even under a filter only it matches.
+        use nanobpmn_read_model::query::{Op, Predicate, Value};
+        let eq = |field: &str, v: Value| vec![Predicate::new(field, Op::Eq, vec![v])];
+        let dec = |p: &[Predicate]| {
+            let (rows, more) = model.decision_definitions_matching(p, 100).unwrap();
+            assert!(!more);
+            rows.iter()
+                .map(|r| (r.decision_id.clone(), r.version))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(dec(&[]), vec![("d".to_string(), 2)]);
+        assert_eq!(
+            dec(&eq("decisionDefinitionId", Value::Text("d".into()))),
+            vec![("d".to_string(), 2)]
+        );
+        assert!(dec(&eq("version", Value::Int(1))).is_empty());
+        let drg = |p: &[Predicate]| {
+            let (rows, more) = model.decision_requirements_matching(p, 100).unwrap();
+            assert!(!more);
+            rows.iter()
+                .map(|r| (r.drg_id.clone(), r.version))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(drg(&[]), vec![("drg".to_string(), 2)]);
+        assert!(drg(&eq("version", Value::Int(1))).is_empty());
+        // The cap bounds the read and reports that more rows match.
+        let (rows, more) = model.decision_definitions_matching(&[], 0).unwrap();
+        assert!(rows.is_empty());
+        assert!(more);
     }
 
     /// The bounded newest-first page merges shards exactly like a full

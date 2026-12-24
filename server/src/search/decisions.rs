@@ -20,6 +20,40 @@ use crate::*;
 /// budget only guards against a defect, never a legitimate page.
 const DECISION_ROW_BUDGET: usize = 100_000;
 
+/// The most rows the in-memory fallback of a decisions search sorts and
+/// pages (#4310): it reads only the rows its filter selects, through the
+/// query layer, and answers 400 when more match — the job search's bound
+/// ([`crate::search::jobs::FALLBACK_MAX_ROWS`]), one policy for both.
+pub(crate) const DECISION_FALLBACK_MAX_ROWS: usize = crate::search::jobs::FALLBACK_MAX_ROWS;
+
+/// The fallback's matched rows, or the reason it answers without a page.
+enum FallbackRows<T> {
+    Rows(Vec<T>),
+    /// More than [`DECISION_FALLBACK_MAX_ROWS`] rows match (400).
+    TooMany,
+    /// The read failed (500).
+    Failed,
+}
+
+/// The rows a fallback read returned, as [`FallbackRows`].
+fn fallback_rows<T>(
+    read: Result<(Vec<T>, bool), readstore::query::ReadModelError>,
+) -> FallbackRows<T> {
+    match read {
+        Ok((_, true)) => FallbackRows::TooMany,
+        Ok((rows, false)) => FallbackRows::Rows(rows),
+        Err(_) => FallbackRows::Failed,
+    }
+}
+
+/// The 400 detail when a fallback matches more rows than it may sort.
+fn too_many_rows_detail(what: &str) -> String {
+    format!(
+        "more than {DECISION_FALLBACK_MAX_ROWS} {what} match; sorting or offset-paging them \
+         needs a narrower filter (the default order with cursor paging pages any number)"
+    )
+}
+
 /// One `Eq` predicate on an integer field.
 fn eq_int(field: &str, v: i64) -> Predicate {
     Predicate::new(field, Op::Eq, vec![Value::Int(v)])
@@ -539,7 +573,30 @@ impl ServerImpl {
             InstanceLayerRead::Failed => return Err(()),
             InstanceLayerRead::Fallback => {}
         }
-        let rows = self.store.decision_instances();
+        // Fallback (#4310): only the rows the pushed filter selects, bounded.
+        // An advanced filter form pushes nothing; the matcher below applies
+        // every form either way.
+        let rows = match decision_instance_predicates(filter) {
+            Ok(None) => FallbackRows::Rows(Vec::new()),
+            Ok(Some(p)) => fallback_rows(
+                self.store
+                    .decision_instances_matching(&p, DECISION_FALLBACK_MAX_ROWS),
+            ),
+            Err(()) => fallback_rows(
+                self.store
+                    .decision_instances_matching(&[], DECISION_FALLBACK_MAX_ROWS),
+            ),
+        };
+        let rows = match rows {
+            FallbackRows::Rows(rows) => rows,
+            FallbackRows::TooMany => {
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(crate::rejection(
+                    crate::ProblemKind::InvalidArgument,
+                    too_many_rows_detail("decision instances"),
+                )));
+            }
+            FallbackRows::Failed => return Err(()),
+        };
 
         let mut matched: Vec<&readstore::DecisionInstanceRow> = rows
             .iter()
@@ -665,7 +722,24 @@ impl ServerImpl {
             LayerRead::Fallback => {}
         }
         // In-memory path: a requested sort, a backward cursor or an offset.
-        let rows = self.store.decision_definitions();
+        // Fallback (#4310): only the rows the filter selects, bounded.
+        let rows = match decision_definition_predicates(filter) {
+            None => FallbackRows::Rows(Vec::new()),
+            Some(p) => fallback_rows(
+                self.store
+                    .decision_definitions_matching(&p, DECISION_FALLBACK_MAX_ROWS),
+            ),
+        };
+        let rows = match rows {
+            FallbackRows::Rows(rows) => rows,
+            FallbackRows::TooMany => {
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(crate::rejection(
+                    crate::ProblemKind::InvalidArgument,
+                    too_many_rows_detail("decision definitions"),
+                )));
+            }
+            FallbackRows::Failed => return Err(()),
+        };
 
         let mut matched: Vec<&readstore::DecisionDefinitionRow> = rows
             .iter()
@@ -794,7 +868,24 @@ impl ServerImpl {
             LayerRead::Fallback => {}
         }
         // In-memory path: a requested sort, a backward cursor or an offset.
-        let rows = self.store.decision_requirements();
+        // Fallback (#4310): only the rows the filter selects, bounded.
+        let rows = match decision_requirements_predicates(filter) {
+            None => FallbackRows::Rows(Vec::new()),
+            Some(p) => fallback_rows(
+                self.store
+                    .decision_requirements_matching(&p, DECISION_FALLBACK_MAX_ROWS),
+            ),
+        };
+        let rows = match rows {
+            FallbackRows::Rows(rows) => rows,
+            FallbackRows::TooMany => {
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(crate::rejection(
+                    crate::ProblemKind::InvalidArgument,
+                    too_many_rows_detail("decision requirements"),
+                )));
+            }
+            FallbackRows::Failed => return Err(()),
+        };
 
         let mut matched: Vec<&readstore::DecisionRequirementsRow> = rows
             .iter()
