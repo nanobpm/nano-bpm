@@ -131,6 +131,24 @@ const QUERY_ROUTES: &[&str] = &[
     "/variables/search",
 ];
 
+/// Engine-checked commands deliberately NOT delegated: their adapters lose
+/// the engine's forbidden status (see [`ENGINE_CHECKED_REST`]). Pinned by a
+/// test so one is not re-added without fixing its adapter.
+#[cfg(test)]
+const NOT_DELEGATED_REST: &[(&str, &str)] = &[
+    ("POST", "/deployments"),
+    ("POST", "/resources/{}/deletion"),
+    ("POST", "/jobs/{}/completion"),
+    ("POST", "/jobs/{}/failure"),
+    ("POST", "/jobs/{}/error"),
+    ("PATCH", "/jobs/{}"),
+    ("POST", "/user-tasks/{}/completion"),
+    ("POST", "/user-tasks/{}/assignment"),
+    ("DELETE", "/user-tasks/{}/assignee"),
+    ("PATCH", "/user-tasks/{}"),
+    ("POST", "/decision-instances/{}/deletion"),
+];
+
 /// Whether `path` (under `/v2`) is exactly one of the [`QUERY_ROUTES`]; a
 /// `{}` template segment matches any non-empty segment.
 fn is_query_route(path: &str) -> bool {
@@ -344,6 +362,157 @@ pub fn rest(method: &Method, path: &str) -> Option<(Action, Resource)> {
     }
 }
 
+/// The REST commands the engine authorizes itself once its enforcement policy
+/// is in force (#3519, `engine-core/src/engine/command_authz.rs`), as
+/// `(method, spec path template under /v2 with each {param} written as {})`.
+/// Every one submits a single client command carrying the caller's claims,
+/// which the engine checks before planning it. Only these may skip the
+/// gateway's file-grant check (see
+/// [`crate::engine_enforcement::engine_decides_command`]); every other
+/// command keeps it, notably those the engine does not check with the
+/// caller: job activation, signal broadcast, batch (filter-based) operations,
+/// process-definition suspension by filter, business-id assignment, the
+/// per-instance incident resolution, ad-hoc activation, documents, agents,
+/// cluster variables and identity administration.
+///
+/// A command is listed only when its local AND forwarded adapters carry the
+/// engine's `AuthorizationRejected` through as the shared `FORBIDDEN`
+/// problem, so a caller denied by both grant sets still gets 403 (#3519
+/// review). Deployment, resource deletion, job and user-task mutations and
+/// decision-instance deletion collapse it into 400/500 today, so they keep
+/// the gateway check ([`NOT_DELEGATED_REST`]) until their adapters do.
+const ENGINE_CHECKED_REST: &[(&str, &str)] = &[
+    ("POST", "/process-instances"),
+    ("POST", "/process-instances/{}/cancellation"),
+    ("POST", "/process-instances/{}/deletion"),
+    ("POST", "/process-instances/{}/migration"),
+    ("POST", "/process-instances/{}/modification"),
+    ("POST", "/process-instances/{}/suspension"),
+    ("POST", "/process-instances/{}/resumption"),
+    ("PUT", "/element-instances/{}/variables"),
+    ("POST", "/incidents/{}/resolution"),
+    ("POST", "/messages/publication"),
+    ("POST", "/messages/correlation"),
+    ("POST", "/decision-definitions/evaluation"),
+    ("POST", "/conditionals/evaluation"),
+];
+
+/// Whether `path` (under `/v2`, `{param}`s as `{}`) matches `template`.
+fn matches_template(template: &str, path: &str) -> bool {
+    let mut t = template.split('/');
+    let mut p = path.split('/');
+    loop {
+        match (t.next(), p.next()) {
+            (None, None) => return true,
+            (Some("{}"), Some(seg)) if !seg.is_empty() => {}
+            (Some(a), Some(b)) if a == b => {}
+            _ => return false,
+        }
+    }
+}
+
+/// Whether `method path` is a command the engine authorizes (see
+/// [`ENGINE_CHECKED_REST`]).
+pub fn rest_engine_checked(method: &Method, path: &str) -> bool {
+    let path = path.trim_end_matches('/');
+    let path = path
+        .strip_prefix("/physical-tenants/default")
+        .unwrap_or(path);
+    let Some(rest) = path.strip_prefix("/v2") else {
+        return false;
+    };
+    ENGINE_CHECKED_REST
+        .iter()
+        .any(|(m, t)| method.as_str() == *m && matches_template(t, rest))
+}
+
+/// Whether a Falcon frame is a command the engine authorizes (#3519), the
+/// frame twin of [`rest_engine_checked`]. Exhaustive: a new frame must be
+/// classified, and the default for anything not checked by the engine with
+/// the caller is `false` (the gateway keeps its check).
+pub fn falcon_engine_checked(frame: &ClientFrame) -> bool {
+    use ClientFrame as F;
+    match frame {
+        F::CreateInstance { .. }
+        | F::ForwardCreate { .. }
+        | F::PublishMessage { .. }
+        | F::CancelInstance { .. }
+        | F::DeleteInstanceHistory { .. }
+        | F::SuspendInstance { .. }
+        | F::ResumeInstance { .. }
+        | F::MigrateInstance { .. }
+        | F::ModifyInstance { .. }
+        | F::SetVariables { .. }
+        | F::SetProcessDefinitionSuspension { .. }
+        | F::ResolveIncident { .. } => true,
+        // Engine-checked, but their result mapping (`map_job_events`, the
+        // deployment, deletion and user-task adapters) loses the engine's
+        // forbidden status, so the gateway keeps the check (#3519 review,
+        // the frame twin of `NOT_DELEGATED_REST`).
+        F::CompleteJob { .. }
+        | F::FailJob { .. }
+        | F::ThrowError { .. }
+        | F::UpdateJobRetries { .. }
+        | F::UpdateJobTimeout { .. }
+        | F::UpdateJob { .. }
+        | F::Deploy { .. }
+        | F::DeleteDecisionInstance { .. }
+        | F::DeleteResource { .. }
+        | F::ForwardUserTask { .. } => false,
+        // Only the two commands this frame forwards, both engine-checked.
+        F::ForwardInstanceLessCreate { command, .. } => matches!(
+            command,
+            nanobpmn_engine_core::Command::EvaluateDecision { .. }
+                | nanobpmn_engine_core::Command::EvaluateConditionalStartEvents { .. }
+        ),
+        // Not checked by the engine with the caller: job activation and
+        // credits, signals, agents, ad-hoc activation.
+        F::Subscribe { .. }
+        | F::JobCredits { .. }
+        | F::ActivateJobs { .. }
+        | F::BroadcastSignal { .. }
+        | F::ForwardAgentInstance { .. }
+        | F::ForwardAdHocActivation { .. } => false,
+        // Reads are never skipped.
+        F::AwaitInstance { .. }
+        | F::ListDefinitionInstances { .. }
+        | F::ListDecisionRequirementsEvaluations { .. }
+        | F::ListDecisionEvaluations { .. }
+        | F::CollectInstanceFacts { .. }
+        | F::GetByKey { .. }
+        | F::Heartbeat
+        | F::QueryUsageMetrics { .. } => false,
+        // Intra-cluster control/data plane: never a client command.
+        F::InstallDeployment { .. }
+        | F::InstallDeploymentIntoPartition { .. }
+        | F::InstallDeploymentSlice { .. }
+        | F::RouteSubscription { .. }
+        | F::AwaitPendingOpens { .. }
+        | F::ConfirmLeaderQuorum { .. }
+        | F::RaftReadIndex { .. }
+        | F::Raft { .. }
+        | F::LeaseDigest { .. }
+        | F::RetirementDigest { .. }
+        | F::RetirementWatermark { .. }
+        | F::Promote { .. }
+        | F::PromoteSync { .. }
+        | F::SetSlaMode { .. }
+        | F::PressureReport { .. }
+        | F::SolicitPromotions { .. }
+        | F::RequestHandoff { .. }
+        | F::HandoffAck { .. }
+        | F::HandoffReserved { .. }
+        | F::HandoffComplete { .. }
+        | F::HandoffFailed { .. }
+        | F::ApplyClusterVariable { .. }
+        | F::ExportingPhase { .. }
+        | F::ExportingReplicaPhase { .. }
+        | F::ApplyIdentityCommand { .. }
+        | F::ApplyResourceDeletion { .. }
+        | F::ApplyResourceDeletionFence { .. } => false,
+    }
+}
+
 /// The resource a by-key read targets. Exhaustive: a new [`ReadKind`] must
 /// be mapped here (it selects the entity `read_by_key_local` returns).
 fn read_kind_resource(kind: ReadKind) -> ResourceType {
@@ -491,6 +660,63 @@ mod tests {
             }
         }
         assert!(unmapped.is_empty(), "unmapped REST routes: {unmapped:#?}");
+    }
+
+    /// #3519: every engine-checked command template is a route the generated
+    /// router registers (no stale entry), is a non-read, and matches its own
+    /// concrete path but not a sibling (a query under the same collection).
+    #[test]
+    fn engine_checked_rest_routes_are_registered_commands() {
+        let generated: Vec<String> =
+            registered_paths(include_str!("../../generated/src/server/mod.rs"))
+                .into_iter()
+                .map(|p| {
+                    let mut out = String::new();
+                    let mut depth = 0;
+                    for c in p.trim_start_matches("/v2").chars() {
+                        match c {
+                            '{' => {
+                                depth += 1;
+                                out.push_str("{}");
+                            }
+                            '}' => depth -= 1,
+                            _ if depth == 0 => out.push(c),
+                            _ => {}
+                        }
+                    }
+                    out
+                })
+                .collect();
+        for (m, t) in ENGINE_CHECKED_REST {
+            assert!(generated.iter().any(|g| g == t), "{m} {t} is not a route");
+            let path = format!("/v2{}", t.replace("{}", "1"));
+            let method = Method::from_bytes(m.as_bytes()).unwrap();
+            assert!(rest_engine_checked(&method, &path), "{m} {path}");
+            let (action, _) = rest(&method, &path).unwrap();
+            assert_ne!(action, Action::Read, "{m} {path}");
+            assert!(!rest_engine_checked(&Method::GET, &path), "GET {path}");
+        }
+        // Engine-checked commands whose adapters lose the forbidden status
+        // stay with the gateway, and are still registered commands.
+        for (m, t) in NOT_DELEGATED_REST {
+            assert!(generated.iter().any(|g| g == t), "{m} {t} is not a route");
+            let path = format!("/v2{}", t.replace("{}", "1"));
+            let method = Method::from_bytes(m.as_bytes()).unwrap();
+            assert!(!rest_engine_checked(&method, &path), "{m} {path}");
+            assert!(!ENGINE_CHECKED_REST.contains(&(m, t)), "{m} {t}");
+        }
+        assert!(!rest_engine_checked(
+            &Method::POST,
+            "/v2/process-instances/search"
+        ));
+        assert!(!rest_engine_checked(
+            &Method::POST,
+            "/v2/process-instances/cancellation"
+        ));
+        assert!(rest_engine_checked(
+            &Method::POST,
+            "/physical-tenants/default/v2/messages/publication"
+        ));
     }
 
     #[test]

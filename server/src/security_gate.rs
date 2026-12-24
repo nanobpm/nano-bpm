@@ -74,6 +74,9 @@ pub struct SecurityGate {
     /// `console-login` can sign a browser in. Its routes are mounted by the
     /// console listener and exempt from the chain.
     pub console_login: Option<Arc<ConsoleLogin>>,
+    /// The node's engine enforcement status (#3519). Unattached = never in
+    /// force, so every command keeps its gateway check (fail closed).
+    pub engine_enforcement: OnceLock<Arc<crate::engine_enforcement::Status>>,
 }
 
 impl std::fmt::Debug for SecurityGate {
@@ -136,7 +139,28 @@ impl SecurityGate {
             authorizer: build_authorizer(&file.security.authorizations, files)?,
             metrics_exempt: file.security.metrics.exempt,
             console_login: built.console_login,
+            engine_enforcement: OnceLock::new(),
         })
+    }
+
+    /// Attaches the node's engine enforcement status (once, at startup).
+    pub fn attach_engine_enforcement(&self, status: Arc<crate::engine_enforcement::Status>) {
+        let _ = self.engine_enforcement.set(status);
+    }
+
+    /// Whether the gateway leaves this command's authorization to the engine
+    /// (#3519). The one decision REST and Falcon share:
+    /// [`crate::engine_enforcement::engine_decides_command`]. `engine_checked`
+    /// comes from `security_mapping::rest_engine_checked` /
+    /// `falcon_engine_checked`.
+    pub fn engine_decides_command(&self, principal: &Principal, engine_checked: bool) -> bool {
+        crate::engine_enforcement::engine_decides_command(
+            engine_checked,
+            caller_of(principal).is_some(),
+            self.engine_enforcement
+                .get()
+                .is_some_and(|s| s.commands_effective()),
+        )
     }
 
     /// Fail closed: a non-loopback bind needs a provider that can admit a
@@ -209,6 +233,15 @@ impl RequestGate for SecurityGate {
         // Self-service routes (`x-required-permissions: []`) need no grant:
         // any authenticated caller reads who it is and its own authorizations.
         if crate::security_mapping::grant_free(method, req.path) {
+            return GateVerdict::Allow(principal);
+        }
+        // Once engine enforcement is in force on every partition, a command
+        // the engine authorizes is checked there against the engine grants,
+        // not here against the file grants (#3519).
+        if self.engine_decides_command(
+            &principal,
+            crate::security_mapping::rest_engine_checked(method, req.path),
+        ) {
             return GateVerdict::Allow(principal);
         }
         let (action, resource) = crate::security_mapping::rest(method, req.path).unwrap_or((
@@ -466,6 +499,12 @@ impl SecurityGate {
     /// Authorizes one Falcon frame against this gate's authorizer (the
     /// per-frame check [`authorize_frame`] runs for every admitted session).
     pub fn authorize_frame(&self, principal: &Principal, frame: &ClientFrame) -> bool {
+        if self.engine_decides_command(
+            principal,
+            crate::security_mapping::falcon_engine_checked(frame),
+        ) {
+            return true;
+        }
         let (action, resource) = crate::security_mapping::falcon(frame);
         match self.authorizer.authorize(principal, &action, &resource) {
             Decision::Allow => true,

@@ -98,6 +98,14 @@ jobs:
           - feature: engine-authorization-enforcement
             allow-unreleased: ''
             tag: v0.27.0
+          # #3954 case 2 (#3519): a cluster that already enforces engine
+          # grants, rolled onto HEAD, which leaves engine-checked commands to
+          # the engine. Not a capability `old-ref` can derive either: pin the
+          # newest release that ships the enforcement setting but not
+          # authz-caller-retention-v1. The test checks both on the binary.
+          - feature: engine-authorization-delegation
+            allow-unreleased: ''
+            tag: v0.29.0
           # #4128: sequence-flow ids across a rolling upgrade. Not a
           # capability: v0.24.0 started writing them without a new one.
           # HEAD must match a release that drops them (before v0.24.0) and
