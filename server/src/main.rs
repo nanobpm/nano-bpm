@@ -27318,8 +27318,8 @@ impl ServerImpl {
         )
         .await?;
         // #4280 review: the marker committed; only now retire the adoptions.
-        let committed: Vec<u64> = promoted_parts.iter().map(|(p, _, _)| *p).collect();
-        self.retire_adoptions_after_promotion_commit(&committed);
+        self.retire_adoptions_after_promotion_commit(&promoted_parts)
+            .await;
         // Phase 2: every partition is promoted. Publish them (unstage), then
         // announce each and re-add the members as learners, then fence
         // returning voters.
@@ -28045,6 +28045,10 @@ impl ServerImpl {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&partition);
+        // #4280 review: retire a reserved adoption before campaigning.
+        if !self.release_adoption_after_handoff(partition).await {
+            return;
+        }
         // The incumbent committed a membership naming THIS node the sole voter and
         // stepped down, so the group is momentarily leaderless. Campaign now, on
         // the inherited lineage, rather than waiting out an election timeout: a
@@ -29356,6 +29360,7 @@ impl ServerImpl {
             .unwrap_or(false);
         // #3704 review: a node that adopted another lineage is a receiver of
         // it in every mode, never a voter resuming the old membership.
+        self.reconcile_adoption_pin_before_recovery(p).await; // #4280 review
         let adopted_receiver = self.is_adopted_receiver(p);
         // In `quorum` mode (the default) a followed partition is a VOTER: its
         // durable log + persisted vote back the write quorum, so recovering it

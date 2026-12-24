@@ -47,6 +47,14 @@ pub(crate) struct AdoptedPartition {
     pub(crate) partition: u64,
     pub(crate) epoch: u64,
     pub(crate) leader: u64,
+    /// A hand-off reservation from this adopted lineage's incumbent is in
+    /// flight (#4280 review): the old voting log is already discarded, and
+    /// the member directory may hold the NEW lineage the incumbent transfers
+    /// to this node, so boot keeps the sender fence (it hosts a receiver and
+    /// pins it) but never discards that directory. Retired once this node
+    /// holds the transferred voting role ([`supersede_adoption`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) handoff_reserved: bool,
 }
 
 /// The adoption record of `node`.
@@ -132,12 +140,14 @@ pub(crate) fn record_adoption(
         partition: p,
         epoch,
         leader,
+        handoff_reserved: false,
     };
     match record.partitions.iter_mut().find(|e| e.partition == p) {
         // An exact duplicate is readable, but not necessarily durable: a prior
         // attempt may have renamed the record and then failed its directory
-        // fsync (#4246 review). Fall through and repeat the barriers.
-        Some(e) if *e == entry => {}
+        // fsync (#4246 review). Fall through and repeat the barriers. A
+        // re-adoption of the same lineage ends any hand-off reservation.
+        Some(e) if (e.epoch, e.leader) == (epoch, leader) => *e = entry,
         // Never regress (#4246 review): a stale or tie-losing announcement
         // (e.g. one that beat boot recovery to an empty in-memory register)
         // must not replace a newer durable adoption.
@@ -224,12 +234,17 @@ pub(crate) fn supersede_adoption(
             entry.leader, entry.epoch
         )));
     }
+    let reserved = record.of(p).is_some_and(|e| e.handoff_reserved);
     let (record, had) = without_partition(record, p);
     if !had {
         retire_barrier(root)?;
         return Ok(false);
     }
-    discard_voting_log(root, p)?;
+    // A reserved entry's old log is already gone; the member directory may
+    // now hold the transferred NEW lineage, which must never be discarded.
+    if !reserved {
+        discard_voting_log(root, p)?;
+    }
     #[cfg(test)]
     if SUPERSEDE_CRASH_AFTER_DISCARD.with(|c| c.replace(false)) {
         return Err(std::io::Error::other("injected crash after the discard"));
@@ -241,6 +256,58 @@ pub(crate) fn supersede_adoption(
         let bytes = serde_json::to_vec_pretty(&record).map_err(std::io::Error::other)?;
         write_atomic(&record_path(root), &bytes)?;
     }
+    Ok(true)
+}
+
+/// Requester side of a hand-off reservation from incumbent `(leader,
+/// epoch)` (#4280 review): durably fences node `me`'s adoption of `p` as
+/// hand-off-reserved instead of removing it, so a crash before the vote
+/// transfer still restarts this node as a pinned receiver of the adopted
+/// lineage (never the owner of its configured group). Validates the
+/// incumbent exactly as [`supersede_adoption`]. Order: the old voting log is
+/// discarded durably FIRST (a crash there leaves an unreserved entry, whose
+/// boot finishes the discard), THEN the entry is marked reserved atomically.
+/// Returns whether an entry is reserved (no entry: nothing to fence).
+pub(crate) fn reserve_adoption_for_handoff(
+    root: &Path,
+    me: u64,
+    p: u64,
+    handoff_from: (u64, u64),
+) -> std::io::Result<bool> {
+    let _guard = RECORD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut record) = read_record(root).map_err(std::io::Error::other)? else {
+        retire_barrier(root)?;
+        return Ok(false);
+    };
+    if record.node != me {
+        return Err(std::io::Error::other(format!(
+            "the adopted receiver lineage record {} names node {} but this is node {me}",
+            record_path(root).display(),
+            record.node
+        )));
+    }
+    let (leader, epoch) = handoff_from;
+    let Some(entry) = record.partitions.iter_mut().find(|e| e.partition == p) else {
+        retire_barrier(root)?;
+        return Ok(false);
+    };
+    if entry.leader != leader || entry.epoch > epoch {
+        return Err(std::io::Error::other(format!(
+            "partition {p}: the hand-off from node {leader} at epoch {epoch} does not \
+             supersede the adoption of node {}'s lineage at epoch {}",
+            entry.leader, entry.epoch
+        )));
+    }
+    if !entry.handoff_reserved {
+        discard_voting_log(root, p)?;
+        #[cfg(test)]
+        if SUPERSEDE_CRASH_AFTER_DISCARD.with(|c| c.replace(false)) {
+            return Err(std::io::Error::other("injected crash after the discard"));
+        }
+        entry.handoff_reserved = true;
+    }
+    let bytes = serde_json::to_vec_pretty(&record).map_err(std::io::Error::other)?;
+    write_atomic(&record_path(root), &bytes)?;
     Ok(true)
 }
 
@@ -311,7 +378,9 @@ pub(crate) fn recover_at_boot(
     let bytes = serde_json::to_vec_pretty(&record).map_err(|e| e.to_string())?;
     write_atomic(&record_path(root), &bytes)
         .map_err(|e| format!("cannot rewrite the adoption record: {e}"))?;
-    for e in &record.partitions {
+    // A reserved hand-off's member directory may hold the newer lineage
+    // transferred to this node (#4280 review): never discard it.
+    for e in record.partitions.iter().filter(|e| !e.handoff_reserved) {
         discard_voting_log(root, e.partition).map_err(|err| {
             format!(
                 "cannot discard the superseded voting log of partition {}: {err}",
@@ -426,12 +495,14 @@ mod tests {
                 AdoptedPartition {
                     partition: 0,
                     epoch: 9,
-                    leader: 3
+                    leader: 3,
+                    handoff_reserved: false,
                 },
                 AdoptedPartition {
                     partition: 1,
                     epoch: 12,
-                    leader: 2
+                    leader: 2,
+                    handoff_reserved: false,
                 },
             ]
         );
@@ -654,5 +725,55 @@ mod tests {
             Some(false)
         );
         assert_eq!(barriers(), before + 1);
+    }
+
+    /// #4280 review: a hand-off reservation keeps a durable fence (the
+    /// entry, marked reserved) so a crash before the vote transfer restarts
+    /// a pinned receiver; boot never discards the member directory of a
+    /// reserved entry (it may hold the transferred newer lineage), and the
+    /// final retirement removes the entry without a discard either.
+    #[test]
+    fn a_reserved_handoff_keeps_the_fence_and_never_discards_the_new_log() {
+        let root = tempfile::tempdir().expect("tempdir");
+        record_adoption(root.path(), 0, 1, 10, 2).expect("record");
+        let dir = member_dir(root.path(), 1);
+        std::fs::create_dir_all(&dir).expect("old log");
+        std::fs::write(dir.join("old"), b"x").expect("old log");
+        // A stale incumbent is refused and nothing changes.
+        assert!(reserve_adoption_for_handoff(root.path(), 0, 1, (3, 10)).is_err());
+        assert!(dir.exists());
+        assert!(reserve_adoption_for_handoff(root.path(), 0, 1, (2, 10)).expect("reserve"));
+        assert!(!dir.exists(), "the old voting log is discarded first");
+        let e = read_record(root.path())
+            .expect("read")
+            .expect("record")
+            .of(1)
+            .expect("entry");
+        assert!(e.handoff_reserved);
+        // The transferred lineage now lives in the member directory.
+        std::fs::create_dir_all(&dir).expect("new log");
+        std::fs::write(dir.join("new"), b"y").expect("new log");
+        let rec = recover_at_boot(root.path(), 0, 2)
+            .expect("boot")
+            .expect("record");
+        assert!(rec.of(1).is_some(), "boot keeps the fence");
+        assert!(
+            dir.join("new").exists(),
+            "boot never discards the new lineage"
+        );
+        assert!(supersede_adoption(root.path(), 0, 1, None).expect("retire"));
+        assert!(dir.join("new").exists(), "retirement never discards it");
+        assert!(!is_recorded(root.path(), 1));
+    }
+
+    /// The reserved flag is additive: a record written before it decodes
+    /// unreserved, and an unreserved entry serializes without it.
+    #[test]
+    fn the_reserved_flag_is_backward_compatible() {
+        let old = br#"{"node":0,"partitions":[{"partition":1,"epoch":10,"leader":2}]}"#;
+        let r: AdoptionRecord = serde_json::from_slice(old).expect("old record");
+        assert!(!r.of(1).expect("entry").handoff_reserved);
+        let out = serde_json::to_string(&r).expect("json");
+        assert!(!out.contains("handoff_reserved"));
     }
 }

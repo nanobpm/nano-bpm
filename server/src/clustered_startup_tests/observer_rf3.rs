@@ -2809,6 +2809,7 @@ async fn returned_voters_restart_as_receivers_and_never_reform_the_old_quorum() 
                     partition: p,
                     epoch: epochs[p as usize],
                     leader: me,
+                    handoff_reserved: false,
                 }),
                 "node {i} recorded p{p}'s adopted lineage"
             );
@@ -2939,6 +2940,7 @@ async fn shutdown_recovery_never_completes_an_unrecorded_adoption() {
             partition: p,
             epoch: 99,
             leader,
+            handoff_reserved: false,
         })
     );
     shutdown_cluster(&nodes, handles).await;
@@ -3289,8 +3291,16 @@ async fn a_reclaim_supersedes_the_adoption_before_a_core_shutdown() {
     assert!(node.is_adopted_receiver(p));
 
     node.reserve_handoff_epoch(p, 100, Some(observer))
-        .expect("the reservation supersedes the adoption");
-    assert!(!crate::adopted_lineage::is_recorded(root.path(), p));
+        .expect("the reservation fences the adoption");
+    let reserved = crate::adopted_lineage::read_record(root.path())
+        .expect("readable")
+        .and_then(|r| r.of(p))
+        .expect("the reserved adoption is still recorded durably");
+    assert!(reserved.handoff_reserved, "durable hand-off fence");
+    assert!(
+        node.is_adopted_receiver(p),
+        "a crash now restarts a receiver"
+    );
     assert_eq!(
         node.receiver_adopted_for(p),
         Some((99, observer)),
@@ -3332,6 +3342,10 @@ async fn a_reclaim_supersedes_the_adoption_before_a_core_shutdown() {
         "the voting role releases the pin"
     );
     assert!(!node.is_adopted_receiver(p), "the voter is not a receiver");
+    assert!(
+        !crate::adopted_lineage::is_recorded(root.path(), p),
+        "the voting role retires the reserved entry"
+    );
 
     receiver.raft.shutdown().await.ok();
     assert!(node.recover_shutdown_partition(p).await);
@@ -3416,5 +3430,98 @@ async fn a_failed_reservation_keeps_the_adoption() {
     assert!(crate::adopted_lineage::is_recorded(root.path(), p));
     assert_eq!(node.receiver_adopted_for(p), Some((99, observer)));
     assert!(node.is_adopted_receiver(p));
+    shutdown_cluster(&nodes, handles).await;
+}
+
+/// #4280 review: when the hand-off's last inbound RPC already established
+/// the voting role, no further sender-guard call is guaranteed. A core
+/// shutdown right after the transfer must still resume the voter, not
+/// rebuild it as an empty adopted receiver: the shutdown recovery retires
+/// the reserved entry before classifying. Red before the fix: the pin
+/// survived and `is_adopted_receiver` rebuilt an empty receiver.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transfer_then_core_shutdown_resumes_the_voter() {
+    let (nodes, _peers, handles) = boot_observer_cluster(ReplicationMode::LeaderDurable).await;
+    let node = &nodes[1];
+    let p = followed_partition(node);
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(node, root.path());
+    let observer = u64::from(OBSERVER);
+    assert!(node.handle_promotion(p, 99, observer).await, "adopted");
+    node.reserve_handoff_epoch(p, 100, Some(observer))
+        .expect("reserved");
+    let receiver = node.raft_registry().get(p).expect("receiver");
+    let me = 1u64;
+    let mut members = std::collections::BTreeMap::new();
+    members.insert(me, openraft::BasicNode::new(String::new()));
+    receiver.initialize(members).await.expect("voting role");
+    assert!(
+        eventually(|| node.raft_registry().get(p).is_some_and(|r| {
+            r.raft
+                .metrics()
+                .borrow()
+                .membership_config
+                .membership()
+                .voter_ids()
+                .any(|v| v == me)
+        }))
+        .await
+    );
+    // No inbound RPC: the shutdown recovery alone must reconcile the pin.
+    receiver.raft.shutdown().await.ok();
+    assert!(node.recover_shutdown_partition(p).await);
+    assert_eq!(node.receiver_adopted_for(p), None, "the pin is released");
+    assert!(!node.is_adopted_receiver(p), "the voter resumes");
+    assert!(!crate::adopted_lineage::is_recorded(root.path(), p));
+    shutdown_cluster(&nodes, handles).await;
+}
+
+/// #4280 review: a pin release that read a core a concurrent adoption has
+/// since replaced never clears the newer receiver's sender fence: the
+/// release revalidates the installed core under the rebuild lock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stale_core_never_releases_a_newer_pin() {
+    let (nodes, _peers, handles) = boot_observer_cluster(ReplicationMode::LeaderDurable).await;
+    let node = &nodes[1];
+    let p = followed_partition(node);
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(node, root.path());
+    let observer = u64::from(OBSERVER);
+    let stale = node.raft_registry().get(p).expect("voting core");
+    assert!(node.handle_promotion(p, 99, observer).await, "adopted");
+    // Pretend the record no longer covers `p` (the stale read).
+    crate::adopted_lineage::supersede_adoption(root.path(), 1, p, None).expect("retired");
+    assert!(!Arc::ptr_eq(
+        &stale,
+        &node.raft_registry().get(p).expect("receiver")
+    ));
+    node.release_adoption_pin_once_voter(p, &stale).await;
+    assert_eq!(
+        node.receiver_adopted_for(p),
+        Some((99, observer)),
+        "the replaced core cannot release the new pin"
+    );
+    shutdown_cluster(&nodes, handles).await;
+}
+
+/// #4280 review: retiring pins after a committed promotion clears only a
+/// pin that promotion supersedes; a newer adoption installed meanwhile
+/// keeps its sender fence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_committed_promotion_keeps_a_newer_adoption_pin() {
+    let (nodes, _peers, handles) = boot_observer_cluster(ReplicationMode::LeaderDurable).await;
+    let node = &nodes[1];
+    let p = followed_partition(node);
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(node, root.path());
+    let observer = u64::from(OBSERVER);
+    assert!(node.handle_promotion(p, 200, observer).await, "adopted");
+    let core = node.raft_registry().get(p).expect("core");
+    node.retire_adoptions_after_promotion_commit(&[(p, 150, core.clone())])
+        .await;
+    assert_eq!(node.receiver_adopted_for(p), Some((200, observer)));
+    node.retire_adoptions_after_promotion_commit(&[(p, 300, core)])
+        .await;
+    assert_eq!(node.receiver_adopted_for(p), None, "superseded pin cleared");
     shutdown_cluster(&nodes, handles).await;
 }

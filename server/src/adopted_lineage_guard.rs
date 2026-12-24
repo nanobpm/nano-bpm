@@ -104,29 +104,68 @@ pub(crate) fn recovery_rebuild(
     (!i_own || peer_leads, !disposable)
 }
 
-/// Whether a receiver's adopted-lineage pin is released (#4280 review):
-/// only once the adoption record no longer covers the partition
-/// (`recorded == false`: a hand-off reservation retired it) AND the
-/// committed membership names this node a voter (`voter`: the incumbent's
-/// vote transfer established its own voting role). Until then the pin keeps
-/// the original leader out of the (possibly empty) receiver.
-pub(crate) fn pin_released(recorded: bool, voter: bool) -> bool {
-    !recorded && voter
+/// What the adoption record says about a partition, for [`pin_release`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecordState {
+    /// No entry: nothing fences the partition durably.
+    Absent,
+    /// A standing adoption (no hand-off reserved).
+    Adopted,
+    /// A hand-off reservation from the adopted incumbent is in flight.
+    HandoffReserved,
+    /// The record cannot be read: fail closed, as if adopted.
+    Unreadable,
+}
+
+/// What to do with a set adopted-lineage pin (#4280 review). Pure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PinRelease {
+    /// Keep the pin (and the record).
+    Keep,
+    /// The record no longer covers the partition: clear the pin.
+    Release,
+    /// The hand-off established this node's voting role: retire the
+    /// reserved entry durably FIRST, then clear the pin.
+    RetireThenRelease,
+}
+
+/// Decides [`PinRelease`] from the record state and whether this node holds
+/// a voting role in the receiver's membership. Only the voting role ever
+/// releases the pin, and only a reserved hand-off (never a standing
+/// adoption) is retired by it.
+pub(crate) fn pin_release(record: RecordState, voter: bool) -> PinRelease {
+    match (record, voter) {
+        (RecordState::Absent, true) => PinRelease::Release,
+        (RecordState::HandoffReserved, true) => PinRelease::RetireThenRelease,
+        _ => PinRelease::Keep,
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{pin_advances, pin_before_publish, pin_released, recovery_rebuild, refuses};
+    use super::{
+        PinRelease, RecordState, pin_advances, pin_before_publish, pin_release, recovery_rebuild,
+        refuses,
+    };
 
     /// #4280 review: an accepted hand-off reservation alone (record retired,
     /// membership still empty) keeps the pin; only the voting role releases
     /// it, and a standing record never does.
     #[test]
     fn the_pin_is_released_only_once_this_node_is_a_voter() {
-        assert!(!pin_released(false, false));
-        assert!(!pin_released(true, true));
-        assert!(!pin_released(true, false));
-        assert!(pin_released(false, true));
+        use PinRelease::{Keep, Release, RetireThenRelease};
+        use RecordState::{Absent, Adopted, HandoffReserved, Unreadable};
+        assert_eq!(pin_release(Absent, false), Keep);
+        assert_eq!(pin_release(Absent, true), Release);
+        // A standing adoption is never released by a voting role.
+        assert_eq!(pin_release(Adopted, true), Keep);
+        assert_eq!(pin_release(Adopted, false), Keep);
+        // A reserved hand-off keeps the fence until the vote arrives.
+        assert_eq!(pin_release(HandoffReserved, false), Keep);
+        assert_eq!(pin_release(HandoffReserved, true), RetireThenRelease);
+        // Fail closed on an unreadable record.
+        assert_eq!(pin_release(Unreadable, true), Keep);
+        assert_eq!(pin_release(Unreadable, false), Keep);
     }
 
     const NL: u64 = u64::MAX;
