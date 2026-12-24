@@ -1185,3 +1185,54 @@ async fn bulk_job_read_does_not_rescan_hot_rows_per_cold_page() {
         "scanned {scanned} rows for {n} jobs (bound {bound})"
     );
 }
+
+/// A job archived from hot to cold after the hot walk visited it, but before
+/// the cold walk reaches it, is visited once, not twice (#3949 A).
+#[tokio::test]
+async fn bulk_job_read_visits_a_job_archived_between_walks_once() {
+    let server = seeded(8, 0, 0).await;
+    let done = server
+        .activate_for_stream("demo-work", "worker-b", 4, 60_000, None)
+        .await;
+    assert_eq!(done.len(), 4, "activated");
+    for job in &done {
+        let key: u64 = job.job_key.0.parse().expect("numeric job key");
+        server
+            .complete_job_for_stream(key, Default::default(), None, None)
+            .await
+            .expect("complete commits")
+            .wait()
+            .await;
+    }
+    let completed = || {
+        server
+            .store
+            .jobs()
+            .iter()
+            .filter(|j| j.state == nanobpmn_engine_core::JobState::Completed)
+            .count()
+    };
+    for _ in 0..500 {
+        if completed() == 4 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(completed(), 4, "completed jobs projected");
+    let n = server.store.jobs().len();
+    let mut got = Vec::new();
+    let mut archived = false;
+    server
+        .for_each_matching_job_paged(Vec::new(), true, &|_| true, 1, &mut |j| {
+            got.push(j.key);
+            if !archived {
+                archived = true;
+                // The archiver runs mid-walk, after hot jobs were visited.
+                assert_eq!(server.store.archive_cold_jobs(u64::MAX, 1, 100), 4);
+            }
+        })
+        .expect("bulk read");
+    let unique: std::collections::HashSet<u64> = got.iter().copied().collect();
+    assert_eq!(unique.len(), got.len(), "a job was visited twice: {got:?}");
+    assert_eq!(got.len(), n, "every job visited");
+}

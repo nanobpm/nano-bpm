@@ -972,7 +972,8 @@ impl ServerImpl {
     /// beyond it). Each shard is walked with its own keyset cursor, so no
     /// shard ever rereads rows another shard's progress discarded; likewise
     /// the hot and cold tables of a shard each have their own cursor. Each page
-    /// is its own read snapshot. Synchronous: call it only from a blocking
+    /// is its own read snapshot; a job archived from hot to cold between the
+    /// walks is still visited once. Synchronous: call it only from a blocking
     /// worker (see [`Self::run_bulk_job_read`]).
     pub(crate) fn for_each_matching_job(
         &self,
@@ -1022,6 +1023,11 @@ impl ServerImpl {
         validate(&JOBS, &spec)?;
         let mut budget = SharedBudget::new(JOB_SEARCH_ROW_BUDGET);
         for (_, shard) in self.store.shards() {
+            // Keys visited in this shard's hot walk. Each page is its own
+            // snapshot, so the archiver can move an already-visited hot job
+            // into `jobs_cold` before the cold walk reaches it; skipping these
+            // keys there keeps visitation once-only. Bounded by the row budget.
+            let mut seen_hot: std::collections::HashSet<u64> = std::collections::HashSet::new();
             // Hot, then cold jobs (#3979), each walked to exhaustion with its
             // own cursor: a table whose rows the residual rejects is scanned
             // once, never again per page of the other table.
@@ -1052,8 +1058,15 @@ impl ServerImpl {
                     budget.charge(stats.rows_scanned);
                     let mut rows: std::collections::HashMap<u64, readstore::JobRow> =
                         rows.into_iter().map(|r| (r.key, r)).collect();
+                    let is_hot = std::ptr::eq(table, &JOBS);
                     for k in &page.items {
-                        if let Some(row) = rows.remove(&(*k as u64)) {
+                        let key = *k as u64;
+                        if is_hot {
+                            seen_hot.insert(key);
+                        } else if seen_hot.contains(&key) {
+                            continue;
+                        }
+                        if let Some(row) = rows.remove(&key) {
                             f(row);
                         }
                     }
