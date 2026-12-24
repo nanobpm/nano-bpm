@@ -1035,6 +1035,8 @@ async fn created_jobs_in_window_equals_the_full_table_filter() {
     ];
     for (from, to) in windows {
         for ty in [None, Some("demo-work"), Some("no-such-type")] {
+            // The same type as a plain string, `$eq`, `$in` and `$like`: each
+            // must select exactly the plain-string matches.
             let mut want: Vec<(String, u64)> = jobs
                 .iter()
                 .filter(|j| j.created_at_ms > 0 && j.created_at_ms >= from && j.created_at_ms <= to)
@@ -1044,10 +1046,93 @@ async fn created_jobs_in_window_equals_the_full_table_filter() {
             want.sort();
             let mut got = Vec::new();
             server
-                .for_each_created_job_in_window(from, to, ty, &mut |t, at| got.push((t, at)))
+                .for_each_created_job_in_window(
+                    from,
+                    to,
+                    ty.map(|t| models::StringFilterProperty::String(t.to_string()))
+                        .as_ref(),
+                    &mut |t, at| got.push((t, at)),
+                )
                 .expect("window read");
             got.sort();
             assert_eq!(got, want, "window [{from}, {to}], type {ty:?}");
+            let Some(t) = ty else { continue };
+            let mut eq = models::AdvancedStringFilter::new();
+            eq.dollar_eq = Some(t.to_string());
+            let mut in_ = models::AdvancedStringFilter::new();
+            in_.dollar_in = Some(vec![t.to_string(), "other".to_string()]);
+            let mut like = models::AdvancedStringFilter::new();
+            like.dollar_like = Some(t.to_string());
+            for adv in [eq, in_, like] {
+                let prop = models::StringFilterProperty::AdvancedStringFilter(adv);
+                let mut got = Vec::new();
+                server
+                    .for_each_created_job_in_window(from, to, Some(&prop), &mut |t, at| {
+                        got.push((t, at))
+                    })
+                    .expect("window read");
+                got.sort();
+                assert_eq!(got, want, "window [{from}, {to}], type {prop:?}");
+            }
         }
     }
+}
+
+/// The bulk read walks each shard with its own cursor (#3949 A): no shard
+/// rereads rows that another shard's progress discarded, so the rows scanned
+/// stay linear in the jobs visited whatever the page size and shard split.
+#[tokio::test]
+async fn bulk_job_read_does_not_reread_rows_across_shards() {
+    let base = seeded(12, 0, 0).await;
+    let n = base.store.jobs().len();
+    let split = n / 2;
+    let server = two_shard_jobs(&base, split);
+    for page_rows in [1, 2, 3] {
+        let mut got = Vec::new();
+        let scanned = server
+            .for_each_matching_job_paged(Vec::new(), true, &|_| true, page_rows, &mut |j| {
+                got.push(j.key)
+            })
+            .expect("bulk read");
+        got.sort_unstable();
+        got.dedup();
+        assert_eq!(got.len(), n, "page {page_rows}");
+        // Each page scans its rows plus at most one has-more probe, and each
+        // shard ends on one more probe: linear, not pages × shards.
+        let bound = 2 * n as u64 + 2;
+        assert!(
+            scanned <= bound,
+            "page {page_rows}: scanned {scanned} rows for {n} jobs (bound {bound})"
+        );
+    }
+}
+
+/// The job-statistics and batch routes read SQLite on a blocking worker,
+/// never on the Tokio worker driving the request.
+#[tokio::test(flavor = "current_thread")]
+async fn job_statistics_read_runs_off_the_tokio_worker() {
+    let server = seeded(3, 0, 0).await;
+    let me = std::thread::current().id();
+    SEARCH_THREADS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    let r = server
+        .get_global_job_statistics_impl(&models::GetGlobalJobStatisticsQueryParams {
+            from: chrono::DateTime::<chrono::Utc>::from_timestamp_millis(0).expect("ts"),
+            to: chrono::DateTime::<chrono::Utc>::from_timestamp_millis(i64::MAX / 4_000)
+                .expect("ts"),
+            job_type: None,
+        })
+        .await;
+    assert!(matches!(
+        r,
+        Ok(apis::job::GetGlobalJobStatisticsResponse::Status200_GlobalJobMetrics(_))
+    ));
+    let threads = SEARCH_THREADS.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(!threads.is_empty(), "no bulk read recorded");
+    assert!(
+        !threads.contains(&me),
+        "statistics read ran on the Tokio worker"
+    );
 }

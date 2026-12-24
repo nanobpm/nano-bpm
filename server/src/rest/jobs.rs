@@ -823,18 +823,27 @@ impl ServerImpl {
     // can't be derived from it).
 
     /// Visits `(job_type, created_at_ms)` of every job created within
-    /// `[from_ms, to_ms]` (inclusive), of `job_type` when given. Jobs with an
-    /// unknown creation instant (`0`, e.g. created before this column existed)
-    /// are excluded. A bounded, index-served read (#3949 A): the window and
-    /// type are compiled predicates over `qx_jobs_*`, read in keyset pages.
+    /// `[from_ms, to_ms]` (inclusive) whose type matches `job_type` (any type
+    /// when `None`). Jobs with an unknown creation instant (`0`, e.g. created
+    /// before this column existed) are excluded. A bounded, index-served read
+    /// (#3949 A): the window and the type filter (compiled exactly as
+    /// `POST /v2/jobs/search` compiles `type`) are predicates over `qx_jobs_*`,
+    /// so jobs of other types never spend the row budget. Synchronous: call it
+    /// only from a blocking worker (see [`Self::run_bulk_job_read`]).
     pub(crate) fn for_each_created_job_in_window(
         &self,
         from_ms: u64,
         to_ms: u64,
-        job_type: Option<&str>,
+        job_type: Option<&models::StringFilterProperty>,
         f: &mut dyn FnMut(String, u64),
     ) -> Result<(), crate::search::jobs::JobsReadError> {
         use nanobpmn_read_model::query::{Op, Predicate, Value};
+        let mut type_filter = models::JobFilter::new();
+        type_filter.r_type = job_type.cloned();
+        // `None`: no job can match the type filter.
+        let Some(pushdown) = crate::search::jobs::job_pushdown(&type_filter) else {
+            return Ok(());
+        };
         let to_i = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
         let mut predicates = vec![
             Predicate::new(
@@ -844,22 +853,37 @@ impl ServerImpl {
             ),
             Predicate::new("creationTime", Op::Lte, vec![Value::Int(to_i(to_ms))]),
         ];
-        if let Some(t) = job_type {
-            predicates.push(Predicate::new(
-                "type",
-                Op::Eq,
-                vec![Value::Text(t.to_string())],
-            ));
-        }
+        predicates.extend(pushdown.predicates);
+        let job_type = job_type.cloned();
         let matches = |j: &readstore::JobRow| {
             j.created_at_ms > 0
                 && j.created_at_ms >= from_ms
                 && j.created_at_ms <= to_ms
-                && job_type.is_none_or(|t| t == j.job_type)
+                && query::match_string(&job_type, &j.job_type)
         };
-        self.for_each_matching_job(predicates, true, &matches, &mut |j| {
+        self.for_each_matching_job(predicates, pushdown.exact, &matches, &mut |j| {
             f(j.job_type, j.created_at_ms)
         })
+    }
+
+    /// [`Self::for_each_created_job_in_window`] folded into `acc` by `step`,
+    /// on a blocking worker. `Err(())` only if the worker itself failed.
+    async fn fold_created_jobs_in_window<A: Send + 'static>(
+        &self,
+        from_ms: u64,
+        to_ms: u64,
+        job_type: Option<models::StringFilterProperty>,
+        mut acc: A,
+        step: impl Fn(&mut A, String, u64) + Send + 'static,
+    ) -> Result<Result<A, crate::search::jobs::JobsReadError>, ()> {
+        self.run_bulk_job_read(move |server| {
+            server
+                .for_each_created_job_in_window(from_ms, to_ms, job_type.as_ref(), &mut |t, at| {
+                    step(&mut acc, t, at)
+                })
+                .map(|()| acc)
+        })
+        .await
     }
 
     pub(crate) async fn update_jobs_batch_operation_impl(
@@ -940,20 +964,30 @@ impl ServerImpl {
         // A bounded, filter-compiled read (#3949 A): the filter's pushdown
         // (the same compilation `POST /v2/jobs/search` uses) narrows in SQL,
         // and `job_matches_filter` decides whatever stays residual.
-        let mut jobs: Vec<BatchItem> = Vec::new();
-        if let Some(pushdown) = crate::search::jobs::job_pushdown(&body.filter) {
-            let matches = |job: &readstore::JobRow| job_matches_filter(&body.filter, job);
-            if let Err(e) = self.for_each_matching_job(
-                pushdown.predicates,
-                pushdown.exact,
-                &matches,
-                &mut |job| {
-                    jobs.push(BatchItem {
-                        item_key: job.key,
-                        process_instance_key: Some(job.instance_key),
-                    })
-                },
-            ) {
+        let filter = body.filter.clone();
+        let read = self
+            .run_bulk_job_read(move |server| {
+                let mut jobs: Vec<BatchItem> = Vec::new();
+                if let Some(pushdown) = crate::search::jobs::job_pushdown(&filter) {
+                    let matches = |job: &readstore::JobRow| job_matches_filter(&filter, job);
+                    server.for_each_matching_job(
+                        pushdown.predicates,
+                        pushdown.exact,
+                        &matches,
+                        &mut |job| {
+                            jobs.push(BatchItem {
+                                item_key: job.key,
+                                process_instance_key: Some(job.instance_key),
+                            })
+                        },
+                    )?;
+                }
+                Ok(jobs)
+            })
+            .await?;
+        let mut jobs = match read {
+            Ok(jobs) => jobs,
+            Err(e) => {
                 let problem =
                     match crate::search::jobs::bulk_read_problem(e, "this job batch update") {
                         Ok(p) => Resp::Status400_TheJobBatchUpdateOperationFailed(p),
@@ -963,7 +997,7 @@ impl ServerImpl {
                     };
                 return Ok(problem);
             }
-        }
+        };
         jobs.sort_unstable_by_key(|item| item.item_key);
         let operation_reference = body.operation_reference;
         let key =
@@ -1014,17 +1048,25 @@ impl ServerImpl {
         let mut completed = (0u64, None);
         let mut failed = (0u64, None);
 
-        if let Err(e) =
-            self.for_each_created_job_in_window(from_ms, to_ms, job_type, &mut |_, at| {
-                bump(&mut created, at)
+        let type_filter = job_type.map(|t| models::StringFilterProperty::String(t.to_string()));
+        created = match self
+            .fold_created_jobs_in_window(from_ms, to_ms, type_filter, created, |c, _, at| {
+                bump(c, at)
             })
+            .await?
         {
-            let problem = match crate::search::jobs::bulk_read_problem(e, "these job statistics") {
-                Ok(p) => Resp::Status400_TheProvidedDataIsNotValid(p),
-                Err(p) => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p),
-            };
-            return Ok(problem);
-        }
+            Ok(c) => c,
+            Err(e) => {
+                let problem =
+                    match crate::search::jobs::bulk_read_problem(e, "these job statistics") {
+                        Ok(p) => Resp::Status400_TheProvidedDataIsNotValid(p),
+                        Err(p) => {
+                            Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p)
+                        }
+                    };
+                return Ok(problem);
+            }
+        };
         for e in self
             .job_statistics
             .metrics_in_window(from_ms, to_ms, job_type)
@@ -1073,17 +1115,30 @@ impl ServerImpl {
 
         let mut by_type: std::collections::BTreeMap<String, JobTypeAgg> =
             std::collections::BTreeMap::new();
-        if let Err(e) = self.for_each_created_job_in_window(from_ms, to_ms, None, &mut |t, at| {
-            if query::match_string(&filter.job_type, &t) {
-                bump(&mut by_type.entry(t).or_default().created, at);
+        by_type = match self
+            .fold_created_jobs_in_window(
+                from_ms,
+                to_ms,
+                filter.job_type.clone(),
+                by_type,
+                |by_type: &mut std::collections::BTreeMap<String, JobTypeAgg>, t, at| {
+                    bump(&mut by_type.entry(t).or_default().created, at)
+                },
+            )
+            .await?
+        {
+            Ok(m) => m,
+            Err(e) => {
+                let problem =
+                    match crate::search::jobs::bulk_read_problem(e, "these job statistics") {
+                        Ok(p) => Resp::Status400_TheProvidedDataIsNotValid(p),
+                        Err(p) => {
+                            Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p)
+                        }
+                    };
+                return Ok(problem);
             }
-        }) {
-            let problem = match crate::search::jobs::bulk_read_problem(e, "these job statistics") {
-                Ok(p) => Resp::Status400_TheProvidedDataIsNotValid(p),
-                Err(p) => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p),
-            };
-            return Ok(problem);
-        }
+        };
         for e in self.job_statistics.metrics_in_window(from_ms, to_ms, None) {
             if !query::match_string(&filter.job_type, &e.job_type) {
                 continue;
@@ -1230,19 +1285,30 @@ impl ServerImpl {
             )));
         }
 
-        let mut created: Vec<(String, u64)> = Vec::new();
-        if let Err(e) = self.for_each_created_job_in_window(
-            from_ms,
-            to_ms,
-            Some(&filter.job_type),
-            &mut |t, at| created.push((t, at)),
-        ) {
-            let problem = match crate::search::jobs::bulk_read_problem(e, "these job statistics") {
-                Ok(p) => Resp::Status400_TheProvidedDataIsNotValid(p),
-                Err(p) => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p),
-            };
-            return Ok(problem);
-        }
+        let created: Vec<(String, u64)> = match self
+            .fold_created_jobs_in_window(
+                from_ms,
+                to_ms,
+                Some(models::StringFilterProperty::String(
+                    filter.job_type.clone(),
+                )),
+                Vec::new(),
+                |v: &mut Vec<(String, u64)>, t, at| v.push((t, at)),
+            )
+            .await?
+        {
+            Ok(v) => v,
+            Err(e) => {
+                let problem =
+                    match crate::search::jobs::bulk_read_problem(e, "these job statistics") {
+                        Ok(p) => Resp::Status400_TheProvidedDataIsNotValid(p),
+                        Err(p) => {
+                            Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p)
+                        }
+                    };
+                return Ok(problem);
+            }
+        };
         let metrics = self
             .job_statistics
             .metrics_in_window(from_ms, to_ms, Some(&filter.job_type));
