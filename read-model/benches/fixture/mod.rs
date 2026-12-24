@@ -154,6 +154,8 @@ pub const DEFINITIONS: u64 = 8;
 /// `1000 + def`, the key the seeded instances reference; later versions take
 /// keys from [`DEFINITION_VERSION_BASE`].
 pub const DEFINITION_VERSIONS: u64 = 4;
+/// The version-1 key of definition 0: definition `def` has key `1000 + def`.
+pub const DEFINITION_KEY_BASE: u64 = 1_000;
 pub const DEFINITION_VERSION_BASE: i64 = 1_000_000;
 
 /// Job types the jobs spread over.
