@@ -1498,6 +1498,17 @@ pub(crate) mod resources_layer {
         if let Some(t) = tenant_id {
             preds.push(text("tenantId", t));
         }
+        // Every index leads with one column (bar the `resourceId` +
+        // `version` pair), so two other equalities would walk the first
+        // one's population rejecting the second, and on a long history
+        // exhaust the selection budget. Unless the key pins one row, defer
+        // such combinations to the in-memory pipeline.
+        let pinned = preds.iter().any(|p| p.field == "resourceKey");
+        let fields: Vec<&str> = preds.iter().map(|p| p.field.as_str()).collect();
+        let indexed = matches!(fields.as_slice(), [] | [_] | ["resourceId", "version"]);
+        if !pinned && !indexed {
+            return None;
+        }
         Some(preds)
     }
 
@@ -3625,8 +3636,44 @@ mod resources_layer_tests {
             json!({ "tenantId": "t1" }),
             json!({ "tenantId": "<default>" }),
             json!({ "resourceId": "Zeta", "version": 3 }),
-            json!({ "resourceId": "beta", "tenantId": "<default>", "versionTag": "v0" }),
+            json!({ "resourceKey": "3", "resourceId": "Zeta", "tenantId": "t1" }),
         ]
+    }
+
+    /// Two filters no index leads with together would walk one side's
+    /// population rejecting the other and exhaust the selection budget on a
+    /// large history: the layer defers them, and the in-memory pipeline
+    /// answers with the (here empty) page instead of an error.
+    #[test]
+    fn unindexed_filter_combinations_defer_instead_of_exhausting_the_budget() {
+        let s = ReadStore::open(None).unwrap();
+        for k in 1..=2_000u64 {
+            insert(&s, k, k);
+        }
+        for filter in [
+            json!({ "resourceId": "alpha", "resourceName": "B.txt" }),
+            json!({ "resourceId": "beta", "tenantId": "<default>", "versionTag": "v0" }),
+            json!({ "resourceName": "a.json", "tenantId": "t1" }),
+            json!({ "version": 2, "versionTag": "v1" }),
+        ] {
+            let q = body(&filter, &Value::Null, json!({ "limit": 2 }));
+            assert!(
+                matches!(resources_layer::search(&s, Some(&q)), Ok(None)),
+                "{filter}"
+            );
+        }
+        // Still served: the key pins one row, and `resourceId` + `version`
+        // has its pair index.
+        for filter in [
+            json!({ "resourceKey": "3", "resourceName": "a.json", "tenantId": "t1" }),
+            json!({ "resourceId": "alpha", "version": 2 }),
+        ] {
+            let q = body(&filter, &Value::Null, json!({ "limit": 2 }));
+            assert!(
+                matches!(resources_layer::search(&s, Some(&q)), Ok(Some(_))),
+                "{filter}"
+            );
+        }
     }
 
     fn sorts() -> Vec<Value> {
