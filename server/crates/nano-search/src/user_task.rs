@@ -41,11 +41,11 @@ pub fn search_user_tasks_visible<S: ReadSource + ?Sized>(
     visible: &UserTaskReadScope,
 ) -> Result<models::UserTaskSearchQueryResult, query::InvalidCursor> {
     let filter = body.and_then(|q| q.filter.as_ref());
-    let tasks = store.user_tasks();
+    let tasks = store.user_tasks_matching(&readstore::RowPushdown::default());
     // Variable-store join for `processInstanceVariables` / `localVariables`
     // (#1293), built only for the names the filter references.
     let variables = filter
-        .map(|f| UserTaskVariableIndex::new(f, store))
+        .map(|f| UserTaskVariableIndex::new(f, store, &tasks))
         .unwrap_or_default();
 
     let mut matched: Vec<&readstore::UserTaskRow> = tasks
@@ -205,7 +205,12 @@ pub struct UserTaskVariableIndex {
 }
 
 impl UserTaskVariableIndex {
-    pub fn new<S: ReadSource + ?Sized>(f: &models::UserTaskFilter, store: &S) -> Self {
+    /// Joins for filter `f` over the candidate `tasks`.
+    pub fn new<S: ReadSource + ?Sized>(
+        f: &models::UserTaskFilter,
+        store: &S,
+        tasks: &[readstore::UserTaskRow],
+    ) -> Self {
         let mut groups = vec![user_task_filter_base(f)];
         groups.extend(f.dollar_or.iter().flatten().cloned());
         let names = |pick: fn(
@@ -222,12 +227,12 @@ impl UserTaskVariableIndex {
         let local_names = names(|g| &g.local_variables);
         let mut idx = UserTaskVariableIndex::default();
         if groups.iter().any(|g| g.is_suspended.is_some()) {
-            // One bulk query, not a task-table rescan plus a point lookup per
-            // owning instance.
-            idx.suspended_instances = store
-                .suspended_process_instance_keys()
-                .into_iter()
-                .collect();
+            // One keyed bulk read of the owning instances, not a point lookup
+            // per task.
+            let owners: std::collections::BTreeSet<u64> =
+                tasks.iter().map(|t| t.instance_key).collect();
+            let owners: Vec<u64> = owners.into_iter().collect();
+            idx.suspended_instances = store.suspended_among(&owners).into_iter().collect();
         }
         if root_names.is_empty() && local_names.is_empty() {
             return idx;
@@ -531,7 +536,8 @@ mod suspension_tests {
             ])
             .unwrap();
         assert!(instance_row_suspended(&store.process_instance(1).unwrap()));
-        assert_eq!(store.suspended_process_instance_keys(), vec![1]);
+        assert_eq!(store.suspended_among(&[1, 2]), vec![1]);
+        assert!(store.suspended_among(&[2]).is_empty());
         store
             .export(&[&Event::ProcessInstanceTerminated { instance_key: 1 }])
             .unwrap();
@@ -542,7 +548,7 @@ mod suspension_tests {
         );
         assert!(!instance_row_suspended(&row));
         // The bulk index the `isSuspended` filter uses shares the derivation.
-        assert!(store.suspended_process_instance_keys().is_empty());
+        assert!(store.suspended_among(&[1]).is_empty());
     }
 }
 

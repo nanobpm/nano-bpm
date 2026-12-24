@@ -3950,9 +3950,8 @@ pub async fn instance_detail(
 
     let mut jobs: Vec<JobDto> = server
         .store()
-        .jobs()
+        .jobs_of_instance(key)
         .iter()
-        .filter(|j| j.instance_key == key)
         .map(|j| JobDto {
             key: j.key.to_string(),
             element_id: j.element_id.clone(),
@@ -3991,9 +3990,11 @@ pub async fn instance_detail(
 
     let incidents: Vec<IncidentDto> = server
         .store()
-        .incidents()
+        .incidents_matching(&nano_server_storage::readstore::RowPushdown {
+            instance_keys: Some(vec![key]),
+            ..Default::default()
+        })
         .iter()
-        .filter(|i| i.instance_key == key)
         .map(IncidentDto::from)
         .collect();
 
@@ -4010,16 +4011,17 @@ pub async fn instance_detail(
 
     // Parent -> child call-activity navigation (#1115): the child instances this
     // instance spawned via call activities, each tagged with the calling
-    // call-activity cell. Children are found by the same parent-linkage scan the
-    // v2 API uses (`parent_process_instance_key == key`); the calling element id
+    // call-activity cell. Children are found through the parent-key index
+    // (`parent_process_instance_key == key`); the calling element id
     // is resolved from the child's `parent_element_instance_key` via a point
     // lookup that ignores element state, so a COMPLETED call activity still
     // resolves. Empty when this instance spawned no children.
     let store = server.store();
-    let children: Vec<nano_server_storage::readstore::ProcessInstanceRow> = store
-        .process_instances()
+    let mut child_keys = store.child_process_instance_keys(key);
+    child_keys.sort_unstable();
+    let children: Vec<nano_server_storage::readstore::ProcessInstanceRow> = child_keys
         .into_iter()
-        .filter(|r| r.parent_process_instance_key == Some(key))
+        .filter_map(|k| store.process_instance(k))
         .collect();
     let called_instances = build_called_instances(&children, |eik| store.element_instance(eik));
 
@@ -4467,11 +4469,13 @@ fn deploy_status_of(server: &dyn ConsoleServer, xml: &str) -> ModelStatus {
     let deployed = primary.as_ref().and_then(|id| {
         server
             .store()
-            .process_definitions()
+            .process_definitions_by_process_ids(std::slice::from_ref(id))
+            .inspect_err(|e| tracing::warn!(error = %e, "deploy status: definition read failed"))
+            .unwrap_or_default()
             .into_iter()
             // Deploy status compares against the current (latest) version, so
             // ignore superseded versions now that every version is surfaced.
-            .find(|d| &d.process_id == id && d.is_latest)
+            .find(|d| d.is_latest)
     });
     let (deploy_status, deployed_version, deployed_key) = match deployed {
         None => ("not_deployed", None, None),

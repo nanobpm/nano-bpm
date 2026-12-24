@@ -522,6 +522,34 @@ fn seed_start_subscriptions(c: &Connection) -> Result<(), ReadModelError> {
 }
 
 #[test]
+fn tool_start_subscriptions_read_only_named_tools_under_the_budget() {
+    let store = ReadStore::open(None).unwrap();
+    store
+        .with_read_conn(|c| {
+            seed_start_subscriptions(c)?;
+            // NULL (the seed) and empty tool names are not tools.
+            for (message, tool) in [("start0", "a"), ("start1", ""), ("start3", "b")] {
+                c.execute(
+                    "UPDATE message_start_subscriptions SET tool_name = ?1 WHERE message_name = ?2",
+                    rusqlite::params![tool, message],
+                )?;
+            }
+            let mut got: Vec<Option<String>> = tool_start_subscriptions(c, 2)?
+                .into_iter()
+                .map(|r| r.tool_name)
+                .collect();
+            got.sort();
+            assert_eq!(got, [Some("a".to_string()), Some("b".to_string())]);
+            assert!(matches!(
+                tool_start_subscriptions(c, 1),
+                Err(ReadModelError::RowBudgetExceeded { budget: 1 })
+            ));
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
 fn start_subscriptions_push_the_message_name_and_honour_the_budget() {
     let store = ReadStore::open(None).unwrap();
     store

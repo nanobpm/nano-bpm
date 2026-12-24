@@ -981,6 +981,7 @@ impl ReadModel {
             .collect()
     }
 
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn process_definitions(&self) -> Vec<ProcessDefinitionRow> {
         let mut rows = union_by_key(
             &self.definition_shards(),
@@ -1184,6 +1185,7 @@ impl ReadModel {
         None
     }
 
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn decision_requirements(&self) -> Vec<DecisionRequirementsRow> {
         latest_per_id(
             &self.definition_shards(),
@@ -1211,6 +1213,7 @@ impl ReadModel {
         None
     }
 
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn decision_definitions(&self) -> Vec<DecisionDefinitionRow> {
         latest_per_id(
             &self.definition_shards(),
@@ -1285,6 +1288,7 @@ impl ReadModel {
         )
     }
 
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn resources_meta(&self) -> Vec<ResourceMetaRow> {
         union_by_key(
             &self.definition_shards(),
@@ -1293,6 +1297,7 @@ impl ReadModel {
         )
     }
 
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn process_instances(&self) -> Vec<ProcessInstanceRow> {
         self.shards
             .iter()
@@ -1302,6 +1307,7 @@ impl ReadModel {
 
     /// Routes [`ReadStore::try_process_instances_any`] (live + terminal
     /// archive, #1948) over every shard.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn try_process_instances_any(&self) -> rusqlite::Result<Vec<ProcessInstanceRow>> {
         let mut out = Vec::new();
         for shard in &self.shards {
@@ -1323,18 +1329,20 @@ impl ReadModel {
         Ok(out)
     }
 
-    /// Routes [`ReadStore::suspended_process_instance_keys`] over every shard.
-    pub fn suspended_process_instance_keys(&self) -> Vec<Key> {
+    /// Routes [`ReadStore::suspended_among`] over every shard.
+    pub fn suspended_among(&self, keys: &[Key]) -> Vec<Key> {
         self.shards
             .iter()
-            .flat_map(|s| s.suspended_process_instance_keys())
+            .flat_map(|s| s.suspended_among(keys))
             .collect()
     }
 
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn jobs(&self) -> Vec<JobRow> {
         self.shards.iter().flat_map(|s| s.jobs()).collect()
     }
 
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn user_tasks(&self) -> Vec<UserTaskRow> {
         self.shards.iter().flat_map(|s| s.user_tasks()).collect()
     }
@@ -1343,10 +1351,12 @@ impl ReadModel {
         self.shards.iter().find_map(|s| s.user_task(key))
     }
 
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn incidents(&self) -> Vec<IncidentRow> {
         self.shards.iter().flat_map(|s| s.incidents()).collect()
     }
 
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn element_instances(&self) -> Vec<ElementInstanceRow> {
         self.shards
             .iter()
@@ -1365,10 +1375,12 @@ impl ReadModel {
         clippy::expect_used,
         reason = "documented panicking wrapper over try_agent_instances"
     )]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn agent_instances(&self) -> Vec<AgentInstanceRow> {
         self.try_agent_instances().expect("query agent_instances")
     }
 
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn try_agent_instances(&self) -> rusqlite::Result<Vec<AgentInstanceRow>> {
         let mut rows = Vec::new();
         for shard in &self.shards {
@@ -1514,17 +1526,14 @@ impl ReadModel {
     /// holds open subscriptions only (a correlated one leaves it), so the
     /// read is bounded by the live wait states, never the retained history.
     pub fn open_message_subscriptions(&self, instance: Option<Key>) -> Vec<MessageSubscriptionRow> {
-        match instance {
-            Some(k) => self.message_subscriptions_of_instance(k),
-            None => self
-                .shards
-                .iter()
-                .flat_map(|s| s.message_subscriptions())
-                .collect(),
-        }
+        self.shards
+            .iter()
+            .flat_map(|s| s.open_message_subscriptions(instance))
+            .collect()
     }
 
     /// Every open message subscription across all shards (MESSAGE wait states).
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn message_subscriptions(&self) -> Vec<MessageSubscriptionRow> {
         self.shards
             .iter()
@@ -1535,6 +1544,7 @@ impl ReadModel {
     /// Every message **start event** subscription across all shards (the
     /// definition-scoped `START_EVENT` subscriptions carrying MCP tool metadata,
     /// #1499).
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn message_start_subscriptions(&self) -> Vec<MessageStartSubscriptionRow> {
         self.shards
             .iter()
@@ -1544,6 +1554,7 @@ impl ReadModel {
 
     /// Every open timer / signal / conditional wait across all shards
     /// (TIMER / SIGNAL / CONDITION wait states).
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn event_waits(&self) -> Vec<EventWaitRow> {
         self.shards.iter().flat_map(|s| s.event_waits()).collect()
     }
@@ -1699,6 +1710,7 @@ impl ReadModel {
     }
 
     /// Every correlated (historical) message subscription across all shards.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn correlated_message_subscriptions(&self) -> Vec<CorrelatedMessageSubscriptionRow> {
         self.shards
             .iter()
@@ -1708,6 +1720,7 @@ impl ReadModel {
 
     /// Every consumption-time correlation definition snapshot across all
     /// shards (#2045): `(message_key, subscription_key, process_definition_key)`.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn message_correlation_definitions(&self) -> Vec<(Key, Key, String)> {
         self.shards
             .iter()
@@ -1725,6 +1738,7 @@ impl ReadModel {
     /// Every audit-log entry (#2705) across all shards, keyed globally: a
     /// shard-local key is composed with the shard's partition, so keys never
     /// collide across shards and [`audit_log`](Self::audit_log) can route.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn audit_logs(&self) -> Vec<nanobpmn_read_model::AuditLogRow> {
         self.shards()
             .into_iter()
@@ -1801,6 +1815,7 @@ impl ReadModel {
     /// Every decision-instance row across all shards. Decision instances live in
     /// the shard of their owning process instance (routed by `max_key`), so a
     /// full listing must concatenate across shards.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn decision_instances(&self) -> Vec<DecisionInstanceRow> {
         self.shards
             .iter()
@@ -1871,18 +1886,8 @@ impl ReadModel {
         Ok(out)
     }
 
-    /// Archive-aware [`Self::decision_instances`] across shards (#3206
-    /// review); any shard's archive-read failure fails the call.
-    pub fn try_decision_instances_with_archive(
-        &self,
-    ) -> rusqlite::Result<Vec<DecisionInstanceRow>> {
-        let mut out = Vec::new();
-        self.try_visit_decision_instances_with_archive(&mut |row| out.push(row))?;
-        Ok(out)
-    }
-
-    /// [`Self::try_decision_instances_with_archive`] as a visit across
-    /// shards (#4310): each row is handed to `visit` as it is read, never
+    /// Visits every decision instance, live and archived, across shards
+    /// (#4310): each row is handed to `visit` as it is read, never
     /// collected, so a reduction over the decision history holds only its
     /// own state. Any shard's read failure fails the call.
     pub fn try_visit_decision_instances_with_archive(
@@ -1918,13 +1923,25 @@ impl ReadModel {
         keep: &dyn Fn(&T) -> bool,
         fetch: impl Fn(&rusqlite::Connection, &[i64]) -> rusqlite::Result<Vec<T>>,
     ) -> Result<(Vec<T>, bool), nanobpmn_read_model::query::ReadModelError> {
-        use nanobpmn_read_model::query::{
-            PageDirection, QuerySpec, ReadOptions, RowBudget, select_page,
-        };
         let shards = if definitions {
             self.definition_shards()
         } else {
             self.shards.clone()
+        };
+        Self::select_matching_rows_of(&shards, resource, predicates, cap, keep, fetch)
+    }
+
+    /// [`Self::select_matching_rows`] over the given `shards`.
+    fn select_matching_rows_of<T>(
+        shards: &[Arc<ReadStore>],
+        resource: &nanobpmn_read_model::query::ResourceDecl,
+        predicates: &[nanobpmn_read_model::query::Predicate],
+        cap: usize,
+        keep: &dyn Fn(&T) -> bool,
+        fetch: impl Fn(&rusqlite::Connection, &[i64]) -> rusqlite::Result<Vec<T>>,
+    ) -> Result<(Vec<T>, bool), nanobpmn_read_model::query::ReadModelError> {
+        use nanobpmn_read_model::query::{
+            PageDirection, QuerySpec, ReadOptions, RowBudget, select_page,
         };
         let chunk = MATCHING_CHUNK.min(cap.saturating_add(1)).max(1);
         // Every predicate is SQL (no residual), so a chunk scans at most
@@ -1936,7 +1953,7 @@ impl ReadModel {
         let max_scan = cap.saturating_mul(MATCHING_SCAN_FACTOR).max(chunk);
         let mut rows: Vec<T> = Vec::new();
         let mut more = false;
-        for shard in &shards {
+        for shard in shards {
             // One read connection — one snapshot — for the whole per-shard
             // chunk loop: a redeploy landing between chunks must not let a
             // later chunk see a newer version of an id an earlier chunk read.
@@ -2003,6 +2020,84 @@ impl ReadModel {
         )?;
         let more = more || rows.len() > cap;
         Ok((rows, more))
+    }
+
+    /// The audit entries matching `predicates` and `keep` over every shard,
+    /// at most `cap`, plus whether more match (#4311). Rows carry their global
+    /// key (as `keep` sees them), but `predicates` run on each shard as given:
+    /// do not push `auditLogKey`, whose stored value is shard-local. See
+    /// [`Self::select_matching_rows`].
+    pub fn audit_logs_matching(
+        &self,
+        predicates: &[nanobpmn_read_model::query::Predicate],
+        cap: usize,
+        keep: &dyn Fn(&nanobpmn_read_model::AuditLogRow) -> bool,
+    ) -> Result<
+        (Vec<nanobpmn_read_model::AuditLogRow>, bool),
+        nanobpmn_read_model::query::ReadModelError,
+    > {
+        let mut out = Vec::new();
+        for (pid, shard) in self.shards() {
+            let (rows, more) = Self::select_matching_rows_of(
+                &[shard],
+                &nanobpmn_read_model::query::resources::remaining::AUDIT_LOGS,
+                predicates,
+                cap,
+                keep,
+                |c, keys| {
+                    Ok(globalise(
+                        pid,
+                        nanobpmn_read_model::fetch_audit_logs(c, keys)?,
+                    ))
+                },
+            )?;
+            out.extend(rows);
+            if more || out.len() > cap {
+                return Ok((out, true));
+            }
+        }
+        Ok((out, false))
+    }
+
+    /// The generic-resource metadata rows matching `predicates` and `keep`
+    /// (#4311), at most `cap`, plus whether more match. Resources are
+    /// replicated to every definition shard: a key is returned, and counted
+    /// against the cap, once.
+    pub fn resources_meta_matching(
+        &self,
+        predicates: &[nanobpmn_read_model::query::Predicate],
+        cap: usize,
+        keep: &dyn Fn(&ResourceMetaRow) -> bool,
+    ) -> Result<(Vec<ResourceMetaRow>, bool), nanobpmn_read_model::query::ReadModelError> {
+        let (mut rows, more) = self.select_matching_rows(
+            true,
+            &nanobpmn_read_model::query::resources::remaining::RESOURCE_META,
+            predicates,
+            cap,
+            keep,
+            nanobpmn_read_model::fetch_resources_meta,
+        )?;
+        let mut seen = std::collections::BTreeSet::new();
+        rows.retain(|r| seen.insert(r.resource_key));
+        let more = more || rows.len() > cap;
+        Ok((rows, more))
+    }
+
+    /// The message start subscriptions carrying an MCP tool name (#1499) on
+    /// every shard, at most `budget` per shard (#4311).
+    pub fn tool_start_subscriptions(
+        &self,
+        budget: usize,
+    ) -> Result<Vec<MessageStartSubscriptionRow>, nanobpmn_read_model::query::ReadModelError> {
+        let mut out = Vec::new();
+        for shard in &self.shards {
+            out.extend(shard.with_read_conn(|c| {
+                nanobpmn_read_model::query::resources::message_subscriptions::tool_start_subscriptions(
+                    c, budget,
+                )
+            })?);
+        }
+        Ok(out)
     }
 
     /// The latest-version decision definitions matching `predicates` and
@@ -2248,6 +2343,7 @@ impl ReadModel {
         Ok(keys.into_iter().collect())
     }
 
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn variables(&self) -> Vec<VariableRow> {
         self.shards.iter().flat_map(|s| s.variables()).collect()
     }
@@ -2650,6 +2746,7 @@ impl ReadModel {
 
     /// Every shard's `Active` row keys, grouped by owning shard: the
     /// unfiltered [`Self::orphan_suspects`].
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn active_instance_candidates(&self) -> OrphanCandidates {
         OrphanCandidates {
             per_shard: self
@@ -2774,6 +2871,7 @@ fn recompute_process_latest(rows: &mut [ProcessDefinitionRow]) {
 /// returns one row per id, but a lagging shard may still hold an OLDER version,
 /// so a key-union would return both. Merge on the id and keep the highest
 /// version, preserving first-seen order (#2284).
+#[cfg(any(test, feature = "test-hooks"))]
 fn latest_per_id<S, T>(
     shards: &[S],
     rows: impl Fn(&S) -> Vec<T>,

@@ -1735,6 +1735,28 @@ pub fn message_start_subscriptions(
     Ok(out)
 }
 
+/// The message start subscriptions on this shard that carry a non-empty MCP
+/// tool name (#1499), under `budget`: more matches fail with
+/// [`ReadModelError::RowBudgetExceeded`] after reading `budget + 1` rows.
+pub fn tool_start_subscriptions(
+    conn: &Connection,
+    budget: usize,
+) -> Result<Vec<MessageStartSubscriptionRow>, ReadModelError> {
+    let limit = i64::try_from(budget.saturating_add(1)).unwrap_or(i64::MAX);
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {MESSAGE_START_SUBSCRIPTION_COLS} FROM message_start_subscriptions \
+         WHERE tool_name <> '' LIMIT ?"
+    ))?;
+    let mut out = Vec::new();
+    for row in stmt.query_map([limit], map_message_start_subscription)? {
+        if out.len() == budget {
+            return Err(ReadModelError::RowBudgetExceeded { budget });
+        }
+        out.push(row?);
+    }
+    Ok(out)
+}
+
 /// The deployed process definitions among `keys` on this shard (with
 /// `is_latest`), read by primary key in chunks. Absent keys are missing.
 pub fn process_definitions_by_keys(

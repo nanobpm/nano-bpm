@@ -26,7 +26,7 @@ test("keyed and scoped reads are not loaders", () => {
 });
 
 test("engine journal reads are not read-model loaders", () => {
-  assert.deepEqual(findLoaderCalls("journal\n  .incidents()\n"), []);
+  assert.deepEqual(findLoaderCalls("journal\n  .incidents()\nself.engine.incidents()\n"), []);
 });
 
 test("comments and cfg(test) items are exempt", () => {
@@ -53,19 +53,31 @@ test("test paths are exempt", () => {
   assert.ok(!isTestPath("server/src/main.rs"));
 });
 
-test("a new call site above the baseline fails, naming file, line and loader", () => {
-  const root = repo({ "server/src/main.rs": "fn h() {\n  store.incidents();\n}\n" });
-  const errs = check(root, {});
-  assert.equal(errs.length, 1);
-  assert.match(errs[0], /server\/src\/main\.rs: 1 call\(s\) of unbounded loader \.incidents\(\) \(lines 2\)/);
+test("a call site in server/src or server/crates fails, naming file, line and loader", () => {
+  for (const rel of ["server/src/main.rs", "server/crates/x/src/lib.rs"]) {
+    const errs = check(repo({ [rel]: "fn h() {\n  store.incidents();\n}\n" }));
+    assert.equal(errs.length, 1);
+    assert.ok(errs[0].startsWith(`${rel}:2: unbounded loader .incidents()`), errs[0]);
+  }
 });
 
-test("baseline admits pending call sites and must shrink when they migrate", () => {
-  const root = repo({ "server/src/a.rs": "fn h() { store.jobs(); }\n" });
-  assert.deepEqual(check(root, { "server/src/a.rs": { jobs: 1 } }), []);
-  const stale = check(root, { "server/src/a.rs": { jobs: 2 } });
-  assert.equal(stale.length, 1);
-  assert.match(stale[0], /only 1 remain/);
+test("test-hooks items are exempt, other cfg gates are not", () => {
+  const gated = '#[cfg(any(test, feature = "test-hooks"))]\npub fn f() { s.jobs(); }\nfn p() { s.incidents(); }';
+  assert.deepEqual(findLoaderCalls(gated), [{ loader: "incidents", line: 3 }]);
+  for (const cfg of ['feature = "console"', "not(test)", 'any(test, feature = "console")']) {
+    assert.deepEqual(findLoaderCalls(`#[cfg(${cfg})]\nfn f() { s.jobs(); }`), [{ loader: "jobs", line: 2 }], cfg);
+  }
+});
+
+test("ReadModel compiles every full-table loader for tests only (#4311)", async () => {
+  const { LOADERS, maskLiterals } = await import("./unbounded-loader-guard.mjs");
+  const { readFileSync } = await import("node:fs");
+  const rel = "server/crates/nano-server-storage/src/readstore.rs";
+  const src = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", rel), "utf8");
+  const declared = (code) =>
+    [...code.matchAll(/fn ([a-z_][a-z0-9_]*)\s*\(\s*&self\s*,?\s*\)/g)].map((m) => m[1]).filter((n) => LOADERS.includes(n));
+  assert.ok(declared(maskLiterals(src)).includes("process_instances"), "the scan finds the loaders");
+  assert.deepEqual(declared(maskLiterals(stripCfgTest(src))), []);
 });
 
 test("the real repository passes the guard", () => {

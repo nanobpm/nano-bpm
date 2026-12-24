@@ -278,6 +278,10 @@ pub(crate) fn envelope_warnings(
     warnings
 }
 
+/// Tool start subscriptions read per shard; beyond it the read fails instead
+/// of growing with the retained deployment history (#4311).
+const TOOL_ROW_BUDGET: usize = 50_000;
+
 /// The open tool subscriptions: message start subscriptions that carry a
 /// tool name and belong to the **latest** version of their process (a start
 /// subscription of a superseded version is closed in Zeebe, so its tool is
@@ -286,12 +290,13 @@ pub(crate) fn envelope_warnings(
 /// With `only` set, just the tool of that full name is resolved — its
 /// envelope is the only one derived (issue #1748).
 fn open_tools(server: &ServerImpl, only: Option<&str>) -> Vec<ProcessTool> {
-    let open: Vec<_> = server
-        .store
-        .message_start_subscriptions()
-        .into_iter()
-        .filter(|s| s.tool_name.as_deref().is_some_and(|n| !n.is_empty()))
-        .collect();
+    let open = match server.store.tool_start_subscriptions(TOOL_ROW_BUDGET) {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!(error = %e, "mcp: reading tool start subscriptions failed");
+            return Vec::new();
+        }
+    };
     // Only the definitions of processes that declare a tool start, read keyed
     // by process id (#4309); every version of each id is read, so the
     // cross-shard `is_latest` is exact.

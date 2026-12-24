@@ -46855,8 +46855,7 @@ fn ended_definition_instance_keys<E: std::fmt::Display>(
     process_definition_keys: &[u64],
 ) -> Result<Vec<u64>, String> {
     let read = |pushdown: readstore::RowPushdown| {
-        read(&pushdown)
-            .map_err(|e| format!("history enumeration failed (archive unreadable): {e}"))
+        read(&pushdown).map_err(|e| format!("history enumeration failed (archive unreadable): {e}"))
     };
     let ended = [
         ProcessInstanceState::Completed,

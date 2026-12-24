@@ -4,17 +4,20 @@
 // The read model's full-table loaders (`store.jobs()`, `store.incidents()`,
 // `store.process_instances()`, ...) materialise every row of a table. On a
 // request path that is O(table), which is exactly what epic #3641 removes.
-// This guard scans NON-TEST server code for calls to them and fails when a
-// file calls a loader more often than the ratchet baseline below allows.
-// The baseline may only shrink: migrate a call site, then lower (or delete)
-// its entry. A new call site fails CI with the file, line and loader.
+// `ReadModel` compiles its loaders only for tests (`cfg(any(test, feature =
+// "test-hooks"))`, #4311), so the compiler already rejects most of them. This
+// guard covers the rest (a per-shard `ReadStore` still has its loaders): it
+// scans the NON-TEST code of `server/src` and `server/crates` and fails on any
+// call, naming the file, line and loader. There is no baseline and no
+// exemption list: use a keyed, bounded or query-layer read.
 //
-// Test code is exempt: `*_tests.rs`, `tests.rs`, anything under a `tests/`
-// or `*_tests/` directory, and `#[cfg(test)] mod … { … }` blocks.
+// Test code is exempt: `*_tests.rs`, `tests.rs`, anything under a `tests/`,
+// `*_tests/` or `benches/` directory, and items gated by `#[cfg(test)]` or
+// `#[cfg(any(test, feature = "test-hooks"))]`.
 //
 // Usage: node scripts/unbounded-loader-guard.mjs [repo-root]
 
-import { readFileSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -32,11 +35,8 @@ export const LOADERS = [
   "incidents",
   "user_tasks",
   "variables",
-  "variable_rows",
-  "incident_rows",
   "audit_logs",
   "active_instance_candidates",
-  "suspended_process_instance_keys",
   "message_start_subscriptions",
   "event_waits",
   "correlated_message_subscriptions",
@@ -49,26 +49,19 @@ export const LOADERS = [
   "archived_correlated_message_subscriptions",
 ];
 
-/** Argument-less `Vec` APIs that return handles, not table rows (drift-check exemptions). */
-export const NOT_TABLE_LOADERS = ["connections"];
-
 /**
- * Ratchet baseline: `path -> { loader: max calls }` for non-test call sites
- * still pending migration. It may only shrink.
- * Tracked in the #3641 follow-up issue linked from the PR.
+ * Argument-less `Vec` APIs that do not read a table (drift-check exemptions):
+ * `connections` returns handles; `variable_rows` and `incident_rows` decode
+ * the rows inside ONE archived instance record.
  */
-export const BASELINE = {
-  "server/src/main.rs": { try_process_instances_any: 1, active_instance_candidates: 2 },
-  "server/src/mcp/processes_tools.rs": { message_start_subscriptions: 1 },
-  "server/src/search/remaining.rs": { audit_logs: 1, resources_meta: 1 },
-};
+export const NOT_TABLE_LOADERS = ["connections", "variable_rows", "incident_rows"];
 
 /** True when `rel` (posix path) is test-only code. */
 export function isTestPath(rel) {
   const parts = rel.split("/");
   const file = parts[parts.length - 1];
   if (file === "tests.rs" || file.endsWith("_tests.rs")) return true;
-  return parts.slice(0, -1).some((d) => d === "tests" || d.endsWith("_tests"));
+  return parts.slice(0, -1).some((d) => d === "tests" || d === "benches" || d.endsWith("_tests"));
 }
 
 /**
@@ -145,17 +138,23 @@ export function isGenericOpen(code, j) {
 }
 
 /**
- * Blank out exactly the construct each `#[cfg(test)]` attribute gates,
- * keeping line numbers. Token-aware over masked code: the item ends at its
+ * Blank out exactly the construct each test-only attribute (`#[cfg(test)]` or
+ * `#[cfg(any(test, feature = "test-hooks"))]`) gates, keeping line numbers. Token-aware over masked code: the item ends at its
  * matching `}` (a block item), or at the first `;`/`,` outside brackets (a
  * `use`, a struct field, a match arm), or before the enclosing `}`.
  */
 export function stripCfgTest(src) {
   const code = maskLiterals(src);
   const out = src.split("");
-  const re = /#\[\s*cfg\s*\(\s*test\s*\)\s*\]/g;
+  // Found in masked code (never inside a comment or literal), but matched on
+  // the source: masking blanks the feature name.
+  const re = /#\[\s*cfg\s*\(/g;
+  const gate = /#\[\s*cfg\s*\(\s*(?:test|any\s*\(\s*test\s*,\s*feature\s*=\s*"test-hooks"\s*,?\s*\))\s*\)\s*\]/y;
   let m;
   while ((m = re.exec(code))) {
+    gate.lastIndex = m.index;
+    m = gate.exec(src);
+    if (!m) continue;
     let j = m.index + m[0].length;
     let depth = 0; // ( and [
     let angle = 0; // generic < .. > only (comparison/shift operators are not delimiters)
@@ -198,10 +197,10 @@ export function stripCfgTest(src) {
 }
 
 /**
- * Receivers that are NOT the read model: the engine journal's
- * `journal.incidents()` reads engine state, not a read-model table.
+ * Receivers that are NOT the read model: `journal.incidents()` and
+ * `engine.incidents()` read engine state, not a read-model table.
  */
-export const NON_READ_MODEL_RECEIVERS = ["journal"];
+export const NON_READ_MODEL_RECEIVERS = ["journal", "engine"];
 
 /** `[{ loader, line }]` calls of an unbounded read-model loader in `src`. */
 export function findLoaderCalls(src) {
@@ -229,34 +228,20 @@ function walk(dir, acc) {
   return acc;
 }
 
-/** Violations: calls above the baseline, plus stale (too generous) baseline entries. */
-export function check(root, baseline = BASELINE) {
+/** Violations: every non-test call of an unbounded loader in the server code. */
+export function check(root) {
   const errors = [];
-  const seen = {};
-  for (const abs of walk(join(root, "server", "src"), [])) {
+  const files = ["src", "crates"]
+    .map((d) => join(root, "server", d))
+    .filter((d) => existsSync(d))
+    .flatMap((d) => walk(d, []));
+  for (const abs of files) {
     const rel = relative(root, abs).split(sep).join("/");
     if (isTestPath(rel)) continue;
-    const calls = findLoaderCalls(readFileSync(abs, "utf8"));
-    const byLoader = {};
-    for (const c of calls) (byLoader[c.loader] ??= []).push(c.line);
-    for (const [loader, lns] of Object.entries(byLoader)) {
-      const allowed = baseline[rel]?.[loader] ?? 0;
-      (seen[rel] ??= {})[loader] = lns.length;
-      if (lns.length > allowed) {
-        errors.push(
-          `${rel}: ${lns.length} call(s) of unbounded loader .${loader}() (lines ${lns.join(", ")}), baseline allows ${allowed}. Use a keyed, bounded or query-layer read instead (#3641).`,
-        );
-      }
-    }
-  }
-  for (const [rel, per] of Object.entries(baseline)) {
-    for (const [loader, allowed] of Object.entries(per)) {
-      const actual = seen[rel]?.[loader] ?? 0;
-      if (actual < allowed) {
-        errors.push(
-          `${rel}: baseline allows ${allowed} .${loader}() call(s) but only ${actual} remain; lower the BASELINE entry in scripts/unbounded-loader-guard.mjs (the ratchet only shrinks).`,
-        );
-      }
+    for (const { loader, line } of findLoaderCalls(readFileSync(abs, "utf8"))) {
+      errors.push(
+        `${rel}:${line}: unbounded loader .${loader}(). Use a keyed, bounded or query-layer read instead (#3641).`,
+      );
     }
   }
   return errors;
@@ -269,5 +254,5 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     for (const e of errors) console.error(`::error::${e}`);
     process.exit(1);
   }
-  console.log("unbounded-loader-guard: no new unbounded loader call sites in server code");
+  console.log("unbounded-loader-guard: no unbounded loader call sites in server code");
 }

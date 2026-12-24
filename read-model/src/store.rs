@@ -39,7 +39,7 @@ mod cold_jobs_latency_tests;
 mod cold_jobs_tests;
 mod export_window;
 mod open_waits;
-pub use audit::AuditLogRow;
+pub use audit::{AuditLogRow, fetch_audit_logs};
 pub use open_waits::{
     OPEN_WAITS_COUNT_CAP, OPEN_WAITS_ROW_BUDGET, OpenWait, OpenWaitKinds, OpenWaitQuery,
     merge_open_wait_pages,
@@ -2049,6 +2049,25 @@ pub fn fetch_decision_instances(
     let mut out = Vec::with_capacity(keys.len());
     for &k in keys {
         if let Some(row) = stmt.query_row([k], map_decision_instance).optional()? {
+            out.push(row);
+        }
+    }
+    Ok(out)
+}
+
+/// The generic-resource metadata rows of `keys` (`resource_key`s) on `conn`,
+/// in `keys` order; a key no row holds is skipped (#4311). Phase 2 of a
+/// query-layer read of [`crate::query::resources::remaining::RESOURCE_META`].
+pub fn fetch_resources_meta(
+    conn: &Connection,
+    keys: &[i64],
+) -> rusqlite::Result<Vec<ResourceMetaRow>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {RESOURCE_META_COLS} FROM resources WHERE resource_key = ?1"
+    ))?;
+    let mut out = Vec::with_capacity(keys.len());
+    for &k in keys {
+        if let Some(row) = stmt.query_row([k], map_resource_meta).optional()? {
             out.push(row);
         }
     }
@@ -8925,22 +8944,34 @@ impl ReadStore {
         rows.map(|r| r.or_corrupt("decode row") as Key).collect()
     }
 
-    /// Keys of every live instance whose derived state is `Suspended`, in one
-    /// query (the `isSuspended` user-task filter's bulk index, instead of one
-    /// point lookup per owning instance). Rows decode through `map_instance`,
-    /// so terminal-state precedence is the same single derivation.
-    pub fn suspended_process_instance_keys(&self) -> Vec<Key> {
+    /// The subset of `keys` whose instance is live with derived state
+    /// `Suspended` (the `isSuspended` user-task filter's bulk index, instead
+    /// of one point lookup per owning instance), read in chunks (#4311). Rows
+    /// decode through `map_instance`, so terminal-state precedence is the same
+    /// single derivation.
+    pub fn suspended_among(&self, keys: &[Key]) -> Vec<Key> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let mut stmt = conn
-            .prepare(SUSPENDED_PROCESS_INSTANCES_SQL)
-            .or_corrupt("prepare suspended process_instances");
-        let rows = stmt
-            .query_map([], map_instance)
-            .or_corrupt("query suspended process_instances");
-        rows.map(|r| r.or_corrupt("decode row"))
-            .filter(|r| r.state == ProcessInstanceState::Suspended)
-            .map(|r| r.key)
-            .collect()
+        let mut out = Vec::new();
+        for chunk in keys.chunks(PUSHDOWN_MAX_IN) {
+            let marks = vec!["?"; chunk.len()].join(", ");
+            let mut stmt = conn
+                .prepare(&format!(
+                    "{SUSPENDED_PROCESS_INSTANCES_SQL} AND key IN ({marks})"
+                ))
+                .or_corrupt("prepare suspended process_instances");
+            let rows = stmt
+                .query_map(
+                    rusqlite::params_from_iter(chunk.iter().map(|k| *k as i64)),
+                    map_instance,
+                )
+                .or_corrupt("query suspended process_instances");
+            out.extend(
+                rows.map(|r| r.or_corrupt("decode row"))
+                    .filter(|r| r.state == ProcessInstanceState::Suspended)
+                    .map(|r| r.key),
+            );
+        }
+        out
     }
 
     /// Whether `key`'s history was explicitly deleted (#1783): a
@@ -9202,6 +9233,17 @@ impl ReadStore {
         let moved = move_cold_jobs(&tx, cutoff, batch)?;
         tx.commit()?;
         Ok(moved)
+    }
+
+    /// The open message subscriptions — every one, or one process instance's
+    /// (#4311). The table holds open subscriptions only (a correlated one
+    /// leaves it), so the read is bounded by the live wait states, like
+    /// [`Self::open_jobs`].
+    pub fn open_message_subscriptions(&self, instance: Option<Key>) -> Vec<MessageSubscriptionRow> {
+        match instance {
+            Some(k) => self.message_subscriptions_of_instance(k),
+            None => self.message_subscriptions(),
+        }
     }
 
     /// The OPEN (`Created`/`Activated`) jobs — every one, or one process
@@ -39290,6 +39332,11 @@ mod suspension_index_tests {
             instances.contains("idx_process_instances_suspended"),
             "{instances}"
         );
+        let among = plan(
+            &store,
+            &format!("{SUSPENDED_PROCESS_INSTANCES_SQL} AND key IN (?1)"),
+        );
+        assert!(!among.contains("SCAN process_instances"), "{among}");
         let by_key = plan(&store, PROCESS_DEFINITION_BY_KEY_SQL);
         assert!(!by_key.contains("SCAN pd"), "{by_key}");
     }

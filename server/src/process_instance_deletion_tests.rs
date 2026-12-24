@@ -288,7 +288,10 @@ fn ended_history_selection_keeps_only_ended_instances_of_the_definition() {
         history_row(3, "8", ProcessInstanceState::Completed),
         history_row(4, "7", ProcessInstanceState::Suspended),
     ];
-    assert_eq!(ended_definition_instance_keys(pushed_read(&rows), &[7]), Ok(vec![1, 5]));
+    assert_eq!(
+        ended_definition_instance_keys(pushed_read(&rows), &[7]),
+        Ok(vec![1, 5])
+    );
 }
 
 /// #2281 review: each node dedupes its own selection from the parent
@@ -313,7 +316,10 @@ fn ended_history_selection_drops_descendants_of_selected_ancestors() {
         history_row(5, "9", ProcessInstanceState::Active),
         orphan,
     ];
-    assert_eq!(ended_definition_instance_keys(pushed_read(&rows), &[7]), Ok(vec![1, 6]));
+    assert_eq!(
+        ended_definition_instance_keys(pushed_read(&rows), &[7]),
+        Ok(vec![1, 6])
+    );
 }
 
 /// #1948 review: an ended instance that retention pruned into the
