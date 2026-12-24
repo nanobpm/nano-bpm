@@ -27,6 +27,9 @@
 #   scripts/upgrade-harness.sh tls-ref                # newest rolling-upgradable v* tag
 #   scripts/upgrade-harness.sh tls-run OUTDIR [REF]   # build-old + /cluster TLS interop
 #                                                     # (server/tests/cluster_tls_interop_e2e.rs, #2742)
+#   scripts/upgrade-harness.sh downgrade-ref [VARIANT] # newest v* tag whose Event lacks VARIANT
+#   scripts/upgrade-harness.sh downgrade-run OUTDIR [REF] # build REF + downgrade refusal
+#                                                     # (server/tests/downgrade_refusal_e2e.rs, #4005)
 #
 # REF is a release tag or a commit. With NANO_UPGRADE_ALLOW_UNRELEASED=1,
 # `old-ref` falls back to the newest base-branch commit in HEAD lacking
@@ -211,6 +214,13 @@ cmd_build_old() {
     echo "::error::no rolling-upgradable old release for '$FEATURE'" >&2
     return 1
   fi
+  build_ref "$out" "$tag"
+}
+
+# Builds REF's server into OUTDIR/bin/REF (reused when present) and prints its
+# path. No rolling-upgrade check: callers that mix it into a cluster check first.
+build_ref() {
+  local out="$1" tag="$2"
   mkdir -p "$out"
   out=$(cd "$out" && pwd -P)
   case "$out" in
@@ -305,11 +315,47 @@ cmd_tls_run() {
     cargo test --test cluster_tls_interop_e2e -- --include-ignored --test-threads=1 --nocapture)
 }
 
+# The previous release for the downgrade-refusal scenario (#4005): the newest
+# v* release tag in HEAD's history whose `Event` enum lacks VARIANT (default
+# the enforcement-policy fence, #3958), so its decoder cannot read the record
+# this build writes. A downgrade is a single node restarted on another binary,
+# not a rolling mix, so the upgrade-boundary ledger does not apply.
+DOWNGRADE_VARIANT="${NANO_DOWNGRADE_VARIANT:-EnforcementPolicyFenced}"
+cmd_downgrade_ref() {
+  local variant="${1:-$DOWNGRADE_VARIANT}" tag
+  git -C "$ROOT" fetch --quiet --tags origin 2>/dev/null || true
+  if ! git -C "$ROOT" grep -qw "$variant" HEAD -- engine-core/src/event.rs; then
+    echo "::error::HEAD's Event enum has no '$variant' variant" >&2
+    return 1
+  fi
+  for tag in $(git -C "$ROOT" tag --list 'v[0-9]*' --sort=-v:refname); do
+    git -C "$ROOT" merge-base --is-ancestor "$tag" HEAD 2>/dev/null || continue
+    if ! git -C "$ROOT" grep -qw "$variant" "$tag" -- engine-core/src/event.rs; then
+      echo "$tag"
+      return 0
+    fi
+  done
+  echo "::error::no release in HEAD's history predates '$variant'" >&2
+  return 1
+}
+
+cmd_downgrade_run() {
+  local out="$1" tag="${2:-}"
+  [ -n "$tag" ] || tag=$(cmd_downgrade_ref)
+  echo "previous release for downgrade refusal ($DOWNGRADE_VARIANT): $tag" >&2
+  local old; old=$(build_ref "$out" "$tag")
+  (cd "$ROOT/server" && NANO_DOWNGRADE_OLD_BIN="$old" NANO_DOWNGRADE_OLD_TAG="$tag" \
+    NANO_DOWNGRADE_VARIANT="$DOWNGRADE_VARIANT" \
+    cargo test --test downgrade_refusal_e2e -- --include-ignored --test-threads=1 --nocapture)
+}
+
 case "${1:-}" in
+  downgrade-ref) shift; cmd_downgrade_ref "$@" ;;
+  downgrade-run) shift; cmd_downgrade_run "$@" ;;
   tls-ref) cmd_tls_ref ;;
   tls-run) shift; cmd_tls_run "$@" ;;
   old-ref) shift; cmd_old_ref "${1:-$FEATURE}" ;;
   build-old) shift; cmd_build_old "$@" ;;
   run) shift; cmd_run "$@" ;;
-  *) sed -n '2,45p' "$0"; exit 2 ;;
+  *) sed -n '2,48p' "$0"; exit 2 ;;
 esac
