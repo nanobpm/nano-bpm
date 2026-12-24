@@ -39,10 +39,15 @@ struct TempStore {
 
 impl Drop for TempStore {
     fn drop(&mut self) {
-        for suffix in ["", "-wal", "-shm"] {
-            let mut p = self.path.clone().into_os_string();
-            p.push(suffix);
-            let _ = std::fs::remove_file(p);
+        // `ReadStore::open` also creates the sibling terminal archive; remove
+        // it (and both files' WAL sidecars) too.
+        let archive = ReadStore::terminal_archive_path(&self.path);
+        for base in [&self.path, &archive] {
+            for suffix in ["", "-wal", "-shm"] {
+                let mut p = base.clone().into_os_string();
+                p.push(suffix);
+                let _ = std::fs::remove_file(p);
+            }
         }
     }
 }
@@ -137,9 +142,8 @@ fn measure(jobs: i64, pacing: Option<ColdJobPacing>, tag: &str) -> Report {
         std::thread::spawn(move || {
             let (mut search, mut lock_wait, mut query) =
                 (Samples::default(), Samples::default(), Samples::default());
-            start.wait();
             let mut i: i64 = 0;
-            while !done.load(Ordering::Acquire) {
+            loop {
                 // Deterministic spread over the instances.
                 let instance = 1_000_000_000 + (i * 7_919) % instances;
                 i += 1;
@@ -164,6 +168,14 @@ fn measure(jobs: i64, pacing: Option<ColdJobPacing>, tag: &str) -> Report {
                 query.push(t.elapsed());
                 drop(conn);
                 assert_eq!(n, JOBS_PER_INSTANCE.min(jobs));
+                // Handshake: the drain starts only after the first full
+                // search, so every run checks at least one search result.
+                if i == 1 {
+                    start.wait();
+                }
+                if done.load(Ordering::Acquire) {
+                    break;
+                }
             }
             (search, lock_wait, query)
         })
@@ -214,6 +226,7 @@ fn cold_job_backlog_harness_drains_the_whole_backlog_while_searching() {
     ] {
         let r = measure(jobs, pacing, tag);
         assert_eq!(r.moved as i64, jobs);
+        assert!(!r.search.0.is_empty() && !r.query.0.is_empty());
     }
 }
 

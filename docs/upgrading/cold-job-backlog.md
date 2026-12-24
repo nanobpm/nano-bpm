@@ -10,10 +10,16 @@ shows `cold-job archiver: moving a backlog` when it starts and
 quiet time instead, start with `NANOBPMN_COLD_JOB_INTERVAL_SECS=0` and remove
 it later. No other action is needed.
 
-The 100,000 jobs per minute figure is a conservative estimate. The archiver
-has no fixed rate: it pauses for as long as each batch took, so the speed
-depends on the disk and the load on the host. In the measurement below, the
-paced move ran at about 320,000 to 355,000 jobs per minute.
+The 100,000 jobs per minute figure is an upper bound of the default
+schedule, not a rate the archiver reaches: each pass moves at most 100,000
+jobs per shard, then the archiver waits 60 seconds
+(`NANOBPMN_COLD_JOB_INTERVAL_SECS`) before the next pass. With the time a
+pass takes, the sustained rate is lower, and it depends on the disk and the
+load on the host. Plan for the move to take somewhat longer than one minute
+per 100,000 jobs per shard. The measurement below drained the backlog in one
+uninterrupted run with no waits between passes (about 320,000 to 355,000
+jobs per minute), so it shows the latency effect of pacing, not the default
+schedule's throughput.
 
 ## Measured results (#4340)
 
