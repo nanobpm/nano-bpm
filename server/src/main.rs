@@ -774,8 +774,12 @@ impl ServerImpl {
             })
     }
 
+    /// The definition catalogue of `process_ids`: the replicated deployment
+    /// state, plus the read-model versions of just those ids, read keyed by
+    /// process id (#4309) rather than every deployed definition.
     async fn definition_catalogue(
         &self,
+        process_ids: &[String],
     ) -> Result<definition_catalogue::DefinitionCatalogue, String> {
         use definition_catalogue::DefinitionMeta;
         let mut primary: Vec<DefinitionMeta> = Vec::new();
@@ -812,7 +816,8 @@ impl ServerImpl {
         }
         let fallback = self
             .store
-            .process_definitions()
+            .process_definitions_by_process_ids(process_ids)
+            .map_err(|e| format!("cannot read process definitions from the read model: {e}"))?
             .into_iter()
             .map(|d| DefinitionMeta {
                 key: d.key,
@@ -35309,16 +35314,6 @@ impl ServerImpl {
                 );
             }
         };
-        let catalogue = match self.definition_catalogue().await {
-            Ok(catalogue) => catalogue,
-            Err(detail) => {
-                return Ok(
-                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                        statistics_unavailable(detail),
-                    ),
-                );
-            }
-        };
         let mut groups: std::collections::BTreeMap<String, (i64, i64)> =
             std::collections::BTreeMap::new();
         for inst in instances {
@@ -35331,6 +35326,17 @@ impl ServerImpl {
                 counts.0 += 1;
             }
         }
+        let ids: Vec<String> = groups.keys().cloned().collect();
+        let catalogue = match self.definition_catalogue(&ids).await {
+            Ok(catalogue) => catalogue,
+            Err(detail) => {
+                return Ok(
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                        statistics_unavailable(detail),
+                    ),
+                );
+            }
+        };
         let mut items: Vec<models::ProcessDefinitionInstanceStatisticsResult> = groups
             .into_iter()
             .map(|(id, (without, with))| {
@@ -35415,7 +35421,7 @@ impl ServerImpl {
                 );
             }
         };
-        let catalogue = match self.definition_catalogue().await {
+        let catalogue = match self.definition_catalogue(std::slice::from_ref(id)).await {
             Ok(catalogue) => catalogue,
             Err(detail) => {
                 return Ok(
@@ -35575,16 +35581,6 @@ impl ServerImpl {
             String,
             (String, i32, std::collections::BTreeSet<u64>),
         > = std::collections::BTreeMap::new();
-        let catalogue = match self.definition_catalogue().await {
-            Ok(catalogue) => catalogue,
-            Err(detail) => {
-                return Ok(
-                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                        statistics_unavailable(detail),
-                    ),
-                );
-            }
-        };
         let errors = match self.active_incident_errors().await {
             Ok(facts) => facts,
             Err((_, detail)) => {
@@ -35616,6 +35612,22 @@ impl ServerImpl {
                 .2
                 .insert(inst.key);
         }
+        let ids: Vec<String> = groups
+            .values()
+            .map(|(id, _, _)| id.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let catalogue = match self.definition_catalogue(&ids).await {
+            Ok(catalogue) => catalogue,
+            Err(detail) => {
+                return Ok(
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                        statistics_unavailable(detail),
+                    ),
+                );
+            }
+        };
         let mut items: Vec<models::IncidentProcessInstanceStatisticsByDefinitionResult> = groups
             .into_iter()
             .map(|(key, (id, version, instances))| {
