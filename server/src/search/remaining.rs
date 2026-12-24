@@ -4,11 +4,29 @@
 //! impl in `stub_impls.rs`) only dispatch here. A family migration onto the
 //! read-model query layer edits this file, never `main.rs`.
 
+use nanobpmn_engine_core::identity::read_scope::ReadScope;
+use nanobpmn_read_model::query::ReadModelError;
+
 #[allow(
     unused_imports,
     reason = "handlers moved verbatim from main.rs share its imports"
 )]
 use crate::*;
+
+/// Variable searches that may run on blocking workers at once (#4342): half
+/// the read pool (at least one), so slow `value` searches always leave
+/// read-pool connections free for other routes.
+fn variable_search_concurrency() -> usize {
+    (nanobpmn_read_model::query::conn::read_pool_size() / 2).max(1)
+}
+
+/// The 400 for a variable search that would read more than `budget` rows.
+fn variable_budget_message(budget: usize) -> String {
+    format!(
+        "this variable search reads more than {budget} rows; narrow it with \
+         processInstanceKey, scopeKey, variableKey or name, or page with a cursor"
+    )
+}
 
 impl ServerImpl {
     /// POST /v2/cluster-variables/search — search cluster variables across all
@@ -318,48 +336,92 @@ impl ServerImpl {
     /// `scopeKey` of the scope that holds it — the process instance for root-scope
     /// variables, or a sub-process / multi-instance body / child element instance
     /// for a nested scope (Part C hierarchical scoping).
+    ///
+    /// The search reads SQLite synchronously, so it runs on a blocking worker
+    /// under [`variable_search_concurrency`] permits, never on a Tokio worker
+    /// (#4342, the shape of `search_jobs_impl`): a slow `value` search cannot
+    /// stall unrelated routes, and a search whose client disconnects while
+    /// queued for a permit never runs.
     pub(crate) async fn search_variables_impl(
         &self,
         query_params: &models::SearchVariablesQueryParams,
         body: &Option<models::VariableSearchQuery>,
     ) -> Result<apis::variable::SearchVariablesResponse, ()> {
-        use apis::variable::SearchVariablesResponse as Resp;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static PERMITS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+        struct CancelOnDrop(Arc<AtomicBool>);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let _cancel = CancelOnDrop(Arc::clone(&cancelled));
         // `truncateValues` defaults to true: long values are truncated and the
         // result flags `isTruncated`.
         let truncate = query_params.truncate_values.unwrap_or(true);
         let visible = self
             .read_scope(crate::read_authz::ReadFamily::ProcessInstance)
             .await;
-        if !visible.is_all() {
-            // The query layer has no visibility predicate: a scoped caller
-            // takes the in-memory path, which filters inside the match (#2704).
-            return Ok(Resp::Status200_TheVariableSearchResult(page_or_400!(
-                nanobpmn_search::variable::search_variables_visible(
-                    &self.read_source(),
-                    truncate,
-                    body.as_ref(),
-                    &visible,
-                ),
-                Resp
-            )));
-        }
+        let permit = PERMITS
+            .get_or_init(|| tokio::sync::Semaphore::new(variable_search_concurrency()))
+            .acquire()
+            .await
+            .map_err(|_| ())?;
+        let server = self.clone();
+        let body = body.clone();
+        // The permit moves into the blocking task, so a cancelled caller still
+        // holds it until the blocking work really ends.
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            if cancelled.load(Ordering::SeqCst) {
+                return Err(());
+            }
+            server.search_variables_blocking(truncate, body.as_ref(), &visible)
+        })
+        .await
+        .map_err(|_| ())?
+    }
+
+    /// The synchronous body of [`Self::search_variables_impl`]; call it only
+    /// from a blocking worker.
+    fn search_variables_blocking(
+        &self,
+        truncate: bool,
+        body: Option<&models::VariableSearchQuery>,
+        visible: &ReadScope,
+    ) -> Result<apis::variable::SearchVariablesResponse, ()> {
+        use apis::variable::SearchVariablesResponse as Resp;
+        #[cfg(test)]
+        variable_search_tests::record_search_thread();
         let started = std::time::Instant::now();
-        match variables_layer::search(&self.read_source(), truncate, body.as_ref()) {
+        match variables_layer::search_visible(&self.read_source(), truncate, body, visible) {
             Ok(Some((result, stats))) => {
                 super::observe_query("searchVariables", &stats, started.elapsed());
                 Ok(Resp::Status200_TheVariableSearchResult(result))
             }
+            // What the layer cannot express (an operator or sort it does not
+            // declare, offset or backward paging) takes the in-memory path,
+            // which filters the read scope inside the match (#2704).
             Ok(None) => Ok(Resp::Status200_TheVariableSearchResult(page_or_400!(
-                nanobpmn_search::variable::search_variables(
+                nanobpmn_search::variable::search_variables_visible(
                     &self.read_source(),
                     truncate,
-                    body.as_ref(),
+                    body,
+                    visible,
                 ),
                 Resp
             ))),
             Err(layer::LayerError::Cursor(e)) => Ok(Resp::Status400_TheProvidedDataIsNotValid(
                 crate::invalid_cursor_problem(&e),
             )),
+            Err(layer::LayerError::Read(ReadModelError::RowBudgetExceeded { budget })) => {
+                Ok(Resp::Status400_TheProvidedDataIsNotValid(crate::rejection(
+                    crate::ProblemKind::InvalidArgument,
+                    variable_budget_message(budget),
+                )))
+            }
             Err(layer::LayerError::Read(e)) => {
                 tracing::error!(route = "searchVariables", "variable search failed: {e}");
                 Err(())
@@ -590,6 +652,12 @@ pub(crate) mod layer {
     /// A row's key and its value under the sort.
     pub(crate) type Position<R> = dyn Fn(&R, &Option<Sort>) -> (u64, Value);
 
+    /// Decides a candidate the SQL filter admitted, by key, on the read
+    /// connection the selection runs on (#4342): the residual for the
+    /// predicates a resource does not push down.
+    pub(crate) type Residual<'a> = dyn Fn(&nanobpmn_read_model::query::rusqlite::Connection, i64) -> Result<bool, ReadModelError>
+        + 'a;
+
     /// One served page: its rows, the capped count and whether it was capped.
     pub(crate) struct Served<R> {
         pub(crate) rows: Vec<R>,
@@ -612,6 +680,11 @@ pub(crate) mod layer {
         pub(crate) keep: &'a dyn Fn(&R) -> bool,
         /// The row's key and its value under `sort` (the cursor position).
         pub(crate) position: &'a Position<R>,
+        /// The residual check, when some predicate is not pushed down, and
+        /// the candidate rows it may read per selection (each read fails
+        /// with [`ReadModelError::RowBudgetExceeded`] past it). `None`: every
+        /// predicate is SQL and the default budgets apply.
+        pub(crate) residual: Option<(&'a Residual<'a>, usize)>,
     }
 
     /// Runs `req`: count, then select and fetch the page (with bounded
@@ -629,7 +702,18 @@ pub(crate) mod layer {
             fetch,
             keep,
             position,
+            residual,
         } = req;
+        let mut decide = |c: &nanobpmn_read_model::query::rusqlite::Connection,
+                          k: i64,
+                          p: &[Predicate]|
+         -> Result<bool, ReadModelError> {
+            match residual {
+                Some((r, _)) => r(c, k),
+                None => no_residual(c, k, p),
+            }
+        };
+        let scan_budget = residual.map(|(_, b)| b);
         // A cursor resumes from its row's sort position; a cursor whose row is
         // gone, or outside the filter, is rejected (as the in-memory paging).
         let mut cursor = match after {
@@ -646,21 +730,30 @@ pub(crate) mod layer {
             }
         };
 
-        // Count: key-only, capped.
+        // Count: key-only, capped. A residual count that would read more
+        // candidates than its budget is not an error: the page below still
+        // answers, and the total is then reported as a lower bound.
         let count_spec = QuerySpec {
             predicates: predicates.clone(),
             limit: TOTAL_CAP,
             ..QuerySpec::default()
         };
-        let (counted, mut stats) = store.select_keys(
+        let counted = store.select_keys(
             resource,
             &count_spec,
             ReadOptions {
-                budget: RowBudget(TOTAL_CAP + 2),
+                budget: RowBudget(scan_budget.unwrap_or(0).max(TOTAL_CAP + 2)),
                 explain: false,
             },
-            &mut no_residual,
-        )?;
+            &mut decide,
+        );
+        let (counted, mut stats) = match counted {
+            Ok((page, stats)) => (Some(page), stats),
+            Err(ReadModelError::RowBudgetExceeded { .. }) if scan_budget.is_some() => {
+                (None, QueryStats::default())
+            }
+            Err(e) => return Err(e.into()),
+        };
 
         // Narrow: the page's keys, then fetch only their rows. Key selection
         // and the fetch are separate reads, so a row can change in between.
@@ -696,10 +789,10 @@ pub(crate) mod layer {
                 resource,
                 &spec,
                 ReadOptions {
-                    budget: RowBudget(want + 2),
+                    budget: RowBudget(scan_budget.unwrap_or(0).max(want + 2)),
                     explain: false,
                 },
-                &mut no_residual,
+                &mut decide,
             )?;
             stats.rows_scanned += page_stats.rows_scanned;
             stats.statements += page_stats.statements;
@@ -724,10 +817,15 @@ pub(crate) mod layer {
             }));
         }
         stats.rows_returned = rows.len() as u64;
+        let (total, has_more_total) = match counted {
+            Some(c) => (c.items.len() as i64, c.has_more),
+            // The count ran out of budget: at least the page's rows match.
+            None => (rows.len() as i64, true),
+        };
         Ok(Served {
             rows,
-            total: counted.items.len() as i64,
-            has_more_total: counted.has_more,
+            total,
+            has_more_total,
             stats,
         })
     }
@@ -929,6 +1027,7 @@ pub(crate) mod incidents_layer {
                 fetch: &|keys| fetch(store, keys),
                 keep: &|r| filter.is_none_or(|f| incident::match_incident_filter(r, f)),
                 position: &|r, sort| (r.key, sort_value(r, sort)),
+                residual: None,
             },
         )?;
         let rows = served.rows;
@@ -1141,6 +1240,7 @@ pub(crate) mod user_tasks_layer {
                 fetch: &|keys| fetch(store, keys),
                 keep: &|r| filter.is_none_or(|f| match_user_task_filter(r, f, &vars)),
                 position: &|r, sort| (r.key, sort_value(r, sort)),
+                residual: None,
             },
         )?;
         let rows = served.rows;
@@ -1163,14 +1263,18 @@ pub(crate) mod user_tasks_layer {
 /// as [`incidents_layer`] over the declared
 /// [`VARIABLES`](nanobpmn_read_model::query::resources::remaining::VARIABLES)
 /// fields. Pushed: plain or `$eq` equality on `variableKey`,
-/// `processInstanceKey`, `scopeKey` and `name`, in key order. Everything else
-/// (`value`, `isTruncated`, `$in` and the other operators, any explicit sort
-/// but `variableKey` ascending, offset or backward paging) yields `None` and
-/// the in-memory pipeline answers it.
+/// `processInstanceKey`, `scopeKey` and `name`, and a plain, `$eq` or `$in`
+/// `value` (#4342), in key order. The other `value` operators, `isTruncated`
+/// and a caller's read scope are a residual: the full matcher decides each
+/// candidate SQL admits, under [`VALUE_SCAN_BUDGET`]. Everything else (`$in`
+/// and the other operators on the key and name fields, any explicit sort but
+/// `variableKey` ascending, offset or backward paging) yields `None` and the
+/// in-memory pipeline answers it.
 pub(crate) mod variables_layer {
+    use nanobpmn_engine_core::identity::read_scope::ReadScope;
     use nanobpmn_read_model::query::resources::remaining::VARIABLES;
     use nanobpmn_read_model::query::{Op, Predicate, QueryStats, Value};
-    use nanobpmn_read_model::{VariablePushdown, VariableRow};
+    use nanobpmn_read_model::{ReadStore, VariablePushdown, VariableRow};
     use nanobpmn_search::source::ReadSource;
     use nanobpmn_search::variable::{match_variable_filter, variable_search_result};
     use nanobpmn_search::{models, query};
@@ -1200,8 +1304,61 @@ pub(crate) mod variables_layer {
         }};
     }
 
+    /// Candidate rows one residual selection may read (#4342): a `value`,
+    /// `isTruncated` or read-scoped search that would read more fails with a
+    /// 400 asking the caller to narrow it, instead of scanning the store.
+    pub(crate) const VALUE_SCAN_BUDGET: usize = 200_000;
+
+    /// A predicate no resource field pushes down (`value` declares only
+    /// `$eq`/`$in`), so the compiler hands it to the residual, which runs
+    /// the full matcher. It marks a search whose filter or read scope SQL
+    /// cannot decide exactly; `value` is `NOT NULL`, so it is always true.
+    pub(crate) fn residual_marker() -> Predicate {
+        Predicate::new("value", Op::IsNotNull, Vec::new())
+    }
+
+    /// The `value` filter as SQL predicates: a plain value, or an advanced
+    /// filter with only `$eq` or only a non-empty `$in`, is pushed. Any other
+    /// form pushes nothing; the residual (always added for a `value`
+    /// filter) decides it.
+    fn value_predicates(v: &models::StringFilterProperty) -> Vec<Predicate> {
+        let text = |s: &String| Value::Text(s.clone());
+        match v {
+            models::StringFilterProperty::String(s) => {
+                vec![Predicate::new("value", Op::Eq, vec![text(s)])]
+            }
+            models::StringFilterProperty::AdvancedStringFilter(a) => {
+                let models::AdvancedStringFilter {
+                    dollar_eq,
+                    dollar_neq,
+                    dollar_exists,
+                    dollar_in,
+                    dollar_not_in,
+                    dollar_like,
+                } = a;
+                if dollar_neq.is_some()
+                    || dollar_exists.is_some()
+                    || dollar_not_in.is_some()
+                    || dollar_like.is_some()
+                {
+                    return Vec::new();
+                }
+                match (dollar_eq, dollar_in) {
+                    (Some(e), None) => vec![Predicate::new("value", Op::Eq, vec![text(e)])],
+                    (None, Some(list)) if !list.is_empty() => vec![Predicate::new(
+                        "value",
+                        Op::In,
+                        list.iter().map(text).collect(),
+                    )],
+                    _ => Vec::new(),
+                }
+            }
+        }
+    }
+
     /// The filter as layer predicates, or `None` when some part of it is not
-    /// exactly expressible. Destructured without `..`: a new filter field
+    /// exactly expressible. A `value` or `isTruncated` filter adds the
+    /// [`residual_marker`]. Destructured without `..`: a new filter field
     /// must be classified here.
     pub(crate) fn predicates(f: &models::VariableFilter) -> Option<Vec<Predicate>> {
         let models::VariableFilter {
@@ -1213,13 +1370,16 @@ pub(crate) mod variables_layer {
             scope_key,
             process_instance_key,
         } = f;
-        if value.is_some() || is_truncated.is_some() {
-            return None;
-        }
         if tenant_id.as_ref().is_some_and(|t| t != "<default>") {
             return None;
         }
         let mut preds = Vec::new();
+        if let Some(v) = value {
+            preds.extend(value_predicates(v));
+        }
+        if value.is_some() || is_truncated.is_some() {
+            preds.push(residual_marker());
+        }
         match variable_key {
             None => {}
             Some(models::VariableKeyFilterProperty::VariableKey(k)) => {
@@ -1320,14 +1480,52 @@ pub(crate) mod variables_layer {
     }
 
     /// Runs the search on the layer, or `None` for the in-memory pipeline.
+    #[cfg(test)]
     pub(crate) fn search<S: ReadSource + ?Sized>(
         store: &S,
         truncate: bool,
         body: Option<&models::VariableSearchQuery>,
     ) -> Result<Option<(models::VariableSearchQueryResult, QueryStats)>, LayerError> {
+        search_visible(store, truncate, body, &ReadScope::All)
+    }
+
+    /// [`search`] for a caller who may read only the variables of the
+    /// processes `visible` admits (#2704): the scope is decided in the
+    /// residual, so totals and pages count only visible variables.
+    pub(crate) fn search_visible<S: ReadSource + ?Sized>(
+        store: &S,
+        truncate: bool,
+        body: Option<&models::VariableSearchQuery>,
+        visible: &ReadScope,
+    ) -> Result<Option<(models::VariableSearchQueryResult, QueryStats)>, LayerError> {
+        search_with_budget(store, truncate, body, visible, VALUE_SCAN_BUDGET)
+    }
+
+    /// [`search_visible`] with the residual's row budget given.
+    pub(crate) fn search_with_budget<S: ReadSource + ?Sized>(
+        store: &S,
+        truncate: bool,
+        body: Option<&models::VariableSearchQuery>,
+        visible: &ReadScope,
+        budget: usize,
+    ) -> Result<Option<(models::VariableSearchQueryResult, QueryStats)>, LayerError> {
         let filter = body.and_then(|q| q.filter.as_ref());
-        let Some(predicates) = filter.map_or(Some(Vec::new()), predicates) else {
+        let Some(mut predicates) = filter.map_or(Some(Vec::new()), predicates) else {
             return Ok(None);
+        };
+        let scoped = !visible.is_all();
+        if scoped && !predicates.contains(&residual_marker()) {
+            predicates.push(residual_marker());
+        }
+        let has_residual = predicates.contains(&residual_marker());
+        let matches = |r: &VariableRow| {
+            visible.admits(&r.process_definition_id)
+                && filter.is_none_or(|f| match_variable_filter(r, f, truncate))
+        };
+        let residual = |conn: &nanobpmn_read_model::query::rusqlite::Connection, key: i64| {
+            #[cfg(test)]
+            super::variable_search_tests::residual_hook();
+            Ok(ReadStore::variable_on(conn, key)?.is_some_and(|r| matches(&r)))
         };
         if !key_order(body) {
             return Ok(None);
@@ -1346,8 +1544,9 @@ pub(crate) mod variables_layer {
                 after,
                 limit,
                 fetch: &|keys| fetch(store, keys),
-                keep: &|r| filter.is_none_or(|f| match_variable_filter(r, f, truncate)),
+                keep: &|r| matches(r),
                 position: &|r, _| (r.key, Value::Int(r.key as i64)),
+                residual: has_residual.then_some((&residual as &layer::Residual<'_>, budget)),
             },
         )?;
         let rows = served.rows;
@@ -1617,6 +1816,7 @@ pub(crate) mod resources_layer {
                 fetch: &|keys| fetch(store, keys),
                 keep: &|r| filter.is_none_or(|f| super::match_resource_filter(r, f)),
                 position: &|r, sort| (r.resource_key, sort_value(r, sort)),
+                residual: None,
             },
         )?;
         let rows = served.rows;
@@ -1862,6 +2062,7 @@ pub(crate) mod audit_logs_layer {
                 fetch: &|keys| fetch(store, keys),
                 keep,
                 position: &|r, sort| (r.key, sort_value(r, sort)),
+                residual: None,
             },
         )?;
         let rows = served.rows;
@@ -2843,6 +3044,31 @@ mod variables_layer_tests {
             json!({ "processInstanceKey": "100", "name": "x" }),
             json!({ "scopeKey": "1003", "name": "v1", "tenantId": "<default>" }),
             json!({ "variableKey": key, "scopeKey": "1002" }),
+            // `value` and `isTruncated` (#4342): SQL equality / `$in`, the
+            // rest decided by the residual matcher.
+            json!({ "value": "1" }),
+            json!({ "value": "\"s1003\"" }),
+            json!({ "value": "s1003" }),
+            json!({ "value": "nope" }),
+            json!({ "value": { "$eq": "4" } }),
+            json!({ "value": { "$in": ["0", "\"s1001\"", "7"] } }),
+            json!({ "value": { "$in": [] } }),
+            json!({ "value": { "$neq": "1" } }),
+            json!({ "value": { "$notIn": ["1", "2"] } }),
+            json!({ "value": { "$like": "\"s100*" } }),
+            json!({ "value": { "$like": "?" } }),
+            json!({ "value": { "$exists": true } }),
+            json!({ "value": { "$exists": false } }),
+            json!({ "value": { "$eq": "1", "$neq": "1" } }),
+            json!({ "value": { "$in": ["1", "2"], "$notIn": ["2"] } }),
+            json!({ "value": { "$eq": "1", "$like": "*" } }),
+            json!({ "isTruncated": true }),
+            json!({ "isTruncated": false }),
+            json!({ "isTruncated": true, "value": { "$like": "\"y*" } }),
+            json!({ "value": "3", "scopeKey": "1004" }),
+            json!({ "value": "3", "name": "v3" }),
+            json!({ "value": { "$in": ["2", "3"] }, "processInstanceKey": "101" }),
+            json!({ "value": "2", "tenantId": "<default>" }),
         ]
     }
 
@@ -2886,6 +3112,103 @@ mod variables_layer_tests {
         }
     }
 
+    /// A caller's read scope (#2704), decided by the residual: identical
+    /// results to the in-memory pipeline's scoped match, for every filter.
+    #[test]
+    fn scoped_layer_matches_the_in_memory_pipeline() {
+        use nanobpmn_engine_core::identity::read_scope::ReadScope;
+        let s = store();
+        let key = a_key(&s);
+        let ids: std::collections::BTreeSet<String> = s
+            .variables_matching(&nanobpmn_read_model::VariablePushdown::default())
+            .into_iter()
+            .map(|v| v.process_definition_id)
+            .collect();
+        let mut scopes = vec![
+            ReadScope::none(),
+            ReadScope::Only(["zzz".to_string()].into()),
+        ];
+        scopes.extend(ids.iter().map(|id| ReadScope::Only([id.clone()].into())));
+        for visible in scopes {
+            for filter in filters(&key) {
+                for limit in [1u64, 4, 100] {
+                    let mut after: Option<String> = None;
+                    for _ in 0..70 {
+                        let mut page = json!({ "limit": limit });
+                        if let Some(a) = &after {
+                            page["after"] = json!(a);
+                        }
+                        let q = body(&filter, &Value::Null, page);
+                        let l = variables_layer::search_visible(&s, true, Some(&q), &visible)
+                            .unwrap()
+                            .unwrap_or_else(|| panic!("scoped layer deferred {filter}"));
+                        let r = nanobpmn_search::variable::search_variables_visible(
+                            &s,
+                            true,
+                            Some(&q),
+                            &visible,
+                        )
+                        .unwrap();
+                        let l = serde_json::to_value(l.0).unwrap();
+                        assert_eq!(l, serde_json::to_value(r).unwrap(), "{filter} {visible:?}");
+                        match l["page"]["endCursor"].as_str() {
+                            Some(c) => after = Some(c.to_owned()),
+                            None => break,
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A residual search that would read more candidates than its budget
+    /// fails with the budget error (the handler's 400), never a full scan.
+    #[test]
+    fn a_residual_search_past_its_budget_fails() {
+        use nanobpmn_engine_core::identity::read_scope::ReadScope;
+        let s = store();
+        let q = body(
+            &json!({ "value": { "$like": "nothing*" } }),
+            &Value::Null,
+            json!({ "limit": 2 }),
+        );
+        assert!(matches!(
+            variables_layer::search_with_budget(&s, true, Some(&q), &ReadScope::All, 5),
+            Err(layer::LayerError::Read(
+                ReadModelError::RowBudgetExceeded { .. }
+            ))
+        ));
+    }
+
+    /// When only the count runs past the budget, the page is still served
+    /// and the total is reported as a lower bound.
+    #[test]
+    fn a_count_past_the_budget_reports_a_lower_bound() {
+        use nanobpmn_engine_core::identity::read_scope::ReadScope;
+        let s = ReadStore::open(None).unwrap();
+        let n = layer::TOTAL_CAP + 3;
+        let vars: Vec<(String, FeelValue)> = (0..n)
+            .map(|i| (format!("n{i:06}"), FeelValue::Int(i as i64 % 2)))
+            .collect();
+        let refs: Vec<(&str, FeelValue)> =
+            vars.iter().map(|(n, v)| (n.as_str(), v.clone())).collect();
+        s.export(&[&set(1000, &refs)]).unwrap();
+        let q = body(
+            &json!({ "value": { "$like": "0" } }),
+            &Value::Null,
+            json!({ "limit": 2 }),
+        );
+        // Half the rows match: the page finds its rows well inside the
+        // budget, the count reads every row, past it.
+        let (r, _) = variables_layer::search_with_budget(&s, true, Some(&q), &ReadScope::All, 50)
+            .unwrap()
+            .unwrap();
+        assert_eq!(r.items.len(), 2);
+        assert!(r.items.iter().all(|i| i.value == "0"));
+        assert_eq!(r.page.total_items, 2);
+        assert!(r.page.has_more_total_items);
+    }
+
     #[test]
     fn a_cursor_outside_the_result_is_rejected_like_the_in_memory_pipeline() {
         let s = store();
@@ -2919,8 +3242,6 @@ mod variables_layer_tests {
             (json!({ "name": { "$like": "v*" } }), Value::Null),
             (json!({ "name": { "$in": ["x", "v1"] } }), Value::Null),
             (json!({ "name": { "$eq": "x", "$neq": "y" } }), Value::Null),
-            (json!({ "value": "1" }), Value::Null),
-            (json!({ "isTruncated": true }), Value::Null),
             (json!({ "tenantId": "other" }), Value::Null),
             (Value::Null, json!([{ "field": "name" }])),
             (
@@ -4085,3 +4406,7 @@ mod resources_layer_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "tests/variables.rs"]
+mod variable_search_tests;

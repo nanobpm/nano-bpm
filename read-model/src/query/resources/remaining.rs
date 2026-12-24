@@ -149,9 +149,13 @@ pub const USER_TASKS: ResourceDecl = ResourceDecl {
 /// The layer serves key order only (the default sort, matching the in-memory
 /// pipeline's `variableKey` tie-break); every declared column is `NOT NULL`.
 /// `name` is compared byte-for-byte (SQLite's `BINARY` collation), exactly
-/// as the matcher's `$eq`. Only equality is declared: an `$in` stays on the
-/// in-memory pipeline (its per-value seeks would need a temporary sort to
-/// merge into key order).
+/// as the matcher's `$eq`. Only equality is declared on the indexed fields:
+/// an `$in` stays on the in-memory pipeline (its per-value seeks would need a
+/// temporary sort to merge into key order).
+///
+/// `value` (#4342) is unindexed: its equality and `$in` are pushed as SQL
+/// terms that SQLite tests while walking key order, under the caller's row
+/// budget. Every other `value` operator is a residual the gateway decides.
 pub const VARIABLES: ResourceDecl = ResourceDecl {
     name: "variables",
     table: "variables",
@@ -184,6 +188,13 @@ pub const VARIABLES: ResourceDecl = ResourceDecl {
             column: "name",
             ty: ColumnType::Text,
             ops: &[Op::Eq],
+            sortable: false,
+        },
+        FieldDecl {
+            name: "value",
+            column: "value",
+            ty: ColumnType::Text,
+            ops: &[Op::Eq, Op::In],
             sortable: false,
         },
     ],

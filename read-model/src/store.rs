@@ -10098,6 +10098,19 @@ impl ReadStore {
         .or_corrupt("query variable")
     }
 
+    /// The variable `key` read on `conn` (a read-pool connection handed to a
+    /// query-layer residual callback, #4342), so a residual check never takes
+    /// the shared write connection.
+    pub fn variable_on(
+        conn: &rusqlite::Connection,
+        key: i64,
+    ) -> Result<Option<VariableRow>, crate::query::ReadModelError> {
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT {VARIABLE_COLS} FROM variables WHERE key = ?1"
+        ))?;
+        Ok(stmt.query_row(params![key], map_variable).optional()?)
+    }
+
     /// Returns every variable belonging to a process instance, ordered by name
     /// for deterministic results. Used to assemble the variable payload returned
     /// by an `awaitCompletion` create request.
