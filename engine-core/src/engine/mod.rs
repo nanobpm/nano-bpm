@@ -70,7 +70,7 @@ pub mod resource_deletion;
 mod setup;
 mod signal_output_chunk;
 mod signal_output_stage;
-pub use setup::PendingDistribution;
+pub use setup::{PendingDistribution, Replay};
 pub(crate) mod spill_index;
 pub(crate) mod start_admission;
 pub(crate) mod start_dispatch;

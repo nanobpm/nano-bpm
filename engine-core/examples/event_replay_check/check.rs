@@ -6,7 +6,7 @@
 
 use std::collections::BTreeSet;
 
-use nanobpmn_engine_core::{Engine, EngineSnapshot, Event};
+use nanobpmn_engine_core::{Engine, EngineSnapshot, Event, Replay};
 
 /// Event kinds the standby must carry (ADR 0074 section 2 and issue #4334),
 /// by area. The check fails if the applied events contain none of an area's
@@ -281,14 +281,16 @@ pub fn run(input: &Input) -> Result<String, String> {
     }
 
     // 2. Full replay from empty: the no-snapshot recovery path, compared
-    // after every entry (`Engine::replay` over each prefix).
-    let mut prefix: Vec<Event> = Vec::with_capacity(total);
+    // after every entry. `Replay` is the accumulator `Engine::replay` runs,
+    // advanced once per entry instead of re-applying each prefix.
+    let mut full = Replay::new(0);
     for (r, at) in records.iter().zip(&checkpoints) {
-        prefix.extend(r.events.iter().cloned());
-        let full = Engine::replay(prefix.iter().cloned());
+        for e in &r.events {
+            full.push(e);
+        }
         compare(
             &format!("full replay, after entry {}", r.i),
-            &projection(&full)?,
+            &projection(&full.engine())?,
             at,
         )?;
     }
