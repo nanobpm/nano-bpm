@@ -57,8 +57,19 @@ pub(crate) fn window_violation(body: &[u8]) -> Option<String> {
     // skips them, so a body the extractor accepts (e.g. one with a deeply
     // nested unknown property past `Value`'s recursion limit) is always
     // inspected here too.
-    let envelope: SearchEnvelope = serde_json::from_slice(body).ok()?;
-    let page = envelope.page?;
+    //
+    // A body the typed envelope rejects (duplicate `page` / `from` / `limit`
+    // keys) is normalised the way the strict extractor normalises it: through
+    // a `Value`, where the last duplicate wins. So duplicates cannot hide the
+    // offset the handler will finally see.
+    let page = match serde_json::from_slice::<SearchEnvelope>(body) {
+        Ok(envelope) => envelope.page?,
+        Err(_) => {
+            let mut value: serde_json::Value = serde_json::from_slice(body).ok()?;
+            let page = value.get_mut("page")?.take();
+            serde_json::from_value::<PageEnvelope>(page).ok()?
+        }
+    };
     let from = page.from.as_ref()?.as_u64()?;
     let limit = page
         .limit
@@ -135,6 +146,13 @@ mod tests {
             "]".repeat(130)
         );
         assert!(!ok(&deep));
+        // Duplicate paging keys: the last one wins, as in the extractor.
+        assert!(!ok(r#"{"page":{"from":0,"from":20000}}"#));
+        assert!(!ok(r#"{"page":{"from":0},"page":{"from":20000}}"#));
+        assert!(!ok(
+            r#"{"page":{"from":9900,"limit":10,"limit":100,"limit":200}}"#
+        ));
+        assert!(ok(r#"{"page":{"from":20000,"from":0}}"#));
     }
 
     #[test]

@@ -118,3 +118,15 @@ async fn an_oversized_search_body_keeps_its_413() {
     let (status, body) = post(&app(), "/v2/jobs/search", body).await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
 }
+
+#[tokio::test]
+async fn duplicate_paging_fields_cannot_hide_the_offset() {
+    for body in [
+        r#"{"page":{"from":0,"from":20000}}"#,
+        r#"{"page":{"from":0},"page":{"from":20000}}"#,
+    ] {
+        let (status, resp) = post(&app(), "/v2/process-instances/search", body.to_string()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {resp}");
+        assert!(resp.contains("maximum result window"), "{resp}");
+    }
+}
