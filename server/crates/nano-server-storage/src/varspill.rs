@@ -468,6 +468,13 @@ pub struct VarSpillStore {
     /// The `-wal` file of a file-backed store, stat'ed lock-free by the
     /// writer-side hard cap (#4047).
     wal_path: Option<std::path::PathBuf>,
+    /// The forget worker's checkpointing connection, shared so the
+    /// writer-side hard cap resets on it (#4047): one connection checkpoints,
+    /// so a reset never loses SQLite's checkpoint lock to the worker.
+    checkpointer: Option<Arc<Mutex<Connection>>>,
+    /// Test-only count of hard-cap resets that left the WAL busy (#4047).
+    #[cfg(test)]
+    hard_cap_busy: AtomicU64,
     /// Test-only fault-injection seam shared with the forget worker.
     #[cfg(test)]
     fault_injection: Arc<ForgetFaultInjection>,
@@ -949,6 +956,7 @@ impl VarSpillStore {
         // (eviction stays synchronous on `forget`). In-memory stores forget inline
         // (see `forget_async`) so tests stay deterministic and there is no
         // cross-actor contention to relieve.
+        let mut shared_checkpointer = None;
         let forget = if let Some(p) = path {
             // A dedicated writable connection for write-driven PASSIVE
             // checkpoints (#3188), so they never hold `conn`, which the actor
@@ -959,6 +967,8 @@ impl VarSpillStore {
             // Bounds how long a WAL reset (#4047) waits for readers while it
             // holds `conn`; a reset that times out is retried later.
             checkpointer.busy_timeout(WAL_RESET_BUSY_TIMEOUT)?;
+            let checkpointer = Arc::new(Mutex::new(checkpointer));
+            shared_checkpointer = Some(Arc::clone(&checkpointer));
             Some(Self::spawn_forget_worker(
                 Arc::clone(&conn),
                 reader.clone(),
@@ -983,6 +993,7 @@ impl VarSpillStore {
             ckpt_keys: wal_checkpoint_keys(),
             written_since_ckpt: AtomicU64::new(0),
             ckpt_write_bytes: wal_checkpoint_write_bytes(),
+            checkpointer: shared_checkpointer,
             wal_path: path.map(|p| {
                 let mut wal = p.as_os_str().to_owned();
                 wal.push("-wal");
@@ -990,6 +1001,8 @@ impl VarSpillStore {
             }),
             #[cfg(test)]
             fault_injection,
+            #[cfg(test)]
+            hard_cap_busy: AtomicU64::new(0),
             #[cfg(test)]
             after_live_read: Mutex::new(None),
         })
@@ -1114,7 +1127,7 @@ impl VarSpillStore {
     fn spawn_forget_worker(
         conn: Arc<Mutex<Connection>>,
         reader: Option<Arc<Mutex<Connection>>>,
-        checkpointer: Connection,
+        shared_checkpointer: Arc<Mutex<Connection>>,
         activity: Arc<AtomicU64>,
         faults: Arc<ForgetFaults>,
         #[cfg(test)] injection: Arc<ForgetFaultInjection>,
@@ -1179,6 +1192,9 @@ impl VarSpillStore {
                                 // the WAL grow without bound under sustained
                                 // retirement — the failure this backstop prevents.
                                 let checkpoint_result = {
+                                    let _ckpt = shared_checkpointer
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
                                     let guard = conn.lock().unwrap_or_else(|e| e.into_inner());
                                     guard.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| {
                                         Ok(())
@@ -1204,6 +1220,13 @@ impl VarSpillStore {
                             let _ = ack.send(());
                         }
                         ForgetMsg::Checkpoint { budget } => {
+                            // One checkpointing connection (#4047): the
+                            // writer-side hard cap resets on it too, so the two
+                            // never contend for SQLite's checkpoint lock.
+                            // Lock order: checkpointer, conn, reader.
+                            let checkpointer = shared_checkpointer
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
                             // PASSIVE never waits on the actor's writes or a
                             // capture's reads; frames it cannot copy yet are
                             // copied by the next one. A failure takes the same
@@ -1683,6 +1706,9 @@ impl VarSpillStore {
     /// reader pins the WAL. Writers wait only while the worker is behind,
     /// which is the backpressure that makes the bound hold.
     fn enforce_wal_hard_cap(&self) {
+        let Some(checkpointer) = &self.checkpointer else {
+            return;
+        };
         let wal_bytes = self
             .wal_path
             .as_ref()
@@ -1691,17 +1717,29 @@ impl VarSpillStore {
         if !wal_hard_cap_due(wal_bytes, self.ckpt_write_bytes) {
             return;
         }
+        // Lock order: checkpointer, conn, reader (as the forget worker).
+        let checkpointer = checkpointer.lock().unwrap_or_else(|e| e.into_inner());
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let reader = self
             .reader
             .as_ref()
             .map(|r| r.lock().unwrap_or_else(|e| e.into_inner()));
-        if let Err(err) = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())) {
+        match checkpointer.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+            r.get::<_, i64>(0)
+        }) {
+            Ok(0) => {}
+            Ok(_) => {
+                // Another process holds a read mark; the next crossing retries.
+                #[cfg(test)]
+                self.hard_cap_busy.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!("var-spill WAL hard-cap reset was busy");
+            }
             // The worker's reset and the next crossing retry; the store stays
             // usable, so log rather than fail the write that already landed.
-            tracing::warn!(error = %err, "var-spill WAL hard-cap reset failed");
+            Err(err) => tracing::warn!(error = %err, "var-spill WAL hard-cap reset failed"),
         }
         drop(reader);
+        drop(conn);
     }
 
     /// The live row of `table` for `key`, read for a snapshot capture (#3807):
@@ -3733,6 +3771,11 @@ mod tests {
         peak = peak.max(std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0));
         stop.store(true, Ordering::Relaxed);
         reader.join().unwrap();
+        assert_eq!(
+            store.hard_cap_busy.load(Ordering::Relaxed),
+            0,
+            "a hard-cap reset lost the checkpoint lock"
+        );
         drop(store);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&wal);
@@ -3816,6 +3859,11 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         release.send(()).unwrap();
         reader.join().unwrap();
+        assert_eq!(
+            store.hard_cap_busy.load(Ordering::Relaxed),
+            0,
+            "a hard-cap reset lost the checkpoint lock"
+        );
         drop(store);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&wal);
