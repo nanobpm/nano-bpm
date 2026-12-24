@@ -918,6 +918,21 @@ pub fn shape_cost(
     n: usize,
     variant: usize,
 ) -> Result<u64, CostError> {
+    shape_cost_window(conn, resource, shape, n, variant, PAGE)
+}
+
+/// [`shape_cost`] with the page reading `window` rows instead of [`PAGE`].
+/// An offset page is served by reading `from + limit` keys and dropping the
+/// first `from` (#3984), so its deepest allowed read is
+/// [`MAX_RESULT_WINDOW`](super::MAX_RESULT_WINDOW) rows.
+pub fn shape_cost_window(
+    conn: &Connection,
+    resource: &ResourceDecl,
+    shape: &CostShape,
+    n: usize,
+    variant: usize,
+    window: usize,
+) -> Result<u64, CostError> {
     let tx = conn.unchecked_transaction().map_err(failed)?;
     let out = (|| -> Result<u64, CostError> {
         let conn: &Connection = &tx;
@@ -994,9 +1009,9 @@ pub fn shape_cost(
                 sort: sort.clone().into_iter().collect(),
                 cursor: None,
                 direction,
-                limit: PAGE,
+                limit: window,
             };
-            let q = compile(resource, &spec, None, PAGE + 1).map_err(failed)?;
+            let q = compile(resource, &spec, None, window.saturating_add(1)).map_err(failed)?;
             // A predicate left to the in-memory matcher (a pushed-down
             // superset such as `$like`) makes paging traverse non-matching
             // rows until a page fills: a `LIMIT` query cannot measure that,
@@ -1057,6 +1072,38 @@ pub fn measure_variant(
     };
     let large =
         shape_cost(conn, resource, shape, n.saturating_mul(4), variant).map_err(String::from)?;
+    let limit = small.saturating_add(small.saturating_mul(MAX_GROWTH_PERCENT) / 100);
+    Ok(if large <= limit {
+        CostVerdict::Flat { small, large }
+    } else {
+        CostVerdict::Grows { small, large }
+    })
+}
+
+/// Measures `shape` (variant 0) as the deepest offset page the REST layer
+/// admits (#3984): a page reading [`MAX_RESULT_WINDOW`](super::MAX_RESULT_WINDOW)
+/// rows, over `n` and `4n` rows of history. `n` must exceed the window, so
+/// the flat verdict proves the read stops at the window however much history
+/// lies beyond it.
+pub fn measure_max_offset(
+    conn: &Connection,
+    resource: &ResourceDecl,
+    shape: &CostShape,
+    n: usize,
+) -> Result<CostVerdict, String> {
+    let window = super::MAX_RESULT_WINDOW;
+    if n <= window {
+        return Err(format!(
+            "history {n} does not exceed the result window {window}"
+        ));
+    }
+    let small = match shape_cost_window(conn, resource, shape, n, 0, window) {
+        Ok(s) => s,
+        Err(CostError::Unseedable(why)) => return Ok(CostVerdict::Unseedable(why)),
+        Err(CostError::Failed(e)) => return Err(e),
+    };
+    let large = shape_cost_window(conn, resource, shape, n.saturating_mul(4), 0, window)
+        .map_err(String::from)?;
     let limit = small.saturating_add(small.saturating_mul(MAX_GROWTH_PERCENT) / 100);
     Ok(if large <= limit {
         CostVerdict::Flat { small, large }

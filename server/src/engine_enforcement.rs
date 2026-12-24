@@ -102,6 +102,43 @@ pub fn all_enforce(policies: &[Option<bool>]) -> bool {
     !policies.is_empty() && policies.iter().all(|p| *p == Some(true))
 }
 
+/// Whether every partition of the cluster enforces, read on this node:
+/// `cluster` holds one entry per partition `0..partition_count`, `None` when
+/// this node could not read it (no local replica, or no answer). Any unknown
+/// partition, or an empty cluster, means not in force (#3519, fail closed).
+pub fn all_partitions_enforce(cluster: &[Option<bool>]) -> bool {
+    all_enforce(cluster)
+}
+
+/// Whether the gateway may start leaving commands to the engine (#3519):
+/// every partition enforces AND every peer retains forwarded callers
+/// (`FEATURE_AUTHZ_CALLER_RETENTION`), so no older leader can strip a
+/// caller and leave the command unchecked by both layers.
+pub fn commands_effective(all_partitions_enforce: bool, all_peers_retain_callers: bool) -> bool {
+    all_partitions_enforce && all_peers_retain_callers
+}
+
+/// The ONE decision, shared by REST and Falcon (#3519), of whether the gateway
+/// may leave a client command's authorization to the engine instead of
+/// checking its `[security.authorizations]` grants:
+///
+/// - `engine_checked`: the request is a command the engine authorizes
+///   (`security_mapping::rest_engine_checked` / `falcon_engine_checked`);
+/// - `has_engine_caller`: the command carries caller claims, which the engine
+///   checks (a claim-less command is engine work and is never checked);
+/// - `commands_effective`: enforcement is in force on every partition
+///   ([`Status::commands_effective`]), not merely requested.
+///
+/// Any of them false keeps the gateway check, so there is no moment where
+/// neither layer checks.
+pub fn engine_decides_command(
+    engine_checked: bool,
+    has_engine_caller: bool,
+    commands_effective: bool,
+) -> bool {
+    engine_checked && has_engine_caller && commands_effective
+}
+
 /// The entry [`all_enforce`] gets for a partition with no engine actor on
 /// this node: `Some(None)` (unknown, so not in force) when this node is
 /// configured to host it — its actor is still being registered — and `None`
@@ -118,6 +155,12 @@ pub struct Status {
     requested: AtomicU8,
     strict: AtomicBool,
     effective: AtomicBool,
+    /// Whether enforcement is in force on EVERY partition of the cluster, each
+    /// read from this node's own applied replica (#3519). Only then may the
+    /// gateway leave a command's authorization to the engine: a command can be
+    /// forwarded to any partition, so a partition this node cannot read is
+    /// unknown and keeps the gateway check.
+    commands_effective: AtomicBool,
 }
 
 impl Status {
@@ -157,6 +200,21 @@ impl Status {
             self.effective.store(true, Ordering::Release);
         }
         self.effective()
+    }
+
+    /// Whether enforcement is in force on every partition of the cluster, as
+    /// last observed by this node (see [`all_partitions_enforce`]).
+    pub fn commands_effective(&self) -> bool {
+        self.commands_effective.load(Ordering::Acquire)
+    }
+
+    /// Latches `commands_effective` on when `now` is true; returns the
+    /// latched value. The policy only rolls forward, so it never unlatches.
+    pub fn observe_commands(&self, now: bool) -> bool {
+        if now {
+            self.commands_effective.store(true, Ordering::Release);
+        }
+        self.commands_effective()
     }
 
     /// [`admits`] against this status.
@@ -245,6 +303,88 @@ pub fn classify_enable_failure(status: u16, no_administrator: Option<bool>) -> R
         };
     }
     Err(crate::identity_init::bootstrap_retryable(status))
+}
+
+impl crate::ServerImpl {
+    /// Re-reads whether engine enforcement is in force on every partition
+    /// this node hosts (#4092) and latches it into the status; returns the
+    /// latched value. A partition that does not answer, or that this node is
+    /// configured to host but has not registered yet, counts as not in force.
+    pub(crate) async fn refresh_engine_enforcement_effective(&self) -> bool {
+        if self.engine_enforcement.effective() && self.engine_enforcement.commands_effective() {
+            return true;
+        }
+        let mut policies = Vec::new();
+        // #3519: every partition of the cluster, `None` where this node has no
+        // replica to read; only all `Some(true)` lets the gateway leave
+        // commands to the engine.
+        let mut cluster = Vec::new();
+        // Without Raft, `spawn_raft_bootstrap` builds no follower actors, so
+        // only partitions that already have an actor are expected; with Raft a
+        // hosted replica whose actor has not registered yet is still pending.
+        let hosted = if crate::raft_enabled() {
+            self.engine.topology().hosted_partitions()
+        } else {
+            Default::default()
+        };
+        for p in 0..self.engine.partition_count() as u64 {
+            let Some(handle) = self.engine_handle_for(p) else {
+                // A configured member whose actor `raft_bootstrap` has not
+                // registered yet is unknown, never skipped: skipping it would
+                // latch `effective` before that partition is ready.
+                if let Some(missing) = unregistered_policy(hosted.contains(&p)) {
+                    policies.push(missing);
+                }
+                cluster.push(None);
+                continue;
+            };
+            let on = tokio::time::timeout(
+                crate::ENGINE_HEALTH_PROBE_BOUND,
+                handle.try_with(|journal| {
+                    journal
+                        .engine()
+                        .state()
+                        .identity
+                        .enforcement
+                        .authorizations_enabled
+                }),
+            )
+            .await
+            .ok()
+            .flatten();
+            policies.push(on);
+            cluster.push(on);
+        }
+        self.latch_engine_commands(&cluster).await;
+        self.engine_enforcement.observe(all_enforce(&policies))
+    }
+
+    /// #3519: decides, from every partition's policy (`None` where this node
+    /// has no replica), whether the gateway leaves engine-checked commands to
+    /// the engine, fencing peers that may strip callers first.
+    pub(crate) async fn latch_engine_commands(&self, cluster: &[Option<bool>]) {
+        // #3519 review: an older leader may strip forwarded callers, so the
+        // gateway also needs every peer to retain them; once latched, links
+        // to a peer that does not are refused (it is fenced from this node).
+        let all_enforce = all_partitions_enforce(cluster);
+        let retention = all_enforce
+            && self
+                .peers
+                .all_peers_support(
+                    nano_falcon_protocol::cluster_join::FEATURE_AUTHZ_CALLER_RETENTION,
+                )
+                .await;
+        // The fence goes up BEFORE the bypass latches (#3519 review): a
+        // request racing the latch must never reuse a cached link to a peer
+        // that may strip callers while the gateway already skips its check.
+        let commands = commands_effective(all_enforce, retention);
+        if commands {
+            self.peers
+                .require_feature(nano_falcon_protocol::cluster_join::FEATURE_AUTHZ_CALLER_RETENTION)
+                .await;
+        }
+        self.engine_enforcement.observe_commands(commands);
+    }
 }
 
 #[cfg(test)]
@@ -369,6 +509,34 @@ mod tests {
         assert!(text.contains("nanobpm_engine_enforcement_requested 1\n"));
         assert!(text.contains("nanobpm_engine_enforcement_effective 1\n"));
         assert!(text.contains("nanobpm_engine_enforcement_strict 1\n"));
+    }
+
+    /// #3519: the gateway leaves a command to the engine only when all three
+    /// hold; every other combination keeps the gateway check.
+    #[test]
+    fn engine_decides_only_when_checked_claimed_and_effective() {
+        for checked in [false, true] {
+            for caller in [false, true] {
+                for effective in [false, true] {
+                    assert_eq!(
+                        engine_decides_command(checked, caller, effective),
+                        checked && caller && effective
+                    );
+                }
+            }
+        }
+        assert!(!all_partitions_enforce(&[]));
+        assert!(!all_partitions_enforce(&[Some(true), None]));
+        assert!(all_partitions_enforce(&[Some(true), Some(true)]));
+        // A mixed-version cluster (a peer without caller retention) never
+        // delegates, even with every partition enforcing.
+        assert!(!commands_effective(true, false));
+        assert!(!commands_effective(false, true));
+        assert!(commands_effective(true, true));
+        let status = Status::default();
+        assert!(!status.commands_effective());
+        assert!(status.observe_commands(true));
+        assert!(status.observe_commands(false), "latched");
     }
 
     #[test]

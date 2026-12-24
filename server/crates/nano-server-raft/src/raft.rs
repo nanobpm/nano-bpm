@@ -97,6 +97,7 @@ const LOG_TARGET: &str = module_path!();
 
 mod batch;
 mod batcher;
+mod caller_gate;
 mod capability_activation;
 mod command;
 mod digest_ledger;

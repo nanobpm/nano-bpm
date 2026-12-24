@@ -432,6 +432,18 @@ The search/read endpoints are served from a read model that is **eventually
 consistent** with the write path; a create followed immediately by a search may not
 yet reflect the new instance. See [README "Read model and consistency"](../README.md#read-model-and-consistency).
 
+### Offset paging is capped at a maximum result window
+
+Like Camunda 8 search, offset paging has a maximum result window: on every
+`POST /v2/**/search` route, a request whose `page.from + page.limit` exceeds
+**10000** (`limit` defaults to 100) is refused with `400` and a problem detail
+pointing to cursor paging. Page past the window with `page.after` /
+`page.before` (the `endCursor` / `startCursor` of the previous page), whose
+cost does not grow with depth. The limit is one constant
+(`MAX_RESULT_WINDOW` in `read-model/src/query/mod.rs`), shared by the gateway
+guard (`server/src/search_window.rs`) and the read model's cost-scaling guard,
+which measures a page at the deepest allowed offset (#3984).
+
 ### `operationReference` on cross-partition records — Nano is correct where Zeebe is not
 
 A command's `operationReference` is stamped on **every** record it produces

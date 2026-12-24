@@ -9936,6 +9936,38 @@ impl ReadStore {
         .or_corrupt("query resource_by_key_meta")
     }
 
+    /// Metadata (no `content`) of the generic resources `keys`, in no
+    /// particular order; a key without a row is skipped. The fetch phase of
+    /// `searchResources` on the query layer (#4139): only the page's rows are
+    /// read.
+    pub fn resources_meta_by_keys(&self, keys: &[Key]) -> Vec<ResourceMetaRow> {
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        // The WAL read pool on a file-backed store: the fetch never waits
+        // behind (or blocks) an export holding the writer connection.
+        self.with_read_conn(|conn| {
+            let mut out = Vec::with_capacity(keys.len());
+            // Chunked under SQLite's bound-parameter limit.
+            for chunk in keys.chunks(500) {
+                let marks = vec!["?"; chunk.len()].join(", ");
+                let sql = format!(
+                    "SELECT {RESOURCE_META_COLS} FROM resources WHERE resource_key IN ({marks})"
+                );
+                let mut stmt = conn.prepare(&sql).or_corrupt("prepare resources");
+                let rows = stmt
+                    .query_map(
+                        rusqlite::params_from_iter(chunk.iter().map(|k| *k as i64)),
+                        map_resource_meta,
+                    )
+                    .or_corrupt("query resources");
+                out.extend(rows.map(|r| r.or_corrupt("decode row")));
+            }
+            Ok(out)
+        })
+        .or_corrupt("read resources")
+    }
+
     /// Metadata (no `content`) for every projected generic-resource row, for the
     /// list/search path. Omits the `content` blob so a search over many/large
     /// resources does not read every version's full body. Callers apply search

@@ -51,6 +51,9 @@ use instance_statistics::{
 mod route_metrics;
 #[cfg(test)]
 mod search_handler_bench;
+mod search_window;
+#[cfg(test)]
+mod search_window_tests;
 // Always built (not console-gated): the REST poll registry feeds the published
 // `nanobpm_job_type_workers` gauge on every build — only the console *routes*
 // that render the data stay feature-gated (issue #1294).
@@ -22565,68 +22568,29 @@ impl ServerImpl {
         .ok_or_else(|| "partition 0 did not answer".to_string())
     }
 
-    /// Re-reads whether engine enforcement is in force on every partition
-    /// this node hosts (#4092) and latches it into the status; returns the
-    /// latched value. A partition that does not answer, or that this node is
-    /// configured to host but has not registered yet, counts as not in force.
-    pub(crate) async fn refresh_engine_enforcement_effective(&self) -> bool {
-        if self.engine_enforcement.effective() {
-            return true;
-        }
-        let mut policies = Vec::new();
-        // Without Raft, `spawn_raft_bootstrap` builds no follower actors, so
-        // only partitions that already have an actor are expected; with Raft a
-        // hosted replica whose actor has not registered yet is still pending.
-        let hosted = if raft_enabled() {
-            self.engine.topology().hosted_partitions()
-        } else {
-            Default::default()
-        };
-        for p in 0..self.engine.partition_count() as u64 {
-            let Some(handle) = self.engine_handle_for(p) else {
-                // A configured member whose actor `raft_bootstrap` has not
-                // registered yet is unknown, never skipped: skipping it would
-                // latch `effective` before that partition is ready.
-                if let Some(missing) = engine_enforcement::unregistered_policy(hosted.contains(&p))
-                {
-                    policies.push(missing);
-                }
-                continue;
-            };
-            let on = tokio::time::timeout(
-                ENGINE_HEALTH_PROBE_BOUND,
-                handle.try_with(|journal| {
-                    journal
-                        .engine()
-                        .state()
-                        .identity
-                        .enforcement
-                        .authorizations_enabled
-                }),
-            )
-            .await
-            .ok()
-            .flatten();
-            policies.push(on);
-        }
-        self.engine_enforcement
-            .observe(engine_enforcement::all_enforce(&policies))
-    }
-
-    /// Strict mode (#4092): re-checks every second until enforcement is in
-    /// force on every hosted partition, so held client writes resume.
+    /// Re-checks until enforcement is in force on every hosted partition
+    /// (strict mode, #4092: held client writes resume) and then on every
+    /// partition of the cluster (#3519: the gateway leaves engine-checked
+    /// commands to the engine).
     fn spawn_engine_enforcement_watch(&self) {
         let server = self.clone();
         tokio::spawn(async move {
+            let mut announced = false;
             loop {
-                if server.refresh_engine_enforcement_effective().await {
+                let node = server.refresh_engine_enforcement_effective().await;
+                if node && !announced {
+                    announced = true;
+                    tracing::info!("engine authorization enforcement in force on this node");
+                }
+                if node && server.engine_enforcement.commands_effective() {
                     tracing::info!(
-                        "engine authorization enforcement in force on this node; \
-                         strict mode admits client writes"
+                        "engine authorization enforcement in force on every partition; \
+                         the gateway leaves engine-checked commands to the engine"
                     );
                     return;
                 }
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                let pause = if node { 5 } else { 1 };
+                tokio::time::sleep(std::time::Duration::from_secs(pause)).await;
             }
         });
     }
@@ -29686,7 +29650,7 @@ impl ServerImpl {
     async fn required_cluster_features(&self) -> Option<Vec<&'static str>> {
         use nano_falcon_protocol::cluster_join::{
             FEATURE_ADHOC_CONTAINER_OUTPUTS as ACO, FEATURE_ADHOC_SCRIPT_TOOLS as AST,
-            FEATURE_AUTHZ_ENFORCEMENT_POLICY as EP,
+            FEATURE_AUTHZ_CALLER_RETENTION as CR, FEATURE_AUTHZ_ENFORCEMENT_POLICY as EP,
             FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE as EPE,
             FEATURE_AUTHZ_ENFORCEMENT_POLICY_FENCE as EPF,
             FEATURE_BOUNDARY_CANCELING_LISTENERS as BCL, FEATURE_CLUSTER_VARIABLES as CV,
@@ -29728,9 +29692,12 @@ impl ServerImpl {
         // admission never accepts a peer the outbound transport rejects.
         // #3927: likewise the subscription process id envelope bit, latched by
         // the transport for every entry it replicates with the bit set.
+        // #3519 / #3954: caller retention, latched by the enforcement watch
+        // before the gateway leaves commands to the engine, so an older
+        // member or observer cannot dial in and carry a command after it.
         // Every transport-latched capability without an engine-state
         // predicate belongs in this list.
-        for latched in [EP, SPIE] {
+        for latched in [EP, SPIE, CR] {
             if self.peers.requires_feature(latched) {
                 required.push(latched);
             }
@@ -43936,8 +43903,11 @@ async fn main() {
                     "engine authorization enforcement strict mode: client writes are \
                      refused until the policy is in force on this node"
                 );
-                server.spawn_engine_enforcement_watch();
             }
+            // #3519: always watch, strict or not and whichever node set the
+            // policy: the gateway keeps its command checks until this watch
+            // sees enforcement in force on every partition.
+            server.spawn_engine_enforcement_watch();
         }
         Err(e) => {
             // A malformed opt-in is a configuration error: refuse to start
@@ -44206,6 +44176,9 @@ async fn main() {
     app = app.layer(axum::middleware::from_fn(response_contract::guard));
     // Document uploads may exceed axum's default 2 MiB body limit (#2905).
     app = app.layer(axum::middleware::from_fn(documents::body_limit_layer));
+    // Offset paging past the maximum result window is a 400 on every search
+    // route (#3984). Inside `error_parity`, so its pre-handler checks run first.
+    app = app.layer(axum::middleware::from_fn(search_window::layer));
     // Camunda-shaped problem details for every `/v2` error the extractors,
     // router or body limit answer before a handler runs (#1799). Outside the
     // contract guard so it also covers the guard's own pass-through errors.
@@ -44362,6 +44335,7 @@ async fn main() {
     let listen_ip = listen_ip_or_exit();
     let console_login = {
         let gate = build_security_gate_or_exit(&security_config, listen_ip);
+        gate.attach_engine_enforcement(std::sync::Arc::clone(&engine_enforcement_status));
         crate::security_gate::install(gate.clone());
         // Console login (#2706): the sign-in routes (exempt in the gate) and,
         // outermost, the signed-out-browser redirect to the login page.
@@ -47293,6 +47267,9 @@ mod message_correlation_authz_tests;
 #[cfg(test)]
 #[path = "rest_parity_3206_tests.rs"]
 mod rest_parity_3206_tests;
+#[cfg(test)]
+#[path = "security_parity.rs"]
+mod security_parity;
 
 /// Upper bound on a call-hierarchy walk (#3206): a corrupt parent cycle
 /// cannot loop forever.
