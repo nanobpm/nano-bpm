@@ -131,6 +131,8 @@ ALL_HARNESSES=(
   cluster_tls_handshake_bucket_is_bounded
   cluster_tls_pq_node_trusts_no_classical_ca_by_default
   offheap_recheck_decision_fails_closed
+  takeover_never_two_leaders
+  decide_takeover_planned_needs_fence_proof
 )
 # Harnesses outside engine-core, mapped to their crate dir (relative to the
 # repo root). Every other harness runs in engine-core. A `server/` workspace
@@ -146,6 +148,7 @@ harness_crate() {
       cluster_tls_handshake_bucket_is_bounded | \
       cluster_tls_pq_node_trusts_no_classical_ca_by_default | cluster_channel_never_public) echo server/crates/nano-server-net ;;
     offheap_recheck_decision_fails_closed) echo server/crates/nano-server-storage ;;
+    takeover_never_two_leaders | decide_takeover_planned_needs_fence_proof) echo server/crates/nano-server-runtime ;;
     *) echo engine-core ;;
   esac
 }

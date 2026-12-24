@@ -10,6 +10,8 @@
 //! recover on its own (failover, or an operator restoring the lost voters),
 //! and a second single-voter lineage next to it would be a split brain.
 
+use crate::takeover::{TakeoverRefusal, TakeoverTrigger, decide_takeover};
+
 /// Why an observer promotion request was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromotionRefusal {
@@ -68,30 +70,30 @@ impl std::fmt::Display for PromotionRefusal {
 /// `voter_reachable[i]` whether it currently answers (a missing flag counts as
 /// reachable, failing closed). Returns the number of partitions to promote
 /// (every partition `0..num_partitions`), or why the request is refused.
+///
+/// This is the `Disaster` input of the shared takeover kernel
+/// [`crate::takeover::decide_takeover`] (ADR 0074 section 7, #4328).
 pub fn decide_promotion(
     is_observer: bool,
     voter_ids: &[u32],
     voter_reachable: &[bool],
     num_partitions: u64,
 ) -> Result<u64, PromotionRefusal> {
-    if !is_observer {
-        return Err(PromotionRefusal::NotAnObserver);
-    }
-    let mut i = 0usize;
-    while i < voter_ids.len() {
-        let reachable = match voter_reachable.get(i) {
-            Some(r) => *r,
-            None => true,
-        };
-        if reachable {
-            return Err(PromotionRefusal::VoterReachable(voter_ids[i]));
+    let trigger = TakeoverTrigger::Disaster {
+        is_observer,
+        witness_ids: voter_ids,
+        witness_reachable: voter_reachable,
+        num_partitions,
+    };
+    match decide_takeover(trigger) {
+        Ok(n) => Ok(n),
+        Err(TakeoverRefusal::Promotion(r)) => Err(r),
+        // A disaster decision only refuses with a promotion refusal; fail
+        // closed if that ever changes.
+        Err(TakeoverRefusal::NoFenceProof | TakeoverRefusal::NotAppliedThroughFence) => {
+            Err(PromotionRefusal::NotAnObserver)
         }
-        i += 1;
     }
-    if num_partitions == 0 {
-        return Err(PromotionRefusal::NoPartitions);
-    }
-    Ok(num_partitions)
 }
 
 /// The nodes whose reachability gates a promotion (#3590): the configured
