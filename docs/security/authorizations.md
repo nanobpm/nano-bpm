@@ -184,9 +184,55 @@ engine work outside any request scope. A refusal is
 the server's `engine_forbidden` layer answers it with HTTP 403 on every
 endpoint, whatever response variants the generated handler declares.
 
-The gateway's simplified authorizer stays in force: reducing it to the checks
-that are not commands (console, cluster peer, Falcon session upgrade) is gated
-on search filtering, https://github.com/nanobpm/nano-bpm/issues/2704 (below).
+### The gateway check once enforcement is effective (#3519)
+
+**Once engine enforcement is effective, the commands the engine authorizes
+use the engine grants, and the file grants (`[security.authorizations]`) no
+longer apply to them.** Until then the gateway checks every command against
+the file grants exactly as before; nothing changes while enforcement is off,
+and file grants are not copied into the engine.
+
+The gateway leaves a command to the engine only when all of these hold (one
+decision, `engine_enforcement::engine_decides_command`, used by REST and by
+each Falcon frame alike):
+
+- enforcement is *effective*, not merely requested: this node has read the
+  policy in force from its own applied replica of **every** partition of the
+  cluster (a command may be forwarded to any of them). A partition this node
+  does not host, or cannot read, is unknown, so a node that hosts only some
+  partitions keeps the gateway check. Every cluster peer must also advertise
+  caller retention (`authz-caller-retention-v1`): an older leader may strip a
+  forwarded command's caller, which would leave it unchecked, so a
+  mixed-version cluster keeps the gateway check, and once the flag latches
+  this node refuses links to a peer without it. The flag only latches on, as
+  the policy only rolls forward, so there is no moment, during a rolling
+  upgrade or while enforcement is being switched on, when neither layer checks;
+- the caller has engine caller claims (a cluster peer, the metrics-exempt or
+  an exempt caller has none, and a command without claims is not checked by
+  the engine);
+- the request is a command the engine checks with the caller
+  (`server/src/security_mapping.rs`, `ENGINE_CHECKED_REST` and
+  `falcon_engine_checked`): process instance create / cancel / delete /
+  migrate / modify / suspend / resume (by key), element-instance variables,
+  incident resolution, message publish and correlate, decision evaluation,
+  conditional evaluation.
+
+Deploy, resource deletion, job complete / fail / throw error / update, user
+task complete / assign / unassign / update and decision instance deletion are
+checked by the engine too, but keep the gateway check: their adapters do not
+yet carry the engine's refusal through as a 403, so delegating them would turn
+a denial into a 400 or 500.
+
+These keep the gateway check even when enforcement is effective, because the
+engine does not authorize them with the caller: job activation (and Falcon job
+subscriptions and credits), signal broadcast, the filter-based batch
+operations (`/process-instances/cancellation`, `/migration`, `/modification`,
+`/suspension`, `/resumption`, `/deletion`, `/incident-resolution`, and
+`/process-definitions/suspension` / `/resumption`), per-instance incident
+resolution (`/process-instances/{key}/incident-resolution`), business-id
+assignment, ad-hoc activation, agents, documents, batch-operation control,
+cluster variables and identity administration. The console, cluster-peer,
+Falcon session-upgrade and every read and search check are never skipped.
 
 ### Read filtering of searches and gets (#2704)
 
@@ -388,3 +434,22 @@ policy only rolls forward.
 4. Set the key (or variable) on every node and restart them. The policy is
    cluster state, so after it commits the setting on other nodes no longer
    matters; keep it set so a restart reports any mismatch.
+
+## Upgrading an enforcing cluster from v0.29.0 (#3519)
+
+On a multi-node cluster that already enforces engine grants, a member still
+running v0.29.0 that leads a partition can skip the engine check for a
+command while another member is restarting or not yet linked: that release
+drops the caller from the replicated batch in that state, so its engine has
+no caller to check. The gateway check on the member that received the
+request still applies. This behaviour is in the released v0.29.0 binary and
+cannot be changed from a newer one. Partitions led by a member on the new
+version keep the caller and check it.
+
+The exposure ends once every node runs the new version. Until then:
+
+- finish the rolling upgrade promptly, one member after another, without
+  leaving members on v0.29.0 longer than needed;
+- keep the gateway file grants (`[security.authorizations]`) no wider than the
+  engine grants until the roll is done, so the gateway check refuses what the
+  engine would refuse.

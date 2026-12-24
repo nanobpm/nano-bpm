@@ -13596,3 +13596,108 @@ async fn held_proposals_are_refused_until_released() {
         .await
         .expect("released member accepts proposals");
 }
+
+/// #3519 review: an unreachable (unlinked) voter must never turn an
+/// attributed command into an unchecked one. With the enforcement policy in
+/// force and one voter that does not answer `caller-attribution-v1`, the
+/// leader keeps the caller: an ungranted caller is refused by the engine and
+/// a granted one succeeds. Goes through the propose batcher, not the gate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn enforced_policy_keeps_the_caller_when_a_voter_is_unlinked() {
+    use nanobpmn_engine_core::CallerClaims;
+    use nanobpmn_engine_core::identity::{
+        AuthorizationResourceType, AuthorizationSpec, IdentityCommand, IdentityInitialization,
+        OwnerType, PermissionType, ResourceMatcher, authz::AuthorizationPolicy,
+    };
+    let cluster = crate::raft_net::LocalCluster::default();
+    let transport: Arc<dyn RaftTransport> = Arc::new(LacksFeature {
+        inner: cluster.clone(),
+        legacy: 2,
+        feature: nano_falcon_protocol::cluster_join::FEATURE_CALLER_ATTRIBUTION,
+    });
+    let mut parts = Vec::new();
+    for id in 0u64..3 {
+        let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+        let p = RaftPartition::bootstrap_member(id, 0, engine, transport.clone(), None, false)
+            .await
+            .expect("boot member");
+        cluster.register(0, id, p.raft.clone());
+        parts.push(p);
+    }
+    let mut members = BTreeMap::new();
+    for id in 0u64..3 {
+        members.insert(id, BasicNode::new(format!("local-{id}")));
+    }
+    parts[0].initialize(members).await.expect("form group");
+    assert!(
+        wait_until(3_000, || parts[0].raft.metrics().borrow().current_leader
+            == Some(0))
+        .await
+    );
+    let identity = |command| Command::Identity {
+        command,
+        local_users_enabled: false,
+        stamp_revisions: true,
+    };
+    for command in [
+        IdentityCommand::Initialize(IdentityInitialization::default()),
+        IdentityCommand::CreateAuthorization(AuthorizationSpec {
+            owner_type: OwnerType::User,
+            owner_id: "bob".into(),
+            resource_type: AuthorizationResourceType::Resource,
+            resource: ResourceMatcher::Any,
+            permissions: [PermissionType::Create].into_iter().collect(),
+        }),
+        IdentityCommand::SetEnforcementPolicy(AuthorizationPolicy {
+            authorizations_enabled: true,
+            multi_tenancy_checks_enabled: false,
+        }),
+    ] {
+        parts[0]
+            .propose(identity(command), 1_000)
+            .await
+            .expect("identity set-up");
+    }
+    let alice = crate::caller::scope(
+        Some(CallerClaims::user("alice")),
+        parts[0].propose(deploy_command(), 2_000),
+    )
+    .await;
+    assert!(
+        !matches!(&alice, Ok(events) if events.iter().any(|e| matches!(e, Event::ProcessDeployed { .. }))),
+        "an ungranted caller is refused, never stripped and run unchecked: {alice:?}"
+    );
+    let bob = crate::caller::scope(
+        Some(CallerClaims::user("bob")),
+        parts[0].propose(deploy_command(), 3_000),
+    )
+    .await
+    .expect("a granted caller succeeds");
+    assert!(
+        bob.iter()
+            .any(|e| matches!(e, Event::ProcessDeployed { .. })),
+        "a granted caller deploys: {bob:?}"
+    );
+    for p in &parts {
+        p.raft.shutdown().await.ok();
+    }
+}
+
+/// #3519 review, the policy-off half: the leader still strips the caller
+/// while a voter lacks `caller-attribution-v1`, as before (rolling upgrades
+/// need it), so no replica journals a `CallerAttributed` record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn policy_off_still_strips_the_caller_for_a_voter_without_the_capability() {
+    use crate::raft_net::LocalCluster;
+    let cluster = LocalCluster::default();
+    let lacking: Arc<dyn RaftTransport> = Arc::new(LacksFeature {
+        inner: cluster.clone(),
+        legacy: 2,
+        feature: nano_falcon_protocol::cluster_join::FEATURE_CALLER_ATTRIBUTION,
+    });
+    let attributed = attributed_deploy_on_group(cluster, lacking).await;
+    assert!(
+        attributed.iter().all(|n| *n == 0),
+        "policy off: the caller is stripped on every replica: {attributed:?}"
+    );
+}

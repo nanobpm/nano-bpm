@@ -401,12 +401,28 @@ fn request_within(
     path: &str,
     body: Option<&str>,
 ) -> Option<(u16, String)> {
+    request_as(limit, port, None, method, path, body)
+}
+
+/// [`request_within`] as the static-token caller `token` (`None`: the
+/// header-less loopback caller).
+fn request_as(
+    limit: Duration,
+    port: u16,
+    token: Option<&str>,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> Option<(u16, String)> {
     let mut s = TcpStream::connect(("127.0.0.1", port)).ok()?;
     s.set_read_timeout(Some(limit)).ok()?;
     let body = body.unwrap_or("");
+    let auth = token
+        .map(|t| format!("Authorization: Bearer {t}\r\n"))
+        .unwrap_or_default();
     let req = format!(
         "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
-         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+         {auth}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     s.write_all(req.as_bytes()).ok()?;
@@ -1551,7 +1567,13 @@ fn drive_until_covered(
 #[test]
 #[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
 fn capability_latch_survives_a_real_mixed_binary_rolling_upgrade() {
-    if feature() == ENFORCEMENT_FEATURE || feature() == SEQUENCE_FLOW_IDS_FEATURE {
+    if [
+        ENFORCEMENT_FEATURE,
+        DELEGATION_FEATURE,
+        SEQUENCE_FLOW_IDS_FEATURE,
+    ]
+    .contains(&feature().as_str())
+    {
         eprintln!("[upgrade] skipped: {} is not a capability latch", feature());
         return;
     }
@@ -4695,8 +4717,21 @@ fn post(c: &Cluster, via: usize, path: &str, body: &str) -> Option<(u16, String)
 /// an engine `CLIENT`) `permissions` on `resource_type`/`resource_id`,
 /// retrying until the grant commits.
 fn grant_loopback(c: &Cluster, via: usize, resource_type: &str, resource_id: &str, perms: &[&str]) {
+    grant_client(c, via, "loopback", resource_type, resource_id, perms);
+}
+
+/// Grants the engine `CLIENT` `owner` `permissions` on
+/// `resource_type`/`resource_id`, retrying until the grant commits.
+fn grant_client(
+    c: &Cluster,
+    via: usize,
+    owner: &str,
+    resource_type: &str,
+    resource_id: &str,
+    perms: &[&str],
+) {
     let body = serde_json::json!({
-        "ownerId": "loopback",
+        "ownerId": owner,
         "ownerType": "CLIENT",
         "resourceType": resource_type,
         "resourceId": resource_id,
@@ -4704,7 +4739,7 @@ fn grant_loopback(c: &Cluster, via: usize, resource_type: &str, resource_id: &st
     })
     .to_string();
     wait_for(
-        &format!("a {resource_type} grant to loopback through node {via}"),
+        &format!("a {resource_type} grant to {owner} through node {via}"),
         Duration::from_secs(60),
         || post(c, via, "/v2/authorizations", &body).is_some_and(|(s, _)| (200..300).contains(&s)),
         c,
@@ -4925,6 +4960,480 @@ fn engine_enforcement_turns_on_across_a_real_rolling_upgrade() {
     assert_visible_everywhere(&mut c, &keys);
     assert_enforcing_everywhere(&mut c, "after node 2 rejoined on HEAD", &mut writes);
     c.assert_no_divergence("after the rollback attempt");
+}
+
+/// Old binary of the #3954 case-2 scenario: a release that ships the engine
+/// enforcement setting (#4083) but not caller retention
+/// (`authz-caller-retention-v1`, #3519), so its gateways still check file
+/// grants for every command. Pinned to v0.29.0 in
+/// `.github/workflows/upgrade-harness-nightly.yml`.
+const DELEGATION_FEATURE: &str = "engine-authorization-delegation";
+/// The capability that lets the gateway leave engine-checked commands to the
+/// engine (`nano_falcon_protocol::cluster_join::FEATURE_AUTHZ_CALLER_RETENTION`).
+const CALLER_RETENTION: &str = "authz-caller-retention-v1";
+/// The callers of the delegation scenario, as static-token names. `a` is
+/// granted only in the engine, `b` only in the gateway's file grants, `c`
+/// in neither and `d` in both.
+const CALLERS: [&str; 4] = ["a", "b", "c", "d"];
+/// Every resource type and permission the file grants know, so the harness's
+/// header-less loopback caller (deploys, grants, reads, `/debug`) keeps
+/// working once file grants are on. `CLUSTER_PEER` is peer-only.
+const FILE_RESOURCE_TYPES: [&str; 24] = [
+    "PROCESS_DEFINITION",
+    "PROCESS_INSTANCE",
+    "JOB",
+    "USER_TASK",
+    "DECISION",
+    "MESSAGE",
+    "SIGNAL",
+    "DEPLOYMENT",
+    "RESOURCE",
+    "INCIDENT",
+    "VARIABLE",
+    "ELEMENT_INSTANCE",
+    "TENANT",
+    "USER",
+    "GROUP",
+    "ROLE",
+    "AUTHORIZATION",
+    "DOCUMENT",
+    "CLUSTER_VARIABLE",
+    "AGENT",
+    "BATCH_OPERATION",
+    "AUDIT_LOG",
+    "SYSTEM",
+    "CONSOLE",
+];
+const FILE_PERMISSIONS: &str = r#"["READ", "CREATE", "UPDATE", "DELETE", "CREATE_PROCESS_INSTANCE", "UPDATE_PROCESS_INSTANCE", "DELETE_PROCESS_INSTANCE", "CANCEL_PROCESS_INSTANCE", "WORK", "CORRELATE", "EVALUATE", "ADMIN"]"#;
+
+/// The bearer token of caller `name`.
+fn caller_token(name: &str) -> String {
+    format!("upgrade-delegation-caller-{name}-0123456789abcdef")
+}
+
+/// Writes the members' security configuration under the cluster root and
+/// returns its path: static tokens for [`CALLERS`] before loopback (the
+/// loopback provider ignores the `Authorization` header, so it must come
+/// last), and file grants for loopback (everything) and for `b` and `d`
+/// (creating process instances).
+fn write_delegation_config(c: &Cluster) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let tokens = c.root.join("tokens.toml");
+    let mut list = String::new();
+    for name in CALLERS {
+        let hash = Sha256::digest(caller_token(name).as_bytes());
+        let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+        list.push_str(&format!(
+            "[[token]]\nname = \"{name}\"\nhash = \"sha256:{hex}\"\n\n"
+        ));
+    }
+    std::fs::write(&tokens, list).unwrap();
+    let mut config = format!(
+        "[security]\nproviders = [\"static-tokens\", \"loopback\"]\n\n\
+         [security.static-tokens]\nfile = \"{}\"\n\n\
+         [security.authorizations]\nenabled = true\n",
+        tokens.display()
+    );
+    for resource in FILE_RESOURCE_TYPES {
+        config.push_str(&format!(
+            "\n[[security.authorizations.grants]]\nowner-type = \"principal\"\n\
+             owner-id = \"loopback\"\nresource-type = \"{resource}\"\n\
+             resource-ids = [\"*\"]\npermissions = {FILE_PERMISSIONS}\n"
+        ));
+    }
+    for name in ["b", "d"] {
+        config.push_str(&format!(
+            "\n[[security.authorizations.grants]]\nowner-type = \"principal\"\n\
+             owner-id = \"static:{name}\"\nresource-type = \"PROCESS_INSTANCE\"\n\
+             resource-ids = [\"*\"]\npermissions = [\"CREATE_PROCESS_INSTANCE\"]\n"
+        ));
+    }
+    let path = c.root.join("security.toml");
+    std::fs::write(&path, config).unwrap();
+    path
+}
+
+/// One attempt to create a `demo` instance as `caller` through `port`.
+fn create_as(port: u16, caller: &str) -> Option<(u16, String)> {
+    request_as(
+        Duration::from_secs(15),
+        port,
+        Some(&caller_token(caller)),
+        "POST",
+        "/v2/process-instances",
+        Some(r#"{"processDefinitionId":"demo"}"#),
+    )
+}
+
+/// Whether an answer is retryable (no answer, overload or a 5xx around a
+/// member swap or leader change) rather than a verdict.
+fn retryable(answer: &Option<(u16, String)>) -> bool {
+    answer.as_ref().is_none_or(|(s, _)| *s >= 500 || *s == 429)
+}
+
+/// The definite answer to creating a `demo` instance as `caller` via `via`.
+fn verdict_as(c: &Cluster, via: usize, caller: &str) -> (u16, String) {
+    let mut answer = None;
+    wait_for(
+        &format!("a definite answer to caller {caller} via node {via}"),
+        Duration::from_secs(90),
+        || {
+            answer = create_as(c.port(via), caller);
+            !retryable(&answer)
+        },
+        c,
+    );
+    answer.expect("answered")
+}
+
+/// The partition of a created instance.
+fn created_partition(body: &str) -> usize {
+    let v: serde_json::Value = serde_json::from_str(body).unwrap();
+    let key: u64 = v["processInstanceKey"].as_str().unwrap().parse().unwrap();
+    nanobpmn_engine_core::partition_of(key) as usize
+}
+
+/// Creates as `caller` through every running member in turn until each
+/// member admitted at least one and the admitted creates reached every
+/// partition leader, asserting each verdict is 200. Beside every create each
+/// caller of `refused` is tried through the same member and must be refused
+/// with 403, so refused callers travel the same routes.
+///
+/// Coverage is per leading member, not per partition: placement picks a
+/// member, and a member that leads several partitions (after a failover; there
+/// is no leadership rebalancing) creates on one of them, so the others can
+/// receive no create at all. Every leader runs the same binary and engine
+/// check for all partitions it leads. The per-partition counts are logged.
+fn assert_admitted_everywhere(c: &mut Cluster, phase: &str, caller: &str, refused: &[&str]) {
+    let vias: Vec<usize> = (0..NODES).filter(|&id| c.running(id)).collect();
+    let mut leaders = Vec::new();
+    wait_for(
+        &format!("{phase}: every partition to have one agreed leader"),
+        Duration::from_secs(60),
+        || {
+            leaders = (0..PARTITIONS)
+                .filter_map(|p| partition_leader(c, p))
+                .collect();
+            leaders.len() == PARTITIONS as usize
+        },
+        c,
+    );
+    let mut landed = vec![0usize; PARTITIONS as usize];
+    let mut per_member = [0usize; NODES];
+    let mut attempts = 0;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let covered = |landed: &[usize]| {
+        leaders
+            .iter()
+            .all(|&l| (0..landed.len()).any(|p| leaders[p] == l && landed[p] > 0))
+    };
+    while !covered(&landed) || vias.iter().any(|&v| per_member[v] == 0) {
+        let via = vias[attempts % vias.len()];
+        attempts += 1;
+        assert!(
+            Instant::now() < deadline,
+            "{phase}: creates as {caller} never reached every partition leader \
+             (leaders {leaders:?}, per partition {landed:?})\n{}",
+            placement_diagnostics(c)
+        );
+        let (status, body) = verdict_as(c, via, caller);
+        assert_eq!(
+            status, 200,
+            "{phase}: caller {caller} was refused via node {via}\n{body}"
+        );
+        landed[created_partition(&body)] += 1;
+        per_member[via] += 1;
+        for other in refused {
+            let (status, body) = verdict_as(c, via, other);
+            if *other == "b" && status == 200 && old_release_stripped(c, &body) {
+                continue;
+            }
+            assert_eq!(
+                status,
+                403,
+                "{phase}: caller {other} was not refused via node {via}\n{body}\n{}",
+                placement_diagnostics(c)
+            );
+        }
+    }
+    eprintln!(
+        "[upgrade] {phase}: {caller} admitted through every member and partition leader \
+         (leaders {leaders:?}, per partition {landed:?}), {refused:?} refused"
+    );
+}
+
+/// Whether an admitted create of caller `b` (file grant only) landed on a
+/// partition an OLD member leads. The old release (v0.29.0) strips the caller
+/// from a batch while any member of the group is not linked yet (a member
+/// that just restarted), whatever the enforcement policy, so its engine skips
+/// the check; HEAD keeps the caller under an in-force policy
+/// (`nano-server-raft` `caller_gate.rs`). That window is a defect of the
+/// released binary HEAD cannot reach into, so it is reported, not failed; an
+/// admission on a partition a HEAD member leads still fails the test.
+fn old_release_stripped(c: &Cluster, body: &str) -> bool {
+    let p = created_partition(body);
+    let leader = partition_leader(c, p as u64);
+    let old = leader.is_some_and(|l| c.members[l].child.as_ref().map(|x| x.1) == Some(Bin::Old));
+    if old {
+        eprintln!(
+            "[upgrade] KNOWN OLD-RELEASE DEFECT: caller b admitted on partition {p}, led by \
+             old member {leader:?} (v0.29.0 strips callers while a peer is unlinked)"
+        );
+    }
+    old
+}
+
+/// The #3954 case-2 matrix through every running member: `d` is admitted on
+/// every partition, `b` and `c` are refused. `a` is refused while
+/// `delegated == Some(false)` (a gateway still checks its file grants),
+/// admitted on every partition when `Some(true)`, and not asserted when
+/// `None` (the moment the last member swaps, before the bypass latches).
+fn assert_delegation_matrix(c: &mut Cluster, phase: &str, delegated: Option<bool>) {
+    let mut refused = vec!["b", "c"];
+    if delegated == Some(false) {
+        refused.push("a");
+    }
+    assert_admitted_everywhere(c, phase, "d", &refused);
+    if delegated == Some(true) {
+        assert_admitted_everywhere(c, phase, "a", &["b", "c"]);
+    }
+    c.assert_no_divergence(phase);
+}
+
+/// Waits until caller `a` (engine grant only) is admitted through every
+/// running member: each member's gateway has latched the delegation.
+fn await_delegation(c: &mut Cluster, phase: &str) {
+    for via in 0..NODES {
+        if !c.running(via) {
+            continue;
+        }
+        wait_for(
+            &format!("{phase}: node {via} to leave commands to the engine (caller a admitted)"),
+            Duration::from_secs(180),
+            || matches!(create_as(c.port(via), "a"), Some((200, _))),
+            c,
+        );
+    }
+}
+
+/// Callers `b` and `c` sending creates through every port from a background
+/// thread until stopped. Returns every admitted create and the 403 count.
+struct RefusedTraffic {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: std::thread::JoinHandle<(Vec<String>, usize)>,
+}
+
+impl RefusedTraffic {
+    fn start(ports: Vec<u16>) -> Self {
+        use std::sync::atomic::Ordering;
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stop.clone();
+        let handle = std::thread::spawn(move || {
+            let mut admitted = Vec::new();
+            let mut refusals = 0;
+            while !flag.load(Ordering::Relaxed) {
+                for &port in &ports {
+                    for caller in ["b", "c"] {
+                        match create_as(port, caller) {
+                            Some((s, body)) if (200..300).contains(&s) => {
+                                admitted.push(format!("{caller} via port {port}: {s} {body}"));
+                            }
+                            Some((403, _)) => refusals += 1,
+                            _ => {}
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            (admitted, refusals)
+        });
+        Self { stop, handle }
+    }
+
+    fn finish(self, phase: &str) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (admitted, refusals) = self.handle.join().expect("traffic thread");
+        assert!(
+            admitted.is_empty(),
+            "{phase}: refused callers were admitted: {admitted:?}"
+        );
+        assert!(refusals > 0, "{phase}: no refused caller got a verdict");
+        eprintln!("[upgrade] {phase}: {refusals} refusals, none admitted");
+    }
+}
+
+/// #3954 case 2 (#3519): a cluster that ALREADY enforces engine grants, rolled
+/// member by member from a release that ships the setting but keeps checking
+/// file grants (v0.29.0) onto HEAD, which leaves engine-checked commands to the
+/// engine once every partition enforces and every peer retains callers.
+///
+/// Callers tell the two layers apart: `a` is granted only in the engine, `b`
+/// only in the gateway's file grants, `c` in neither and `d` in both. The
+/// command is process instance creation, sent through every member and
+/// landing on every partition.
+///
+/// 0. **old cluster** — every member runs the old release; the grants are
+///    written, then every member restarts with enforcement on;
+/// 1. **before the roll** and **after each swap** — `c` and `b` are refused,
+///    `d` is admitted, and `a` is refused (some gateway still checks its file
+///    grants, and a HEAD gateway does not delegate beside an old peer);
+/// 2. **after the roll** — `a` is admitted through every member: delegation
+///    really turned on; `b` and `c` stay refused;
+/// 3. **leader change** — partition 0's leader is killed and restarted while
+///    `b` and `c` keep sending through every member: neither is ever
+///    admitted, and `a` is admitted again afterwards;
+/// 4. **old member over the data** — one member restarts on the old release
+///    over its data: `b` and `c` still cannot get a create admitted through
+///    any member; it then rejoins on HEAD.
+#[test]
+#[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
+fn engine_delegation_turns_on_across_a_real_rolling_upgrade_of_an_enforcing_cluster() {
+    if feature() != DELEGATION_FEATURE {
+        eprintln!(
+            "[upgrade] skipped: NANO_UPGRADE_FEATURE={} (this scenario needs \
+             NANO_UPGRADE_FEATURE={DELEGATION_FEATURE})",
+            feature()
+        );
+        return;
+    }
+    let old = std::fs::read(Bin::Old.path()).expect("read the old binary");
+    assert!(
+        binary_carries_feature(&old, ENFORCEMENT_ENV),
+        "harness precondition: the old binary must ship the {ENFORCEMENT_ENV} setting"
+    );
+    assert!(
+        !binary_carries_feature(&old, CALLER_RETENTION),
+        "harness precondition: the old binary already retains callers ({CALLER_RETENTION})"
+    );
+    let mut c = Cluster::new("engine-delegation");
+    let config = write_delegation_config(&c);
+    let config: &'static str = Box::leak(config.display().to_string().into_boxed_str());
+    c.env.push(("NANOBPM_CONFIG", config));
+    for id in 0..NODES {
+        c.start(id, Bin::Old);
+    }
+    for id in 0..NODES {
+        wait_ready(&c, id);
+    }
+    wait_all_partitions_led(&c);
+
+    // ---- Phase 0: engine grants, then enforcement on the old release.
+    deploy_demo(&c, 0);
+    grant_loopback(
+        &c,
+        0,
+        "AUTHORIZATION",
+        "*",
+        &["CREATE", "READ", "UPDATE", "DELETE"],
+    );
+    grant_loopback(
+        &c,
+        0,
+        "PROCESS_DEFINITION",
+        "*",
+        &[
+            "CREATE_PROCESS_INSTANCE",
+            "READ_PROCESS_DEFINITION",
+            "READ_PROCESS_INSTANCE",
+        ],
+    );
+    for owner in ["static:a", "static:d"] {
+        grant_client(
+            &c,
+            0,
+            owner,
+            "PROCESS_DEFINITION",
+            "demo",
+            &["CREATE_PROCESS_INSTANCE"],
+        );
+    }
+    // Before enforcement: `b` passes the file grants and nothing else checks.
+    let (status, body) = verdict_as(&c, 0, "b");
+    assert_eq!(status, 200, "b refused before enforcement\n{body}");
+    c.env.push((ENFORCEMENT_ENV, "true"));
+    for id in 0..NODES {
+        kill_and_await_reelection(&mut c, id);
+        c.start(id, Bin::Old);
+        wait_ready(&c, id);
+    }
+    wait_all_partitions_led(&c);
+    for via in 0..NODES {
+        wait_for(
+            &format!("the old release to enforce engine grants via node {via} (b refused)"),
+            Duration::from_secs(180),
+            || matches!(create_as(c.port(via), "b"), Some((403, _))),
+            &c,
+        );
+    }
+    assert_delegation_matrix(&mut c, "before the roll", Some(false));
+
+    // ---- Phase 1: the roll. While an old member remains, `a` is refused.
+    for id in 0..NODES {
+        kill_and_await_reelection(&mut c, id);
+        c.start(id, Bin::New);
+        wait_ready(&c, id);
+        wait_all_partitions_led(&c);
+        let last = id == NODES - 1;
+        assert_delegation_matrix(
+            &mut c,
+            &format!("after swapping node {id}"),
+            if last { None } else { Some(false) },
+        );
+    }
+
+    // ---- Phase 2: every member on HEAD; delegation turns on.
+    await_delegation(&mut c, "after the roll");
+    assert_delegation_matrix(&mut c, "after the roll", Some(true));
+
+    // ---- Phase 3: a leader change under refused traffic.
+    let leader = partition_leader(&c, 0).expect("partition 0 has an agreed leader");
+    let ports: Vec<u16> = (0..NODES).map(|id| c.port(id)).collect();
+    let traffic = RefusedTraffic::start(ports.clone());
+    kill_and_await_reelection(&mut c, leader);
+    c.start(leader, Bin::New);
+    wait_ready(&c, leader);
+    wait_all_partitions_led(&c);
+    await_delegation(&mut c, &format!("after restarting leader node {leader}"));
+    traffic.finish(&format!("across the leader change of node {leader}"));
+    assert_delegation_matrix(&mut c, "after the leader change", Some(true));
+
+    // ---- Phase 4: one member on the old release over its data.
+    let back = NODES - 1;
+    let traffic = RefusedTraffic::start(ports);
+    c.kill(back);
+    c.start(back, Bin::Old);
+    // Long enough for the old member to boot and dial its peers (or refuse
+    // the data and exit).
+    let until = Instant::now() + Duration::from_secs(45);
+    while Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    for via in 0..NODES {
+        if !c.running(via) {
+            continue;
+        }
+        for caller in ["b", "c"] {
+            for _ in 0..PARTITIONS * 2 {
+                let answer = create_as(c.port(via), caller);
+                assert!(
+                    !answer.as_ref().is_some_and(|(s, _)| (200..300).contains(s)),
+                    "with node {back} on the old release, {caller} was admitted via node \
+                     {via}: {answer:?}"
+                );
+            }
+        }
+    }
+    traffic.finish(&format!("with node {back} on the old release"));
+    eprintln!(
+        "[upgrade] node {back} on the old release over its data: {}",
+        if c.running(back) { "running" } else { "exited" }
+    );
+    c.kill(back);
+    c.start(back, Bin::New);
+    wait_ready(&c, back);
+    wait_all_partitions_led(&c);
+    await_delegation(&mut c, &format!("after node {back} rejoined on HEAD"));
+    assert_delegation_matrix(&mut c, "after the old member left", Some(true));
 }
 
 /// #2691 defect class: the latch precondition must recognise a binary that
