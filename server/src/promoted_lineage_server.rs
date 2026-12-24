@@ -1011,6 +1011,9 @@ impl ServerImpl {
             None | Some(Ok(None)) => RecordState::Absent,
             Some(Ok(Some(r))) => match r.of(p) {
                 None => RecordState::Absent,
+                Some(e) if e.handoff_reserved && e.handoff_preparing => {
+                    RecordState::HandoffPreparing
+                }
                 Some(e) if e.handoff_reserved => RecordState::HandoffReserved,
                 Some(_) => RecordState::Adopted,
             },
@@ -1023,7 +1026,11 @@ impl ServerImpl {
         let Some(voter) = voting_role_evidence(part, me).await else {
             // #4303 review: a confirmed hand-off target may have acknowledged
             // the final membership; unknown evidence keeps it fenced too.
-            if record == RecordState::HandoffReserved || self.handoff_confirmed(p) {
+            if matches!(
+                record,
+                RecordState::HandoffReserved | RecordState::HandoffPreparing
+            ) || self.handoff_confirmed(p)
+            {
                 tracing::error!(
                     "partition {p}: the committed membership of the shut-down core is unknown; \
                      keeping the hand-off fence and refusing to recover (#4280)"

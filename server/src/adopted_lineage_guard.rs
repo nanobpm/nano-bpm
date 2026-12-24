@@ -167,6 +167,10 @@ pub(crate) enum RecordState {
     Adopted,
     /// A hand-off reservation from the adopted incumbent is in flight.
     HandoffReserved,
+    /// A hand-off reservation whose receiver is still being prepared (#4303
+    /// review): the competing core may not be replaced yet, so its voting
+    /// membership is no evidence and the fence always stays.
+    HandoffPreparing,
     /// The record cannot be read: fail closed, as if adopted.
     Unreadable,
 }
@@ -194,7 +198,7 @@ pub(crate) enum PinRelease {
 /// is released: the hold stays until the commit retires the adoption, so a
 /// failed staging never discards a lineage that acknowledged writes.
 pub(crate) fn pin_release(record: RecordState, voter: bool, staged: bool) -> PinRelease {
-    if staged {
+    if staged || record == RecordState::HandoffPreparing {
         return PinRelease::Keep;
     }
     match (record, voter) {
@@ -250,6 +254,13 @@ mod tests {
         // Fail closed on an unreadable record.
         assert_eq!(pin_release(Unreadable, true, false), Refuse);
         assert_eq!(pin_release(Unreadable, false, false), Keep);
+        // #4303 review: a hand-off still being prepared never releases,
+        // whatever the (possibly competing) core's membership says.
+        for v in [false, true] {
+            for st in [false, true] {
+                assert_eq!(pin_release(RecordState::HandoffPreparing, v, st), Keep);
+            }
+        }
     }
 
     /// #4246 review: an inbound RPC during a manual observer promotion's

@@ -27914,8 +27914,22 @@ impl ServerImpl {
                         .unwrap_or(u64::MAX)
                 });
                 let guard = self.partition_rebuild_lock(partition).lock_owned().await;
-                self.rebuild_as_receiver_on(partition, incumbent, None, guard, member_dir.clone())
-                    .await;
+                if !self
+                    .rebuild_as_receiver_on(partition, incumbent, None, guard, member_dir.clone())
+                    .await
+                {
+                    // #4303 review: the competing durable core may still be
+                    // installed (e.g. predecessor retirement timed out). Its
+                    // log is durable but of the OLD lineage, so never confirm
+                    // or clear the preparation: stay fenced, the incumbent
+                    // keeps the vote.
+                    tracing::warn!(
+                        partition,
+                        "hand-off: rebuilding the receiver failed; keeping the preparation \
+                         fenced and not confirming the reservation (#4303)"
+                    );
+                    return;
+                }
             }
         }
         // #4303: confirm only when the core the vote would move to is
