@@ -2,8 +2,9 @@
 //!
 //! Reproduces the post-upgrade shape: a store with many finished jobs and no
 //! `jobs_cold` rows. One thread drains the backlog the way the server's
-//! archiver does (`COLD_JOB_BATCH` jobs per write transaction); another runs
-//! job searches meanwhile and records, per search, how long it waited for the
+//! archiver does (`COLD_JOB_BATCH` jobs per write transaction); two others run
+//! job searches meanwhile (shared `conn` and pooled read-only connection, each
+//! in its own thread) and records, per search, how long it waited for the
 //! shard's `conn` mutex and how long the query itself took. The drain runs
 //! twice: back to back (before #4327) and paced by [`ColdJobPacing::DEFAULT`]
 //! (after #4327).
@@ -143,28 +144,29 @@ fn measure(jobs: i64, pacing: Option<ColdJobPacing>, tag: &str) -> Report {
     let tmp = seed(jobs, tag);
     let instances = (jobs / JOBS_PER_INSTANCE).max(1);
     let done = Arc::new(AtomicBool::new(false));
-    let start = Arc::new(Barrier::new(2));
+    // Drain + two independent readers: the shared-connection reader and the
+    // pooled reader each run their own loop, so a stall on the `conn` mutex
+    // never pauses the pooled probes.
+    let start = Arc::new(Barrier::new(3));
+    let expected = JOBS_PER_INSTANCE.min(jobs);
+    let instance_of = move |i: i64| 1_000_000_000 + (i * 7_919) % instances;
 
     let reader = {
         let store = Arc::clone(&tmp.store);
         let done = Arc::clone(&done);
         let start = Arc::clone(&start);
         std::thread::spawn(move || {
-            let (mut search, mut lock_wait, mut query, mut pooled) = (
-                Samples::default(),
-                Samples::default(),
-                Samples::default(),
-                Samples::default(),
-            );
+            let (mut search, mut lock_wait, mut query) =
+                (Samples::default(), Samples::default(), Samples::default());
             let mut i: i64 = 0;
             loop {
                 // Deterministic spread over the instances.
-                let instance = 1_000_000_000 + (i * 7_919) % instances;
+                let instance = instance_of(i);
                 i += 1;
                 let t = Instant::now();
                 let rows = store.jobs_of_instance(instance as u64);
                 search.push(t.elapsed());
-                assert_eq!(rows.len() as i64, JOBS_PER_INSTANCE.min(jobs));
+                assert_eq!(rows.len() as i64, expected);
 
                 // The same search split into lock wait and query work.
                 let t = Instant::now();
@@ -176,9 +178,32 @@ fn measure(jobs: i64, pacing: Option<ColdJobPacing>, tag: &str) -> Report {
                     .unwrap();
                 query.push(t.elapsed());
                 drop(conn);
-                assert_eq!(n, JOBS_PER_INSTANCE.min(jobs));
+                assert_eq!(n, expected);
+                // Handshake: the drain starts only after each reader's first
+                // full search, so every run checks at least one result.
+                if i == 1 {
+                    start.wait();
+                }
+                if done.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+            (search, lock_wait, query)
+        })
+    };
 
-                // The production REST path: the pooled read-only connection.
+    // The production REST path (the pooled read-only connection), in its own
+    // thread so it samples the whole drain window independently.
+    let pooled_reader = {
+        let store = Arc::clone(&tmp.store);
+        let done = Arc::clone(&done);
+        let start = Arc::clone(&start);
+        std::thread::spawn(move || {
+            let mut pooled = Samples::default();
+            let mut i: i64 = 0;
+            loop {
+                let instance = instance_of(i);
+                i += 1;
                 let t = Instant::now();
                 let n: i64 = store
                     .with_read_conn(|c| {
@@ -187,9 +212,7 @@ fn measure(jobs: i64, pacing: Option<ColdJobPacing>, tag: &str) -> Report {
                     })
                     .unwrap();
                 pooled.push(t.elapsed());
-                assert_eq!(n, JOBS_PER_INSTANCE.min(jobs));
-                // Handshake: the drain starts only after the first full
-                // search, so every run checks at least one search result.
+                assert_eq!(n, expected);
                 if i == 1 {
                     start.wait();
                 }
@@ -197,7 +220,7 @@ fn measure(jobs: i64, pacing: Option<ColdJobPacing>, tag: &str) -> Report {
                     break;
                 }
             }
-            (search, lock_wait, query, pooled)
+            pooled
         })
     };
 
@@ -220,7 +243,8 @@ fn measure(jobs: i64, pacing: Option<ColdJobPacing>, tag: &str) -> Report {
     }
     let drain = began.elapsed();
     done.store(true, Ordering::Release);
-    let (search, lock_wait, query, pooled) = reader.join().unwrap();
+    let (search, lock_wait, query) = reader.join().unwrap();
+    let pooled = pooled_reader.join().unwrap();
     Report {
         moved,
         drain,

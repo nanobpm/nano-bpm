@@ -42,16 +42,17 @@ The searches above go through the store's shared write connection
 (`jobs_of_instance`), so they measure the worst case: a reader queued behind
 the archiver's write transactions. `POST /v2/jobs/search` on a file-backed
 store reads through a separate pool of read-only WAL connections instead,
-which do not wait for the writer. Run 3 measured both paths in the same loop,
-on 300,000 jobs:
+which do not wait for the writer. Run 3 measured both paths on 300,000 jobs,
+each in its own reader thread, so a stall on the shared connection never pauses
+the read-pool probes (they sample the whole move: over 500,000 searches each run):
 
 | Run | Pacing | Time to move | Slowest search, shared connection | Slowest search, read pool (REST path) |
 |---|---|---|---|---|
-| 3 | none (before #4327) | 25.8 s | 327 ms | 7.5 ms |
-| 3 | paced (`ColdJobPacing::DEFAULT`) | 64.5 s | 496 ms | 20.5 ms |
+| 3 | none (before #4327) | 40.5 s | 566 ms | 32.2 ms |
+| 3 | paced (`ColdJobPacing::DEFAULT`) | 127.8 s | 535 ms | 34.2 ms |
 
 On the read-pool path the move did not stall searches in either mode: the
-slowest search stayed in the tens of milliseconds (idle p99: 0.24 ms). Pacing
+slowest search stayed in the tens of milliseconds (read-pool p99: 2.1 ms unpaced, 3.1 ms paced; idle p99: 0.26 ms). Pacing
 mainly protects readers that use the shared connection.
 
 Limits of this measurement:
