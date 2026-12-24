@@ -14,8 +14,8 @@
 //!    silent skip of the record, no rewind to an older state).
 //!
 //! The previous release is the newest release that predates the record under
-//! test (`NANO_DOWNGRADE_VARIANT`, default `EnforcementPolicyFenced`), built
-//! from its tag by `scripts/upgrade-harness.sh downgrade-run`, which CI runs
+//! test (`EnforcementPolicyFenced`, the only record this scenario writes),
+//! built from its tag by `scripts/upgrade-harness.sh downgrade-run`, which CI runs
 //! nightly (`.github/workflows/upgrade-harness-nightly.yml`). The test is
 //! ignored unless `NANO_DOWNGRADE_OLD_BIN` names that binary.
 
@@ -38,10 +38,7 @@ use std::{
 };
 
 /// The record this build writes that the previous release cannot decode.
-const DEFAULT_VARIANT: &str = "EnforcementPolicyFenced";
-/// The fail-closed refusals storage recovery logs (`nano-server-storage`
-/// `seglog`, every release since #1066).
-const FAIL_CLOSED: [&str; 3] = ["fail-closed", "failing closed", "refusing to recover"];
+const VARIANT: &str = "EnforcementPolicyFenced";
 /// From spawn until this build reports its port and answers HTTP.
 const READY: Duration = Duration::from_secs(60);
 /// Until this build's storage holds a snapshot.
@@ -97,7 +94,11 @@ impl Drop for Guard {
 }
 
 fn listening_port(log: &Path) -> Option<u16> {
-    fs::read_to_string(log).ok()?.lines().find_map(|l| {
+    listening_port_in(&fs::read_to_string(log).ok()?)
+}
+
+fn listening_port_in(log: &str) -> Option<u16> {
+    log.lines().find_map(|l| {
         l.trim()
             .strip_prefix("LISTENING_PORT=")
             .and_then(|p| p.parse().ok())
@@ -138,14 +139,73 @@ fn post(port: u16, path: &str, body: &str) -> Option<u16> {
     head.split_whitespace().nth(1)?.parse().ok()
 }
 
-fn snapshots(dir: &Path) -> Vec<PathBuf> {
-    inventory(dir)
-        .into_keys()
-        .filter(|p| {
-            p.file_name()
-                .is_some_and(|n| n.to_string_lossy().starts_with("snapshot."))
+/// The highest event count a finalized `snapshot.<covered>.bin` in `dir`
+/// covers. Reads names only (never bytes), so a file compaction or snapshot
+/// publication removes mid-scan cannot fail it.
+fn snapshot_covered(dir: &Path) -> Option<u64> {
+    fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            e.file_name()
+                .to_str()?
+                .strip_prefix("snapshot.")?
+                .strip_suffix(".bin")?
+                .parse::<u64>()
+                .ok()
         })
-        .collect()
+        .max()
+}
+
+/// Whether the journal files in `files` (the storage inventory) hold the whole
+/// event history from index 0, with no gap: the cold archive
+/// (`journal.cold.<start>.<end>.jsonl.z`) chains from 0, and the first sealed
+/// segment (`journal.seg.<start>.jsonl`) or the active one (start in
+/// `journal.head`, 0 when absent) begins no later than the archive ends. Only
+/// then must the previous release replay every record, the fence included, and
+/// name it in its refusal, rather than refuse on a gap in the history.
+fn history_from_zero(files: &BTreeMap<PathBuf, Vec<u8>>) -> bool {
+    let mut cold = Vec::new();
+    let mut live = Vec::new();
+    for (path, bytes) in files {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if let Some(range) = name
+            .strip_prefix("journal.cold.")
+            .and_then(|r| r.strip_suffix(".jsonl.z"))
+        {
+            let Some((a, b)) = range.split_once('.') else {
+                return false;
+            };
+            match (a.parse::<u64>(), b.parse::<u64>()) {
+                (Ok(a), Ok(b)) => cold.push((a, b)),
+                _ => return false,
+            }
+        } else if let Some(start) = name
+            .strip_prefix("journal.seg.")
+            .and_then(|r| r.strip_suffix(".jsonl"))
+        {
+            match start.parse::<u64>() {
+                Ok(start) => live.push(start),
+                Err(_) => return false,
+            }
+        } else if name == "journal.head" {
+            match String::from_utf8_lossy(bytes).trim().parse::<u64>() {
+                Ok(start) => live.push(start),
+                Err(_) => return false,
+            }
+        }
+    }
+    cold.sort_unstable();
+    let mut frontier = 0u64;
+    for (start, end) in cold {
+        if start > frontier {
+            return false;
+        }
+        frontier = frontier.max(end);
+    }
+    live.into_iter().min().unwrap_or(0) <= frontier
 }
 
 /// Every file under `dir`, by relative path, with its bytes.
@@ -185,12 +245,23 @@ fn refusal_verdict(
     exit: Option<std::process::ExitStatus>,
     served: bool,
     log: &str,
-    variant: &str,
     before: &BTreeMap<PathBuf, Vec<u8>>,
     after: &BTreeMap<PathBuf, Vec<u8>>,
 ) -> Result<(), String> {
     if served {
         return Err("the previous release served the fenced storage".into());
+    }
+    // A listening announcement is a failed refusal even if the process exited
+    // before a probe reached it.
+    if listening_port_in(log).is_some() {
+        return Err("the previous release announced a listening port".into());
+    }
+    if !history_from_zero(before) {
+        return Err(format!(
+            "this build's journal no longer holds the history from event 0, so a refusal \
+             cannot prove the record {VARIANT} is rejected on replay: {:?}",
+            before.keys().collect::<Vec<_>>()
+        ));
     }
     match exit {
         None => return Err("the previous release kept running instead of refusing".into()),
@@ -199,15 +270,14 @@ fn refusal_verdict(
         }
         Some(_) => {}
     }
-    // The refusal names its cause: the record it cannot decode, or a
-    // fail-closed refusal of a snapshot it cannot load and a history it cannot
-    // rebuild without it.
-    let named = format!("unknown variant `{variant}`");
-    if !log.contains(&named) && !FAIL_CLOSED.iter().any(|m| log.contains(m)) {
-        return Err(format!(
-            "the refusal names neither the record ({named}) nor a fail-closed refusal \
-             ({FAIL_CLOSED:?})"
-        ));
+    // The refusal names its cause: the record replay cannot decode
+    // (`EventDecodeError::UnknownVariant`). A snapshot-format or fail-closed
+    // line alone is not enough: v0.26.1 logs one when migration by replay
+    // *starts*, before replay reaches the record, so an unrelated failure
+    // after it would otherwise pass.
+    let named = format!("unknown variant `{VARIANT}` in journal record");
+    if !log.contains(&named) {
+        return Err(format!("the refusal does not name the record ({named})"));
     }
     for (path, bytes) in before.iter().filter(|(p, _)| is_durable(p)) {
         match after.get(path) {
@@ -228,43 +298,93 @@ fn refusal_verdict(
 
 #[cfg(unix)]
 #[test]
-fn verdict_accepts_only_a_fail_closed_refusal() {
+fn verdict_accepts_only_a_refusal_naming_the_fence() {
     use std::os::unix::process::ExitStatusExt;
     let failed = Some(std::process::ExitStatus::from_raw(1 << 8));
     let clean = Some(std::process::ExitStatus::from_raw(0));
-    let log = "Error: unknown variant `EnforcementPolicyFenced` in journal record";
+    let log = "Error: unknown variant `EnforcementPolicyFenced` in journal record: this build \
+               cannot replay it";
     let before: BTreeMap<PathBuf, Vec<u8>> =
         [(PathBuf::from("journal.jsonl"), b"a".to_vec())].into();
-    let v = DEFAULT_VARIANT;
     assert_eq!(
-        refusal_verdict(failed, false, log, v, &before, &before),
+        refusal_verdict(failed, false, log, &before, &before),
         Ok(())
     );
     // The derived read model, opened by the refusing process, is not storage.
     let mut locked = before.clone();
     locked.insert(PathBuf::from("read-model.sqlite-wal"), b"wal".to_vec());
     assert_eq!(
-        refusal_verdict(failed, false, log, v, &before, &locked),
+        refusal_verdict(failed, false, log, &before, &locked),
         Ok(())
     );
-    // The refusal v0.26.1 logs over this build's fenced storage.
+    // A snapshot-format refusal alone does not name the fence.
     let gap = "snapshot format version 12 is newer than this build supports (max 11); \
                refusing to load (fail-closed)";
-    assert_eq!(
-        refusal_verdict(failed, false, gap, v, &before, &before),
-        Ok(())
-    );
-    assert!(refusal_verdict(failed, true, log, v, &before, &before).is_err());
-    assert!(refusal_verdict(None, false, log, v, &before, &before).is_err());
-    assert!(refusal_verdict(clean, false, log, v, &before, &before).is_err());
-    assert!(refusal_verdict(failed, false, "Error: disk full", v, &before, &before).is_err());
+    assert!(refusal_verdict(failed, false, gap, &before, &before).is_err());
+    // Migration starts with that line; an unrelated crash after it is no refusal.
+    let crash = format!("{gap}\nmigrating by replay\nthread 'main' panicked: disk full");
+    assert!(refusal_verdict(failed, false, &crash, &before, &before).is_err());
+    // A refusal over a journal gap, not over the fence record.
+    let refused = "refusing to recover across the gap (fail-closed)";
+    assert!(refusal_verdict(failed, false, refused, &before, &before).is_err());
+    // Announcing a port is serving, even when it exited before a probe.
+    let listened = format!("LISTENING_PORT=4242\n{log}");
+    assert!(refusal_verdict(failed, false, &listened, &before, &before).is_err());
+    assert!(refusal_verdict(failed, true, log, &before, &before).is_err());
+    assert!(refusal_verdict(None, false, log, &before, &before).is_err());
+    assert!(refusal_verdict(clean, false, log, &before, &before).is_err());
+    assert!(refusal_verdict(failed, false, "Error: disk full", &before, &before).is_err());
     let rewound: BTreeMap<PathBuf, Vec<u8>> =
         [(PathBuf::from("journal.jsonl"), b"".to_vec())].into();
-    assert!(refusal_verdict(failed, false, log, v, &before, &rewound).is_err());
+    assert!(refusal_verdict(failed, false, log, &before, &rewound).is_err());
     let mut rewritten = before.clone();
     rewritten.insert(PathBuf::from("snapshot.00000001"), b"s".to_vec());
-    assert!(refusal_verdict(failed, false, log, v, &before, &rewritten).is_err());
-    assert!(refusal_verdict(failed, false, log, v, &before, &BTreeMap::new()).is_err());
+    assert!(refusal_verdict(failed, false, log, &before, &rewritten).is_err());
+    assert!(refusal_verdict(failed, false, log, &before, &BTreeMap::new()).is_err());
+    // A pruned cold archive: the fence may be gone from replayable history.
+    let pruned: BTreeMap<PathBuf, Vec<u8>> = [
+        (PathBuf::from("journal.head"), b"20".to_vec()),
+        (PathBuf::from("journal.jsonl"), b"a".to_vec()),
+    ]
+    .into();
+    assert!(refusal_verdict(failed, false, log, &pruned, &pruned).is_err());
+}
+
+#[test]
+fn history_from_zero_needs_a_gapless_journal() {
+    let files = |names: &[(&str, &str)]| -> BTreeMap<PathBuf, Vec<u8>> {
+        names
+            .iter()
+            .map(|(n, b)| (PathBuf::from(n), b.as_bytes().to_vec()))
+            .collect()
+    };
+    let cold = |a: u64, b: u64| format!("journal.cold.{a:020}.{b:020}.jsonl.z");
+    let seg = |a: u64| format!("journal.seg.{a:020}.jsonl");
+    assert!(history_from_zero(&files(&[("journal.jsonl", "")])));
+    assert!(history_from_zero(&files(&[
+        (&cold(0, 10), ""),
+        (&cold(10, 20), ""),
+        ("journal.head", "20"),
+    ])));
+    assert!(history_from_zero(&files(&[
+        (&cold(0, 10), ""),
+        (&seg(10), ""),
+        ("journal.head", "30"),
+    ])));
+    // The first cold segment was pruned.
+    assert!(!history_from_zero(&files(&[
+        (&cold(10, 20), ""),
+        ("journal.head", "20"),
+    ])));
+    // A hole inside the archive.
+    assert!(!history_from_zero(&files(&[
+        (&cold(0, 10), ""),
+        (&cold(15, 20), ""),
+        ("journal.head", "20"),
+    ])));
+    // The whole archive was pruned.
+    assert!(!history_from_zero(&files(&[("journal.head", "20")])));
+    assert!(!history_from_zero(&files(&[("journal.head", "garbage")])));
 }
 
 #[test]
@@ -275,10 +395,6 @@ fn previous_release_binary_refuses_this_builds_storage_fail_closed() {
             .expect("NANO_DOWNGRADE_OLD_BIN must name the previous release's server binary"),
     );
     let old_tag = std::env::var("NANO_DOWNGRADE_OLD_TAG").unwrap_or_else(|_| "previous".into());
-    let variant = std::env::var("NANO_DOWNGRADE_VARIANT")
-        .ok()
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| DEFAULT_VARIANT.into());
     let root = scratch();
     let data = root.join("data");
     eprintln!("[downgrade] scratch {}", root.display());
@@ -326,17 +442,38 @@ fn previous_release_binary_refuses_this_builds_storage_fail_closed() {
         );
         std::thread::sleep(Duration::from_millis(200));
     }
-    let fenced_at = snapshots(&data);
+    // Wait for a snapshot covering an event committed after the fence. An
+    // idle snapshot reuses its covered count, so keep committing a fresh grant
+    // until the covered count passes the one seen after the last commit.
     let started = Instant::now();
-    while snapshots(&data).iter().all(|s| fenced_at.contains(s)) {
+    let mut grants = 0u32;
+    loop {
+        grants += 1;
+        let grant = admin.replace(
+            r#""resourceId":"*""#,
+            &format!(r#""resourceId":"downgrade-{grants}""#),
+        );
+        assert!(
+            post(port, "/v2/authorizations", &grant).is_some_and(|s| (200..300).contains(&s)),
+            "a grant after the fence did not commit"
+        );
+        let mark = snapshot_covered(&data).unwrap_or(0);
+        let tick = Instant::now();
+        while tick.elapsed() < Duration::from_secs(2) {
+            if snapshot_covered(&data).is_some_and(|c| c > mark) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if snapshot_covered(&data).is_some_and(|c| c > mark) {
+            break;
+        }
         assert!(
             started.elapsed() < SNAPSHOT,
-            "this build wrote no snapshot after the fence: {fenced_at:?}"
+            "this build wrote no snapshot after the fence"
         );
-        std::thread::sleep(Duration::from_millis(200));
     }
-    // Let the snapshot's compaction settle, then stop the node.
-    std::thread::sleep(Duration::from_secs(2));
+    // Stop the node, then take the inventory: the files no longer change.
     kill(&mut new.0);
     drop(new);
     let before = inventory(&data);
@@ -354,8 +491,9 @@ fn previous_release_binary_refuses_this_builds_storage_fail_closed() {
         if let Some(status) = old.0.try_wait().unwrap() {
             break Some(status);
         }
+        // Any answer, not only a 200, means it served the fenced storage.
         if let Some(port) = listening_port(&old_log)
-            && get(port, "/v2/topology") == Some(200)
+            && get(port, "/v2/topology").is_some()
         {
             served = true;
             break None;
@@ -369,7 +507,7 @@ fn previous_release_binary_refuses_this_builds_storage_fail_closed() {
     drop(old);
     let log = fs::read_to_string(&old_log).unwrap_or_default();
     let after = inventory(&data);
-    if let Err(why) = refusal_verdict(exit, served, &log, &variant, &before, &after) {
+    if let Err(why) = refusal_verdict(exit, served, &log, &before, &after) {
         panic!("{old_tag} did not refuse this build's storage fail closed: {why}\n{log}");
     }
     eprintln!("[downgrade] {old_tag} refused this build's storage fail closed");

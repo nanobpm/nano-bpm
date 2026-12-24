@@ -320,7 +320,9 @@ cmd_tls_run() {
 # the enforcement-policy fence, #3958), so its decoder cannot read the record
 # this build writes. A downgrade is a single node restarted on another binary,
 # not a rolling mix, so the upgrade-boundary ledger does not apply.
-DOWNGRADE_VARIANT="${NANO_DOWNGRADE_VARIANT:-EnforcementPolicyFenced}"
+# `downgrade-run` is pinned to the fence: the scenario writes exactly that
+# record, so a lookup for any other variant would test a record never written.
+DOWNGRADE_VARIANT=EnforcementPolicyFenced
 cmd_downgrade_ref() {
   local variant="${1:-$DOWNGRADE_VARIANT}" tag
   git -C "$ROOT" fetch --quiet --tags origin 2>/dev/null || true
@@ -341,11 +343,10 @@ cmd_downgrade_ref() {
 
 cmd_downgrade_run() {
   local out="$1" tag="${2:-}"
-  [ -n "$tag" ] || tag=$(cmd_downgrade_ref)
+  [ -n "$tag" ] || tag=$(cmd_downgrade_ref "$DOWNGRADE_VARIANT")
   echo "previous release for downgrade refusal ($DOWNGRADE_VARIANT): $tag" >&2
   local old; old=$(build_ref "$out" "$tag")
   (cd "$ROOT/server" && NANO_DOWNGRADE_OLD_BIN="$old" NANO_DOWNGRADE_OLD_TAG="$tag" \
-    NANO_DOWNGRADE_VARIANT="$DOWNGRADE_VARIANT" \
     cargo test --test downgrade_refusal_e2e -- --include-ignored --test-threads=1 --nocapture)
 }
 
