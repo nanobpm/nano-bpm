@@ -11,14 +11,18 @@
 //! Inputs are produced by the **previous release** (built from its tag by
 //! `scripts/determinism-ci.sh prev-release`, running the determinism corpus):
 //!
-//! * `--records` — the previous release's runner records: the events each
-//!   corpus entry emitted (`{"i":N,"events":[…]}`);
+//! * `--records` — the previous release's runner records, run with
+//!   `--state-every 1`: the events each corpus entry emitted
+//!   (`{"i":N,"events":[…]}`) and its state right after it (`{"i":N,"state":…}`);
 //! * `--base` / `--base-at K` — its snapshot after entries `[0, K)` (the
 //!   standby's base copy);
 //! * `--live` — its snapshot after the whole corpus (the live source's state).
 //!
 //! This build then rebuilds the engine twice from the previous release's
-//! events alone and compares each with the previous release's live state:
+//! events alone and compares each, after EVERY entry, with the previous
+//! release's state at that point (and the last checkpoint with the live
+//! state). Comparing only the final state would let a later event (a
+//! deletion, a lease expiry) erase a wrongly applied effect:
 //!
 //! 1. **snapshot + tail** — `from_snapshot(base)` + `apply_replayed_events`
 //!    over the events of entries `[K, end)` (the standby path);

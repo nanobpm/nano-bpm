@@ -35,19 +35,21 @@ fn generate() -> check::Input {
     let jsonl = corpus::to_jsonl(&entries, &labels);
     let total = runner::read_corpus(jsonl.as_bytes()).unwrap().len() as u64;
     let base_at = total / 2;
-    let run = |stop_after: Option<u64>| {
+    let run = |stop_after: Option<u64>, state_every: u64| {
         let mut engine = Engine::new();
         let mut records = Vec::new();
         let opts = runner::RunOptions {
             stop_after,
+            state_every,
             ..Default::default()
         };
         let entries = runner::read_corpus(jsonl.as_bytes()).unwrap();
         runner::run(&mut engine, entries, &opts, &mut records).unwrap();
         (records, runner::save_snapshot(&engine).unwrap())
     };
-    let (records, live) = run(None);
-    let (_, base) = run(Some(base_at));
+    // A checkpoint after every entry, as `scripts/determinism-ci.sh` runs it.
+    let (records, live) = run(None, 1);
+    let (_, base) = run(Some(base_at), 0);
     check::Input {
         records,
         base,
@@ -62,29 +64,35 @@ fn own_records_rebuild_live_state() {
     assert!(report.contains("both equal"), "{report}");
 }
 
-/// Changes one recorded event's effect while keeping its serde shape: the
-/// replayed state then differs from the state the live engine reached, which
-/// is exactly what a changed `state::apply` meaning produces.
-fn tamper(input: &mut check::Input, kind: &str, field: &str) {
+/// Rewrites the first (`first`) or last recorded event of `kind` that
+/// `pick` accepts with `edit`, keeping its serde shape: the replayed state then
+/// differs from the state the live engine reached, which is exactly what a
+/// changed `state::apply` meaning produces.
+fn tamper(
+    input: &mut check::Input,
+    kind: &str,
+    first: bool,
+    pick: impl Fn(&serde_json::Value) -> bool,
+    edit: impl Fn(&mut serde_json::Value),
+) {
     let text = String::from_utf8(std::mem::take(&mut input.records)).unwrap();
     let mut lines: Vec<serde_json::Value> = text
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    // The LAST such event, so no later event overwrites its effect.
-    let mut done = false;
-    'outer: for v in lines.iter_mut().rev() {
-        if let Some(events) = v.get_mut("events").and_then(|e| e.as_array_mut()) {
-            for e in events.iter_mut().rev() {
-                if let Some(n) = e.get_mut(kind).and_then(|b| b.get_mut(field)) {
-                    *n = serde_json::json!(n.as_u64().unwrap() + 1);
-                    done = true;
-                    break 'outer;
-                }
-            }
-        }
-    }
-    assert!(done, "no {kind}.{field} in the records");
+    let mut targets: Vec<&mut serde_json::Value> = lines
+        .iter_mut()
+        .filter_map(|v| v.get_mut("events").and_then(|e| e.as_array_mut()))
+        .flat_map(|events| events.iter_mut())
+        .filter_map(|e| e.get_mut(kind))
+        .filter(|b| pick(b))
+        .collect();
+    let target = if first {
+        targets.first_mut()
+    } else {
+        targets.last_mut()
+    };
+    edit(target.unwrap_or_else(|| panic!("no matching {kind} in the records")));
     input.records = lines
         .iter()
         .map(|v| format!("{v}\n"))
@@ -92,12 +100,78 @@ fn tamper(input: &mut check::Input, kind: &str, field: &str) {
         .into_bytes();
 }
 
+fn bump(field: &'static str) -> impl Fn(&mut serde_json::Value) {
+    move |b| {
+        let n = b[field].as_u64().unwrap();
+        b[field] = serde_json::json!(n + 1);
+    }
+}
+
 #[test]
 fn changed_event_meaning_is_detected() {
     let mut input = generate();
-    tamper(&mut input, "JobRetriesUpdated", "retries");
+    // The LAST such event, so no later event overwrites its effect.
+    tamper(
+        &mut input,
+        "JobRetriesUpdated",
+        false,
+        |_| true,
+        bump("retries"),
+    );
     let err = check::run(&input).unwrap_err();
     assert!(err.contains("retries"), "{err}");
+}
+
+/// A wrong effect a later event erases (the corpus creates, updates, then
+/// deletes cluster variable `region`) is still detected: the check compares
+/// after every entry, not only the final state.
+#[test]
+fn erased_wrong_value_is_detected() {
+    let mut input = generate();
+    tamper(
+        &mut input,
+        "ClusterVariableUpdated",
+        true,
+        |b| b["name"] == "region",
+        |b| b["value"] = serde_json::json!({"Str": "tampered"}),
+    );
+    let err = check::run(&input).unwrap_err();
+    assert!(err.contains("tampered"), "{err}");
+}
+
+/// A wrong lease deadline on a durable lock that later expires is detected
+/// before the expiry removes it.
+#[test]
+fn expired_wrong_deadline_is_detected() {
+    let mut input = generate();
+    tamper(
+        &mut input,
+        "JobActivated",
+        true,
+        |b| b["durable"] == true,
+        bump("deadline"),
+    );
+    let err = check::run(&input).unwrap_err();
+    assert!(err.contains("deadline"), "{err}");
+}
+
+#[test]
+fn missing_checkpoint_is_refused() {
+    let mut input = generate();
+    let text = String::from_utf8(std::mem::take(&mut input.records)).unwrap();
+    let mut dropped = false;
+    input.records = text
+        .lines()
+        .filter(|l| {
+            let drop = !dropped && l.contains("\"state\"");
+            dropped |= drop;
+            !drop
+        })
+        .flat_map(|l| [l, "\n"])
+        .collect::<String>()
+        .into_bytes();
+    let err = check::run(&input).unwrap_err();
+    assert!(err.contains("lack a state checkpoint"), "{err}");
 }
 
 #[test]
@@ -106,8 +180,15 @@ fn missing_area_is_detected() {
     let text = String::from_utf8(std::mem::take(&mut input.records)).unwrap();
     input.records = text
         .lines()
-        .filter(|l| !l.contains("\"IdentityChanged\""))
-        .flat_map(|l| [l, "\n"])
+        .map(|l| {
+            if l.contains("\"IdentityChanged\"") && !l.contains("\"state\"") {
+                // The entry stays (its checkpoint follows it), its events go.
+                let v: serde_json::Value = serde_json::from_str(l).unwrap();
+                format!("{}\n", serde_json::json!({"i": v["i"], "err": "dropped"}))
+            } else {
+                format!("{l}\n")
+            }
+        })
         .collect::<String>()
         .into_bytes();
     let err = check::run(&input).unwrap_err();

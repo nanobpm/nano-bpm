@@ -40,15 +40,23 @@ pub struct Input {
     pub live: Vec<u8>,
 }
 
-/// One corpus entry's recorded events, decoded by this build.
+/// One corpus entry's recorded events, decoded by this build, and the
+/// previous release's live state right after it.
 struct Recorded {
     i: u64,
     events: Vec<Event>,
+    /// The `state` checkpoint the previous release wrote after this entry.
+    state: Option<serde_json::Value>,
 }
 
+/// Reads the runner records. Every entry (applied or rejected) must carry a
+/// `state` checkpoint (the runner's `--state-every 1`): the check compares
+/// after EVERY entry, so a later event (a deletion, an expiry) cannot erase a
+/// wrongly applied effect before it is compared. Records without a checkpoint
+/// after each entry are refused, never compared only at the end.
 fn read_records(bytes: &[u8]) -> Result<Vec<Recorded>, String> {
     let text = std::str::from_utf8(bytes).map_err(|e| format!("records: {e}"))?;
-    let mut out = Vec::new();
+    let mut out: Vec<Recorded> = Vec::new();
     for (n, line) in text.lines().enumerate() {
         if line.trim().is_empty() {
             continue;
@@ -61,23 +69,51 @@ fn read_records(bytes: &[u8]) -> Result<Vec<Recorded>, String> {
                 n + 1
             ));
         }
-        let Some(events) = v.get("events").and_then(|e| e.as_array()) else {
-            // `err` (a rejection emits no events) or a `state` checkpoint.
-            continue;
-        };
         let i = v
             .get("i")
             .and_then(serde_json::Value::as_u64)
             .ok_or_else(|| format!("records line {}: no index", n + 1))?;
-        let mut decoded = Vec::with_capacity(events.len());
-        for e in events {
-            // Same decoder as the server's journal reader: an unknown
-            // variant is a typed rejection, never a silent skip (#1065).
-            let event = nanobpmn_engine_core::decode_event_json(&e.to_string())
-                .map_err(|err| format!("entry {i}: this build cannot decode an event: {err}"))?;
-            decoded.push(event);
+        if let Some(state) = v.get("state") {
+            match out.last_mut() {
+                Some(r) if r.i == i && r.state.is_none() => r.state = Some(state.clone()),
+                _ => {
+                    return Err(format!(
+                        "records line {}: state checkpoint {i} follows no entry {i}",
+                        n + 1
+                    ));
+                }
+            }
+            continue;
         }
-        out.push(Recorded { i, events: decoded });
+        let mut decoded = Vec::new();
+        if let Some(events) = v.get("events").and_then(|e| e.as_array()) {
+            for e in events {
+                // Same decoder as the server's journal reader: an unknown
+                // variant is a typed rejection, never a silent skip (#1065).
+                let event =
+                    nanobpmn_engine_core::decode_event_json(&e.to_string()).map_err(|err| {
+                        format!("entry {i}: this build cannot decode an event: {err}")
+                    })?;
+                decoded.push(event);
+            }
+        } else if v.get("err").is_none() {
+            return Err(format!(
+                "records line {}: neither events, err nor state",
+                n + 1
+            ));
+        }
+        out.push(Recorded {
+            i,
+            events: decoded,
+            state: None,
+        });
+    }
+    if let Some(r) = out.iter().find(|r| r.state.is_none()) {
+        return Err(format!(
+            "records lack a state checkpoint after entry {} (run the previous release \
+             with --state-every 1, so every intermediate state is compared)",
+            r.i
+        ));
     }
     Ok(out)
 }
@@ -214,24 +250,52 @@ pub fn run(input: &Input) -> Result<String, String> {
         ));
     }
 
-    // 1. Snapshot + tail: the standby path.
-    let mut standby = Engine::from_snapshot(decode_snapshot(&input.base, "base snapshot")?);
-    let tail: Vec<Event> = records
-        .iter()
-        .filter(|r| r.i >= input.base_at)
-        .flat_map(|r| r.events.iter().cloned())
-        .collect();
-    let tail_len = tail.len();
-    standby.apply_replayed_events(tail);
-    compare("snapshot + tail", &projection(&standby)?, &live)?;
+    // Every comparison point: the previous release's state after each entry,
+    // decoded and re-encoded by this build like the live snapshot.
+    let mut checkpoints = Vec::with_capacity(records.len());
+    for r in &records {
+        let state = r.state.clone().ok_or("missing checkpoint")?;
+        let snap: EngineSnapshot = serde_json::from_value(state)
+            .map_err(|e| format!("checkpoint {}: this build cannot decode it: {e}", r.i))?;
+        checkpoints.push(projection(&Engine::from_snapshot(snap))?);
+    }
+    match checkpoints.last() {
+        Some(last) => compare("previous release's last checkpoint", last, &live)?,
+        None => return Err("records hold no corpus entries".into()),
+    }
 
-    // 2. Full replay from empty: the no-snapshot recovery path.
-    let full = Engine::replay(records.iter().flat_map(|r| r.events.iter().cloned()));
-    compare("full replay", &projection(&full)?, &live)?;
+    // 1. Snapshot + tail: the standby path, compared after every tail entry.
+    let mut standby = Engine::from_snapshot(decode_snapshot(&input.base, "base snapshot")?);
+    let mut tail_len = 0usize;
+    for (r, at) in records.iter().zip(&checkpoints) {
+        if r.i < input.base_at {
+            continue;
+        }
+        tail_len += r.events.len();
+        standby.apply_replayed_events(r.events.iter().cloned());
+        compare(
+            &format!("snapshot + tail, after entry {}", r.i),
+            &projection(&standby)?,
+            at,
+        )?;
+    }
+
+    // 2. Full replay from empty: the no-snapshot recovery path, compared
+    // after every entry (`Engine::replay` over each prefix).
+    let mut prefix: Vec<Event> = Vec::with_capacity(total);
+    for (r, at) in records.iter().zip(&checkpoints) {
+        prefix.extend(r.events.iter().cloned());
+        let full = Engine::replay(prefix.iter().cloned());
+        compare(
+            &format!("full replay, after entry {}", r.i),
+            &projection(&full)?,
+            at,
+        )?;
+    }
 
     Ok(format!(
         "event_replay_check: {total} events ({} kinds) applied; snapshot@{} + {tail_len}-event tail \
-         and full replay both equal the previous release's live state",
+         and full replay both equal the previous release's state after every entry",
         kinds.len(),
         input.base_at
     ))

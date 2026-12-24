@@ -271,11 +271,12 @@ mixed_split() {
 event_replay() {
   local out="$1" prev_bin="$2"
   local split; split=$(mixed_split "$out")
-  # prev.jsonl (the previous release's full run) and prev-snap.json (its
-  # snapshot at the mixed-binary split) are reused; only its final live
-  # snapshot is new.
-  "$prev_bin" "$out/compat.jsonl" --out "$out/prev-final.jsonl" --snapshot-out "$out/prev-final.json"
-  "$BIN/event_replay_check" --records "$out/prev.jsonl" --base "$out/prev-snap.json" \
+  # prev-snap.json (its snapshot at the mixed-binary split) is reused. The
+  # new run records a state checkpoint after EVERY entry, so the check
+  # compares each intermediate state, not only the final one (which a later
+  # deletion or lease expiry could make hide a wrong effect).
+  "$prev_bin" "$out/compat.jsonl" --out "$out/prev-final.jsonl" --state-every 1 --snapshot-out "$out/prev-final.json"
+  "$BIN/event_replay_check" --records "$out/prev-final.jsonl" --base "$out/prev-snap.json" \
     --base-at "$split" --live "$out/prev-final.json"
 }
 
