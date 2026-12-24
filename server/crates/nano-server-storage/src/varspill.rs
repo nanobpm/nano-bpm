@@ -195,7 +195,11 @@ enum ForgetMsg {
     Flush(Sender<()>),
     /// Run a `PASSIVE` WAL checkpoint (#3188): requested by spill writes once
     /// they have written `ckpt_write_bytes` since the last request.
-    Checkpoint,
+    /// `budget` is that `ckpt_write_bytes`: once the `-wal` file reaches
+    /// [`WAL_RESET_BUDGETS`] budgets the worker also resets it (#4047).
+    Checkpoint {
+        budget: u64,
+    },
 }
 
 impl Drop for ForgetWorker {
@@ -938,6 +942,9 @@ impl VarSpillStore {
             // so disable it here too.
             let checkpointer = Connection::open(p)?;
             checkpointer.execute_batch("PRAGMA wal_autocheckpoint=0;")?;
+            // Bounds how long a WAL reset (#4047) waits for readers while it
+            // holds `conn`; a reset that times out is retried later.
+            checkpointer.busy_timeout(WAL_RESET_BUSY_TIMEOUT)?;
             Some(Self::spawn_forget_worker(
                 Arc::clone(&conn),
                 checkpointer,
@@ -1175,7 +1182,7 @@ impl VarSpillStore {
                         ForgetMsg::Flush(ack) => {
                             let _ = ack.send(());
                         }
-                        ForgetMsg::Checkpoint => {
+                        ForgetMsg::Checkpoint { budget } => {
                             // PASSIVE never waits on the actor's writes or a
                             // capture's reads; frames it cannot copy yet are
                             // copied by the next one. A failure takes the same
@@ -1251,6 +1258,30 @@ impl VarSpillStore {
                             if let Err(err) = result {
                                 Self::fail_worker(&faults, &rx, &err, Vec::new());
                                 break 'drain;
+                            }
+                            // #4047: PASSIVE only lets SQLite restart the WAL
+                            // on a write that finds no reader holding a read
+                            // mark. Readers that are almost always mid-read
+                            // (captures, rehydrations in a drain) starve that
+                            // restart, and the WAL grew to 11.2 GiB with every
+                            // frame backfilled. Bound it on its measured size:
+                            // past the reset point, TRUNCATE with the in-process
+                            // writers excluded. Its busy handler waits briefly
+                            // for readers to finish; if they do not, the next
+                            // request tries again.
+                            if wal_reset_due(wal_file_bytes(&checkpointer), budget) {
+                                activity.fetch_add(1, Ordering::Relaxed);
+                                let guard = conn.lock().unwrap_or_else(|e| e.into_inner());
+                                let reset = checkpointer.query_row(
+                                    "PRAGMA wal_checkpoint(TRUNCATE)",
+                                    [],
+                                    |r| r.get::<_, i64>(0),
+                                );
+                                drop(guard);
+                                if let Err(err) = reset {
+                                    Self::fail_worker(&faults, &rx, &err, Vec::new());
+                                    break 'drain;
+                                }
                             }
                         }
                     }
@@ -1328,7 +1359,7 @@ impl VarSpillStore {
                 ForgetMsg::Flush(ack) => {
                     let _ = ack.send(());
                 }
-                ForgetMsg::Checkpoint => {}
+                ForgetMsg::Checkpoint { .. } => {}
             }
         }
         faults.retain(retained);
@@ -1605,7 +1636,10 @@ impl VarSpillStore {
         if prev.saturating_add(bytes) < self.ckpt_write_bytes {
             return;
         }
-        if tx.try_send(ForgetMsg::Checkpoint).is_ok() {
+        let msg = ForgetMsg::Checkpoint {
+            budget: self.ckpt_write_bytes,
+        };
+        if tx.try_send(msg).is_ok() {
             self.written_since_ckpt.store(0, Ordering::Relaxed);
         }
     }
@@ -2042,8 +2076,8 @@ impl VarSpillStore {
                         // path, but cover `Flush`/`Checkpoint` defensively (unreachable).
                         Err(TrySendError::Full(ForgetMsg::Flush(_)))
                         | Err(TrySendError::Disconnected(ForgetMsg::Flush(_)))
-                        | Err(TrySendError::Full(ForgetMsg::Checkpoint))
-                        | Err(TrySendError::Disconnected(ForgetMsg::Checkpoint)) => None,
+                        | Err(TrySendError::Full(ForgetMsg::Checkpoint { .. }))
+                        | Err(TrySendError::Disconnected(ForgetMsg::Checkpoint { .. })) => None,
                     }
                 }
                 // `admission` (the guard) drops here, before the fallback.
@@ -2129,6 +2163,29 @@ impl VarSpillStore {
     }
 }
 
+/// How many write-driven checkpoint budgets the `-wal` file may reach before
+/// the forget worker resets it with a `TRUNCATE` checkpoint (#4047).
+const WAL_RESET_BUDGETS: u64 = 4;
+
+/// How long a WAL reset waits for readers while it holds `conn` (#4047).
+const WAL_RESET_BUSY_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// Whether a `-wal` file of `wal_bytes` must be reset, given the
+/// write-driven checkpoint `budget` (#4047). Total: a disabled budget
+/// (`u64::MAX`) saturates, so it never resets.
+fn wal_reset_due(wal_bytes: u64, budget: u64) -> bool {
+    wal_bytes >= budget.saturating_mul(WAL_RESET_BUDGETS)
+}
+
+/// The size of `checkpointer`'s `-wal` file, or 0 when it has none.
+fn wal_file_bytes(checkpointer: &Connection) -> u64 {
+    checkpointer
+        .path()
+        .filter(|p| !p.is_empty())
+        .and_then(|p| std::fs::metadata(format!("{p}-wal")).ok())
+        .map_or(0, |m| m.len())
+}
+
 /// Unlocked `PASSIVE` passes the forget worker runs per checkpoint before the
 /// locked tail catch-up (#3188).
 const UNLOCKED_PASSIVE_PASSES: u32 = 4;
@@ -2188,6 +2245,14 @@ fn locked_catch_up_allowed(frames: i64, backfilled: i64) -> bool {
 mod tests {
     /// A bulk gap left by a reader that capped the unlocked passes is never
     /// copied under the actor mutex; a short writer tail is (#3188).
+    #[test]
+    fn wal_reset_due_at_the_reset_point_and_never_when_disabled() {
+        assert!(!super::wal_reset_due(0, 1024));
+        assert!(!super::wal_reset_due(4 * 1024 - 1, 1024));
+        assert!(super::wal_reset_due(4 * 1024, 1024));
+        assert!(!super::wal_reset_due(u64::MAX - 1, u64::MAX));
+    }
+
     #[test]
     fn short_tail_since_fails_closed_on_restart_bulk_or_unknown() {
         assert!(short_tail_since(Some((7, 10)), Some((7, 20)), 10));
@@ -3464,6 +3529,112 @@ mod tests {
     }
 
     #[test]
+    fn sustained_rewrites_without_barriers_keep_the_wal_bounded() {
+        // #4047: a 750k drain on 0.29.0 grew the varspill WAL to 14.6 GiB.
+        // The drain rewrites spilled rows continuously from the engine actor
+        // and never waits for the forget worker, so the write-driven PASSIVE
+        // checkpoints (#3188) always overlap new commits and the WAL never
+        // restarts. The tests above flush the worker every few writes, which
+        // hides this. Here the writer never waits: the WAL must stay bounded
+        // by the checkpoint budget, not by the total written.
+        let path = std::env::temp_dir().join(format!(
+            "varspill-walsustained-{}.sqlite",
+            std::process::id()
+        ));
+        let wal = path.with_extension("sqlite-wal");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&wal);
+        let mut store = VarSpillStore::open_with_params(Some(&path), 1, 100).unwrap();
+        store.ckpt_write_bytes = 256 * 1024;
+        let mut vars = BTreeMap::new();
+        vars.insert("payload".to_string(), Value::Str("x".repeat(10_000)));
+        // ~80 MB rewritten over a working set of 500 rows (~5 MB).
+        let writes: u64 = 8_000;
+        let mut peak = 0u64;
+        for i in 0..writes {
+            store.put(i % 500, &vars).unwrap();
+            if i % 50 == 0 {
+                peak = peak.max(std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0));
+            }
+        }
+        peak = peak.max(std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0));
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&wal);
+        assert!(peak > 0, "the WAL was never written: the test is vacuous");
+        // 64 budgets of headroom for worker lag; unbounded growth is ~80 MB.
+        assert!(
+            peak <= 16 * 1024 * 1024,
+            "WAL peaked at {peak} bytes after {writes} unflushed rewrites with a 256 KiB budget"
+        );
+    }
+
+    #[test]
+    fn a_near_constant_reader_cannot_keep_the_wal_from_resetting() {
+        // #4047 (0.29.0 diag run): all 274 PASSIVE checkpoints backfilled the
+        // whole WAL (busy=0, done==frames) while it grew to 11.2 GiB. SQLite
+        // only restarts a WAL opportunistically, on a write that finds no
+        // reader holding a read mark, so readers that are almost always
+        // mid-read starve the restart forever. The bound must not depend on
+        // that luck. Here a second connection is inside a read transaction
+        // ~95% of the time, as the capture and rehydrate readers are in a
+        // drain.
+        let path =
+            std::env::temp_dir().join(format!("varspill-walreader-{}.sqlite", std::process::id()));
+        let wal = path.with_extension("sqlite-wal");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&wal);
+        let mut store = VarSpillStore::open_with_params(Some(&path), 1, 100).unwrap();
+        store.ckpt_write_bytes = 256 * 1024;
+        let mut vars = BTreeMap::new();
+        vars.insert("payload".to_string(), Value::Str("x".repeat(10_000)));
+        for key in 0..500u64 {
+            store.put(key, &vars).unwrap();
+        }
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader = {
+            let stop = Arc::clone(&stop);
+            let path = path.clone();
+            std::thread::spawn(move || {
+                let conn = Connection::open(&path).unwrap();
+                let mut key = 0i64;
+                while !stop.load(Ordering::Relaxed) {
+                    conn.execute_batch("BEGIN").unwrap();
+                    let _: Option<String> = conn
+                        .query_row("SELECT vars FROM spill WHERE key = ?1", [key % 500], |r| {
+                            r.get(0)
+                        })
+                        .optional()
+                        .unwrap();
+                    std::thread::sleep(Duration::from_millis(2));
+                    conn.execute_batch("COMMIT").unwrap();
+                    std::thread::sleep(Duration::from_micros(100));
+                    key += 1;
+                }
+            })
+        };
+        let writes: u64 = 8_000;
+        let mut peak = 0u64;
+        for i in 0..writes {
+            store.put(i % 500, &vars).unwrap();
+            if i % 50 == 0 {
+                peak = peak.max(std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0));
+            }
+        }
+        peak = peak.max(std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0));
+        stop.store(true, Ordering::Relaxed);
+        reader.join().unwrap();
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&wal);
+        assert!(peak > 0, "the WAL was never written: the test is vacuous");
+        assert!(
+            peak <= 16 * 1024 * 1024,
+            "WAL peaked at {peak} bytes after {writes} rewrites beside a near-constant reader"
+        );
+    }
+
+    #[test]
     fn overlapping_writes_do_not_keep_the_wal_from_restarting() {
         // #3188 review: a write that starts before a PASSIVE checkpoint
         // finishes and commits after it leaves an uncheckpointed tail, and
@@ -3496,7 +3667,7 @@ mod tests {
                     .tx
                     .as_ref()
                     .unwrap()
-                    .send(ForgetMsg::Checkpoint)
+                    .send(ForgetMsg::Checkpoint { budget: u64::MAX })
                     .unwrap();
                 passed_rx.recv_timeout(Duration::from_secs(10)).unwrap();
                 conn.execute_batch("COMMIT").unwrap();
@@ -3549,7 +3720,7 @@ mod tests {
                         .tx
                         .as_ref()
                         .unwrap()
-                        .send(ForgetMsg::Checkpoint)
+                        .send(ForgetMsg::Checkpoint { budget: u64::MAX })
                         .unwrap();
                     first = false;
                 }
@@ -3603,7 +3774,7 @@ mod tests {
                     .tx
                     .as_ref()
                     .unwrap()
-                    .send(ForgetMsg::Checkpoint)
+                    .send(ForgetMsg::Checkpoint { budget: u64::MAX })
                     .unwrap();
                 passed_rx.recv_timeout(Duration::from_secs(10)).unwrap();
                 conn.execute_batch("COMMIT").unwrap();
