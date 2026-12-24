@@ -9,3 +9,33 @@ shows `cold-job archiver: moving a backlog` when it starts and
 `backlog move finished` with the row count when it ends. To run the move at a
 quiet time instead, start with `NANOBPMN_COLD_JOB_INTERVAL_SECS=0` and remove
 it later. No other action is needed.
+
+The 100,000 jobs per minute figure is a conservative estimate. The archiver
+has no fixed rate: it pauses for as long as each batch took, so the speed
+depends on the disk and the load on the host. In the measurement below, the
+paced move ran at about 320,000 to 355,000 jobs per minute.
+
+## Measured results (#4340)
+
+One store with 1,000,000 jobs, measured twice with the
+`cold_job_backlog_latency_report` harness (release build). One reader
+searched jobs by instance in a loop while the archiver moved the whole
+backlog.
+
+| Run | Pacing | Time to move | Slowest search |
+|---|---|---|---|
+| 1 | none (before #4327) | 54.4 s | 20.7 s |
+| 1 | paced (`ColdJobPacing::DEFAULT`) | 187.2 s | 787 ms |
+| 2 | none (before #4327) | 120.8 s | 2.3 s |
+| 2 | paced (`ColdJobPacing::DEFAULT`) | 169.0 s | 330 ms |
+
+With pacing, the slowest search stayed under 1 s in both runs. The move took
+1.4 to 3.4 times longer.
+
+Limits of this measurement:
+
+- It ran on a shared, busy host, with another build running for part of the
+  time. The absolute numbers are rough, and the two unpaced runs differ a lot.
+- The unpaced runs have few samples, because a stalled reader cannot issue
+  more searches. Compare the slowest searches, not the percentiles.
+- The data is synthetic, in one store. It is not a production measurement.
