@@ -41,9 +41,12 @@ pub struct Sort {
 /// A keyset position: the sort values and key of a row on a page boundary.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cursor {
-    /// One value per sort criterion, in [`QuerySpec::sort`] order. With no
-    /// sort it holds the key itself (as the selected sort value) and is not
-    /// compared.
+    /// One value per ordering criterion, in [`order_criteria`] order: the
+    /// requested [`QuerySpec::sort`] followed by every identity field of the
+    /// resource not already sorted on. E.g. with identity `(a, b)` and sort
+    /// `[n]` it holds `(n, a, b)`; with no sort it holds `(a, b)`. Only for a
+    /// resource without an identity and with no sort does it hold the key
+    /// itself (as the selected sort value), which is not compared.
     pub sort_values: Vec<Value>,
     pub key: i64,
 }
