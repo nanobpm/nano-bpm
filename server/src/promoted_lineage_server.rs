@@ -762,13 +762,33 @@ impl ServerImpl {
             incumbent_node.unwrap_or(u64::MAX),
             offered.saturating_sub(1),
         );
-        adopted_lineage::reserve_adoption_for_handoff(&root, me, p, from)
+        // #4303 review: a leader-durable hand-off target records its
+        // confirmation intent durably even without an adoption entry, so a
+        // restart never hosts it as a volatile receiver the incumbent could
+        // still move the vote to.
+        let intent = (self.replication_mode == crate::ReplicationMode::LeaderDurable).then(|| {
+            adopted_lineage::HandoffIntent {
+                discard_old: !self.raft.get(p).is_some_and(|c| c.has_durable_log()),
+            }
+        });
+        adopted_lineage::reserve_adoption_for_handoff(&root, me, p, from, intent)
             .map(|reserved| {
+                if !reserved {
+                    return;
+                }
+                // The reserved entry is pinned in memory too, so the sender
+                // guard and the durable retirement
+                // ([`Self::release_adoption_pin_locked`]) see it this lifetime.
+                self.receiver_adopted
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .entry(p)
+                    .or_insert((from.1, from.0));
                 // #4280 review: hold proposals BEFORE the vote moves, so an
                 // automatic election cannot accept a write while the record
                 // still names this node a receiver; released only after the
                 // durable retirement ([`Self::release_adoption_pin_locked`]).
-                if reserved && let Some(part) = self.raft.get(p) {
+                if let Some(part) = self.raft.get(p) {
                     part.hold_proposals();
                 }
             })
@@ -979,7 +999,9 @@ impl ServerImpl {
         // and the partition stays down rather than retire on an uncommitted
         // joint configuration or rebuild a possible voter as a receiver.
         let Some(voter) = voting_role_evidence(part, me).await else {
-            if record == RecordState::HandoffReserved {
+            // #4303 review: a confirmed hand-off target may have acknowledged
+            // the final membership; unknown evidence keeps it fenced too.
+            if record == RecordState::HandoffReserved || self.handoff_confirmed(p) {
                 tracing::error!(
                     "partition {p}: the committed membership of the shut-down core is unknown; \
                      keeping the hand-off fence and refusing to recover (#4280)"
@@ -1251,14 +1273,6 @@ pub(crate) fn promotion_supersedes_pin(
     (pin_epoch, pin_leader) == (epoch, me) || crate::fence::wins(pin_epoch, pin_leader, epoch, me)
 }
 
-/// Whether `me` holds a voting role in `part`'s committed membership; a
-/// shut-down core answers from its last published membership only when
-/// that membership is provably committed, else `false`
-/// ([`voting_role_evidence`]).
-pub(crate) async fn holds_voting_role(part: &crate::raft::RaftPartition, me: u64) -> bool {
-    voting_role_evidence(part, me).await.unwrap_or(false)
-}
-
 /// This node's voting role in `part`'s COMMITTED membership (#4280 review).
 /// A live core answers from its committed membership state. A shut-down
 /// core only publishes its EFFECTIVE membership, which may be an appended
@@ -1359,10 +1373,28 @@ impl ServerImpl {
             topology.is_local_observer(),
         );
         let (voter, volatile) = match self.raft.get(p) {
-            Some(old) => (
-                crate::promoted_lineage_server::holds_voting_role(&old, me).await,
-                !old.has_durable_log(),
-            ),
+            Some(old) => {
+                // #4303 review: unknown voting-role evidence is never read as
+                // "not a voter" on a hand-off target (reserved or confirmed):
+                // it may hold the acknowledged final membership, so its
+                // member directory must not be treated as disposable.
+                let voter = match voting_role_evidence(&old, me).await {
+                    Some(voter) => voter,
+                    None if self.handoff_target_rebuild_dir(p).is_some()
+                        || self.handoff_confirmed(p) =>
+                    {
+                        tracing::error!(
+                            partition = p,
+                            "the committed membership of the shut-down core of a hand-off \
+                             target is unknown; keeping it down rather than discarding a \
+                             possible voter's log (#4303)"
+                        );
+                        return None;
+                    }
+                    None => false,
+                };
+                (voter, !old.has_durable_log())
+            }
             None => (false, false),
         };
         if crate::adopted_lineage_guard::volatile_voter_refuses_recovery(

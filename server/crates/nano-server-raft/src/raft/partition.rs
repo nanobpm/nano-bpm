@@ -704,13 +704,21 @@ impl RaftPartition {
             partition_id,
             engine,
             transport,
-            log_dir,
+            log_dir.clone(),
             evict_eligible,
         )
         .await?;
         if let Err(e) = part.ensure_fresh_receiver_state().await {
             part.raft.shutdown().await.ok();
             return Err(e);
+        }
+        // The member directory was (re)created by the log and snapshot setup,
+        // which sync only the files inside it. Make the directory entry itself
+        // durable (the directory and its parent) before the receiver can be
+        // confirmed as a durable hand-off target; fail closed otherwise.
+        if let Err(e) = sync_member_dir_barrier(&log_dir) {
+            part.raft.shutdown().await.ok();
+            return Err(e.into());
         }
         Ok(part)
     }

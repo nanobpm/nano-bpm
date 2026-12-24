@@ -3635,7 +3635,9 @@ async fn a_transfer_then_core_shutdown_never_drops_the_voter() {
         "the voter's core is not replaced"
     );
     assert!(
-        crate::promoted_lineage_server::holds_voting_role(&kept, me).await,
+        crate::promoted_lineage_server::voting_role_evidence(&kept, me)
+            .await
+            .unwrap_or(false),
         "the voter set still names this node"
     );
     shutdown_cluster(&nodes, handles).await;
@@ -3710,7 +3712,9 @@ async fn a_handoff_target_is_durable_before_it_can_hold_the_vote() {
     assert!(!Arc::ptr_eq(&resumed, &receiver), "a rebuilt core");
     assert!(resumed.has_durable_log(), "on the same durable log");
     assert!(
-        crate::promoted_lineage_server::holds_voting_role(&resumed, me).await,
+        crate::promoted_lineage_server::voting_role_evidence(&resumed, me)
+            .await
+            .unwrap_or(false),
         "the voter set still names this node"
     );
     assert!(
@@ -3803,7 +3807,9 @@ async fn a_handoff_target_survives_a_process_restart() {
     .expect("the restarted process reopens the durable log");
     assert!(resumed.has_durable_log(), "resumed from the durable log");
     assert!(
-        crate::promoted_lineage_server::holds_voting_role(&resumed, me).await,
+        crate::promoted_lineage_server::voting_role_evidence(&resumed, me)
+            .await
+            .unwrap_or(false),
         "the voting lineage survives the restart"
     );
     assert!(
@@ -3868,11 +3874,34 @@ async fn a_confirmed_handoff_without_a_record_stays_a_durable_target() {
     assert_eq!(node.handoff_target_rebuild_dir(p), None, "not a target yet");
     node.reserve_handoff_epoch(p, 7, Some(u64::from(OBSERVER)))
         .expect("reserved");
-    assert!(!crate::adopted_lineage::is_recorded(root.path(), p));
+    // A second review (#4303): the intent is now recorded durably as a
+    // reserved entry naming the incumbent, so it survives a restart.
+    let entry = crate::adopted_lineage::read_record(root.path())
+        .expect("read")
+        .and_then(|r| r.of(p))
+        .expect("the confirmation intent is recorded");
+    assert_eq!((entry.epoch, entry.leader), (6, u64::from(OBSERVER)));
+    assert!(entry.handoff_reserved);
     assert_eq!(
         node.handoff_target_rebuild_dir(p),
         Some(crate::promoted_lineage::member_dir(root.path(), p)),
         "the confirmation alone makes it a durable target"
+    );
+    // A restart loses every in-memory marker; the durable record alone
+    // still makes it a durable target.
+    node.handoff_reservation
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    node.receiver_adopted
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    assert!(!node.handoff_confirmed(p));
+    assert_eq!(
+        node.handoff_target_rebuild_dir(p),
+        Some(crate::promoted_lineage::member_dir(root.path(), p)),
+        "the recorded intent survives the restart"
     );
     shutdown_cluster(&nodes, handles).await;
 }

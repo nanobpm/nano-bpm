@@ -5977,6 +5977,18 @@ fn handoff_target_probe_fails_closed_on_unclassifiable_state() {
     assert!(probe_handoff_target_dir(&dir).is_err());
     std::fs::write(dir.join("state.json"), b"{not json").expect("state");
     assert!(probe_handoff_target_dir(&dir).is_err());
+    // A purge marker is recorded history too, even with no commit.
+    std::fs::write(
+        dir.join("state.json"),
+        br#"{"last_purged":{"leader_id":{"term":1,"node_id":1},"index":2},"committed":null}"#,
+    )
+    .expect("state");
+    assert!(probe_handoff_target_dir(&dir).is_err());
+    // Valid JSON that is not an object is unclassifiable.
+    for non_object in [&b"[]"[..], b"null", b"1", b"\"x\""] {
+        std::fs::write(dir.join("state.json"), non_object).expect("state");
+        assert!(probe_handoff_target_dir(&dir).is_err());
+    }
     std::fs::remove_file(dir.join("state.json")).expect("rm");
     // Replicated entries without a published snapshot are ambiguous.
     std::fs::write(dir.join("seg-00000000000000000001.ndjson"), b"{}\n").expect("seg");
@@ -13412,6 +13424,18 @@ fn ensure_path_names_handle_accepts_the_same_file_and_refuses_a_replacement() {
 /// The pointer's directory barrier propagates its failure instead of
 /// reporting a non-durable publication as durable.
 #[cfg(unix)]
+/// #4303 review: the member-directory barrier syncs the directory and its
+/// parent, and fails closed when the directory is missing.
+#[test]
+fn member_dir_barrier_syncs_dir_and_parent_and_fails_closed() {
+    let dir = unique_log_dir("4303-dir-barrier");
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    assert!(sync_member_dir_barrier(&dir).is_ok());
+    let _ = std::fs::remove_dir_all(&dir);
+    #[cfg(unix)]
+    assert!(sync_member_dir_barrier(&dir).is_err());
+}
+
 #[test]
 fn sync_dir_propagates_failure() {
     let dir = DirGuard(unique_log_dir("syncbarrier"));

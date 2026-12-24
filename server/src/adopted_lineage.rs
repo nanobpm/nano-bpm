@@ -276,16 +276,36 @@ pub(crate) fn supersede_adoption(
 /// discarded durably FIRST (a crash there leaves an unreserved entry, whose
 /// boot finishes the discard), THEN the entry is marked reserved atomically.
 /// Returns whether an entry is reserved (no entry: nothing to fence).
+///
+/// `intent`: a leader-durable hand-off target with NO adoption entry
+/// (#4303 review). The confirmation that moves the vote must survive a
+/// restart, so a reserved entry naming the incumbent is created durably;
+/// boot then hosts the partition through the reserved-hand-off path (a
+/// durable receiver, the member directory classified fail-closed) instead
+/// of a volatile one. When `intent.discard_old` the member directory holds
+/// no live durable core and is discarded FIRST, exactly as for an adopted
+/// entry, so a reserved directory only ever holds the transferred lineage.
+/// An unknown incumbent (`u64::MAX`) is refused: the entry could not name
+/// the lineage boot must follow.
 pub(crate) fn reserve_adoption_for_handoff(
     root: &Path,
     me: u64,
     p: u64,
     handoff_from: (u64, u64),
+    intent: Option<HandoffIntent>,
 ) -> std::io::Result<bool> {
     let _guard = RECORD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (leader, epoch) = handoff_from;
     let Some(mut record) = read_record(root).map_err(std::io::Error::other)? else {
-        retire_barrier(root)?;
-        return Ok(false);
+        let Some(intent) = intent else {
+            retire_barrier(root)?;
+            return Ok(false);
+        };
+        let record = AdoptionRecord {
+            node: me,
+            partitions: Vec::new(),
+        };
+        return record_handoff_intent(root, record, p, leader, epoch, intent);
     };
     if record.node != me {
         return Err(std::io::Error::other(format!(
@@ -294,7 +314,13 @@ pub(crate) fn reserve_adoption_for_handoff(
             record.node
         )));
     }
-    let (leader, epoch) = handoff_from;
+    if !record.partitions.iter().any(|e| e.partition == p) {
+        let Some(intent) = intent else {
+            retire_barrier(root)?;
+            return Ok(false);
+        };
+        return record_handoff_intent(root, record, p, leader, epoch, intent);
+    }
     let Some(entry) = record.partitions.iter_mut().find(|e| e.partition == p) else {
         retire_barrier(root)?;
         return Ok(false);
@@ -315,6 +341,50 @@ pub(crate) fn reserve_adoption_for_handoff(
         entry.handoff_reserved = true;
     }
     let bytes = serde_json::to_vec_pretty(&record).map_err(std::io::Error::other)?;
+    write_atomic(&record_path(root), &bytes)?;
+    Ok(true)
+}
+
+/// How a leader-durable hand-off target with no adoption entry records its
+/// confirmation intent ([`reserve_adoption_for_handoff`], #4303 review).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HandoffIntent {
+    /// The member directory holds no live durable core, so its old voting
+    /// log is discarded before the reserved entry is written.
+    pub(crate) discard_old: bool,
+}
+
+/// Appends a reserved entry for `p` (incumbent `leader` at `epoch`) to
+/// `record` and writes it atomically, after discarding the old voting log
+/// when `intent.discard_old`. Caller holds [`RECORD_LOCK`].
+fn record_handoff_intent(
+    root: &Path,
+    mut record: AdoptionRecord,
+    p: u64,
+    leader: u64,
+    epoch: u64,
+    intent: HandoffIntent,
+) -> std::io::Result<bool> {
+    if leader == u64::MAX {
+        return Err(std::io::Error::other(format!(
+            "partition {p}: the hand-off incumbent is unknown, so its confirmation cannot be \
+             recorded durably"
+        )));
+    }
+    if intent.discard_old {
+        discard_voting_log(root, p)?;
+    }
+    record.partitions.push(AdoptedPartition {
+        partition: p,
+        epoch,
+        leader,
+        handoff_reserved: true,
+    });
+    let bytes = serde_json::to_vec_pretty(&record).map_err(std::io::Error::other)?;
+    if !raft_dir(root).is_dir() {
+        std::fs::create_dir_all(raft_dir(root))?;
+        sync_dir(root)?;
+    }
     write_atomic(&record_path(root), &bytes)?;
     Ok(true)
 }
@@ -735,6 +805,47 @@ mod tests {
         assert_eq!(barriers(), before + 1);
     }
 
+    /// #4303 review: a leader-durable hand-off target with no adoption entry
+    /// records its confirmation intent durably (a reserved entry naming the
+    /// incumbent), with or without an existing record; without intent nothing
+    /// is written; an unknown incumbent is refused.
+    #[test]
+    fn a_handoff_without_an_adoption_records_its_intent_durably() {
+        let discard = Some(HandoffIntent { discard_old: true });
+        // No record at all.
+        let root = tempfile::tempdir().expect("tempdir");
+        assert!(!reserve_adoption_for_handoff(root.path(), 0, 1, (2, 10), None).expect("noop"));
+        assert_eq!(read_record(root.path()).expect("read"), None);
+        assert!(reserve_adoption_for_handoff(root.path(), 0, 1, (u64::MAX, 10), discard).is_err());
+        assert_eq!(read_record(root.path()).expect("read"), None);
+        let dir = member_dir(root.path(), 1);
+        std::fs::create_dir_all(&dir).expect("old log");
+        std::fs::write(dir.join("old"), b"x").expect("old log");
+        assert!(reserve_adoption_for_handoff(root.path(), 0, 1, (2, 10), discard).expect("intent"));
+        assert!(!dir.exists(), "the old voting log is discarded first");
+        let e = read_record(root.path())
+            .expect("read")
+            .expect("record")
+            .of(1)
+            .expect("entry");
+        assert_eq!((e.epoch, e.leader, e.handoff_reserved), (10, 2, true));
+        // A record for another partition gains the entry; a live durable
+        // core's directory is kept.
+        let root = tempfile::tempdir().expect("tempdir");
+        record_adoption(root.path(), 0, 0, 9, 3).expect("record p0");
+        let dir = member_dir(root.path(), 1);
+        std::fs::create_dir_all(&dir).expect("live log");
+        let keep = Some(HandoffIntent { discard_old: false });
+        assert!(reserve_adoption_for_handoff(root.path(), 0, 1, (2, 10), keep).expect("intent"));
+        assert!(
+            dir.exists(),
+            "a live durable core's directory is never discarded"
+        );
+        let r = read_record(root.path()).expect("read").expect("record");
+        assert!(r.of(0).is_some_and(|e| !e.handoff_reserved));
+        assert!(r.of(1).is_some_and(|e| e.handoff_reserved));
+    }
+
     /// #4280 review: a hand-off reservation keeps a durable fence (the
     /// entry, marked reserved) so a crash before the vote transfer restarts
     /// a pinned receiver; boot never discards the member directory of a
@@ -748,9 +859,9 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("old log");
         std::fs::write(dir.join("old"), b"x").expect("old log");
         // A stale incumbent is refused and nothing changes.
-        assert!(reserve_adoption_for_handoff(root.path(), 0, 1, (3, 10)).is_err());
+        assert!(reserve_adoption_for_handoff(root.path(), 0, 1, (3, 10), None).is_err());
         assert!(dir.exists());
-        assert!(reserve_adoption_for_handoff(root.path(), 0, 1, (2, 10)).expect("reserve"));
+        assert!(reserve_adoption_for_handoff(root.path(), 0, 1, (2, 10), None).expect("reserve"));
         assert!(!dir.exists(), "the old voting log is discarded first");
         let e = read_record(root.path())
             .expect("read")
@@ -780,7 +891,7 @@ mod tests {
     fn a_same_lineage_retry_keeps_the_handoff_reservation() {
         let root = tempfile::tempdir().expect("tempdir");
         record_adoption(root.path(), 0, 1, 10, 2).expect("record");
-        assert!(reserve_adoption_for_handoff(root.path(), 0, 1, (2, 10)).expect("reserve"));
+        assert!(reserve_adoption_for_handoff(root.path(), 0, 1, (2, 10), None).expect("reserve"));
         let dir = member_dir(root.path(), 1);
         std::fs::create_dir_all(&dir).expect("new log");
         std::fs::write(dir.join("new"), b"y").expect("new log");

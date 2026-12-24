@@ -359,6 +359,20 @@ pub(super) fn sync_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::File::open(dir)?.sync_all()
 }
 
+/// Makes a (re)created member directory durable: fsyncs `dir` itself and
+/// then its parent, so the directory entry survives power loss (#4303).
+/// Fails closed when either barrier fails or `dir` has no parent.
+pub(super) fn sync_member_dir_barrier(dir: &Path) -> std::io::Result<()> {
+    sync_dir(dir)?;
+    let parent = dir.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} has no parent directory to sync", dir.display()),
+        )
+    })?;
+    sync_dir(parent)
+}
+
 /// Known limitation: on non-Unix targets this is NOT a durability barrier.
 /// It returns `Ok(())` without syncing, so callers must not read success as a
 /// guarantee that a snapshot rename or unlink survives power loss there.
@@ -684,14 +698,27 @@ pub fn probe_handoff_target_dir(log_dir: &Path) -> std::io::Result<HandoffTarget
             if !bytes.is_empty() {
                 let state: serde_json::Value = serde_json::from_slice(&bytes)
                     .map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
-                if state.get("committed").is_some_and(|c| !c.is_null()) {
+                let Some(state) = state.as_object() else {
                     return Err(Error::new(
                         ErrorKind::InvalidData,
                         format!(
-                            "{} records a commit but no published snapshot",
+                            "{} holds a state.json that is not an object",
                             log_dir.display()
                         ),
                     ));
+                };
+                // Any non-null history marker (a commit or a purge point)
+                // means the directory held a lineage: never unseeded.
+                for marker in ["committed", "last_purged"] {
+                    if state.get(marker).is_some_and(|c| !c.is_null()) {
+                        return Err(Error::new(
+                            ErrorKind::InvalidData,
+                            format!(
+                                "{} records `{marker}` but no published snapshot",
+                                log_dir.display()
+                            ),
+                        ));
+                    }
                 }
             }
         }

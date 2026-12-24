@@ -26464,6 +26464,13 @@ impl ServerImpl {
                 .raft
                 .get(p)
                 .and_then(|part| part.raft.metrics().borrow().current_leader);
+            // #4303 review: a resumed hand-off target that is already the
+            // committed sole voter (and possibly already leader) retires its
+            // reservation here, independently of inbound traffic, so it never
+            // leads with proposals held. A no-op without an adoption pin.
+            if let Some(part) = self.raft.get(p) {
+                self.release_adoption_pin_once_voter(p, &part).await;
+            }
             // Any named leader (live or since-dead) proves the group was formed
             // once -> this partition is established and thus a failover candidate.
             if leader.is_some() {
