@@ -1,0 +1,253 @@
+//! `POST /debug/base-copy?dest=<dir>` (#4329, ADR 0074 step I2): writes a
+//! consistent offline base copy of this single node into the local directory
+//! `dest`, without stopping the node. Opt-in (`NANOBPMN_DEBUG_BASE_COPY=1`):
+//! it is an operator/test hook until the standby protocol of ADR 0074 drives
+//! it. The copy holds the journal's checkpoint permit, so no checkpoint and
+//! no compaction runs while it reads; see
+//! [`nano_server_storage::basecopy`].
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use nano_server_storage::basecopy::{self, BaseCopySources, CopyStage};
+use nano_server_storage::seglog::SegShared;
+
+pub(crate) const ENABLE_ENV: &str = "NANOBPMN_DEBUG_BASE_COPY";
+/// Test hook: the read model as it stood at the barrier is written here.
+const REFERENCE_ENV: &str = "NANOBPMN_DEBUG_BASE_COPY_REFERENCE";
+/// Test hook: once the copy has started writing, this file is created and
+/// the copy waits (at most [`HOLD_MAX`]) until it is removed.
+const HOLD_ENV: &str = "NANOBPMN_DEBUG_BASE_COPY_HOLD";
+const HOLD_MAX: Duration = Duration::from_secs(60);
+/// The WAL budget of a pinned store, in bytes (default 1 GiB).
+const WAL_BUDGET_ENV: &str = "NANOBPMN_BASE_COPY_WAL_BUDGET_BYTES";
+
+/// How long the copy waits for the read model to project the newest
+/// snapshot's coverage before it gives up.
+const EXPORT_WAIT: Duration = Duration::from_secs(60);
+
+pub(crate) struct Source {
+    pub(crate) shared: Arc<SegShared>,
+    pub(crate) store: Arc<crate::ReadModel>,
+}
+
+static SOURCE: OnceLock<Source> = OnceLock::new();
+
+/// The history-archive directory resolved at startup, which the running
+/// node's pruner and cold reads use.
+static ARCHIVE: OnceLock<basecopy::ArchiveBinding> = OnceLock::new();
+
+/// The SQLite stores the node opened beside the read model (variable
+/// spill, variable store), at the paths it opened them: name in the copy,
+/// path on the source.
+static STORES: Mutex<Vec<(String, PathBuf)>> = Mutex::new(Vec::new());
+
+/// Pins the startup-resolved archive directory the copy captures, with
+/// the id the read model knows it by (recorded in the manifest).
+pub(crate) fn pin_archive(archive: basecopy::ArchiveBinding) {
+    let _ = ARCHIVE.set(archive);
+}
+
+/// Records a SQLite store the node opened, for the copy.
+pub(crate) fn pin_store(name: &str, path: &Path) {
+    let mut stores = STORES.lock().unwrap_or_else(|e| e.into_inner());
+    if !stores.iter().any(|(n, _)| n == name) {
+        stores.push((name.to_string(), path.to_path_buf()));
+    }
+}
+
+pub(crate) fn enabled() -> bool {
+    matches!(
+        std::env::var(ENABLE_ENV).ok().as_deref().map(str::trim),
+        Some("1") | Some("true")
+    )
+}
+
+/// Registers the single-partition segmented journal the copy reads.
+pub(crate) fn register(shared: Arc<SegShared>, store: Arc<crate::ReadModel>) {
+    if enabled() {
+        let _ = SOURCE.set(Source { shared, store });
+    }
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct Query {
+    dest: String,
+}
+
+/// The copy's sources: the paths the running node uses (#4329 review).
+/// A `local` document store is refused until the copy captures it: a copy
+/// without it would lose every attachment.
+fn sources(shard: &nanobpmn_read_model::ReadStore) -> Result<BaseCopySources, String> {
+    if std::env::var("NANOBPM_DOCUMENT_STORE").is_ok_and(|v| v.trim().eq_ignore_ascii_case("local"))
+    {
+        return Err(
+            "base copy refused: NANOBPM_DOCUMENT_STORE=local is not captured by the copy yet\n"
+                .into(),
+        );
+    }
+    let Some(read_model) = shard.path() else {
+        return Err("base copy refused: the read model is in memory\n".into());
+    };
+    let mut sources = BaseCopySources {
+        read_model: read_model.to_path_buf(),
+        ..BaseCopySources::default()
+    };
+    if let Some(archive) = shard.terminal_archive() {
+        sources.sqlite.push((
+            "read-model.terminal-archive.sqlite".into(),
+            archive.to_path_buf(),
+        ));
+    }
+    for (name, path) in STORES.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        if path.exists() {
+            sources.sqlite.push((name.clone(), path.clone()));
+        }
+    }
+    if let Some(archive) = ARCHIVE.get() {
+        sources
+            .external
+            .push((basecopy::HISTORY_ARCHIVE_LABEL.into(), archive.dir.clone()));
+        sources.history_archive_id = Some(archive.id);
+    }
+    sources.wal_budget_bytes = std::env::var(WAL_BUDGET_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0);
+    Ok(sources)
+}
+
+/// The test hooks (see [`REFERENCE_ENV`], [`HOLD_ENV`]).
+fn stage(read_model: &Path, stage: CopyStage) {
+    match stage {
+        CopyStage::Pinned => {
+            if let Some(path) = std::env::var_os(REFERENCE_ENV)
+                && let Err(e) = basecopy::reference_copy(read_model, Path::new(&path))
+            {
+                tracing::warn!("base copy reference: {e}");
+            }
+        }
+        CopyStage::Copying => {
+            if let Some(path) = std::env::var_os(HOLD_ENV) {
+                let path = PathBuf::from(path);
+                let _ = std::fs::write(&path, b"");
+                let held = Instant::now();
+                while path.exists() && held.elapsed() < HOLD_MAX {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
+    }
+}
+
+pub(crate) async fn route(
+    axum::extract::Query(q): axum::extract::Query<Query>,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    let Some(source) = SOURCE.get() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "base copy unavailable (needs the segmented single-partition journal and \
+             NANOBPMN_DEBUG_BASE_COPY=1)\n",
+        )
+            .into_response();
+    };
+    let Some(shard) = source.store.shard_for_partition(0) else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "base copy unavailable: no read-model shard for partition 0\n",
+        )
+            .into_response();
+    };
+    let sources = match sources(&shard) {
+        Ok(sources) => sources,
+        Err(msg) => return (StatusCode::CONFLICT, msg).into_response(),
+    };
+    let started = Instant::now();
+    // No checkpoint, seal or compaction while the copy pins the journal.
+    let permit = source.shared.checkpoint_permit().await;
+    // The copy's read model must cover the newest snapshot (R >= C).
+    let covered = match basecopy::latest_snapshot_covered(&source.shared.dir) {
+        Ok(c) => c,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}\n")).into_response(),
+    };
+    while (shard.exported_position() as u64) < covered {
+        if started.elapsed() > EXPORT_WAIT {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "the read model has not projected the newest snapshot yet\n",
+            )
+                .into_response();
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let shared = Arc::clone(&source.shared);
+    let dest = PathBuf::from(q.dest);
+    let result = tokio::task::spawn_blocking(move || {
+        let read_model = sources.read_model.clone();
+        basecopy::create_base_copy(&shared, permit, &shard, &dest, &sources, &|s| {
+            stage(&read_model, s)
+        })
+    })
+    .await;
+    match result {
+        Ok(Ok(m)) => {
+            let bytes: u64 = m.files.iter().map(|f| f.bytes).sum();
+            tracing::info!(
+                base_position = m.base_position,
+                snapshot_covered = m.snapshot_covered,
+                files = m.files.len(),
+                bytes,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "base copy written"
+            );
+            format!(
+                "base_position={} snapshot_covered={} files={} bytes={} elapsed_ms={}\n",
+                m.base_position,
+                m.snapshot_covered,
+                m.files.len(),
+                bytes,
+                started.elapsed().as_millis()
+            )
+            .into_response()
+        }
+        Ok(Err(e)) => (StatusCode::CONFLICT, format!("{e}\n")).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("base copy task failed: {e}\n"),
+        )
+            .into_response(),
+    }
+}
+
+/// The configured history archive a base copy is adopted under (#4329): only
+/// a directory archive is copied, so only it has a path-derived id to
+/// translate to.
+pub(crate) fn archive_binding(
+    target: Option<&crate::ArchiveTarget>,
+) -> Option<basecopy::ArchiveBinding> {
+    match target {
+        Some(crate::ArchiveTarget::Dir(dir)) => Some(basecopy::ArchiveBinding {
+            dir: dir.clone(),
+            id: crate::history_archive_identity(target),
+        }),
+        _ => None,
+    }
+}
+
+/// The directories a base copy may have been restored into: the journal's and
+/// the read model's, once each (#4329).
+pub(crate) fn copy_dirs(journal: Option<&Path>, db: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for path in [journal, db].into_iter().flatten() {
+        let dir = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+            _ => PathBuf::from("."),
+        };
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs
+}
