@@ -2084,16 +2084,18 @@ impl ReadModel {
     }
 
     /// The message start subscriptions carrying an MCP tool name (#1499) on
-    /// every shard, at most `budget` per shard (#4311).
+    /// every shard — only those named `tool_name` when given — at most
+    /// `budget` per shard (#4311).
     pub fn tool_start_subscriptions(
         &self,
+        tool_name: Option<&str>,
         budget: usize,
     ) -> Result<Vec<MessageStartSubscriptionRow>, nanobpmn_read_model::query::ReadModelError> {
         let mut out = Vec::new();
         for shard in &self.shards {
             out.extend(shard.with_read_conn(|c| {
                 nanobpmn_read_model::query::resources::message_subscriptions::tool_start_subscriptions(
-                    c, budget,
+                    c, tool_name, budget,
                 )
             })?);
         }

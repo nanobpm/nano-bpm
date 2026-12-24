@@ -44226,10 +44226,15 @@ async fn main() {
                     axum::routing::get(move || {
                         let srv = srv.clone();
                         async move {
-                            axum::Json(mcp::processes_tools::console_catalog(
-                                &srv,
-                                mcp::mcp_enabled(),
-                            ))
+                            match mcp::processes_tools::console_catalog(&srv, mcp::mcp_enabled()) {
+                                Ok(catalog) => {
+                                    axum::response::IntoResponse::into_response(axum::Json(catalog))
+                                }
+                                Err(msg) => axum::response::IntoResponse::into_response((
+                                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                                    axum::Json(serde_json::json!({ "error": msg })),
+                                )),
+                            }
                         }
                     }),
                 );

@@ -103,14 +103,10 @@ impl ServerImpl {
             Ok(None) => {
                 let filter = body.as_ref().and_then(|q| q.filter.as_ref());
                 let rows = match super::decisions::bounded_rows(
-                    self.store.audit_logs_matching(
-                        &filter.map(audit_logs_layer::pushdown).unwrap_or_default(),
+                    audit_logs_layer::fallback_rows(
+                        &self.store,
+                        filter,
                         super::jobs::FALLBACK_MAX_ROWS,
-                        &|r| {
-                            filter.is_none_or(|f| {
-                                nanobpmn_search::audit_log::match_audit_log_filter(r, f)
-                            })
-                        },
                     ),
                     "audit log entries",
                 ) {
@@ -1887,6 +1883,54 @@ pub(crate) mod audit_logs_layer {
         .collect()
     }
 
+    /// The global `auditLogKey` `f` pins (a bare value, or `$eq` alone): the
+    /// fallback then reads that one entry by key rather than scanning (#4311).
+    /// The matcher stays authoritative over the fetched row, so a
+    /// non-canonical spelling still selects exactly what the filter admits.
+    fn exact_key(f: &models::AuditLogFilter) -> Option<u64> {
+        match f.audit_log_key.as_ref()? {
+            models::AuditLogKeyFilterProperty::AuditLogKey(k) => k.0.parse().ok(),
+            models::AuditLogKeyFilterProperty::AdvancedAuditLogKeyFilter(a) => {
+                let models::AdvancedAuditLogKeyFilter {
+                    dollar_eq,
+                    dollar_neq,
+                    dollar_exists,
+                    dollar_in,
+                    dollar_not_in,
+                } = a;
+                if dollar_neq.is_some()
+                    || dollar_exists.is_some()
+                    || dollar_in.is_some()
+                    || dollar_not_in.is_some()
+                {
+                    return None;
+                }
+                dollar_eq.as_ref()?.0.parse().ok()
+            }
+        }
+    }
+
+    /// The bounded in-memory fallback's rows: those `filter` admits, at most
+    /// `cap`, plus whether more match. A filter pinning an exact
+    /// `auditLogKey` reads that entry by key, so it finds its row however
+    /// large the table is; any other filter scans with its pushed parts.
+    pub(crate) fn fallback_rows(
+        store: &nano_server_storage::readstore::ReadModel,
+        filter: Option<&models::AuditLogFilter>,
+        cap: usize,
+    ) -> Result<(Vec<AuditLogRow>, bool), nanobpmn_read_model::query::ReadModelError> {
+        let keep = |r: &AuditLogRow| filter.is_none_or(|f| match_audit_log_filter(r, f));
+        if let Some(key) = filter.and_then(exact_key) {
+            let rows: Vec<AuditLogRow> = store
+                .audit_logs_by_keys(&[key])
+                .into_iter()
+                .filter(|r| keep(r))
+                .collect();
+            return Ok((rows, false));
+        }
+        store.audit_logs_matching(&filter.map(pushdown).unwrap_or_default(), cap, &keep)
+    }
+
     /// The `searchUserTaskAuditLogs` filter: the layer serves only an empty
     /// one (the path's user task is the pushed predicate). Destructured
     /// without `..`: a new filter field must be classified here.
@@ -3431,6 +3475,36 @@ mod audit_logs_layer_tests {
         )
         .unwrap();
         assert_eq!(audit_logs_layer::pushdown(&f).len(), 1);
+    }
+
+    /// An exact `auditLogKey` beside an unpushed sibling is read by key, so
+    /// the fallback finds its row whatever the scan cap (#4311): a scan would
+    /// report more rows than a cap of 0 admits.
+    #[test]
+    fn bounded_fallback_reads_an_exact_key_by_key() {
+        let model = sharded();
+        let key = nanobpmn_engine_core::compose_key(2, 5);
+        let global = key.to_string();
+        for filter in [
+            json!({ "auditLogKey": global }),
+            json!({ "auditLogKey": { "$eq": global } }),
+            json!({ "auditLogKey": global, "processInstanceKey": { "$neq": "1" } }),
+        ] {
+            let f: models::AuditLogFilter = serde_json::from_value(filter.clone()).unwrap();
+            let (rows, more) = audit_logs_layer::fallback_rows(&model, Some(&f), 0).unwrap();
+            assert!(!more, "{filter}");
+            assert_eq!(
+                rows.iter().map(|r| r.key).collect::<Vec<_>>(),
+                vec![key],
+                "{filter}"
+            );
+        }
+        // A pinned key the sibling excludes selects nothing.
+        let f: models::AuditLogFilter =
+            serde_json::from_value(json!({ "auditLogKey": global, "userTaskKey": "999999" }))
+                .unwrap();
+        let (rows, more) = audit_logs_layer::fallback_rows(&model, Some(&f), 0).unwrap();
+        assert!(rows.is_empty() && !more);
     }
 
     /// A global key filter reaches its own shard only.
