@@ -1037,6 +1037,39 @@ impl ReadModel {
         Ok(out)
     }
 
+    /// Every deployed definition when there are at most `cap` of them, or
+    /// `None` when the definitions exceed `cap`. Each definition shard is read
+    /// on its read connection with a `LIMIT cap + 1` statement, so the read is
+    /// bounded by the window, never by the table (#4325). Rows are the
+    /// key-deduplicated union with `is_latest` re-derived over it; within the
+    /// window that union holds every version, so the per-id maximum is exact.
+    pub fn process_definitions_within(
+        &self,
+        cap: usize,
+    ) -> Result<Option<Vec<ProcessDefinitionRow>>, nanobpmn_read_model::query::ReadModelError> {
+        let probe = cap.saturating_add(1);
+        let mut seen = std::collections::BTreeSet::new();
+        let mut out = Vec::new();
+        for shard in self.definition_shards() {
+            let rows = shard.with_read_conn(|c| {
+                nanobpmn_read_model::query::resources::process::process_definitions_window(c, probe)
+            })?;
+            if rows.len() > cap {
+                return Ok(None);
+            }
+            for row in rows {
+                if seen.insert(row.key) {
+                    out.push(row);
+                }
+            }
+            if out.len() > cap {
+                return Ok(None);
+            }
+        }
+        recompute_process_latest(&mut out);
+        Ok(Some(out))
+    }
+
     /// One summary per deployed process id (latest version's key, version and
     /// name, and the version count), aggregated in SQL on each definition
     /// shard and merged by `process_id`, ordered by `process_id`. The merge
