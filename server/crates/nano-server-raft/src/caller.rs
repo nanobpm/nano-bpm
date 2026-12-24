@@ -97,6 +97,7 @@ pub fn claims_of(principal: &Principal, allow: &TokenClaimAllowList) -> Option<C
         .is_some_and(|ns| ns.starts_with("oidc"));
     if is_oidc {
         claims.user_groups_claims = principal.groups.clone();
+        claims.user_groups_claim_present = principal.groups_claim_present;
         for name in &allow.0 {
             if let Some(value) = principal.claims.get(name) {
                 claims
@@ -123,10 +124,26 @@ mod tests {
         let mut p =
             Principal::new("alice", PrincipalKind::User, "oidc").with_namespace("oidc:corp");
         p.groups = vec!["ops".into()];
+        p.groups_claim_present = true;
         p.tenants = vec!["t1".into()];
         p.claims.insert("dept".into(), serde_json::json!("eng"));
         p.claims.insert("secret".into(), serde_json::json!("x"));
         p
+    }
+
+    /// #2829: an explicit empty groups claim stays present, so the
+    /// collector does not fall back to stored memberships; an absent one
+    /// does not.
+    #[test]
+    fn an_explicit_empty_groups_claim_stays_present() {
+        let mut p = oidc_user();
+        p.groups = Vec::new();
+        let c = claims_of(&p, &TokenClaimAllowList::default()).unwrap();
+        assert!(c.user_groups_claims.is_empty());
+        assert!(c.has_groups_claim());
+        p.groups_claim_present = false;
+        let c = claims_of(&p, &TokenClaimAllowList::default()).unwrap();
+        assert!(!c.has_groups_claim());
     }
 
     #[test]
