@@ -5633,6 +5633,11 @@ fn build_server(
     // pruner below must keep (with `RETENTION=drop` it is `None` even when an
     // archive is configured), so it must not be shadowed here.
     let cold_target = archive_target_from_env();
+    // The base copy captures the archive this node pinned now, never a path
+    // re-resolved later (a retargeted symlink would name another archive).
+    if let Some(ArchiveTarget::Dir(dir)) = &cold_target {
+        base_copy_trigger::pin_archive_dir(dir.clone());
+    }
     server.history_cold = cold_source(cold_target.as_ref(), cold_reads_from_env(), |endpoint| {
         ReadExporterCfg::transport_secret(
             endpoint,
@@ -40634,6 +40639,15 @@ mod base_copy_trigger {
 
     static SOURCE: OnceLock<Source> = OnceLock::new();
 
+    /// The history-archive directory resolved at startup, which the running
+    /// node's pruner and cold reads use.
+    static ARCHIVE_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+    /// Pins the startup-resolved archive directory the copy captures.
+    pub(crate) fn pin_archive_dir(dir: PathBuf) {
+        let _ = ARCHIVE_DIR.set(dir);
+    }
+
     pub(crate) fn enabled() -> bool {
         matches!(
             std::env::var(ENABLE_ENV).ok().as_deref().map(str::trim),
@@ -40664,12 +40678,8 @@ mod base_copy_trigger {
             );
         }
         let mut opts = BaseCopyOptions::default();
-        if let Ok(dir) = std::env::var("NANOBPMN_HISTORY_ARCHIVE_DIR") {
-            let dir = dir.trim();
-            if !dir.is_empty() {
-                opts.external
-                    .push(("history-archive".into(), PathBuf::from(dir)));
-            }
+        if let Some(dir) = ARCHIVE_DIR.get() {
+            opts.external.push(("history-archive".into(), dir.clone()));
         }
         Ok(opts)
     }

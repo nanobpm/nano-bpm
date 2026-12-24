@@ -329,10 +329,13 @@ fn a_destination_inside_a_copied_source_is_refused() {
         external: vec![("history-archive".into(), ext.clone())],
     };
     let _ = &alias;
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut dests = vec![ext.join("copy"), node.dir.join("copy")];
     #[cfg(unix)]
     dests.push(alias.join("copy"));
     for dest in dests {
+        let before_src = listing(&node.dir);
+        let before_ext = listing(&ext);
         let err = create_base_copy(&node.shared, &node.permit(), &dest, &opts).unwrap_err();
         assert_eq!(
             err.kind(),
@@ -341,7 +344,17 @@ fn a_destination_inside_a_copied_source_is_refused() {
             dest.display()
         );
         assert!(verify_base_copy(&dest).is_err(), "no manifest was written");
-        let _ = fs::remove_dir_all(&dest);
+        assert!(
+            !dest.exists(),
+            "{}: a refused copy creates nothing",
+            dest.display()
+        );
+        assert_eq!(listing(&node.dir), before_src, "the source is unchanged");
+        assert_eq!(
+            listing(&ext),
+            before_ext,
+            "the external source is unchanged"
+        );
     }
 }
 
@@ -448,4 +461,13 @@ fn the_rebase_floor_is_copied_and_recovery_accepts_the_copy() {
     );
     let (_, recovery, _) = recover_base_copy(&dest).unwrap();
     assert_eq!(recovery.total_events, manifest.base_position);
+}
+
+fn listing(dir: &Path) -> Vec<std::ffi::OsString> {
+    let mut v: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    v.sort();
+    v
 }

@@ -33,7 +33,7 @@
 //! Scope: the single-partition segmented layout. The multi-partition layout
 //! (`msnapshot.bin`, `*.ppmeta`) is refused; see ADR 0074 step I2.
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -229,8 +229,10 @@ pub fn create_base_copy(
         ));
     }
     let src = shared.dir.as_path();
-    prepare_dest(dest)?;
+    // Validate before creating anything: a refused nested destination must
+    // leave no directory behind inside a source.
     reject_nested_dest(dest, src, &opts.external)?;
+    prepare_dest(dest)?;
 
     // 1. Inventory: every file must be classified, none may be refused.
     let mut sqlite = Vec::new();
@@ -340,8 +342,35 @@ pub fn create_base_copy(
 /// Refuses a destination equal to or beneath any directory the copy reads (the
 /// journal directory or an external source): copying into one would make the
 /// copy read its own output. Canonical paths cover symlink aliases.
+/// The physical path `path` names now, without creating anything: its
+/// deepest existing ancestor canonicalized, with the not-yet-created tail
+/// appended.
+fn resolve_physical(path: &Path) -> io::Result<PathBuf> {
+    let abs = std::path::absolute(path)?;
+    let mut existing = abs.as_path();
+    let mut tail = Vec::new();
+    loop {
+        match fs::canonicalize(existing) {
+            Ok(mut real) => {
+                for part in tail.iter().rev() {
+                    real.push(part);
+                }
+                return Ok(real);
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let (Some(name), Some(parent)) = (existing.file_name(), existing.parent()) else {
+                    return Err(e);
+                };
+                tail.push(name.to_os_string());
+                existing = parent;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 fn reject_nested_dest(dest: &Path, src: &Path, external: &[(String, PathBuf)]) -> io::Result<()> {
-    let dest = fs::canonicalize(dest)?;
+    let dest = resolve_physical(dest)?;
     let sources = std::iter::once(src).chain(external.iter().map(|(_, d)| d.as_path()));
     for source in sources {
         let Ok(source) = fs::canonicalize(source) else {
@@ -574,7 +603,8 @@ pub fn backup_sqlite(src: &Path, dst: &Path) -> io::Result<()> {
     to.pragma_update(None, "journal_mode", "DELETE")
         .map_err(to_io)?;
     drop(to);
-    File::open(dst)?.sync_all()
+    // A writable handle: Windows refuses `sync_all` on a read-only one.
+    OpenOptions::new().write(true).open(dst)?.sync_all()
 }
 
 /// The read-model cursor recorded in a (copied) read-model database.
@@ -598,8 +628,14 @@ fn copy_file(src: &Path, dst: &Path) -> io::Result<()> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::copy(src, dst)?;
-    File::open(dst)?.sync_all()
+    let mut from = File::open(src)?;
+    let mut to = File::create(dst)?;
+    io::copy(&mut from, &mut to)?;
+    // Sync through the writable handle (Windows refuses `sync_all` on a
+    // read-only one), then carry the source permissions over.
+    to.sync_all()?;
+    drop(to);
+    fs::set_permissions(dst, from.metadata()?.permissions())
 }
 
 fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
