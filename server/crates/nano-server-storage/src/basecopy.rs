@@ -994,6 +994,21 @@ fn claim_dest(dest: &Path) -> io::Result<()> {
         seglog::fsync_dir(dest);
         return Err(not_empty());
     }
+    restrict_dest(dest)
+}
+
+/// Makes `dest` private to its owner before any copied data is written: the
+/// copy holds process variables and history, and a directory created under
+/// the process umask (or a pre-existing empty one) may be readable by other
+/// local users. Every copied file lives beneath it.
+#[cfg(unix)]
+fn restrict_dest(dest: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(dest, fs::Permissions::from_mode(0o700))
+}
+
+#[cfg(not(unix))]
+fn restrict_dest(_dest: &Path) -> io::Result<()> {
     Ok(())
 }
 
@@ -1106,6 +1121,7 @@ pub fn verify_base_copy(dir: &Path) -> Result<Manifest, BaseCopyError> {
             manifest.version
         )));
     }
+    reject_unlisted(dir, &manifest)?;
     for file in &manifest.files {
         let path = dir.join(&file.path);
         let (bytes, sha) = match sha256_file(&path) {
@@ -1133,6 +1149,38 @@ pub fn verify_base_copy(dir: &Path) -> Result<Manifest, BaseCopyError> {
         )));
     }
     Ok(manifest)
+}
+
+/// Refuses any file in the copy the manifest does not list (other than the
+/// manifest itself): recovery and the stores read whatever is on disk (an
+/// extra journal segment or snapshot, a SQLite WAL or rollback journal), so an
+/// unlisted file could change the recovered state without failing the
+/// checksums. Directories are walked; `external/` holds listed files only.
+fn reject_unlisted(dir: &Path, manifest: &Manifest) -> Result<(), BaseCopyError> {
+    let listed: std::collections::BTreeSet<&str> =
+        manifest.files.iter().map(|f| f.path.as_str()).collect();
+    let mut stack = vec![(dir.to_path_buf(), String::new())];
+    while let Some((at, prefix)) = stack.pop() {
+        for entry in fs::read_dir(&at).map_err(BaseCopyError::Io)? {
+            let entry = entry.map_err(BaseCopyError::Io)?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let rel = format!("{prefix}{name}");
+            if prefix.is_empty() && name == MANIFEST_NAME {
+                continue;
+            }
+            let ty = entry.file_type().map_err(BaseCopyError::Io)?;
+            if ty.is_dir() && (!prefix.is_empty() || name == "external") {
+                stack.push((entry.path(), format!("{rel}/")));
+                continue;
+            }
+            if ty.is_dir() || !listed.contains(rel.as_str()) {
+                return Err(BaseCopyError::Corrupt(format!(
+                    "{rel} is not listed in the manifest"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Verifies and adopts a base copy ([`startup_check`]), then recovers its

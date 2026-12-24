@@ -1160,3 +1160,56 @@ fn an_archive_id_without_its_directory_is_refused() {
     assert!(node.copy_with(&dest, &sources, &|_| {}).is_err());
     assert!(!dest.exists());
 }
+
+/// Every input recovery or the stores read must be listed: an unlisted sealed
+/// segment, snapshot, SQLite sidecar or stray directory refuses the copy
+/// before any store is opened or the manifest retired.
+#[test]
+fn an_unlisted_recovery_input_is_refused() {
+    let node = Node::loaded("unlisted", 3);
+    let dest = temp_dir("unlisted-dest");
+    node.copy(&dest).unwrap();
+    verify_base_copy(&dest).unwrap();
+    for extra in [
+        "seg.00000000000000099999.log",
+        "snapshot.99999.bin",
+        "read-model.sqlite-wal",
+        "read-model.sqlite-journal",
+        "external/history-archive/stray",
+    ] {
+        let path = dest.join(extra);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&path, b"x").unwrap();
+        assert!(
+            matches!(verify_base_copy(&dest), Err(BaseCopyError::Corrupt(_))),
+            "{extra} must be refused"
+        );
+        assert!(startup_check(&dest, None).is_err(), "{extra}");
+        assert!(dest.join(MANIFEST_NAME).exists(), "{extra}");
+        fs::remove_file(&path).unwrap();
+    }
+    fs::create_dir_all(dest.join("raft")).unwrap();
+    assert!(matches!(
+        verify_base_copy(&dest),
+        Err(BaseCopyError::Corrupt(_))
+    ));
+    fs::remove_dir(dest.join("raft")).unwrap();
+    verify_base_copy(&dest).unwrap();
+}
+
+/// The copy is private to its owner whatever the umask, also when the
+/// destination already existed (empty) with a wider mode.
+#[cfg(unix)]
+#[test]
+fn the_destination_is_private_to_its_owner() {
+    use std::os::unix::fs::PermissionsExt;
+    let node = Node::loaded("private", 1);
+    let dest = temp_dir("private-dest");
+    fs::create_dir_all(&dest).unwrap();
+    fs::set_permissions(&dest, fs::Permissions::from_mode(0o755)).unwrap();
+    node.copy(&dest).unwrap();
+    let mode = fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o700);
+}
