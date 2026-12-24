@@ -136,6 +136,8 @@ impl ServerImpl {
             signals,
             boot_pause_revision,
             None,
+            // Terminal keys evict through the promoted engine (#3732 review).
+            Some((p, part.sm_engine().clone())),
             #[cfg(feature = "console")]
             self.trace_store.clone(),
         );
@@ -149,9 +151,15 @@ impl ServerImpl {
     /// (a returning voter reclaimed it), reads route to the static owner
     /// again, since the shard stops receiving that lineage's writes.
     pub(crate) fn projects_promoted_partition(&self, p: u64) -> bool {
-        self.engine.local_for_partition(p).is_none()
-            && self.store.owns_partition(p)
-            && self.i_lead_raft(p)
+        self.holds_promoted_shard(p) && self.i_lead_raft(p)
+    }
+
+    /// Whether this node holds a read-model shard for `p` without statically
+    /// owning `p`: a promoted projection, which is always maintained locally
+    /// (teed even in remote exporter mode), so its in-flight accounting is
+    /// local too (#3732 review).
+    pub(crate) fn holds_promoted_shard(&self, p: u64) -> bool {
+        self.engine.local_for_partition(p).is_none() && self.store.owns_partition(p)
     }
 }
 
@@ -222,6 +230,17 @@ mod tests {
             promoted_sink_cfg(ReadExporterCfg::Sqlite),
             ReadExporterCfg::Sqlite
         ));
+    }
+
+    /// #3732 review: in remote exporter mode the static shards' sweep
+    /// retirements leave the gauge alone, but a promoted shard is projected
+    /// and counted locally, so its retirements must release admission
+    /// capacity; otherwise a sweep that beats a backlogged completion leaks it.
+    #[test]
+    fn promoted_sweep_retirements_always_release_the_gauge() {
+        assert_eq!(crate::sweep_inflight_delta(false, 2, 5), -2);
+        assert_eq!(crate::sweep_inflight_delta(true, 2, 5), -7);
+        assert_eq!(crate::sweep_inflight_delta(false, 0, 5), 0);
     }
 
     /// #3732 review: a partition promoted while hard-paused at revision R

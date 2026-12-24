@@ -5775,6 +5775,7 @@ fn build_server(
             signals,
             boot_pause_revision,
             suffix_reader,
+            None,
             #[cfg(feature = "console")]
             server.trace_store.clone(),
         );
@@ -5926,6 +5927,7 @@ fn retire_terminal_keys(
     completed: Vec<u64>,
     retirements: Option<&RetirementBuffer>,
     engine: &Partitions,
+    promoted: Option<&(u64, DeepthiHandle)>,
 ) {
     if completed.is_empty() {
         return;
@@ -5968,13 +5970,29 @@ fn retire_terminal_keys(
             // slice of owned handles, so it cannot be indexed by id.
             // A completed instance is always owned locally (it came
             // from this node's read-store export), so this resolves.
-            if let Some(handle) = engine.local_for_partition(idx as u64) {
+            if let Some(handle) = eviction_handle(engine, promoted, idx as u64) {
                 handle.spawn_job(move |journal| {
                     journal.evict_instances(&keys);
                 });
             }
         }
     }
+}
+
+/// The engine handle a terminal key minted on partition `p` is evicted
+/// through: the statically owned handle, else the promoted partition's own
+/// engine (#3732 review) when this exporter projects that promoted partition.
+/// A promoted observer owns no static handle, and Raft apply skips terminal
+/// eviction on the leader, so without the fallback completed instances and
+/// their jobs would accumulate in the promoted engine.
+fn eviction_handle<'a>(
+    engine: &'a Partitions,
+    promoted: Option<&'a (u64, DeepthiHandle)>,
+    p: u64,
+) -> Option<&'a DeepthiHandle> {
+    engine
+        .local_for_partition(p)
+        .or_else(|| promoted.filter(|(pp, _)| *pp == p).map(|(_, h)| h))
 }
 
 /// How boot seeds the in-flight gauge for an exporter mode (#2634).
@@ -6148,6 +6166,20 @@ mod orphan_sweep_scope_tests;
 
 /// The gauge delta for `reconciled` retired orphan rows (#2634), per
 /// [`BootGaugePlan::reconcile_adjusts_gauge`].
+/// The orphan sweep's gauge delta (#3732 review): retirements on promoted
+/// (locally projected) shards always count; static-shard retirements count
+/// only when local reconciliation owns the gauge.
+fn sweep_inflight_delta(
+    reconcile_adjusts_gauge: bool,
+    promoted_reconciled: usize,
+    static_reconciled: usize,
+) -> i64 {
+    reconcile_inflight_delta(true, promoted_reconciled).saturating_add(reconcile_inflight_delta(
+        reconcile_adjusts_gauge,
+        static_reconciled,
+    ))
+}
+
 fn reconcile_inflight_delta(reconcile_adjusts_gauge: bool, reconciled: usize) -> i64 {
     if reconcile_adjusts_gauge {
         -(i64::try_from(reconciled).unwrap_or(i64::MAX))
@@ -6267,6 +6299,7 @@ fn spawn_exporter(
     signals: Arc<nano_server_storage::readstore::ExportSignals>,
     boot_pause_revision: u64,
     suffix_reader: Option<exporting_gate::ChunkReader>,
+    promoted_engine: Option<(u64, DeepthiHandle)>,
     #[cfg(feature = "console")] trace_store: Arc<nano_trace_store::TraceStore>,
 ) {
     // Read-model history retention (per shard): how many terminal
@@ -6307,7 +6340,12 @@ fn spawn_exporter(
                 if !boot.terminal_keys.is_empty() {
                     instances_changed.notify_waiters();
                     *since_prune += boot.terminal_keys.len();
-                    retire_terminal_keys(boot.terminal_keys, retirements.as_ref(), &engine);
+                    retire_terminal_keys(
+                        boot.terminal_keys,
+                        retirements.as_ref(),
+                        &engine,
+                        promoted_engine.as_ref(),
+                    );
                 }
             };
             // #3430 review: a pending adoption's phase applies at its fence
@@ -6558,7 +6596,12 @@ fn spawn_exporter(
                 // state. notify_waiters() is a no-op when nobody is waiting.
                 instances_changed.notify_waiters();
                 since_prune += completed.len();
-                retire_terminal_keys(completed, retirements.as_ref(), &engine);
+                retire_terminal_keys(
+                    completed,
+                    retirements.as_ref(),
+                    &engine,
+                    promoted_engine.as_ref(),
+                );
                 // History retention: for the count-capped `Fixed` policy this
                 // runs inline (low volume, small cap, cheap). The disk-pressure
                 // `Adaptive` policy is pruned by a dedicated per-shard thread
@@ -30610,14 +30653,38 @@ impl ServerImpl {
                  (terminal never exported, e.g. dropped by an adopted snapshot)"
             );
         }
-        let reconciled =
+        // #3732 review: a promoted partition's shard is always projected
+        // locally (teed even in remote mode) and its in-flight count was
+        // seeded locally, so its retirements adjust the gauge regardless of
+        // `inflight_remote_owned`, which only describes the static shards.
+        let (promoted_scope, static_scope): (std::collections::BTreeSet<u64>, _) = collected
+            .iter()
+            .partition(|&&p| self.holds_promoted_shard(p));
+        let mut promoted_candidates = sqlite_candidates.clone();
+        promoted_candidates.retain(|k| orphan_candidate_in_collected(k, &promoted_scope));
+        let mut static_candidates = sqlite_candidates;
+        static_candidates.retain(|k| orphan_candidate_in_collected(k, &static_scope));
+        let promoted_reconciled = if promoted_scope.is_empty() {
+            0
+        } else {
+            self.store.reconcile_orphaned_active_scoped(
+                &promoted_candidates,
+                &live,
+                &promoted_scope,
+            )
+        };
+        let static_reconciled = if static_scope.is_empty() {
+            0
+        } else {
             self.store
-                .reconcile_orphaned_active_scoped(&sqlite_candidates, &live, &collected);
+                .reconcile_orphaned_active_scoped(&static_candidates, &live, &static_scope)
+        };
+        let reconciled = promoted_reconciled.saturating_add(static_reconciled);
         if reconciled > 0 {
             let adjusts = !self.inflight_remote_owned.load(Ordering::Relaxed);
             inflight_saturating_add_signed(
                 &self.inflight,
-                reconcile_inflight_delta(adjusts, reconciled),
+                sweep_inflight_delta(adjusts, promoted_reconciled, static_reconciled),
             );
             tracing::info!(
                 reconciled,
