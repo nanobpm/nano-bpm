@@ -51,6 +51,9 @@ use instance_statistics::{
 mod route_metrics;
 #[cfg(test)]
 mod search_handler_bench;
+mod search_window;
+#[cfg(test)]
+mod search_window_tests;
 // Always built (not console-gated): the REST poll registry feeds the published
 // `nanobpm_job_type_workers` gauge on every build — only the console *routes*
 // that render the data stay feature-gated (issue #1294).
@@ -44086,6 +44089,9 @@ async fn main() {
     app = app.layer(axum::middleware::from_fn(response_contract::guard));
     // Document uploads may exceed axum's default 2 MiB body limit (#2905).
     app = app.layer(axum::middleware::from_fn(documents::body_limit_layer));
+    // Offset paging past the maximum result window is a 400 on every search
+    // route (#3984). Inside `error_parity`, so its pre-handler checks run first.
+    app = app.layer(axum::middleware::from_fn(search_window::layer));
     // Camunda-shaped problem details for every `/v2` error the extractors,
     // router or body limit answer before a handler runs (#1799). Outside the
     // contract guard so it also covers the guard's own pass-through errors.
