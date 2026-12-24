@@ -11,6 +11,8 @@
 //   4. fakeApi keeps its `history` parameter third (compare and head follow),
 //      and upstream's ancestor-fallback test is dropped (declined; see the
 //      script's change 5): change 3's tests cover that case.
+//   5. Fail-closed tables (#2837): every SARIF rule-reference form, and the
+//      bounded ancestry check at HISTORY_DEPTH ± 1.
 //
 // Tests for scripts/security-gate.mjs, the decision logic behind
 // .github/workflows/security-gate.yml. A bug here either lets a release
@@ -199,7 +201,7 @@ describe("sarifAlerts", () => {
         { ruleId: "r/none" },
       ],
     }] };
-    assert.deepEqual(sarifAlerts(sarif, "u", "analysis-7").map((a) => [a.rule, a.severity, a.path]), [["r/hi", "high", "a.rs"], ["r/crit", "critical", undefined], ["r/none", null, undefined]]);
+    assert.deepEqual(sarifAlerts(sarif, "u", "analysis-7").map((a) => [a.rule, a.severity, a.path]), [["r/hi", "high", "a.rs"], ["r/crit", "critical", undefined], ["r/none", "critical", undefined]]); // unknown rule: fails closed (#2837)
     assert.deepEqual([severityLevel("3"), severityLevel("4"), severityLevel(""), severityLevel("x")], ["low", "medium", null, null]);
   });
 
@@ -221,6 +223,70 @@ describe("sarifAlerts", () => {
     assert.deepEqual(sarifAlerts(sarif, "u").map((a) => [a.rule, a.severity]), [
       ["r/idx", "high"], ["r/idx", "high"], ["r/shared", "critical"], ["r/shared", "critical"], ["r/shared", "low"], ["r/shared", "critical"],
     ]);
+  });
+
+  // #2837: every rule-reference form resolves to the rule's own
+  // security-severity, or fails closed (rated critical, so it blocks).
+  // Never unrated: an unrated alert does not block.
+  describe("rule-reference forms resolve or fail closed (#2837)", () => {
+    const CRIT = { id: "r/crit", guid: "11111111-1111-1111-1111-111111111111", properties: { "security-severity": "9.8" } };
+    const QUAL = { id: "r/quality", guid: "22222222-2222-2222-2222-222222222222", properties: {} };
+    const LOW = { id: "r/low", guid: "33333333-3333-3333-3333-333333333333", properties: { "security-severity": "2" } };
+    const EXT = { id: "r/ext", guid: "44444444-4444-4444-4444-444444444444", properties: { "security-severity": "7.5" } };
+    const sarifOf = (result) => ({ runs: [{
+      tool: { driver: { name: "CodeQL", rules: [QUAL, CRIT, LOW] }, extensions: [{ name: "pack", rules: [EXT] }] },
+      results: [result],
+    }] });
+    const severityOf = (result) => sarifAlerts(sarifOf(result), "u")[0].severity;
+    for (const [name, result, expected] of [
+      // index
+      ["ruleIndex", { ruleIndex: 1 }, "critical"],
+      ["rule.index", { rule: { index: 1 } }, "critical"],
+      ["ruleIndex of a rule without a severity", { ruleIndex: 0 }, null],
+      ["ruleIndex -1 (the 'absent' sentinel) with an id", { ruleIndex: -1, ruleId: "r/crit" }, "critical"],
+      // name (id)
+      ["ruleId", { ruleId: "r/crit" }, "critical"],
+      ["rule.id", { rule: { id: "r/crit" } }, "critical"],
+      ["ruleId of a rule without a severity", { ruleId: "r/quality" }, null],
+      ["unscoped ruleId only an extension has", { ruleId: "r/ext" }, "high"],
+      // guid
+      ["rule.guid", { rule: { guid: CRIT.guid } }, "critical"],
+      ["rule.guid scoped to an extension", { rule: { guid: EXT.guid, toolComponent: { name: "pack" } } }, "high"],
+      // both
+      ["ruleIndex and ruleId agreeing", { ruleIndex: 1, ruleId: "r/crit" }, "critical"],
+      ["ruleIndex, ruleId and guid agreeing", { ruleIndex: 1, ruleId: "r/crit", rule: { guid: CRIT.guid } }, "critical"],
+      ["scoped index and id agreeing", { rule: { index: 0, id: "r/ext", toolComponent: { index: 0 } } }, "high"],
+      ["ruleIndex of an unrated rule, ruleId of a critical one", { ruleIndex: 0, ruleId: "r/crit" }, "critical"],
+      ["ruleIndex of a low rule, ruleId of a critical one", { ruleIndex: 2, ruleId: "r/crit" }, "critical"],
+      ["ruleId and guid naming different rules", { ruleId: "r/low", rule: { guid: CRIT.guid } }, "critical"],
+      // invalid
+      ["no reference at all", {}, "critical"],
+      ["ruleIndex out of range", { ruleIndex: 9 }, "critical"],
+      ["ruleIndex out of range with a valid id", { ruleIndex: 9, ruleId: "r/low" }, "critical"],
+      ["negative ruleIndex other than -1", { ruleIndex: -2 }, "critical"],
+      ["non-integer ruleIndex", { ruleIndex: 1.5 }, "critical"],
+      ["string ruleIndex", { ruleIndex: "1" }, "critical"],
+      ["unknown ruleId", { ruleId: "r/unknown" }, "critical"],
+      ["unknown guid", { rule: { guid: "99999999-9999-9999-9999-999999999999" } }, "critical"],
+      ["unknown toolComponent", { rule: { index: 0, toolComponent: { name: "nope" } } }, "critical"],
+      ["toolComponent index out of range", { rule: { index: 0, toolComponent: { index: 5 } } }, "critical"],
+      ["driver rule id scoped to an extension", { rule: { id: "r/crit", toolComponent: { name: "pack" } } }, "critical"],
+    ]) {
+      it(`${name} → ${expected ?? "unrated"}`, () => assert.equal(severityOf(result), expected));
+    }
+
+    it("never rates a reference to a critical rule below critical, whatever the other references say", () => {
+      // Exhaustive over every combination of index / id / guid, each one
+      // absent, naming a driver rule, or invalid, with at least one naming CRIT.
+      const indexes = [undefined, -1, 0, 1, 2, 9, -2];
+      const ids = [undefined, "r/quality", "r/crit", "r/low", "r/unknown"];
+      const guids = [undefined, QUAL.guid, CRIT.guid, LOW.guid, "nope"];
+      for (const ruleIndex of indexes) for (const ruleId of ids) for (const guid of guids) {
+        if (ruleIndex !== 1 && ruleId !== "r/crit" && guid !== CRIT.guid) continue;
+        const result = { ...(ruleIndex === undefined ? {} : { ruleIndex }), ...(ruleId === undefined ? {} : { ruleId }), ...(guid === undefined ? {} : { rule: { guid } }) };
+        assert.equal(severityOf(result), "critical", JSON.stringify(result));
+      }
+    });
   });
 });
 
@@ -519,6 +585,52 @@ describe("collectCodeScanning", () => {
     assert.ok(calls.length);
     // The ref's alerts plus the commit's own findings.
     assert.deepEqual(r.alerts.map((a) => [a.rule, a.severity]), [["js/xss", "high"], ["js/new", "high"]]);
+  });
+
+  // #2837: the ancestry check sees only HISTORY_DEPTH ancestors. An ancestor
+  // just inside the bound is recognised as out of order (#2684); one just
+  // past it is indistinguishable from an unrelated commit and must fail
+  // closed, never pass on alerts that describe another commit.
+  describe("bounded ancestry at HISTORY_DEPTH ± 1 (#2837)", () => {
+    const deep = Array.from({ length: HISTORY_DEPTH + 2 }, (_, i) => (i + 1).toString(16).padStart(40, "f"));
+    const dates = { [SHA]: 1000 };
+    deep.forEach((s, i) => { dates[s] = 900 - i * 10; });
+    const sarif = { runs: [{ tool: { driver: { rules: [{ id: "js/new", properties: { "security-severity": "8" } }] } }, results: [{ ruleId: "js/new" }] }] };
+    // The commit at `depth` (1 = parent) analysed js last, after SHA's own analysis 42.
+    const run = (depth, runEvent) => {
+      const list = [analysis(deep[depth - 1], "js", 1100), { ...analysis(SHA, "js", 1050), id: 42 }, ...deep.map((s) => analysis(s, "js", dates[s] + 1))];
+      // Real compare: SHA...ancestor is "behind", never "ahead".
+      const compare = (p) => ({ ok: true, data: { status: deep.some((s) => p.endsWith(`...${s}`)) ? "behind" : "ahead" } });
+      const { api: base } = fakeApi([list], dates, deep, compare, deep[depth - 1]);
+      const api = (args) => (args.at(-1).endsWith("/analyses/42") ? { ok: true, data: sarif } : base(args));
+      return collectCodeScanning({ ...opts, waitMinutes: 5, runEvent, runRef: opts.ref, api });
+    };
+
+    for (const runEvent of ["push", "workflow_dispatch"]) {
+      for (const depth of [HISTORY_DEPTH - 1, HISTORY_DEPTH]) {
+        it(`reads the commit's own findings for an ancestor at depth ${depth} (${runEvent})`, async () => {
+          const r = await run(depth, runEvent);
+          assert.equal(r.status, "ok", r.message);
+          assert.match(r.message, /out of order.*analysis 42/);
+          assert.ok(r.alerts.some((a) => a.rule === "js/new" && a.severity === "high"));
+        });
+      }
+      it(`fails closed for an ancestor at depth ${HISTORY_DEPTH + 1}, past the bound (${runEvent})`, async () => {
+        const r = await run(HISTORY_DEPTH + 1, runEvent);
+        assert.equal(r.status, "error", r.message);
+        assert.match(r.message, /moved on/);
+      });
+    }
+
+    it("movedPast classifies the bound exactly: inside is behind, past is moved", () => {
+      const ancestors = deep.slice(0, HISTORY_DEPTH);
+      for (const depth of [1, HISTORY_DEPTH - 1, HISTORY_DEPTH, HISTORY_DEPTH + 1, HISTORY_DEPTH + 2]) {
+        const list = [analysis(deep[depth - 1], "js", 1100), analysis(SHA, "js", 1050)];
+        const p = movedPast(list, SHA, ["CodeQL|js"], ancestors);
+        if (depth <= HISTORY_DEPTH) assert.deepEqual([p.moved, p.behind.length], [null, 1], `depth ${depth}`);
+        else assert.deepEqual([p.moved, p.behind.length], [deep[depth - 1], 0], `depth ${depth}`);
+      }
+    });
   });
 
   describe("dismissed alerts in the out-of-order fallback (#4146)", () => {

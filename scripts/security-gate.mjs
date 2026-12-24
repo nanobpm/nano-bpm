@@ -32,6 +32,9 @@
 //      is declined: change 4 already reads the commit's own results there.
 //      A superseded resolution is checked before change 4's SARIF reads, since
 //      a superseded run gates nothing.
+//   6. sarifAlerts fails closed (#2837): a result whose rule references
+//      (index, id, guid) are missing, invalid, or name different rules is
+//      rated critical, never unrated.
 //
 // Decision logic for .github/workflows/security-gate.yml.
 //
@@ -283,12 +286,50 @@ export function severityLevel(score) {
 }
 
 /**
+ * Resolves a SARIF result's rule within `component` (falling back to
+ * `extensions` for an unscoped id or guid the component lacks). `resolved` is
+ * false when no reference is given, any given reference does not resolve, or
+ * the references name different rules. A `ruleIndex` of -1 is SARIF's
+ * "absent" default, not a reference.
+ */
+function resolveSarifRule(res, component, extensions) {
+  const rules = component?.rules ?? [];
+  const rawIndex = res.ruleIndex !== undefined ? res.ruleIndex : res.rule?.index;
+  const id = res.ruleId ?? res.rule?.id;
+  const guid = res.rule?.guid;
+  const found = [];
+  let ok = Boolean(component);
+  if (rawIndex !== undefined && rawIndex !== -1) {
+    const rule = Number.isInteger(rawIndex) && rawIndex >= 0 ? rules[rawIndex] : undefined;
+    if (rule) found.push(rule);
+    else ok = false;
+  }
+  const lookup = (field, value) => {
+    let rule = rules.find((r) => r?.[field] === value);
+    for (const e of extensions) {
+      if (rule) break;
+      rule = (e?.rules ?? []).find((r) => r?.[field] === value);
+    }
+    if (rule) found.push(rule);
+    else ok = false;
+  };
+  if (id !== undefined) lookup("id", id);
+  if (guid !== undefined) lookup("guid", guid);
+  const rule = found[0];
+  const resolved = ok && found.length > 0 && found.every((r) => r === rule);
+  return { rule, id: id ?? rule?.id, resolved };
+}
+
+/**
  * Alerts for the unsuppressed results of a SARIF log (one analysis), in the
  * shape collectCodeScanning returns. Severity comes from the rule's
  * `security-severity` property. A result names its rule by `ruleIndex` /
  * `rule.index` and/or by id, scoped to `rule.toolComponent` (an extension, by
  * index or name) or else the driver; the rule is resolved in that component
  * only, so an extension rule never inherits a driver rule's severity.
+ * Every reference given (index, id, guid) must resolve, and to the same rule;
+ * otherwise the result fails closed as critical (#2837): an unresolved or
+ * conflicting reference must never read as an unrated (non-blocking) rule.
  */
 export function sarifAlerts(sarif, url, number = null) {
   const alerts = [];
@@ -303,21 +344,11 @@ export function sarifAlerts(sarif, url, number = null) {
         component = Number.isInteger(tc.index) && tc.index >= 0 ? extensions[tc.index]
           : extensions.find((e) => e?.name === tc.name) ?? (driver?.name === tc.name ? driver : undefined);
       }
-      const rules = component?.rules ?? [];
-      const index = Number.isInteger(res.ruleIndex) ? res.ruleIndex : res.rule?.index;
-      let rule = Number.isInteger(index) && index >= 0 ? rules[index] : undefined;
-      const id = res.ruleId ?? res.rule?.id ?? rule?.id;
-      if (!rule && id !== undefined) rule = rules.find((r) => r?.id === id);
-      // An unscoped id the driver lacks: look it up in the extensions.
-      if (!rule && !tc && id !== undefined) {
-        for (const e of extensions) {
-          rule = (e?.rules ?? []).find((r) => r?.id === id);
-          if (rule) break;
-        }
-      }
+      const { rule, id, resolved } = resolveSarifRule(res, tc ? component : driver, tc ? [] : extensions);
       alerts.push({
         number,
-        severity: severityLevel(rule?.properties?.["security-severity"]),
+        // A reference that does not resolve to exactly one rule fails closed.
+        severity: resolved ? severityLevel(rule?.properties?.["security-severity"]) : "critical",
         rule: id,
         path: res.locations?.[0]?.physicalLocation?.artifactLocation?.uri,
         url,
