@@ -145,9 +145,17 @@ pub(crate) fn record_adoption(
     match record.partitions.iter_mut().find(|e| e.partition == p) {
         // An exact duplicate is readable, but not necessarily durable: a prior
         // attempt may have renamed the record and then failed its directory
-        // fsync (#4246 review). Fall through and repeat the barriers. A
-        // re-adoption of the same lineage ends any hand-off reservation.
-        Some(e) if (e.epoch, e.leader) == (epoch, leader) => *e = entry,
+        // fsync (#4246 review). Fall through and repeat the barriers. A retry
+        // of the SAME lineage keeps any hand-off reservation (#4246 review): the
+        // member directory may already hold the transferred lineage, and the
+        // reservation is what keeps boot from discarding it and replacements
+        // from accepting proposals before the durable retirement.
+        Some(e) if (e.epoch, e.leader) == (epoch, leader) => {
+            *e = AdoptedPartition {
+                handoff_reserved: e.handoff_reserved,
+                ..entry
+            }
+        }
         // Never regress (#4246 review): a stale or tie-losing announcement
         // (e.g. one that beat boot recovery to an empty in-memory register)
         // must not replace a newer durable adoption.
@@ -764,6 +772,30 @@ mod tests {
         assert!(supersede_adoption(root.path(), 0, 1, None).expect("retire"));
         assert!(dir.join("new").exists(), "retirement never discards it");
         assert!(!is_recorded(root.path(), 1));
+    }
+
+    /// A same-lineage retry of `record_adoption` (e.g. shutdown recovery
+    /// repeating a persist) never drops a hand-off reservation (#4246 review).
+    #[test]
+    fn a_same_lineage_retry_keeps_the_handoff_reservation() {
+        let root = tempfile::tempdir().expect("tempdir");
+        record_adoption(root.path(), 0, 1, 10, 2).expect("record");
+        assert!(reserve_adoption_for_handoff(root.path(), 0, 1, (2, 10)).expect("reserve"));
+        let dir = member_dir(root.path(), 1);
+        std::fs::create_dir_all(&dir).expect("new log");
+        std::fs::write(dir.join("new"), b"y").expect("new log");
+        record_adoption(root.path(), 0, 1, 10, 2).expect("retry");
+        let e = read_record(root.path())
+            .expect("read")
+            .expect("record")
+            .of(1)
+            .expect("entry");
+        assert!(e.handoff_reserved, "the retry keeps the reservation");
+        recover_at_boot(root.path(), 0, 2).expect("boot");
+        assert!(
+            dir.join("new").exists(),
+            "boot never discards the new lineage"
+        );
     }
 
     /// The reserved flag is additive: a record written before it decodes

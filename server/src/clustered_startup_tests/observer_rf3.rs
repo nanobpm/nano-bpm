@@ -3519,6 +3519,29 @@ async fn a_reserved_handoff_replacement_receiver_holds_proposals() {
     shutdown_cluster(&nodes, handles).await;
 }
 
+/// #4246 review: a hand-off acknowledgement that arrives while the adopted
+/// partition is unhosted (no core for the reservation to hold) rebuilds the
+/// receiver through the hand-off path; that receiver holds proposals too,
+/// because every receiver install passes the single reserved-adoption gate.
+/// Red before the fix: the hand-off rebuild published an unheld receiver.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_handoff_ack_for_an_unhosted_adoption_holds_proposals() {
+    let (nodes, _peers, handles) = boot_observer_cluster(ReplicationMode::LeaderDurable).await;
+    let node = &nodes[1];
+    let p = followed_partition(node);
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(node, root.path());
+    let observer = u64::from(OBSERVER);
+    assert!(node.handle_promotion(p, 99, observer).await, "adopted");
+    let old = node.raft_registry().remove_for_test(p).expect("receiver");
+    old.raft.shutdown().await.expect("shutdown");
+    assert!(node.raft_registry().get(p).is_none(), "unhosted");
+    node.handle_handoff_ack(p, 99, true, Some(observer)).await;
+    let rebuilt = node.raft_registry().get(p).expect("rebuilt receiver");
+    assert!(rebuilt.proposals_held(), "held until the retirement");
+    shutdown_cluster(&nodes, handles).await;
+}
+
 /// #4280 review: a shut-down core only publishes its effective membership,
 /// which may be an uncommitted joint configuration; it is evidence of a
 /// committed voting role only once applied.

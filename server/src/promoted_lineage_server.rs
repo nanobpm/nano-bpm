@@ -856,6 +856,18 @@ impl ServerImpl {
         }
     }
 
+    /// The single proposal-hold gate for every published replacement
+    /// receiver (#4246 review): each receiver publisher (boot recovery's
+    /// `install_recovered_receiver`, and `publish_rebuilt_receiver` /
+    /// `publish_recovered_group`, the only callers of `install_raft_group`)
+    /// calls this before publishing, so no path can publish a receiver that
+    /// may acknowledge writes while a reserved adoption is still recorded.
+    pub(crate) fn hold_proposals_if_reserved(&self, p: u64, part: &crate::raft::RaftPartition) {
+        if self.replacement_must_hold_proposals(p) {
+            part.hold_proposals();
+        }
+    }
+
     /// Requester side of a completed hand-off (#4280 review): the transfer
     /// established this node's voting role, so retire a reserved adoption
     /// durably and clear its pin NOW (no later inbound RPC is guaranteed).
@@ -1077,9 +1089,6 @@ impl ServerImpl {
                 // #4280 review: a reserved hand-off may complete on this
                 // replacement; it accepts no proposal until the durable
                 // retirement ([`Self::release_adoption_pin_locked`]).
-                if adopted.handoff_reserved {
-                    part.hold_proposals();
-                }
                 self.install_recovered_receiver(p, Arc::new(part), adopted.epoch, adopted.leader);
                 tracing::warn!(
                     "node {me} hosts partition {p} as a receiver of node {}'s lineage (epoch \
@@ -1108,6 +1117,7 @@ impl ServerImpl {
         epoch: u64,
         leader: u64,
     ) {
+        self.hold_proposals_if_reserved(p, &part);
         let map = self
             .promotion_epoch
             .lock()
@@ -1304,6 +1314,7 @@ impl ServerImpl {
         } else {
             self.pin_adoption_before_publish(p, observed, false);
         }
+        self.hold_proposals_if_reserved(p, part);
         self.install_raft_group(p, part.clone(), observed);
         self.bind_unseeded_generation(p, part);
         if expected.is_some() {
@@ -1323,9 +1334,7 @@ impl ServerImpl {
         adopted_fresh: bool,
     ) {
         self.pin_adoption_before_publish(p, observed, adopted_fresh);
-        if adopted_fresh && self.replacement_must_hold_proposals(p) {
-            part.hold_proposals();
-        }
+        self.hold_proposals_if_reserved(p, part);
         self.install_raft_group(p, part.clone(), observed);
         self.bind_unseeded_generation(p, part);
         if adopted_fresh {
