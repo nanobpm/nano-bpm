@@ -422,7 +422,7 @@ pub struct VarSpillStore {
     /// rehydrations, starving the actor for the whole capture. In WAL mode a
     /// reader never blocks the writer connection. `None` for an in-memory store
     /// (a second connection cannot see it), which reads through `conn`.
-    reader: Option<Mutex<Connection>>,
+    reader: Option<Arc<Mutex<Connection>>>,
     /// Mutation counter shared by [`put`](Self::put) / [`take`](Self::take) /
     /// `forget` / the background forget worker; the reclaim thread treats a stable
     /// count as "idle" and holds off its fsync-heavy vacuum while the store churns.
@@ -905,11 +905,11 @@ impl VarSpillStore {
         enable_incremental_auto_vacuum(&conn)?;
         // Opened after the schema and WAL mode are in place (#3807).
         let reader = match path {
-            Some(p) => Some(Mutex::new(Connection::open_with_flags(
+            Some(p) => Some(Arc::new(Mutex::new(Connection::open_with_flags(
                 p,
                 rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
                     | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )?)),
+            )?))),
             None => None,
         };
         let conn = Arc::new(Mutex::new(conn));
@@ -947,6 +947,7 @@ impl VarSpillStore {
             checkpointer.busy_timeout(WAL_RESET_BUSY_TIMEOUT)?;
             Some(Self::spawn_forget_worker(
                 Arc::clone(&conn),
+                reader.clone(),
                 checkpointer,
                 Arc::clone(&activity),
                 Arc::clone(&faults),
@@ -1093,6 +1094,7 @@ impl VarSpillStore {
     )]
     fn spawn_forget_worker(
         conn: Arc<Mutex<Connection>>,
+        reader: Option<Arc<Mutex<Connection>>>,
         checkpointer: Connection,
         activity: Arc<AtomicU64>,
         faults: Arc<ForgetFaults>,
@@ -1266,17 +1268,24 @@ impl VarSpillStore {
                             // restart, and the WAL grew to 11.2 GiB with every
                             // frame backfilled. Bound it on its measured size:
                             // past the reset point, TRUNCATE with the in-process
-                            // writers excluded. Its busy handler waits briefly
-                            // for readers to finish; if they do not, the next
-                            // request tries again.
+                            // writers and the capture reader excluded: every
+                            // in-process read is one statement under one of
+                            // those two mutexes, so none holds a read mark and
+                            // the reset cannot be starved. Lock order is conn
+                            // then reader; `read_live` takes reader alone.
+                            // The busy handler only covers other processes.
                             if wal_reset_due(wal_file_bytes(&checkpointer), budget) {
                                 activity.fetch_add(1, Ordering::Relaxed);
                                 let guard = conn.lock().unwrap_or_else(|e| e.into_inner());
+                                let reader_guard = reader
+                                    .as_ref()
+                                    .map(|r| r.lock().unwrap_or_else(|e| e.into_inner()));
                                 let reset = checkpointer.query_row(
                                     "PRAGMA wal_checkpoint(TRUNCATE)",
                                     [],
                                     |r| r.get::<_, i64>(0),
                                 );
+                                drop(reader_guard);
                                 drop(guard);
                                 if let Err(err) = reset {
                                     Self::fail_worker(&faults, &rx, &err, Vec::new());
@@ -3576,9 +3585,10 @@ mod tests {
         // only restarts a WAL opportunistically, on a write that finds no
         // reader holding a read mark, so readers that are almost always
         // mid-read starve the restart forever. The bound must not depend on
-        // that luck. Here a second connection is inside a read transaction
-        // ~95% of the time, as the capture and rehydrate readers are in a
-        // drain.
+        // that luck. Here the store's capture reader is inside a read
+        // transaction ~95% of the time, as captures are in a drain. (CI on
+        // Linux: a reset that only waited on a busy handler still reached
+        // 51 MB, so the reset must exclude the reader, not race it.)
         let path =
             std::env::temp_dir().join(format!("varspill-walreader-{}.sqlite", std::process::id()));
         let wal = path.with_extension("sqlite-wal");
@@ -3591,23 +3601,29 @@ mod tests {
         for key in 0..500u64 {
             store.put(key, &vars).unwrap();
         }
+        let store = Arc::new(store);
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let reader = {
             let stop = Arc::clone(&stop);
-            let path = path.clone();
+            let store = Arc::clone(&store);
             std::thread::spawn(move || {
-                let conn = Connection::open(&path).unwrap();
+                let reader = store.reader.as_ref().unwrap();
                 let mut key = 0i64;
                 while !stop.load(Ordering::Relaxed) {
-                    conn.execute_batch("BEGIN").unwrap();
-                    let _: Option<String> = conn
-                        .query_row("SELECT vars FROM spill WHERE key = ?1", [key % 500], |r| {
-                            r.get(0)
-                        })
-                        .optional()
-                        .unwrap();
-                    std::thread::sleep(Duration::from_millis(2));
-                    conn.execute_batch("COMMIT").unwrap();
+                    {
+                        // A capture read held open, as `read_live` does under
+                        // the reader mutex, but stretched to 2 ms.
+                        let conn = reader.lock().unwrap();
+                        conn.execute_batch("BEGIN").unwrap();
+                        let _: Option<String> = conn
+                            .query_row("SELECT vars FROM spill WHERE key = ?1", [key % 500], |r| {
+                                r.get(0)
+                            })
+                            .optional()
+                            .unwrap();
+                        std::thread::sleep(Duration::from_millis(2));
+                        conn.execute_batch("COMMIT").unwrap();
+                    }
                     std::thread::sleep(Duration::from_micros(100));
                     key += 1;
                 }
