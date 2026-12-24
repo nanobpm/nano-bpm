@@ -183,6 +183,18 @@ that this table does not classify, so a new file cannot silently stay behind.
 - **Base copy.** The source pins one journal position `B`: it takes a snapshot covering `B`, holds
   compaction at or below `B`, and streams the files marked Copied, each with a checksum. The read
   model and the SQLite stores are copied with SQLite's online backup, at an `exported_position` `R` ≤ `B` per shard. The source pins and sends the journal events from each shard's `R` through `B`; the standby projects them into that shard only (they are already in the engine snapshot at `B`), so no history gap opens between `R` and `B`. Alternatively the source may align every shard at `B` before the copy; either way, the copy is rejected if any shard's cursor is below the lowest pinned event.
+- **Projection timestamps.** Projecting an event is not a pure function of the event: the exporter
+  stamps rows with its own wall clock (`now_ms()` at `read-model/src/store.rs:6928`), and for example
+  a completion sets `end_date_ms` from it (`store.rs:14779-14800`), because `ProcessInstanceCompleted`
+  carries no timestamp (`engine-core/src/event.rs:1627`). If the standby projected the `R`..`B` gap or
+  the tail with its own clock, `endDate` and every date-filtered search would drift from the source,
+  even with matching digests and row counts. So the standby must never take time from its own clock
+  when projecting transferred events. Two options, decided in issue I2: (a) the source sends the
+  projected row changes for `R`..`B` and the tail, not only the events; or (b) every transferred event
+  batch carries the source exporter's `now_ms` for that batch, and the projector takes it as a
+  parameter instead of reading the clock. Option (b) keeps one projector and is preferred. **(open)**
+  Whether every other projector clock read (not only completion) is covered; I2 must list them all
+  from a search of `now_ms` uses in `read-model/src/store.rs`.
   The copy is resumable per file and rate-limited (bytes per second, set by the operator).
 - **Offline migration.** The standby lays down the copy and runs its own normal `recover` once. On a
   newer release this is where `migrate_by_replay` and any read-model migration run, **while the
@@ -204,7 +216,8 @@ The standby reports lag in events and bytes, and `ready` only when:
 - lag is below a bound (default 1 000 events) for a minimum time;
 - a consistency check passes at one position both sides name: a digest of the canonical engine
   snapshot without `now` (canonical encoding exists, `engine-core/tests/canonical_snapshot_encoding.rs`),
-  and row counts per read-model table. Across releases the engine digest can differ only by format;
+  and, per read-model table, row counts plus a digest of row values (including timestamps such as
+  `end_date_ms`), so a history that has the right rows with wrong dates fails the check. Across releases the engine digest can differ only by format;
   the check then compares a release-neutral projection (instance, job, timer, incident and message
   keys with their states). **(open)** Defining that projection is issue I3.
 
