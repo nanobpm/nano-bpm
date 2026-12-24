@@ -198,10 +198,10 @@ impl ServerImpl {
             };
             let sort_field = spec
                 .sort
-                .as_ref()
+                .first()
                 .map_or("elementInstanceKey", |s| s.field.as_str());
             spec.cursor = Some(rq::Cursor {
-                sort_value: ei_q::field_value(&row, sort_field),
+                sort_values: vec![ei_q::field_value(&row, sort_field)],
                 key: key as i64,
             });
             spec.direction = direction;
@@ -266,7 +266,7 @@ impl ServerImpl {
                 .cloned()
                 .collect(),
             cursor: None,
-            sort: None,
+            sort: Vec::new(),
             direction: rq::PageDirection::After,
             limit: COUNT_SCAN_CAP + 1,
         };
@@ -670,7 +670,7 @@ fn layer_plan(
     Some(Ok(LayerPlan {
         spec: rq::QuerySpec {
             predicates,
-            sort,
+            sort: sort.into_iter().collect(),
             cursor: None,
             direction: rq::PageDirection::After,
             limit,

@@ -35,6 +35,7 @@ pub const ELEMENT_INSTANCES: ResourceDecl = ResourceDecl {
     name: "element_instances",
     table: "element_instances",
     key_column: "element_instance_key",
+    identity: &[],
     fields: &[
         FieldDecl {
             name: "elementInstanceKey",
@@ -248,7 +249,7 @@ pub fn load(conn: &Connection, key: i64) -> Result<Option<ElementInstanceRow>, R
 pub fn count(conn: &Connection, spec: &QuerySpec) -> Result<u64, ReadModelError> {
     let spec = QuerySpec {
         cursor: None,
-        sort: None,
+        sort: Vec::new(),
         ..spec.clone()
     };
     let q = compile(&ELEMENT_INSTANCES, &spec, None, 0)?;
@@ -286,7 +287,7 @@ pub fn count_capped(
 ) -> Result<(u64, bool), ReadModelError> {
     let spec = QuerySpec {
         cursor: None,
-        sort: None,
+        sort: Vec::new(),
         ..spec.clone()
     };
     let q = compile(&ELEMENT_INSTANCES, &spec, None, 0)?;
@@ -624,7 +625,6 @@ mod tests {
     }
 
     fn walk(c: &Connection, rows: &[ElementInstanceRow], spec: &QuerySpec) {
-        let sort = spec.sort.as_ref().map(|s| s.field.clone());
         let preds = spec.predicates.clone();
         differential_walk(
             c,
@@ -632,7 +632,7 @@ mod tests {
             spec,
             rows,
             |r| r.element_instance_key as i64,
-            |r| field_value(r, sort.as_deref().unwrap_or("elementInstanceKey")),
+            field_value,
             |r| spec_matches(&ELEMENT_INSTANCES, r, &preds, field_value),
             |c, key, residual| {
                 let row = load(c, key)?.unwrap();
@@ -705,7 +705,7 @@ mod tests {
                             rows,
                             &QuerySpec {
                                 predicates: preds.clone(),
-                                sort: sort.clone(),
+                                sort: sort.clone().into_iter().collect(),
                                 limit,
                                 ..QuerySpec::default()
                             },
@@ -747,7 +747,7 @@ mod tests {
                     &spec,
                     rows,
                     |r| r.element_instance_key as i64,
-                    |r| Value::Int(r.element_instance_key as i64),
+                    field_value,
                     |r| r.instance_key == 101 && r.element_id != "el1",
                     |c, key, _| Ok(load(c, key)?.unwrap().element_id != "el1"),
                 )

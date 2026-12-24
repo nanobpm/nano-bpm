@@ -1831,7 +1831,7 @@ impl ReadModel {
             };
             let (page, stats) = shard.select_keys(resource, &local, opts, residual)?;
             let map = |c: q::Cursor| q::Cursor {
-                sort_value: c.sort_value,
+                sort_values: c.sort_values,
                 key: global(pid, c.key),
             };
             let page = q::Page {
@@ -1880,7 +1880,7 @@ impl ReadModel {
         }
         let mut by_key = std::collections::BTreeMap::new();
         let mut pages = Vec::with_capacity(self.shards.len());
-        for shard in &self.shards {
+        for (source, shard) in self.shards.iter().enumerate() {
             let (page, stats) = shard.with_read_conn(|conn| {
                 q::select_page(conn, resource, spec, opts, &mut *residual, |c, keys| {
                     fetch(c, keys)
@@ -1894,15 +1894,18 @@ impl ReadModel {
                 last: page.last,
             };
             for row in page.items {
-                by_key.entry(key_of(&row)).or_insert(row);
+                // Shard-qualified: a key is only shard-local for a resource
+                // whose identity is declared (its key may be a rowid).
+                by_key.entry((source, key_of(&row))).or_insert(row);
             }
             pages.push((key_page, stats));
         }
-        let (merged, stats) = q::merge_key_pages(resource, spec, pages);
+        let (merged, stats, sources) = q::merge_key_pages_sourced(resource, spec, pages);
         let items = merged
             .items
             .iter()
-            .filter_map(|k| by_key.remove(k))
+            .zip(sources)
+            .filter_map(|(k, source)| by_key.remove(&(source, *k)))
             .collect();
         Ok((
             q::Page {
@@ -2286,14 +2289,16 @@ fn shard_local_spec(
     let cursor_pid = partition_of(at);
     if cursor_pid == pid {
         local.cursor = Some(Cursor {
-            sort_value: cursor.sort_value.clone(),
+            sort_values: cursor.sort_values.clone(),
             key: local_of(at) as i64,
         });
         return Ok(Some(local));
     }
     let lower = pid < cursor_pid;
     let after = spec.direction == PageDirection::After;
-    let Some(sort) = &spec.sort else {
+    // Ties on the whole sort tuple order by global key, so by shard: step
+    // the innermost criterion to put the tie group on the right side.
+    let Some(sort) = spec.sort.last() else {
         // Key order: a whole shard is on one side of the cursor.
         return Ok(if lower != after {
             local.cursor = None;
@@ -2302,23 +2307,22 @@ fn shard_local_spec(
             None
         });
     };
-    let sort_value = if lower {
-        cursor.sort_value.clone()
-    } else {
-        let Value::Int(v) = cursor.sort_value else {
+    let mut sort_values = cursor.sort_values.clone();
+    if !lower {
+        let Some(Value::Int(v)) = sort_values.last_mut() else {
             return Err(ReadModelError::InvalidValue {
                 field: sort.field.clone(),
                 reason: "a shard-local cursor needs an integer sort value",
             });
         };
-        Value::Int(if sort.descending {
+        *v = if sort.descending {
             v.saturating_add(1)
         } else {
             v.saturating_sub(1)
-        })
-    };
+        };
+    }
     local.cursor = Some(Cursor {
-        sort_value,
+        sort_values,
         key: BEYOND_EVERY_LOCAL_KEY,
     });
     Ok(Some(local))
@@ -2482,7 +2486,7 @@ mod tests {
         let model = ReadModel::from_shards(vec![(0, shard.clone())]);
         let spec = q::QuerySpec {
             predicates: Vec::new(),
-            sort: None,
+            sort: Vec::new(),
             cursor: None,
             direction: q::PageDirection::After,
             limit: 10,
@@ -2596,6 +2600,7 @@ mod tests {
             name: "jobs",
             table: "jobs",
             key_column: "key",
+            identity: &[],
             fields: &[
                 FieldDecl {
                     name: "jobKey",
@@ -2627,7 +2632,7 @@ mod tests {
         };
         let cursor = |v: Value| {
             Some(Cursor {
-                sort_value: v,
+                sort_values: vec![v],
                 key: 1,
             })
         };
@@ -2637,20 +2642,20 @@ mod tests {
                 ..base.clone()
             },
             QuerySpec {
-                sort: sort("nope"),
+                sort: sort("nope").into_iter().collect(),
                 ..base.clone()
             },
             QuerySpec {
-                sort: sort("type"),
+                sort: sort("type").into_iter().collect(),
                 ..base.clone()
             },
             QuerySpec {
-                sort: sort("jobKey"),
+                sort: sort("jobKey").into_iter().collect(),
                 cursor: cursor(Value::Text("x".into())),
                 ..base.clone()
             },
             QuerySpec {
-                sort: sort("jobKey"),
+                sort: sort("jobKey").into_iter().collect(),
                 cursor: cursor(Value::Null),
                 ..base.clone()
             },

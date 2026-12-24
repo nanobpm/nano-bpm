@@ -114,7 +114,7 @@ impl ServerImpl {
         };
         // Engine keys are `u64` stored as `i64`: keep the bit pattern.
         let cursor = after.map(|k| layer::Cursor {
-            sort_value: Value::Int(k as i64),
+            sort_values: vec![Value::Int(k as i64)],
             key: k as i64,
         });
         // One missing-cursor policy on every path (`query::paginate`): a
@@ -125,7 +125,7 @@ impl ServerImpl {
             probe.push(Predicate::new(key_field, Op::Eq, vec![Value::Int(c.key)]));
             let spec = QuerySpec {
                 predicates: probe,
-                sort: None,
+                sort: Vec::new(),
                 cursor: None,
                 direction: layer::PageDirection::After,
                 limit: 1,
@@ -143,7 +143,7 @@ impl ServerImpl {
         }
         let spec = QuerySpec {
             predicates,
-            sort: None,
+            sort: Vec::new(),
             cursor,
             direction: layer::PageDirection::After,
             limit,
@@ -427,7 +427,7 @@ impl ServerImpl {
                     probe.push(eq_int("decisionInstanceKey", key));
                     let spec = QuerySpec {
                         predicates: probe,
-                        sort: None,
+                        sort: Vec::new(),
                         cursor: None,
                         direction: layer::PageDirection::After,
                         limit: 1,
@@ -444,14 +444,14 @@ impl ServerImpl {
                         return Ok(None);
                     }
                     Some(layer::Cursor {
-                        sort_value: Value::Int(key),
+                        sort_values: vec![Value::Int(key)],
                         key,
                     })
                 }
             };
             let spec = QuerySpec {
                 predicates,
-                sort: None,
+                sort: Vec::new(),
                 cursor,
                 direction: layer::PageDirection::After,
                 limit,

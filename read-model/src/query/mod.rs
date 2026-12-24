@@ -25,7 +25,7 @@ pub mod testing;
 
 pub use compiler::{
     CompiledQuery, Cursor, PageDirection, Predicate, QuerySpec, Sort, WhereClauses, compile,
-    eval_predicate, like_matches, predicate_clauses, validate, value_cmp,
+    eval_predicate, like_matches, order_criteria, predicate_clauses, validate, value_cmp,
 };
 pub use error::ReadModelError;
 pub use field::{
@@ -34,8 +34,8 @@ pub use field::{
 };
 pub use read::{
     Page, QueryStats, RESIDUAL_BATCH, RESIDUAL_CHUNK, ReadOptions, RowBudget, count_matching,
-    count_matching_capped, count_matching_capped_steps, cursor_sort_value, explain,
-    merge_key_pages, select_page, select_page_batched,
+    count_matching_capped, count_matching_capped_steps, cursor_sort_values, explain,
+    merge_key_pages, merge_key_pages_sourced, select_page, select_page_batched,
 };
 /// The SQL driver the layer speaks, re-exported so family code and tests in
 /// downstream crates use the same `rusqlite` the store links.

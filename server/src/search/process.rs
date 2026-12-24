@@ -353,7 +353,11 @@ impl ServerImpl {
         let inexact = page.has_more || after_cursor;
         Some(KeyPage {
             keys: page.items.into_iter().map(key_of).collect(),
-            sort_values: page.rows.into_iter().map(|c| c.sort_value).collect(),
+            sort_values: page
+                .rows
+                .into_iter()
+                .map(|c| c.sort_values.into_iter().next().unwrap_or(Value::Null))
+                .collect(),
             total: seen.saturating_add(i64::from(page.has_more)),
             has_more_total: inexact,
         })
@@ -449,7 +453,7 @@ impl ServerImpl {
                         None => Some(Value::Int(key_value(row.key))),
                     };
                     sort_value.map(|sort_value| Cursor {
-                        sort_value,
+                        sort_values: vec![sort_value],
                         key: key_value(row.key),
                     })
                 }
@@ -457,7 +461,7 @@ impl ServerImpl {
             let sort_field = sort.as_ref().map(|s| s.field.clone());
             let spec = QuerySpec {
                 predicates,
-                sort,
+                sort: sort.into_iter().collect(),
                 cursor: None,
                 direction,
                 limit,
@@ -618,7 +622,7 @@ impl ServerImpl {
                     None => Value::Int(key_value(row.key)),
                 };
                 Some(Cursor {
-                    sort_value,
+                    sort_values: vec![sort_value],
                     key: key_value(row.key),
                 })
             }
@@ -626,7 +630,7 @@ impl ServerImpl {
         let sort_field = sort.as_ref().map(|s| s.field.clone());
         let spec = QuerySpec {
             predicates,
-            sort,
+            sort: sort.into_iter().collect(),
             cursor: None,
             direction,
             limit,

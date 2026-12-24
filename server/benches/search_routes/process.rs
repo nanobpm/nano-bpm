@@ -91,7 +91,7 @@ fn one_page(
 fn spec(predicates: Vec<Predicate>, sort: Option<Sort>) -> QuerySpec {
     QuerySpec {
         predicates,
-        sort,
+        sort: sort.into_iter().collect(),
         cursor: None,
         direction: PageDirection::After,
         limit: PAGE as usize,

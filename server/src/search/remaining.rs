@@ -657,7 +657,7 @@ pub(crate) mod layer {
                 };
                 let (key, sort_value) = position(&row, &sort);
                 Some(Cursor {
-                    sort_value,
+                    sort_values: vec![sort_value],
                     key: key as i64,
                 })
             }
@@ -704,7 +704,7 @@ pub(crate) mod layer {
             let want = limit - rows.len();
             let spec = QuerySpec {
                 predicates: predicates.clone(),
-                sort: sort.clone(),
+                sort: sort.clone().into_iter().collect(),
                 cursor: cursor.clone(),
                 direction: PageDirection::After,
                 limit: want,
@@ -720,6 +720,8 @@ pub(crate) mod layer {
             )?;
             stats.rows_scanned += page_stats.rows_scanned;
             stats.statements += page_stats.statements;
+            stats.vm_steps += page_stats.vm_steps;
+            stats.fullscan_steps += page_stats.fullscan_steps;
             let keys: Vec<u64> = page.items.into_iter().map(|k| k as u64).collect();
             let fetched = fetch(&keys);
             // Resume from the selection's own retained cursor (its last

@@ -198,6 +198,7 @@ mod tests {
         name: "jobs",
         table: "jobs",
         key_column: "key",
+        identity: &[],
         fields: &[FieldDecl {
             name: "jobKey",
             column: "key",
