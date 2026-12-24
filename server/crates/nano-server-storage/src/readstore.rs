@@ -970,6 +970,73 @@ impl ReadModel {
         Ok(out)
     }
 
+    /// Every deployed version of the process ids in `process_ids`, read keyed
+    /// by `process_id` on each definition shard's read connection (one
+    /// transaction per shard, no full definition load). Rows are the
+    /// key-deduplicated union across shards, and `is_latest` is re-derived
+    /// over that union: it holds every version of each requested id, so the
+    /// per-id maximum is the cross-shard one.
+    pub fn process_definitions_by_process_ids(
+        &self,
+        process_ids: &[String],
+    ) -> Result<Vec<ProcessDefinitionRow>, nanobpmn_read_model::query::ReadModelError> {
+        if process_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let mut out = Vec::new();
+        for shard in self.definition_shards() {
+            let rows = shard.with_read_conn(|c| {
+                nanobpmn_read_model::query::resources::process::process_definitions_by_process_ids(
+                    c,
+                    process_ids,
+                )
+            })?;
+            for row in rows {
+                if seen.insert(row.key) {
+                    out.push(row);
+                }
+            }
+        }
+        recompute_process_latest(&mut out);
+        Ok(out)
+    }
+
+    /// One summary per deployed process id (latest version's key, version and
+    /// name, and the version count), aggregated in SQL on each definition
+    /// shard and merged by `process_id`, ordered by `process_id`. A lagging
+    /// shard holds a prefix of the deployments, so the merge keeps the highest
+    /// latest version and the largest count.
+    pub fn process_definition_groups(
+        &self,
+    ) -> Result<
+        Vec<nanobpmn_read_model::query::resources::process::ProcessDefinitionGroupRow>,
+        nanobpmn_read_model::query::ReadModelError,
+    > {
+        use nanobpmn_read_model::query::resources::process::{
+            ProcessDefinitionGroupRow, process_definition_groups,
+        };
+        let mut merged: BTreeMap<String, ProcessDefinitionGroupRow> = BTreeMap::new();
+        for shard in self.definition_shards() {
+            for row in shard.with_read_conn(process_definition_groups)? {
+                match merged.get_mut(&row.process_id) {
+                    None => {
+                        merged.insert(row.process_id.clone(), row);
+                    }
+                    Some(g) => {
+                        g.version_count = g.version_count.max(row.version_count);
+                        if row.latest_version > g.latest_version {
+                            g.latest_version = row.latest_version;
+                            g.latest_key = row.latest_key;
+                            g.latest_name = row.latest_name;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(merged.into_values().collect())
+    }
+
     /// Fetches a single process definition by key across shards (every shard
     /// holds every definition, so the first shard that knows the key answers).
     pub fn process_definition_by_key(&self, key: Key) -> Option<ProcessDefinitionRow> {
@@ -3240,6 +3307,73 @@ mod tests {
             parent_process_instance_key: Some(parent_pi),
             parent_element_instance_key: Some(parent_ei),
         }
+    }
+
+    /// #4309: the keyed process-id read and the SQL-aggregated groups agree
+    /// with the full definition listing across a lagging shard (the lagging
+    /// shard is consulted first, so its stale `is_latest` must not win).
+    #[test]
+    fn keyed_definition_reads_match_the_full_listing_across_lagging_shards() {
+        use nanobpmn_engine_core::ProcessBuilder;
+        let pd = |key: u64, id: &str, version: i32| Event::ProcessDeployed {
+            deployment_key: key,
+            process_definition_key: key,
+            version,
+            process: ProcessBuilder::new(id)
+                .start_event("s")
+                .end_event("e")
+                .connect("s", "e")
+                .build()
+                .unwrap(),
+        };
+        let lagging = shard();
+        let current = shard();
+        lagging.export(&[&pd(10, "p", 1), &pd(11, "q", 1)]).unwrap();
+        current
+            .export(&[&pd(10, "p", 1), &pd(11, "q", 1), &pd(20, "p", 2)])
+            .unwrap();
+        let model = ReadModel::from_shards(vec![(0, lagging), (1, current)]);
+        let all = model.process_definitions();
+
+        let mut want: Vec<(u64, String, bool)> = all
+            .iter()
+            .filter(|r| r.process_id == "p")
+            .map(|r| (r.key, r.process_id.clone(), r.is_latest))
+            .collect();
+        want.sort();
+        let mut got: Vec<(u64, String, bool)> = model
+            .process_definitions_by_process_ids(&["p".to_string(), "missing".to_string()])
+            .unwrap()
+            .iter()
+            .map(|r| (r.key, r.process_id.clone(), r.is_latest))
+            .collect();
+        got.sort();
+        assert_eq!(got, want);
+        assert_eq!(got, vec![(10, "p".into(), false), (20, "p".into(), true)]);
+        assert!(
+            model
+                .process_definitions_by_process_ids(&[])
+                .unwrap()
+                .is_empty()
+        );
+
+        let groups: Vec<(String, u64, i32, u64)> = model
+            .process_definition_groups()
+            .unwrap()
+            .into_iter()
+            .map(|g| {
+                (
+                    g.process_id,
+                    g.latest_key,
+                    g.latest_version,
+                    g.version_count,
+                )
+            })
+            .collect();
+        assert_eq!(
+            groups,
+            vec![("p".to_string(), 20, 2, 2), ("q".to_string(), 11, 1, 1)]
+        );
     }
 
     /// #2284 shard lag: one shard holds p v1, another p v1+v2 (and likewise a
