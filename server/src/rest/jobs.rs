@@ -822,66 +822,27 @@ impl ServerImpl {
     // (the read model discards a job's worker on completion, so those metrics
     // can't be derived from it).
 
-    /// Visits `(job_type, created_at_ms)` of every job created within
-    /// `[from_ms, to_ms]` (inclusive) whose type matches `job_type` (any type
-    /// when `None`). Jobs with an unknown creation instant (`0`, e.g. created
-    /// before this column existed) are excluded. A bounded, index-served read
-    /// (#3949 A): the window and the type filter (compiled exactly as
-    /// `POST /v2/jobs/search` compiles `type`) are predicates over `qx_jobs_*`,
-    /// so jobs of other types never spend the row budget. Synchronous: call it
-    /// only from a blocking worker (see [`Self::run_bulk_job_read`]).
-    pub(crate) fn for_each_created_job_in_window(
+    /// The `created` aggregates of the jobs created within `[from_ms, to_ms]`
+    /// whose type is `job_type` (any when `None`), grouped as `grouping` says
+    /// (#3949): SQL aggregates on a blocking worker, never a row visit, so no
+    /// row budget applies. The outer `Err(())` only if the worker failed.
+    async fn created_job_stats(
         &self,
         from_ms: u64,
         to_ms: u64,
-        job_type: Option<&models::StringFilterProperty>,
-        f: &mut dyn FnMut(String, u64),
-    ) -> Result<(), crate::search::jobs::JobsReadError> {
-        use nanobpmn_read_model::query::{Op, Predicate, Value};
-        let mut type_filter = models::JobFilter::new();
-        type_filter.r_type = job_type.cloned();
-        // `None`: no job can match the type filter.
-        let Some(pushdown) = crate::search::jobs::job_pushdown(&type_filter) else {
-            return Ok(());
-        };
-        let to_i = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
-        let mut predicates = vec![
-            Predicate::new(
-                "creationTime",
-                Op::Gte,
-                vec![Value::Int(to_i(from_ms.max(1)))],
-            ),
-            Predicate::new("creationTime", Op::Lte, vec![Value::Int(to_i(to_ms))]),
-        ];
-        predicates.extend(pushdown.predicates);
-        let job_type = job_type.cloned();
-        let matches = |j: &readstore::JobRow| {
-            j.created_at_ms > 0
-                && j.created_at_ms >= from_ms
-                && j.created_at_ms <= to_ms
-                && query::match_string(&job_type, &j.job_type)
-        };
-        self.for_each_matching_job(predicates, pushdown.exact, &matches, &mut |j| {
-            f(j.job_type, j.created_at_ms)
-        })
-    }
-
-    /// [`Self::for_each_created_job_in_window`] folded into `acc` by `step`,
-    /// on a blocking worker. `Err(())` only if the worker itself failed.
-    async fn fold_created_jobs_in_window<A: Send + 'static>(
-        &self,
-        from_ms: u64,
-        to_ms: u64,
-        job_type: Option<models::StringFilterProperty>,
-        mut acc: A,
-        step: impl Fn(&mut A, String, u64) + Send + 'static,
-    ) -> Result<Result<A, crate::search::jobs::JobsReadError>, ()> {
+        job_type: Option<String>,
+        grouping: nanobpmn_read_model::query::resources::jobs::CreatedJobGrouping,
+    ) -> Result<
+        Result<
+            Vec<nanobpmn_read_model::query::resources::jobs::CreatedJobAgg>,
+            models::ProblemDetail,
+        >,
+        (),
+    > {
         self.run_bulk_job_read(move |server| {
             server
-                .for_each_created_job_in_window(from_ms, to_ms, job_type.as_ref(), &mut |t, at| {
-                    step(&mut acc, t, at)
-                })
-                .map(|()| acc)
+                .created_job_aggregates(from_ms, to_ms, job_type.as_deref(), grouping)
+                .map_err(|e| problem("Job statistics read failed", 500, e.to_string()))
         })
         .await
     }
@@ -1048,25 +1009,23 @@ impl ServerImpl {
         let mut completed = (0u64, None);
         let mut failed = (0u64, None);
 
-        let type_filter = job_type.map(|t| models::StringFilterProperty::String(t.to_string()));
-        created = match self
-            .fold_created_jobs_in_window(from_ms, to_ms, type_filter, created, |c, _, at| {
-                bump(c, at)
-            })
+        let grouping = nanobpmn_read_model::query::resources::jobs::CreatedJobGrouping {
+            by_type: false,
+            buckets: None,
+        };
+        match self
+            .created_job_stats(from_ms, to_ms, job_type.map(str::to_string), grouping)
             .await?
         {
-            Ok(c) => c,
-            Err(e) => {
-                let problem =
-                    match crate::search::jobs::bulk_read_problem(e, "these job statistics") {
-                        Ok(p) => Resp::Status400_TheProvidedDataIsNotValid(p),
-                        Err(p) => {
-                            Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p)
-                        }
-                    };
-                return Ok(problem);
+            Ok(groups) => {
+                for g in groups {
+                    merge_agg(&mut created, g.count, g.last_ms);
+                }
             }
-        };
+            Err(p) => {
+                return Ok(Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p));
+            }
+        }
         for e in self
             .job_statistics
             .metrics_in_window(from_ms, to_ms, job_type)
@@ -1115,30 +1074,33 @@ impl ServerImpl {
 
         let mut by_type: std::collections::BTreeMap<String, JobTypeAgg> =
             std::collections::BTreeMap::new();
-        by_type = match self
-            .fold_created_jobs_in_window(
-                from_ms,
-                to_ms,
-                filter.job_type.clone(),
-                by_type,
-                |by_type: &mut std::collections::BTreeMap<String, JobTypeAgg>, t, at| {
-                    bump(&mut by_type.entry(t).or_default().created, at)
-                },
-            )
+        // Grouped by type in SQL; the type filter (any operator) is then
+        // decided over the grouped type names, never per job.
+        let grouping = nanobpmn_read_model::query::resources::jobs::CreatedJobGrouping {
+            by_type: true,
+            buckets: None,
+        };
+        match self
+            .created_job_stats(from_ms, to_ms, None, grouping)
             .await?
         {
-            Ok(m) => m,
-            Err(e) => {
-                let problem =
-                    match crate::search::jobs::bulk_read_problem(e, "these job statistics") {
-                        Ok(p) => Resp::Status400_TheProvidedDataIsNotValid(p),
-                        Err(p) => {
-                            Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p)
-                        }
-                    };
-                return Ok(problem);
+            Ok(groups) => {
+                for g in groups {
+                    let Some(t) = g.job_type else { continue };
+                    if !query::match_string(&filter.job_type, &t) {
+                        continue;
+                    }
+                    merge_agg(
+                        &mut by_type.entry(t).or_default().created,
+                        g.count,
+                        g.last_ms,
+                    );
+                }
             }
-        };
+            Err(p) => {
+                return Ok(Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p));
+            }
+        }
         for e in self.job_statistics.metrics_in_window(from_ms, to_ms, None) {
             if !query::match_string(&filter.job_type, &e.job_type) {
                 continue;
@@ -1285,30 +1247,6 @@ impl ServerImpl {
             )));
         }
 
-        let created: Vec<(String, u64)> = match self
-            .fold_created_jobs_in_window(
-                from_ms,
-                to_ms,
-                Some(models::StringFilterProperty::String(
-                    filter.job_type.clone(),
-                )),
-                Vec::new(),
-                |v: &mut Vec<(String, u64)>, t, at| v.push((t, at)),
-            )
-            .await?
-        {
-            Ok(v) => v,
-            Err(e) => {
-                let problem =
-                    match crate::search::jobs::bulk_read_problem(e, "these job statistics") {
-                        Ok(p) => Resp::Status400_TheProvidedDataIsNotValid(p),
-                        Err(p) => {
-                            Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p)
-                        }
-                    };
-                return Ok(problem);
-            }
-        };
         let metrics = self
             .job_statistics
             .metrics_in_window(from_ms, to_ms, Some(&filter.job_type));
@@ -1330,8 +1268,26 @@ impl ServerImpl {
         let mut created_acc = vec![(0u64, None); num_buckets];
         let mut done_acc = vec![(0u64, None); num_buckets];
         let mut fail_acc = vec![(0u64, None); num_buckets];
-        for (_, at) in &created {
-            bump(&mut created_acc[bucket_index(*at)], *at);
+        // `created` per bucket is a SQL `GROUP BY` of the same bucket index.
+        let grouping = nanobpmn_read_model::query::resources::jobs::CreatedJobGrouping {
+            by_type: false,
+            buckets: Some((resolution_ms, bucket_count - 1)),
+        };
+        match self
+            .created_job_stats(from_ms, to_ms, Some(filter.job_type.clone()), grouping)
+            .await?
+        {
+            Ok(groups) => {
+                for g in groups {
+                    let i = usize::try_from(g.bucket)
+                        .unwrap_or(usize::MAX)
+                        .min(num_buckets - 1);
+                    merge_agg(&mut created_acc[i], g.count, g.last_ms);
+                }
+            }
+            Err(p) => {
+                return Ok(Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p));
+            }
         }
         for e in &metrics {
             let i = bucket_index(e.at_ms);

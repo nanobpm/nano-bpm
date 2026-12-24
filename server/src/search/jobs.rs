@@ -29,7 +29,10 @@
 //! paged in memory with the shared `nano-search` pipeline.
 
 use nanobpmn_engine_core::identity::read_scope::ReadScope;
-use nanobpmn_read_model::query::resources::jobs::{JOBS, JOBS_COLD, job_on, jobs_on, state_code};
+use nanobpmn_read_model::query::resources::jobs::{
+    CreatedJobAgg, CreatedJobGrouping, JOBS, JOBS_COLD, created_job_aggregates, job_on, jobs_on,
+    state_code,
+};
 use nanobpmn_read_model::query::{
     Cursor, Op, Page, PageDirection, Predicate, QuerySpec, QueryStats, ReadModelError, ReadOptions,
     RowBudget, Sort, Value, count_matching_capped, merge_key_pages, select_page_batched, validate,
@@ -982,18 +985,27 @@ impl ServerImpl {
         matches: &dyn Fn(&readstore::JobRow) -> bool,
         f: &mut dyn FnMut(readstore::JobRow),
     ) -> Result<(), JobsReadError> {
-        self.for_each_matching_job_paged(predicates, exact, matches, JOB_BULK_PAGE_ROWS, f)
-            .map(|_| ())
+        self.for_each_matching_job_paged(
+            predicates,
+            exact,
+            matches,
+            JOB_BULK_PAGE_ROWS,
+            JOB_SEARCH_ROW_BUDGET,
+            f,
+        )
+        .map(|_| ())
     }
 
-    /// [`Self::for_each_matching_job`] with `page_rows` jobs per page (tests
-    /// use tiny pages to walk many of them). Returns the rows scanned.
+    /// [`Self::for_each_matching_job`] with `page_rows` jobs per page and a
+    /// `budget_rows` row budget (tests use tiny pages and budgets). Returns
+    /// the rows scanned.
     pub(super) fn for_each_matching_job_paged(
         &self,
         mut predicates: Vec<Predicate>,
         exact: bool,
         matches: &dyn Fn(&readstore::JobRow) -> bool,
         page_rows: usize,
+        budget_rows: usize,
         f: &mut dyn FnMut(readstore::JobRow),
     ) -> Result<u64, JobsReadError> {
         if !exact {
@@ -1021,7 +1033,7 @@ impl ServerImpl {
             limit: page_rows.max(1),
         };
         validate(&JOBS, &spec)?;
-        let mut budget = SharedBudget::new(JOB_SEARCH_ROW_BUDGET);
+        let mut budget = SharedBudget::new(budget_rows);
         for (_, shard) in self.store.shards() {
             // Keys visited in this shard's hot walk. Each page is its own
             // snapshot, so the archiver can move an already-visited hot job
@@ -1083,6 +1095,42 @@ impl ServerImpl {
             }
         }
         Ok(u64::try_from(budget.scanned).unwrap_or(u64::MAX))
+    }
+
+    /// The job-statistics `created` aggregates (#3949): per shard, one SQL
+    /// aggregate over its hot and cold jobs in one read transaction (see
+    /// [`created_job_aggregates`]), the shards' groups then summed. It visits
+    /// no rows and has no row budget, so a window over any number of jobs
+    /// succeeds. Synchronous: call it only from a blocking worker (see
+    /// [`Self::run_bulk_job_read`]).
+    pub(crate) fn created_job_aggregates(
+        &self,
+        from_ms: u64,
+        to_ms: u64,
+        job_type: Option<&str>,
+        grouping: CreatedJobGrouping,
+    ) -> Result<Vec<CreatedJobAgg>, ReadModelError> {
+        let mut merged: std::collections::BTreeMap<(Option<String>, u64), (u64, u64)> =
+            std::collections::BTreeMap::new();
+        for (_, shard) in self.store.shards() {
+            let groups = shard.with_read_conn(|conn| {
+                created_job_aggregates(conn, from_ms, to_ms, job_type, grouping)
+            })?;
+            for g in groups {
+                let slot = merged.entry((g.job_type, g.bucket)).or_insert((0, 0));
+                slot.0 = slot.0.saturating_add(g.count);
+                slot.1 = slot.1.max(g.last_ms);
+            }
+        }
+        Ok(merged
+            .into_iter()
+            .map(|((job_type, bucket), (count, last_ms))| CreatedJobAgg {
+                job_type,
+                bucket,
+                count,
+                last_ms,
+            })
+            .collect())
     }
 
     /// Runs a synchronous bulk job read (`f`) on a blocking worker, never on

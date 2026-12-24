@@ -1006,6 +1006,7 @@ async fn bulk_job_read_equals_the_matcher_for_every_filter_and_page_size() {
                         p.exact,
                         &matches,
                         page_rows,
+                        JOB_SEARCH_ROW_BUDGET,
                         &mut |j| got.push(j.key),
                     )
                     .expect("bulk read");
@@ -1016,12 +1017,48 @@ async fn bulk_job_read_equals_the_matcher_for_every_filter_and_page_size() {
     }
 }
 
-/// The job-statistics window read (#3949 A) equals the pre-migration
-/// full-table filter for every window edge and type.
+/// The job-statistics `created` groups the full-table filter computes:
+/// `(type, bucket) -> (count, max created)`, for `grouping`.
+fn created_groups_by_filter(
+    jobs: &[readstore::JobRow],
+    from: u64,
+    to: u64,
+    ty: Option<&str>,
+    grouping: CreatedJobGrouping,
+) -> Vec<CreatedJobAgg> {
+    let mut m: std::collections::BTreeMap<(Option<String>, u64), (u64, u64)> =
+        std::collections::BTreeMap::new();
+    for j in jobs {
+        let at = j.created_at_ms;
+        if at == 0 || at < from || at > to || ty.is_some_and(|t| t != j.job_type) {
+            continue;
+        }
+        let t = grouping.by_type.then(|| j.job_type.clone());
+        let b = grouping
+            .buckets
+            .map_or(0, |(res, last)| ((at - from) / res).min(last));
+        let slot = m.entry((t, b)).or_insert((0, 0));
+        slot.0 += 1;
+        slot.1 = slot.1.max(at);
+    }
+    m.into_iter()
+        .map(|((job_type, bucket), (count, last_ms))| CreatedJobAgg {
+            job_type,
+            bucket,
+            count,
+            last_ms,
+        })
+        .collect()
+}
+
+/// The job-statistics `created` aggregates (#3949) equal the pre-migration
+/// full-table filter for every window edge, type and grouping, on one shard
+/// and split over two.
 #[tokio::test]
-async fn created_jobs_in_window_equals_the_full_table_filter() {
-    let server = seeded(6, 1, 2).await;
-    let jobs = server.store.jobs();
+async fn created_job_aggregates_equal_the_full_table_filter() {
+    let one = seeded(6, 1, 2).await;
+    let jobs = one.store.jobs();
+    let two = two_shard_jobs(&one, jobs.len() / 2);
     let mut times: Vec<u64> = jobs.iter().map(|j| j.created_at_ms).collect();
     times.sort_unstable();
     let (lo, hi) = (times[0], times[times.len() - 1]);
@@ -1035,48 +1072,53 @@ async fn created_jobs_in_window_equals_the_full_table_filter() {
         (hi.saturating_add(1), hi.saturating_add(10)),
     ];
     for (from, to) in windows {
+        let span = to.saturating_sub(from);
         for ty in [None, Some("demo-work"), Some("no-such-type")] {
-            // The same type as a plain string, `$eq`, `$in` and `$like`: each
-            // must select exactly the plain-string matches.
-            let mut want: Vec<(String, u64)> = jobs
-                .iter()
-                .filter(|j| j.created_at_ms > 0 && j.created_at_ms >= from && j.created_at_ms <= to)
-                .filter(|j| ty.is_none_or(|t| t == j.job_type))
-                .map(|j| (j.job_type.clone(), j.created_at_ms))
-                .collect();
-            want.sort();
-            let mut got = Vec::new();
-            server
-                .for_each_created_job_in_window(
-                    from,
-                    to,
-                    ty.map(|t| models::StringFilterProperty::String(t.to_string()))
-                        .as_ref(),
-                    &mut |t, at| got.push((t, at)),
-                )
-                .expect("window read");
-            got.sort();
-            assert_eq!(got, want, "window [{from}, {to}], type {ty:?}");
-            let Some(t) = ty else { continue };
-            let mut eq = models::AdvancedStringFilter::new();
-            eq.dollar_eq = Some(t.to_string());
-            let mut in_ = models::AdvancedStringFilter::new();
-            in_.dollar_in = Some(vec![t.to_string(), "other".to_string()]);
-            let mut like = models::AdvancedStringFilter::new();
-            like.dollar_like = Some(t.to_string());
-            for adv in [eq, in_, like] {
-                let prop = models::StringFilterProperty::AdvancedStringFilter(adv);
-                let mut got = Vec::new();
-                server
-                    .for_each_created_job_in_window(from, to, Some(&prop), &mut |t, at| {
-                        got.push((t, at))
-                    })
-                    .expect("window read");
-                got.sort();
-                assert_eq!(got, want, "window [{from}, {to}], type {prop:?}");
+            for by_type in [false, true] {
+                for buckets in [None, Some((1, span)), Some((3, span / 3)), Some((1, 0))] {
+                    let grouping = CreatedJobGrouping { by_type, buckets };
+                    let want = created_groups_by_filter(&jobs, from, to, ty, grouping);
+                    for server in [&one, &two] {
+                        let got = server
+                            .created_job_aggregates(from, to, ty, grouping)
+                            .expect("aggregate read");
+                        assert_eq!(
+                            got, want,
+                            "window [{from}, {to}], type {ty:?}, grouping {grouping:?}"
+                        );
+                    }
+                }
             }
         }
     }
+}
+
+/// The statistics routes never visit rows, so they have no row budget
+/// (#3949): over a store where a bulk walk exceeds a (small, test) budget,
+/// the global statistics still count every job.
+#[tokio::test]
+async fn job_statistics_succeed_over_more_rows_than_the_budget() {
+    let server = seeded(12, 0, 0).await;
+    let n = server.store.jobs().len();
+    let small = n / 2;
+    let walk =
+        server.for_each_matching_job_paged(Vec::new(), true, &|_| true, 1, small, &mut |_| {});
+    assert!(
+        matches!(walk, Err(JobsReadError::RowBudget { .. })),
+        "the bulk walk exceeds a budget of {small}: {walk:?}"
+    );
+    let r = server
+        .get_global_job_statistics_impl(&models::GetGlobalJobStatisticsQueryParams {
+            from: chrono::DateTime::<chrono::Utc>::from_timestamp_millis(0).expect("ts"),
+            to: chrono::DateTime::<chrono::Utc>::from_timestamp_millis(i64::MAX / 4_000)
+                .expect("ts"),
+            job_type: None,
+        })
+        .await;
+    let Ok(apis::job::GetGlobalJobStatisticsResponse::Status200_GlobalJobMetrics(m)) = r else {
+        panic!("global statistics failed: {r:?}");
+    };
+    assert_eq!(m.created.count, n as i64);
 }
 
 /// The bulk read walks each shard with its own cursor (#3949 A): no shard
@@ -1091,9 +1133,14 @@ async fn bulk_job_read_does_not_reread_rows_across_shards() {
     for page_rows in [1, 2, 3] {
         let mut got = Vec::new();
         let scanned = server
-            .for_each_matching_job_paged(Vec::new(), true, &|_| true, page_rows, &mut |j| {
-                got.push(j.key)
-            })
+            .for_each_matching_job_paged(
+                Vec::new(),
+                true,
+                &|_| true,
+                page_rows,
+                JOB_SEARCH_ROW_BUDGET,
+                &mut |j| got.push(j.key),
+            )
             .expect("bulk read");
         got.sort_unstable();
         got.dedup();
@@ -1175,7 +1222,14 @@ async fn bulk_job_read_does_not_rescan_hot_rows_per_cold_page() {
     let cold = |j: &readstore::JobRow| j.state == nanobpmn_engine_core::JobState::Completed;
     let mut got = Vec::new();
     let scanned = server
-        .for_each_matching_job_paged(Vec::new(), false, &cold, 1, &mut |j| got.push(j.key))
+        .for_each_matching_job_paged(
+            Vec::new(),
+            false,
+            &cold,
+            1,
+            JOB_SEARCH_ROW_BUDGET,
+            &mut |j| got.push(j.key),
+        )
         .expect("bulk read");
     assert_eq!(got.len(), 6, "every cold job visited");
     // Each table is scanned once, plus at most one has-more probe per page.
@@ -1223,14 +1277,21 @@ async fn bulk_job_read_visits_a_job_archived_between_walks_once() {
     let mut got = Vec::new();
     let mut archived = false;
     server
-        .for_each_matching_job_paged(Vec::new(), true, &|_| true, 1, &mut |j| {
-            got.push(j.key);
-            if !archived {
-                archived = true;
-                // The archiver runs mid-walk, after hot jobs were visited.
-                assert_eq!(server.store.archive_cold_jobs(u64::MAX, 1, 100), 4);
-            }
-        })
+        .for_each_matching_job_paged(
+            Vec::new(),
+            true,
+            &|_| true,
+            1,
+            JOB_SEARCH_ROW_BUDGET,
+            &mut |j| {
+                got.push(j.key);
+                if !archived {
+                    archived = true;
+                    // The archiver runs mid-walk, after hot jobs were visited.
+                    assert_eq!(server.store.archive_cold_jobs(u64::MAX, 1, 100), 4);
+                }
+            },
+        )
         .expect("bulk read");
     let unique: std::collections::HashSet<u64> = got.iter().copied().collect();
     assert_eq!(unique.len(), got.len(), "a job was visited twice: {got:?}");

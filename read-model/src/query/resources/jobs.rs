@@ -593,6 +593,104 @@ pub fn job_on(conn: &Connection, key: i64) -> Result<Option<JobRow>, ReadModelEr
     Ok(None)
 }
 
+/// One group of [`created_job_aggregates`]: the jobs created in one
+/// `(type, bucket)` group, and the latest creation instant among them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreatedJobAgg {
+    /// The group's job type; `None` when the read was not grouped by type.
+    pub job_type: Option<String>,
+    /// The time bucket; `0` when the read was not bucketed.
+    pub bucket: u64,
+    /// Jobs in the group.
+    pub count: u64,
+    /// `MAX(created_at_ms)` over the group.
+    pub last_ms: u64,
+}
+
+/// How [`created_job_aggregates`] groups the jobs it counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CreatedJobGrouping {
+    /// `GROUP BY job_type`.
+    pub by_type: bool,
+    /// `GROUP BY` the time bucket `min((created - from) / resolution, last)`:
+    /// `(resolution_ms, last_bucket)`. The last bucket is `to`-inclusive.
+    pub buckets: Option<(u64, u64)>,
+}
+
+/// `COUNT(*)` and `MAX(created_at_ms)` of the jobs (hot and cold, #3979)
+/// created within `[from_ms, to_ms]` (inclusive; an unknown creation instant,
+/// `0`, never counts) whose type is `job_type` (any when `None`), grouped as
+/// `grouping` says (#3949). One SQL aggregate: it visits no rows in Rust and
+/// has no row budget, and as one statement it reads one snapshot, so a job
+/// the archiver moves from hot to cold is counted exactly once.
+pub fn created_job_aggregates(
+    conn: &Connection,
+    from_ms: u64,
+    to_ms: u64,
+    job_type: Option<&str>,
+    grouping: CreatedJobGrouping,
+) -> Result<Vec<CreatedJobAgg>, ReadModelError> {
+    let to_i = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
+    let mut params: Vec<(&str, rusqlite::types::Value)> = vec![
+        (
+            ":from",
+            rusqlite::types::Value::Integer(to_i(from_ms.max(1))),
+        ),
+        (":to", rusqlite::types::Value::Integer(to_i(to_ms))),
+    ];
+    let type_where = match job_type {
+        Some(t) => {
+            params.push((":type", rusqlite::types::Value::Text(t.to_string())));
+            " AND job_type = :type"
+        }
+        None => "",
+    };
+    let type_col = if grouping.by_type { "job_type" } else { "NULL" };
+    let bucket_col = match grouping.buckets {
+        Some((resolution, last)) => {
+            params.push((
+                ":res",
+                rusqlite::types::Value::Integer(to_i(resolution.max(1))),
+            ));
+            params.push((":last", rusqlite::types::Value::Integer(to_i(last))));
+            // The window's own `from` (not the `>= 1` clamp of `:from`).
+            params.push((":origin", rusqlite::types::Value::Integer(to_i(from_ms))));
+            "MIN((c - :origin) / :res, :last)"
+        }
+        None => "0",
+    };
+    let inner = |table: &str| {
+        format!(
+            "SELECT job_type, {CREATED_AT_SORT} AS c FROM {table} \
+             WHERE {CREATED_AT_SORT} >= :from AND {CREATED_AT_SORT} <= :to{type_where}"
+        )
+    };
+    let sql = format!(
+        "SELECT {type_col}, {bucket_col}, COUNT(*), MAX(c) FROM ({} UNION ALL {}) GROUP BY 1, 2",
+        inner(JOBS.table),
+        inner(JOBS_COLD.table)
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let bound: Vec<(&str, &dyn rusqlite::ToSql)> = params
+        .iter()
+        .map(|(n, v)| (*n, v as &dyn rusqlite::ToSql))
+        .collect();
+    let rows = stmt.query_map(bound.as_slice(), |r| {
+        let n = |i: usize| r.get::<_, i64>(i).map(|v| u64::try_from(v).unwrap_or(0));
+        Ok(CreatedJobAgg {
+            job_type: r.get::<_, Option<String>>(0)?,
+            bucket: n(1)?,
+            count: n(2)?,
+            last_ms: n(3)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
 /// The job rows for `keys` read through `conn`, in `keys` order (absent keys
 /// are skipped). Keys bind in chunks of at most [`crate::PUSHDOWN_MAX_IN`], so
 /// every statement stays key-constrained and under SQLite's bind-parameter
