@@ -1523,3 +1523,45 @@ fn torn_console_settings_refuse_the_copy() {
     let dest = temp_dir("torn-settings-dest2");
     node.copy(&dest).unwrap();
 }
+
+/// #4329 review: a copy is adopted only by a node configured with the copied
+/// journal and read model. Any other path is refused before the manifest is
+/// retired, so correcting the configuration still adopts the copy.
+#[test]
+fn a_copy_is_refused_unless_the_node_opens_its_stores() {
+    let node = Node::loaded("store-paths", 0);
+    let dest = temp_dir("store-paths-dest");
+    let elsewhere = temp_dir("store-paths-elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    node.copy(&dest).unwrap();
+    let (journal, db) = (dest.join("journal.jsonl"), dest.join("read-model.sqlite"));
+    for (j, d) in [
+        (Some(journal.clone()), Some(dest.join("history.sqlite"))),
+        (
+            Some(journal.clone()),
+            Some(elsewhere.join("read-model.sqlite")),
+        ),
+        (Some(journal.clone()), None),
+        (Some(elsewhere.join("journal.jsonl")), Some(db.clone())),
+        (None, Some(db.clone())),
+    ] {
+        assert!(
+            matches!(
+                check_store_paths(&dest, j.as_deref(), d.as_deref()),
+                Err(BaseCopyError::Adoption(_))
+            ),
+            "{j:?} {d:?}"
+        );
+        assert!(dest.join(MANIFEST_NAME).exists());
+    }
+    // The same directory under another spelling is still the copy.
+    let spelled = dest.join(".").join("read-model.sqlite");
+    check_store_paths(&dest, Some(&journal), Some(&spelled)).unwrap();
+    startup_check(&dest, None).unwrap();
+    // An adopted copy, like any ordinary node directory, is not restricted.
+    let renamed = dest.join("history.sqlite");
+    check_store_paths(&dest, Some(&journal), Some(&renamed)).unwrap();
+    // A crash part-way through adoption keeps the restriction.
+    fs::write(dest.join(ADOPTING_NAME), b"{}").unwrap();
+    assert!(check_store_paths(&dest, Some(&journal), Some(&renamed)).is_err());
+}

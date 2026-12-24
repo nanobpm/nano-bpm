@@ -1230,7 +1230,8 @@ pub enum BaseCopyError {
     /// itself is unreadable.
     Corrupt(String),
     /// The copy is intact but cannot be adopted as configured (its read
-    /// model's history-archive provenance cannot be translated).
+    /// model's history-archive provenance cannot be translated, or the node is
+    /// configured with other stores than the copied ones).
     Adoption(String),
     Io(io::Error),
 }
@@ -1462,6 +1463,50 @@ pub fn startup_check(dir: &Path, archive: Option<&ArchiveBinding>) -> Result<(),
         persisted("adoption marker removed").map_err(BaseCopyError::Io)?;
     }
     Ok(())
+}
+
+/// Refuses to adopt the copy in `dir` unless the node is configured with the
+/// copy's own stores (#4329): the journal in `dir`, and `dir`'s
+/// `read-model.sqlite`. Any other read-model path would open an empty store
+/// and leave the copied one, and the terminal archive beside it, unread, so
+/// completed history would be gone without an error. Run before
+/// [`startup_check`], which retires the manifest; a directory holding no copy
+/// awaiting adoption passes.
+pub fn check_store_paths(
+    dir: &Path,
+    journal: Option<&Path>,
+    read_model: Option<&Path>,
+) -> Result<(), BaseCopyError> {
+    if !dir.join(MANIFEST_NAME).exists() && !dir.join(ADOPTING_NAME).exists() {
+        return Ok(());
+    }
+    let in_copy = |path: &Path| same_dir(parent_dir(path), dir);
+    if !journal.is_some_and(in_copy) {
+        return Err(BaseCopyError::Adoption(format!(
+            "the configured journal is {}; it must be in the copy's directory {}",
+            journal.map_or_else(|| "not set".to_string(), |p| p.display().to_string()),
+            dir.display()
+        )));
+    }
+    // By name as well as directory: the terminal archive is found beside the
+    // read model from the configured path.
+    let own = |p: &Path| in_copy(p) && p.file_name().is_some_and(|n| n == "read-model.sqlite");
+    if !read_model.is_some_and(own) {
+        return Err(BaseCopyError::Adoption(format!(
+            "the configured read model is {}; it must be the copied {}",
+            read_model.map_or_else(|| "not set".to_string(), |p| p.display().to_string()),
+            dir.join("read-model.sqlite").display()
+        )));
+    }
+    Ok(())
+}
+
+/// The directory holding `path` (`.` for a bare file name).
+pub fn parent_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    }
 }
 
 /// Translates the read model's history-archive provenance of the copy in

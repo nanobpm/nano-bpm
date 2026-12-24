@@ -241,10 +241,7 @@ pub(crate) fn archive_binding(
 fn copy_dirs(journal: Option<&Path>, db: Option<&Path>) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     for path in [journal, db].into_iter().flatten() {
-        let dir = match path.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
-            _ => PathBuf::from("."),
-        };
+        let dir = basecopy::parent_dir(path).to_path_buf();
         if !dirs.contains(&dir) {
             dirs.push(dir);
         }
@@ -254,14 +251,17 @@ fn copy_dirs(journal: Option<&Path>, db: Option<&Path>) -> Vec<PathBuf> {
 
 /// Checks every directory a base copy may have been restored into, before any
 /// store is opened or changed (#4329). A copy cut off mid-way, or one that
-/// fails its checksums, ends the process. A verified copy's check is retired
+/// fails its checksums or is not the store the node is configured to open,
+/// ends the process. A verified copy's check is retired
 /// by the check itself, so a crash later in this start is harmless. Adopting a
 /// copy translates its read model's history-archive provenance to the archive
 /// this node is configured with.
 pub(crate) fn check_restored_copies(journal: Option<&Path>, db: Option<&Path>) {
     let archive = archive_binding(crate::archive_target_from_env().as_ref());
     for dir in copy_dirs(journal, db) {
-        if let Err(e) = basecopy::startup_check(&dir, archive.as_ref()) {
+        let checked = basecopy::check_store_paths(&dir, journal, db)
+            .and_then(|()| basecopy::startup_check(&dir, archive.as_ref()));
+        if let Err(e) = checked {
             tracing::error!("{}: {e}", dir.display());
             eprintln!("nanobpm: refusing to start on {}: {e}", dir.display());
             std::process::exit(2);
