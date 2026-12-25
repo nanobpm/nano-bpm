@@ -28007,6 +28007,7 @@ impl ServerImpl {
             &self.staged_observer_lineages,
             partition,
             deadline,
+            || self.leads_published_manual_promotion(partition),
         )
     }
 
@@ -40943,11 +40944,17 @@ impl StagedObserverLineages {
 /// `p`. Decided under the lease lock, which
 /// [`StagedObserverLineages::stage_unless_handing_off`] also holds, so a
 /// hand-off admitted here can never overlap a staging of `p`.
+///
+/// `published` re-checks, under the same lock, whether this node now leads
+/// `p` through a PUBLISHED manual promotion (#3772 review): a request that
+/// passed the caller's early guard and was delayed until after publication
+/// cleared the staged flag is refused here, never handed the vote.
 fn reserve_handoff_unless_staged(
     handoff_gated: &std::sync::Mutex<std::collections::HashMap<u64, std::time::Instant>>,
     staged: &std::sync::Mutex<std::collections::BTreeSet<u64>>,
     p: u64,
     deadline: std::time::Instant,
+    published: impl FnOnce() -> bool,
 ) -> bool {
     let mut gated = handoff_gated.lock().unwrap_or_else(|e| e.into_inner());
     if gated.contains_key(&p)
@@ -40955,6 +40962,7 @@ fn reserve_handoff_unless_staged(
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .contains(&p)
+        || published()
     {
         return false;
     }
