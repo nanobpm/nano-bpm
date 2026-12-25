@@ -4115,12 +4115,16 @@ async fn a_handoff_receiver_registration_ends_with_the_attempt() {
     // #4303 review: a clean failure keeps the receiver for a retry by the
     // SAME incumbent (its catch-up progress survives), never for another.
     assert!(
-        node.is_durable_handoff_receiver_of(p, &receiver, observer),
+        node.is_durable_handoff_receiver_of(p, &receiver, observer, 100),
         "a clean failure keeps the same incumbent's receiver"
     );
     assert!(
-        !node.is_durable_handoff_receiver_of(p, &receiver, observer + 1),
+        !node.is_durable_handoff_receiver_of(p, &receiver, observer + 1, 100),
         "a different incumbent never confirms on it"
+    );
+    assert!(
+        !node.is_durable_handoff_receiver_of(p, &receiver, observer, 101),
+        "a higher-epoch lineage of the same incumbent never confirms on it"
     );
     node.handle_handoff_complete(p, 100, 1).await;
     assert!(

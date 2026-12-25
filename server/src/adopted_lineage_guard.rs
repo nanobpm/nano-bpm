@@ -116,6 +116,7 @@ pub(crate) fn admitted_leader(
 /// Whether a durable hand-off receiver registered for `registered` (`None`:
 /// unknown) may serve a hand-off from `incumbent` (#4303 review). Pure. An
 /// unbound registration is accepted (it is dropped on a clean failure).
+/// Applied to both the incumbent node and the offered lineage epoch.
 pub(crate) fn receiver_bound_to(registered: Option<u64>, incumbent: u64) -> bool {
     registered.is_none_or(|r| r == incumbent)
 }

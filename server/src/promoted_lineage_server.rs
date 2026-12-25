@@ -969,27 +969,30 @@ impl ServerImpl {
 
     /// Records `part` as the fresh durable hand-off receiver of `p` (#4303
     /// review), built on an emptied member directory for the hand-off from
-    /// `incumbent` (`None`: unknown): the only core that may receive the vote
-    /// (see [`Self::is_durable_handoff_receiver`]).
+    /// `incumbent` offering lineage epoch `epoch` (`None`: unknown): the only
+    /// core that may receive the vote (see
+    /// [`Self::is_durable_handoff_receiver`]).
     pub(crate) fn note_durable_handoff_receiver(
         &self,
         p: u64,
         part: &Arc<crate::raft::RaftPartition>,
         incumbent: Option<u64>,
+        epoch: Option<u64>,
     ) {
         self.durable_handoff_receiver
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(p, (Arc::downgrade(part), incumbent));
+            .insert(p, (Arc::downgrade(part), incumbent, epoch));
     }
 
-    /// The incumbent the registered durable receiver of `p` was built for.
-    pub(crate) fn durable_handoff_receiver_incumbent(&self, p: u64) -> Option<u64> {
+    /// The incumbent node and offered lineage epoch the registered durable
+    /// receiver of `p` was built for.
+    pub(crate) fn durable_handoff_receiver_binding(&self, p: u64) -> (Option<u64>, Option<u64>) {
         self.durable_handoff_receiver
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&p)
-            .and_then(|(_, i)| *i)
+            .map_or((None, None), |(_, i, e)| (*i, *e))
     }
 
     /// Forgets this node's in-memory hand-off reservation of `p` after a
@@ -1007,7 +1010,7 @@ impl ServerImpl {
             .durable_handoff_receiver
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if reg.get(&p).is_some_and(|(_, i)| i.is_none()) {
+        if reg.get(&p).is_some_and(|(_, i, _)| i.is_none()) {
             reg.remove(&p);
         }
     }
@@ -1040,23 +1043,24 @@ impl ServerImpl {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .get(&p)
-                .is_some_and(|(w, _)| std::ptr::eq(w.as_ptr(), Arc::as_ptr(core)))
+                .is_some_and(|(w, _, _)| std::ptr::eq(w.as_ptr(), Arc::as_ptr(core)))
     }
 
     /// Whether `core` is the durable receiver built for the hand-off of `p`
-    /// from `incumbent` (#4303 review): a receiver built for another
-    /// incumbent holds that one's lineage and must be rebuilt.
+    /// from `incumbent` offering lineage epoch `epoch` (#4303 review): a
+    /// receiver built for another incumbent, or for another lineage epoch of
+    /// the same incumbent, holds that lineage and must be rebuilt.
     pub(crate) fn is_durable_handoff_receiver_of(
         &self,
         p: u64,
         core: &Arc<crate::raft::RaftPartition>,
         incumbent: u64,
+        epoch: u64,
     ) -> bool {
+        let (bound_node, bound_epoch) = self.durable_handoff_receiver_binding(p);
         self.is_durable_handoff_receiver(p, core)
-            && crate::adopted_lineage_guard::receiver_bound_to(
-                self.durable_handoff_receiver_incumbent(p),
-                incumbent,
-            )
+            && crate::adopted_lineage_guard::receiver_bound_to(bound_node, incumbent)
+            && crate::adopted_lineage_guard::receiver_bound_to(bound_epoch, epoch)
     }
 
     /// Whether this node confirmed a hand-off of `p` this process lifetime
@@ -1364,7 +1368,7 @@ impl ServerImpl {
                 // the reserved member directory IS the hand-off receiver:
                 // register it before publication, so a retry never rebuilds it.
                 if handoff_receiver {
-                    self.note_durable_handoff_receiver(p, &part, Some(adopted.leader));
+                    self.note_durable_handoff_receiver(p, &part, Some(adopted.leader), None);
                 }
                 // #4280 review: a reserved hand-off may complete on this
                 // replacement; it accepts no proposal until the durable

@@ -2292,9 +2292,16 @@ type BroadcastRoutingGate = Arc<
 >;
 
 /// Per partition, the durable hand-off receiver core (Weak) and the
-/// incumbent it was built for (`None`: unknown; #4303 review).
-type DurableHandoffReceivers =
-    std::collections::HashMap<u64, (std::sync::Weak<crate::raft::RaftPartition>, Option<u64>)>;
+/// incumbent node and offered lineage epoch it was built for (`None`:
+/// unknown; #4303 review).
+type DurableHandoffReceivers = std::collections::HashMap<
+    u64,
+    (
+        std::sync::Weak<crate::raft::RaftPartition>,
+        Option<u64>,
+        Option<u64>,
+    ),
+>;
 
 #[derive(Clone)]
 pub struct ServerImpl {
@@ -27850,12 +27857,25 @@ impl ServerImpl {
                 cur.is_some(),
                 self.i_lead_raft(partition),
                 member_dir.is_some(),
-                cur.as_ref()
-                    .is_some_and(|c| self.is_durable_handoff_receiver_of(partition, c, incumbent)),
+                cur.as_ref().is_some_and(|c| {
+                    self.is_durable_handoff_receiver_of(
+                        partition,
+                        c,
+                        incumbent,
+                        incumbent_epoch.saturating_add(1),
+                    )
+                }),
             ) {
                 let guard = self.partition_rebuild_lock(partition).lock_owned().await;
                 if !self
-                    .rebuild_as_receiver_on(partition, incumbent, None, guard, member_dir.clone())
+                    .rebuild_as_receiver_on(
+                        partition,
+                        incumbent,
+                        None,
+                        guard,
+                        member_dir.clone(),
+                        Some(incumbent_epoch.saturating_add(1)),
+                    )
                     .await
                 {
                     // #4303 review: the competing durable core may still be
@@ -29071,7 +29091,7 @@ impl ServerImpl {
         expected: Option<(u64, u64)>,
         rebuild_guard: tokio::sync::OwnedMutexGuard<()>,
     ) -> bool {
-        self.rebuild_as_receiver_on(p, leader_node, expected, rebuild_guard, None)
+        self.rebuild_as_receiver_on(p, leader_node, expected, rebuild_guard, None, None)
             .await
     }
 
@@ -29086,6 +29106,7 @@ impl ServerImpl {
         expected: Option<(u64, u64)>,
         _rebuild_guard: tokio::sync::OwnedMutexGuard<()>,
         durable_dir: Option<PathBuf>,
+        handoff_epoch: Option<u64>,
     ) -> bool {
         use crate::raft::RaftPartition;
         // #3704 review: the fast path is only for a COMPLETED adoption; while
@@ -29178,7 +29199,7 @@ impl ServerImpl {
             Ok(part) => {
                 let part = Arc::new(part);
                 if replacement_durable {
-                    self.note_durable_handoff_receiver(p, &part, Some(leader_node));
+                    self.note_durable_handoff_receiver(p, &part, Some(leader_node), handoff_epoch);
                 }
                 // #3704 review: pin, then publish (see the helper).
                 self.publish_rebuilt_receiver(
@@ -29334,7 +29355,7 @@ impl ServerImpl {
             .raft
             .get(p)
             .is_some_and(|old| self.is_durable_handoff_receiver(p, &old));
-        let predecessor_incumbent = self.durable_handoff_receiver_incumbent(p);
+        let predecessor_binding = self.durable_handoff_receiver_binding(p);
         let Some((adopted_receiver, disposable, durable_voter)) =
             self.adopted_recovery_gate(p, me).await
         else {
@@ -29481,7 +29502,12 @@ impl ServerImpl {
                 );
                 let part = Arc::new(part);
                 if handoff_receiver {
-                    self.note_durable_handoff_receiver(p, &part, predecessor_incumbent);
+                    self.note_durable_handoff_receiver(
+                        p,
+                        &part,
+                        predecessor_binding.0,
+                        predecessor_binding.1,
+                    );
                 }
                 // #3704 / #4280 review: pin, hold, then publish (see the helper).
                 self.publish_recovered_group(
