@@ -480,7 +480,7 @@ fn digest_in_txn(conn: &Connection, plan: &DigestPlan) -> rusqlite::Result<Histo
         }
         let mut sources: Vec<&str> = vec![name.as_str()];
         for (whole, part) in MERGED_TABLES {
-            if *whole == name && table_has_columns(conn, part, cols)? {
+            if *whole == name && table_has_columns(conn, name, part, cols, &plan.not_compared)? {
                 sources.push(part);
             }
         }
@@ -493,14 +493,19 @@ fn digest_in_txn(conn: &Connection, plan: &DigestPlan) -> rusqlite::Result<Histo
     })
 }
 
-/// Whether `table` exists on `conn`, and has every column in `cols` if it
-/// does. Absent is `false` (a peer that predates the part); present but
-/// missing a planned column is an error, because silently skipping the part
-/// would drop its rows from the logical table on this peer only.
+/// Whether `table` (a part of the logical table `whole`) exists on `conn`,
+/// with exactly the planned columns of `whole`. Absent is `false` (a peer
+/// that predates the part). Present but missing a planned column is an
+/// error, because silently skipping the part would drop its rows from the
+/// logical table on this peer only. Present with a column the whole's
+/// projection neither hashes nor names in `not_compared` is an error too:
+/// that column's values would go unchecked while the result read as a match.
 fn table_has_columns(
     conn: &Connection,
+    whole: &str,
     table: &str,
     cols: &BTreeSet<String>,
+    not_compared: &BTreeSet<NotCompared>,
 ) -> rusqlite::Result<bool> {
     let mut stmt = conn.prepare("SELECT name FROM pragma_table_info(?1)")?;
     let present = stmt
@@ -514,12 +519,26 @@ fn table_has_columns(
         .filter(|c| !present.contains(*c))
         .map(String::as_str)
         .collect();
-    if missing.is_empty() {
+    if !missing.is_empty() {
+        return Err(rusqlite::Error::InvalidParameterName(format!(
+            "{table} exists but lacks planned columns {missing:?}; \
+             its rows cannot be merged into the logical table"
+        )));
+    }
+    let uncovered: Vec<&str> = present
+        .iter()
+        .filter(|c| {
+            !cols.contains(*c)
+                && !not_compared.contains(&NotCompared::Column(whole.to_string(), (*c).clone()))
+        })
+        .map(String::as_str)
+        .collect();
+    if uncovered.is_empty() {
         Ok(true)
     } else {
         Err(rusqlite::Error::InvalidParameterName(format!(
-            "{table} exists but lacks planned columns {missing:?}; \
-             its rows cannot be merged into the logical table"
+            "{table} has columns {uncovered:?} that the {whole} projection \
+             neither compares nor names as left out; its rows cannot be merged"
         )))
     }
 }

@@ -641,3 +641,23 @@ fn an_existing_cold_table_missing_planned_columns_is_rejected() {
     let err = digest_file(&src, &plan).unwrap_err();
     assert!(err.to_string().contains("jobs_cold"), "{err}");
 }
+
+#[test]
+fn a_cold_only_column_is_not_silently_skipped() {
+    // Both peers: `jobs_cold` carries a column `jobs` lacks (the additive
+    // reconcile keeps extra columns). Its values must not go unchecked
+    // under a merged scan that hashes only the hot projection.
+    let dir = TempDir::new("cold-extra");
+    let src = dir.file("src.sqlite");
+    seeded_store(&src, 10);
+    exec(
+        &src,
+        "ALTER TABLE jobs_cold ADD COLUMN legacy_value INTEGER",
+    );
+    let conn = open_for_digest(&src).unwrap();
+    let info = schema_info(&conn).unwrap();
+    let plan = DigestPlan::between(&info, &info).unwrap();
+    drop(conn);
+    let err = digest_file(&src, &plan).unwrap_err();
+    assert!(err.to_string().contains("legacy_value"), "{err}");
+}
