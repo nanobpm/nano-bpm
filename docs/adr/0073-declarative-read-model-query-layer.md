@@ -83,7 +83,7 @@ file-backed store it is backed by a bounded pool of read-only connections to the
 separate from the writer connection, so a slow search blocks neither the exporter nor other
 searches. Each call runs inside one read transaction (one consistent committed snapshot), rolled
 back on return. The pool opens connections lazily up to `NANOBPMN_READ_POOL_SIZE` (default 4,
-minimum 1) per store; a caller that finds them all busy waits for one rather than falling back to
+minimum 2) per store; a caller that finds them all busy waits for one rather than falling back to
 the writer. A long reader only delays how far a checkpoint can advance; it never blocks the writer.
 In-memory stores (engine-wasm, `:memory:`, `file:` URIs) keep reading through their single
 connection.
