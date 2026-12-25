@@ -20,6 +20,22 @@ impl ServerImpl {
             .store(true, Ordering::Release);
     }
 
+    /// Reserves a manual promotion on this node (#4447) until the guard is
+    /// dropped. While reserved, [`Self::promotion_lineages_report`] lists
+    /// this node as an incumbent: a peer promoting concurrently then finds
+    /// it reachable and refuses. The reservation is taken before discovery,
+    /// so of two overlapping promotions at least one sees the other (both
+    /// refusing is the safe outcome; the operator retries one).
+    pub(crate) fn reserve_promotion(&self) -> PromotionReservation {
+        self.promotion_reservation.store(true, Ordering::SeqCst);
+        PromotionReservation(self.promotion_reservation.clone())
+    }
+
+    /// Whether a promotion reservation is live on this node.
+    pub(crate) fn promotion_reserved(&self) -> bool {
+        self.promotion_reservation.load(Ordering::SeqCst)
+    }
+
     /// The witnesses a promotion must consult: the configured voters plus
     /// this node's own current-lineage incumbents and those discovered from
     /// peer observers. Refuses on a node that is not an observer.
@@ -80,8 +96,22 @@ impl ServerImpl {
                 serde_json::json!({ "detail": "lineage recovery in progress" }),
             );
         }
-        let num_partitions = self.engine.topology().num_partitions;
-        let incumbents = self.current_lineage_incumbents(num_partitions);
+        let topology = self.engine.topology().clone();
+        let num_partitions = topology.num_partitions;
+        // #4447: a partition this node does not host (e.g. skipped at boot
+        // because its log is fenced) contributes no voters, so a list without
+        // it could omit that partition's incumbent: report inconclusive.
+        // Only observers are asked (an observer hosts every partition).
+        if topology.is_local_observer() && (0..num_partitions).any(|p| self.raft.get(p).is_none()) {
+            return (
+                503,
+                serde_json::json!({ "detail": "lineage state incomplete" }),
+            );
+        }
+        let mut incumbents = self.current_lineage_incumbents(num_partitions);
+        if self.promotion_reserved() {
+            incumbents.push(topology.node_id);
+        }
         (200, serde_json::json!({ "incumbents": incumbents }))
     }
 
@@ -99,5 +129,15 @@ impl ServerImpl {
             out.push(u32::try_from(v.as_u64()?).ok()?);
         }
         Some(out)
+    }
+}
+
+/// A live promotion reservation (#4447); released on drop, so a refused or
+/// failed promotion never blocks a retry.
+pub(crate) struct PromotionReservation(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for PromotionReservation {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
     }
 }

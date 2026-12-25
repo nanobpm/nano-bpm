@@ -2756,6 +2756,11 @@ pub struct ServerImpl {
     /// of rebuilding live lineages at a reused epoch.
     observer_promotion: Arc<tokio::sync::Mutex<Option<CompletedObserverPromotion>>>,
     pub(crate) lineage_discovery_authoritative: Arc<AtomicBool>,
+    /// A manual observer promotion in flight on this node (#4447): set
+    /// BEFORE peer lineage discovery and cleared when the promotion returns,
+    /// so a peer's discovery sees this node as an incumbent while it may
+    /// still become one.
+    pub(crate) promotion_reservation: Arc<AtomicBool>,
     /// The read-model projections of partitions this node leads through a
     /// manual promotion (#3732).
     promoted: Arc<PromotedProjections>,
@@ -3717,6 +3722,7 @@ impl ServerImpl {
             promotion_epoch: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             observer_promotion: Arc::new(tokio::sync::Mutex::new(None)),
             lineage_discovery_authoritative: Arc::new(AtomicBool::new(!raft_enabled())),
+            promotion_reservation: Arc::new(AtomicBool::new(false)),
             promoted: Arc::new(PromotedProjections::default()),
             staged_observer_lineages: Arc::new(std::sync::Mutex::new(
                 std::collections::BTreeSet::new(),
@@ -27108,6 +27114,9 @@ impl ServerImpl {
     ) -> Result<Vec<ObserverPromotion>, ObserverPromotionError> {
         use nano_server_runtime::observer_promotion::{decide_promotion, preflight_partitions};
         let topology = self.engine.topology().clone();
+        // #4447: reserve BEFORE asking the peers, so two concurrent promotions
+        // each see the other (released on every exit path).
+        let _reservation = self.reserve_promotion();
         let voters = self.promotion_voters(&topology).await?;
         let mut reachable = Vec::with_capacity(voters.len());
         for &v in &voters {
