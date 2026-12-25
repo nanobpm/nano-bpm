@@ -57,6 +57,8 @@ mod search_handler_bench;
 mod search_window;
 #[cfg(test)]
 mod search_window_tests;
+#[cfg(test)]
+mod variable_search_bench;
 // Always built (not console-gated): the REST poll registry feeds the published
 // `nanobpm_job_type_workers` gauge on every build — only the console *routes*
 // that render the data stay feature-gated (issue #1294).
@@ -27142,8 +27144,17 @@ impl ServerImpl {
                 .raft
                 .get(p)
                 .and_then(|part| part.raft.metrics().borrow().last_applied.map(|l| l.index));
-            staged.stage(p);
-            let prev = self.reserve_recovery_epoch(p, epoch);
+            // #3772 review: staging and an incumbent hand-off exclude each
+            // other on the hand-off lease, so an admitted hand-off can never
+            // run against (or rewrite the voters and register of) a staged
+            // member: a partition with a hand-off in flight fails the
+            // promotion and rolls everything back.
+            let admitted = staged.stage_unless_handing_off(&self.handoff_gated, p);
+            let prev = if admitted {
+                self.reserve_recovery_epoch(p, epoch)
+            } else {
+                None
+            };
             if let Some(prev) = prev {
                 reserved.push((p, epoch, prev));
             }
@@ -27217,29 +27228,18 @@ impl ServerImpl {
                 }
             }
         }
-        // #3703: make every promoted lineage durable before it accepts a write.
-        self.persist_promoted_lineage(
+        // Phase 2: every partition is promoted. Publish them as one step
+        // (#3772), then announce each and re-add the members as learners,
+        // then fence returning voters.
+        self.publish_promoted_lineage(
             root.as_deref(),
             (me, generation, n),
             &promoted_parts,
             &epochs,
             &reserved,
+            staged,
         )
         .await?;
-        // #4280 review: the marker committed; only now retire the adoptions.
-        self.retire_adoptions_after_promotion_commit(&promoted_parts)
-            .await;
-        // #3732: project every promoted partition locally before it accepts
-        // a write, so recovered and new instances are readable here.
-        let promoted: Vec<u64> = promoted_parts.iter().map(|(p, _, _)| *p).collect();
-        self.project_promoted_partitions(&promoted).await;
-        // Phase 2: every partition is promoted. Publish them (unstage), then
-        // announce each and re-add the members as learners, then fence
-        // returning voters.
-        for (_, _, part) in &promoted_parts {
-            part.release_proposals();
-        }
-        drop(staged);
         let mut fenced = Vec::with_capacity(promoted_parts.len());
         for (p, epoch, part) in &promoted_parts {
             self.announce_promoted_partition(part, *p, *epoch).await;
@@ -27530,10 +27530,13 @@ impl ServerImpl {
         }
         // #3590: a manually promoted observer never hands its partition to
         // an automatic request, even from an older or unaware node; only the
-        // operator hand-back command moves it.
-        if self
-            .partition_led_by_live_promoted_observer(partition)
-            .await
+        // operator hand-back command moves it. Nor does one that is only
+        // staged (#3772): publish decides on its register and its vote.
+        // Staged first: a promotion published in between is caught second.
+        if self.observer_lineage_staged(partition)
+            || self
+                .partition_led_by_live_promoted_observer(partition)
+                .await
         {
             let epoch = self.current_app_epoch(partition);
             tracing::warn!(
@@ -28002,12 +28005,13 @@ impl ServerImpl {
             configured.max(self.handoff_catchup_ceiling())
         };
         let deadline = std::time::Instant::now() + pause;
-        let mut gated = self.handoff_gated.lock().unwrap_or_else(|e| e.into_inner());
-        if gated.contains_key(&partition) {
-            return false;
-        }
-        gated.insert(partition, deadline);
-        true
+        reserve_handoff_unless_staged(
+            &self.handoff_gated,
+            &self.staged_observer_lineages,
+            partition,
+            deadline,
+            || self.leads_published_manual_promotion(partition),
+        )
     }
 
     /// Extend the completion write-pause for `partition` to at least `until`, so
@@ -28369,7 +28373,7 @@ impl ServerImpl {
                 return false;
             }
             let rejoined = self
-                .rebuild_as_receiver_locked(p, leader_node, Some((epoch, expected)), rebuild_guard)
+                .rebuild_as_receiver_locked(p, leader_node, Some((epoch, expected)), &rebuild_guard)
                 .await;
             if rejoined {
                 tracing::info!(
@@ -28435,7 +28439,7 @@ impl ServerImpl {
                 p,
                 leader_node,
                 Some((epoch, adopted_generation)),
-                rebuild_guard,
+                &rebuild_guard,
             )
             .await
         {
@@ -28979,7 +28983,7 @@ impl ServerImpl {
     /// the rebuild succeeded.
     async fn rebuild_as_receiver(&self, p: u64, leader_node: u64) -> bool {
         let guard = self.partition_rebuild_lock(p).lock_owned().await;
-        self.rebuild_as_receiver_locked(p, leader_node, None, guard)
+        self.rebuild_as_receiver_locked(p, leader_node, None, &guard)
             .await
     }
 
@@ -28999,7 +29003,7 @@ impl ServerImpl {
         p: u64,
         leader_node: u64,
         expected: Option<(u64, u64)>,
-        _rebuild_guard: tokio::sync::OwnedMutexGuard<()>,
+        _rebuild_guard: &tokio::sync::OwnedMutexGuard<()>,
     ) -> bool {
         use crate::raft::RaftPartition;
         // #3704 review: the fast path is only for a COMPLETED adoption; while
@@ -40918,11 +40922,60 @@ impl StagedObserverLineages {
         }
     }
 
-    fn stage(&self, p: u64) {
+    /// Stages `p` unless an incumbent hand-off of `p` holds its lease
+    /// (#3772 review). Decided under the hand-off lease lock, the same lock
+    /// [`reserve_handoff_unless_staged`] decides under, so the two are
+    /// mutually exclusive (lock order: lease, then staged set).
+    fn stage_unless_handing_off(
+        &self,
+        handoff_gated: &std::sync::Mutex<std::collections::HashMap<u64, std::time::Instant>>,
+        p: u64,
+    ) -> bool {
+        let gated = handoff_gated.lock().unwrap_or_else(|e| e.into_inner());
+        if gated.contains_key(&p) {
+            return false;
+        }
         self.set.lock().unwrap_or_else(|e| e.into_inner()).insert(p);
         self.mine.lock().unwrap_or_else(|e| e.into_inner()).push(p);
+        drop(gated);
+        true
     }
 }
+
+/// Reserves the incumbent hand-off lease of `p` (#3772 review): refused when
+/// a hand-off is already in flight or a manual observer promotion staged
+/// `p`. Decided under the lease lock, which
+/// [`StagedObserverLineages::stage_unless_handing_off`] also holds, so a
+/// hand-off admitted here can never overlap a staging of `p`.
+///
+/// `published` re-checks, under the same lock, whether this node now leads
+/// `p` through a PUBLISHED manual promotion (#3772 review): a request that
+/// passed the caller's early guard and was delayed until after publication
+/// cleared the staged flag is refused here, never handed the vote.
+fn reserve_handoff_unless_staged(
+    handoff_gated: &std::sync::Mutex<std::collections::HashMap<u64, std::time::Instant>>,
+    staged: &std::sync::Mutex<std::collections::BTreeSet<u64>>,
+    p: u64,
+    deadline: std::time::Instant,
+    published: impl FnOnce() -> bool,
+) -> bool {
+    let mut gated = handoff_gated.lock().unwrap_or_else(|e| e.into_inner());
+    if gated.contains_key(&p)
+        || staged
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&p)
+        || published()
+    {
+        return false;
+    }
+    gated.insert(p, deadline);
+    true
+}
+
+#[cfg(test)]
+#[path = "handoff_staging_exclusion_tests.rs"]
+mod handoff_staging_exclusion_tests;
 
 impl Drop for StagedObserverLineages {
     fn drop(&mut self) {
