@@ -709,6 +709,13 @@ pub(crate) async fn console_catalog_admitted(
 
 /// The `/console/api/mcp/processes` response: the admitted catalog as JSON,
 /// or a 500 with `{ "error": msg }`.
+#[cfg_attr(
+    not(feature = "console"),
+    allow(
+        dead_code,
+        reason = "the console catalog is served by console builds only"
+    )
+)]
 pub(crate) async fn console_catalog_response(server: &ServerImpl) -> axum::response::Response {
     use axum::response::IntoResponse;
     match console_catalog_admitted(server, crate::mcp::mcp_enabled()).await {
