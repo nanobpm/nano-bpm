@@ -3254,7 +3254,8 @@ impl ServerImpl {
         // restored asynchronously in `raft_bootstrap`, so a live set read now is
         // incomplete and would retire running instances. The runtime sweep
         // (`reconcile_orphans_once`) reconciles them once hosted.
-        let mut reconcile_candidates = store.active_instance_candidates();
+        // The journals are still owned here, so the live set cannot change
+        // between the reads: only Active rows absent from it are read (#4311).
         let mut live_keys: std::collections::BTreeSet<Key> = std::collections::BTreeSet::new();
         let mut collected: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
         if !raft_enabled() {
@@ -3266,7 +3267,8 @@ impl ServerImpl {
         // #3448: a shard whose exporting gate holds a suffix (hard pause) is
         // not judged: its rows lag events still held, e.g. a cancel.
         store.exclude_held_suffix(&mut collected);
-        reconcile_candidates.retain(|k| orphan_candidate_in_collected(k, &collected));
+        let reconcile_candidates =
+            store.orphan_suspects(&|k| is_orphan_suspect(k, &live_keys, &collected));
         // #1604: capture any cross-partition `Opening` subscriptions whose
         // canonical target partition did not durably receive the open before a
         // crash, and pre-register them on the publication gate BEFORE this
@@ -5986,6 +5988,16 @@ fn boot_gauge_plan(remote_mode: bool, live_total: usize) -> BootGaugePlan {
 /// never judged against an incomplete live set and retired while still running.
 fn orphan_candidate_in_collected(key: Key, collected: &std::collections::BTreeSet<u64>) -> bool {
     collected.contains(&nanobpmn_engine_core::partition_of(key))
+}
+
+/// Whether an Active read row is worth judging as an orphan (#4311): its
+/// partition's live set was collected and does not hold it.
+fn is_orphan_suspect(
+    key: Key,
+    live: &std::collections::BTreeSet<Key>,
+    collected: &std::collections::BTreeSet<u64>,
+) -> bool {
+    orphan_candidate_in_collected(key, collected) && !live.contains(&key)
 }
 
 /// #3723: a partition joins the orphan reconcile only once its live set is
@@ -21174,7 +21186,7 @@ impl ServerImpl {
     ) -> Result<Vec<u64>, (u16, String)> {
         self.raft_fenced_read_model_projection(raft_fence).await?;
         ended_definition_instance_keys(
-            self.store.try_process_instances_any(),
+            |pushdown| self.store.try_process_instances_any_matching(pushdown),
             process_definition_keys,
         )
         .map_err(|e| (500, e))
@@ -30423,18 +30435,25 @@ impl ServerImpl {
         // Resident keys only matter to a remote index: skip collecting them
         // (a full B-tree per sweep, on each engine actor) in sqlite/tee mode.
         let want_resident = !remote_indexes.is_empty();
-        // #3106: likewise capture the SQLite Active candidates BEFORE the live
-        // set, so a row a concurrent snapshot-adoption reconcile inserts after
-        // this point (a new running instance) is never retired as an orphan.
-        let sqlite_candidates = self.store.active_instance_candidates();
         // #3723: a partition with no handle this sweep contributes NOTHING to
         // `live`, so its running instances would look orphaned; candidates are
         // scoped to the collected partitions below (fail closed per partition).
-        let (live, resident, mut collected) = self.collect_hosted_live_sets(want_resident).await;
+        let (mut live, mut resident, mut collected) =
+            self.collect_hosted_live_sets(want_resident).await;
+        // #4311: page the SQLite Active rows and keep only those this first
+        // live set does not hold, never the whole active backlog.
+        let mut sqlite_candidates = self
+            .store
+            .orphan_suspects(&|k| is_orphan_suspect(k, &live, &collected));
+        // #3106: a suspect may be a row a concurrent snapshot adoption inserted
+        // after that live set (a new running instance), so suspects are judged
+        // only by a live set captured AFTER them. No suspect, no second capture.
+        if !sqlite_candidates.is_empty() {
+            (live, resident, collected) = self.collect_hosted_live_sets(want_resident).await;
+        }
         // #3448: skip shards with held projection work (a hard pause): a row
         // whose terminal event the gate still holds is not an orphan.
         self.store.exclude_held_suffix(&mut collected);
-        let mut sqlite_candidates = sqlite_candidates;
         sqlite_candidates.retain(|k| orphan_candidate_in_collected(k, &collected));
         let remote_candidates: Vec<Vec<Key>> = remote_candidates
             .into_iter()
@@ -44177,10 +44196,15 @@ async fn main() {
                     axum::routing::get(move || {
                         let srv = srv.clone();
                         async move {
-                            axum::Json(mcp::processes_tools::console_catalog(
-                                &srv,
-                                mcp::mcp_enabled(),
-                            ))
+                            match mcp::processes_tools::console_catalog(&srv, mcp::mcp_enabled()) {
+                                Ok(catalog) => {
+                                    axum::response::IntoResponse::into_response(axum::Json(catalog))
+                                }
+                                Err(msg) => axum::response::IntoResponse::into_response((
+                                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                                    axum::Json(serde_json::json!({ "error": msg })),
+                                )),
+                            }
                         }
                     }),
                 );
@@ -46787,43 +46811,79 @@ where
 }
 
 /// The keys of the ENDED (COMPLETED or TERMINATED) instances of
-/// `process_definition_keys` in `rows` — the live store plus terminal archive
-/// enumeration — sorted (#2281). A failed enumeration is an error, never a
-/// fallback to the live store alone: that would silently leave archived
-/// history behind while the batch reports completed.
+/// `process_definition_keys` that `read` — the live store plus terminal archive
+/// enumeration, narrowed by a [`readstore::RowPushdown`] (#4311) — returns,
+/// sorted (#2281). A failed read is an error, never a fallback to the live
+/// store alone: that would silently leave archived history behind while the
+/// batch reports completed.
 ///
 /// Descendants covered by a selected ancestor are dropped
-/// ([`dedupe_selected_descendants`]) using the parent links in `rows`
-/// themselves: a call-activity child runs in its parent's engine, so both
-/// rows live on the same node and every node dedupes its OWN selection —
-/// including a peer answering `ListDefinitionInstances { ended: true }`,
-/// whose parent rows the coordinator's store does not hold (#2281).
+/// ([`dedupe_selected_descendants`]) using this node's own parent links,
+/// which may pass through instances of other definitions or states: those
+/// ancestors are read by key, one level at a time. A call-activity child runs
+/// in its parent's engine, so both rows live on the same node and every node
+/// dedupes its OWN selection — including a peer answering
+/// `ListDefinitionInstances { ended: true }`, whose parent rows the
+/// coordinator's store does not hold (#2281).
 fn ended_definition_instance_keys<E: std::fmt::Display>(
-    rows: Result<Vec<readstore::ProcessInstanceRow>, E>,
+    read: impl Fn(&readstore::RowPushdown) -> Result<Vec<readstore::ProcessInstanceRow>, E>,
     process_definition_keys: &[u64],
 ) -> Result<Vec<u64>, String> {
-    let rows = rows.map_err(|e| format!("history enumeration failed (archive unreadable): {e}"))?;
+    let read = |pushdown: readstore::RowPushdown| {
+        read(&pushdown).map_err(|e| format!("history enumeration failed (archive unreadable): {e}"))
+    };
+    let ended = [
+        ProcessInstanceState::Completed,
+        ProcessInstanceState::Terminated,
+    ];
     let keys: std::collections::BTreeSet<String> =
         process_definition_keys.iter().map(u64::to_string).collect();
-    let parents: std::collections::HashMap<u64, u64> = rows
-        .iter()
-        .filter_map(|i| i.parent_process_instance_key.map(|p| (i.key, p)))
-        .collect();
-    let mut out: Vec<u64> = rows
-        .into_iter()
-        .filter(|i| {
-            keys.contains(&i.process_definition_key)
-                && matches!(
-                    i.state,
-                    ProcessInstanceState::Completed | ProcessInstanceState::Terminated
-                )
-        })
-        .map(|i| i.key)
-        .collect();
+    let keys: Vec<String> = keys.into_iter().collect();
+    let mut parents: std::collections::HashMap<u64, Option<u64>> = std::collections::HashMap::new();
+    let mut out: Vec<u64> = Vec::new();
+    // A set above `PUSHDOWN_MAX_IN` would not be pushed at all: read in chunks.
+    for chunk in keys.chunks(readstore::PUSHDOWN_MAX_IN) {
+        let rows = read(readstore::RowPushdown {
+            definition_keys: Some(chunk.to_vec()),
+            states: Some(ended.to_vec()),
+            ..readstore::RowPushdown::default()
+        })?;
+        // The pushdown is a superset filter: re-check every row.
+        for row in rows {
+            if chunk.contains(&row.process_definition_key) && ended.contains(&row.state) {
+                parents.insert(row.key, row.parent_process_instance_key);
+                out.push(row.key);
+            }
+        }
+    }
+    // Each pass reads only keys never read before, so a parent cycle ends it.
+    loop {
+        let missing: std::collections::BTreeSet<u64> = parents
+            .values()
+            .filter_map(|p| *p)
+            .filter(|p| !parents.contains_key(p))
+            .collect();
+        if missing.is_empty() {
+            break;
+        }
+        let missing: Vec<u64> = missing.into_iter().collect();
+        for chunk in missing.chunks(readstore::PUSHDOWN_MAX_IN) {
+            // A parent with no row anywhere ends its chain.
+            parents.extend(chunk.iter().map(|k| (*k, None)));
+            let rows = read(readstore::RowPushdown {
+                keys: Some(chunk.to_vec()),
+                ..readstore::RowPushdown::default()
+            })?;
+            parents.extend(
+                rows.into_iter()
+                    .map(|r| (r.key, r.parent_process_instance_key)),
+            );
+        }
+    }
     out.sort_unstable();
     out.dedup();
     Ok(dedupe_selected_descendants(out, |key| {
-        parents.get(&key).copied()
+        parents.get(&key).copied().flatten()
     }))
 }
 
