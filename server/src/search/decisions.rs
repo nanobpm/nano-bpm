@@ -53,17 +53,34 @@ fn fallback_rows<T>(
     }
 }
 
+/// The rows of a bounded fallback read of `what` (plural), or why it answers
+/// none: `Some(detail)` is a 400 (a narrower filter is needed), `None` a 500.
+pub(super) fn bounded_rows<T>(
+    read: Result<(Vec<T>, bool), readstore::query::ReadModelError>,
+    what: &str,
+) -> Result<Vec<T>, Option<String>> {
+    match fallback_rows(read) {
+        FallbackRows::Rows(rows) => Ok(rows),
+        FallbackRows::TooMany => Err(Some(too_many_rows_detail(what))),
+        FallbackRows::BudgetExceeded(budget) => Err(Some(budget_exceeded_detail(what, budget))),
+        FallbackRows::Failed => Err(None),
+    }
+}
+
 /// A restricted caller who may read no decision: the fallback answers an
 /// empty page without reading (#4310).
 fn scope_is_empty(scope: &nanobpmn_engine_core::identity::read_scope::ReadScope) -> bool {
     matches!(scope, nanobpmn_engine_core::identity::read_scope::ReadScope::Only(ids) if ids.is_empty())
 }
 
-/// The 400 detail when a fallback matches more rows than it may sort.
+/// The 400 detail when a fallback matches more rows than it may sort, or
+/// reaches its scan bound before it finishes (the read reports both as
+/// truncated, so the detail must not claim the match count alone).
 fn too_many_rows_detail(what: &str) -> String {
     format!(
-        "more than {DECISION_FALLBACK_MAX_ROWS} {what} match; sorting or offset-paging them \
-         needs a narrower filter (the default order with cursor paging pages any number)"
+        "this {what} search matches more than {DECISION_FALLBACK_MAX_ROWS} rows or reaches its \
+         scan bound; sorting or offset-paging it needs a narrower filter (the default order \
+         with cursor paging pages any number)"
     )
 }
 
