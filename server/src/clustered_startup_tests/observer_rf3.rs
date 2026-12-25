@@ -2290,6 +2290,86 @@ async fn a_second_observer_is_not_promoted_over_a_reachable_promoted_observer() 
     }
 }
 
+/// #3782: a second observer that MISSED an earlier observer's promotion
+/// (cut off from it while it promoted) still lists only the original voters.
+/// Reconnected before it adopted the promoted lineage, it must discover that
+/// lineage from the promoted observer and refuse, never replace it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_observer_that_missed_a_promotion_discovers_it_before_promoting() {
+    use nano_server_runtime::observer_promotion::PromotionRefusal;
+    let nodes = start_cluster_with_observers(&[3, 4]).await;
+    assert!(
+        eventually(|| (0..3).all(|p| leader_view(&nodes[0], p).is_some())).await,
+        "every partition elects a leader"
+    );
+    let (a, b) = (&nodes[3], &nodes[4]);
+    // B cannot reach A, so it misses A's promotion.
+    a.peers.fail_node(4).await;
+    b.peers.fail_node(3).await;
+    for i in 0..3u32 {
+        for (j, node) in nodes.iter().enumerate() {
+            if j as u32 != i {
+                node.peers.fail_node(i).await;
+            }
+        }
+        for o in [3u32, 4] {
+            nodes[i as usize].peers.fail_node(o).await;
+        }
+        for p in 0..3u64 {
+            if let Some(part) = nodes[i as usize].raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+    let report = a
+        .promote_observer(1)
+        .await
+        .expect("observer A is promoted once every voter is lost");
+    assert!(report.iter().all(|r| r.promoted), "{report:?}");
+    // B reconnects but has not adopted A's lineage yet: it knows only the
+    // original voters.
+    {
+        let mut map = b.promotion_epoch.lock().unwrap_or_else(|e| e.into_inner());
+        for p in 0..3u64 {
+            map.remove(&p);
+        }
+    }
+    b.peers.heal_node(3).await;
+    // While A's boot lineage recovery is not authoritative (bootstrap paused
+    // before restoring its marker), it must not report an empty list: B
+    // refuses as inconclusive instead of dropping A from its witnesses.
+    a.lineage_discovery_authoritative
+        .store(false, std::sync::atomic::Ordering::Release);
+    assert_eq!(a.promotion_lineages_report().0, 503);
+    assert_eq!(
+        b.promote_observer(2).await.err(),
+        Some(crate::ObserverPromotionError::Refused(
+            PromotionRefusal::LineageDiscoveryInconclusive(3)
+        )),
+        "B never trusts A's pre-recovery lineage report"
+    );
+    a.lineage_discovery_authoritative
+        .store(true, std::sync::atomic::Ordering::Release);
+    assert_eq!(
+        b.promote_observer(2).await.err(),
+        Some(crate::ObserverPromotionError::Refused(
+            PromotionRefusal::VoterReachable(3)
+        )),
+        "B discovers A's lineage from A and refuses to replace it"
+    );
+    for p in 0..3u64 {
+        assert!(a.i_lead_raft(p), "A still leads p{p}");
+        assert!(!b.i_lead_raft(p), "B leads nothing");
+    }
+    for node in &nodes {
+        for p in 0..3u64 {
+            if let Some(part) = node.raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+}
+
 #[test]
 fn cluster_admin_cli_parses_promote_observer() {
     let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();

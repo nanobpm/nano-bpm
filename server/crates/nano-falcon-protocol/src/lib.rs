@@ -649,6 +649,18 @@ mod lease_contract_tests {
         assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
     }
 
+    /// #3782: the promotion-lineage discovery round-trips its exact wire
+    /// shape and stays intra-cluster.
+    #[test]
+    fn promotion_lineages_wire_shape() {
+        let wire = serde_json::json!({ "type": "promotionLineages", "corr": 9 });
+        let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
+        assert!(matches!(frame, ClientFrame::PromotionLineages { corr: 9 }));
+        assert_eq!(frame.corr(), 9);
+        assert!(!frame.is_public());
+        assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+    }
+
     /// #3278: the cluster-wide usage-metrics query round-trips its exact wire
     /// shape and stays intra-cluster.
     #[test]
@@ -2305,6 +2317,18 @@ pub enum ClientFrame {
         corr: u64,
         partition: u64,
     },
+    /// **Intra-cluster only.** An observer about to be promoted manually
+    /// (#3782) asks another configured observer which nodes lead or vote in
+    /// the partitions' CURRENT lineages, as that observer knows them, so a
+    /// lineage only the peer has adopted (an earlier promoted observer) still
+    /// gates the promotion. Answered by a `CommandResult`: 200 with
+    /// `{"incumbents": [node, ...]}`. Any other answer, or none from a peer
+    /// that answers the handshake, leaves the discovery inconclusive and the
+    /// promotion refuses (fail closed).
+    #[serde(rename_all = "camelCase")]
+    PromotionLineages {
+        corr: u64,
+    },
     /// **Intra-cluster only.** A gateway that does not lead the deploy
     /// partition (partition 0) forwards an identity command (#2702) to its
     /// leader, which applies it as the single identity write path and fans the
@@ -2436,6 +2460,7 @@ impl ClientFrame {
             Self::ApplyClusterVariable { corr, .. } => *corr,
             Self::ExportingPhase { corr, .. } => *corr,
             Self::ExportingReplicaPhase { corr, .. } => *corr,
+            Self::PromotionLineages { corr } => *corr,
             Self::ApplyIdentityCommand { corr, .. } => *corr,
             Self::ApplyResourceDeletion { corr, .. } => *corr,
             Self::ApplyResourceDeletionFence { corr, .. } => *corr,

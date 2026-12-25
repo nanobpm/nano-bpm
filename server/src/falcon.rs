@@ -1704,6 +1704,7 @@ async fn handle_client_frame_body(
         ClientFrame::ApplyClusterVariable { .. } => "apply_cluster_variable",
         ClientFrame::ExportingPhase { .. } => "exporting_phase",
         ClientFrame::ExportingReplicaPhase { .. } => "exporting_replica_phase",
+        ClientFrame::PromotionLineages { .. } => "promotion_lineages",
         ClientFrame::ApplyIdentityCommand { .. } => "apply_identity_command",
         ClientFrame::ApplyResourceDeletion { .. } => "apply_resource_deletion",
         ClientFrame::ApplyResourceDeletionFence { .. } => "apply_resource_deletion_fence",
@@ -3298,6 +3299,13 @@ async fn handle_client_frame_body(
                     Err((status, message)) => (status, Some(Value::String(message))),
                 }
             });
+        }
+        ClientFrame::PromotionLineages { corr } => {
+            // #3782: what this node knows of the partitions' current
+            // lineages, read from in-memory state only (no engine actor).
+            // Non-200 until boot lineage recovery is authoritative.
+            let (status, body) = server.promotion_lineages_report();
+            spawn_committed_reply(conn, corr, None, async move { (status, Some(body)) });
         }
         ClientFrame::ApplyResourceDeletion {
             corr,

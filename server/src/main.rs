@@ -86,6 +86,7 @@ mod optional_body_guard;
 mod promoted_lineage;
 mod promoted_lineage_server;
 mod promoted_projection;
+mod promotion_lineage_discovery;
 use promoted_projection::{
     PromotedGauge, PromotedProjections, apply_inflight, retire_terminal_keys,
 };
@@ -2754,6 +2755,7 @@ pub struct ServerImpl {
     /// completed promotion's report, so a repeated request returns it instead
     /// of rebuilding live lineages at a reused epoch.
     observer_promotion: Arc<tokio::sync::Mutex<Option<CompletedObserverPromotion>>>,
+    pub(crate) lineage_discovery_authoritative: Arc<AtomicBool>,
     /// The read-model projections of partitions this node leads through a
     /// manual promotion (#3732).
     promoted: Arc<PromotedProjections>,
@@ -3714,6 +3716,7 @@ impl ServerImpl {
             replication_mode,
             promotion_epoch: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             observer_promotion: Arc::new(tokio::sync::Mutex::new(None)),
+            lineage_discovery_authoritative: Arc::new(AtomicBool::new(!raft_enabled())),
             promoted: Arc::new(PromotedProjections::default()),
             staged_observer_lineages: Arc::new(std::sync::Mutex::new(
                 std::collections::BTreeSet::new(),
@@ -25826,6 +25829,7 @@ impl ServerImpl {
             // scan at spawn time races this bootstrap and would miss deadlines
             // the snapshot restore introduces (see `boot_backoff_rearm_at_spawn`).
             server.reschedule_backoff_wakes().await;
+            server.mark_lineage_discovery_authoritative();
         }
     }
 
@@ -27102,15 +27106,9 @@ impl ServerImpl {
         &self,
         generation: u64,
     ) -> Result<Vec<ObserverPromotion>, ObserverPromotionError> {
-        use nano_server_runtime::observer_promotion::{
-            decide_promotion, preflight_partitions, promotion_witnesses,
-        };
+        use nano_server_runtime::observer_promotion::{decide_promotion, preflight_partitions};
         let topology = self.engine.topology().clone();
-        let voters = promotion_witnesses(
-            &topology.voters(),
-            &self.current_lineage_incumbents(topology.num_partitions),
-            topology.node_id,
-        );
+        let voters = self.promotion_voters(&topology).await?;
         let mut reachable = Vec::with_capacity(voters.len());
         for &v in &voters {
             reachable.push(self.promotion_witness_answers(v).await);
@@ -27282,7 +27280,7 @@ impl ServerImpl {
     /// voters of each local member's membership. A previously promoted
     /// observer is not a configured voter, so these must also be unreachable
     /// before another observer may replace its lineage.
-    fn current_lineage_incumbents(&self, num_partitions: u64) -> Vec<u32> {
+    pub(crate) fn current_lineage_incumbents(&self, num_partitions: u64) -> Vec<u32> {
         let mut out = Vec::new();
         {
             let map = self
