@@ -803,6 +803,7 @@ pub(crate) mod layer {
         };
         // A cursor resumes from its row's sort position; a cursor whose row is
         // gone, or outside the filter, is rejected (as the in-memory paging).
+        let anchor_key = anchor.map(|(k, _)| k);
         let mut cursor = match anchor {
             None => None,
             Some((k, field)) => {
@@ -884,7 +885,20 @@ pub(crate) mod layer {
                             budget: scan_budget.unwrap_or(0),
                         }));
                     }
-                    Some(a) => a,
+                    // The chunk's own execution allowance never exceeds what
+                    // is left of the shared one: its row budget is capped by
+                    // the remaining VM steps.
+                    Some(a) => {
+                        let by_steps =
+                            steps_allowance.map_or(u64::MAX, |s| s / step_budget::STEPS_PER_ROW);
+                        let capped = a.min(usize::try_from(by_steps).unwrap_or(usize::MAX));
+                        if capped == 0 {
+                            return Err(LayerError::Read(ReadModelError::RowBudgetExceeded {
+                                budget: scan_budget.unwrap_or(0),
+                            }));
+                        }
+                        capped
+                    }
                     None => chunk.saturating_add(2),
                 };
                 let spec = QuerySpec {
@@ -919,7 +933,14 @@ pub(crate) mod layer {
                     );
                 }
                 if let Some(s) = steps_allowance.as_mut() {
-                    *s = s.saturating_sub(page_stats.vm_steps);
+                    // An overrun is rejected even on the final chunk, not
+                    // only before the next one.
+                    if page_stats.vm_steps > *s {
+                        return Err(LayerError::Read(ReadModelError::RowBudgetExceeded {
+                            budget: scan_budget.unwrap_or(0),
+                        }));
+                    }
+                    *s -= page_stats.vm_steps;
                 }
                 left_to_skip = left_to_skip.saturating_sub(page.items.len());
                 match page.last {
@@ -948,6 +969,11 @@ pub(crate) mod layer {
         // would stop paging while matching rows remain. Each refill resumes
         // strictly beyond the previous selection, so this always terminates.
         let mut exhausted = false;
+        // Keys already on the page, plus the request's anchor: a row whose
+        // sort value changed between refills can be selected again at its
+        // new position, and must never be served twice (or beside its own
+        // cursor).
+        let mut served: std::collections::HashSet<u64> = anchor_key.into_iter().collect();
         while !skipped_all
             && limit > 0
             && rows.len() < limit
@@ -990,6 +1016,7 @@ pub(crate) mod layer {
             let kept = fetched.into_iter().filter(|r| {
                 let (key, values) = position(r);
                 keep(r)
+                    && !served.contains(&key)
                     && (sort.is_empty()
                         || selected
                             // The same key mapping the cursor uses.
@@ -999,13 +1026,17 @@ pub(crate) mod layer {
             // Resume from the selection's own retained cursor (its last
             // selected position in the walk direction), which survives rows
             // changed or deleted between selection and fetch.
+            let kept: Vec<R> = kept.collect();
+            for r in &kept {
+                served.insert(position(r).0);
+            }
             let next = match direction {
                 PageDirection::After => {
                     rows.extend(kept);
                     page.last.clone()
                 }
                 PageDirection::Before => {
-                    let mut earlier: Vec<R> = kept.collect();
+                    let mut earlier: Vec<R> = kept;
                     earlier.append(&mut rows);
                     rows = earlier;
                     page.first.clone()
@@ -3930,6 +3961,72 @@ mod variables_layer_tests {
         sorted.sort_unstable();
         assert_eq!(values, sorted);
         assert!(!values.contains(&"\u{10FFFF}"));
+    }
+
+    /// A refill never serves a key already on the page: a retained row
+    /// whose sort value changed between selections can be selected again at
+    /// its new position, and is then dropped, not served twice (#4387).
+    #[test]
+    fn a_refill_never_serves_a_retained_row_twice() {
+        use std::cell::Cell;
+
+        use nanobpmn_read_model::query::Sort;
+        use nanobpmn_read_model::query::resources::remaining::VARIABLES;
+        let s = ReadStore::open(None).unwrap();
+        let vars: BTreeMap<String, FeelValue> = [("a", 1), ("b", 2), ("c", 3), ("d", 4)]
+            .into_iter()
+            .map(|(n, v)| (n.to_string(), FeelValue::Int(v)))
+            .collect();
+        s.export(&[&Event::ScopedVariablesUpdated {
+            instance_key: 100,
+            scope_key: 1000,
+            variables: vars,
+        }])
+        .unwrap();
+        let sort = vec![Sort {
+            field: "value".to_string(),
+            descending: false,
+        }];
+        let calls = Cell::new(0u32);
+        let fetch = |keys: &[u64]| {
+            let mut rows = variables_layer::fetch(&s, keys);
+            if calls.get() == 0 {
+                // "c" vanishes before the fetch, and the retained "a" then
+                // moves to sort between "c" and "d".
+                rows.retain(|r| r.name != "c");
+                s.export(&[&Event::ScopedVariablesUpdated {
+                    instance_key: 100,
+                    scope_key: 1000,
+                    variables: [("a".to_string(), FeelValue::Int(35))]
+                        .into_iter()
+                        .collect(),
+                }])
+                .unwrap();
+            }
+            calls.set(calls.get() + 1);
+            rows
+        };
+        let served = layer::serve_window(
+            &s,
+            layer::WindowRequest {
+                resource: &VARIABLES,
+                predicates: Vec::new(),
+                sort: sort.clone(),
+                window: layer::Window::After(None),
+                limit: 3,
+                fetch: &fetch,
+                keep: &|_| true,
+                position: &|r| variables_layer::position(r, &sort),
+                residual: None,
+                scan_budget: None,
+            },
+        )
+        .unwrap();
+        let names: Vec<&str> = served.rows.iter().map(|r| r.name.as_str()).collect();
+        let mut unique = names.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), names.len(), "duplicate row served: {names:?}");
     }
 
     /// A scope that admits nothing answers an empty page, never the budget
