@@ -56,7 +56,36 @@ pub(crate) fn same_handoff_reservation(
     }
 }
 
+/// Whether the reservation `held` for a partition still belongs to the
+/// hand-off `offered` by `incumbent_node` (#4303 review). A handler for an
+/// older (or another incumbent's) offer whose reservation was replaced must
+/// stop before it retires a core or deletes the member directory.
+pub(crate) fn handoff_offer_current(
+    held: Option<HandoffReservation>,
+    offered: u64,
+    incumbent_node: Option<u64>,
+) -> bool {
+    held.is_some_and(|h| h.offered == offered && h.incumbent_node == incumbent_node)
+}
+
 impl ServerImpl {
+    /// [`handoff_offer_current`] against this node's in-memory reservation
+    /// of `partition`. Call under the partition's rebuild lock.
+    pub(crate) fn handoff_offer_is_current(
+        &self,
+        partition: u64,
+        offered: u64,
+        incumbent_node: Option<u64>,
+    ) -> bool {
+        let held = self
+            .handoff_reservation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&partition)
+            .copied();
+        handoff_offer_current(held, offered, incumbent_node)
+    }
+
     /// Requester side: durably reserve the hand-off promotion epoch, at least
     /// `offered` but above any lineage this node already formed (#3479 review;
     /// see [`handoff_reservation_epoch`]), and return it (a test hook can force
@@ -97,5 +126,28 @@ impl ServerImpl {
         self.supersede_adoption_for_handoff(partition, offered, incumbent_node)?;
         prior.insert(partition, HandoffReservation { epoch, ..key });
         Ok(epoch)
+    }
+}
+
+#[cfg(test)]
+mod offer_currency_tests {
+    use super::*;
+
+    fn res(offered: u64, node: Option<u64>) -> Option<HandoffReservation> {
+        Some(HandoffReservation {
+            offered,
+            incumbent_node: node,
+            epoch: offered,
+        })
+    }
+
+    /// Overlapping ACKs (#4303 review): offer 11's handler resumes after offer
+    /// 13 replaced its reservation; it must not proceed.
+    #[test]
+    fn an_overlapping_older_ack_is_not_current() {
+        assert!(!handoff_offer_current(res(13, Some(2)), 11, Some(2)));
+        assert!(!handoff_offer_current(res(11, Some(3)), 11, Some(2)));
+        assert!(!handoff_offer_current(None, 11, Some(2)));
+        assert!(handoff_offer_current(res(11, Some(2)), 11, Some(2)));
     }
 }

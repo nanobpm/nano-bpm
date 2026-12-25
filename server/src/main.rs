@@ -27853,6 +27853,24 @@ impl ServerImpl {
                 .unwrap_or(u64::MAX)
         });
         {
+            // #4303 review: decide and rebuild under ONE hold of the rebuild
+            // lock, and only while this offer is still the reserved one. An
+            // older handler resuming after a newer offer installed its durable
+            // receiver (and maybe moved the vote) must never retire that core
+            // or delete its member directory.
+            let guard = self.partition_rebuild_lock(partition).lock_owned().await;
+            if !self.handoff_offer_is_current(
+                partition,
+                incumbent_epoch.saturating_add(1),
+                incumbent_node,
+            ) {
+                tracing::warn!(
+                    partition,
+                    "hand-off: a newer offer superseded this one; not rebuilding or \
+                     confirming it (#4303)"
+                );
+                return;
+            }
             let cur = self.raft.get(partition);
             if handoff_receiver_needs_rebuild(
                 cur.is_some(),
@@ -27866,31 +27884,28 @@ impl ServerImpl {
                         incumbent_epoch.saturating_add(1),
                     )
                 }),
-            ) {
-                let guard = self.partition_rebuild_lock(partition).lock_owned().await;
-                if !self
-                    .rebuild_as_receiver_on(
-                        partition,
-                        incumbent,
-                        None,
-                        &guard,
-                        member_dir.clone(),
-                        Some(incumbent_epoch.saturating_add(1)),
-                    )
-                    .await
-                {
-                    // #4303 review: the competing durable core may still be
-                    // installed (e.g. predecessor retirement timed out). Its
-                    // log is durable but of the OLD lineage, so never confirm
-                    // or clear the preparation: stay fenced, the incumbent
-                    // keeps the vote.
-                    tracing::warn!(
-                        partition,
-                        "hand-off: rebuilding the receiver failed; keeping the preparation \
+            ) && !self
+                .rebuild_as_receiver_on(
+                    partition,
+                    incumbent,
+                    None,
+                    &guard,
+                    member_dir.clone(),
+                    Some(incumbent_epoch.saturating_add(1)),
+                )
+                .await
+            {
+                // #4303 review: the competing durable core may still be
+                // installed (e.g. predecessor retirement timed out). Its
+                // log is durable but of the OLD lineage, so never confirm
+                // or clear the preparation: stay fenced, the incumbent
+                // keeps the vote.
+                tracing::warn!(
+                    partition,
+                    "hand-off: rebuilding the receiver failed; keeping the preparation \
                          fenced and not confirming the reservation (#4303)"
-                    );
-                    return;
-                }
+                );
+                return;
             }
         }
         // #4303: confirm only when the core the vote would move to is
@@ -27918,6 +27933,9 @@ impl ServerImpl {
             // reserved a newer offer and reinstalled the receiver since the
             // check above. Clear only this offer's preparation.
             let offer = (incumbent, incumbent_epoch.saturating_add(1));
+            if !self.handoff_offer_is_current(partition, offer.1, incumbent_node) {
+                return;
+            }
             if member_dir.is_some()
                 && !self.raft.get(partition).is_some_and(|c| {
                     self.is_durable_handoff_receiver_of(partition, &c, offer.0, offer.1)
