@@ -199,14 +199,21 @@ impl ServerImpl {
             .read_scope(crate::read_authz::ReadFamily::ProcessInstance)
             .await;
         if !visible.is_all() {
-            return Ok(Resp::Status200_TheIncidentSearchResult(page_or_400!(
-                nanobpmn_search::incident::search_incidents_visible(
-                    &self.read_source(),
-                    body.as_ref(),
-                    &visible,
-                ),
-                Resp
-            )));
+            // A restricted search may walk the whole table: run it under scan
+            // admission on a blocking worker, never on a Tokio worker (#4392).
+            let server = self.clone();
+            let body = body.clone();
+            return super::scan_blocking(move || {
+                Ok(Resp::Status200_TheIncidentSearchResult(page_or_400!(
+                    nanobpmn_search::incident::search_incidents_visible(
+                        &server.read_source(),
+                        body.as_ref(),
+                        &visible,
+                    ),
+                    Resp
+                )))
+            })
+            .await?;
         }
         let started = std::time::Instant::now();
         match incidents_layer::search(&self.read_source(), body.as_ref()) {
@@ -214,10 +221,20 @@ impl ServerImpl {
                 super::observe_query("searchIncidents", &stats, started.elapsed());
                 Ok(Resp::Status200_TheIncidentSearchResult(result))
             }
-            Ok(None) => Ok(Resp::Status200_TheIncidentSearchResult(page_or_400!(
-                nanobpmn_search::incident::search_incidents(&self.read_source(), body.as_ref()),
-                Resp
-            ))),
+            Ok(None) => {
+                let server = self.clone();
+                let body = body.clone();
+                super::scan_blocking(move || {
+                    Ok(Resp::Status200_TheIncidentSearchResult(page_or_400!(
+                        nanobpmn_search::incident::search_incidents(
+                            &server.read_source(),
+                            body.as_ref()
+                        ),
+                        Resp
+                    )))
+                })
+                .await?
+            }
             Err(incidents_layer::LayerError::Cursor(e)) => Ok(
                 Resp::Status400_TheProvidedDataIsNotValid(crate::invalid_cursor_problem(&e)),
             ),
@@ -257,11 +274,16 @@ impl ServerImpl {
                 }
             }
         }
-        let rows = self.store.resources_meta();
-        Ok(Resp::Status200_TheResourceSearchResult(page_or_400!(
-            search_resources_in_memory(&rows, body.as_ref()),
-            Resp
-        )))
+        let server = self.clone();
+        let body = body.clone();
+        super::scan_blocking(move || {
+            let rows = server.store.resources_meta();
+            Ok(Resp::Status200_TheResourceSearchResult(page_or_400!(
+                search_resources_in_memory(&rows, body.as_ref()),
+                Resp
+            )))
+        })
+        .await?
     }
 
     /// `POST /v2/agent-instances/{agentInstanceKey}/history/search` — search an

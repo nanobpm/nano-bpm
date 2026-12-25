@@ -9723,7 +9723,7 @@ impl ReadStore {
     /// definition-scoped `START_EVENT` subscriptions, #1499), keyed by message
     /// name.
     pub fn message_start_subscriptions(&self) -> Vec<MessageStartSubscriptionRow> {
-        let conn = self.read_conn();
+        let conn = self.scan_conn(); // unbounded whole-table read (#4392)
         let mut stmt = conn
             .prepare(&format!(
                 "SELECT {MESSAGE_START_SUBSCRIPTION_COLS} FROM message_start_subscriptions"
@@ -10408,7 +10408,7 @@ impl ReadStore {
     /// resources does not read every version's full body. Callers apply search
     /// filters / sort / pagination in the gateway.
     pub fn resources_meta(&self) -> Vec<ResourceMetaRow> {
-        let conn = self.read_conn();
+        let conn = self.scan_conn(); // unbounded whole-table read (#4392)
         let mut stmt = conn
             .prepare(&format!(
                 "SELECT {RESOURCE_META_COLS} FROM resources ORDER BY resource_key"

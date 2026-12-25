@@ -131,20 +131,38 @@ impl ServerImpl {
         let body = body.clone();
         // The search reads SQLite synchronously and may wait for a pooled
         // connection: never on a Tokio worker, which other routes need (#4392).
-        tokio::task::spawn_blocking(hold::propagate(move || {
-            server.search_element_instances_blocking(&body, &visible)
-        }))
-        .await
-        .map_err(|_| ())?
+        let indexed = {
+            let server = server.clone();
+            let body = body.clone();
+            tokio::task::spawn_blocking(hold::propagate(move || {
+                server.search_element_instances_blocking(&body, visible)
+            }))
+            .await
+            .map_err(|_| ())?
+        };
+        match indexed {
+            Ok(done) => done,
+            // A whole-table fallback is admitted to the scan workers before a
+            // blocking worker is spawned, so queued scans never pile up on
+            // the shared blocking executor (#4392).
+            Err(scope) => {
+                super::scan_blocking(move || {
+                    server.search_element_instances_fallback(&body, &scope)
+                })
+                .await?
+            }
+        }
     }
 
     /// The synchronous body of [`Self::search_element_instances_impl`]; call
     /// it only from a blocking worker.
+    /// `Err(scope)` asks for the whole-table fallback under `scope`, which the
+    /// caller runs under scan admission.
     fn search_element_instances_blocking(
         &self,
         body: &Option<models::ElementInstanceSearchQuery>,
-        visible: &ReadScope,
-    ) -> Result<apis::element_instance::SearchElementInstancesResponse, ()> {
+        visible: ReadScope,
+    ) -> Result<Result<apis::element_instance::SearchElementInstancesResponse, ()>, ReadScope> {
         use apis::element_instance::SearchElementInstancesResponse as Resp;
 
         let filter = body.as_ref().and_then(|q| q.filter.as_ref());
@@ -156,30 +174,29 @@ impl ServerImpl {
         // #2704: a caller restricted to some processes is answered by the
         // reference pipeline with the restriction inside the match.
         if !visible.is_all() {
-            return self.search_element_instances_fallback(body, visible);
+            return Err(visible);
         }
-        let all = ReadScope::All;
         let Some(plan) = layer_plan(filter, &sort, page_req) else {
-            return self.search_element_instances_fallback(body, &all);
+            return Err(ReadScope::All);
         };
         let plan = match plan {
             Ok(plan) => plan,
             Err(e) => {
-                return Ok(Resp::Status400_TheProvidedDataIsNotValid(
+                return Ok(Ok(Resp::Status400_TheProvidedDataIsNotValid(
                     invalid_cursor_problem(&e),
-                ));
+                )));
             }
         };
         let page = match self.layer_page(filter, plan) {
             Ok(Ok(page)) => page,
             Ok(Err(e)) => {
-                return Ok(Resp::Status400_TheProvidedDataIsNotValid(
+                return Ok(Ok(Resp::Status400_TheProvidedDataIsNotValid(
                     invalid_cursor_problem(&e),
-                ));
+                )));
             }
             Err(e) => {
                 tracing::debug!(error = %e, "element-instance search: query layer fallback");
-                return self.search_element_instances_fallback(body, &all);
+                return Err(ReadScope::All);
             }
         };
         let roots = readstore::RootResolver::new(|k| self.store.process_instance(k));
@@ -188,9 +205,9 @@ impl ServerImpl {
             .iter()
             .map(|row| element_instance_result(row, &roots))
             .collect();
-        Ok(Resp::Status200_TheElementInstanceSearchResult(
+        Ok(Ok(Resp::Status200_TheElementInstanceSearchResult(
             models::ElementInstanceSearchQueryResult::new(page.response, items),
-        ))
+        )))
     }
 
     /// One page of the layer plan: phase 1 selects keys over every shard,

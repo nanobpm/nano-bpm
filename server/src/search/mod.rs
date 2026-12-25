@@ -130,6 +130,36 @@ pub(crate) fn observe_query(
     }
 }
 
+/// Blocking workers whole-table (scan) fallbacks may occupy at once: the
+/// read model's scan pool size, so admitted scans never queue for a scan
+/// connection on a blocking worker (#4392).
+pub(crate) static SCAN_PERMITS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(nanobpmn_read_model::query::conn::SCAN_POOL_SIZE);
+
+/// Runs a synchronous whole-table read on a blocking worker, after awaiting a
+/// [`SCAN_PERMITS`] permit. The permit moves into the closure, so a cancelled
+/// caller holds it until the blocking work really ends.
+pub(crate) async fn scan_blocking<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, ()> {
+    scan_blocking_with(&SCAN_PERMITS, f).await
+}
+
+async fn scan_blocking_with<T: Send + 'static>(
+    permits: &'static tokio::sync::Semaphore,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, ()> {
+    let permit = hold::waiting_for("a scan permit", permits.acquire())
+        .await
+        .map_err(|_| ())?;
+    tokio::task::spawn_blocking(hold::propagate(move || {
+        let _permit = permit;
+        f()
+    }))
+    .await
+    .map_err(|_| ())
+}
+
 /// Runs one search route's handler and logs a WARN when it took at least the
 /// slow-query threshold, telling the time it waited from the time it worked
 /// (#4392). The generated `stub_impls` wrap every search route in it, and the MCP
@@ -203,6 +233,34 @@ mod tests {
     use std::time::Duration;
 
     use nanobpmn_read_model::query::QueryStats;
+
+    /// A scan queued for admission occupies no blocking worker, so unrelated
+    /// blocking work still runs while every scan permit is taken (#4392).
+    #[test]
+    fn a_queued_scan_does_not_occupy_a_blocking_worker() {
+        static PERMITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let held = PERMITS.acquire().await.unwrap();
+            let queued = tokio::spawn(super::scan_blocking_with(&PERMITS, || 7));
+            tokio::task::yield_now().await;
+            let other =
+                tokio::time::timeout(Duration::from_secs(5), tokio::task::spawn_blocking(|| 1))
+                    .await;
+            assert!(
+                matches!(other, Ok(Ok(1))),
+                "unrelated blocking work stalled"
+            );
+            assert!(!queued.is_finished());
+            drop(held);
+            assert_eq!(queued.await.unwrap(), Ok(7));
+        });
+    }
 
     fn stats() -> QueryStats {
         QueryStats {
