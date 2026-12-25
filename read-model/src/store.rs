@@ -9755,7 +9755,12 @@ impl ReadStore {
     /// `wait_type` are dropped, so a scanned-row metric reports what was
     /// actually read (#3830 review).
     pub fn event_waits_counted(&self, instance: Option<Key>) -> (Vec<EventWaitRow>, usize) {
-        let conn = self.read_conn();
+        // An unscoped read walks the whole table: it takes a scan connection so
+        // it never starves indexed point lookups (#4392).
+        let conn = match instance {
+            Some(_) => self.read_conn(),
+            None => self.scan_conn(),
+        };
         let filter = instance_filter(instance);
         let mut stmt = conn
             .prepare(&format!(
@@ -10796,8 +10801,10 @@ pub struct RowPushdown {
 
 impl RowPushdown {
     /// Whether a key or instance set small enough to be pushed down narrows
-    /// the read, rather than possibly most of the table (#4392).
-    fn is_selective(&self) -> bool {
+    /// the read, rather than possibly most of the table (#4392). The one
+    /// decision behind both the read model's connection choice and the
+    /// gateway's admission choice.
+    pub fn is_selective(&self) -> bool {
         [&self.keys, &self.instance_keys]
             .into_iter()
             .flatten()

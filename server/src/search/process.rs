@@ -376,16 +376,23 @@ impl ServerImpl {
             .read_scope(crate::read_authz::ReadFamily::ProcessInstance)
             .await;
         if !visible.is_all() {
-            return Ok(Resp::Status200_TheProcessInstanceSearchResult(
-                page_or_400!(
-                    nanobpmn_search::process_instance::search_process_instances_visible(
-                        &self.read_source(),
-                        query_body,
-                        &visible,
+            // A restricted search may walk the whole table: scan admission on
+            // a blocking worker, never a Tokio worker (#4392).
+            let server = self.clone();
+            let body = body.clone();
+            return super::scan_blocking(move || {
+                Ok(Resp::Status200_TheProcessInstanceSearchResult(
+                    page_or_400!(
+                        nanobpmn_search::process_instance::search_process_instances_visible(
+                            &server.read_source(),
+                            body.as_ref(),
+                            &visible,
+                        ),
+                        Resp
                     ),
-                    Resp
-                ),
-            ));
+                ))
+            })
+            .await?;
         }
         let filter = query_body.and_then(|q| q.filter.as_ref());
         let unfiltered = filter.is_none_or(|f| *f == models::ProcessInstanceFilter::new());
@@ -501,16 +508,23 @@ impl ServerImpl {
                 ));
             }
         }
-        Ok(Resp::Status200_TheProcessInstanceSearchResult(
-            page_or_400!(
-                nanobpmn_search::process_instance::search_process_instances_visible(
-                    &self.read_source(),
-                    query_body,
-                    &visible,
+        // The whole-table fallback: scan admission on a blocking worker
+        // (#4392).
+        let server = self.clone();
+        let body = body.clone();
+        super::scan_blocking(move || {
+            Ok(Resp::Status200_TheProcessInstanceSearchResult(
+                page_or_400!(
+                    nanobpmn_search::process_instance::search_process_instances_visible(
+                        &server.read_source(),
+                        body.as_ref(),
+                        &visible,
+                    ),
+                    Resp
                 ),
-                Resp
-            ),
-        ))
+            ))
+        })
+        .await?
     }
 
     /// Searches deployed process definitions. Every deployed version of each

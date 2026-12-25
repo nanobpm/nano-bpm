@@ -147,11 +147,33 @@ impl ToolServer {
 
     /// Build the `tools/list` result payload: dynamic tools (resolved now)
     /// followed by the static ones.
+    #[cfg(test)]
     fn tools_list(&self, server: &ServerImpl) -> Value {
-        let mut tools: Vec<Value> = self
+        let dynamic = self
             .dynamic
             .as_ref()
             .map_or_else(Vec::new, |d| (d.list)(server));
+        self.tools_list_with(dynamic)
+    }
+
+    /// [`Self::tools_list`] for a request: the dynamic tools read the
+    /// whole-table subscriptions, so they resolve under scan admission on a
+    /// blocking worker, never on a Tokio worker (#4392). `Err` when that
+    /// worker failed.
+    async fn tools_list_admitted(&self, server: &ServerImpl) -> Result<Value, ()> {
+        let dynamic = match self.dynamic.as_ref() {
+            None => Vec::new(),
+            Some(d) => {
+                let list = d.list;
+                let server = server.clone();
+                crate::search::scan_blocking(move || list(&server)).await?
+            }
+        };
+        Ok(self.tools_list_with(dynamic))
+    }
+
+    /// The `tools/list` payload from the resolved dynamic tools.
+    fn tools_list_with(&self, mut tools: Vec<Value>) -> Value {
         tools.extend(self.tools.iter().map(|t| {
             let mut tool = json!({
                 "name": t.name,
@@ -429,7 +451,14 @@ async fn handle_frame(server: &ServerImpl, srv: &ToolServer, frame: Value) -> Op
     Some(match env.method.as_str() {
         "initialize" => rpc_result(id, initialize_result()),
         "ping" => rpc_result(id, json!({})),
-        "tools/list" => rpc_result(id, srv.tools_list(server)),
+        "tools/list" => match srv.tools_list_admitted(server).await {
+            Ok(list) => rpc_result(id, list),
+            Err(()) => rpc_error(
+                id,
+                -32603,
+                "Internal error: the tool list could not be read",
+            ),
+        },
         "tools/call" => handle_tool_call(server, srv, id, env.params).await,
         other => rpc_error(id, -32601, &format!("Method not found: {other}")),
     })

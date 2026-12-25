@@ -145,6 +145,31 @@ pub(crate) async fn scan_blocking<T: Send + 'static>(
     scan_blocking_with(&SCAN_PERMITS, f).await
 }
 
+/// Runs a synchronous read on a blocking worker: under scan admission
+/// ([`scan_blocking`]) unless `selective` says an index narrows it to a few
+/// rows, which take an indexed reader and need no scan permit (#4392). Pass
+/// the read model's own decision (`RowPushdown::is_selective`), so admission
+/// and connection choice cannot drift.
+pub(crate) async fn read_blocking<T: Send + 'static>(
+    selective: bool,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, ()> {
+    read_blocking_with(&SCAN_PERMITS, selective, f).await
+}
+
+async fn read_blocking_with<T: Send + 'static>(
+    permits: &'static tokio::sync::Semaphore,
+    selective: bool,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, ()> {
+    if !selective {
+        return scan_blocking_with(permits, f).await;
+    }
+    tokio::task::spawn_blocking(hold::propagate(f))
+        .await
+        .map_err(|_| ())
+}
+
 async fn scan_blocking_with<T: Send + 'static>(
     permits: &'static tokio::sync::Semaphore,
     f: impl FnOnce() -> T + Send + 'static,
@@ -260,6 +285,26 @@ mod tests {
             drop(held);
             assert_eq!(queued.await.unwrap(), Ok(7));
         });
+    }
+
+    /// A point lookup the read model serves from an indexed reader runs
+    /// while every scan permit is taken; a non-selective read still queues
+    /// for one (#4392).
+    #[tokio::test]
+    async fn a_selective_read_skips_scan_admission() {
+        static PERMITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let held = PERMITS.acquire().await.unwrap();
+        let point = tokio::time::timeout(
+            Duration::from_secs(5),
+            super::read_blocking_with(&PERMITS, true, || 1),
+        )
+        .await;
+        assert_eq!(point, Ok(Ok(1)), "a point lookup waited for scan admission");
+        let scan = tokio::spawn(super::read_blocking_with(&PERMITS, false, || 2));
+        tokio::task::yield_now().await;
+        assert!(!scan.is_finished(), "a scan bypassed admission");
+        drop(held);
+        assert_eq!(scan.await.unwrap(), Ok(2));
     }
 
     fn stats() -> QueryStats {

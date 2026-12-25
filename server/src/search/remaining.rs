@@ -127,11 +127,16 @@ impl ServerImpl {
                 Ok(Resp::Status200_TheAuditLogsSearchResult(result))
             }
             Ok(None) => {
-                let rows = self.store.audit_logs();
-                Ok(Resp::Status200_TheAuditLogsSearchResult(page_or_400!(
-                    nanobpmn_search::audit_log::search_audit_logs(&rows, body.as_ref()),
-                    Resp
-                )))
+                let server = self.clone();
+                let body = body.clone();
+                super::scan_blocking(move || {
+                    let rows = server.store.audit_logs();
+                    Ok(Resp::Status200_TheAuditLogsSearchResult(page_or_400!(
+                        nanobpmn_search::audit_log::search_audit_logs(&rows, body.as_ref()),
+                        Resp
+                    )))
+                })
+                .await?
             }
             Err(layer::LayerError::Cursor(e)) => Ok(Resp::Status400_TheProvidedDataIsNotValid(
                 crate::invalid_cursor_problem(&e),
@@ -203,7 +208,8 @@ impl ServerImpl {
             // admission on a blocking worker, never on a Tokio worker (#4392).
             let server = self.clone();
             let body = body.clone();
-            return super::scan_blocking(move || {
+            let selective = incident_fallback_is_selective(body.as_ref());
+            return super::read_blocking(selective, move || {
                 Ok(Resp::Status200_TheIncidentSearchResult(page_or_400!(
                     nanobpmn_search::incident::search_incidents_visible(
                         &server.read_source(),
@@ -224,7 +230,8 @@ impl ServerImpl {
             Ok(None) => {
                 let server = self.clone();
                 let body = body.clone();
-                super::scan_blocking(move || {
+                let selective = incident_fallback_is_selective(body.as_ref());
+                super::read_blocking(selective, move || {
                     Ok(Resp::Status200_TheIncidentSearchResult(page_or_400!(
                         nanobpmn_search::incident::search_incidents(
                             &server.read_source(),
@@ -333,14 +340,21 @@ impl ServerImpl {
         use apis::user_task::SearchUserTasksResponse as Resp;
         let visible = self.user_task_read_scope().await;
         if !visible.is_all() {
-            return Ok(Resp::Status200_TheUserTaskSearchResult(page_or_400!(
-                nanobpmn_search::user_task::search_user_tasks_visible(
-                    &self.read_source(),
-                    body.as_ref(),
-                    &visible,
-                ),
-                Resp
-            )));
+            // A restricted search may walk the whole table: scan admission on
+            // a blocking worker, never a Tokio worker (#4392).
+            let server = self.clone();
+            let body = body.clone();
+            return super::scan_blocking(move || {
+                Ok(Resp::Status200_TheUserTaskSearchResult(page_or_400!(
+                    nanobpmn_search::user_task::search_user_tasks_visible(
+                        &server.read_source(),
+                        body.as_ref(),
+                        &visible,
+                    ),
+                    Resp
+                )))
+            })
+            .await?;
         }
         let started = std::time::Instant::now();
         match user_tasks_layer::search(&self.read_source(), body.as_ref()) {
@@ -348,10 +362,20 @@ impl ServerImpl {
                 super::observe_query("searchUserTasks", &stats, started.elapsed());
                 Ok(Resp::Status200_TheUserTaskSearchResult(result))
             }
-            Ok(None) => Ok(Resp::Status200_TheUserTaskSearchResult(page_or_400!(
-                nanobpmn_search::user_task::search_user_tasks(&self.read_source(), body.as_ref()),
-                Resp
-            ))),
+            Ok(None) => {
+                let server = self.clone();
+                let body = body.clone();
+                super::scan_blocking(move || {
+                    Ok(Resp::Status200_TheUserTaskSearchResult(page_or_400!(
+                        nanobpmn_search::user_task::search_user_tasks(
+                            &server.read_source(),
+                            body.as_ref()
+                        ),
+                        Resp
+                    )))
+                })
+                .await?
+            }
             Err(layer::LayerError::Cursor(e)) => Ok(Resp::Status400_TheProvidedDataIsNotValid(
                 crate::invalid_cursor_problem(&e),
             )),
@@ -4666,4 +4690,12 @@ mod variable_search_concurrency_tests {
             assert!(n >= 1 && n < pool, "pool {pool}: {n}");
         }
     }
+}
+
+/// Whether the incident fallback's indexed candidates are a few rows (a key
+/// or instance point lookup) rather than possibly the whole table: the same
+/// pushdown and selectivity decision the read model applies (#4392).
+fn incident_fallback_is_selective(body: Option<&models::IncidentSearchQuery>) -> bool {
+    body.and_then(|q| q.filter.as_ref())
+        .is_some_and(|f| nanobpmn_search::pushdown::incident_pushdown(f).is_selective())
 }

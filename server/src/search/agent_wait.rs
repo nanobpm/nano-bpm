@@ -417,7 +417,7 @@ impl ServerImpl {
         // row read counts as scanned, the page items as returned. A rejected
         // request (400) is observed too, with zero rows returned.
         let started = std::time::Instant::now();
-        let scanned = std::sync::atomic::AtomicUsize::new(0);
+        let scanned = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let observe = |returned: usize| {
             crate::search::observe_query(
                 "searchElementInstanceWaitStates",
@@ -429,9 +429,33 @@ impl ServerImpl {
                 started.elapsed(),
             );
         };
-        let response = self
-            .search_element_instance_wait_states_observed(body, &scanned)
-            .await;
+        // The search reads SQLite synchronously: never on a Tokio worker
+        // (#4392). An unscoped whole-table read is admitted to the scan
+        // workers first: the indexed attempt stops before it and asks for it.
+        let response = {
+            let server = self.clone();
+            let body = body.clone();
+            let scanned = std::sync::Arc::clone(&scanned);
+            tokio::task::spawn_blocking(nanobpmn_read_model::hold::propagate(move || {
+                server.search_element_instance_wait_states_observed(&body, &scanned, false)
+            }))
+            .await
+            .map_err(|_| ())?
+        };
+        let response = match response {
+            Some(done) => done,
+            None => {
+                let server = self.clone();
+                let body = body.clone();
+                let scanned = std::sync::Arc::clone(&scanned);
+                crate::search::scan_blocking(move || {
+                    server
+                        .search_element_instance_wait_states_observed(&body, &scanned, true)
+                        .unwrap_or(Err(()))
+                })
+                .await?
+            }
+        };
         let returned = match &response {
             Ok(Resp::Status200_TheElementInstanceWaitStateSearchResult(r)) => r.items.len(),
             _ => 0,
@@ -440,12 +464,30 @@ impl ServerImpl {
         response
     }
 
-    /// The wait-states search body; adds every source row it reads to
-    /// `scanned` for the route's metrics.
-    async fn search_element_instance_wait_states_observed(
+    /// The wait-states search; call it only from a blocking worker. Without
+    /// `scan_admitted` it returns `None` instead of reading every open wait
+    /// state, so the caller reruns it under scan admission (#4392).
+    fn search_element_instance_wait_states_observed(
         &self,
         body: &Option<models::ElementInstanceWaitStateQuery>,
         scanned: &std::sync::atomic::AtomicUsize,
+        scan_admitted: bool,
+    ) -> Option<Result<apis::element_instance::SearchElementInstanceWaitStatesResponse, ()>> {
+        let needs_scan = std::cell::Cell::new(false);
+        let out = self.wait_states_body(body, scanned, scan_admitted, &needs_scan);
+        if needs_scan.get() { None } else { Some(out) }
+    }
+
+    /// The wait-states search body; adds every source row it reads to
+    /// `scanned` for the route's metrics. Sets `needs_scan` (and returns
+    /// `Err`) when it would read every open wait state without
+    /// `scan_admitted`.
+    fn wait_states_body(
+        &self,
+        body: &Option<models::ElementInstanceWaitStateQuery>,
+        scanned: &std::sync::atomic::AtomicUsize,
+        scan_admitted: bool,
+        needs_scan: &std::cell::Cell<bool>,
     ) -> Result<apis::element_instance::SearchElementInstanceWaitStatesResponse, ()> {
         use apis::element_instance::SearchElementInstanceWaitStatesResponse as Resp;
 
@@ -655,6 +697,10 @@ impl ServerImpl {
                 }
             }
             None => {
+                if !scan_admitted {
+                    needs_scan.set(true);
+                    return Err(());
+                }
                 let (s, n) = self.collect_wait_states_counted(&wants, None);
                 states = s;
                 read = n;

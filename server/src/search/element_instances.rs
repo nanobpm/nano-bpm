@@ -146,7 +146,9 @@ impl ServerImpl {
             // blocking worker is spawned, so queued scans never pile up on
             // the shared blocking executor (#4392).
             Err(scope) => {
-                super::scan_blocking(move || {
+                let selective =
+                    fallback_pushdown(body.as_ref().and_then(|q| q.filter.as_ref())).is_selective();
+                super::read_blocking(selective, move || {
                     server.search_element_instances_fallback(&body, &scope)
                 })
                 .await?

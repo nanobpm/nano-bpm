@@ -675,7 +675,17 @@ async fn call_tool(server: &ServerImpl, name: String, args: Value) -> Value {
     if !well_formed {
         return tool_error_result(&format!("Tool not found: {name}"), 404);
     }
-    let Some(tool) = open_tools(server, Some(&name)).into_iter().next() else {
+    // The open tools read the whole-table subscriptions: scan admission on a
+    // blocking worker, never a Tokio worker (#4392).
+    let resolved = {
+        let server = server.clone();
+        let only = name.clone();
+        crate::search::scan_blocking(move || open_tools(&server, Some(&only))).await
+    };
+    let Ok(resolved) = resolved else {
+        return tool_error_result("the tool could not be resolved", 500);
+    };
+    let Some(tool) = resolved.into_iter().next() else {
         return tool_error_result(
             &format!("Tool {name} has been removed. Please refresh the tool list."),
             404,
