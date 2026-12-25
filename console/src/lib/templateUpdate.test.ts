@@ -10,6 +10,7 @@ import {
   planNothingToDo,
   projectsNewlyUpdatable,
   projectsUsingPack,
+  postUpdateFailure,
   summarizeBatch,
   targetTitle,
   toUpdateTarget,
@@ -240,4 +241,24 @@ test("projectsNewlyUpdatable is empty when no target changed (unrelated update)"
     }),
   ];
   assert.deepEqual(projectsNewlyUpdatable(before, after), []);
+});
+
+test("#4427: a blocking post-update failure counts as errored, never updated", () => {
+  const failed = plan({
+    overwrite: ["package.json"],
+    applied: true,
+    postUpdate: {
+      ok: false,
+      error: "npm ci failed",
+      installedDeps: false,
+      generated: false,
+    },
+  });
+  assert.equal(postUpdateFailure(failed), "npm ci failed");
+  assert.equal(postUpdateFailure(plan({ applied: true })), null);
+  assert.deepEqual(summarizeBatch([{ name: "a", plan: failed }]), {
+    updated: [],
+    conflicted: [],
+    errored: ["a"],
+  });
 });
