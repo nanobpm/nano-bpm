@@ -17130,6 +17130,9 @@ async fn unseeded_mark_is_bound_to_the_rebuilt_member_generation() {
     // #3774: Blank/Membership entries the replacement applies while catching
     // up advance `last_applied` without restoring workflow state; the mark
     // holds until it applies through a leader-confirmed commit position.
+    // This interim check is best-effort; the rule is pinned deterministically by
+    // `reseed_requires_the_bound_member_past_a_confirmed_catch_up` and
+    // `awaiting_leader_state_tests`.
     for _ in 0..50 {
         let cur = node1
             .raft_registry()
