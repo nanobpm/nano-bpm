@@ -308,10 +308,11 @@ pub mod join_map_serde {
         map: &BTreeMap<JoinKey, V>,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
-        let mut entries: Vec<_> = map.iter().collect();
-        entries.sort_by(|a, b| a.0.cmp(b.0));
-        let mut seq = serializer.serialize_seq(Some(entries.len()))?;
-        for (key, value) in entries {
+        // A `BTreeMap` iterates in key order already, so entries stream
+        // straight to the serializer without an intermediate collection
+        // (#4398): the encoded bytes are those of the former sorted copy.
+        let mut seq = serializer.serialize_seq(Some(map.len()))?;
+        for (key, value) in map {
             seq.serialize_element(&EntryRef {
                 scope: key.scope,
                 element_id: &key.element_id,
@@ -3025,11 +3026,8 @@ pub struct CorrelationReceipt {
 #[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "serde",
-    derive(serde::Serialize, serde::Deserialize),
-    serde(
-        from = "std::collections::VecDeque<RoutedDelivery>",
-        into = "std::collections::VecDeque<RoutedDelivery>"
-    )
+    derive(serde::Deserialize),
+    serde(from = "std::collections::VecDeque<RoutedDelivery>")
 )]
 pub struct RoutedDeliveries {
     /// Entries in the order this partition APPLIED them (oldest first), keyed
@@ -3262,6 +3260,22 @@ impl From<std::collections::VecDeque<RoutedDelivery>> for RoutedDeliveries {
         }
         l.cap = ROUTED_DELIVERY_LEDGER_CAP;
         l
+    }
+}
+
+/// Streams the applied-order list straight from the ledger (#4398): no clone
+/// of the ledger and no intermediate `VecDeque`, so serializing (and hashing
+/// the engine digest) costs no memory proportional to the pinned backlog. The
+/// bytes equal those of the former `into = VecDeque` form.
+#[cfg(feature = "serde")]
+impl serde::Serialize for RoutedDeliveries {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = serializer.serialize_seq(Some(self.order.len()))?;
+        for entry in self.order.values() {
+            seq.serialize_element(entry)?;
+        }
+        seq.end()
     }
 }
 
@@ -7340,4 +7354,204 @@ pub enum StagedToken {
     MapStart,
     /// Ends the innermost open list or context.
     End,
+}
+
+/// #4398: the join-map and routed-delivery serializers stream their entries
+/// (no in-memory copy of the collection), with bytes identical to the former
+/// collect-then-serialize forms. Peak heap during serialization is measured by
+/// a per-thread counting allocator and reported (`--nocapture`).
+#[cfg(all(test, feature = "serde"))]
+mod streaming_serializer_tests {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+    use std::collections::{BTreeMap, VecDeque};
+
+    use super::*;
+
+    struct PerThreadPeak;
+
+    thread_local! {
+        static LIVE: Cell<usize> = const { Cell::new(0) };
+        static PEAK: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn grow(n: usize) {
+        let _ = LIVE.try_with(|l| {
+            let v = l.get().saturating_add(n);
+            l.set(v);
+            let _ = PEAK.try_with(|p| p.set(p.get().max(v)));
+        });
+    }
+
+    fn shrink(n: usize) {
+        let _ = LIVE.try_with(|l| l.set(l.get().saturating_sub(n)));
+    }
+
+    // SAFETY: delegates every call to `System` unchanged; only counts bytes.
+    unsafe impl GlobalAlloc for PerThreadPeak {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            grow(layout.size());
+            // SAFETY: same contract as the caller's.
+            unsafe { System.alloc(layout) }
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            shrink(layout.size());
+            // SAFETY: same contract as the caller's.
+            unsafe { System.dealloc(ptr, layout) }
+        }
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            shrink(layout.size());
+            grow(new_size);
+            // SAFETY: same contract as the caller's.
+            unsafe { System.realloc(ptr, layout, new_size) }
+        }
+    }
+
+    #[global_allocator]
+    static GLOBAL: PerThreadPeak = PerThreadPeak;
+
+    /// Peak heap growth (bytes above the starting live size) while `f` runs
+    /// on this thread.
+    fn peak_during(f: impl FnOnce()) -> usize {
+        let base = LIVE.with(Cell::get);
+        PEAK.with(|p| p.set(base));
+        f();
+        PEAK.with(Cell::get).saturating_sub(base)
+    }
+
+    const N: u64 = 50_000;
+    /// Streaming must not allocate per entry; a fixed small allowance.
+    const STREAM_BUDGET: usize = 4 * 1024;
+
+    #[derive(serde::Serialize)]
+    struct Joins {
+        #[serde(with = "join_map_serde")]
+        map: BTreeMap<JoinKey, u32>,
+    }
+
+    /// The pre-#4398 serializer: collect, sort, then serialize.
+    #[derive(serde::Serialize)]
+    struct LegacyEntry<'a> {
+        scope: u64,
+        element_id: &'a str,
+        value: &'a u32,
+    }
+
+    fn legacy_join_json(map: &BTreeMap<JoinKey, u32>) -> Vec<u8> {
+        let mut entries: Vec<_> = map.iter().collect();
+        entries.sort_by(|a, b| a.0.cmp(b.0));
+        let entries: Vec<_> = entries
+            .into_iter()
+            .map(|(k, v)| LegacyEntry {
+                scope: k.scope,
+                element_id: &k.element_id,
+                value: v,
+            })
+            .collect();
+        #[derive(serde::Serialize)]
+        struct LegacyJoins<'a> {
+            map: Vec<LegacyEntry<'a>>,
+        }
+        serde_json::to_vec(&LegacyJoins { map: entries }).unwrap_or_default()
+    }
+
+    fn joins(n: u64) -> Joins {
+        let mut map = BTreeMap::new();
+        for i in 0..n {
+            map.insert(
+                JoinKey::new(n - i, format!("join_{}", i % 7)),
+                (i % 3) as u32,
+            );
+        }
+        Joins { map }
+    }
+
+    fn pinned_ledger(n: u64) -> RoutedDeliveries {
+        let mut l = RoutedDeliveries::default();
+        for k in 0..n {
+            l.record(RoutedDelivery {
+                delivery_key: n - k,
+                subscription_key: Some(k),
+                close_tombstone: k % 5 == 0,
+                receipt: Some(CorrelationReceipt {
+                    accepted: true,
+                    consumed: true,
+                    deferred: false,
+                    message_key: k,
+                    instance_key: k,
+                    target_partition: 0,
+                    element_id: None,
+                }),
+                settled: false,
+                awaiting_ack: k % 2 == 0,
+            });
+        }
+        l
+    }
+
+    #[test]
+    fn join_map_bytes_match_the_collecting_form() {
+        let j = joins(500);
+        let streamed = serde_json::to_vec(&j).unwrap();
+        assert!(
+            streamed == legacy_join_json(&j.map),
+            "join-map bytes drifted"
+        );
+    }
+
+    #[test]
+    fn routed_ledger_bytes_match_the_collecting_form() {
+        let l = pinned_ledger(500);
+        let streamed = serde_json::to_vec(&l).unwrap();
+        let legacy: VecDeque<RoutedDelivery> = l.clone().into();
+        assert!(
+            streamed == serde_json::to_vec(&legacy).unwrap(),
+            "routed-ledger bytes drifted"
+        );
+        let back: RoutedDeliveries = serde_json::from_slice(&streamed).unwrap();
+        assert_eq!(back, l);
+    }
+
+    #[test]
+    fn large_open_join_set_serializes_in_constant_memory() {
+        let j = joins(N);
+        let streamed = peak_during(|| {
+            serde_json::to_writer(std::io::sink(), &j).unwrap();
+        });
+        let collecting = peak_during(|| {
+            let mut entries: Vec<_> = j.map.iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(b.0));
+            std::hint::black_box(&entries);
+        });
+        eprintln!(
+            "#4398 join map, {N} open joins: streaming peak {streamed} B, \
+             collecting peak {collecting} B"
+        );
+        assert!(streamed <= STREAM_BUDGET, "streaming peak {streamed} B");
+        assert!(
+            collecting > (N as usize) * 8,
+            "collecting peak {collecting} B"
+        );
+    }
+
+    #[test]
+    fn large_pinned_delivery_backlog_serializes_in_constant_memory() {
+        let l = pinned_ledger(N);
+        let streamed = peak_during(|| {
+            serde_json::to_writer(std::io::sink(), &l).unwrap();
+        });
+        let collecting = peak_during(|| {
+            let v: VecDeque<RoutedDelivery> = l.clone().into();
+            std::hint::black_box(&v);
+        });
+        eprintln!(
+            "#4398 routed ledger, {N} pinned deliveries: streaming peak {streamed} B, \
+             collecting peak {collecting} B"
+        );
+        assert!(streamed <= STREAM_BUDGET, "streaming peak {streamed} B");
+        assert!(
+            collecting > (N as usize) * 8,
+            "collecting peak {collecting} B"
+        );
+    }
 }
