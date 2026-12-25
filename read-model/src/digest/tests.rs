@@ -525,3 +525,35 @@ fn a_cross_version_plan_compares_lease_columns_by_text() {
     );
     assert!(DigestPlan::between(&new, &new).unwrap().as_text.is_empty());
 }
+
+#[test]
+fn archived_jobs_count_against_a_source_without_cold_storage() {
+    let dir = TempDir::new("cold-xver");
+    let (src, dst) = (dir.file("src.sqlite"), dir.file("dst.sqlite"));
+    seeded_store(&src, 10);
+    exec(&src, "UPDATE jobs SET state = 4");
+    copy_store(&src, &dst);
+    let moved = ReadStore::open(Some(&dst))
+        .unwrap()
+        .archive_cold_jobs(1_505, 100)
+        .unwrap();
+    assert!(moved > 0, "moved {moved}");
+    // The source predates cold storage: no `jobs_cold`, an older version
+    // (one whose span declares no all-tables change).
+    exec(&src, "DROP TABLE jobs_cold");
+    let (ca, cb) = (
+        open_for_digest(&src).unwrap(),
+        open_for_digest(&dst).unwrap(),
+    );
+    let mut sa = schema_info(&ca).unwrap();
+    let sb = schema_info(&cb).unwrap();
+    sa.version = sb.version - 1;
+    let plan = DigestPlan::between(&sa, &sb).unwrap();
+    assert!(!plan.tables.contains_key("jobs_cold"));
+    let (a, b) = (digest(&ca, &plan).unwrap(), digest(&cb, &plan).unwrap());
+    assert!(a.mismatches(&b).is_empty(), "{:?}", a.mismatches(&b));
+    drop(cb);
+    exec(&dst, "DELETE FROM jobs_cold WHERE key = 1000000");
+    let b = digest_file(&dst, &plan).unwrap();
+    assert_eq!(a.mismatches(&b), vec!["jobs".to_string()]);
+}

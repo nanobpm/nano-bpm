@@ -384,25 +384,40 @@ fn digest_in_txn(conn: &Connection, plan: &DigestPlan) -> rusqlite::Result<Histo
     let exported_position = meta_value(conn, "exported_position")?.unwrap_or(0);
     let mut tables = Vec::with_capacity(plan.tables.len());
     for (name, cols) in &plan.tables {
+        // A part table is always digested under its whole when the whole is
+        // planned; resolved per connection, so a peer that predates the part
+        // (a pre-cold-storage source) still compares the logical table.
         if MERGED_TABLES
             .iter()
-            .any(|(whole, part)| *part == name && plan.tables.get(*whole) == Some(cols))
+            .any(|(whole, part)| *part == name && plan.tables.contains_key(*whole))
         {
             continue;
         }
-        let merged = MERGED_TABLES
-            .iter()
-            .find(|(whole, part)| *whole == name && plan.tables.get(*part) == Some(cols));
-        let sources: Vec<&str> = match merged {
-            Some((whole, part)) => vec![whole, part],
-            None => vec![name.as_str()],
-        };
+        let mut sources: Vec<&str> = vec![name.as_str()];
+        for (whole, part) in MERGED_TABLES {
+            if *whole == name && table_has_columns(conn, part, cols)? {
+                sources.push(part);
+            }
+        }
         tables.push(digest_table(conn, name, &sources, cols, &plan.as_text)?);
     }
     Ok(HistoryDigest {
         exported_position,
         tables,
     })
+}
+
+/// Whether `table` exists on `conn` and has every column in `cols`.
+fn table_has_columns(
+    conn: &Connection,
+    table: &str,
+    cols: &BTreeSet<String>,
+) -> rusqlite::Result<bool> {
+    let mut stmt = conn.prepare("SELECT name FROM pragma_table_info(?1)")?;
+    let present = stmt
+        .query_map([table], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<BTreeSet<String>>>()?;
+    Ok(!present.is_empty() && cols.is_subset(&present))
 }
 
 /// Opens `path` read-only on a connection of its own.
