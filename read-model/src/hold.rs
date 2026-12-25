@@ -1,0 +1,400 @@
+//! Who waits for, and who holds, the store's shared connections and locks
+//! (#4392).
+//!
+//! Every search used to look alike in the slow-query log whether it was
+//! working or queued behind somebody else. This module supplies both halves
+//! of the answer:
+//!
+//! * [`HeldMutex`] is a `Mutex` that names its holder (the source location
+//!   that locked it). A hold longer than [`LONG_HOLD`] logs a WARN when it
+//!   ends, and a blocked caller learns whom it waited for.
+//! * [`WaitRecorder`] adds up, for one request, the time spent in such waits.
+//!   It is current on a thread between [`WaitRecorder::enter`] and the drop of
+//!   its guard; [`propagate`] carries it onto a blocking worker.
+//!
+//! `wasm32-unknown-unknown` has no clock (`Instant::now` panics), so nothing
+//! is timed there.
+
+use std::cell::RefCell;
+use std::future::Future;
+use std::ops::{Deref, DerefMut};
+use std::panic::Location;
+use std::sync::{
+    Arc, LockResult, Mutex, MutexGuard, PoisonError, TryLockError, TryLockResult,
+    atomic::{AtomicU64, Ordering},
+};
+use std::time::Duration;
+
+use crate::query::QueryStats;
+
+/// Holding a shared read-model connection or lock longer than this logs a WARN
+/// naming the holder.
+pub const LONG_HOLD: Duration = Duration::from_secs(1);
+
+/// A start time, or nothing on a target without a clock.
+#[derive(Clone, Copy)]
+pub(crate) struct Timer(#[cfg(not(target_arch = "wasm32"))] std::time::Instant);
+
+impl Timer {
+    pub(crate) fn start() -> Self {
+        Self(
+            #[cfg(not(target_arch = "wasm32"))]
+            std::time::Instant::now(),
+        )
+    }
+
+    pub(crate) fn elapsed(self) -> Duration {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.0.elapsed()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            Duration::ZERO
+        }
+    }
+}
+
+/// `file:line` of a holder, relative to its crate's `src/`, so a log line never
+/// carries the build machine's directories.
+fn site(at: &Location<'_>) -> String {
+    let file = at.file().replace('\\', "/");
+    let file = match file.rsplit_once("/src/") {
+        Some((_, tail)) => tail,
+        None => file.strip_prefix("src/").unwrap_or(&file),
+    };
+    format!("{file}:{}", at.line())
+}
+
+/// What one request waited for, in total, and the query statistics it reported.
+#[derive(Debug, Default)]
+pub struct WaitRecorder {
+    route: String,
+    waited_us: AtomicU64,
+    /// The longest single wait and what it was for.
+    longest: Mutex<Option<(Duration, String)>>,
+    stats: Mutex<Option<QueryStats>>,
+}
+
+thread_local! {
+    static CURRENT: RefCell<Option<Arc<WaitRecorder>>> = const { RefCell::new(None) };
+}
+
+/// Restores the thread's previous recorder on drop.
+pub struct Entered {
+    outer: Option<Arc<WaitRecorder>>,
+}
+
+impl Drop for Entered {
+    fn drop(&mut self) {
+        let outer = self.outer.take();
+        CURRENT.with(|c| *c.borrow_mut() = outer);
+    }
+}
+
+impl WaitRecorder {
+    pub fn new(route: &str) -> Arc<Self> {
+        Arc::new(Self {
+            route: route.to_owned(),
+            ..Self::default()
+        })
+    }
+
+    /// Makes this the recorder of the current thread until the guard drops.
+    pub fn enter(self: &Arc<Self>) -> Entered {
+        Entered {
+            outer: CURRENT.with(|c| c.borrow_mut().replace(Arc::clone(self))),
+        }
+    }
+
+    pub fn add_wait(&self, what: &str, waited: Duration) {
+        let us = u64::try_from(waited.as_micros()).unwrap_or(u64::MAX);
+        self.waited_us.fetch_add(us, Ordering::Relaxed);
+        let mut longest = self.longest.lock().unwrap_or_else(|e| e.into_inner());
+        if longest.as_ref().is_none_or(|(d, _)| *d < waited) {
+            *longest = Some((waited, what.to_owned()));
+        }
+    }
+
+    /// Total time spent waiting so far.
+    pub fn waited(&self) -> Duration {
+        Duration::from_micros(self.waited_us.load(Ordering::Relaxed))
+    }
+
+    /// What the longest single wait was for.
+    pub fn longest_wait(&self) -> Option<String> {
+        self.longest
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|(_, what)| what.clone())
+    }
+
+    /// Adds one query's statistics to the request's.
+    pub fn add_stats(&self, stats: &QueryStats) {
+        let mut slot = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+        let sum = slot.get_or_insert_with(QueryStats::default);
+        sum.rows_scanned = sum.rows_scanned.saturating_add(stats.rows_scanned);
+        sum.vm_steps = sum.vm_steps.saturating_add(stats.vm_steps);
+        sum.fullscan_steps = sum.fullscan_steps.saturating_add(stats.fullscan_steps);
+        sum.rows_returned = sum.rows_returned.saturating_add(stats.rows_returned);
+        sum.statements = sum.statements.saturating_add(stats.statements);
+        sum.residual_predicates = sum
+            .residual_predicates
+            .saturating_add(stats.residual_predicates);
+        sum.plan.extend(stats.plan.iter().cloned());
+    }
+
+    /// The statistics reported so far, `None` when no query reported any.
+    pub fn stats(&self) -> Option<QueryStats> {
+        self.stats.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+/// The recorder of the request running on this thread.
+pub fn current() -> Option<Arc<WaitRecorder>> {
+    CURRENT.with(|c| c.borrow().clone())
+}
+
+/// Wraps `f` so it runs under this thread's recorder on whatever thread runs
+/// it. The time until it starts (the blocking pool's queue) counts as waiting.
+pub fn propagate<T>(f: impl FnOnce() -> T) -> impl FnOnce() -> T {
+    let recorder = current();
+    let queued = Timer::start();
+    move || {
+        let _entered = recorder.as_ref().map(|r| {
+            r.add_wait("a blocking worker", queued.elapsed());
+            r.enter()
+        });
+        f()
+    }
+}
+
+/// Awaits `fut` (a permit), counting the time as waiting for `what`.
+pub async fn waiting_for<F: Future>(what: &str, fut: F) -> F::Output {
+    let started = Timer::start();
+    let out = fut.await;
+    record_wait(what, started.elapsed());
+    out
+}
+
+pub(crate) fn record_wait(what: &str, waited: Duration) {
+    if let Some(r) = current() {
+        r.add_wait(what, waited);
+    }
+}
+
+/// The WARN for a hold of `what` that lasted `held`, or `None` up to
+/// [`LONG_HOLD`].
+fn long_hold_warning(
+    what: &str,
+    holder: &Location<'_>,
+    route: Option<&str>,
+    held: Duration,
+) -> Option<String> {
+    (held > LONG_HOLD).then(|| {
+        format!(
+            "read-model {what} held too long: holder={} route={} held_ms={} threshold_ms={}",
+            site(holder),
+            route.unwrap_or("<none>"),
+            held.as_millis(),
+            LONG_HOLD.as_millis(),
+        )
+    })
+}
+
+/// Reports the end of a hold.
+pub(crate) fn released(what: &str, holder: &Location<'_>, since: Timer) {
+    let held = since.elapsed();
+    if held <= LONG_HOLD {
+        return;
+    }
+    let recorder = current();
+    let route = recorder.as_ref().map(|r| r.route.as_str());
+    if let Some(line) = long_hold_warning(what, holder, route, held) {
+        tracing::warn!("{line}");
+    }
+}
+
+/// A `Mutex` that knows who holds it; see the module docs. The API is the part
+/// of `Mutex` the store uses.
+pub struct HeldMutex<T> {
+    what: &'static str,
+    holder: Mutex<Option<&'static Location<'static>>>,
+    inner: Mutex<T>,
+    /// Callers that found the lock busy, so a test can wait for one.
+    #[cfg(test)]
+    blocked: std::sync::atomic::AtomicUsize,
+}
+
+impl<T> HeldMutex<T> {
+    pub fn new(what: &'static str, value: T) -> Self {
+        Self {
+            what,
+            holder: Mutex::new(None),
+            inner: Mutex::new(value),
+            #[cfg(test)]
+            blocked: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn set_holder(&self, at: Option<&'static Location<'static>>) {
+        *self.holder.lock().unwrap_or_else(|e| e.into_inner()) = at;
+    }
+
+    fn guard<'a>(
+        &'a self,
+        inner: MutexGuard<'a, T>,
+        at: &'static Location<'static>,
+    ) -> HeldGuard<'a, T> {
+        self.set_holder(Some(at));
+        HeldGuard {
+            owner: self,
+            at,
+            since: Timer::start(),
+            inner,
+        }
+    }
+
+    /// `Mutex::lock`, recording the wait and the holder.
+    #[track_caller]
+    pub fn lock(&self) -> LockResult<HeldGuard<'_, T>> {
+        let at = Location::caller();
+        match self.inner.try_lock() {
+            Ok(g) => return Ok(self.guard(g, at)),
+            Err(TryLockError::Poisoned(p)) => {
+                return Err(PoisonError::new(self.guard(p.into_inner(), at)));
+            }
+            Err(TryLockError::WouldBlock) => {}
+        }
+        let holder = *self.holder.lock().unwrap_or_else(|e| e.into_inner());
+        let started = Timer::start();
+        #[cfg(test)]
+        self.blocked.fetch_add(1, Ordering::SeqCst);
+        let locked = self.inner.lock();
+        if let Some(r) = current() {
+            let holder = holder.map_or_else(|| "<released>".to_owned(), site);
+            r.add_wait(
+                &format!("{} (held by {holder})", self.what),
+                started.elapsed(),
+            );
+        }
+        match locked {
+            Ok(g) => Ok(self.guard(g, at)),
+            Err(p) => Err(PoisonError::new(self.guard(p.into_inner(), at))),
+        }
+    }
+
+    /// `Mutex::try_lock`, recording the holder.
+    #[track_caller]
+    pub fn try_lock(&self) -> TryLockResult<HeldGuard<'_, T>> {
+        let at = Location::caller();
+        match self.inner.try_lock() {
+            Ok(g) => Ok(self.guard(g, at)),
+            Err(TryLockError::Poisoned(p)) => Err(TryLockError::Poisoned(PoisonError::new(
+                self.guard(p.into_inner(), at),
+            ))),
+            Err(TryLockError::WouldBlock) => Err(TryLockError::WouldBlock),
+        }
+    }
+}
+
+/// The guard of a [`HeldMutex`].
+pub struct HeldGuard<'a, T> {
+    owner: &'a HeldMutex<T>,
+    at: &'static Location<'static>,
+    since: Timer,
+    inner: MutexGuard<'a, T>,
+}
+
+impl<T> Deref for HeldGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.inner
+    }
+}
+
+impl<T> DerefMut for HeldGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.inner
+    }
+}
+
+impl<T> Drop for HeldGuard<'_, T> {
+    fn drop(&mut self) {
+        self.owner.set_holder(None);
+        released(self.owner.what, self.at, self.since);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_hold_names_the_holder_and_a_short_one_is_silent() {
+        let at = Location::caller();
+        assert_eq!(long_hold_warning("lock", at, None, LONG_HOLD), None);
+        let line = long_hold_warning(
+            "shared connection",
+            at,
+            Some("searchElementInstances"),
+            Duration::from_millis(28_318),
+        )
+        .unwrap();
+        assert!(
+            line.contains(&format!("holder=hold.rs:{}", at.line())),
+            "{line}"
+        );
+        assert!(line.contains("route=searchElementInstances"), "{line}");
+        assert!(line.contains("held_ms=28318"), "{line}");
+    }
+
+    /// A blocked caller's recorder gets the wait and the holder's location;
+    /// an uncontended lock records nothing.
+    #[test]
+    fn a_blocked_lock_records_the_wait_and_whom_it_waited_for() {
+        let lock = HeldMutex::new("test lock", ());
+        let free = WaitRecorder::new("free");
+        {
+            let _e = free.enter();
+            drop(lock.lock().unwrap());
+        }
+        assert_eq!((free.waited(), free.longest_wait()), (Duration::ZERO, None));
+
+        let blocked = WaitRecorder::new("blocked");
+        let held = lock.lock().unwrap();
+        let holder_line = line!() - 1;
+        std::thread::scope(|s| {
+            let waiter = s.spawn(|| {
+                let _e = blocked.enter();
+                drop(lock.lock().unwrap());
+            });
+            while lock.blocked.load(Ordering::SeqCst) == 0 {
+                std::thread::yield_now();
+            }
+            // The waiter's clock is running: any measurable hold will do.
+            std::thread::sleep(Duration::from_millis(5));
+            drop(held);
+            waiter.join().unwrap();
+        });
+        assert!(blocked.waited() > Duration::ZERO, "{:?}", blocked.waited());
+        assert_eq!(
+            blocked.longest_wait().unwrap(),
+            format!("test lock (held by hold.rs:{holder_line})")
+        );
+    }
+
+    #[test]
+    fn propagate_carries_the_recorder_and_enter_restores_the_outer_one() {
+        let r = WaitRecorder::new("r");
+        let job = {
+            let _e = r.enter();
+            propagate(|| record_wait("x", Duration::from_secs(60)))
+        };
+        assert!(current().is_none());
+        std::thread::spawn(job).join().unwrap();
+        assert!(r.waited() >= Duration::from_secs(60));
+        assert_eq!(r.longest_wait().as_deref(), Some("x"));
+    }
+}
