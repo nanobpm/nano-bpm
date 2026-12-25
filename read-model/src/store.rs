@@ -31,6 +31,7 @@ use nanobpmn_engine_core::{
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::backend;
+use crate::hold::{HeldGuard, HeldMutex};
 
 mod audit;
 #[cfg(test)]
@@ -39,6 +40,8 @@ mod cold_jobs_latency_tests;
 mod cold_jobs_tests;
 mod export_window;
 mod open_waits;
+#[cfg(test)]
+mod shared_wait_tests;
 pub use audit::AuditLogRow;
 pub use open_waits::{
     OPEN_WAITS_COUNT_CAP, OPEN_WAITS_ROW_BUDGET, OpenWait, OpenWaitKinds, OpenWaitQuery,
@@ -5917,10 +5920,10 @@ fn prune_oldest_terminal_gated(
     conn: &mut Connection,
     batch: usize,
     archive: Option<ArchiveHook<'_, '_>>,
-    write_lock: &Mutex<()>,
+    write_lock: &HeldMutex<()>,
     archive_max_bytes: usize,
     terminal_archive: Option<&Path>,
-    counter_conn: Option<&Mutex<Connection>>,
+    counter_conn: Option<&HeldMutex<Connection>>,
 ) -> Result<EvictionSummary, PruneError> {
     if batch == 0 {
         return Ok(EvictionSummary::default());
@@ -6042,8 +6045,8 @@ fn commit_reconciling_counter(
 /// Must be called BEFORE the prune opens its write transaction.
 #[cfg(feature = "native")]
 fn lock_counter_conn(
-    counter_conn: Option<&Mutex<Connection>>,
-) -> Option<std::sync::MutexGuard<'_, Connection>> {
+    counter_conn: Option<&HeldMutex<Connection>>,
+) -> Option<HeldGuard<'_, Connection>> {
     counter_conn.map(|m| m.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
@@ -6076,7 +6079,7 @@ fn recapture_candidates(
 
 /// The guard [`ReadStore::copy_barrier`] returns.
 pub struct CopyBarrier<'a> {
-    _write: std::sync::MutexGuard<'a, ()>,
+    _write: HeldGuard<'a, ()>,
     _gate: std::sync::RwLockWriteGuard<'a, ()>,
 }
 
@@ -6086,7 +6089,7 @@ fn prune_oldest_terminal(
     conn: &mut Connection,
     batch: usize,
     archive: Option<ArchiveHook<'_, '_>>,
-    write_lock: &Mutex<()>,
+    write_lock: &HeldMutex<()>,
     archive_max_bytes: usize,
 ) -> Result<EvictionSummary, PruneError> {
     prune_oldest_terminal_gated(
@@ -6125,13 +6128,18 @@ pub struct ReadStore {
     /// Declared before `conn` on purpose: fields drop in declaration order,
     /// so this reader closes first and `conn`, the last connection, can
     /// checkpoint and remove the `-wal`/`-shm` files on a clean shutdown.
-    search_conn: Mutex<Option<Connection>>,
+    search_conn: HeldMutex<Option<Connection>>,
     /// Pool of read-only WAL connections backing
     /// [`Self::with_read_conn`](crate::query::conn) (ADR 0073), so query-layer
     /// searches never hold `conn`. `None` for an in-memory store, which reads
     /// through `conn`. Declared before `conn` so its readers close first.
     pub(crate) read_pool: Option<crate::query::conn::ReadPool>,
-    pub(crate) conn: Mutex<Connection>,
+    /// Read-only connections for reads that may walk a whole table
+    /// (`ReadStore::scan_conn`, #4392): separate from `read_pool`, so any number of
+    /// them queue behind each other and never take a reader an indexed search
+    /// needs. `None` for an in-memory store.
+    pub(crate) scan_pool: Option<crate::query::conn::ReadPool>,
+    pub(crate) conn: HeldMutex<Connection>,
     /// In-process write-coordination lock shared by the two independent SQLite
     /// writers on this shard's WAL file: the exporter (`export`, on `conn`) and
     /// the decoupled adaptive pruner (`adaptive_prune_once`, on the separate
@@ -6144,7 +6152,7 @@ pub struct ReadStore {
     /// Held only around actual write statements and short enough (the pruner
     /// acquires it per delete chunk) that neither side is starved; reads
     /// (`page_stats`, request-handler queries) never take it.
-    write_lock: Mutex<()>,
+    write_lock: HeldMutex<()>,
     /// The base-copy barrier (#4329): every prune chunk (archive append then
     /// delete) holds it shared, so [`Self::copy_barrier`] (exclusive) never
     /// sees a chunk half done, with rows in the history archive that the read
@@ -6164,6 +6172,9 @@ pub struct ReadStore {
     /// report it via [`Self::active_instance_count_nonblocking`] without
     /// queueing behind an export batch that holds `conn`.
     active_count_snapshot: std::sync::atomic::AtomicUsize,
+    /// Total instance count published with `active_count_snapshot`, read by
+    /// [`Self::instance_count_nonblocking`] (#4392).
+    total_count_snapshot: std::sync::atomic::AtomicUsize,
     /// The shard's on-disk path (None for `:memory:`). Retained so the decoupled
     /// adaptive pruner can open its own second connection to the same WAL file and
     /// evict on an independent schedule, rather than competing for CPU with
@@ -6259,17 +6270,25 @@ impl ReadStore {
             _ => None,
         };
         let store = Self {
-            conn: Mutex::new(conn),
-            write_lock: Mutex::new(()),
+            conn: HeldMutex::new("shared connection", conn),
+            write_lock: HeldMutex::new("write lock", ()),
             prune_gate: std::sync::RwLock::new(()),
             deferred_deletions: Mutex::new(None),
             coverage_archive: Mutex::new(None),
             active_count_snapshot: std::sync::atomic::AtomicUsize::new(0),
+            total_count_snapshot: std::sync::atomic::AtomicUsize::new(0),
             path: path.map(|p| p.to_path_buf()),
             archive_path,
-            search_conn: Mutex::new(None),
+            search_conn: HeldMutex::new("agent search connection", None),
             read_pool: search_file.clone().map(|file| {
                 crate::query::conn::ReadPool::new(file, crate::query::conn::read_pool_size())
+            }),
+            scan_pool: search_file.clone().map(|file| {
+                crate::query::conn::ReadPool::named(
+                    "scan pool",
+                    file,
+                    crate::query::conn::SCAN_POOL_SIZE,
+                )
             }),
             search_file,
         };
@@ -7176,6 +7195,10 @@ impl ReadStore {
         // read) so a metrics scrape never has to wait on `conn` for it.
         if let Ok((n, _)) = counter_on(&conn, InstanceCounter::Active) {
             self.active_count_snapshot
+                .store(n, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Ok((n, _)) = counter_on(&conn, InstanceCounter::Total) {
+            self.total_count_snapshot
                 .store(n, std::sync::atomic::Ordering::Relaxed);
         }
         // #2478 review: drained on EVERY export, not only one carrying a
@@ -8440,7 +8463,27 @@ impl ReadStore {
     /// inflates the keep target until pruning silently evicts nothing.
     pub fn instance_count(&self) -> usize {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        instance_count_on(&conn, InstanceCounter::Total)
+        self.count_total_on(&conn)
+    }
+
+    fn count_total_on(&self, conn: &Connection) -> usize {
+        let n = instance_count_on(conn, InstanceCounter::Total);
+        self.total_count_snapshot
+            .store(n, std::sync::atomic::Ordering::Relaxed);
+        n
+    }
+
+    /// [`Self::instance_count`] for searches, which must never queue behind
+    /// whoever holds `conn` (#4392): the live count when `conn` is free,
+    /// otherwise the count published by the last export commit.
+    pub fn instance_count_nonblocking(&self) -> usize {
+        match self.conn.try_lock() {
+            Ok(conn) => self.count_total_on(&conn),
+            Err(std::sync::TryLockError::Poisoned(e)) => self.count_total_on(&e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => self
+                .total_count_snapshot
+                .load(std::sync::atomic::Ordering::Relaxed),
+        }
     }
 
     /// The number of non-terminal (Active) process instances currently in the
@@ -8463,6 +8506,7 @@ impl ReadStore {
         let n = instance_count_on(conn, InstanceCounter::Active);
         self.active_count_snapshot
             .store(n, std::sync::atomic::Ordering::Relaxed);
+        self.count_total_on(conn);
         n
     }
 
@@ -8704,7 +8748,7 @@ impl ReadStore {
         offset: usize,
         limit: usize,
     ) -> Vec<ProcessInstanceRow> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.read_conn();
         let segments: [(&str, &str); 2] = if descending {
             [
                 (
@@ -8764,7 +8808,7 @@ impl ReadStore {
     }
 
     pub fn process_instances(&self) -> Vec<ProcessInstanceRow> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.scan_conn();
         let mut stmt = conn
             .prepare(PROCESS_INSTANCES_SQL)
             .or_corrupt("prepare process_instances");
@@ -8784,7 +8828,7 @@ impl ReadStore {
         const SQL: &str =
             "SELECT parent_process_instance_key FROM process_instances WHERE key = ?1";
         let live: Option<Option<i64>> = {
-            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let conn = self.read_conn();
             conn.query_row(SQL, params![key as i64], |r| r.get(0))
                 .optional()?
         };
@@ -9179,7 +9223,7 @@ impl ReadStore {
     /// One step of the wait-states search's `rootProcessInstanceKey` tree
     /// walk (#3643), so a root-scoped search reads only that tree's rows.
     pub fn child_process_instance_keys(&self, parent: Key) -> Vec<Key> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.read_conn();
         let mut stmt = conn
             .prepare_cached(CHILD_PROCESS_INSTANCE_KEYS_SQL)
             .or_corrupt("prepare child process_instances");
@@ -9194,7 +9238,7 @@ impl ReadStore {
     /// point lookup per owning instance). Rows decode through `map_instance`,
     /// so terminal-state precedence is the same single derivation.
     pub fn suspended_process_instance_keys(&self) -> Vec<Key> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.read_conn();
         let mut stmt = conn
             .prepare(SUSPENDED_PROCESS_INSTANCES_SQL)
             .or_corrupt("prepare suspended process_instances");
@@ -9415,7 +9459,7 @@ impl ReadStore {
     /// with `SQLITE_IOERR` — this fallible path lets a caller propagate that
     /// instead of taking the infallible wrapper's fail-fast panic (#1357).
     pub fn try_process_instance(&self, key: Key) -> rusqlite::Result<Option<ProcessInstanceRow>> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.read_conn();
         conn.query_row(
             PROCESS_INSTANCE_BY_KEY_SQL,
             params![key as i64],
@@ -9472,7 +9516,7 @@ impl ReadStore {
     /// instance's — read through the `idx_jobs_open` partial index, so the
     /// wait-states search never loads the retained terminal history (#3634).
     pub fn open_jobs(&self, instance: Option<Key>) -> Vec<JobRow> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.read_conn();
         let mut stmt = conn
             .prepare(&open_jobs_sql(instance.is_some()))
             .or_corrupt("prepare open jobs");
@@ -9488,7 +9532,7 @@ impl ReadStore {
     /// The OPEN (`Created`) user tasks — every one, or one process
     /// instance's — read through the `idx_user_tasks_open` partial index (#3634).
     pub fn open_user_tasks(&self, instance: Option<Key>) -> Vec<UserTaskRow> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.read_conn();
         let mut stmt = conn
             .prepare(&open_user_tasks_sql(instance.is_some()))
             .or_corrupt("prepare open user_tasks");
@@ -9502,7 +9546,7 @@ impl ReadStore {
     }
 
     fn jobs_scoped(&self, instance: Option<Key>) -> Vec<JobRow> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.read_or_scan_conn(instance.is_some());
         let filter = instance_filter(instance);
         // Hot and cold jobs (#3979): a key lives in exactly one of them.
         let mut stmt = conn
@@ -9531,7 +9575,7 @@ impl ReadStore {
     }
 
     fn user_tasks_scoped(&self, instance: Option<Key>) -> Vec<UserTaskRow> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.read_or_scan_conn(instance.is_some());
         let filter = instance_filter(instance);
         let mut stmt = conn
             .prepare(&format!("SELECT {USER_TASK_COLS} FROM user_tasks{filter}"))
@@ -9546,7 +9590,7 @@ impl ReadStore {
     }
 
     pub fn user_task(&self, key: Key) -> Option<UserTaskRow> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.read_conn();
         conn.query_row(
             &format!("SELECT {USER_TASK_COLS} FROM user_tasks WHERE key = ?1"),
             params![key as i64],
@@ -9557,7 +9601,7 @@ impl ReadStore {
     }
 
     pub fn incidents(&self) -> Vec<IncidentRow> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.scan_conn();
         let mut stmt = conn
             .prepare(&format!("SELECT {INCIDENT_COLS} FROM incidents"))
             .or_corrupt("prepare incidents");
@@ -9568,7 +9612,7 @@ impl ReadStore {
     }
 
     pub fn incident(&self, key: Key) -> Option<IncidentRow> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.read_conn();
         conn.query_row(
             &format!("SELECT {INCIDENT_COLS} FROM incidents WHERE key = ?1"),
             params![key as i64],
@@ -9590,7 +9634,7 @@ impl ReadStore {
     }
 
     fn element_instances_scoped(&self, instance: Option<Key>) -> Vec<ElementInstanceRow> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.read_or_scan_conn(instance.is_some());
         let filter = instance_filter(instance);
         let mut stmt = conn
             .prepare(&format!(
@@ -9608,7 +9652,7 @@ impl ReadStore {
 
     /// A single element instance by its key.
     pub fn element_instance(&self, key: Key) -> Option<ElementInstanceRow> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.read_conn();
         conn.query_row(
             &format!(
                 "SELECT {ELEMENT_INSTANCE_COLS} FROM element_instances WHERE element_instance_key = ?1"
@@ -9625,7 +9669,7 @@ impl ReadStore {
     /// and filters to the `Active` state code in SQL, so this stays O(rows for
     /// this instance) rather than scanning every element instance in the shard.
     pub fn active_element_instances(&self, instance_key: Key) -> Vec<ElementInstanceRow> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.read_conn();
         let mut stmt = conn
             .prepare(&format!(
                 "SELECT {ELEMENT_INSTANCE_COLS} FROM element_instances \
@@ -9659,7 +9703,7 @@ impl ReadStore {
     }
 
     fn message_subscriptions_scoped(&self, instance: Option<Key>) -> Vec<MessageSubscriptionRow> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.read_or_scan_conn(instance.is_some());
         let filter = instance_filter(instance);
         let mut stmt = conn
             .prepare(&format!(
@@ -9679,7 +9723,7 @@ impl ReadStore {
     /// definition-scoped `START_EVENT` subscriptions, #1499), keyed by message
     /// name.
     pub fn message_start_subscriptions(&self) -> Vec<MessageStartSubscriptionRow> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.read_conn();
         let mut stmt = conn
             .prepare(&format!(
                 "SELECT {MESSAGE_START_SUBSCRIPTION_COLS} FROM message_start_subscriptions"
@@ -9711,7 +9755,7 @@ impl ReadStore {
     /// `wait_type` are dropped, so a scanned-row metric reports what was
     /// actually read (#3830 review).
     pub fn event_waits_counted(&self, instance: Option<Key>) -> (Vec<EventWaitRow>, usize) {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.read_conn();
         let filter = instance_filter(instance);
         let mut stmt = conn
             .prepare(&format!(
@@ -9736,7 +9780,7 @@ impl ReadStore {
 
     /// All correlated (historical) message subscriptions in this shard.
     pub fn correlated_message_subscriptions(&self) -> Vec<CorrelatedMessageSubscriptionRow> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.scan_conn();
         let mut stmt = conn
             .prepare(&format!(
                 "SELECT {CORRELATED_MESSAGE_SUBSCRIPTION_COLS} FROM correlated_message_subscriptions ORDER BY rowid"
@@ -9775,7 +9819,7 @@ impl ReadStore {
     /// in id order, each with the process id it was taken under (#2704;
     /// `''` when unknown).
     pub fn sequence_flow_ids_taken(&self, instance_key: Key) -> Vec<TakenFlow<String>> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.read_conn();
         let mut stmt = conn
             .prepare(
                 "SELECT flow_id, process_definition_id FROM sequence_flow_ids_taken \
@@ -9815,7 +9859,7 @@ impl ReadStore {
     /// instance `instance_key` took by a legacy event without a flow id
     /// (#3206), in `(source, target)` order.
     pub fn sequence_flows_taken(&self, instance_key: Key) -> Vec<TakenFlow<(String, String)>> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.read_conn();
         let mut stmt = conn
             .prepare(
                 "SELECT source_element_id, target_element_id, process_definition_id \
@@ -9857,7 +9901,7 @@ impl ReadStore {
 
     /// All decision-instance rows in this shard.
     pub fn decision_instances(&self) -> Vec<DecisionInstanceRow> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.scan_conn();
         let sql = format!("SELECT {DECISION_INSTANCE_COLS} FROM decision_instances");
         let mut stmt = conn.prepare(&sql).or_corrupt("prepare decision_instances");
         let rows = stmt
@@ -9868,7 +9912,7 @@ impl ReadStore {
 
     /// A single decision-instance by its `<decisionEvaluationKey>-<index>` id.
     pub fn decision_instance(&self, eval_instance_key: &str) -> Option<DecisionInstanceRow> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.read_conn();
         let sql = format!(
             "SELECT {DECISION_INSTANCE_COLS} FROM decision_instances WHERE eval_instance_key = ?1"
         );
@@ -9880,7 +9924,7 @@ impl ReadStore {
     /// A single decision-instance by its store-minted `decision_instance_key`
     /// (#3871): the query layer's page key (`qx_decision_instances_key`).
     pub fn decision_instance_by_instance_key(&self, key: i64) -> Option<DecisionInstanceRow> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.read_conn();
         fetch_decision_instances(&conn, &[key])
             .map(|rows| rows.into_iter().next())
             .or_corrupt("query decision_instance_by_instance_key")
@@ -9894,7 +9938,7 @@ impl ReadStore {
         &self,
         decision_evaluation_key: Key,
     ) -> Vec<DecisionInstanceRow> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.read_conn();
         let sql = format!(
             "SELECT {DECISION_INSTANCE_COLS} FROM decision_instances \
              WHERE decision_evaluation_key = ?1 ORDER BY idx"
@@ -10150,7 +10194,7 @@ impl ReadStore {
     }
 
     pub fn process_definitions(&self) -> Vec<ProcessDefinitionRow> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.read_conn();
         // Return EVERY deployed version (Camunda/Zeebe parity: each version is a
         // distinct, searchable process definition, e.g. so `version` filters and
         // by-key lookups resolve superseded versions). `is_latest` marks the
@@ -10177,7 +10221,7 @@ impl ReadStore {
     /// resolving any version (not just the latest), or `None` if no such key was
     /// ever deployed. Backs the get-by-key endpoint.
     pub fn process_definition_by_key(&self, key: Key) -> Option<ProcessDefinitionRow> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.read_conn();
         let mut stmt = conn
             .prepare(PROCESS_DEFINITION_BY_KEY_SQL)
             .or_corrupt("prepare process_definition_by_key");
@@ -10187,7 +10231,7 @@ impl ReadStore {
     }
 
     pub fn decision_requirements(&self) -> Vec<DecisionRequirementsRow> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.read_conn();
         let mut stmt = conn
             .prepare(&format!(
                 "SELECT {DECISION_REQUIREMENTS_COLS} FROM decision_requirements"
@@ -10201,7 +10245,7 @@ impl ReadStore {
 
     /// A single decision-requirements graph by its numeric key.
     pub fn decision_requirements_by_key(&self, key: Key) -> Option<DecisionRequirementsRow> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.read_conn();
         conn.query_row(
             &format!(
                 "SELECT {DECISION_REQUIREMENTS_COLS} FROM decision_requirements WHERE drg_key = ?1"
@@ -10217,7 +10261,7 @@ impl ReadStore {
     /// is projected. Empty-string XML (a graph built programmatically rather than
     /// parsed) is returned as `Some("")`.
     pub fn decision_requirements_xml(&self, key: Key) -> Option<String> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.read_conn();
         conn.query_row(
             "SELECT xml FROM decision_requirements WHERE drg_key = ?1",
             params![key as i64],
@@ -10228,7 +10272,7 @@ impl ReadStore {
     }
 
     pub fn decision_definitions(&self) -> Vec<DecisionDefinitionRow> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.read_conn();
         let mut stmt = conn
             .prepare(&format!(
                 "SELECT {DECISION_DEFINITION_COLS} FROM decision_definitions"
@@ -10242,7 +10286,7 @@ impl ReadStore {
 
     /// A single decision definition by its numeric key.
     pub fn decision_definition_by_key(&self, key: Key) -> Option<DecisionDefinitionRow> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.read_conn();
         conn.query_row(
             &format!("SELECT {DECISION_DEFINITION_COLS} FROM decision_definitions WHERE decision_key = ?1"),
             params![key as i64],
@@ -10255,7 +10299,7 @@ impl ReadStore {
     /// The DMN XML of the DRG owning the decision definition with `key`, or `None`
     /// when no such decision is projected.
     pub fn decision_definition_xml(&self, key: Key) -> Option<String> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.read_conn();
         conn.query_row(
             "SELECT r.xml FROM decision_definitions d \
              JOIN decision_requirements r ON r.drg_key = d.decision_requirements_key \
@@ -10272,7 +10316,7 @@ impl ReadStore {
     /// new key never invalidates an earlier one. `None` when no such form is
     /// projected.
     pub fn form_by_key(&self, key: Key) -> Option<FormRow> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.read_conn();
         conn.query_row(
             &format!("SELECT {FORM_COLS} FROM forms WHERE form_key = ?1"),
             params![key as i64],
@@ -10286,7 +10330,7 @@ impl ReadStore {
     /// resolve a process start form (`GetStartProcessForm`) by its declared
     /// `formId`. `None` when no form with that id is projected.
     pub fn form_by_id(&self, form_id: &str) -> Option<FormRow> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.read_conn();
         conn.query_row(
             &format!(
                 "SELECT {FORM_COLS} FROM forms WHERE form_id = ?1 \
@@ -10304,7 +10348,7 @@ impl ReadStore {
     /// that mints a new key never invalidates an earlier one. `None` when no such
     /// resource is projected.
     pub fn resource_by_key(&self, key: Key) -> Option<ResourceRow> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.read_conn();
         conn.query_row(
             &format!("SELECT {RESOURCE_COLS} FROM resources WHERE resource_key = ?1"),
             params![key as i64],
@@ -10317,7 +10361,7 @@ impl ReadStore {
     /// Metadata (no `content`) for a single generic resource by key, for the
     /// by-key metadata endpoint (`getResource`), which returns no content.
     pub fn resource_by_key_meta(&self, key: Key) -> Option<ResourceMetaRow> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.read_conn();
         conn.query_row(
             &format!("SELECT {RESOURCE_META_COLS} FROM resources WHERE resource_key = ?1"),
             params![key as i64],
@@ -10364,7 +10408,7 @@ impl ReadStore {
     /// resources does not read every version's full body. Callers apply search
     /// filters / sort / pagination in the gateway.
     pub fn resources_meta(&self) -> Vec<ResourceMetaRow> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.read_conn();
         let mut stmt = conn
             .prepare(&format!(
                 "SELECT {RESOURCE_META_COLS} FROM resources ORDER BY resource_key"
@@ -10380,7 +10424,7 @@ impl ReadStore {
     /// id is retained, mirroring the engine). Empty-string XML (a definition
     /// built programmatically rather than parsed) is returned as `Some("")`.
     pub fn process_definition_xml(&self, key: Key) -> Option<String> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.read_conn();
         conn.query_row(
             "SELECT xml FROM process_definitions WHERE key = ?1",
             params![key as i64],
@@ -10394,7 +10438,7 @@ impl ReadStore {
     /// history (#3206 review): the live definition, else the copy kept when it
     /// was deleted while its instance history was retained.
     pub fn history_definition_xml(&self, key: Key) -> Option<String> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.read_conn();
         conn.query_row(
             "SELECT xml FROM process_definitions WHERE key = ?1 \
              UNION ALL SELECT xml FROM retained_definition_xml WHERE key = ?1 LIMIT 1",
@@ -10410,7 +10454,7 @@ impl ReadStore {
     /// `None` when no such definition is projected; the inner is `None` when the
     /// definition exists but declares no start form.
     pub fn process_definition_start_form_id(&self, key: Key) -> Option<Option<String>> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.read_conn();
         conn.query_row(
             "SELECT start_form_id FROM process_definitions WHERE key = ?1",
             params![key as i64],
@@ -10421,7 +10465,7 @@ impl ReadStore {
     }
 
     pub fn variables(&self) -> Vec<VariableRow> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.scan_conn();
         let mut stmt = conn
             .prepare(
                 "SELECT key, instance_key, scope_key, name, value, \
@@ -10435,7 +10479,7 @@ impl ReadStore {
     }
 
     pub fn variable(&self, key: Key) -> Option<VariableRow> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.read_conn();
         conn.query_row(
             "SELECT key, instance_key, scope_key, name, value, \
              process_definition_id, process_definition_key FROM variables WHERE key = ?1",
@@ -10463,7 +10507,7 @@ impl ReadStore {
     /// for deterministic results. Used to assemble the variable payload returned
     /// by an `awaitCompletion` create request.
     pub fn instance_variables(&self, instance_key: Key) -> Vec<VariableRow> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.read_conn();
         let mut stmt = conn
             .prepare(&format!(
                 "SELECT {VARIABLE_COLS} FROM variables WHERE instance_key = ?1 ORDER BY name"
@@ -10490,7 +10534,7 @@ impl ReadStore {
             return Vec::new();
         }
         let (sql, args) = pushdown.select_sql();
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.read_or_scan_conn(pushdown.is_selective());
         let mut stmt = conn.prepare(&sql).or_corrupt("prepare variables_matching");
         let rows = stmt
             .query_map(rusqlite::params_from_iter(args), map_variable)
@@ -10510,7 +10554,7 @@ impl ReadStore {
             return Vec::new();
         }
         let (sql, args) = pushdown.select_sql(table);
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.read_or_scan_conn(pushdown.is_selective());
         if table == PushdownTable::Jobs {
             // Hot then cold jobs (#3979), each in key order and disjoint, so
             // the concatenation is ordered by key like one table's scan.
@@ -10590,6 +10634,16 @@ pub struct VariablePushdown {
 }
 
 impl VariablePushdown {
+    /// Whether an index narrows the read to few rows (a key, instance or scope
+    /// set small enough to be pushed down), rather than possibly most of the
+    /// table (#4392).
+    fn is_selective(&self) -> bool {
+        [&self.keys, &self.instance_keys, &self.scope_keys]
+            .into_iter()
+            .flatten()
+            .any(|k| k.len() <= PUSHDOWN_MAX_IN)
+    }
+
     /// Whether some constrained column admits no value at all, so no row can
     /// match and the query can be skipped.
     pub fn is_empty_result(&self) -> bool {
@@ -10741,6 +10795,15 @@ pub struct RowPushdown {
 }
 
 impl RowPushdown {
+    /// Whether a key or instance set small enough to be pushed down narrows
+    /// the read, rather than possibly most of the table (#4392).
+    fn is_selective(&self) -> bool {
+        [&self.keys, &self.instance_keys]
+            .into_iter()
+            .flatten()
+            .any(|k| k.len() <= PUSHDOWN_MAX_IN)
+    }
+
     /// Whether some constrained field admits no value, so no row can match.
     /// Only fields actually pushed for SOME table count; an empty set on a
     /// field is a contradiction on every table (the matcher would reject every
@@ -18110,9 +18173,9 @@ fn truncate_wal_fail_fast(conn: &Connection) {
 /// [`ReadStore::agent_search_guard`].
 pub enum AgentSearchGuard<'a> {
     /// An in-memory store's shared connection.
-    Shared(std::sync::MutexGuard<'a, Connection>),
+    Shared(HeldGuard<'a, Connection>),
     /// A file-backed shard's dedicated read-only search connection.
-    Own(std::sync::MutexGuard<'a, Option<Connection>>),
+    Own(HeldGuard<'a, Option<Connection>>),
 }
 
 impl AgentSearchGuard<'_> {
@@ -18407,7 +18470,7 @@ impl ReadStore {
 
     /// [`Self::agent_instances`] without hiding malformed persisted projections.
     pub fn try_agent_instances(&self) -> rusqlite::Result<Vec<AgentInstanceRow>> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.scan_conn();
         let mut stmt = conn.prepare(&format!(
             "SELECT {AGENT_INSTANCE_COLS} FROM agent_instances ORDER BY agent_instance_key ASC"
         ))?;
@@ -18490,7 +18553,7 @@ impl ReadStore {
 
     /// Look up an agent, distinguishing absence from corrupt persisted data.
     pub fn try_agent_instance(&self, key: Key) -> rusqlite::Result<Option<AgentInstanceRow>> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.read_conn();
         conn.query_row(
             &format!(
                 "SELECT {AGENT_INSTANCE_COLS} FROM agent_instances WHERE agent_instance_key = ?1"
@@ -18533,7 +18596,7 @@ impl ReadStore {
             values.push(Value::Text(status.as_str().to_string()));
             placeholders.push(format!("?{}", values.len()));
         }
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.read_conn();
         let sql = format!(
             "SELECT {AGENT_HISTORY_COLS} FROM agent_history \
              WHERE agent_instance_key = ?1 AND commit_status IN ({}) \

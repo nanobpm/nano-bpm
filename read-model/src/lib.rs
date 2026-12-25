@@ -19,6 +19,7 @@
 
 pub mod audit_log;
 mod backend;
+pub mod hold;
 pub mod query;
 mod store;
 

@@ -16,7 +16,8 @@ use nanobpmn_read_model::{
 pub trait ReadSource {
     fn process_instances(&self) -> Vec<ProcessInstanceRow>;
     fn process_instance(&self, key: Key) -> Option<ProcessInstanceRow>;
-    /// Total number of process instances (unfiltered).
+    /// Total number of process instances (unfiltered). Never waits for the
+    /// writer: while it is busy this is the last committed export's count (#4392).
     fn instance_count(&self) -> usize;
     /// Unfiltered newest-first (`key DESC`) page, bounded in the store.
     fn newest_process_instances(&self, offset: usize, limit: usize) -> Vec<ProcessInstanceRow>;
@@ -76,7 +77,7 @@ macro_rules! impl_read_source {
             }
             fn instance_count(&self) -> usize {
                 let $s = self;
-                $inner.instance_count()
+                $inner.instance_count_nonblocking()
             }
             fn newest_process_instances(
                 &self,

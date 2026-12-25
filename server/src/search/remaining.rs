@@ -372,22 +372,25 @@ impl ServerImpl {
         let visible = self
             .read_scope(crate::read_authz::ReadFamily::ProcessInstance)
             .await;
-        let permit = PERMITS
-            .get_or_init(|| tokio::sync::Semaphore::new(variable_search_concurrency()))
-            .acquire()
-            .await
-            .map_err(|_| ())?;
+        let permit = nanobpmn_read_model::hold::waiting_for(
+            "a search permit",
+            PERMITS
+                .get_or_init(|| tokio::sync::Semaphore::new(variable_search_concurrency()))
+                .acquire(),
+        )
+        .await
+        .map_err(|_| ())?;
         let server = self.clone();
         let body = body.clone();
         // The permit moves into the blocking task, so a cancelled caller still
         // holds it until the blocking work really ends.
-        tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(nanobpmn_read_model::hold::propagate(move || {
             let _permit = permit;
             if cancelled.load(Ordering::SeqCst) {
                 return Err(());
             }
             server.search_variables_blocking(truncate, body.as_ref(), &visible)
-        })
+        }))
         .await
         .map_err(|_| ())?
     }
