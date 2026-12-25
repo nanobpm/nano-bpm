@@ -29,7 +29,7 @@
 use std::io::{self, Read};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -154,6 +154,53 @@ pub(crate) fn router() -> axum::Router {
         .route(ATTACH_PATH, axum::routing::post(attach))
         .route(BASE_COPY_PATH, axum::routing::post(base_copy))
         .route(FILE_PATH, axum::routing::get(file))
+}
+
+/// Binds the source's internal listener and serves the standby routes, and only
+/// them, until `shutdown`. An error refuses the boot.
+pub(crate) async fn serve_source(
+    plan: SourcePlan,
+    tls: Option<Arc<nano_server_net::cluster_tls::rustls::ServerConfig>>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<tokio::task::JoinHandle<()>, String> {
+    let cannot_bind = |e: io::Error| {
+        format!(
+            "cannot bind the standby source listener {} ({e})",
+            plan.addr
+        )
+    };
+    let listener = tokio::net::TcpListener::bind(plan.addr)
+        .await
+        .map_err(cannot_bind)?;
+    let bound = listener.local_addr().unwrap_or(plan.addr);
+    let task = match tls {
+        Some(tls) => {
+            let listener = nano_server_net::cluster_tls::TlsListener::new(listener, tls)
+                .map_err(|e| format!("standby source TLS listener: {e}"))?;
+            tokio::spawn(serve(listener, shutdown))
+        }
+        None => tokio::spawn(serve(crate::NoDelayListener(listener), shutdown)),
+    };
+    println!("STANDBY_SOURCE_ADDR={bound}");
+    let _ = io::Write::flush(&mut io::stdout());
+    tracing::info!(
+        outbox = %plan.outbox.display(),
+        "standby source on the internal listener {bound}"
+    );
+    Ok(task)
+}
+
+async fn serve<L>(listener: L, shutdown: tokio::sync::watch::Receiver<bool>)
+where
+    L: axum::serve::Listener,
+    L::Addr: std::fmt::Debug,
+{
+    if let Err(e) = axum::serve(listener, router())
+        .with_graceful_shutdown(crate::shutdown_wait(shutdown))
+        .await
+    {
+        tracing::error!("standby source listener: {e}");
+    }
 }
 
 /// Refuses unless a cluster secret is configured and presented.

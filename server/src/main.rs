@@ -45214,67 +45214,15 @@ async fn main() {
         }
     }
 
-    // ADR 0074 (#4330): a single node that is a standby source serves the
-    // standby routes, and only them, on its internal listener. The routes
-    // refuse every request unless a cluster secret is configured and
-    // presented.
+    // A standby source (#4330) serves the standby routes, and only them, on its
+    // internal listener.
     if let Some(plan) = standby_source {
-        let listener = match tokio::net::TcpListener::bind(plan.addr).await {
-            Ok(l) => l,
+        match standby::serve_source(plan, cluster_tls.clone(), shutdown_rx.clone()).await {
+            Ok(task) => drain_tasks.push(("standby source listener", task)),
             Err(e) => {
-                let e = format!(
-                    "cannot bind the standby source listener {} ({e})",
-                    plan.addr
-                );
                 tracing::error!("{e}");
                 eprintln!("nanobpm: refusing to start: {e}");
                 std::process::exit(2);
-            }
-        };
-        let bound = listener
-            .local_addr()
-            .map(|a| a.to_string())
-            .unwrap_or_else(|_| plan.addr.to_string());
-        println!("STANDBY_SOURCE_ADDR={bound}");
-        let _ = std::io::Write::flush(&mut std::io::stdout());
-        tracing::info!(
-            outbox = %plan.outbox.display(),
-            "standby source on the internal listener {bound}"
-        );
-        let rx = shutdown_rx.clone();
-        let router = standby::router();
-        match cluster_tls.clone() {
-            Some(tls) => {
-                #[allow(
-                    clippy::expect_used,
-                    reason = "startup-only: wrapping the freshly bound standby listener; failure is an unrecoverable boot error"
-                )]
-                let tls_listener = nano_server_net::cluster_tls::TlsListener::new(listener, tls)
-                    .expect("standby source TLS listener");
-                drain_tasks.push((
-                    "standby source listener",
-                    tokio::spawn(async move {
-                        if let Err(e) = axum::serve(tls_listener, router)
-                            .with_graceful_shutdown(shutdown_wait(rx))
-                            .await
-                        {
-                            tracing::error!("standby source listener: {e}");
-                        }
-                    }),
-                ));
-            }
-            None => {
-                drain_tasks.push((
-                    "standby source listener",
-                    tokio::spawn(async move {
-                        if let Err(e) = axum::serve(NoDelayListener(listener), router)
-                            .with_graceful_shutdown(shutdown_wait(rx))
-                            .await
-                        {
-                            tracing::error!("standby source listener: {e}");
-                        }
-                    }),
-                ));
             }
         }
     }
