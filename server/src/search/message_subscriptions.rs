@@ -235,13 +235,13 @@ fn by_owning_shard<T>(
     store: &readstore::ReadModel,
     items: impl IntoIterator<Item = T>,
     key_of: impl Fn(&T) -> u64,
-) -> Vec<(&ReadStore, Vec<T>)> {
-    let mut groups: Vec<(&ReadStore, Vec<T>)> = Vec::new();
+) -> Vec<(Arc<ReadStore>, Vec<T>)> {
+    let mut groups: Vec<(Arc<ReadStore>, Vec<T>)> = Vec::new();
     for item in items {
         let Some(shard) = store.shard_for(key_of(&item)) else {
             continue;
         };
-        match groups.iter_mut().find(|(s, _)| std::ptr::eq(*s, shard)) {
+        match groups.iter_mut().find(|(s, _)| Arc::ptr_eq(s, &shard)) {
             Some((_, v)) => v.push(item),
             None => groups.push((shard, vec![item])),
         }
