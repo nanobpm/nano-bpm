@@ -393,10 +393,10 @@ fn record_handoff_intent(
         handoff_preparing: !intent.discard_old,
     });
     let bytes = serde_json::to_vec_pretty(&record).map_err(std::io::Error::other)?;
-    if !raft_dir(root).is_dir() {
-        std::fs::create_dir_all(raft_dir(root))?;
-        sync_dir(root)?;
-    }
+    std::fs::create_dir_all(raft_dir(root))?;
+    // Sync the root unconditionally: another writer (the formed-epoch marker)
+    // may have created `raft/` without making its entry durable.
+    sync_dir(root)?;
     write_atomic(&record_path(root), &bytes)?;
     Ok(true)
 }
