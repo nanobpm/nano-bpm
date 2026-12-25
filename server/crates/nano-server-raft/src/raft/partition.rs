@@ -21,6 +21,14 @@ pub(super) enum BootGate {
     /// is the baseline, and an applied-entry record in its (volatile) journal
     /// belongs to the lost lineage, so it is never adopted.
     RefuseDivergedFreshLog,
+    /// As [`RefuseDiverged`](Self::RefuseDiverged), resuming a hand-off
+    /// target's durable log whose published snapshot is of the TRANSFERRED
+    /// lineage (#4303, [`RaftPartition::bootstrap_handoff_target_member`]):
+    /// the engine journal may still name the superseded lineage (a crash
+    /// between the snapshot pointer's publication and the engine's adoption),
+    /// and its `LogId` is not comparable with the new lineage's, so the
+    /// snapshot always wins and openraft replays the durable log after it.
+    RefuseDivergedSnapshotLineage,
 }
 
 /// A Raft-managed partition: the openraft instance plus handles to its stores.
@@ -378,6 +386,38 @@ impl RaftPartition {
         .await
     }
 
+    /// Resumes a hand-off target's durable log in `log_dir` (#4303) from its
+    /// published snapshot of the transferred lineage, never from the engine
+    /// journal: a crash after the snapshot pointer was published but before
+    /// the engine adopted it leaves the journal on the superseded lineage,
+    /// whose `LogId`s (an old, higher term) would otherwise outrank the new
+    /// lineage's snapshot. Fails when `log_dir` has no published snapshot.
+    pub async fn bootstrap_handoff_target_member(
+        node_id: NodeId,
+        partition_id: u64,
+        engine: DeepthiHandle,
+        transport: Arc<dyn RaftTransport>,
+        log_dir: std::path::PathBuf,
+        evict_eligible: bool,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            durable_snapshot_index(&log_dir).is_some(),
+            "partition {partition_id}: a hand-off target resumes only from a published \
+             snapshot of the transferred lineage, and {} has none",
+            log_dir.display()
+        );
+        Self::bootstrap_member_inner(
+            node_id,
+            partition_id,
+            engine,
+            transport,
+            Some(log_dir),
+            evict_eligible,
+            BootGate::RefuseDivergedSnapshotLineage,
+        )
+        .await
+    }
+
     /// [`bootstrap_member`](Self::bootstrap_member) with outbound replication
     /// HELD (#2241): the member runs (re-applies its log, can be snapshotted
     /// and purged) but sends no RPC to any peer until
@@ -464,7 +504,8 @@ impl RaftPartition {
         let recovering = match gate {
             BootGate::RefuseDiverged
             | BootGate::RefuseDivergedHeld
-            | BootGate::RefuseDivergedFreshLog => {
+            | BootGate::RefuseDivergedFreshLog
+            | BootGate::RefuseDivergedSnapshotLineage => {
                 refuse_diverged_boot_before_setup(
                     &engine,
                     journal_durable_dir.as_deref(),
@@ -512,7 +553,10 @@ impl RaftPartition {
                 log_dir.is_none(),
                 "partition {partition_id}: a recovery-only member never resumes a durable log"
             );
-        } else if log_dir.is_some() && gate != BootGate::RefuseDivergedFreshLog {
+        } else if log_dir.is_some()
+            && gate != BootGate::RefuseDivergedFreshLog
+            && gate != BootGate::RefuseDivergedSnapshotLineage
+        {
             state_machine.restore_newest_boot_state().await?;
         } else {
             state_machine.restore_from_current_snapshot().await?;
@@ -635,6 +679,48 @@ impl RaftPartition {
         if let Err(e) = part.ensure_fresh_receiver_state().await {
             part.raft.shutdown().await.ok();
             return Err(e);
+        }
+        Ok(part)
+    }
+
+    /// Boots a fresh receiver on an EMPTY **durable** log in `log_dir` (#4303):
+    /// the hand-off target of a leader-durable partition. Like
+    /// [`bootstrap_fresh_receiver`](Self::bootstrap_fresh_receiver) it starts
+    /// provably empty (no log, default vote, nothing committed, applied or
+    /// snapshotted), but whatever the incumbent then replicates to it, the vote
+    /// it is handed and every write it acknowledges as the sole voter are
+    /// crash-durable, so a restart resumes the lineage from `log_dir`. Fails
+    /// when `log_dir` already holds anything (the caller discards the
+    /// superseded member directory first) or the partition is
+    /// divergence-marked.
+    pub async fn bootstrap_fresh_durable_receiver(
+        node_id: NodeId,
+        partition_id: u64,
+        engine: DeepthiHandle,
+        transport: Arc<dyn RaftTransport>,
+        log_dir: std::path::PathBuf,
+        evict_eligible: bool,
+    ) -> anyhow::Result<Self> {
+        let part = Self::bootstrap_fresh_durable_member(
+            node_id,
+            partition_id,
+            engine,
+            transport,
+            log_dir.clone(),
+            evict_eligible,
+        )
+        .await?;
+        if let Err(e) = part.ensure_fresh_receiver_state().await {
+            part.raft.shutdown().await.ok();
+            return Err(e);
+        }
+        // The member directory was (re)created by the log and snapshot setup,
+        // which sync only the files inside it. Make the directory entry itself
+        // durable (the directory and its parent) before the receiver can be
+        // confirmed as a durable hand-off target; fail closed otherwise.
+        if let Err(e) = sync_member_dir_barrier(&log_dir) {
+            part.raft.shutdown().await.ok();
+            return Err(e.into());
         }
         Ok(part)
     }

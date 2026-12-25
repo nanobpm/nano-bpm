@@ -74,20 +74,7 @@ fn unfiltered_store_page<S: ReadSource + ?Sized>(
     store: &S,
     body: Option<&models::ProcessInstanceSearchQuery>,
 ) -> Option<models::ProcessInstanceSearchQueryResult> {
-    let filter = body.and_then(|q| q.filter.as_ref());
-    if filter.is_some_and(|f| *f != models::ProcessInstanceFilter::new()) {
-        return None;
-    }
-    let sort = query::sort_keys(
-        body.and_then(|q| q.sort.as_ref()),
-        |r: &models::ProcessInstanceSearchQuerySortRequest| (r.field.clone(), r.order),
-    );
-    let descending = match sort.as_slice() {
-        [] => false,
-        [only] if only.field == "processInstanceKey" => only.descending,
-        _ => return None,
-    };
-    let (offset, limit) = query::positional_window(body.and_then(|q| q.page.as_ref()))?;
+    let (descending, offset, limit) = unfiltered_store_window(body)?;
     let rows = if limit == 0 {
         // Count-only request: the total comes from `instance_count`.
         Vec::new()
@@ -109,6 +96,46 @@ fn unfiltered_store_page<S: ReadSource + ?Sized>(
     Some(models::ProcessInstanceSearchQueryResult::new(
         response, items,
     ))
+}
+
+/// The most rows (`offset + limit`) an unfiltered key-ordered page may walk
+/// and still skip scan admission. The fast path's `LIMIT/OFFSET` steps over
+/// every skipped row while holding an indexed reader, so a deep offset is a
+/// table walk in all but name and must queue like one (#4392 review).
+pub const MAX_UNADMITTED_PAGE_ROWS: usize = 10_000;
+
+/// Whether an unrestricted search is served by the unfiltered key-ordered
+/// fast path (an indexed page plus the O(1) count) **and** its walk is
+/// bounded by [`MAX_UNADMITTED_PAGE_ROWS`], so it may skip scan admission.
+/// A count-only window (`limit == 0`) fetches no rows and walks no offset,
+/// so it is bounded at any `from`. Derived from the fast path's own
+/// eligibility check (#4392), so the two cannot drift.
+pub fn is_bounded_unfiltered_store_page(body: Option<&models::ProcessInstanceSearchQuery>) -> bool {
+    unfiltered_store_window(body).is_some_and(|(_, offset, limit)| {
+        limit == 0 || offset.saturating_add(limit) <= MAX_UNADMITTED_PAGE_ROWS
+    })
+}
+
+/// The fast path's `(descending, offset, limit)`, or `None` when the request
+/// needs the general filter/sort/cursor pipeline.
+fn unfiltered_store_window(
+    body: Option<&models::ProcessInstanceSearchQuery>,
+) -> Option<(bool, usize, usize)> {
+    let filter = body.and_then(|q| q.filter.as_ref());
+    if filter.is_some_and(|f| *f != models::ProcessInstanceFilter::new()) {
+        return None;
+    }
+    let sort = query::sort_keys(
+        body.and_then(|q| q.sort.as_ref()),
+        |r: &models::ProcessInstanceSearchQuerySortRequest| (r.field.clone(), r.order),
+    );
+    let descending = match sort.as_slice() {
+        [] => false,
+        [only] if only.field == "processInstanceKey" => only.descending,
+        _ => return None,
+    };
+    let (offset, limit) = query::positional_window(body.and_then(|q| q.page.as_ref()))?;
+    Some((descending, offset, limit))
 }
 
 /// The indexed candidate rows for `filter` (#1890): every instance when

@@ -5,6 +5,7 @@
 //! read-model query layer edits this file, never `main.rs`.
 
 use nanobpmn_engine_core::identity::read_scope::ReadScope;
+use nanobpmn_read_model::hold;
 
 #[allow(
     unused_imports,
@@ -123,6 +124,47 @@ impl ServerImpl {
         &self,
         body: &Option<models::ElementInstanceSearchQuery>,
     ) -> Result<apis::element_instance::SearchElementInstancesResponse, ()> {
+        let visible = self
+            .read_scope(crate::read_authz::ReadFamily::ProcessInstance)
+            .await;
+        let server = self.clone();
+        let body = body.clone();
+        // The search reads SQLite synchronously and may wait for a pooled
+        // connection: never on a Tokio worker, which other routes need (#4392).
+        let indexed = {
+            let server = server.clone();
+            let body = body.clone();
+            tokio::task::spawn_blocking(hold::propagate(move || {
+                server.search_element_instances_blocking(&body, visible)
+            }))
+            .await
+            .map_err(|_| ())?
+        };
+        match indexed {
+            Ok(done) => done,
+            // A whole-table fallback is admitted to the scan workers before a
+            // blocking worker is spawned, so queued scans never pile up on
+            // the shared blocking executor (#4392).
+            Err(scope) => {
+                let selective =
+                    fallback_pushdown(body.as_ref().and_then(|q| q.filter.as_ref())).is_selective();
+                super::read_blocking(selective, move || {
+                    server.search_element_instances_fallback(&body, &scope)
+                })
+                .await?
+            }
+        }
+    }
+
+    /// The synchronous body of [`Self::search_element_instances_impl`]; call
+    /// it only from a blocking worker.
+    /// `Err(scope)` asks for the whole-table fallback under `scope`, which the
+    /// caller runs under scan admission.
+    fn search_element_instances_blocking(
+        &self,
+        body: &Option<models::ElementInstanceSearchQuery>,
+        visible: ReadScope,
+    ) -> Result<Result<apis::element_instance::SearchElementInstancesResponse, ()>, ReadScope> {
         use apis::element_instance::SearchElementInstancesResponse as Resp;
 
         let filter = body.as_ref().and_then(|q| q.filter.as_ref());
@@ -133,34 +175,30 @@ impl ServerImpl {
         let page_req = body.as_ref().and_then(|q| q.page.as_ref());
         // #2704: a caller restricted to some processes is answered by the
         // reference pipeline with the restriction inside the match.
-        let visible = self
-            .read_scope(crate::read_authz::ReadFamily::ProcessInstance)
-            .await;
         if !visible.is_all() {
-            return self.search_element_instances_fallback(body, &visible);
+            return Err(visible);
         }
-        let all = ReadScope::All;
         let Some(plan) = layer_plan(filter, &sort, page_req) else {
-            return self.search_element_instances_fallback(body, &all);
+            return Err(ReadScope::All);
         };
         let plan = match plan {
             Ok(plan) => plan,
             Err(e) => {
-                return Ok(Resp::Status400_TheProvidedDataIsNotValid(
+                return Ok(Ok(Resp::Status400_TheProvidedDataIsNotValid(
                     invalid_cursor_problem(&e),
-                ));
+                )));
             }
         };
         let page = match self.layer_page(filter, plan) {
             Ok(Ok(page)) => page,
             Ok(Err(e)) => {
-                return Ok(Resp::Status400_TheProvidedDataIsNotValid(
+                return Ok(Ok(Resp::Status400_TheProvidedDataIsNotValid(
                     invalid_cursor_problem(&e),
-                ));
+                )));
             }
             Err(e) => {
                 tracing::debug!(error = %e, "element-instance search: query layer fallback");
-                return self.search_element_instances_fallback(body, &all);
+                return Err(ReadScope::All);
             }
         };
         let roots = readstore::RootResolver::new(|k| self.store.process_instance(k));
@@ -169,9 +207,9 @@ impl ServerImpl {
             .iter()
             .map(|row| element_instance_result(row, &roots))
             .collect();
-        Ok(Resp::Status200_TheElementInstanceSearchResult(
+        Ok(Ok(Resp::Status200_TheElementInstanceSearchResult(
             models::ElementInstanceSearchQueryResult::new(page.response, items),
-        ))
+        )))
     }
 
     /// One page of the layer plan: phase 1 selects keys over every shard,
@@ -217,7 +255,8 @@ impl ServerImpl {
             // Keys and rows come from one per-shard snapshot: a row fetched
             // after its shard's transaction closed could have changed state
             // (no longer matching the filter) or vanished (a short page).
-            let (page, _stats) = self.store.select_rows(
+            let started = std::time::Instant::now();
+            let (page, stats) = self.store.select_rows(
                 &ei_q::ELEMENT_INSTANCES,
                 &spec,
                 opts,
@@ -225,6 +264,7 @@ impl ServerImpl {
                 &ei_q::fetch,
                 |r: &readstore::ElementInstanceRow| r.element_instance_key as i64,
             )?;
+            super::observe_query("searchElementInstances", &stats, started.elapsed());
             // An unpositioned walk that ran out of candidates saw every match:
             // its size is the exact total, even when the capped count was not.
             if spec.cursor.is_none() && !page.has_more {

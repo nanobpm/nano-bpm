@@ -1151,9 +1151,12 @@ impl ServerImpl {
         }
         let cancelled = Arc::new(AtomicBool::new(false));
         let _cancel = CancelOnDrop(Arc::clone(&cancelled));
-        let permit = JOB_READ_PERMITS.acquire().await.map_err(|_| ())?;
+        let permit =
+            nanobpmn_read_model::hold::waiting_for("a search permit", JOB_READ_PERMITS.acquire())
+                .await
+                .map_err(|_| ())?;
         let server = self.clone();
-        tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(nanobpmn_read_model::hold::propagate(move || {
             let _permit = permit;
             if cancelled.load(Ordering::SeqCst) {
                 return Err(());
@@ -1161,7 +1164,7 @@ impl ServerImpl {
             #[cfg(test)]
             tests::record_search_thread();
             Ok(f(&server))
-        })
+        }))
         .await
         .map_err(|_| ())?
     }
@@ -1190,18 +1193,21 @@ impl ServerImpl {
         let visible = self
             .read_scope(crate::read_authz::ReadFamily::ProcessInstance)
             .await;
-        let permit = JOB_READ_PERMITS.acquire().await.map_err(|_| ())?;
+        let permit =
+            nanobpmn_read_model::hold::waiting_for("a search permit", JOB_READ_PERMITS.acquire())
+                .await
+                .map_err(|_| ())?;
         let server = self.clone();
         let body = body.clone();
         // The permit moves into the blocking task, so a cancelled caller still
         // holds it until the blocking work really ends.
-        tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(nanobpmn_read_model::hold::propagate(move || {
             let _permit = permit;
             if cancelled.load(Ordering::SeqCst) {
                 return Err(());
             }
             server.search_jobs_blocking(&body, &visible)
-        })
+        }))
         .await
         .map_err(|_| ())?
     }

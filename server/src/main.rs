@@ -72,8 +72,11 @@ mod definition_catalogue;
 mod deploy_leader_probe;
 mod documents;
 mod engine_forbidden;
+mod handoff_requester;
 mod handoff_reservation;
+mod handoff_teardown_guard;
 use engine_forbidden::{correlate_rejection, engine_problem, forwarded_problem};
+use handoff_requester::discard_member_dir;
 mod error_parity;
 mod falcon;
 #[cfg(test)]
@@ -2296,6 +2299,18 @@ type BroadcastRoutingGate = Arc<
     >,
 >;
 
+/// Per partition, the durable hand-off receiver core (Weak) and the
+/// incumbent node and offered lineage epoch it was built for (`None`:
+/// unknown; #4303 review).
+type DurableHandoffReceivers = std::collections::HashMap<
+    u64,
+    (
+        std::sync::Weak<crate::raft::RaftPartition>,
+        Option<u64>,
+        Option<u64>,
+    ),
+>;
+
 #[derive(Clone)]
 pub struct ServerImpl {
     engine: Partitions,
@@ -2844,6 +2859,15 @@ pub struct ServerImpl {
     /// Test hook: make the requester's durable hand-off reservation fail.
     #[cfg(test)]
     fail_handoff_reservation: Arc<std::sync::atomic::AtomicBool>,
+    /// #4303 review: per partition, the core last built as a fresh durable
+    /// hand-off receiver (on an emptied member directory). Only that core
+    /// carries the incumbent's lineage; any other durable core (e.g. a
+    /// predecessor whose retirement timed out) is of the old lineage and
+    /// must never receive the vote. Weak: a replaced core drops out. The
+    /// second field is the incumbent the receiver was built for (`None`:
+    /// unknown), so a clean failure keeps that incumbent's catch-up progress
+    /// while a different incumbent rebuilds.
+    durable_handoff_receiver: Arc<std::sync::Mutex<DurableHandoffReceivers>>,
     /// Bounded ceiling (milliseconds) on the per-partition completion write-pause
     /// during a leadership hand-off catch-up (`NANOBPMN_HANDOFF_WRITE_PAUSE_MS`,
     /// default 2000; `0` disables the completion pause, leaving only the
@@ -3743,6 +3767,9 @@ impl ServerImpl {
             handoff_reservation: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             #[cfg(test)]
             fail_handoff_reservation: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            durable_handoff_receiver: Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
             handoff_write_pause_ms: Arc::new(std::sync::atomic::AtomicU64::new(
                 handoff_write_pause_from_env().as_millis() as u64,
             )),
@@ -26408,6 +26435,13 @@ impl ServerImpl {
                 .raft
                 .get(p)
                 .and_then(|part| part.raft.metrics().borrow().current_leader);
+            // #4303 review: a resumed hand-off target that is already the
+            // committed sole voter (and possibly already leader) retires its
+            // reservation here, independently of inbound traffic, so it never
+            // leads with proposals held. A no-op without an adoption pin.
+            if let Some(part) = self.raft.get(p) {
+                self.release_adoption_pin_once_voter(p, &part).await;
+            }
             // Any named leader (live or since-dead) proves the group was formed
             // once -> this partition is established and thus a failover candidate.
             if leader.is_some() {
@@ -27791,82 +27825,6 @@ impl ServerImpl {
         Ok(new_epoch)
     }
 
-    /// Requester side: the incumbent acknowledged (or declined) our hand-off
-    /// request. On accept we make sure our member for `partition` is a plain
-    /// receiver so the incumbent can replicate to us as a learner (our own
-    /// competing group would otherwise reject its log). On a decline
-    /// (`accepted = false`) we clear the pending marker so the recovery tick's
-    /// legacy self-promote can proceed.
-    pub(crate) async fn handle_handoff_ack(
-        &self,
-        partition: u64,
-        incumbent_epoch: u64,
-        accepted: bool,
-        incumbent_node: Option<u64>,
-    ) {
-        tracing::debug!(partition, incumbent_epoch, accepted, "hand-off ack");
-        // Requester side of the durable reservation (#3479 review): record the
-        // identity the hand-off will name before we can inherit it.
-        // Fail closed: if the reservation cannot be made durable here, we do
-        // not join as a receiver, so the incumbent's catch-up cannot complete
-        // and the vote is never transferred to a node whose watermark a
-        // restart could lose.
-        let reserved_epoch = if accepted {
-            // #4280 review: serialize with an adoption of `partition`.
-            let _rebuild_guard = self.partition_rebuild_lock(partition).lock_owned().await;
-            self.reserve_handoff_epoch(partition, incumbent_epoch.saturating_add(1), incumbent_node)
-                .ok()
-        } else {
-            None
-        };
-        let Some(reserved_epoch) = reserved_epoch else {
-            self.handoff_pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&partition);
-            return;
-        };
-        // Rebuild as a receiver ONLY when we don't already have a receiver in
-        // place: either we hold no member for the partition, or we still lead a
-        // competing group (which would reject the incumbent's log). If we are
-        // already hosting the partition as a non-leader (a learner/follower —
-        // e.g. from the fresh-receiver rejoin path, ADR 0019 part 1, or a prior
-        // ack), we MUST NOT rebuild: `rebuild_as_receiver` shuts the member down
-        // and re-bootstraps it with an empty log store, discarding everything the
-        // incumbent has already replicated. Under sustained load the incumbent's
-        // log outgrows what a from-scratch learner can drain inside a single
-        // catch-up window, so wiping on every retry makes the catch-up livelock
-        // forever. Keeping the receiver lets replication accumulate across
-        // attempts until the learner converges and the vote transfers.
-        let need_rebuild = match self.raft.get(partition) {
-            None => true,
-            Some(_) => self.i_lead_raft(partition),
-        };
-        if need_rebuild {
-            let incumbent = self
-                .promotion_epoch
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&partition)
-                .map(|(_, leader)| *leader)
-                .unwrap_or(u64::MAX);
-            self.rebuild_as_receiver(partition, incumbent).await;
-        }
-        // Confirm the durable reservation to the incumbent (#3479 review),
-        // which transfers the vote only after this arrives.
-        if let Some(incumbent) = incumbent_node
-            && let Ok(link) = self.peers.link(incumbent as u32).await
-        {
-            link.send_handoff_reserved(
-                partition,
-                reserved_epoch,
-                self.engine.topology().node_id as u64,
-            )
-            .await
-            .ok();
-        }
-    }
-
     /// Incumbent side: the returning owner `requester_node` confirmed it
     /// durably reserved hand-off epoch `epoch` of `partition` (#3479 review).
     /// Recorded only while a hand-off of `partition` is in flight; the
@@ -27937,10 +27895,7 @@ impl ServerImpl {
         // The hand-off finished: retire its reservation, so a LATER hand-off
         // (possibly from a different incumbent offering the same epoch) never
         // reuses this one's `(epoch, requester)` identity (#3479 review).
-        self.handoff_reservation
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&partition);
+        self.end_handoff_attempt(partition);
         self.handoff_pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -27990,11 +27945,10 @@ impl ServerImpl {
         } else {
             pending.remove(&partition);
             // A clean failure ends this hand-off: a later attempt is a new
-            // hand-off and must not reuse its reservation (#3479 review).
-            self.handoff_reservation
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&partition);
+            // hand-off and must not reuse its reservation (#3479 review). The
+            // receiver keeps its incumbent-bound registration, so a retry by
+            // the SAME incumbent resumes its catch-up progress (#4303 review).
+            self.end_handoff_reservation(partition);
         }
     }
 
@@ -29018,6 +28972,7 @@ impl ServerImpl {
     /// so on adopting a new leader (a promotion or a leadership hand-off) we tear
     /// our member down and rebuild it clean so replication resumes. Returns whether
     /// the rebuild succeeded.
+    #[cfg(test)]
     async fn rebuild_as_receiver(&self, p: u64, leader_node: u64) -> bool {
         let guard = self.partition_rebuild_lock(p).lock_owned().await;
         self.rebuild_as_receiver_locked(p, leader_node, None, &guard)
@@ -29040,86 +28995,10 @@ impl ServerImpl {
         p: u64,
         leader_node: u64,
         expected: Option<(u64, u64)>,
-        _rebuild_guard: &tokio::sync::OwnedMutexGuard<()>,
+        rebuild_guard: &tokio::sync::OwnedMutexGuard<()>,
     ) -> bool {
-        use crate::raft::RaftPartition;
-        // #3704 review: the fast path is only for a COMPLETED adoption; while
-        // one is still pending its record may be missing, so fall through and
-        // persist it before acknowledging.
-        if let Some((epoch, _)) = expected
-            && self.receiver_adopted_for(p) == Some((epoch, leader_node))
-            && !self.promotion_adoption_pending(p)
-            && self.adopted_receiver_live(p)
-        {
-            return true;
-        }
-        let adoption_token = self.promotion_adoption_token(p);
-        if let Some((epoch, generation)) = expected
-            && (adoption_token != generation || !self.promotion_epoch_is(p, epoch, leader_node))
-        {
-            return false;
-        }
-        // #3704: a returning voter stepping down to a promoted observer's
-        // lineage records the adoption durably, and discards its old voting
-        // log, BEFORE it acknowledges; a restart then boots it as a receiver
-        // and never re-forms the old quorum. A failure leaves the adoption
-        // pending, so the member stays fenced and a re-announcement retries.
-        if let Some((epoch, _)) = expected
-            && !self.persist_adopted_lineage(p, epoch, leader_node)
-        {
-            return false;
-        }
-        // Test-only overlap probe: entering the critical section increments the
-        // depth, leaving it decrements. The rebuild lock keeps this at most 1; a
-        // concurrent rebuild that slipped past the lock would push it to 2.
-        #[cfg(test)]
-        let _depth_guard = RebuildDepthGuard::enter(&self.rebuild_depth_probe);
-        #[cfg(test)]
-        if self
-            .fail_receiver_rebuild_for_test
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
-            return false;
-        }
-        let me = self.engine.topology().node_id as u64;
-        // Fully retire the predecessor (#1473) and take its engine only while it
-        // is alive and unfenced; a dead/fenced predecessor engine is
-        // reconstructed from durable state (never reused — a dead actor's
-        // mailbox is never drained, and a fenced journal refuses every apply).
-        let Some(engine) = self
-            .retire_and_resolve_engine(p, RebuildEngineMode::Receiver)
+        self.rebuild_as_receiver_on(p, leader_node, expected, rebuild_guard, None, None)
             .await
-        else {
-            tracing::error!(
-                "node {me} cannot rebuild partition {p} as receiver: the predecessor did not \
-                 retire or no healthy engine could be resolved; the supervisor retries (#1473)"
-            );
-            return false;
-        };
-        let transport = self.raft_transport_for_start().await;
-        // Rejoining as a follower/receiver of the new leader: evict terminal
-        // shells locally unless this node statically owns `p` (has an exporter).
-        let evict_terminal = self.engine.local_for_partition(p).is_none();
-        // A fresh receiver: empty log, vote and committed state, so the new leader
-        // never meets a divergent committed prefix (issue #1454).
-        match RaftPartition::bootstrap_receiver_healing(me, p, engine, transport, evict_terminal)
-            .await
-        {
-            Ok(part) => {
-                let part = Arc::new(part);
-                // #3704 review: pin, then publish (see the helper).
-                self.publish_rebuilt_receiver(p, &part, leader_node, expected, adoption_token);
-                #[cfg(test)]
-                self.rebuild_depth_probe
-                    .receiver_rebuilds
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                true
-            }
-            Err(e) => {
-                tracing::error!("node {me} failed to rebuild partition {p} as receiver: {e}");
-                false
-            }
-        }
     }
 
     /// Auto-recover a partition whose Raft core entered `Shutdown` (issue #53).
@@ -29248,7 +29127,16 @@ impl ServerImpl {
             .and_then(|old| old.raft.metrics().borrow().current_leader)
             .map(|l| l != me)
             .unwrap_or(false);
-        let Some((adopted_receiver, disposable)) = self.adopted_recovery_gate(p, me).await else {
+        // #4303 review: a resumed log keeps the hand-off registration of the
+        // shut-down core it replaces (read before the swap).
+        let predecessor_was_receiver = self
+            .raft
+            .get(p)
+            .is_some_and(|old| self.is_durable_handoff_receiver(p, &old));
+        let predecessor_binding = self.durable_handoff_receiver_binding(p);
+        let Some((adopted_receiver, disposable, durable_voter)) =
+            self.adopted_recovery_gate(p, me).await
+        else {
             return false;
         };
         // In `quorum` mode (the default) a followed partition is a VOTER: its
@@ -29269,6 +29157,7 @@ impl ServerImpl {
             disposable,
             i_own,
             peer_leads,
+            durable_voter,
         );
         // A DIVERGED quorum voter cannot be resynced in place: the fresh-receiver
         // path rebuilds its voting identity on an empty volatile log, discarding
@@ -29286,6 +29175,10 @@ impl ServerImpl {
         }
         let log_dir = if divergence.is_some() || (fresh_receiver && !voter_must_resume) {
             None
+        } else if durable_voter {
+            // #4303: the member directory the hand-off target's durable log
+            // lives in (the same `raft/p<N>`, honouring the data root).
+            self.raft_member_dir(p)
         } else {
             raft_log_dir_for(p)
         };
@@ -29333,12 +29226,45 @@ impl ServerImpl {
         // committed, applied or snapshot state, so a recovered follower can never
         // present the leader with a divergent committed prefix.
         let rebuilt_fresh = log_dir.is_none();
-        let rebuilt = match log_dir {
-            None => {
+        // #4303 review: a fresh receiver of a reserved hand-off target goes
+        // onto an EMPTY durable log (never a volatile one): the incumbent may
+        // still hold this node's confirmation and move the vote to it.
+        let fresh_durable_dir = if rebuilt_fresh {
+            self.handoff_target_rebuild_dir(p).filter(|_| {
+                crate::adopted_lineage_guard::fresh_receiver_goes_durable(true, durable_voter)
+            })
+        } else {
+            None
+        };
+        let replacement_durable = log_dir.is_some() || fresh_durable_dir.is_some();
+        let handoff_receiver = crate::adopted_lineage_guard::recovered_core_is_handoff_receiver(
+            fresh_durable_dir.is_some(),
+            log_dir.is_some(),
+            predecessor_was_receiver,
+        );
+        let rebuilt = match (log_dir, fresh_durable_dir) {
+            (None, Some(dir)) => match discard_member_dir(&dir) {
+                Ok(()) => {
+                    RaftPartition::bootstrap_fresh_durable_receiver(
+                        me,
+                        p,
+                        engine,
+                        transport,
+                        dir,
+                        evict_terminal,
+                    )
+                    .await
+                }
+                Err(e) => Err(anyhow::anyhow!(
+                    "cannot discard the superseded member directory {}: {e}",
+                    dir.display()
+                )),
+            },
+            (None, None) => {
                 RaftPartition::bootstrap_receiver_healing(me, p, engine, transport, evict_terminal)
                     .await
             }
-            dir @ Some(_) => {
+            (dir @ Some(_), _) => {
                 RaftPartition::bootstrap_member(me, p, engine, transport, dir, evict_terminal).await
             }
         };
@@ -29353,8 +29279,22 @@ impl ServerImpl {
                     recovery_install_adoption_token(rebuilt_fresh, adoption_token),
                 );
                 let part = Arc::new(part);
+                if handoff_receiver {
+                    self.note_durable_handoff_receiver(
+                        p,
+                        &part,
+                        predecessor_binding.0,
+                        predecessor_binding.1,
+                    );
+                }
                 // #3704 / #4280 review: pin, hold, then publish (see the helper).
-                self.publish_recovered_group(p, &part, observed, rebuilt_fresh && adopted_receiver);
+                self.publish_recovered_group(
+                    p,
+                    &part,
+                    observed,
+                    rebuilt_fresh && adopted_receiver,
+                    replacement_durable,
+                );
                 tracing::info!(
                     "raft: node {me} auto-recovered shutdown partition {p} ({})",
                     if divergence.is_some() {
@@ -44232,17 +44172,8 @@ async fn main() {
                     "/console/api/mcp/processes",
                     axum::routing::get(move || {
                         let srv = srv.clone();
-                        async move {
-                            match mcp::processes_tools::console_catalog(&srv, mcp::mcp_enabled()) {
-                                Ok(catalog) => {
-                                    axum::response::IntoResponse::into_response(axum::Json(catalog))
-                                }
-                                Err(msg) => axum::response::IntoResponse::into_response((
-                                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                                    axum::Json(serde_json::json!({ "error": msg })),
-                                )),
-                            }
-                        }
+                        // Scan admission on a blocking worker (#4392).
+                        async move { mcp::processes_tools::console_catalog_response(&srv).await }
                     }),
                 );
             }

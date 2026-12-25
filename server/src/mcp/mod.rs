@@ -148,11 +148,35 @@ impl ToolServer {
 
     /// Build the `tools/list` result payload: dynamic tools (resolved now)
     /// followed by the static ones, or why the dynamic tools could not be read.
+    #[cfg(test)]
     fn tools_list(&self, server: &ServerImpl) -> Result<Value, String> {
-        let mut tools: Vec<Value> = match self.dynamic.as_ref() {
+        let dynamic = match self.dynamic.as_ref() {
             Some(d) => (d.list)(server)?,
             None => Vec::new(),
         };
+        Ok(self.tools_list_with(dynamic))
+    }
+
+    /// [`Self::tools_list`] for a request: the dynamic tools read the
+    /// whole-table subscriptions, so they resolve under scan admission on a
+    /// blocking worker, never on a Tokio worker (#4392). `Err` when that
+    /// worker failed or the tools could not be read.
+    async fn tools_list_admitted(&self, server: &ServerImpl) -> Result<Value, String> {
+        let dynamic = match self.dynamic.as_ref() {
+            None => Vec::new(),
+            Some(d) => {
+                let list = d.list;
+                let server = server.clone();
+                crate::search::scan_blocking(move || list(&server))
+                    .await
+                    .map_err(|()| "Internal error: the tool list could not be read".to_string())??
+            }
+        };
+        Ok(self.tools_list_with(dynamic))
+    }
+
+    /// The `tools/list` payload from the resolved dynamic tools.
+    fn tools_list_with(&self, mut tools: Vec<Value>) -> Value {
         tools.extend(self.tools.iter().map(|t| {
             let mut tool = json!({
                 "name": t.name,
@@ -165,7 +189,7 @@ impl ToolServer {
             }
             tool
         }));
-        Ok(json!({ "tools": tools }))
+        json!({ "tools": tools })
     }
 }
 
@@ -430,7 +454,7 @@ async fn handle_frame(server: &ServerImpl, srv: &ToolServer, frame: Value) -> Op
     Some(match env.method.as_str() {
         "initialize" => rpc_result(id, initialize_result()),
         "ping" => rpc_result(id, json!({})),
-        "tools/list" => match srv.tools_list(server) {
+        "tools/list" => match srv.tools_list_admitted(server).await {
             Ok(list) => rpc_result(id, list),
             // JSON-RPC internal error: the catalogue could not be read.
             Err(msg) => rpc_error(id, -32603, &msg),
