@@ -117,6 +117,29 @@ fn sources(shard: &nanobpmn_read_model::ReadStore) -> Result<BaseCopySources, St
     Ok(sources)
 }
 
+/// Every path the copy reads (journal, read model, SQLite stores, external
+/// directories), so a destination that overlaps one can be refused before
+/// anything is cleared (#4330 review). `None` when no source is registered.
+pub(crate) fn source_paths() -> Option<Vec<PathBuf>> {
+    let source = SOURCE.get()?;
+    let mut paths = vec![source.shared.dir.clone()];
+    if let Some(shard) = source.store.shard_for_partition(0) {
+        if let Some(p) = shard.path() {
+            paths.push(p.to_path_buf());
+        }
+        if let Some(p) = shard.terminal_archive() {
+            paths.push(p.to_path_buf());
+        }
+    }
+    for (_, path) in STORES.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        paths.push(path.clone());
+    }
+    if let Some(archive) = ARCHIVE.get() {
+        paths.push(archive.dir.clone());
+    }
+    Some(paths)
+}
+
 /// The test hooks (see [`REFERENCE_ENV`], [`HOLD_ENV`]).
 fn stage(read_model: &Path, stage: CopyStage) {
     match stage {
@@ -144,6 +167,15 @@ pub(crate) async fn route(
     axum::extract::Query(q): axum::extract::Query<Query>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
+    // The debug route stays opt-in: enabling the standby source registers
+    // SOURCE too, but its copies go only through the secret-gated listener.
+    if !enabled() {
+        return (
+            axum::http::StatusCode::NOT_FOUND,
+            format!("base copy debug route disabled (set {ENABLE_ENV}=1)\n"),
+        )
+            .into_response();
+    }
     let started = Instant::now();
     match take(PathBuf::from(q.dest)).await {
         Ok(m) => {

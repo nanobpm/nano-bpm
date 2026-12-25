@@ -283,7 +283,12 @@ async fn outbox_manifest() -> Result<Manifest, (StatusCode, String)> {
         Some(m) => m,
         None => {
             // A cut-off or stale outbox copy: take a new one. Only a
-            // directory positively identified as a base copy is cleared.
+            // directory positively identified as a base copy is cleared,
+            // and never one that overlaps a storage source of this node.
+            let sources = crate::base_copy_trigger::source_paths().unwrap_or_default();
+            if let Err(msg) = outbox_disjoint(&outbox, &sources) {
+                return Err((StatusCode::CONFLICT, msg));
+            }
             if let Err(msg) = outbox_clearable(&outbox) {
                 return Err((StatusCode::INTERNAL_SERVER_ERROR, msg));
             }
@@ -300,6 +305,26 @@ async fn outbox_manifest() -> Result<Manifest, (StatusCode, String)> {
     };
     *verified = Some(manifest.clone());
     Ok(manifest)
+}
+
+/// Refuses an outbox that overlaps (either way) any storage path the copy
+/// reads: clearing it would delete live data such as an external history
+/// archive configured inside the outbox (#4330 review).
+pub(crate) fn outbox_disjoint(outbox: &Path, sources: &[PathBuf]) -> Result<(), String> {
+    let out = outbox
+        .canonicalize()
+        .unwrap_or_else(|_| outbox.to_path_buf());
+    for source in sources {
+        let src = source.canonicalize().unwrap_or_else(|_| source.clone());
+        if src.starts_with(&out) || out.starts_with(&src) {
+            return Err(format!(
+                "{OUTBOX_ENV}={} overlaps the storage path {}; refusing to clear it\n",
+                outbox.display(),
+                source.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Whether `outbox` may be deleted to take a new copy: absent, empty, or
@@ -640,6 +665,21 @@ impl Read for ChunkReader {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn outbox_overlapping_an_external_archive_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outbox = tmp.path().join("copy");
+        let archive = outbox.join("archive");
+        std::fs::create_dir_all(&archive).unwrap();
+        std::fs::write(outbox.join(super::basecopy::IN_PROGRESS_NAME), b"").unwrap();
+        // Outbox contains the source, and the source contains the outbox.
+        assert!(super::outbox_disjoint(&outbox, std::slice::from_ref(&archive)).is_err());
+        assert!(super::outbox_disjoint(&archive, std::slice::from_ref(&outbox)).is_err());
+        let other = tmp.path().join("other");
+        assert!(super::outbox_disjoint(&outbox, &[other]).is_ok());
+        assert!(archive.exists());
+    }
+
     use super::*;
 
     fn args(s: &str) -> Vec<String> {
