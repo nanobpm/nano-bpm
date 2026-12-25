@@ -2764,6 +2764,15 @@ pub struct ServerImpl {
     /// followed only when it matches this record, so a failed rebuild is
     /// retried instead of being reported as a step-down.
     receiver_adopted: Arc<std::sync::Mutex<std::collections::HashMap<u64, (u64, u64)>>>,
+    /// Per partition, the receiver member installed for the adoption in
+    /// `receiver_adopted` (#3773). A completed adoption answers a duplicate
+    /// announcement only while THIS member is still the registered, live
+    /// core of `p`: a member that shut down or was replaced invalidates it.
+    receiver_adopted_member: Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<u64, std::sync::Weak<crate::raft::RaftPartition>>,
+        >,
+    >,
     /// Replica partitions rebuilt EMPTY after their engine died or was fenced
     /// and not yet reseeded by a leader (#3590): a manual observer promotion
     /// refuses them, since leading one would discard its applied state.
@@ -3704,6 +3713,9 @@ impl ServerImpl {
                 std::collections::BTreeSet::new(),
             )),
             receiver_adopted: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            receiver_adopted_member: Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
             unseeded_replicas: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             promotion_adoption_pending: Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
@@ -12045,12 +12057,15 @@ impl ServerImpl {
     /// rebuild lock was taken) is still the pending adoption. A rebuild that
     /// started before a newer adoption leaves that adoption marked.
     fn install_raft_group(&self, p: u64, part: Arc<crate::raft::RaftPartition>, observed: u64) {
-        self.raft.insert(part);
+        self.raft.insert(part.clone());
         let mut pending = self
             .promotion_adoption_pending
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if pending.get(&p).is_some_and(|g| *g == observed) {
+            // #3773: this install completes the adoption, so it is the
+            // member a duplicate announcement must find live.
+            self.bind_adopted_receiver(p, &part);
             pending.remove(&p);
         }
     }
@@ -28420,7 +28435,14 @@ impl ServerImpl {
             // receiver is installed (by this handler, or by a recovery that
             // cleared the mark, #3479 review), and rebuilding again would
             // retire a receiver that already acknowledged the lineage.
-            return true;
+            //
+            // #3773: only while that receiver is still the registered, live
+            // member. Once it shut down or was replaced, the adoption no
+            // longer proves replication can reach this node: refuse (fail
+            // closed). The shutdown-recovery supervisor, with its own gates
+            // (a failed retirement stays down), installs and binds a live
+            // receiver, after which a re-announcement is acknowledged.
+            return leader_node == me || self.adopted_receiver_live(p);
         }
 
         if leader_node == me {
@@ -28459,6 +28481,31 @@ impl ServerImpl {
             .unwrap_or_else(|e| e.into_inner())
             .get(&p)
             .copied()
+    }
+
+    /// Binds `p`'s completed adoption to the receiver member `part` just
+    /// installed for it (#3773; see [`Self::adopted_receiver_live`]).
+    pub(crate) fn bind_adopted_receiver(&self, p: u64, part: &Arc<crate::raft::RaftPartition>) {
+        self.receiver_adopted_member
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(p, Arc::downgrade(part));
+    }
+
+    /// Whether the receiver member bound to `p`'s completed adoption is
+    /// still the registered, running core of `p` (#3773). `false` once it
+    /// shut down, was replaced, or no member was ever bound.
+    pub(crate) fn adopted_receiver_live(&self, p: u64) -> bool {
+        let bound = self
+            .receiver_adopted_member
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&p)
+            .and_then(std::sync::Weak::upgrade);
+        match (bound, self.raft.get(p)) {
+            (Some(bound), Some(cur)) => Arc::ptr_eq(&bound, &cur) && !cur.is_shutdown(),
+            _ => false,
+        }
     }
 
     /// The per-partition rebuild lock for `p`, creating it on first use. Held for the
@@ -29009,6 +29056,7 @@ impl ServerImpl {
         if let Some((epoch, _)) = expected
             && self.receiver_adopted_for(p) == Some((epoch, leader_node))
             && !self.promotion_adoption_pending(p)
+            && self.adopted_receiver_live(p)
         {
             return true;
         }

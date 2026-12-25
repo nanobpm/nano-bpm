@@ -1114,6 +1114,10 @@ impl ServerImpl {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&p);
+        self.receiver_adopted_member
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&p);
     }
 
     /// The receiver lineages this node recorded before a restart (#3704).
@@ -1219,6 +1223,7 @@ impl ServerImpl {
             .promotion_epoch
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        self.bind_adopted_receiver(p, &part);
         self.raft.insert(part);
         if recovered_receiver_clears_mark(map.get(&p).copied(), epoch, leader) {
             self.promotion_adoption_pending
@@ -1412,6 +1417,7 @@ impl ServerImpl {
             self.pin_adoption_before_publish(p, observed, false);
         }
         self.hold_proposals_if_reserved(p, part);
+        self.bind_adopted_receiver(p, part);
         self.install_raft_group(p, part.clone(), observed);
         self.bind_unseeded_generation(p, part);
         if expected.is_some() {
@@ -1435,6 +1441,9 @@ impl ServerImpl {
         self.install_raft_group(p, part.clone(), observed);
         self.bind_unseeded_generation(p, part);
         if adopted_fresh {
+            // #3773: the fresh receiver of the adopted lineage is the member
+            // a duplicate announcement must find live.
+            self.bind_adopted_receiver(p, part);
             self.discard_adopted_voting_log(p);
         }
     }
