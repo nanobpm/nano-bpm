@@ -339,6 +339,13 @@ async fn usage_metrics_flag_pre_ledger_history_on_every_node_after_activation() 
     let history: chrono::DateTime<chrono::Utc> = "2000-01-01T00:00:00Z".parse().expect("start");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     let coverage = loop {
+        // The production timer tick, which proposes the latch on an idle
+        // partition (the harness runs no tick loop of its own).
+        for node in nodes {
+            for p in 0..3u64 {
+                node.tick_partition_via_raft(p, now_millis(), true).await;
+            }
+        }
         applied_barrier(&nodes).await;
         let mut starts = Vec::new();
         for gateway in nodes {
