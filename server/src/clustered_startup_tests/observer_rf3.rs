@@ -4855,6 +4855,155 @@ async fn a_staged_partition_declines_an_automatic_handoff() {
     assert!(part.proposals_held());
 }
 
+/// #4447: two observers promoted CONCURRENTLY while every voter is down.
+/// Each asks the other for its lineages before either reserved anything, so
+/// on `main` both answers were empty and both promoted, leaving two leaders
+/// of every partition. A promotion now reserves before it asks, and a node
+/// with a live reservation reports itself, so at most one succeeds. A refused
+/// promotion releases its reservation, so a retry works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_connected_observers_promoted_concurrently_never_both_lead() {
+    let nodes = start_cluster_with_observers(&[3, 4]).await;
+    assert!(
+        eventually(|| (0..3).all(|p| leader_view(&nodes[0], p).is_some())).await,
+        "every partition elects a leader"
+    );
+    for i in 0..3u32 {
+        for (j, node) in nodes.iter().enumerate() {
+            if j as u32 != i {
+                node.peers.fail_node(i).await;
+            }
+        }
+        for o in [3u32, 4] {
+            nodes[i as usize].peers.fail_node(o).await;
+        }
+        for p in 0..3u64 {
+            if let Some(part) = nodes[i as usize].raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+    let (a, b) = (&nodes[3], &nodes[4]);
+    let (ra, rb) = tokio::join!(a.promote_observer(1), b.promote_observer(2));
+    assert!(
+        !(ra.is_ok() && rb.is_ok()),
+        "both observers promoted at once: {ra:?} / {rb:?}"
+    );
+    for p in 0..3u64 {
+        assert!(
+            !(a.i_lead_raft(p) && b.i_lead_raft(p)),
+            "two leaders of p{p}"
+        );
+    }
+    // Every reservation was released: a node that was refused reports no
+    // live reservation, and if both were refused a retry promotes.
+    if ra.is_err() && rb.is_err() {
+        assert!(!a.promotion_reserved(), "A released its reservation");
+        assert!(!b.promotion_reserved(), "B released its reservation");
+        let report = a
+            .promote_observer(1)
+            .await
+            .expect("a retry promotes once the concurrent attempts are refused");
+        assert!(report.iter().all(|r| r.promoted), "{report:?}");
+    } else if ra.is_err() {
+        assert!(
+            !a.promotion_reserved(),
+            "the refused A released its reservation"
+        );
+    } else {
+        assert!(
+            !b.promotion_reserved(),
+            "the refused B released its reservation"
+        );
+    }
+    for node in &nodes {
+        for p in 0..3u64 {
+            if let Some(part) = node.raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+}
+
+/// #4447 (case 2): an observer that has reserved a promotion but not yet
+/// committed it reports itself, so a peer whose discovery runs in that window
+/// cannot see "no incumbents" and promote too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_observer_mid_promotion_reports_itself_to_a_peer() {
+    let nodes = start_cluster_with_observers(&[3, 4]).await;
+    assert!(
+        eventually(|| (0..3).all(|p| leader_view(&nodes[0], p).is_some())).await,
+        "every partition elects a leader"
+    );
+    let a = &nodes[3];
+    let me = serde_json::json!(3);
+    let before = a.promotion_lineages_report();
+    assert_eq!(before.0, 200);
+    assert!(
+        !before.1["incumbents"]
+            .as_array()
+            .is_some_and(|l| l.contains(&me)),
+        "an idle observer does not report itself: {before:?}"
+    );
+    {
+        let _reservation = a.reserve_promotion();
+        let during = a.promotion_lineages_report();
+        assert_eq!(during.0, 200);
+        assert!(
+            during.1["incumbents"]
+                .as_array()
+                .is_some_and(|l| l.contains(&me)),
+            "a reserving observer reports itself: {during:?}"
+        );
+    }
+    assert!(!a.promotion_reserved(), "dropping the guard releases it");
+    // #4447: a partition skipped at bootstrap (a fenced log) leaves the lineage
+    // state incomplete, so the node must not report an incumbent list that
+    // leaves it out.
+    let part = a.raft_registry().remove_for_test(1).expect("p1 hosted");
+    assert_eq!(
+        a.promotion_lineages_report().0,
+        503,
+        "an unhosted partition makes the report inconclusive"
+    );
+    a.raft_registry().insert(part);
+    for node in &nodes {
+        for p in 0..3u64 {
+            if let Some(part) = node.raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+}
+
+/// #4447: the race made deterministic. Both observers have reserved (as
+/// `promote_observer` does first) and BOTH run discovery before either
+/// installs an epoch: each must still see the other as a witness. With the
+/// reservation report removed both lists are empty and this turns red.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reserved_observers_discover_each_other_before_either_promotes() {
+    let nodes = start_cluster_with_observers(&[3, 4]).await;
+    assert!(
+        eventually(|| (0..3).all(|p| leader_view(&nodes[0], p).is_some())).await,
+        "every partition elects a leader"
+    );
+    let (a, b) = (&nodes[3], &nodes[4]);
+    let _ra = a.reserve_promotion();
+    let _rb = b.reserve_promotion();
+    let (ta, tb) = (a.engine.topology().clone(), b.engine.topology().clone());
+    let (va, vb) = tokio::join!(a.promotion_voters(&ta), b.promotion_voters(&tb));
+    let (va, vb) = (va.expect("A discovers"), vb.expect("B discovers"));
+    assert!(va.contains(&4), "A must consult the reserving B: {va:?}");
+    assert!(vb.contains(&3), "B must consult the reserving A: {vb:?}");
+    for node in &nodes {
+        for p in 0..3u64 {
+            if let Some(part) = node.raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+}
+
 /// #4303 (R9238): after a restart, a delayed ACK reaches a durable core
 /// whose COMMITTED membership is not available yet (here: none was ever
 /// committed, the state a reopened voter is in until its core task loads
