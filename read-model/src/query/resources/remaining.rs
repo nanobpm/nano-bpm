@@ -231,8 +231,15 @@ pub const VARIABLE_VALUE_PREFIX: crate::query::PrefixGuard = crate::query::Prefi
     // prefix term would steer SQLite (no statistics) to the prefix index
     // instead. `name` is deliberately absent: without statistics neither the
     // name index nor the prefix index is always the better seek, so a
-    // `name` + `value` search keeps the prefix term.
-    unless_eq: &["variableKey", "processInstanceKey", "scopeKey"],
+    // `name` + `value` search keeps the prefix term. `processDefinitionId`
+    // is the gateway's read scope (#2704): a scoped search must seek its
+    // definition index, not walk every row sharing the value.
+    unless_eq: &[
+        "variableKey",
+        "processInstanceKey",
+        "scopeKey",
+        "processDefinitionId",
+    ],
 };
 
 /// The operators `searchVariables` pushes on its key fields and `name`.
@@ -2723,10 +2730,11 @@ mod tests {
 
     /// A key equality with `value` seeks its key index, not the value prefix
     /// index, so its work does not grow with unrelated instances sharing the
-    /// value (#4363 review). `name` + `value` + key likewise.
+    /// value (#4363 review). `name` + `value` + key likewise, and a read
+    /// scope (`processDefinitionId` `$in`) + `value`.
     #[test]
     fn key_and_value_search_seeks_the_key_index_not_the_prefix() {
-        let shapes: [(&str, Vec<Predicate>); 3] = [
+        let shapes: [(&str, Vec<Predicate>); 4] = [
             (
                 "processInstanceKey + value",
                 vec![
@@ -2749,6 +2757,17 @@ mod tests {
                     Predicate::new("value", Op::Eq, vec![Value::Text("true".into())]),
                 ],
             ),
+            (
+                "read scope (processDefinitionId $in) + value",
+                vec![
+                    Predicate::new(
+                        "processDefinitionId",
+                        Op::In,
+                        vec![Value::Text("p7".into()), Value::Text("p8".into())],
+                    ),
+                    Predicate::new("value", Op::Eq, vec![Value::Text("true".into())]),
+                ],
+            ),
         ];
         let steps_for = |instances: u64| -> Vec<i64> {
             let s = ReadStore::open(None).unwrap();
@@ -2763,6 +2782,15 @@ mod tests {
                 }])
                 .unwrap();
             }
+            // Each instance its own definition, so a read scope is selective.
+            s.with_read_conn(|c| {
+                c.execute(
+                    "UPDATE variables SET process_definition_id = 'p' || instance_key",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
             shapes
                 .iter()
                 .map(|(label, preds)| {
