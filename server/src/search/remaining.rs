@@ -129,7 +129,11 @@ impl ServerImpl {
             Ok(None) => {
                 let server = self.clone();
                 let body = body.clone();
-                super::scan_blocking(move || {
+                // An exact key reads one row by key: no scan admission (#4392).
+                let selective = audit_logs_layer::fallback_is_selective(
+                    body.as_ref().and_then(|q| q.filter.as_ref()),
+                );
+                super::read_blocking(selective, move || {
                     let filter = body.as_ref().and_then(|q| q.filter.as_ref());
                     let rows = match super::decisions::bounded_rows(
                         audit_logs_layer::fallback_rows(
@@ -306,7 +310,10 @@ impl ServerImpl {
         }
         let server = self.clone();
         let body = body.clone();
-        super::scan_blocking(move || {
+        // An exact key pushdown reads at most one row: no scan admission (#4392).
+        let selective =
+            resources_layer::fallback_is_selective(body.as_ref().and_then(|q| q.filter.as_ref()));
+        super::read_blocking(selective, move || {
             let filter = body.as_ref().and_then(|q| q.filter.as_ref());
             let rows = match super::decisions::bounded_rows(
                 server.store.resources_meta_matching(
@@ -2233,6 +2240,31 @@ pub(crate) mod resources_layer {
         Some(preds)
     }
 
+    /// Whether the fallback reads by an exact key (at most one row per shard)
+    /// rather than scanning, so it needs no scan admission (#4392).
+    pub(crate) fn fallback_is_selective(filter: Option<&models::ResourceFilter>) -> bool {
+        filter.is_some_and(|f| {
+            matches!(
+                pushdown_key(f),
+                Some(models::ResourceKeyFilterProperty::ResourceKey(_))
+            )
+        })
+    }
+
+    /// The `resourceKey` part of [`pushdown`]: an `$eq` key alone, so it
+    /// pins at most one row (#4311).
+    fn pushdown_key(f: &models::ResourceFilter) -> Option<models::ResourceKeyFilterProperty> {
+        match &f.resource_key {
+            Some(models::ResourceKeyFilterProperty::AdvancedResourceKeyFilter(a)) => {
+                match &a.dollar_eq {
+                    Some(k) => Some(models::ResourceKeyFilterProperty::ResourceKey(k.clone())),
+                    None => f.resource_key.clone(),
+                }
+            }
+            other => other.clone(),
+        }
+    }
+
     /// The parts of `f` SQL expresses, each classified on its own by
     /// [`predicates`] (#4311): a superset of the filter's rows, which the
     /// in-memory fallback's matcher then narrows.
@@ -2241,15 +2273,7 @@ pub(crate) mod resources_layer {
         // An `$eq` key pins at most one row even beside sibling operators,
         // which the matcher then applies: push it alone so the fallback
         // reads that row instead of scanning the table (#4311).
-        let key = match &f.resource_key {
-            Some(models::ResourceKeyFilterProperty::AdvancedResourceKeyFilter(a)) => {
-                match &a.dollar_eq {
-                    Some(k) => Some(models::ResourceKeyFilterProperty::ResourceKey(k.clone())),
-                    None => f.resource_key.clone(),
-                }
-            }
-            other => other.clone(),
-        };
+        let key = pushdown_key(f);
         [
             models::ResourceFilter {
                 resource_key: key,
@@ -2584,6 +2608,11 @@ pub(crate) mod audit_logs_layer {
     /// fallback then reads that one entry by key rather than scanning (#4311).
     /// The matcher stays authoritative over the fetched row, so a
     /// non-canonical spelling still selects exactly what the filter admits.
+    /// Whether [`fallback_rows`] reads by an exact key rather than scanning.
+    pub(crate) fn fallback_is_selective(filter: Option<&models::AuditLogFilter>) -> bool {
+        filter.and_then(exact_key).is_some()
+    }
+
     fn exact_key(f: &models::AuditLogFilter) -> Option<u64> {
         match f.audit_log_key.as_ref()? {
             models::AuditLogKeyFilterProperty::AuditLogKey(k) => k.0.parse().ok(),
@@ -4658,6 +4687,26 @@ mod audit_logs_layer_tests {
     use super::{audit_logs_layer, layer};
     use crate::ServerReadSource;
 
+    /// An exact `auditLogKey` (plain or `$eq`) reads one row by key, so it
+    /// skips scan admission; anything else scans (#4392).
+    #[test]
+    fn fallback_is_selective_only_for_an_exact_key() {
+        let f = |v: Value| serde_json::from_value::<models::AuditLogFilter>(v).unwrap();
+        assert!(audit_logs_layer::fallback_is_selective(Some(&f(
+            json!({"auditLogKey": "7"})
+        ))));
+        assert!(audit_logs_layer::fallback_is_selective(Some(&f(
+            json!({"auditLogKey": {"$eq": "7", "$neq": "8"}})
+        ))));
+        assert!(!audit_logs_layer::fallback_is_selective(Some(&f(
+            json!({"auditLogKey": {"$in": ["7"]}})
+        ))));
+        assert!(!audit_logs_layer::fallback_is_selective(Some(&f(
+            json!({})
+        ))));
+        assert!(!audit_logs_layer::fallback_is_selective(None));
+    }
+
     /// Inserts entry `key` (shard-local) straight into `store`'s
     /// `audit_logs`: timestamps collide (`k % 5`), and some entries carry no
     /// instance (`k % 7 == 0`) or no user task (`k % 5 == 0`).
@@ -5198,6 +5247,24 @@ mod resources_layer_tests {
 
     const IDS: [&str; 4] = ["alpha", "Zeta", "\u{e9}t\u{e9}", "beta"];
     const NAMES: [&str; 3] = ["a.json", "B.txt", "a.json "];
+
+    /// An exact `resourceKey` (plain or `$eq`) pushes down to at most one row per shard, so it
+    /// skips scan admission; anything else scans (#4392).
+    #[test]
+    fn resource_fallback_is_selective_only_for_an_exact_key() {
+        let f = |v: Value| serde_json::from_value::<models::ResourceFilter>(v).unwrap();
+        assert!(resources_layer::fallback_is_selective(Some(&f(
+            json!({"resourceKey": "7"})
+        ))));
+        assert!(resources_layer::fallback_is_selective(Some(&f(
+            json!({"resourceKey": {"$eq": "7", "$neq": "8"}})
+        ))));
+        assert!(!resources_layer::fallback_is_selective(Some(&f(
+            json!({"resourceKey": {"$in": ["7"]}})
+        ))));
+        assert!(!resources_layer::fallback_is_selective(Some(&f(json!({})))));
+        assert!(!resources_layer::fallback_is_selective(None));
+    }
 
     /// Inserts resource `key` straight into `store`'s `resources`: ids,
     /// names, versions and tags collide, some tags are absent, and two

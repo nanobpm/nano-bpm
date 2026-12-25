@@ -9586,7 +9586,9 @@ impl ReadStore {
     /// instance's — read through the `idx_jobs_open` partial index, so the
     /// wait-states search never loads the retained terminal history (#3634).
     pub fn open_jobs(&self, instance: Option<Key>) -> Vec<JobRow> {
-        let conn = self.read_conn();
+        // Unscoped, it reads every open row: a scan connection, so it never
+        // starves indexed point lookups (#4392).
+        let conn = self.read_or_scan_conn(instance.is_some());
         let mut stmt = conn
             .prepare(&open_jobs_sql(instance.is_some()))
             .or_corrupt("prepare open jobs");
@@ -9602,7 +9604,9 @@ impl ReadStore {
     /// The OPEN (`Created`) user tasks — every one, or one process
     /// instance's — read through the `idx_user_tasks_open` partial index (#3634).
     pub fn open_user_tasks(&self, instance: Option<Key>) -> Vec<UserTaskRow> {
-        let conn = self.read_conn();
+        // Unscoped, it reads every open row: a scan connection, so it never
+        // starves indexed point lookups (#4392).
+        let conn = self.read_or_scan_conn(instance.is_some());
         let mut stmt = conn
             .prepare(&open_user_tasks_sql(instance.is_some()))
             .or_corrupt("prepare open user_tasks");
