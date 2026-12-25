@@ -182,8 +182,9 @@ fn swapped_values_across_rows_fail_the_check() {
     assert_eq!(a.mismatches(&b), vec!["process_instances".to_string()]);
 }
 
-/// Turns a current store into the previous schema version's shape: the
-/// column the latest migration added is dropped and the version rewound.
+/// Turns a current store into the shape of the release before `is_latest`
+/// (v54): that column is dropped, as is the later purely additive
+/// `export_clock` table (v56, #4331), and the version rewound to before both.
 fn downgrade_to_previous_version(path: &Path) {
     let conn = Connection::open(path).unwrap();
     let current: i64 = conn
@@ -206,12 +207,17 @@ fn downgrade_to_previous_version(path: &Path) {
     }
     conn.execute_batch(
         "ALTER TABLE process_definitions DROP COLUMN is_latest; \
-         UPDATE meta SET v = v - 1 WHERE k = 'schema_version';",
+         DROP TABLE export_clock; \
+         UPDATE meta SET v = v - 3 WHERE k = 'schema_version';",
     )
     .unwrap();
     // The drift guard ties this helper to the migration it undoes.
+    assert_eq!(
+        current, 56,
+        "revisit this helper for the new schema version"
+    );
     assert!(MIGRATION_CHANGES.contains(&MigrationChange {
-        version: current,
+        version: current - 2,
         scope: ChangeScope::Column("process_definitions", "is_latest"),
     }));
 }
@@ -240,7 +246,7 @@ fn digests_match_across_a_read_model_migration() {
         open_for_digest(&copy).unwrap(),
     );
     let (so, sc) = (schema_info(&co).unwrap(), schema_info(&cc).unwrap());
-    assert_eq!(sc.version, so.version + 1, "the copy was migrated");
+    assert_eq!(sc.version, so.version + 3, "the copy was migrated");
     let plan = DigestPlan::between(&so, &sc).unwrap();
     assert_eq!(
         plan,

@@ -43338,7 +43338,11 @@ async fn main() {
                         // Never delete a segment the read model has not yet
                         // projected: bound compaction by the exporter watermark
                         // as well as the snapshot.
-                        let watermark = covered.min(store.compaction_watermark());
+                        // ...and by a standby's segment hold (#4331), which
+                        // releases itself past its byte budget.
+                        let watermark = covered
+                            .min(store.compaction_watermark())
+                            .min(standby::compaction_floor(&shared));
                         // Compaction archives (decodes + deflates) whole sealed
                         // segments: blocking file I/O that can run for minutes
                         // under a large backlog, so it runs on the blocking pool,

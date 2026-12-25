@@ -38,6 +38,7 @@ use nano_server_storage::basecopy_transfer::{self, CopySource, DirSource, PullEr
 use nano_server_storage::standby_attach::{
     AttachInfo, PROTOCOL_VERSION, SECRET_REJECTED, SECRET_REQUIRED, check_attach,
 };
+use nano_server_storage::standby_tail;
 
 pub(crate) const SOURCE_ENV: &str = "NANOBPMN_STANDBY_SOURCE";
 pub(crate) const OUTBOX_ENV: &str = "NANOBPMN_STANDBY_OUTBOX";
@@ -51,6 +52,9 @@ pub(crate) const CHUNK_MAX: u64 = 8 * 1024 * 1024;
 pub(crate) const ATTACH_PATH: &str = "/standby/v1/attach";
 pub(crate) const BASE_COPY_PATH: &str = "/standby/v1/base-copy";
 pub(crate) const FILE_PATH: &str = "/standby/v1/file";
+pub(crate) const TAIL_PATH: &str = "/standby/v1/tail";
+/// The most records one tail response carries.
+pub(crate) const TAIL_MAX: u64 = 4096;
 
 pub(crate) fn source_enabled() -> bool {
     matches!(
@@ -174,6 +178,7 @@ pub(crate) fn router() -> axum::Router {
         .route(ATTACH_PATH, axum::routing::post(attach))
         .route(BASE_COPY_PATH, axum::routing::post(base_copy))
         .route(FILE_PATH, axum::routing::get(file))
+        .route(TAIL_PATH, axum::routing::get(tail))
 }
 
 /// [`serve_source`] at boot: a listener that cannot start refuses it (exit 2).
@@ -332,8 +337,189 @@ async fn outbox_manifest() -> Result<Manifest, (StatusCode, String)> {
             crate::base_copy_trigger::take(outbox).await?
         }
     };
+    // Hold the journal from the lowest position the standby will ask for:
+    // its read model's cursor, or the base position (#4331).
+    set_hold(manifest.read_model_position.min(manifest.base_position));
     *verified = Some(manifest.clone());
     Ok(manifest)
+}
+
+// ---------------------------------------------------------------- tail (#4331)
+
+/// The source's segment hold for its standby (ADR 0074 section 3): the
+/// position the standby last acknowledged, and whether the hold was
+/// released past its budget (the standby must then take a new base copy).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Hold {
+    acked: u64,
+    released: bool,
+}
+
+static HOLD: std::sync::Mutex<Option<Hold>> = std::sync::Mutex::new(None);
+
+fn set_hold(acked: u64) {
+    *HOLD.lock().unwrap_or_else(|e| e.into_inner()) = Some(Hold {
+        acked,
+        released: false,
+    });
+}
+
+/// The highest position compaction may cover for the standby's sake
+/// (`u64::MAX` when no standby is held). Past the byte budget the hold is
+/// released here, so the source's disk stays bounded and it never waits on
+/// a standby.
+pub(crate) fn compaction_floor(shared: &nano_server_storage::seglog::SegShared) -> u64 {
+    let mut hold = HOLD.lock().unwrap_or_else(|e| e.into_inner());
+    match hold.as_mut() {
+        Some(h) if !h.released => match standby_tail::decide_hold_now(
+            shared,
+            h.acked,
+            standby_tail::hold_budget_from_env(),
+        ) {
+            standby_tail::HoldDecision::Hold { floor, .. } => floor,
+            standby_tail::HoldDecision::Release { held_bytes } => {
+                tracing::warn!(
+                    acked = h.acked,
+                    held_bytes,
+                    "standby fell behind the segment-hold budget; hold released, \
+                     it must take a new base copy"
+                );
+                h.released = true;
+                u64::MAX
+            }
+        },
+        _ => u64::MAX,
+    }
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct TailQuery {
+    after: u64,
+    #[serde(default)]
+    max: Option<u64>,
+}
+
+fn recopy_reply(why: impl std::fmt::Display) -> (StatusCode, String) {
+    (
+        StatusCode::GONE,
+        format!("{}: {why}\n", standby_tail::RECOPY_REQUIRED),
+    )
+}
+
+fn recopy(why: impl std::fmt::Display) -> Response {
+    recopy_reply(why).into_response()
+}
+
+/// `GET /standby/v1/tail?after=&max=`: the journal records after `after`
+/// (the standby's own durable position, which acknowledges everything up to
+/// it), in whole export batches with the source's projection time, up to
+/// what the source's read model has projected. 410 when the standby must
+/// take a new base copy.
+async fn tail(
+    headers: HeaderMap,
+    axum::extract::Query(q): axum::extract::Query<TailQuery>,
+) -> Response {
+    if let Err(r) = secret_gate(&headers) {
+        return r.into_response();
+    }
+    let (source, shard) = match crate::base_copy_trigger::registered() {
+        Ok(r) => r,
+        Err((status, msg)) => return (status, msg).into_response(),
+    };
+    let shared = Arc::clone(&source.shared);
+    let max = q.max.unwrap_or(TAIL_MAX).clamp(1, TAIL_MAX);
+    let after = q.after;
+    let decision = {
+        let mut hold = HOLD.lock().unwrap_or_else(|e| e.into_inner());
+        match hold.as_mut() {
+            None => {
+                return recopy("no base copy was taken from this source since it started");
+            }
+            Some(h) if h.released => return recopy("the segment hold was released"),
+            Some(h) => {
+                h.acked = after;
+                let d = standby_tail::decide_hold_now(
+                    &shared,
+                    after,
+                    standby_tail::hold_budget_from_env(),
+                );
+                if let standby_tail::HoldDecision::Release { held_bytes } = d {
+                    h.released = true;
+                    tracing::warn!(after, held_bytes, "standby past the segment-hold budget");
+                    return recopy(format!("{held_bytes} bytes behind, past the hold budget"));
+                }
+                d
+            }
+        }
+    };
+    let lag_bytes = match decision {
+        standby_tail::HoldDecision::Hold { held_bytes, .. }
+        | standby_tail::HoldDecision::Release { held_bytes } => held_bytes,
+    };
+    let read = tokio::task::spawn_blocking(
+        move || -> Result<standby_tail::TailBatch, (StatusCode, String)> {
+            let head = shared
+                .total_events
+                .load(std::sync::atomic::Ordering::Acquire);
+            let internal =
+                |e: &dyn std::fmt::Display| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}\n"));
+            match shard.export_clock_has_boundary(after) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(recopy_reply(format!(
+                        "no projection time is recorded at position {after}"
+                    )));
+                }
+                Err(e) => return Err(internal(&e)),
+            }
+            // Only what the source has projected (its time is then known), at
+            // most `max` records, but always one whole batch even if larger.
+            let ready = (shard.exported_position() as u64).min(head);
+            let upto = ready.min(after.saturating_add(max));
+            let mut batches: Vec<(u64, u64)> = Vec::new();
+            for (end, now) in shard
+                .export_clock_after(after, usize::try_from(max).unwrap_or(usize::MAX))
+                .map_err(|e| internal(&e))?
+            {
+                if end <= upto || (batches.is_empty() && end <= ready) {
+                    batches.push((end, now));
+                } else {
+                    break;
+                }
+            }
+            let end = batches.last().map_or(after, |(e, _)| *e);
+            let mut records = Vec::new();
+            let mut from = after;
+            let mut retries = 0;
+            while from < end {
+                match nano_server_storage::seglog::read_records_chunk(&shared, from, end) {
+                    Ok(chunk) => {
+                        from += chunk.len() as u64;
+                        records.extend(chunk);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(recopy_reply(e)),
+                    // A seal raced the read: read again.
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted && retries < 8 => {
+                        retries += 1;
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(e) => return Err(internal(&e)),
+                }
+            }
+            Ok(standby_tail::TailBatch {
+                head,
+                lag_bytes,
+                batches,
+                records: standby_tail::encode_tail(&records).map_err(|e| internal(&e))?,
+            })
+        },
+    )
+    .await;
+    match read {
+        Ok(Ok(batch)) => axum::Json(batch).into_response(),
+        Ok(Err(r)) => r.into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}\n")).into_response(),
+    }
 }
 
 /// Whether the outbox may be cleared, given the copy's preflight (its
@@ -519,13 +705,23 @@ Attaches this release as a standby of a running single node started with \
 NANOBPMN_STANDBY_SOURCE=1 (ADR 0074), pulls its base copy into <data-dir> and recovers it, \
 while the source keeps serving. Run it again after an interruption to resume the pull. \
 Needs the source's NANOBPMN_CLUSTER_SECRET and the same replication settings \
-(NANOBPMN_PARTITIONS, NANOBPMN_DURABILITY, NANOBPMN_LEAN_SNAPSHOT, NANOBPMN_JOURNAL_COMPRESS).";
+(NANOBPMN_PARTITIONS, NANOBPMN_DURABILITY, NANOBPMN_LEAN_SNAPSHOT, NANOBPMN_JOURNAL_COMPRESS).\n\n\
+usage: standby follow --source <URL> --data-dir <attached directory> [--until-caught-up]\n\n\
+Follows the source's event tail after the base copy: journals each record in <data-dir> first, \
+applies it and projects it into the read model with the source's projection time, and reports \
+its lag (STANDBY_LAG lines). It stops on an event variant this release cannot decode, and exits \
+3 when the source tells it to take a new base copy. With --until-caught-up it exits once it has \
+no lag.";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct AttachArgs {
     pub(crate) source: String,
     pub(crate) data_dir: PathBuf,
     pub(crate) rate_bytes_per_sec: u64,
+    /// `standby follow` (#4331) rather than `standby attach`.
+    pub(crate) follow: bool,
+    /// `follow --until-caught-up`: exit once there is no lag.
+    pub(crate) until_caught_up: bool,
 }
 
 /// Parses `standby attach …`: `Ok(None)` for another command.
@@ -533,18 +729,25 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Option<AttachArgs>, String> 
     if args.first().map(String::as_str) != Some("standby") {
         return Ok(None);
     }
-    if args.get(1).map(String::as_str) != Some("attach") {
-        return Err(USAGE.into());
-    }
+    let follow = match args.get(1).map(String::as_str) {
+        Some("attach") => false,
+        Some("follow") => true,
+        _ => return Err(USAGE.into()),
+    };
     let (mut source, mut data_dir, mut rate) = (None, None, 0);
+    let mut until_caught_up = false;
     let mut rest = args[2..].iter();
     while let Some(a) = rest.next() {
+        if follow && a == "--until-caught-up" {
+            until_caught_up = true;
+            continue;
+        }
         match (a.as_str(), rest.next()) {
             ("--source", Some(v)) => source = Some(v.trim_end_matches('/').to_string()),
             ("--data-dir", Some(v)) => data_dir = Some(PathBuf::from(v)),
             // Read by the config loader (cluster secret and TLS).
             ("--config", Some(_)) => {}
-            ("--rate-bytes-per-sec", Some(v)) => {
+            ("--rate-bytes-per-sec", Some(v)) if !follow => {
                 rate = v
                     .parse()
                     .map_err(|_| format!("error: --rate-bytes-per-sec {v:?}\n\n{USAGE}"))?;
@@ -557,6 +760,8 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Option<AttachArgs>, String> 
             source,
             data_dir,
             rate_bytes_per_sec: rate,
+            follow,
+            until_caught_up,
         })),
         _ => Err(USAGE.into()),
     }
@@ -578,6 +783,23 @@ pub(crate) async fn run_cli(args: &[String]) -> Option<i32> {
     if let Err(e) = crate::config_file::boot(args) {
         eprintln!("nanobpm: standby attach: {e}");
         return Some(2);
+    }
+    if parsed.follow {
+        return Some(match follow(parsed).await {
+            Ok(()) => 0,
+            Err(FollowError::Recopy(e)) => {
+                eprintln!("nanobpm: {e}");
+                3
+            }
+            Err(FollowError::Stopped(e)) => {
+                eprintln!("nanobpm: {e}");
+                4
+            }
+            Err(FollowError::Other(e)) => {
+                eprintln!("nanobpm: standby follow: {e}");
+                1
+            }
+        });
     }
     match attach_and_pull(parsed).await {
         Ok(b) => {
@@ -620,6 +842,27 @@ impl Remote {
             req = req.header(header, value);
         }
         req
+    }
+
+    /// [`Self::send`], keeping the refusal's status for the caller.
+    async fn send_status(
+        &self,
+        req: reqwest::RequestBuilder,
+    ) -> Result<bytes::Bytes, (Option<StatusCode>, String)> {
+        let resp = req.send().await.map_err(|e| (None, e.to_string()))?;
+        let status = resp.status();
+        let body = resp.bytes().await.map_err(|e| (None, e.to_string()))?;
+        if !status.is_success() {
+            let code = StatusCode::from_u16(status.as_u16()).ok();
+            return Err((
+                code,
+                format!(
+                    "the source answered {status}: {}",
+                    String::from_utf8_lossy(&body).trim()
+                ),
+            ));
+        }
+        Ok(body)
     }
 
     async fn send(&self, req: reqwest::RequestBuilder) -> io::Result<bytes::Bytes> {
@@ -718,6 +961,121 @@ async fn attach_and_pull(args: AttachArgs) -> Result<u64, String> {
     .await
     .map_err(|e| e.to_string())?;
     pulled.map_err(|e| e.to_string())
+}
+
+// ---------------------------------------------------------------- follow (#4331)
+
+/// Why `standby follow` stopped.
+#[derive(Debug)]
+enum FollowError {
+    /// The source released its hold or no longer has the standby's
+    /// position: take a new base copy (exit 3).
+    Recopy(String),
+    /// The tail stopped on a record this release cannot apply (exit 4). The
+    /// standby never skips one, so it cannot go live.
+    Stopped(String),
+    Other(String),
+}
+
+/// How long `follow` waits between empty tail rounds.
+const FOLLOW_IDLE: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Follows the source's tail into an attached data directory (ADR 0074
+/// section 3): per round, journal the new records first (durable), then
+/// apply them to the engine and project each export batch into the read
+/// model with the source's time. A restart recovers the directory and asks
+/// from its own position, so nothing repeats and nothing is missed.
+async fn follow(args: AttachArgs) -> Result<(), FollowError> {
+    let remote = Arc::new(Remote::new(args.source.clone()).map_err(FollowError::Other)?);
+    let handle = tokio::runtime::Handle::current();
+    let dir = args.data_dir.clone();
+    let until = args.until_caught_up;
+    tokio::task::spawn_blocking(move || follow_blocking(&remote, &handle, &dir, until))
+        .await
+        .map_err(|e| FollowError::Other(e.to_string()))?
+}
+
+fn follow_blocking(
+    remote: &Remote,
+    handle: &tokio::runtime::Handle,
+    dir: &Path,
+    until_caught_up: bool,
+) -> Result<(), FollowError> {
+    use std::sync::atomic::Ordering;
+
+    use nano_server_storage::seglog;
+    let other = |e: &dyn std::fmt::Display| FollowError::Other(e.to_string());
+    if basecopy_transfer::adoption_pending(dir) {
+        return Err(FollowError::Other(format!(
+            "{} is not an attached standby yet: run `standby attach` first",
+            dir.display()
+        )));
+    }
+    let (mut engine, recovery) = seglog::recover(dir).map_err(|e| other(&e))?;
+    let shared = Arc::clone(&recovery.shared);
+    drop(recovery);
+    let mut seg = seglog::ActiveSegment::open(Arc::clone(&shared)).map_err(|e| other(&e))?;
+    let store = nanobpmn_read_model::ReadStore::open(Some(&dir.join("read-model.sqlite")))
+        .map_err(|e| other(&e))?;
+    loop {
+        let own = shared.total_events.load(Ordering::Acquire);
+        // From the read model's cursor when it trails the journal (the
+        // base copy's `R`..`B`), so those events are projected too.
+        let after = (store.exported_position() as u64).min(own);
+        let req = remote
+            .request(reqwest::Method::GET, TAIL_PATH)
+            .query(&[("after", after), ("max", TAIL_MAX)]);
+        let raw = match handle.block_on(remote.send_status(req)) {
+            Ok(raw) => raw,
+            Err((Some(StatusCode::GONE), msg)) => return Err(FollowError::Recopy(msg)),
+            Err((_, msg)) => return Err(FollowError::Other(msg)),
+        };
+        let batch: standby_tail::TailBatch = serde_json::from_slice(&raw).map_err(|e| other(&e))?;
+        let records = standby_tail::decode_tail(after, &batch.records).map_err(|e| match e {
+            standby_tail::TailError::Inconsistent(_) => FollowError::Other(e.to_string()),
+            _ => FollowError::Stopped(e.to_string()),
+        })?;
+        let ends: Vec<u64> = batch.batches.iter().map(|(end, _)| *end).collect();
+        let ranges = standby_tail::split_batches(after, &ends, records.len()).ok_or_else(|| {
+            FollowError::Other(format!(
+                "the source's batches {ends:?} do not tile {} records after {after}",
+                records.len()
+            ))
+        })?;
+        // Journal first, then apply: only the records past our own position.
+        let skip = usize::try_from(own - after)
+            .unwrap_or(usize::MAX)
+            .min(records.len());
+        standby_tail::append_records(&mut seg, &records[skip..]).map_err(|e| other(&e))?;
+        engine.apply_replayed_events(records[skip..].iter().map(|r| r.event.clone()));
+        let events: Vec<&nanobpmn_engine_core::Event> = records.iter().map(|r| &r.event).collect();
+        for ((start, end), (_, now_ms)) in ranges.iter().zip(&batch.batches) {
+            let base = after + *start as u64;
+            store
+                .export_at_time(Some(base), &events[*start..*end], *now_ms)
+                .map_err(|e| other(&e))?;
+        }
+        let position = shared.total_events.load(Ordering::Acquire);
+        let lag_events = batch.head.saturating_sub(position);
+        println!(
+            "STANDBY_LAG position={position} head={} events={lag_events} bytes={}",
+            batch.head, batch.lag_bytes
+        );
+        let _ = io::Write::flush(&mut io::stdout());
+        tracing::info!(
+            position,
+            source_head = batch.head,
+            lag_events,
+            lag_bytes = batch.lag_bytes,
+            "standby tail"
+        );
+        if records.is_empty() {
+            if until_caught_up && lag_events == 0 {
+                return Ok(());
+            }
+            std::thread::sleep(FOLLOW_IDLE);
+        }
+    }
 }
 
 /// The source's outbox over HTTP, fetched in [`CHUNK_MAX`] ranges.
@@ -934,6 +1292,20 @@ mod tests {
                 source: "http://example.com:9".into(),
                 data_dir: "/d".into(),
                 rate_bytes_per_sec: 5,
+                follow: false,
+                until_caught_up: false,
+            }))
+        );
+        assert_eq!(
+            parse_args(&args(
+                "standby follow --source http://example.com:9 --data-dir /d --until-caught-up"
+            )),
+            Ok(Some(AttachArgs {
+                source: "http://example.com:9".into(),
+                data_dir: "/d".into(),
+                rate_bytes_per_sec: 0,
+                follow: true,
+                until_caught_up: true,
             }))
         );
         for bad in [
@@ -942,6 +1314,9 @@ mod tests {
             "standby attach --data-dir d",
             "standby attach --source x --data-dir d --rate-bytes-per-sec fast",
             "standby promote",
+            "standby follow --source x",
+            "standby follow --source x --data-dir d --rate-bytes-per-sec 5",
+            "standby attach --source x --data-dir d --until-caught-up",
         ] {
             assert!(parse_args(&args(bad)).is_err(), "{bad}");
         }

@@ -24,7 +24,7 @@ fn shared(dir: &std::path::Path, segment_bytes: u64) -> Arc<SegShared> {
 fn record(i: u64) -> Record {
     Record {
         event: Event::ProcessInstanceCompleted { instance_key: i },
-        operation_reference: (i % 2 == 0).then_some(i as i64),
+        operation_reference: i.is_multiple_of(2).then_some(i as i64),
     }
 }
 
@@ -121,16 +121,18 @@ fn appended_records_read_back_across_seals() {
     }
     assert_eq!(got, (1..=12).map(record).collect::<Vec<_>>());
     let (engine, rec) = seglog::recover(&dir).unwrap();
-    assert_eq!(rec.total_events, 12, "a restart resumes at its own position");
+    assert_eq!(
+        rec.total_events, 12,
+        "a restart resumes at its own position"
+    );
     drop(engine);
     // The hold sees every segment after the ack, and none before it.
     let all = decide_hold_now(&shared, 0, u64::MAX);
     let tail = decide_hold_now(&shared, 12, u64::MAX);
     match (all, tail) {
-        (
-            HoldDecision::Hold { held_bytes: a, .. },
-            HoldDecision::Hold { held_bytes: t, .. },
-        ) => assert!(a > t, "{a} > {t}"),
+        (HoldDecision::Hold { held_bytes: a, .. }, HoldDecision::Hold { held_bytes: t, .. }) => {
+            assert!(a > t, "{a} > {t}")
+        }
         other => panic!("{other:?}"),
     }
     let _ = std::fs::remove_dir_all(&dir);

@@ -461,6 +461,18 @@ pub fn recover_pulled_copy(
     Ok((engine, recovery, manifest))
 }
 
+/// Whether `dest` is not yet a finished attach: a pull or its recovery is
+/// still pending (or nothing was pulled), so the standby may not follow the
+/// tail from it (#4331).
+pub fn adoption_pending(dest: &Path) -> bool {
+    dest.join(IN_PROGRESS_NAME).exists()
+        || dest.join(RECOVERING_NAME).exists()
+        || dest.join(PULL_STATE_NAME).exists()
+        || dest.join(MANIFEST_NAME).is_file()
+        || dest.join(ADOPTING_NAME).is_file()
+        || !dest.join(crate::seglog::ACTIVE_NAME).exists()
+}
+
 /// Ends an attach: the recovered copy needs no further resume.
 pub fn finish_recovery(dest: &Path) -> io::Result<()> {
     match fs::remove_file(dest.join(RECOVERING_NAME)) {

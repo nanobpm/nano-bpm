@@ -253,6 +253,13 @@ const COVERAGE_BOUNDARY_PENDING: i64 = -1;
 const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
     "message_start_subscriptions_backfill_pending";
 
+/// How many export batches `export_clock` keeps (#4331): the newest ones, so
+/// the table stays bounded on every node, standby source or not.
+#[cfg(not(test))]
+const EXPORT_CLOCK_KEEP: i64 = 262_144;
+#[cfg(test)]
+const EXPORT_CLOCK_KEEP: i64 = 4;
+
 /// The content fingerprint of [`SCHEMA`] as of the current [`SCHEMA_VERSION`].
 ///
 /// This is **only** a CI/test drift assertion — the guard test
@@ -6787,7 +6794,11 @@ impl ReadStore {
     /// after the previous batch's end through its own (ADR 0074 section 3,
     /// #4331). At most `limit` batches. A standby source sends them with the
     /// tail so the standby projects each batch with the source's time.
-    pub fn export_clock_after(&self, after: u64, limit: usize) -> rusqlite::Result<Vec<(u64, u64)>> {
+    pub fn export_clock_after(
+        &self,
+        after: u64,
+        limit: usize,
+    ) -> rusqlite::Result<Vec<(u64, u64)>> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare_cached(
             "SELECT end_position, now_ms FROM export_clock \
@@ -6798,7 +6809,12 @@ impl ReadStore {
                 i64::try_from(after).unwrap_or(i64::MAX),
                 i64::try_from(limit).unwrap_or(i64::MAX)
             ],
-            |r| Ok((r.get::<_, i64>(0)?.max(0) as u64, r.get::<_, i64>(1)?.max(0) as u64)),
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?.max(0) as u64,
+                    r.get::<_, i64>(1)?.max(0) as u64,
+                ))
+            },
         )?;
         rows.collect()
     }
@@ -6815,19 +6831,6 @@ impl ReadStore {
             "SELECT EXISTS(SELECT 1 FROM export_clock WHERE end_position = ?1)",
             params![i64::try_from(position).unwrap_or(i64::MAX)],
             |r| r.get(0),
-        )
-    }
-
-    /// Drops the export batches ending strictly below `floor` (the compaction
-    /// floor: no tail is served from there any more), keeping the one ending
-    /// at `floor` so a tail from it still finds its boundary. Returns the
-    /// number removed.
-    pub fn prune_export_clock(&self, floor: u64) -> rusqlite::Result<usize> {
-        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        conn.execute(
-            "DELETE FROM export_clock WHERE end_position < ?1",
-            params![i64::try_from(floor).unwrap_or(i64::MAX)],
         )
     }
 
@@ -7405,6 +7408,14 @@ impl ReadStore {
                 "INSERT OR IGNORE INTO export_clock (end_position, now_ms) \
                  SELECT v, ?1 FROM meta WHERE k = 'exported_position'",
                 params![now as i64],
+            )?;
+            // Bounded: only the newest EXPORT_CLOCK_KEEP batches stay. A
+            // standby further behind than that finds no boundary and is told
+            // to take a new base copy, as past the segment-hold budget.
+            tx.execute(
+                "DELETE FROM export_clock WHERE end_position < (SELECT end_position \
+                 FROM export_clock ORDER BY end_position DESC LIMIT 1 OFFSET ?1)",
+                params![EXPORT_CLOCK_KEEP],
             )?;
         }
         tx.commit()?;
@@ -24921,8 +24932,7 @@ mod definition_xml_tests {
     /// writes the dates the source wrote. The thread clock is pinned to a
     /// different value to prove no site falls back to it.
     /// #4331: every export batch records the time it was projected with at the
-    /// position it ends at, an overlapping re-ship keeps the first time, and
-    /// pruning keeps the boundary at the floor.
+    /// position it ends at, and an overlapping re-ship keeps the first time.
     #[test]
     fn export_clock_records_each_batch_time_at_its_end() {
         let store = ReadStore::open(None).unwrap();
@@ -24938,7 +24948,11 @@ mod definition_xml_tests {
             .export_at_time(Some(1), &[&created_event(2), &created_event(3)], 999)
             .unwrap();
         store
-            .export_at_time(Some(3), &[&Event::ProcessInstanceCompleted { instance_key: 1 }], 300)
+            .export_at_time(
+                Some(3),
+                &[&Event::ProcessInstanceCompleted { instance_key: 1 }],
+                300,
+            )
             .unwrap();
         assert_eq!(
             store.export_clock_after(0, 10).unwrap(),
@@ -24947,9 +24961,22 @@ mod definition_xml_tests {
         assert_eq!(store.export_clock_after(2, 1).unwrap(), vec![(3, 200)]);
         assert!(store.export_clock_has_boundary(3).unwrap());
         assert!(!store.export_clock_has_boundary(1).unwrap());
-        assert_eq!(store.prune_export_clock(3).unwrap(), 1);
-        assert_eq!(store.export_clock_after(0, 10).unwrap(), vec![(3, 200), (4, 300)]);
-        assert!(store.export_clock_has_boundary(3).unwrap());
+    }
+
+    /// #4331: `export_clock` keeps only the newest `EXPORT_CLOCK_KEEP` batches,
+    /// so it stays bounded; an older position loses its boundary.
+    #[test]
+    fn export_clock_is_bounded() {
+        let store = ReadStore::open(None).unwrap();
+        for i in 0..10u64 {
+            store
+                .export_at_time(Some(i), &[&created_event(i + 1)], 1_000 + i)
+                .unwrap();
+        }
+        let kept = store.export_clock_after(0, 100).unwrap();
+        assert_eq!(kept.len() as i64, super::EXPORT_CLOCK_KEEP + 1);
+        assert_eq!(kept.last(), Some(&(10, 1_009)));
+        assert!(!store.export_clock_has_boundary(2).unwrap());
     }
 
     #[test]

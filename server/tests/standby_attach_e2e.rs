@@ -7,6 +7,12 @@
 //! pull survives killing either process, or the connection, mid-copy. A
 //! missing or wrong secret, a newer source and mismatched settings are each
 //! refused with a clear error.
+//!
+//! `standby follow` (#4331) then tails the source: under load the standby's
+//! journal, engine state and history equal the source's at the same
+//! position, a restart resumes without a gap or a repeat, and a standby
+//! behind the segment-hold budget is told to take a new base copy while the
+//! source's journal stays bounded.
 
 #![allow(
     clippy::unwrap_used,
@@ -201,9 +207,24 @@ fn load(port: u16, instances: usize, jobs: usize) {
 
 /// `standby attach` as a command, with the secret unless overridden.
 fn standby(source: &str, data: &Path, extra: &[&str], env: &[(&str, &str)]) -> Command {
+    standby_command("attach", source, data, extra, env)
+}
+
+/// `standby follow` (#4331) as a command.
+fn follow(source: &str, data: &Path, extra: &[&str], env: &[(&str, &str)]) -> Command {
+    standby_command("follow", source, data, extra, env)
+}
+
+fn standby_command(
+    sub: &str,
+    source: &str,
+    data: &Path,
+    extra: &[&str],
+    env: &[(&str, &str)],
+) -> Command {
     let mut command = Command::new(common::server_bin());
     command
-        .args(["standby", "attach", "--source", source, "--data-dir"])
+        .args(["standby", sub, "--source", source, "--data-dir"])
         .arg(data)
         .args(extra)
         .env("NANOBPMN_CLUSTER_SECRET", SECRET)
@@ -526,4 +547,221 @@ fn bad_attaches_are_refused_with_a_clear_error() {
         "{stderr}"
     );
     assert!(!dest.exists());
+}
+
+/// Every sealed and active journal segment of a data directory, in bytes.
+fn journal_bytes(dir: &Path) -> u64 {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("journal."))
+        .filter(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            n == "journal.jsonl" || (n.starts_with("journal.seg.") && n.ends_with(".jsonl"))
+        })
+        .map(|e| e.metadata().map_or(0, |m| m.len()))
+        .sum()
+}
+
+/// Under load, with a restart in the middle, the following standby ends
+/// with the source's journal records (no gap, no repeat), the source's
+/// engine state, and the source's history row for row, dates included
+/// (each batch was projected with the source's time).
+#[test]
+fn a_following_standby_matches_the_source_under_load() {
+    follows_under_load("follow", &[]);
+}
+
+/// The same with the lean snapshot's variable store: the tail's events carry
+/// the variable values, so the standby needs no tail of `var-store.sqlite`.
+#[test]
+fn a_following_standby_matches_a_lean_source_under_load() {
+    follows_under_load("follow-lean", &[("NANOBPMN_LEAN_SNAPSHOT", "1")]);
+}
+
+/// The same with variable spill parking payloads in `var-spill.sqlite`: the
+/// events carry the values, so the spill cache needs no tail of its own.
+#[test]
+fn a_following_standby_matches_a_spilling_source_under_load() {
+    follows_under_load(
+        "follow-spill",
+        &[
+            ("NANOBPMN_VAR_SPILL", "1"),
+            ("NANOBPMN_VAR_SPILL_BUDGET", "1"),
+        ],
+    );
+}
+
+/// Instances parked on a job with variables, one of them large.
+fn load_variables(port: u16, n: usize) {
+    let blob = "v".repeat(8 * 1024);
+    for i in 0..n {
+        let body =
+            format!(r#"{{"processDefinitionId":"demo","variables":{{"i":{i},"blob":"{blob}"}}}}"#);
+        let (status, resp) = request(port, "POST", "/v2/process-instances", Some(&body)).unwrap();
+        assert_eq!(status, 200, "create with variables: {resp}");
+    }
+}
+
+fn follows_under_load(tag: &str, env: &[(&str, &str)]) {
+    let scratch = Scratch::new(tag);
+    let data = scratch.0.join("source");
+    let outbox = scratch.0.join("outbox");
+    std::fs::create_dir_all(&data).unwrap();
+    let mut source = Source::boot(&data, &outbox, env);
+    load(source.port, 30, 15);
+    let dest = scratch.0.join("standby");
+    let (code, _, stderr) = run(standby(&source.standby_url, &dest, &[], env));
+    assert_eq!(code, 0, "standby attach: {stderr}");
+
+    // Follow while the source keeps taking load, then kill the follower
+    // mid-stream and load more while it is down.
+    let mut follower = follow(&source.standby_url, &dest, &[], env)
+        .spawn()
+        .unwrap();
+    for _ in 0..4 {
+        load(source.port, 10, 6);
+        load_variables(source.port, 3);
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    follower.kill().unwrap();
+    let _ = follower.wait();
+    load(source.port, 10, 6);
+
+    if env.iter().any(|(k, _)| *k == "NANOBPMN_VAR_SPILL") {
+        // The source really parked payloads out of its engine state.
+        let started = Instant::now();
+        let spilled = || -> i64 {
+            rusqlite::Connection::open_with_flags(
+                data.join("var-spill.sqlite"),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .and_then(|c| c.query_row("SELECT COUNT(*) FROM spill", [], |r| r.get(0)))
+            .unwrap_or(0)
+        };
+        while spilled() == 0 {
+            assert!(started.elapsed() < BUDGET, "the source never spilled");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    // The restarted follower resumes from its own position and catches up.
+    let (code, stdout, stderr) = run(follow(
+        &source.standby_url,
+        &dest,
+        &["--until-caught-up"],
+        env,
+    ));
+    assert_eq!(code, 0, "standby follow: {stderr}");
+    let last = stdout
+        .lines()
+        .rev()
+        .find(|l| l.starts_with("STANDBY_LAG "))
+        .expect("lag reported");
+    assert!(last.contains(" events=0 "), "caught up: {last}");
+    source.kill();
+
+    // Journal: the same records, in order, nothing missing or repeated.
+    let (src_engine, src) = seglog::recover(&data).unwrap();
+    let (sb_engine, sb) = seglog::recover(&dest).unwrap();
+    assert_eq!(sb.total_events, src.total_events, "same position");
+    let records = |dir: &Path| -> Vec<nanobpmn_engine_core::Record> {
+        let mut out = Vec::new();
+        let mut segs: Vec<PathBuf> = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                let n = p.file_name().unwrap().to_string_lossy().into_owned();
+                n.starts_with("journal.seg.") && n.ends_with(".jsonl")
+            })
+            .collect();
+        segs.sort();
+        segs.push(dir.join("journal.jsonl"));
+        for s in segs {
+            out.extend(seglog::read_segment_records(&s).unwrap());
+        }
+        out
+    };
+    let (src_records, sb_records) = (records(&data), records(&dest));
+    let tail = sb_records.len();
+    assert!(tail > 0);
+    assert_eq!(
+        sb_records[..],
+        src_records[src_records.len() - tail..],
+        "the standby journaled the source's records"
+    );
+
+    // Engine state at the same position.
+    assert_eq!(
+        serde_json::to_value(sb_engine.snapshot()).unwrap(),
+        serde_json::to_value(src_engine.snapshot()).unwrap(),
+        "engine state"
+    );
+
+    // History at the same position, row for row.
+    let (src_rm, sb_rm) = (
+        dump(&data.join("read-model.sqlite")),
+        dump(&dest.join("read-model.sqlite")),
+    );
+    let differing: Vec<&String> = src_rm
+        .keys()
+        .filter(|t| src_rm.get(*t) != sb_rm.get(*t))
+        .collect();
+    assert!(differing.is_empty(), "history differs in {differing:?}");
+    assert!(
+        src_rm
+            .get("process_instances")
+            .is_some_and(|r| r.len() >= 70),
+        "history under load"
+    );
+}
+
+/// A standby further behind than the source's hold budget is told to take
+/// a new base copy (exit 3), and the source compacts past it: its journal
+/// stays bounded instead of keeping every segment for the standby.
+#[test]
+fn a_standby_behind_the_hold_budget_is_told_to_recopy() {
+    let scratch = Scratch::new("recopy");
+    let data = scratch.0.join("source");
+    let outbox = scratch.0.join("outbox");
+    std::fs::create_dir_all(&data).unwrap();
+    let env = [
+        ("NANOBPMN_STANDBY_HOLD_BYTES", "4096"),
+        ("NANOBPMN_JOURNAL_SEGMENT_BYTES", "8192"),
+        ("NANOBPMN_SNAPSHOT_INTERVAL_MS", "200"),
+    ];
+    let source = Source::boot(&data, &outbox, &env);
+    load(source.port, 10, 5);
+    let dest = scratch.0.join("standby");
+    let (code, _, stderr) = run(standby(&source.standby_url, &dest, &[], &[]));
+    assert_eq!(code, 0, "standby attach: {stderr}");
+
+    // The standby stays away while the source writes far past the budget.
+    for _ in 0..6 {
+        load(source.port, 20, 10);
+    }
+    // The hold is released and compaction moves on: the journal shrinks
+    // back well below what the standby would have pinned.
+    let started = Instant::now();
+    while journal_bytes(&data) > 64 * 1024 {
+        assert!(
+            started.elapsed() < BUDGET,
+            "the source's journal stayed at {} bytes",
+            journal_bytes(&data)
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let (code, _, stderr) = run(follow(
+        &source.standby_url,
+        &dest,
+        &["--until-caught-up"],
+        &[],
+    ));
+    assert_eq!(code, 3, "told to take a new base copy: {stderr}");
+    assert!(
+        stderr.contains("standby must take a new base copy"),
+        "{stderr}"
+    );
 }

@@ -207,10 +207,13 @@ pub const UNGATED_REPAIRS: &[UngatedRepair] = &[
     },
 ];
 
-/// Storage bookkeeping a digest never covers: the `meta` table, SQLite's own
-/// tables and migration scratch tables.
+/// Storage bookkeeping a digest never covers: the `meta` table, the
+/// per-batch projection clock (`export_clock`, #4331, a bounded record of
+/// when the node projected, not history), SQLite's own tables and migration
+/// scratch tables.
 pub fn is_bookkeeping_table(name: &str) -> bool {
     name == "meta"
+        || name == "export_clock"
         || name == "reseed_business_ids"
         || name.starts_with("sqlite_")
         || name.starts_with("__")
