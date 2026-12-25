@@ -1013,20 +1013,34 @@ pub(crate) mod layer {
                 .iter()
                 .map(|c| (c.key, c.sort_values.as_slice()))
                 .collect();
-            let kept = fetched.into_iter().filter(|r| {
-                let (key, values) = position(r);
-                keep(r)
-                    && !served.contains(&key)
-                    && (sort.is_empty()
-                        || selected
-                            // The same key mapping the cursor uses.
-                            .get(&(key as i64))
-                            .is_some_and(|s| *s == values.as_slice()))
-            });
+            let mut moved = false;
+            let mut kept: Vec<R> = Vec::new();
+            for r in fetched {
+                let (key, values) = position(&r);
+                if !keep(&r) || served.contains(&key) {
+                    continue;
+                }
+                if sort.is_empty()
+                    || selected
+                        // The same key mapping the cursor uses.
+                        .get(&(key as i64))
+                        .is_some_and(|s| *s == values.as_slice())
+                {
+                    kept.push(r);
+                } else {
+                    moved = true;
+                }
+            }
+            // A still-matching row moved between selection and fetch on the
+            // terminal selection: nothing later would pick it up at its new
+            // position, so reselect this slice from the same cursor
+            // (bounded by MAX_SELECTIONS) instead of ending the page short.
+            if moved && !page.has_more {
+                continue;
+            }
             // Resume from the selection's own retained cursor (its last
             // selected position in the walk direction), which survives rows
             // changed or deleted between selection and fetch.
-            let kept: Vec<R> = kept.collect();
             for r in &kept {
                 served.insert(position(r).0);
             }
@@ -3961,6 +3975,58 @@ mod variables_layer_tests {
         sorted.sort_unstable();
         assert_eq!(values, sorted);
         assert!(!values.contains(&"\u{10FFFF}"));
+    }
+
+    /// A still-matching row that moves between selection and fetch on the
+    /// terminal selection is reselected at its new position, never dropped
+    /// into an empty page with null cursors (#4387).
+    #[test]
+    fn a_row_moved_on_the_terminal_selection_is_reselected() {
+        use std::cell::Cell;
+
+        use nanobpmn_read_model::query::Sort;
+        use nanobpmn_read_model::query::resources::remaining::VARIABLES;
+        let s = ReadStore::open(None).unwrap();
+        s.export(&[&Event::ScopedVariablesUpdated {
+            instance_key: 100,
+            scope_key: 1000,
+            variables: [("a".to_string(), FeelValue::Int(1))].into_iter().collect(),
+        }])
+        .unwrap();
+        let sort = vec![Sort {
+            field: "value".to_string(),
+            descending: false,
+        }];
+        let calls = Cell::new(0u32);
+        let fetch = |keys: &[u64]| {
+            let mut rows = variables_layer::fetch(&s, keys);
+            if calls.get() == 0 {
+                // The row's value changes from 1 to 9 after selection.
+                for r in &mut rows {
+                    r.value = "9".to_string();
+                }
+            }
+            calls.set(calls.get() + 1);
+            rows
+        };
+        let served = layer::serve_window(
+            &s,
+            layer::WindowRequest {
+                resource: &VARIABLES,
+                predicates: Vec::new(),
+                sort: sort.clone(),
+                window: layer::Window::After(None),
+                limit: 1,
+                fetch: &fetch,
+                keep: &|_| true,
+                position: &|r| variables_layer::position(r, &sort),
+                residual: None,
+                scan_budget: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(served.rows.len(), 1, "the live match must be served");
+        assert_eq!(served.rows[0].name, "a");
     }
 
     /// A refill never serves a key already on the page: a retained row
