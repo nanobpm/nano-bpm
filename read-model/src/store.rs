@@ -41202,6 +41202,76 @@ mod agent_instance_search_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #4422: after a rollback, a release that predates the association
+    /// updates, adds and deletes agents without writing it. Its writes succeed
+    /// (repeatedly for one agent), and the next open re-derives them.
+    #[test]
+    fn element_key_association_is_reconciled_after_an_older_writer() {
+        let dir = std::env::temp_dir().join(format!(
+            "nanobpm-agent-element-keys-rollback-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rm.db");
+        let path = path.as_path();
+        {
+            let store = ReadStore::open(Some(path)).unwrap();
+            let events: Vec<Event> = (1..=6)
+                .map(|k| Event::AgentInstanceCreated {
+                    instance_key: 1_000 + k % 50,
+                    agent_instance: agent(k, 4),
+                })
+                .collect();
+            let refs: Vec<&Event> = events.iter().collect();
+            store.export(&refs).unwrap();
+            // This release's own writes leave nothing to reconcile.
+            let marks: i64 = store
+                .with_read_conn(|c| {
+                    Ok(c.query_row(
+                        "SELECT COUNT(*) FROM qx_agent_instance_element_keys_dirty",
+                        [],
+                        |r| r.get(0),
+                    )?)
+                })
+                .unwrap();
+            assert_eq!(marks, 0);
+        }
+        {
+            // The older release's statements: the same upsert, no association.
+            let old = rusqlite::Connection::open(path).unwrap();
+            for keys in ["[100001,777]", "[100001,777,18446744073709551612]"] {
+                old.execute(
+                    "INSERT INTO agent_instances SELECT * FROM agent_instances \
+                     WHERE agent_instance_key = 1 \
+                     ON CONFLICT(agent_instance_key) DO UPDATE SET \
+                     element_instance_keys_json = ?1",
+                    [keys],
+                )
+                .unwrap();
+            }
+            old.execute_batch(
+                "CREATE TEMP TABLE t AS SELECT * FROM agent_instances WHERE agent_instance_key = 2; \
+                 UPDATE t SET agent_instance_key = 50, element_instance_keys_json = '[888]'; \
+                 INSERT INTO agent_instances SELECT * FROM t; \
+                 UPDATE agent_instances SET element_instance_keys_json = '[]' \
+                     WHERE agent_instance_key = 3; \
+                 DELETE FROM agent_instances WHERE agent_instance_key = 3; \
+                 DELETE FROM agent_instances WHERE agent_instance_key = 4;",
+            )
+            .unwrap();
+        }
+        let store = ReadStore::open(Some(path)).unwrap();
+        let pairs = element_key_pairs(&store);
+        assert_eq!(pairs, expected_pairs(&store));
+        assert!(pairs.contains(&(777, 1)), "{pairs:?}");
+        assert!(pairs.contains(&((u64::MAX - 3) as i64, 1)), "{pairs:?}");
+        assert!(!pairs.contains(&(200_001, 1)), "{pairs:?}");
+        assert!(pairs.contains(&(888, 50)), "{pairs:?}");
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// #4422: an `elementInstanceKeys` lookup on a large table seeks the
     /// association's primary key and reads only the matching rows.
     #[test]

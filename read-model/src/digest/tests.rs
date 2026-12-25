@@ -130,6 +130,42 @@ fn storage_bookkeeping_does_not_change_the_digest() {
     assert!(a.mismatches(&b).is_empty());
 }
 
+/// #4422: a store written before the derived lookup tables existed and its
+/// upgraded copy are at one schema version, so they compare in full.
+#[test]
+fn derived_lookup_tables_do_not_change_the_digest() {
+    let dir = TempDir::new("derived");
+    let (src, dst) = (dir.file("src.sqlite"), dir.file("dst.sqlite"));
+    seeded_store(&src, 5);
+    let derived: Vec<String> = {
+        let conn = Connection::open(&src).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name GLOB 'qx_*'")
+            .unwrap();
+        let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+        rows.collect::<rusqlite::Result<_>>().unwrap()
+    };
+    assert!(!derived.is_empty());
+    for t in &derived {
+        exec(&src, &format!("DROP TABLE \"{t}\""));
+    }
+    copy_store(&src, &dst);
+    drop(ReadStore::open(Some(&dst)).unwrap());
+    let upgraded = open_for_digest(&dst).unwrap();
+    for t in &derived {
+        let n: i64 = upgraded
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name = ?1",
+                [t],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1, "{t} is recreated on open");
+    }
+    let (a, b) = digest_pair(&src, &dst);
+    assert_eq!(a.compare(&b), HistoryComparison::FullMatch);
+}
+
 #[test]
 fn a_missing_row_fails_the_check() {
     let dir = TempDir::new("missing");

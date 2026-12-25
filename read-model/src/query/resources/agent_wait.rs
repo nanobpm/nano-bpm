@@ -388,16 +388,66 @@ pub const PAIR_COST_RATCHET: &[(&str, usize, &str)] = &[(
 /// next to each agent-instance upsert ([`replace_element_keys`]); a `DELETE`
 /// trigger clears it with the row, so history deletion and every other row
 /// delete keep it exact.
+///
+/// A release that predates the association (after a rollback) writes
+/// `agent_instances` without it. The triggers live in the database file, so
+/// that release runs them too: each write of an array records its agent in
+/// [`ELEMENT_KEYS_DIRTY_TABLE`], and the next open re-derives those agents.
+///
+/// The `qx_` prefix marks both tables as derived, so history digests leave
+/// them out ([`crate::digest::is_bookkeeping_table`]).
 pub const ELEMENT_KEYS_TABLE: &str = "qx_agent_instance_element_keys";
 
-/// The `AFTER DELETE` trigger that clears a deleted agent's associations.
-const ELEMENT_KEYS_DELETE_TRIGGER: &str = "qx_agent_instance_element_keys_del";
+/// The agents whose array was written but whose associations were not yet
+/// re-derived. [`replace_element_keys`] clears the mark in the writing
+/// transaction, so rows remain only after a write by an older release.
+pub const ELEMENT_KEYS_DIRTY_TABLE: &str = "qx_agent_instance_element_keys_dirty";
 
-/// Creates the association table and its delete trigger when missing, and
-/// (re)builds its rows from `agent_instances` whenever either was missing
-/// (first open after the upgrade, or a rebuild that dropped
-/// `agent_instances` and with it the trigger). Idempotent; the steady state
-/// is two `sqlite_master` lookups.
+/// The triggers on `agent_instances` that keep the association exact:
+/// `(name, everything after the name)`.
+///
+/// The mark is written with `WHERE NOT EXISTS`, not `OR IGNORE`: SQLite
+/// replaces a trigger statement's conflict clause with the firing upsert's
+/// (`ABORT`), so marking an already marked agent would fail the write.
+fn element_keys_triggers() -> [(&'static str, String); 3] {
+    let mark = format!(
+        "INSERT INTO {ELEMENT_KEYS_DIRTY_TABLE} (agent_instance_key) \
+         SELECT NEW.agent_instance_key WHERE NOT EXISTS (\
+             SELECT 1 FROM {ELEMENT_KEYS_DIRTY_TABLE} \
+             WHERE agent_instance_key = NEW.agent_instance_key);"
+    );
+    [
+        (
+            "qx_agent_instance_element_keys_del",
+            format!(
+                "AFTER DELETE ON main.agent_instances BEGIN \
+                 DELETE FROM {ELEMENT_KEYS_TABLE} \
+                     WHERE agent_instance_key = OLD.agent_instance_key; \
+                 DELETE FROM {ELEMENT_KEYS_DIRTY_TABLE} \
+                     WHERE agent_instance_key = OLD.agent_instance_key; END"
+            ),
+        ),
+        (
+            "qx_agent_instance_element_keys_ins",
+            format!("AFTER INSERT ON main.agent_instances BEGIN {mark} END"),
+        ),
+        (
+            "qx_agent_instance_element_keys_upd",
+            format!(
+                "AFTER UPDATE OF element_instance_keys_json ON main.agent_instances \
+                 WHEN NEW.element_instance_keys_json IS NOT OLD.element_instance_keys_json \
+                 BEGIN {mark} END"
+            ),
+        ),
+    ]
+}
+
+/// Creates the association's tables and triggers and (re)builds its rows from
+/// `agent_instances` whenever any of them was missing (first open after the
+/// upgrade, or a rebuild that dropped `agent_instances` and with it the
+/// triggers). Otherwise re-derives only the agents an older release wrote
+/// ([`ELEMENT_KEYS_DIRTY_TABLE`]). Idempotent; the steady state is a few
+/// `sqlite_master` lookups and one read of an empty table.
 pub fn apply_element_keys(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
     let exists = |kind: &str, name: &str| -> rusqlite::Result<bool> {
         conn.query_row(
@@ -407,48 +457,77 @@ pub fn apply_element_keys(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
         )
         .map(|n| n > 0)
     };
-    let has_agents = exists("table", "agent_instances")?;
-    if !has_agents {
+    if !exists("table", "agent_instances")? {
         return Ok(());
     }
-    if exists("table", ELEMENT_KEYS_TABLE)? && exists("trigger", ELEMENT_KEYS_DELETE_TRIGGER)? {
-        return Ok(());
+    let triggers = element_keys_triggers();
+    let mut intact =
+        exists("table", ELEMENT_KEYS_TABLE)? && exists("table", ELEMENT_KEYS_DIRTY_TABLE)?;
+    for (name, _) in &triggers {
+        intact = intact && exists("trigger", name)?;
     }
-    conn.execute_batch(&format!(
-        "SAVEPOINT qx_element_keys;
-         CREATE TABLE IF NOT EXISTS main.{ELEMENT_KEYS_TABLE} (
-             element_instance_key INTEGER NOT NULL,
-             agent_instance_key   INTEGER NOT NULL,
-             PRIMARY KEY (element_instance_key, agent_instance_key)
-         ) WITHOUT ROWID;
-         CREATE INDEX IF NOT EXISTS main.{ELEMENT_KEYS_TABLE}_agent
-             ON {ELEMENT_KEYS_TABLE}(agent_instance_key);
-         DELETE FROM main.{ELEMENT_KEYS_TABLE};
-         DROP TRIGGER IF EXISTS main.{ELEMENT_KEYS_DELETE_TRIGGER};
-         CREATE TRIGGER main.{ELEMENT_KEYS_DELETE_TRIGGER} AFTER DELETE ON main.agent_instances
-             BEGIN DELETE FROM {ELEMENT_KEYS_TABLE}
-                 WHERE agent_instance_key = OLD.agent_instance_key; END;"
-    ))?;
-    let rebuilt = (|| -> rusqlite::Result<()> {
-        let rows: Vec<(i64, String)> = {
-            let mut stmt = conn.prepare(
-                "SELECT agent_instance_key, element_instance_keys_json FROM main.agent_instances",
-            )?;
-            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<rusqlite::Result<_>>()?
-        };
-        for (agent, json) in rows {
-            insert_element_keys(conn, agent, &parse_element_keys(&json))?;
+    if intact {
+        let clean: bool = conn.query_row(
+            &format!("SELECT NOT EXISTS (SELECT 1 FROM main.{ELEMENT_KEYS_DIRTY_TABLE})"),
+            [],
+            |r| r.get(0),
+        )?;
+        if clean {
+            return Ok(());
         }
-        Ok(())
+    }
+    conn.execute_batch("SAVEPOINT qx_element_keys")?;
+    let applied = (|| -> rusqlite::Result<()> {
+        if !intact {
+            conn.execute_batch(&format!(
+                "CREATE TABLE IF NOT EXISTS main.{ELEMENT_KEYS_TABLE} (
+                     element_instance_key INTEGER NOT NULL,
+                     agent_instance_key   INTEGER NOT NULL,
+                     PRIMARY KEY (element_instance_key, agent_instance_key)
+                 ) WITHOUT ROWID;
+                 CREATE INDEX IF NOT EXISTS main.{ELEMENT_KEYS_TABLE}_agent
+                     ON {ELEMENT_KEYS_TABLE}(agent_instance_key);
+                 CREATE TABLE IF NOT EXISTS main.{ELEMENT_KEYS_DIRTY_TABLE} (
+                     agent_instance_key INTEGER PRIMARY KEY
+                 );
+                 DELETE FROM main.{ELEMENT_KEYS_TABLE};
+                 INSERT OR IGNORE INTO main.{ELEMENT_KEYS_DIRTY_TABLE}
+                     SELECT agent_instance_key FROM main.agent_instances;"
+            ))?;
+            for (name, body) in &triggers {
+                conn.execute_batch(&format!(
+                    "DROP TRIGGER IF EXISTS main.{name}; CREATE TRIGGER main.{name} {body};"
+                ))?;
+            }
+        }
+        rederive_marked_agents(conn)
     })();
-    match rebuilt {
+    match applied {
         Ok(()) => conn.execute_batch("RELEASE qx_element_keys"),
         Err(e) => {
             let _ = conn.execute_batch("ROLLBACK TO qx_element_keys; RELEASE qx_element_keys");
             Err(e)
         }
     }
+}
+
+/// Re-derives the associations of every marked agent from its stored array
+/// and clears the marks.
+fn rederive_marked_agents(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    let rows: Vec<(i64, String)> = {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT a.agent_instance_key, a.element_instance_keys_json \
+             FROM main.{ELEMENT_KEYS_DIRTY_TABLE} d CROSS JOIN main.agent_instances a \
+             ON a.agent_instance_key = d.agent_instance_key"
+        ))?;
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    for (agent, json) in rows {
+        replace_element_keys(conn, agent, &parse_element_keys(&json))?;
+    }
+    // A mark without a row has nothing to re-derive.
+    conn.execute_batch(&format!("DELETE FROM main.{ELEMENT_KEYS_DIRTY_TABLE}"))
 }
 
 /// The keys of a stored `element_instance_keys_json` array, through the row
@@ -476,8 +555,9 @@ fn insert_element_keys(
     Ok(())
 }
 
-/// Replaces agent `agent`'s associations with `keys` (the projector, next to
-/// its `agent_instances` upsert, in the same transaction).
+/// Replaces agent `agent`'s associations with `keys` and clears the mark the
+/// row write left (the projector, next to its `agent_instances` upsert, in
+/// the same transaction).
 pub fn replace_element_keys(
     conn: &rusqlite::Connection,
     agent: i64,
@@ -487,7 +567,12 @@ pub fn replace_element_keys(
         "DELETE FROM main.{ELEMENT_KEYS_TABLE} WHERE agent_instance_key = ?1"
     ))?
     .execute([agent])?;
-    insert_element_keys(conn, agent, keys)
+    insert_element_keys(conn, agent, keys)?;
+    conn.prepare_cached(&format!(
+        "DELETE FROM main.{ELEMENT_KEYS_DIRTY_TABLE} WHERE agent_instance_key = ?1"
+    ))?
+    .execute([agent])?;
+    Ok(())
 }
 
 /// The agent instances associated with ANY of `element_keys`, ascending and

@@ -101,6 +101,26 @@ fn a_faithful_copy_passes_the_full_digest() {
     check_copy(&s.source, &s.recorded).unwrap();
 }
 
+/// #4422: a source rolled back to a release that predates a derived lookup
+/// table records it as history; the check and the coverage ignore it.
+#[test]
+fn a_derived_table_recorded_by_an_older_source_is_ignored() {
+    let mut s = setup("hd-derived");
+    let t = "qx_agent_instance_element_keys".to_string();
+    s.recorded.schema.insert(
+        t.clone(),
+        BTreeSet::from(["agent_instance_key".to_string()]),
+    );
+    s.recorded.tables.push(CopyTableDigest {
+        table: t.clone(),
+        rows: 1,
+        digest: format!("{:032x}", 1),
+    });
+    check_copy(&s.copy, &s.recorded).unwrap();
+    let cov = history_coverage(&s.recorded, &current_schema("hd-derived-cur"));
+    assert!(!cov.not_compared.contains(&t), "{:?}", cov.not_compared);
+}
+
 #[test]
 fn a_shifted_end_date_fails_the_base_copy_check_across_versions() {
     let s = setup("hd-end-date");
