@@ -28485,31 +28485,6 @@ impl ServerImpl {
             .copied()
     }
 
-    /// Binds `p`'s completed adoption to the receiver member `part` just
-    /// installed for it (#3773; see [`Self::adopted_receiver_live`]).
-    pub(crate) fn bind_adopted_receiver(&self, p: u64, part: &Arc<crate::raft::RaftPartition>) {
-        self.receiver_adopted_member
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(p, Arc::downgrade(part));
-    }
-
-    /// Whether the receiver member bound to `p`'s completed adoption is
-    /// still the registered, running core of `p` (#3773). `false` once it
-    /// shut down, was replaced, or no member was ever bound.
-    pub(crate) fn adopted_receiver_live(&self, p: u64) -> bool {
-        let bound = self
-            .receiver_adopted_member
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&p)
-            .and_then(std::sync::Weak::upgrade);
-        match (bound, self.raft.get(p)) {
-            (Some(bound), Some(cur)) => Arc::ptr_eq(&bound, &cur) && !cur.is_shutdown(),
-            _ => false,
-        }
-    }
-
     /// The per-partition rebuild lock for `p`, creating it on first use. Held for the
     /// whole shutdown→rebuild→insert sequence so two concurrent rebuild paths can
     /// never leave two cores serving the same partition (issue #1455).
