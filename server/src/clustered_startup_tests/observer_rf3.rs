@@ -2242,7 +2242,7 @@ async fn a_second_observer_is_not_promoted_over_a_reachable_promoted_observer() 
     // partition's failure can roll it back without any peer holding it.
     {
         let staged = crate::StagedObserverLineages::new(a.staged_observer_lineages.clone());
-        staged.stage(0);
+        assert!(staged.stage_unless_handing_off(&a.handoff_gated, 0));
         {
             let mut map = b.promotion_epoch.lock().unwrap_or_else(|e| e.into_inner());
             map.remove(&0);
@@ -4179,7 +4179,7 @@ async fn a_staged_partition_declines_an_automatic_handoff() {
     let observer = &nodes[OBSERVER as usize];
     let ours = crate::fence::RECOVERY_EPOCH_STRIDE;
     let staged = crate::StagedObserverLineages::new(observer.staged_observer_lineages.clone());
-    staged.stage(0);
+    assert!(staged.stage_unless_handing_off(&observer.handoff_gated, 0));
     observer.reserve_recovery_epoch(0, ours).expect("reserved");
     let (part, _) = observer
         .promote_partition_local(0, ours, true)

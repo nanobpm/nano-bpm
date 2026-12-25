@@ -1158,8 +1158,14 @@ impl Batcher {
         operation_reference: Option<i64>,
         caller: Option<nanobpmn_engine_core::CallerClaims>,
     ) -> Result<ReplicatedItem, ProposeError> {
+        // Checked before stamping, so a held member refuses a cascading
+        // command without awaiting the engine actor (a stalled or dead actor
+        // must not delay or replace the retryable refusal).
+        if self.held() {
+            return Err(ProposeError::Leader);
+        }
         let (command, terminal_deadlines) = stamp_for_proposal(&self.engine, command).await;
-        // Checked after the last await before the enqueue, so a hold taken
+        // Re-checked after the last await before the enqueue, so a hold taken
         // while the command was being stamped still refuses it.
         if self.held() {
             return Err(ProposeError::Leader);

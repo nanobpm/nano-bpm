@@ -27141,8 +27141,17 @@ impl ServerImpl {
                 .raft
                 .get(p)
                 .and_then(|part| part.raft.metrics().borrow().last_applied.map(|l| l.index));
-            staged.stage(p);
-            let prev = self.reserve_recovery_epoch(p, epoch);
+            // #3772 review: staging and an incumbent hand-off exclude each
+            // other on the hand-off lease, so an admitted hand-off can never
+            // run against (or rewrite the voters and register of) a staged
+            // member: a partition with a hand-off in flight fails the
+            // promotion and rolls everything back.
+            let admitted = staged.stage_unless_handing_off(&self.handoff_gated, p);
+            let prev = if admitted {
+                self.reserve_recovery_epoch(p, epoch)
+            } else {
+                None
+            };
             if let Some(prev) = prev {
                 reserved.push((p, epoch, prev));
             }
@@ -27993,12 +28002,12 @@ impl ServerImpl {
             configured.max(self.handoff_catchup_ceiling())
         };
         let deadline = std::time::Instant::now() + pause;
-        let mut gated = self.handoff_gated.lock().unwrap_or_else(|e| e.into_inner());
-        if gated.contains_key(&partition) {
-            return false;
-        }
-        gated.insert(partition, deadline);
-        true
+        reserve_handoff_unless_staged(
+            &self.handoff_gated,
+            &self.staged_observer_lineages,
+            partition,
+            deadline,
+        )
     }
 
     /// Extend the completion write-pause for `partition` to at least `until`, so
@@ -40909,9 +40918,99 @@ impl StagedObserverLineages {
         }
     }
 
-    fn stage(&self, p: u64) {
+    /// Stages `p` unless an incumbent hand-off of `p` holds its lease
+    /// (#3772 review). Decided under the hand-off lease lock, the same lock
+    /// [`reserve_handoff_unless_staged`] decides under, so the two are
+    /// mutually exclusive (lock order: lease, then staged set).
+    fn stage_unless_handing_off(
+        &self,
+        handoff_gated: &std::sync::Mutex<std::collections::HashMap<u64, std::time::Instant>>,
+        p: u64,
+    ) -> bool {
+        let gated = handoff_gated.lock().unwrap_or_else(|e| e.into_inner());
+        if gated.contains_key(&p) {
+            return false;
+        }
         self.set.lock().unwrap_or_else(|e| e.into_inner()).insert(p);
         self.mine.lock().unwrap_or_else(|e| e.into_inner()).push(p);
+        drop(gated);
+        true
+    }
+}
+
+/// Reserves the incumbent hand-off lease of `p` (#3772 review): refused when
+/// a hand-off is already in flight or a manual observer promotion staged
+/// `p`. Decided under the lease lock, which
+/// [`StagedObserverLineages::stage_unless_handing_off`] also holds, so a
+/// hand-off admitted here can never overlap a staging of `p`.
+fn reserve_handoff_unless_staged(
+    handoff_gated: &std::sync::Mutex<std::collections::HashMap<u64, std::time::Instant>>,
+    staged: &std::sync::Mutex<std::collections::BTreeSet<u64>>,
+    p: u64,
+    deadline: std::time::Instant,
+) -> bool {
+    let mut gated = handoff_gated.lock().unwrap_or_else(|e| e.into_inner());
+    if gated.contains_key(&p)
+        || staged
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&p)
+    {
+        return false;
+    }
+    gated.insert(p, deadline);
+    true
+}
+
+#[cfg(test)]
+mod handoff_staging_exclusion_tests {
+    use std::collections::{BTreeSet, HashMap};
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
+
+    use super::{StagedObserverLineages, reserve_handoff_unless_staged};
+
+    /// #3772 review: a hand-off admitted before staging blocks the staging
+    /// of its partition until the lease is released.
+    #[test]
+    fn an_admitted_handoff_blocks_staging_its_partition() {
+        let gated = Mutex::new(HashMap::new());
+        let set = Arc::new(Mutex::new(BTreeSet::new()));
+        assert!(reserve_handoff_unless_staged(
+            &gated,
+            &set,
+            0,
+            Instant::now()
+        ));
+        let staged = StagedObserverLineages::new(set.clone());
+        assert!(!staged.stage_unless_handing_off(&gated, 0));
+        assert!(!set.lock().unwrap().contains(&0));
+        assert!(staged.stage_unless_handing_off(&gated, 1));
+        gated.lock().unwrap().remove(&0);
+        assert!(staged.stage_unless_handing_off(&gated, 0));
+    }
+
+    /// A staged partition refuses a hand-off lease; the guard's drop lifts
+    /// the refusal.
+    #[test]
+    fn a_staged_partition_refuses_a_handoff_lease() {
+        let gated = Mutex::new(HashMap::new());
+        let set = Arc::new(Mutex::new(BTreeSet::new()));
+        let staged = StagedObserverLineages::new(set.clone());
+        assert!(staged.stage_unless_handing_off(&gated, 0));
+        assert!(!reserve_handoff_unless_staged(
+            &gated,
+            &set,
+            0,
+            Instant::now()
+        ));
+        drop(staged);
+        assert!(reserve_handoff_unless_staged(
+            &gated,
+            &set,
+            0,
+            Instant::now()
+        ));
     }
 }
 

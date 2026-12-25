@@ -13597,6 +13597,43 @@ async fn held_proposals_are_refused_until_released() {
         .expect("released member accepts proposals");
 }
 
+/// #3772 review: a held member refuses a cascading proposal (one the
+/// batcher stamps through the engine actor) WITHOUT awaiting the actor, so a
+/// stalled actor cannot delay the refusal. Red before the fix: the
+/// `CancelInstance` waited on the stalled actor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_cascading_proposal_is_refused_without_awaiting_the_engine() {
+    let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+    let part = RaftPartition::bootstrap_single(0, 0, "http://self".into(), engine.clone())
+        .await
+        .expect("bootstrap single-voter raft");
+    part.hold_proposals();
+    let (unstall_tx, unstall_rx) = std::sync::mpsc::channel::<()>();
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+    let stalled = engine.clone();
+    let stall = tokio::spawn(async move {
+        stalled
+            .with(move |_| {
+                let _ = started_tx.send(());
+                let _ = unstall_rx.recv();
+            })
+            .await
+    });
+    started_rx.await.expect("the engine actor is stalled");
+    let res = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        part.propose_result(Command::cancel_instance(1), 1),
+    )
+    .await;
+    let _ = unstall_tx.send(());
+    stall.await.ok();
+    assert!(
+        matches!(res, Ok(Err(ProposeError::Leader))),
+        "held cascading proposal refused promptly (got {res:?})"
+    );
+    part.release_proposals();
+}
+
 /// #3772: the hold covers INTERNAL proposers too. A held leader's orphan
 /// drainer submits to the batcher directly, so it must be refused at the
 /// shared submission boundary; its report survives the hold and is
