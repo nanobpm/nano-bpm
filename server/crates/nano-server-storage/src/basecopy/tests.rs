@@ -1596,3 +1596,36 @@ fn a_copy_is_refused_unless_the_node_opens_its_stores() {
     fs::write(dest.join(ADOPTING_NAME), b"{}").unwrap();
     assert!(check_store_paths(&dest, Some(&journal), Some(&renamed), other).is_err());
 }
+
+#[test]
+fn sync_dirs_under_parent_of_a_bare_relative_root_is_dot() {
+    assert_eq!(parent_dir_of(Path::new("standby")), Path::new("."));
+    assert_eq!(parent_dir_of(Path::new("a/standby")), Path::new("a"));
+    let root = temp_dir("sync-parent");
+    fs::create_dir_all(root.join("external/p0")).unwrap();
+    let seen = std::cell::RefCell::new(Vec::new());
+    sync_dirs_under_with(&root, &|d| {
+        seen.borrow_mut().push(d.to_path_buf());
+        Ok(())
+    })
+    .unwrap();
+    let seen = seen.into_inner();
+    assert_eq!(seen.last().map(PathBuf::as_path), root.parent());
+    assert!(seen.contains(&root.join("external/p0")));
+}
+
+#[test]
+fn sync_dirs_under_propagates_an_intermediate_sync_failure() {
+    let root = temp_dir("sync-fail");
+    let bad = root.join("external/history-archive/p0");
+    fs::create_dir_all(&bad).unwrap();
+    let err = sync_dirs_under_with(&root, &|d| {
+        if d == bad {
+            Err(io::Error::other("EIO"))
+        } else {
+            Ok(())
+        }
+    })
+    .unwrap_err();
+    assert_eq!(err.to_string(), "EIO");
+}

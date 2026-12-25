@@ -928,8 +928,33 @@ fn write(
 
 /// Fsyncs every directory under `root` (children before parents), then
 /// `root` and its parent, so the entries the copy created survive a power
-/// loss. A missing `root` is nothing to sync.
+/// loss. A missing `root` is nothing to sync. Unlike the best-effort
+/// [`seglog::fsync_dir`], every open/fsync failure propagates (on Unix), and
+/// a bare relative `root` syncs `.` as its parent rather than an empty path.
 pub(crate) fn sync_dirs_under(root: &Path) -> io::Result<()> {
+    sync_dirs_under_with(root, &strict_sync_dir)
+}
+
+#[cfg(unix)]
+fn strict_sync_dir(dir: &Path) -> io::Result<()> {
+    File::open(dir)?.sync_all()
+}
+
+#[cfg(not(unix))]
+fn strict_sync_dir(_dir: &Path) -> io::Result<()> {
+    // Directory handles cannot be fsynced portably on Windows.
+    Ok(())
+}
+
+/// The directory holding `path`'s entry: `.` for a bare relative name.
+fn parent_dir_of(path: &Path) -> &Path {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    }
+}
+
+fn sync_dirs_under_with(root: &Path, sync: &dyn Fn(&Path) -> io::Result<()>) -> io::Result<()> {
     if !root.exists() {
         return Ok(());
     }
@@ -945,12 +970,9 @@ pub(crate) fn sync_dirs_under(root: &Path) -> io::Result<()> {
         i += 1;
     }
     for dir in dirs.iter().rev() {
-        seglog::fsync_dir(dir);
+        sync(dir)?;
     }
-    if let Some(parent) = root.parent() {
-        seglog::fsync_dir(parent);
-    }
-    Ok(())
+    sync(parent_dir_of(root))
 }
 
 /// Copies the pinned bytes of `file` into `dest/<name>`.
