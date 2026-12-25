@@ -3918,6 +3918,20 @@ mod tests {
         }
         // No write-driven checkpoints in the drain: only forgets append.
         store.ckpt_write_bytes = u64::MAX;
+        // #4419: start the drain from an empty WAL. A WAL reset that restarts
+        // rather than truncates leaves the file at its old size and rewrites
+        // it from the front, so a write phase can leave `start` anywhere up to
+        // the limit and a drain that appends plenty never grows past it. With
+        // no reader yet, TRUNCATE empties the file, so any append grows it.
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap();
+        }
+        let start = std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
+        assert_eq!(start, 0, "the WAL was not emptied before the drain");
         let store = Arc::new(store);
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let reader = {
@@ -3948,7 +3962,6 @@ mod tests {
                 }
             })
         };
-        let start = std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
         let mut peak = 0u64;
         let mut key = 0u64;
         while key < rows {
