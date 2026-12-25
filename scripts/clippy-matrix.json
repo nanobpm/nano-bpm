@@ -196,10 +196,17 @@
       "scope": "all-targets",
       "features": [],
       "why": "not(feature = \"test-hooks\") code in nano-falcon-protocol: the gateway binary's dev-dependencies force `test-hooks` on (Cargo feature unification) in every workspace run, so only an isolated package run compiles the production (test-hooks-off) path."
+    },
+    {
+      "id": "rust-worker",
+      "job": "rust-worker-test",
+      "dir": "load-testing/rust-worker",
+      "target": "host",
+      "scope": "all-targets",
+      "why": "load-testing/rust-worker is its own Cargo workspace; linted in the rust-worker job, which runs only when it changes (#4460)."
     }
   ],
   "excludedCrates": {
-    "load-testing/rust-worker": "load-test harness, not shipped; not in any production build.",
     "third_party/openraft-0.9.24": "vendored upstream source (patched dependency), not our code."
   },
   "exemptFeatures": {},

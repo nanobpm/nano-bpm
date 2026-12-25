@@ -2291,9 +2291,8 @@ jobs:
           mold: 'true'
       - name: Clippy rust-worker (--all-targets, deny warnings)
         if: env.RUST_WORKER_CHANGED == 'true'
-        working-directory: load-testing/rust-worker
         timeout-minutes: 20
-        run: cargo clippy --locked --all-targets -- -D warnings
+        run: node scripts/clippy-matrix.mjs run --job rust-worker-test
       - name: Test rust-worker
         if: env.RUST_WORKER_CHANGED == 'true'
         working-directory: load-testing/rust-worker
