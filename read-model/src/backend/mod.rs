@@ -44,6 +44,6 @@ pub(crate) mod native;
 pub(crate) mod wasm;
 
 #[cfg(feature = "native")]
-pub(crate) use native::open_connection;
+pub(crate) use native::{open_connection, wal_autocheckpoint_pages};
 #[cfg(all(feature = "wasm", not(feature = "native")))]
-pub(crate) use wasm::open_connection;
+pub(crate) use wasm::{open_connection, wal_autocheckpoint_pages};

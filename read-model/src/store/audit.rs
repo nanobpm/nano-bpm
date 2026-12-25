@@ -807,7 +807,7 @@ impl ReadStore {
             Ok(())
         })();
         if archived {
-            let _ = conn.execute_batch("DETACH DATABASE terminal_archive");
+            super::detach_archive(&conn);
         }
         if let Err(e) = res {
             tracing::warn!(error = %e, "failed to record a rejected command's audit entry");
