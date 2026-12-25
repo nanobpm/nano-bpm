@@ -853,11 +853,12 @@ mod tests;
 /// (variables, element instances, jobs, incidents) (#4392).
 /// [`process_instance_fallback_is_selective`] for an unrestricted caller:
 /// also every request the unfiltered key-ordered fast path serves, by that
-/// path's own eligibility check (#4392).
+/// path's own eligibility check (#4392), unless its offset is deep enough
+/// that walking the skipped rows is itself a scan.
 fn unrestricted_instance_fallback_is_selective(
     body: Option<&models::ProcessInstanceSearchQuery>,
 ) -> bool {
-    nanobpmn_search::process_instance::is_unfiltered_store_page(body)
+    nanobpmn_search::process_instance::is_bounded_unfiltered_store_page(body)
         || process_instance_fallback_is_selective(body)
 }
 

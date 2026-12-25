@@ -98,12 +98,20 @@ fn unfiltered_store_page<S: ReadSource + ?Sized>(
     ))
 }
 
+/// The most rows (`offset + limit`) an unfiltered key-ordered page may walk
+/// and still skip scan admission. The fast path's `LIMIT/OFFSET` steps over
+/// every skipped row while holding an indexed reader, so a deep offset is a
+/// table walk in all but name and must queue like one (#4392 review).
+pub const MAX_UNADMITTED_PAGE_ROWS: usize = 10_000;
+
 /// Whether an unrestricted search is served by the unfiltered key-ordered
-/// fast path (an indexed page plus the O(1) count), so it never walks the
-/// table. The single eligibility check shared by the fast path and scan
-/// admission (#4392), so the two cannot drift.
-pub fn is_unfiltered_store_page(body: Option<&models::ProcessInstanceSearchQuery>) -> bool {
-    unfiltered_store_window(body).is_some()
+/// fast path (an indexed page plus the O(1) count) **and** its walk is
+/// bounded by [`MAX_UNADMITTED_PAGE_ROWS`], so it may skip scan admission.
+/// Derived from the fast path's own eligibility check (#4392), so the two
+/// cannot drift.
+pub fn is_bounded_unfiltered_store_page(body: Option<&models::ProcessInstanceSearchQuery>) -> bool {
+    unfiltered_store_window(body)
+        .is_some_and(|(_, offset, limit)| offset.saturating_add(limit) <= MAX_UNADMITTED_PAGE_ROWS)
 }
 
 /// The fast path's `(descending, offset, limit)`, or `None` when the request

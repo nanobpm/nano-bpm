@@ -693,3 +693,22 @@ fn an_unfiltered_offset_page_skips_scan_admission() {
         })
     ))));
 }
+
+/// A deep offset walks every skipped row on an indexed reader, so it queues
+/// for scan admission like any other scan (#4392 review).
+#[test]
+fn a_deep_unfiltered_offset_page_queues_for_scan_admission() {
+    let max = nanobpmn_search::process_instance::MAX_UNADMITTED_PAGE_ROWS;
+    let q = |from: usize| -> models::ProcessInstanceSearchQuery {
+        serde_json::from_value(serde_json::json!({"page": {"from": from, "limit": 20}})).unwrap()
+    };
+    assert!(unrestricted_instance_fallback_is_selective(Some(&q(
+        max - 20
+    ))));
+    assert!(!unrestricted_instance_fallback_is_selective(Some(&q(
+        max - 19
+    ))));
+    assert!(!unrestricted_instance_fallback_is_selective(Some(&q(
+        1_000_000
+    ))));
+}
