@@ -101,6 +101,7 @@ fn an_identical_copy_digests_equal() {
     copy_store(&src, &dst);
     let (a, b) = digest_pair(&src, &dst);
     assert_eq!(a, b);
+    assert_eq!(a.compare(&b), HistoryComparison::FullMatch);
     assert_eq!(a.exported_position, 42);
     let pi = a
         .tables
@@ -254,6 +255,16 @@ fn digests_match_across_a_read_model_migration() {
         "mismatches: {:?}",
         a.mismatches(&b)
     );
+    // Agreement is not a full pass: the result names the backfilled column.
+    let is_latest = NotCompared::Column("process_definitions".into(), "is_latest".into());
+    assert_eq!(is_latest.to_string(), "process_definitions.is_latest");
+    let not_compared = BTreeSet::from([is_latest]);
+    assert_eq!(
+        a.compare(&b),
+        HistoryComparison::PartialMatch {
+            not_compared: not_compared.clone()
+        }
+    );
 
     // ...and the normalized check still catches a divergence.
     drop(cc);
@@ -262,7 +273,60 @@ fn digests_match_across_a_read_model_migration() {
         "UPDATE process_instances SET end_date_ms = end_date_ms + 1 WHERE key = 7",
     );
     let b = digest_file(&copy, &plan).unwrap();
-    assert_eq!(a.mismatches(&b), vec!["process_instances".to_string()]);
+    assert_eq!(
+        a.compare(&b),
+        HistoryComparison::Mismatch {
+            tables: vec!["process_instances".to_string()],
+            not_compared,
+        }
+    );
+}
+
+fn schema(version: i64, tables: &[(&str, &[&str])]) -> SchemaInfo {
+    SchemaInfo {
+        version,
+        tables: tables
+            .iter()
+            .map(|(t, cols)| (t.to_string(), cols.iter().map(|c| c.to_string()).collect()))
+            .collect(),
+    }
+}
+
+#[test]
+fn a_cross_version_plan_names_everything_it_leaves_out() {
+    // v41 changes the taken-flow tables, v45 rewrites `end_date_ms`.
+    let old = schema(
+        40,
+        &[
+            ("process_instances", &["key", "end_date_ms", "dropped"]),
+            ("sequence_flows_taken", &["key"]),
+            ("jobs", &["key"]),
+            ("old_only", &["key"]),
+        ],
+    );
+    let new = schema(
+        45,
+        &[
+            ("process_instances", &["key", "end_date_ms", "added"]),
+            ("sequence_flows_taken", &["key"]),
+            ("jobs", &["key"]),
+            // Folded into `jobs`, so its rows are compared.
+            ("jobs_cold", &["key"]),
+            ("new_only", &["key"]),
+        ],
+    );
+    let plan = DigestPlan::between(&old, &new).unwrap();
+    assert_eq!(plan, DigestPlan::between(&new, &old).unwrap());
+    let named: BTreeSet<String> = plan.not_compared.iter().map(|n| n.to_string()).collect();
+    let expected = [
+        "new_only",
+        "old_only",
+        "process_instances.added",
+        "process_instances.dropped",
+        "process_instances.end_date_ms",
+        "sequence_flows_taken",
+    ];
+    assert_eq!(named, expected.iter().map(|s| s.to_string()).collect());
 }
 
 #[test]

@@ -13,7 +13,11 @@
 //!   both schemas define, minus the columns a migration between the two
 //!   versions rewrites or backfills ([`MIGRATION_CHANGES`]). The newer side ran
 //!   that migration and the older side did not, so those values cannot be
-//!   compared; every other value is still compared exactly.
+//!   compared; every other value is still compared exactly. What the plan
+//!   leaves out is carried into the result ([`NotCompared`]), so agreement is
+//!   [`HistoryComparison::PartialMatch`], never a full match. Checking the base
+//!   copy with the full digest before it is migrated is
+//!   <https://github.com/nanobpm/nano-bpm/issues/4397>.
 //!
 //! Storage bookkeeping is never hashed: the `meta` table (schema version,
 //! fingerprint, backfill flags, cursors), SQLite's own tables and migration
@@ -164,6 +168,24 @@ fn meta_value(conn: &Connection, key: &str) -> rusqlite::Result<Option<i64>> {
         .optional()
 }
 
+/// Something one or both schemas define that a plan does not compare.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum NotCompared {
+    /// No row of the table is compared, not even the row count.
+    Table(String),
+    /// The `(table, column)` values are not compared.
+    Column(String, String),
+}
+
+impl std::fmt::Display for NotCompared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Table(t) => write!(f, "{t}"),
+            Self::Column(t, c) => write!(f, "{t}.{c}"),
+        }
+    }
+}
+
 /// The tables and columns a digest hashes. Both peers derive the same plan
 /// from the two [`SchemaInfo`]s, so their digests are comparable.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -173,6 +195,9 @@ pub struct DigestPlan {
     /// cross-version plan, for the lease columns whose storage type the
     /// shape migration changed from INTEGER to TEXT ([`TEXT_SHAPED_COLUMNS`]).
     pub as_text: BTreeSet<(String, String)>,
+    /// What either schema defines and this plan leaves out: tables and
+    /// columns a migration changes, and those only one side has.
+    pub not_compared: BTreeSet<NotCompared>,
 }
 
 /// Columns the schema-shape migration re-types to TEXT while preserving
@@ -191,6 +216,7 @@ impl DigestPlan {
         Self {
             tables: schema.tables.clone(),
             as_text: BTreeSet::new(),
+            not_compared: BTreeSet::new(),
         }
     }
 
@@ -215,37 +241,56 @@ impl DigestPlan {
         if changes.contains(&&ChangeScope::AllTables) {
             return None;
         }
+        let no_columns = BTreeSet::new();
         let mut tables = BTreeMap::new();
         let mut as_text = BTreeSet::new();
-        for (name, cols_a) in &a.tables {
-            let Some(cols_b) = b.tables.get(name) else {
-                continue;
-            };
-            if changes
+        let mut not_compared = BTreeSet::new();
+        let names: BTreeSet<&String> = a.tables.keys().chain(b.tables.keys()).collect();
+        for name in names {
+            let cols_a = a.tables.get(name).unwrap_or(&no_columns);
+            let cols_b = b.tables.get(name).unwrap_or(&no_columns);
+            let table_changed = changes
                 .iter()
-                .any(|s| matches!(s, ChangeScope::Table(t) if *t == name))
-            {
+                .any(|s| matches!(s, ChangeScope::Table(t) if *t == name));
+            let (cols, left_out): (BTreeSet<String>, BTreeSet<String>) =
+                cols_a.union(cols_b).cloned().partition(|c| {
+                    !table_changed
+                        && cols_a.contains(c)
+                        && cols_b.contains(c)
+                        && !changes.iter().any(|s| {
+                            matches!(s, ChangeScope::Column(t, cc) if *t == name && *cc == c.as_str())
+                        })
+                });
+            if cols.is_empty() {
+                not_compared.insert(NotCompared::Table(name.clone()));
                 continue;
             }
-            let cols: BTreeSet<String> = cols_a
-                .intersection(cols_b)
-                .filter(|c| {
-                    !changes.iter().any(|s| {
-                        matches!(s, ChangeScope::Column(t, cc) if *t == name && *cc == c.as_str())
-                    })
-                })
-                .cloned()
-                .collect();
+            not_compared.extend(
+                left_out
+                    .into_iter()
+                    .map(|c| NotCompared::Column(name.clone(), c)),
+            );
             for c in &cols {
                 if TEXT_SHAPED_COLUMNS.contains(&c.as_str()) {
                     as_text.insert((name.clone(), c.clone()));
                 }
             }
-            if !cols.is_empty() {
-                tables.insert(name.clone(), cols);
+            tables.insert(name.clone(), cols);
+        }
+        // A part's rows are compared under its whole, even when only one
+        // side has the part: only the whole's omissions apply to them.
+        for (whole, part) in MERGED_TABLES {
+            if tables.contains_key(*whole) {
+                not_compared.retain(|n| match n {
+                    NotCompared::Table(t) | NotCompared::Column(t, _) => t != part,
+                });
             }
         }
-        Some(Self { tables, as_text })
+        Some(Self {
+            tables,
+            as_text,
+            not_compared,
+        })
     }
 }
 
@@ -264,12 +309,52 @@ pub struct HistoryDigest {
     /// position the history reflects. Compare digests only at equal positions.
     pub exported_position: i64,
     pub tables: Vec<TableDigest>,
+    /// What the plan left out ([`DigestPlan::not_compared`]).
+    pub not_compared: BTreeSet<NotCompared>,
+}
+
+/// The outcome of comparing two history digests. Agreement on a narrowed
+/// plan is its own variant naming what was left out, so a caller cannot take
+/// it for a full pass.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[must_use]
+pub enum HistoryComparison {
+    /// Everything both histories hold was compared, and it is equal.
+    FullMatch,
+    /// Everything compared is equal, but `not_compared` was not checked.
+    PartialMatch { not_compared: BTreeSet<NotCompared> },
+    /// `tables` differ; `not_compared` was not checked.
+    Mismatch {
+        tables: Vec<String>,
+        not_compared: BTreeSet<NotCompared>,
+    },
 }
 
 impl HistoryDigest {
+    /// Compares two digests taken at the same position.
+    pub fn compare(&self, other: &HistoryDigest) -> HistoryComparison {
+        let tables = self.mismatches(other);
+        let not_compared: BTreeSet<NotCompared> = self
+            .not_compared
+            .union(&other.not_compared)
+            .cloned()
+            .collect();
+        if !tables.is_empty() {
+            HistoryComparison::Mismatch {
+                tables,
+                not_compared,
+            }
+        } else if not_compared.is_empty() {
+            HistoryComparison::FullMatch
+        } else {
+            HistoryComparison::PartialMatch { not_compared }
+        }
+    }
+
     /// The tables whose count or values differ from `other` (or exist on one
-    /// side only). Empty when the histories match.
-    pub fn mismatches(&self, other: &HistoryDigest) -> Vec<String> {
+    /// side only). Private: an empty list says nothing about what the plan
+    /// left out, so callers go through [`Self::compare`].
+    fn mismatches(&self, other: &HistoryDigest) -> Vec<String> {
         let ours: BTreeMap<&str, &TableDigest> =
             self.tables.iter().map(|t| (t.table.as_str(), t)).collect();
         let theirs: BTreeMap<&str, &TableDigest> =
@@ -404,6 +489,7 @@ fn digest_in_txn(conn: &Connection, plan: &DigestPlan) -> rusqlite::Result<Histo
     Ok(HistoryDigest {
         exported_position,
         tables,
+        not_compared: plan.not_compared.clone(),
     })
 }
 
