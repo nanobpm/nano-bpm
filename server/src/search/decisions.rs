@@ -20,6 +20,61 @@ use crate::*;
 /// budget only guards against a defect, never a legitimate page.
 const DECISION_ROW_BUDGET: usize = 100_000;
 
+/// The most rows the in-memory fallback of a decisions search sorts and
+/// pages (#4310): it reads only the rows its filter selects, through the
+/// query layer, and answers 400 when more match — the job search's bound
+/// ([`crate::search::jobs::FALLBACK_MAX_ROWS`]), one policy for both.
+pub(crate) const DECISION_FALLBACK_MAX_ROWS: usize = crate::search::jobs::FALLBACK_MAX_ROWS;
+
+/// The fallback's matched rows, or the reason it answers without a page.
+enum FallbackRows<T> {
+    Rows(Vec<T>),
+    /// More than [`DECISION_FALLBACK_MAX_ROWS`] rows match (400).
+    TooMany,
+    /// The filter's evaluation exhausted the read's row budget before it
+    /// finished, however few rows match (400: a narrower filter, not a
+    /// storage failure).
+    BudgetExceeded(usize),
+    /// The read failed (500).
+    Failed,
+}
+
+/// The rows a fallback read returned, as [`FallbackRows`].
+fn fallback_rows<T>(
+    read: Result<(Vec<T>, bool), readstore::query::ReadModelError>,
+) -> FallbackRows<T> {
+    match read {
+        Ok((_, true)) => FallbackRows::TooMany,
+        Ok((rows, false)) => FallbackRows::Rows(rows),
+        Err(readstore::query::ReadModelError::RowBudgetExceeded { budget }) => {
+            FallbackRows::BudgetExceeded(budget)
+        }
+        Err(_) => FallbackRows::Failed,
+    }
+}
+
+/// A restricted caller who may read no decision: the fallback answers an
+/// empty page without reading (#4310).
+fn scope_is_empty(scope: &nanobpmn_engine_core::identity::read_scope::ReadScope) -> bool {
+    matches!(scope, nanobpmn_engine_core::identity::read_scope::ReadScope::Only(ids) if ids.is_empty())
+}
+
+/// The 400 detail when a fallback matches more rows than it may sort.
+fn too_many_rows_detail(what: &str) -> String {
+    format!(
+        "more than {DECISION_FALLBACK_MAX_ROWS} {what} match; sorting or offset-paging them \
+         needs a narrower filter (the default order with cursor paging pages any number)"
+    )
+}
+
+/// The 400 detail when a fallback's filter exhausts the read's row budget.
+fn budget_exceeded_detail(what: &str, budget: usize) -> String {
+    format!(
+        "this {what} search reads more than {budget} rows to evaluate its filter; narrow the \
+         filter"
+    )
+}
+
 /// One `Eq` predicate on an integer field.
 fn eq_int(field: &str, v: i64) -> Predicate {
     Predicate::new(field, Op::Eq, vec![Value::Int(v)])
@@ -249,6 +304,25 @@ pub(crate) fn decision_requirements_predicates(
 pub(crate) fn decision_instance_predicates(
     f: Option<&models::DecisionInstanceFilter>,
 ) -> Result<Option<Vec<Predicate>>, ()> {
+    instance_predicates(f, false)
+}
+
+/// The predicates of [`decision_instance_predicates`] for the forms SQL
+/// expresses, the advanced forms dropped (#4310): a superset of the
+/// filter's rows, which the fallback's residual matcher then narrows, so a
+/// filter mixing an exact key with an advanced date still reads one row.
+pub(crate) fn decision_instance_pushdown(
+    f: Option<&models::DecisionInstanceFilter>,
+) -> Option<Vec<Predicate>> {
+    instance_predicates(f, true).unwrap_or(None)
+}
+
+/// [`decision_instance_predicates`]; with `partial`, an advanced form is
+/// skipped (left to the residual matcher) instead of `Err(())`.
+fn instance_predicates(
+    f: Option<&models::DecisionInstanceFilter>,
+    partial: bool,
+) -> Result<Option<Vec<Predicate>>, ()> {
     let mut p = Vec::new();
     let Some(f) = f else {
         return Ok(Some(p));
@@ -270,11 +344,13 @@ pub(crate) fn decision_instance_predicates(
     match &f.decision_evaluation_instance_key {
         None => {}
         Some(EvalInstance::String(v)) => p.push(eq_text("decisionEvaluationInstanceKey", v)),
+        Some(_) if partial => {}
         Some(_) => return Err(()),
     }
     match &f.state {
         None => {}
         Some(State::DecisionInstanceStateEnum(e)) => p.push(eq_text("state", &e.to_string())),
+        Some(_) if partial => {}
         Some(_) => return Err(()),
     }
     if let Some(v) = &f.evaluation_failure {
@@ -285,6 +361,7 @@ pub(crate) fn decision_instance_predicates(
         Some(models::DateTimeFilterProperty::DateTimeUtc(dt)) => {
             p.push(eq_int("evaluationDate", dt.timestamp_millis()));
         }
+        Some(_) if partial => {}
         Some(_) => return Err(()),
     }
     if let Some(v) = &f.decision_definition_id {
@@ -315,26 +392,31 @@ pub(crate) fn decision_instance_predicates(
     match &f.business_id {
         None => {}
         Some(models::StringFilterProperty::String(v)) => p.push(eq_text("businessId", v)),
+        Some(_) if partial => {}
         Some(_) => return Err(()),
     }
     match &f.decision_definition_key {
         None => {}
         Some(DefKey::DecisionDefinitionKey(k)) => key!("decisionDefinitionKey", &k.0),
+        Some(_) if partial => {}
         Some(_) => return Err(()),
     }
     match &f.element_instance_key {
         None => {}
         Some(ElementKey::ElementInstanceKey(k)) => key!("elementInstanceKey", &k.0),
+        Some(_) if partial => {}
         Some(_) => return Err(()),
     }
     match &f.root_decision_definition_key {
         None => {}
         Some(DefKey::DecisionDefinitionKey(k)) => key!("rootDecisionDefinitionKey", &k.0),
+        Some(_) if partial => {}
         Some(_) => return Err(()),
     }
     match &f.decision_requirements_key {
         None => {}
         Some(DrgKey::DecisionRequirementsKey(k)) => key!("decisionRequirementsKey", &k.0),
+        Some(_) if partial => {}
         Some(_) => return Err(()),
     }
     Ok(Some(p))
@@ -539,13 +621,42 @@ impl ServerImpl {
             InstanceLayerRead::Failed => return Err(()),
             InstanceLayerRead::Fallback => {}
         }
-        let rows = self.store.decision_instances();
+        // Fallback (#4310): only the rows the pushed filter selects, bounded.
+        // An advanced form is left out of the SQL; the full matcher and the
+        // caller's scope run as the read's residual, so only rows the page
+        // could hold count toward the cap.
+        let keep = |row: &readstore::DecisionInstanceRow| {
+            visible.admits(&row.decision_id)
+                && filter.is_none_or(|f| decision_instance_matches(f, row))
+        };
+        let rows = match decision_instance_pushdown(filter) {
+            _ if scope_is_empty(&visible) => FallbackRows::Rows(Vec::new()),
+            None => FallbackRows::Rows(Vec::new()),
+            Some(p) => fallback_rows(self.store.decision_instances_matching(
+                &p,
+                DECISION_FALLBACK_MAX_ROWS,
+                &keep,
+            )),
+        };
+        let rows = match rows {
+            FallbackRows::Rows(rows) => rows,
+            FallbackRows::TooMany => {
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(crate::rejection(
+                    crate::ProblemKind::InvalidArgument,
+                    too_many_rows_detail("decision instances"),
+                )));
+            }
+            FallbackRows::BudgetExceeded(budget) => {
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(crate::rejection(
+                    crate::ProblemKind::InvalidArgument,
+                    budget_exceeded_detail("decision instance", budget),
+                )));
+            }
+            FallbackRows::Failed => return Err(()),
+        };
 
-        let mut matched: Vec<&readstore::DecisionInstanceRow> = rows
-            .iter()
-            .filter(|row| visible.admits(&row.decision_id))
-            .filter(|row| filter.is_none_or(|f| decision_instance_matches(f, row)))
-            .collect();
+        // The read kept only visible, matching rows.
+        let mut matched: Vec<&readstore::DecisionInstanceRow> = rows.iter().collect();
 
         // A unique cursor key for stable sort tiebreak + cursors. The decision
         // count within one evaluation is unbounded, so a synthetic
@@ -665,7 +776,35 @@ impl ServerImpl {
             LayerRead::Fallback => {}
         }
         // In-memory path: a requested sort, a backward cursor or an offset.
-        let rows = self.store.decision_definitions();
+        // Fallback (#4310): only the rows the filter selects, bounded.
+        // The caller's scope is the read's residual, so only rows it may
+        // see count toward the cap.
+        let keep = |row: &readstore::DecisionDefinitionRow| visible.admits(&row.decision_id);
+        let rows = match decision_definition_predicates(filter) {
+            _ if scope_is_empty(&visible) => FallbackRows::Rows(Vec::new()),
+            None => FallbackRows::Rows(Vec::new()),
+            Some(p) => fallback_rows(self.store.decision_definitions_matching(
+                &p,
+                DECISION_FALLBACK_MAX_ROWS,
+                &keep,
+            )),
+        };
+        let rows = match rows {
+            FallbackRows::Rows(rows) => rows,
+            FallbackRows::TooMany => {
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(crate::rejection(
+                    crate::ProblemKind::InvalidArgument,
+                    too_many_rows_detail("decision definitions"),
+                )));
+            }
+            FallbackRows::BudgetExceeded(budget) => {
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(crate::rejection(
+                    crate::ProblemKind::InvalidArgument,
+                    budget_exceeded_detail("decision definition", budget),
+                )));
+            }
+            FallbackRows::Failed => return Err(()),
+        };
 
         let mut matched: Vec<&readstore::DecisionDefinitionRow> = rows
             .iter()
@@ -794,7 +933,31 @@ impl ServerImpl {
             LayerRead::Fallback => {}
         }
         // In-memory path: a requested sort, a backward cursor or an offset.
-        let rows = self.store.decision_requirements();
+        // Fallback (#4310): only the rows the filter selects, bounded.
+        let rows = match decision_requirements_predicates(filter) {
+            None => FallbackRows::Rows(Vec::new()),
+            Some(p) => fallback_rows(self.store.decision_requirements_matching(
+                &p,
+                DECISION_FALLBACK_MAX_ROWS,
+                &|_: &readstore::DecisionRequirementsRow| true,
+            )),
+        };
+        let rows = match rows {
+            FallbackRows::Rows(rows) => rows,
+            FallbackRows::TooMany => {
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(crate::rejection(
+                    crate::ProblemKind::InvalidArgument,
+                    too_many_rows_detail("decision requirements"),
+                )));
+            }
+            FallbackRows::BudgetExceeded(budget) => {
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(crate::rejection(
+                    crate::ProblemKind::InvalidArgument,
+                    budget_exceeded_detail("decision requirement", budget),
+                )));
+            }
+            FallbackRows::Failed => return Err(()),
+        };
 
         let mut matched: Vec<&readstore::DecisionRequirementsRow> = rows
             .iter()

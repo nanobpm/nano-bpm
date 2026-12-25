@@ -130,6 +130,10 @@ never promotes itself.
   lineage no longer staged). A staged lineage and a stale voting membership stay fenced. The
   observer reconciliation loop keys on the same predicate and never demotes such a leader:
   handing voting back to returning voters is an operator action.
+- **Reads after promotion (limitation).** A promoted observer projects its promoted partitions into
+  an in-memory read-model shard, so GET and search serve them. That shard is not durable yet:
+  instances that finish after promotion can disappear from GET and search after a restart, until
+  durable promoted shards land (https://github.com/nanobpm/nano-bpm/issues/4381).
 - **No automatic path undoes a promotion.** Every automatic path that can move, reclaim or hand
   off leadership checks one guard, `partition_led_by_live_promoted_observer` ("this partition is
   led by a live, manually promoted observer"): the observer reconciliation loop, the

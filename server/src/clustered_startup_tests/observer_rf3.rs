@@ -2875,6 +2875,141 @@ async fn returned_voters_restart_as_receivers_and_never_reform_the_old_quorum() 
     }
 }
 
+/// #3705: a returning voter whose engine state runs PAST the observer's
+/// recovery point converges to the promoted observer's state. The voter
+/// commits an instance the isolated observer never sees, every voter is lost,
+/// the observer is promoted and acknowledges a new command on its lineage.
+/// When the voter comes back it must install the promoted lineage's seed
+/// snapshot before it applies any new command (#3689): it ends with the
+/// observer's state, and its stale instance is gone. Red when the
+/// seed-snapshot gate is bypassed: the voter replays the promoted lineage
+/// from its fresh start over its stale state and keeps the stale instance.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_returning_voter_past_the_recovery_point_converges_to_the_promoted_observer() {
+    let p = 0u64;
+    let nodes = start_observer_cluster().await;
+    let observer = &nodes[OBSERVER as usize];
+    assert!(
+        eventually(|| leader_view(&nodes[0], p).is_some()).await,
+        "p{p} elects a leader"
+    );
+    let v = leader_view(&nodes[0], p).expect("p0 leader") as usize;
+    let voter = &nodes[v];
+    deploy_obs(voter).await;
+    assert!(
+        await_observer_learner(voter, p).await,
+        "observer learns p{p}"
+    );
+    create_obs_on(voter, p).await;
+    observer_catches_up(&nodes, voter, p).await;
+    let recovery_point = replica_state_fingerprint(observer, p).await;
+
+    // The voter's state moves past the observer's recovery point, by more
+    // instances than the promoted lineage creates below: keys are allocated
+    // per partition, so the lineage reuses the first stale key, never the
+    // last.
+    isolate_observer(&nodes).await;
+    create_obs_on(voter, p).await;
+    create_obs_on(voter, p).await;
+    let past = replica_state_fingerprint(voter, p).await;
+    let stale: Vec<u64> = past
+        .0
+        .iter()
+        .copied()
+        .filter(|k| !recovery_point.0.contains(k))
+        .collect();
+    assert!(
+        !stale.is_empty(),
+        "the voter holds an instance the observer never saw"
+    );
+
+    kill_every_voter(&nodes).await;
+    let report = observer
+        .promote_observer(1)
+        .await
+        .expect("promotion allowed once every voter is lost");
+    let epoch = report
+        .iter()
+        .find(|r| r.partition == p)
+        .expect("p0 promoted")
+        .epoch;
+    // A new command acknowledged on the promoted lineage.
+    create_obs_on(observer, p).await;
+
+    // The voter returns.
+    observer.peers.heal_node(v as u32).await;
+    voter.peers.heal_node(OBSERVER).await;
+    let me = u64::from(OBSERVER);
+    assert!(
+        eventually(|| voter.receiver_adopted_for(p) == Some((epoch, me))).await,
+        "the returning voter steps down to the promoted lineage"
+    );
+    let topology = observer.engine.topology().clone();
+    let mut admitted = false;
+    for _ in 0..200 {
+        observer
+            .reconcile_failover_learners(p, epoch, &topology)
+            .await;
+        let part = observer.raft_registry().get(p).expect("promoted group");
+        if part
+            .raft
+            .metrics()
+            .borrow()
+            .membership_config
+            .membership()
+            .learner_ids()
+            .any(|l| l == v as u64)
+        {
+            admitted = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(
+        admitted,
+        "the observer admits the returning voter as a learner"
+    );
+    let part = observer.raft_registry().get(p).expect("promoted group");
+    assert!(
+        part.raft.metrics().borrow().purged.is_some(),
+        "the promoted lineage published its seed snapshot before admitting a learner"
+    );
+    let idx = part.raft.metrics().borrow().last_log_index;
+    voter
+        .raft_registry()
+        .get(p)
+        .expect("the voter hosts p0's receiver")
+        .raft
+        .wait(Some(std::time::Duration::from_secs(30)))
+        .applied_index_at_least(idx, "the voter applies the promoted lineage")
+        .await
+        .unwrap_or_else(|e| panic!("voter p{p} up to {idx:?}: {e}"));
+    assert_replica_state_matches(observer, voter, p).await;
+    let promoted = replica_state_fingerprint(observer, p).await;
+    let stale: Vec<u64> = stale
+        .into_iter()
+        .filter(|k| !promoted.0.contains(k))
+        .collect();
+    assert!(
+        !stale.is_empty(),
+        "a stale instance key the promoted lineage never allocated"
+    );
+    let converged = replica_state_fingerprint(voter, p).await;
+    for k in &stale {
+        assert!(
+            !converged.0.contains(k),
+            "the voter's stale instance {k} survived: new commands were applied over its stale state"
+        );
+    }
+    for node in &nodes {
+        for q in 0..3u64 {
+            if let Some(part) = node.raft_registry().get(q) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+}
+
 /// A partition node `node` follows but does not statically own.
 fn followed_partition(node: &ServerImpl) -> u64 {
     let topology = node.engine.topology();
@@ -3993,4 +4128,133 @@ async fn a_handoff_receiver_registration_ends_with_the_attempt() {
         "a completion ends the registration"
     );
     shutdown_cluster(&nodes, handles).await;
+}
+
+/// Every process instance this node's local read model holds, read through
+/// the public REST search handler.
+async fn searched_instance_keys(node: &ServerImpl) -> Vec<String> {
+    use apis::process_instance::SearchProcessInstancesResponse as Resp;
+    let body = Some(models::ProcessInstanceSearchQuery {
+        page: None,
+        sort: None,
+        filter: None,
+    });
+    let Resp::Status200_TheProcessInstanceSearchResult(result) = node
+        .search_process_instances_impl(&body)
+        .await
+        .expect("search returns")
+    else {
+        panic!("expected a 200 search result");
+    };
+    result
+        .items
+        .into_iter()
+        .map(|i| i.process_instance_key.0)
+        .collect()
+}
+
+/// Polls the REST search on `node` until it lists `want` instances.
+async fn await_searched_instances(node: &ServerImpl, want: usize) -> Vec<String> {
+    let mut keys = Vec::new();
+    for _ in 0..500 {
+        keys = searched_instance_keys(node).await;
+        if keys.len() >= want {
+            return keys;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("the promoted observer projects {want} instances, got {keys:?}");
+}
+
+/// #3732 / ADR 0072: after a manual promotion the observer projects every
+/// partition it leads. The instances it recovered and the ones created on
+/// the promoted lineage are listed by the public REST search and returned
+/// by the by-key REST read, which is served locally instead of being
+/// forwarded to the lost static owners. Red before the fix: the observer
+/// held no shard, so the search was empty and by-key reads routed to a dead
+/// voter.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn promoted_observer_projects_and_serves_reads_of_every_partition() {
+    let nodes = start_observer_cluster().await;
+    let observer = &nodes[OBSERVER as usize];
+    assert!(
+        eventually(|| (0..3).all(|p| leader_view(&nodes[0], p).is_some())).await,
+        "every partition elects a leader"
+    );
+    deploy_obs(&nodes[leader_view(&nodes[0], 0).expect("p0 leader") as usize]).await;
+    for p in 0..3u64 {
+        let leader = &nodes[leader_view(&nodes[0], p).expect("leader") as usize];
+        assert!(
+            await_observer_learner(leader, p).await,
+            "the observer is a learner of p{p}"
+        );
+        let part = leader.raft_registry().get(p).expect("leader hosts p");
+        create_obs_instance(&part, p).await;
+        let idx = part.raft.metrics().borrow().last_log_index;
+        observer
+            .raft_registry()
+            .get(p)
+            .expect("observer hosts p")
+            .raft
+            .wait(Some(std::time::Duration::from_secs(30)))
+            .applied_index_at_least(idx, "the observer applies the leader's log")
+            .await
+            .unwrap_or_else(|e| panic!("observer p{p} up to {idx:?}: {e}"));
+    }
+    assert!(
+        searched_instance_keys(observer).await.is_empty(),
+        "an unpromoted observer projects nothing"
+    );
+
+    // Lose every voter, then promote the observer.
+    for i in 0..3u32 {
+        observer.peers.fail_node(i).await;
+        nodes[i as usize].peers.fail_node(OBSERVER).await;
+        for p in 0..3u64 {
+            if let Some(part) = nodes[i as usize].raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+    let report = observer
+        .promote_observer(1)
+        .await
+        .expect("promotion allowed once every voter is lost");
+    assert!(report.iter().all(|r| r.promoted), "{report:?}");
+
+    // The recovered instances are projected (backfilled from engine state).
+    let recovered = await_searched_instances(observer, 3).await;
+    assert_eq!(recovered.len(), 3, "{recovered:?}");
+    for p in 0..3u64 {
+        assert!(observer.projects_promoted_partition(p), "p{p} is projected");
+        assert!(observer.store.owns_partition(p), "p{p} has a local shard");
+    }
+
+    // New writes on the promoted lineage are projected too.
+    for _ in 0..3 {
+        observer
+            .create_via_raft(Some("obs".into()), None, std::collections::BTreeMap::new())
+            .await
+            .expect("a create is served by the promoted observer");
+    }
+    let all = await_searched_instances(observer, 6).await;
+    assert_eq!(all.len(), 6, "{all:?}");
+
+    // Every by-key read is served from the local projection.
+    use apis::process_instance::GetProcessInstanceResponse as Get;
+    for key in &all {
+        let k: u64 = key.parse().expect("numeric key");
+        assert_eq!(observer.read_route(k), None, "{key} is read locally");
+        let got = observer
+            .get_process_instance_impl(&models::GetProcessInstancePathParams {
+                process_instance_key: key.clone(),
+            })
+            .await
+            .expect("get returns");
+        assert!(
+            matches!(got, Get::Status200_TheProcessInstanceIsSuccessfullyReturned(ref r)
+                if &r.process_instance_key.0 == key),
+            "{key}: {got:?}"
+        );
+    }
 }

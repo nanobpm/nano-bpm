@@ -25,6 +25,8 @@ macro_rules! page_or_400 {
     };
 }
 
+mod archive_target;
+mod base_copy_trigger;
 mod capability_latches;
 mod config_file;
 #[cfg(feature = "console")]
@@ -79,6 +81,10 @@ mod mcp;
 mod optional_body_guard;
 mod promoted_lineage;
 mod promoted_lineage_server;
+mod promoted_projection;
+use promoted_projection::{
+    PromotedGauge, PromotedProjections, apply_inflight, retire_terminal_keys,
+};
 #[cfg(feature = "console")]
 mod provisioning;
 mod publication_gate;
@@ -198,6 +204,7 @@ use nanobpmn_search::user_task::user_task_result;
 use nanobpmn_search::variable::{truncate_value, variable_result};
 use nanobpmn_search::{convert::epoch, incident::incident_result, query};
 
+use crate::archive_target::{ArchiveTarget, archive_target_from_env, resolve_archive_target};
 use crate::backpressure::{
     AdaptiveController, BacklogGovernor, Backpressure, BackpressureSetting, GlobalGuard,
     ProcGovConfig, ProcessGovernors, SharedSlaMode, SlaMode, Tier1Config,
@@ -2093,6 +2100,17 @@ fn bump(slot: &mut (u64, Option<u64>), at_ms: u64) {
     slot.1 = Some(slot.1.map_or(at_ms, |prev| prev.max(at_ms)));
 }
 
+/// Folds an aggregated group (`count` jobs, the latest at `last_ms`) into a
+/// `(count, last)` metric slot: [`bump`] applied `count` times. An empty group
+/// leaves the slot untouched.
+fn merge_agg(slot: &mut (u64, Option<u64>), count: u64, last_ms: u64) {
+    if count == 0 {
+        return;
+    }
+    slot.0 = slot.0.saturating_add(count);
+    slot.1 = Some(slot.1.map_or(last_ms, |prev| prev.max(last_ms)));
+}
+
 /// Whether `events` actually settled a job (a terminal `JobCompleted` /
 /// `JobFailed` / `JobErrorThrown`). An idempotent settlement replay (#1181)
 /// succeeds with no events, and must not be counted again in job statistics or
@@ -2737,6 +2755,9 @@ pub struct ServerImpl {
     /// completed promotion's report, so a repeated request returns it instead
     /// of rebuilding live lineages at a reused epoch.
     observer_promotion: Arc<tokio::sync::Mutex<Option<CompletedObserverPromotion>>>,
+    /// The read-model projections of partitions this node leads through a
+    /// manual promotion (#3732).
+    promoted: Arc<PromotedProjections>,
     /// Partitions a manual observer promotion (#3590) has promoted LOCALLY but
     /// not yet published (phase 1 of the all-or-nothing promotion). Hidden
     /// from solicit answers and learner reconciliation, so no peer learns of
@@ -3525,6 +3546,9 @@ impl ServerImpl {
                 .unwrap_or_else(|| " (in-memory)".to_string());
             match varspill::VarSpillStore::open(path.as_deref()) {
                 Ok(store) => {
+                    if let Some(p) = path.as_deref() {
+                        base_copy_trigger::pin_store("var-spill.sqlite", p);
+                    }
                     let config = SpillConfig {
                         store: Arc::new(store),
                         var: var_cfg.map(|(_, cfg)| cfg),
@@ -3689,6 +3713,7 @@ impl ServerImpl {
             replication_mode,
             promotion_epoch: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             observer_promotion: Arc::new(tokio::sync::Mutex::new(None)),
+            promoted: Arc::new(PromotedProjections::default()),
             staged_observer_lineages: Arc::new(std::sync::Mutex::new(
                 std::collections::BTreeSet::new(),
             )),
@@ -5664,6 +5689,11 @@ fn build_server(
     // pruner below must keep (with `RETENTION=drop` it is `None` even when an
     // archive is configured), so it must not be shadowed here.
     let cold_target = archive_target_from_env();
+    // The base copy captures the archive this node pinned now, never a path
+    // re-resolved later (a retargeted symlink would name another archive).
+    if let Some(binding) = base_copy_trigger::archive_binding(cold_target.as_ref()) {
+        base_copy_trigger::pin_archive(binding);
+    }
     server.history_cold = cold_source(cold_target.as_ref(), cold_reads_from_env(), |endpoint| {
         ReadExporterCfg::transport_secret(
             endpoint,
@@ -5782,6 +5812,7 @@ fn build_server(
             server.engine.clone(),
             server.instances_changed.clone(),
             server.inflight.clone(),
+            None,
             server.activity.clone(),
             if server.engine.topology().has_remote_replicas() {
                 Some(server.pending_retirements.clone())
@@ -5791,6 +5822,7 @@ fn build_server(
             signals,
             boot_pause_revision,
             suffix_reader,
+            None,
             #[cfg(feature = "console")]
             server.trace_store.clone(),
         );
@@ -5931,66 +5963,6 @@ fn build_server_in_memory(journals: Vec<Journal>, topology: cluster::Topology) -
     let owned: Vec<u64> = journals.iter().map(|j| j.partition_id()).collect();
     let store = Arc::new(ReadModel::in_memory_partitions(&owned));
     build_server(journals, store, topology)
-}
-
-/// Retires exported terminal instance keys: buffers them for the RF>1
-/// follower retirement digest and evicts their hot engine state on the
-/// partition that minted each key. Shared by the steady-state exporter and the
-/// boot-tail redelivery (#2634), so a terminal in the recovered tail is reaped
-/// exactly like one in a live batch.
-fn retire_terminal_keys(
-    completed: Vec<u64>,
-    retirements: Option<&RetirementBuffer>,
-    engine: &Partitions,
-) {
-    if completed.is_empty() {
-        return;
-    }
-    // Under RF>1, buffer the same terminal keys for broadcast to
-    // this partition's followers (the retirement digest). Leader-local
-    // completion + this exporter eviction never enter the raft log, so
-    // a follower replica would otherwise pile them up as never-reaped
-    // `Active` shells. Grouped by minting partition (a batch may span
-    // the shard's owned partitions); the ~500 ms tick drains + sends.
-    if let Some(buf) = retirements {
-        let mut buf = buf.lock().unwrap_or_else(|e| e.into_inner());
-        for &key in &completed {
-            buf.entry(nanobpmn_engine_core::partition_of(key))
-                .or_default()
-                .push(key);
-        }
-    }
-    // Reclaim hot state for the whole batch; no per-batch
-    // shrink_to_fit (reallocating every map needlessly throttles
-    // command throughput — capacity is reused by new instances).
-    // Each instance lives on the partition that minted its key, so
-    // route the eviction there. Fire-and-forget: the exporter has
-    // no reply to wait for.
-    if let Some(only) = engine.all().first().filter(|_| engine.is_single()) {
-        only.spawn_job(move |journal| {
-            journal.evict_instances(&completed);
-        });
-    } else {
-        let mut by_partition: std::collections::HashMap<usize, Vec<u64>> =
-            std::collections::HashMap::new();
-        for key in completed {
-            by_partition
-                .entry(nanobpmn_engine_core::partition_of(key) as usize)
-                .or_default()
-                .push(key);
-        }
-        for (idx, keys) in by_partition {
-            // Route by GLOBAL partition id: `all()` is the compacted
-            // slice of owned handles, so it cannot be indexed by id.
-            // A completed instance is always owned locally (it came
-            // from this node's read-store export), so this resolves.
-            if let Some(handle) = engine.local_for_partition(idx as u64) {
-                handle.spawn_job(move |journal| {
-                    journal.evict_instances(&keys);
-                });
-            }
-        }
-    }
 }
 
 /// How boot seeds the in-flight gauge for an exporter mode (#2634).
@@ -6278,11 +6250,13 @@ fn spawn_exporter(
     engine: Partitions,
     instances_changed: Arc<tokio::sync::Notify>,
     inflight: Arc<AtomicUsize>,
+    inflight_fence: Option<Arc<PromotedGauge>>,
     activity: Arc<AtomicU64>,
     retirements: Option<RetirementBuffer>,
     signals: Arc<nano_server_storage::readstore::ExportSignals>,
     boot_pause_revision: u64,
     suffix_reader: Option<exporting_gate::ChunkReader>,
+    promoted_engine: Option<(u64, DeepthiHandle)>,
     #[cfg(feature = "console")] trace_store: Arc<nano_trace_store::TraceStore>,
 ) {
     // Read-model history retention (per shard): how many terminal
@@ -6317,13 +6291,18 @@ fn spawn_exporter(
                 let boot = redeliver_boot_tail(partition, None, tail, store.as_ref());
                 let delta = boot_inflight_delta(apply_boot_delta, boot.inflight_delta);
                 if delta != 0 {
-                    inflight_saturating_add_signed(&inflight, delta);
+                    apply_inflight(&inflight, inflight_fence.as_deref(), delta);
                 }
                 store.outcome_published();
                 if !boot.terminal_keys.is_empty() {
                     instances_changed.notify_waiters();
                     *since_prune += boot.terminal_keys.len();
-                    retire_terminal_keys(boot.terminal_keys, retirements.as_ref(), &engine);
+                    retire_terminal_keys(
+                        boot.terminal_keys,
+                        retirements.as_ref(),
+                        &engine,
+                        promoted_engine.as_ref(),
+                    );
                 }
             };
             // #3430 review: a pending adoption's phase applies at its fence
@@ -6414,7 +6393,7 @@ fn spawn_exporter(
                     // export delta and the orphan sweep use, before any later
                     // event's delta.
                     if reseed_delta != 0 {
-                        inflight_saturating_add_signed(&inflight, reseed_delta);
+                        apply_inflight(&inflight, inflight_fence.as_deref(), reseed_delta);
                     }
                     // The reconcile committed: its durable restart marker is
                     // no longer needed once the sink acknowledged its fence
@@ -6564,7 +6543,7 @@ fn spawn_exporter(
                 // — both writers compose without losing an update, and it still
                 // saturates at zero defensively.
                 if delta != 0 {
-                    inflight_saturating_add_signed(&inflight, delta);
+                    apply_inflight(&inflight, inflight_fence.as_deref(), delta);
                 }
                 // #2634 review: the batch's +1s are now in the gauge, so the
                 // reconcile sweep may consider (and decrement) its keys.
@@ -6574,7 +6553,12 @@ fn spawn_exporter(
                 // state. notify_waiters() is a no-op when nobody is waiting.
                 instances_changed.notify_waiters();
                 since_prune += completed.len();
-                retire_terminal_keys(completed, retirements.as_ref(), &engine);
+                retire_terminal_keys(
+                    completed,
+                    retirements.as_ref(),
+                    &engine,
+                    promoted_engine.as_ref(),
+                );
                 // History retention: for the count-capped `Fixed` policy this
                 // runs inline (low volume, small cap, cheap). The disk-pressure
                 // `Adaptive` policy is pruned by a dedicated per-shard thread
@@ -9150,35 +9134,6 @@ enum RetentionCfg {
     },
 }
 
-/// Where archive-then-prune retention sends evicted history.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ArchiveTarget {
-    /// A local or mounted directory (`NANOBPMN_HISTORY_ARCHIVE_DIR`, #1781).
-    Dir(std::path::PathBuf),
-    /// nano-exporter's `POST /archive` URL
-    /// (`NANOBPMN_HISTORY_ARCHIVE_ENDPOINT`, #2271): a batch is deleted only
-    /// once nano-exporter acknowledges it.
-    Exporter(String),
-    /// An S3-compatible bucket (S3, R2, B2, MinIO;
-    /// `NANOBPMN_HISTORY_ARCHIVE_S3_BUCKET` and friends, #2270): a batch is
-    /// deleted only once every object of it is acknowledged by a PUT.
-    S3(nano_server_storage::history_archive_s3::S3Config),
-}
-
-impl std::fmt::Display for ArchiveTarget {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ArchiveTarget::Dir(d) => write!(f, "{}", d.display()),
-            ArchiveTarget::S3(c) => write!(f, "{c}"),
-            ArchiveTarget::Exporter(ep) => write!(
-                f,
-                "nano-exporter {}",
-                ReadExporterCfg::endpoint_for_log(Some(ep))
-            ),
-        }
-    }
-}
-
 impl RetentionCfg {
     /// The mode label used in logs and the `nanobpm_history_retention_mode`
     /// metric.
@@ -9265,67 +9220,6 @@ fn retention_from_env(high_bytes: u64) -> RetentionCfg {
         },
         high_bytes,
     )
-}
-
-/// The configured archive target (`NANOBPMN_HISTORY_ARCHIVE_DIR`, else
-/// `NANOBPMN_HISTORY_ARCHIVE_ENDPOINT`), whatever the retention mode.
-fn archive_target_from_env() -> Option<ArchiveTarget> {
-    resolve_archive_target(
-        std::env::var("NANOBPMN_HISTORY_ARCHIVE_DIR")
-            .ok()
-            .as_deref(),
-        std::env::var("NANOBPMN_HISTORY_ARCHIVE_ENDPOINT")
-            .ok()
-            .as_deref(),
-    )
-}
-
-/// The single resolution of the archive target from its two settings: the
-/// directory wins; blank values are unset.
-fn resolve_archive_target(
-    archive_dir: Option<&str>,
-    archive_endpoint: Option<&str>,
-) -> Option<ArchiveTarget> {
-    fn non_blank(v: Option<&str>) -> Option<&str> {
-        v.map(str::trim).filter(|d| !d.is_empty())
-    }
-    match non_blank(archive_dir) {
-        // A relative directory is resolved against the startup working
-        // directory (#3051), so the archive identity stored with the
-        // deletion-coverage boundary names one archive whatever directory a
-        // later restart runs from. If it cannot be resolved there is no
-        // archive target: no archiving and no cold reads, never a guess.
-        // #3051 review: symlinks are resolved too, so retargeting a
-        // configured symlink to another archive between restarts changes
-        // the identity, and archive I/O uses the same pinned directory.
-        Some(d) => resolve_archive_dir(Path::new(d)).map(ArchiveTarget::Dir),
-        None => non_blank(archive_endpoint).map(|ep| ArchiveTarget::Exporter(ep.to_string())),
-    }
-}
-
-/// Resolves an archive directory to the physical path it names now
-/// (#3051): absolute, with every symlink in its existing prefix resolved.
-/// A not-yet-created tail has no symlinks to resolve and is appended as
-/// is. `None` when no prefix can be resolved (fail closed: no archive).
-fn resolve_archive_dir(dir: &Path) -> Option<PathBuf> {
-    let abs = std::path::absolute(dir).ok()?;
-    let mut existing = abs.as_path();
-    let mut tail: Vec<&std::ffi::OsStr> = Vec::new();
-    loop {
-        match std::fs::canonicalize(existing) {
-            Ok(mut real) => {
-                for part in tail.iter().rev() {
-                    real.push(part);
-                }
-                return Some(real);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                tail.push(existing.file_name()?);
-                existing = existing.parent()?;
-            }
-            Err(_) => return None,
-        }
-    }
 }
 
 /// Bounds the read model's instance-history deletion tombstones (#1783) by
@@ -11942,6 +11836,12 @@ impl ServerImpl {
                     }
                 },
             });
+        }
+        // #3732: a local miss on a promoted partition asks its engine.
+        if result.is_none()
+            && let Some(resp) = self.promoted_instance_miss(key, &visible).await
+        {
+            return Ok(resp);
         }
         match result {
             Some(instance) if !visible.admits(&instance.process_id) => Ok(forbidden()),
@@ -15667,10 +15567,18 @@ impl ServerImpl {
     /// re-elected (#2130). A follower owner keeps projecting the committed
     /// entries it applies, so its read model stays current; while the owner
     /// is down the forward fails rather than claiming the instance is absent.
+    /// The one exception is a manually promoted observer (#3732), which
+    /// projects every partition it leads into its own shard
+    /// ([`Self::projects_promoted_partition`]).
     /// Callers consult this only AFTER missing their local store, so `None`
     /// yields a genuine 404 from local state. With Raft off this is exactly
     /// `remote_owner_of` either way.
     pub(crate) fn read_route(&self, key: u64) -> Option<u32> {
+        // A manually promoted observer projects the partitions it leads
+        // (#3732): the lost static owners cannot answer for them.
+        if self.projects_promoted_partition(partition_of(key)) {
+            return None;
+        }
         self.remote_owner_of(key)
     }
 
@@ -21508,11 +21416,12 @@ impl ServerImpl {
             self.owned_partitions_raft_fence(DELETE_HISTORY_PROJECTION_TIMEOUT),
         )
         .await?;
-        let rows = self
-            .store
-            .try_decision_instances_with_archive()
+        // Visited, never collected (#4310): only the key bookkeeping is kept.
+        let mut matcher = DecisionEvaluationMatcher::default();
+        self.store
+            .try_visit_decision_instances_with_archive(&mut |row| matcher.observe(filter, &row))
             .map_err(|e| (503, format!("terminal archive unreadable: {e}")))?;
-        Ok(matching_decision_evaluation_keys(filter, &rows))
+        Ok(matcher.keys())
     }
 
     /// Peer side of `ListDecisionEvaluations` (#3206 review): decodes the
@@ -27155,6 +27064,15 @@ impl ServerImpl {
             if !self.observer_promotion_live(&prev.report) {
                 *done = None;
             } else if prev.generation == generation {
+                // #3732 review: a repeat retries any projection a transient
+                // failure left pending (a no-op for projected partitions).
+                let parts: Vec<u64> = prev
+                    .report
+                    .iter()
+                    .filter(|r| r.promoted)
+                    .map(|r| r.partition)
+                    .collect();
+                self.project_promoted_partitions(&parts).await;
                 return Ok(prev.report.clone());
             } else {
                 return Err(ObserverPromotionError::AlreadyPromoted {
@@ -27334,6 +27252,10 @@ impl ServerImpl {
         // #4280 review: the marker committed; only now retire the adoptions.
         self.retire_adoptions_after_promotion_commit(&promoted_parts)
             .await;
+        // #3732: project every promoted partition locally before it accepts
+        // a write, so recovered and new instances are readable here.
+        let promoted: Vec<u64> = promoted_parts.iter().map(|(p, _, _)| *p).collect();
+        self.project_promoted_partitions(&promoted).await;
         // Phase 2: every partition is promoted. Publish them (unstage), then
         // announce each and re-add the members as learners, then fence
         // returning voters.
@@ -30723,14 +30645,16 @@ impl ServerImpl {
                  (terminal never exported, e.g. dropped by an adopted snapshot)"
             );
         }
-        let reconciled =
-            self.store
-                .reconcile_orphaned_active_scoped(&sqlite_candidates, &live, &collected);
+        let (promoted_reconciled, static_reconciled) =
+            self.reconcile_orphans_split(sqlite_candidates, &live, &collected);
+        let reconciled = promoted_reconciled.saturating_add(static_reconciled);
         if reconciled > 0 {
             let adjusts = !self.inflight_remote_owned.load(Ordering::Relaxed);
             inflight_saturating_add_signed(
                 &self.inflight,
-                reconcile_inflight_delta(adjusts, reconciled),
+                // Promoted retirements already went through their gauge
+                // fences in `reconcile_orphans_split` (#3732 review).
+                reconcile_inflight_delta(adjusts, static_reconciled),
             );
             tracing::info!(
                 reconciled,
@@ -42958,6 +42882,7 @@ async fn main() {
     memory::enable_background_thread();
     // Resolve where the journal (durable event log) and read-model database live.
     let (journal_path, db_path) = resolve_data_paths();
+    base_copy_trigger::check_restored_copies(journal_path.as_deref(), db_path.as_deref());
 
     let server = match journal_path {
         Some(journal_path) => {
@@ -42998,6 +42923,7 @@ async fn main() {
                 let path = dir.join("var-store.sqlite");
                 match varstore::VarStore::open(Some(&path)) {
                     Ok(vs) => {
+                        base_copy_trigger::pin_store("var-store.sqlite", &path);
                         tracing::info!(
                             "lean snapshots enabled: authoritative var store at {} ({} instance(s))",
                             path.display(),
@@ -43408,6 +43334,7 @@ async fn main() {
             }
 
             if let Some(shared) = seg_shared.clone() {
+                base_copy_trigger::register(Arc::clone(&shared), server.store.clone());
                 spawn_storage_usage_sampler(shared, server.engine.all().to_vec());
             }
 
@@ -44193,6 +44120,10 @@ async fn main() {
             .route(
                 "/debug/journal-snapshot",
                 axum::routing::post(journal_snapshot_trigger::route),
+            )
+            .route(
+                "/debug/base-copy",
+                axum::routing::post(base_copy_trigger::route),
             )
             .route(
                 "/debug/instances",
@@ -47450,65 +47381,97 @@ enum DecisionHistoryListing {
 /// matched and an unmatched activation — is left alone (fail closed) rather
 /// than deleting unmatched history. A key that is a root-definition alias is
 /// never selected: its wildcard scope can grow before the batch executes.
+#[cfg(test)]
 fn matching_decision_evaluation_keys(
     filter: &models::DecisionInstanceFilter,
     rows: &[readstore::DecisionInstanceRow],
 ) -> Vec<u64> {
-    use std::collections::{BTreeMap, BTreeSet};
-    // (instance, evaluation key) -> activation (element instance) -> does
-    // any of its rows match the filter. Legacy history can share one key
-    // across activations of one instance, told apart only by element instance.
-    let mut evaluations: BTreeMap<(u64, u64), BTreeMap<u64, bool>> = BTreeMap::new();
-    // (instance, root definition key) -> evaluation keys in that instance
-    let mut by_root: BTreeMap<(u64, u64), BTreeSet<u64>> = BTreeMap::new();
-    // evaluation key -> owning instances
-    let mut owners: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+    let mut matcher = DecisionEvaluationMatcher::default();
     for row in rows {
+        matcher.observe(filter, row);
+    }
+    matcher.keys()
+}
+
+/// The streaming form of [`matching_decision_evaluation_keys`] (#4310): it
+/// observes the decision-instance rows one at a time, keeping only key
+/// bookkeeping (never the rows), so the local listing reduces the decision
+/// history as the read model visits it.
+#[derive(Default)]
+struct DecisionEvaluationMatcher {
+    /// (instance, evaluation key) -> activation (element instance) -> does
+    /// any of its rows match the filter. Legacy history can share one key
+    /// across activations of one instance, told apart only by element instance.
+    evaluations: std::collections::BTreeMap<(u64, u64), std::collections::BTreeMap<u64, bool>>,
+    /// (instance, root definition key) -> evaluation keys in that instance
+    by_root: std::collections::BTreeMap<(u64, u64), std::collections::BTreeSet<u64>>,
+    /// evaluation key -> owning instances
+    owners: std::collections::BTreeMap<u64, std::collections::BTreeSet<u64>>,
+}
+
+impl DecisionEvaluationMatcher {
+    /// Records one decision-instance row.
+    fn observe(
+        &mut self,
+        filter: &models::DecisionInstanceFilter,
+        row: &readstore::DecisionInstanceRow,
+    ) {
         let unit = (row.instance_key, row.decision_evaluation_key);
-        let matched = evaluations
+        let matched = self
+            .evaluations
             .entry(unit)
             .or_default()
             .entry(row.element_instance_key)
             .or_insert(false);
         *matched |= decision_instance_matches(filter, row);
-        by_root
+        self.by_root
             .entry((row.instance_key, row.root_decision_key))
             .or_default()
             .insert(row.decision_evaluation_key);
-        owners
+        self.owners
             .entry(row.decision_evaluation_key)
             .or_default()
             .insert(row.instance_key);
     }
-    // Every activation sharing the key in that instance must match.
-    let unit_matches = |unit: (u64, u64)| {
-        evaluations
-            .get(&unit)
-            .is_some_and(|acts| acts.values().all(|&m| m))
-    };
-    owners
-        .iter()
-        .filter(|(key, instances)| {
-            let mut any = false;
-            for &instance in instances.iter() {
-                if !unit_matches((instance, **key)) {
-                    return false;
+
+    /// The sorted, de-duplicated evaluation keys selected by every row
+    /// observed.
+    fn keys(self) -> Vec<u64> {
+        let Self {
+            evaluations,
+            by_root,
+            owners,
+        } = self;
+        // Every activation sharing the key in that instance must match.
+        let unit_matches = |unit: (u64, u64)| {
+            evaluations
+                .get(&unit)
+                .is_some_and(|acts| acts.values().all(|&m| m))
+        };
+        owners
+            .iter()
+            .filter(|(key, instances)| {
+                let mut any = false;
+                for &instance in instances.iter() {
+                    if !unit_matches((instance, **key)) {
+                        return false;
+                    }
+                    any = true;
+                    // A key that is a root-definition alias in this instance is
+                    // deleted with `retract_decision_evaluation`'s root-key
+                    // wildcard, whose scope can GROW between selection and the
+                    // batch item's later (possibly suspended) execution: a new
+                    // evaluation of that root would be deleted though it was
+                    // never matched. Fail closed: never select an alias key.
+                    if by_root.contains_key(&(instance, **key)) {
+                        return false;
+                    }
                 }
-                any = true;
-                // A key that is a root-definition alias in this instance is
-                // deleted with `retract_decision_evaluation`'s root-key
-                // wildcard, whose scope can GROW between selection and the
-                // batch item's later (possibly suspended) execution: a new
-                // evaluation of that root would be deleted though it was
-                // never matched. Fail closed: never select an alias key.
-                if by_root.contains_key(&(instance, **key)) {
-                    return false;
-                }
-            }
-            any
-        })
-        .map(|(key, _)| *key)
-        .collect()
+                any
+            })
+            .map(|(key, _)| *key)
+            .collect()
+    }
 }
 
 /// Evaluation key -> every node that listed it (`None` = this node) for a DRD

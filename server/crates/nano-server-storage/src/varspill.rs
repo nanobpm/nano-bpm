@@ -100,6 +100,20 @@ fn reclaim_idle_ms() -> u64 {
 /// hot path; this bounds WAL growth under sustained retirement (when the idle
 /// reclaim thread never runs) without checkpointing so often that its fsync
 /// contends with live raft-log fsync. Tunable via NANOBPMN_VARSPILL_WAL_CKPT_KEYS.
+/// Runs `wal_checkpoint(TRUNCATE)` without waiting on readers. A reader on
+/// another connection (a base copy pins the spill store for the whole copy,
+/// #4329) would otherwise make the checkpoint sleep through the busy timeout
+/// while holding the shared connection mutex, stalling foreground spills and
+/// rehydration. With the timeout at zero a blocked checkpoint returns at once
+/// (busy) and the next one retries; the previous timeout is restored.
+pub(crate) fn checkpoint_truncate_fail_fast(conn: &Connection) -> rusqlite::Result<()> {
+    let prev: i64 = conn.query_row("PRAGMA busy_timeout", [], |r| r.get(0))?;
+    conn.busy_timeout(Duration::ZERO)?;
+    let result = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+    let restore = conn.busy_timeout(Duration::from_millis(u64::try_from(prev).unwrap_or(0)));
+    result.and(restore)
+}
+
 fn wal_checkpoint_keys() -> u64 {
     std::env::var("NANOBPMN_VARSPILL_WAL_CKPT_KEYS")
         .ok()
@@ -1152,9 +1166,7 @@ impl VarSpillStore {
                                 // retirement — the failure this backstop prevents.
                                 let checkpoint_result = {
                                     let guard = conn.lock().unwrap_or_else(|e| e.into_inner());
-                                    guard.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| {
-                                        Ok(())
-                                    })
+                                    checkpoint_truncate_fail_fast(&guard)
                                 };
                                 #[cfg(test)]
                                 let checkpoint_result = checkpoint_result.and_then(|()| {
@@ -1532,7 +1544,7 @@ impl VarSpillStore {
         self.drained_since_ckpt.store(0, Ordering::Relaxed);
         self.activity.fetch_add(1, Ordering::Relaxed);
         let guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        if let Err(err) = guard.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())) {
+        if let Err(err) = checkpoint_truncate_fail_fast(&guard) {
             drop(guard);
             self.faults.record(&err, Vec::new());
         }
@@ -2186,6 +2198,39 @@ fn locked_catch_up_allowed(frames: i64, backfilled: i64) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// A reader pinned on another connection (a base copy, #4329) must not
+    /// make the truncate checkpoint wait out the busy timeout while it holds
+    /// the shared connection mutex.
+    #[test]
+    fn truncate_checkpoint_does_not_wait_on_a_pinned_reader() {
+        let dir = std::env::temp_dir().join(format!("varspill-ckpt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("s.sqlite");
+        let writer = rusqlite::Connection::open(&db).unwrap();
+        writer
+            .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t(x); INSERT INTO t VALUES (1);")
+            .unwrap();
+        writer
+            .busy_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let reader = rusqlite::Connection::open(&db).unwrap();
+        reader.execute_batch("BEGIN DEFERRED").unwrap();
+        reader
+            .query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0))
+            .unwrap();
+        writer.execute("INSERT INTO t VALUES (2)", []).unwrap();
+        let started = std::time::Instant::now();
+        super::checkpoint_truncate_fail_fast(&writer).unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        let restored: i64 = writer
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(restored, 5000);
+        drop(reader);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A bulk gap left by a reader that capped the unlocked passes is never
     /// copied under the actor mutex; a short writer tail is (#3188).
     #[test]

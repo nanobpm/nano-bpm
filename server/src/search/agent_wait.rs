@@ -187,11 +187,12 @@ impl ServerImpl {
             );
         }
         if kinds.message {
-            let subs = match instance {
-                Some(k) => self.store.message_subscriptions_of_instance(k),
-                None => self.store.message_subscriptions(),
-            };
-            rows.extend(subs.into_iter().map(readstore::OpenWait::Message));
+            rows.extend(
+                self.store
+                    .open_message_subscriptions(instance)
+                    .into_iter()
+                    .map(readstore::OpenWait::Message),
+            );
         }
         if kinds.user_task {
             rows.extend(

@@ -433,6 +433,9 @@ impl ServerImpl {
                 report,
             });
         }
+        // #3732: the resumed lineages are projected locally again.
+        let resumed: Vec<u64> = marker.partitions.iter().map(|e| e.partition).collect();
+        self.project_promoted_partitions(&resumed).await;
         self.spawn_promoted_observer_fence(
             marker
                 .partitions
