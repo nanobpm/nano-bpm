@@ -105,6 +105,23 @@ pub(crate) struct SourcePlan {
 
 static OUTBOX: OnceLock<PathBuf> = OnceLock::new();
 
+/// Gathers the standby-source inputs from the environment and plans the
+/// source listener; a misconfiguration refuses to start (exit 2).
+pub(crate) fn source_plan_or_exit(partitions: usize, journal: Option<&Path>) -> Option<SourcePlan> {
+    let single_node =
+        crate::cluster::Topology::try_from_env(partitions as u64).is_ok_and(|t| t.is_single_node());
+    let plan = crate::falcon::internal_addr_from_env()
+        .and_then(|addr| plan_source(single_node, addr, journal));
+    match plan {
+        Ok(plan) => plan,
+        Err(e) => {
+            tracing::error!("{e}");
+            eprintln!("nanobpm: refusing to start: {e}");
+            std::process::exit(2);
+        }
+    }
+}
+
 /// Checks the source configuration at boot: `None` when this node is not a
 /// standby source, an error (the boot refuses) when it is misconfigured.
 pub(crate) fn plan_source(

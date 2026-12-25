@@ -42764,21 +42764,8 @@ async fn main() {
     let (journal_path, db_path) = resolve_data_paths();
     base_copy_trigger::check_restored_copies(journal_path.as_deref(), db_path.as_deref());
     // A standby source (#4330) opens the internal listener on a single node.
-    let standby_source = {
-        let partitions = partition_count_from_env();
-        let single_node = crate::cluster::Topology::try_from_env(partitions as u64)
-            .is_ok_and(|t| t.is_single_node());
-        let plan = falcon::internal_addr_from_env()
-            .and_then(|addr| standby::plan_source(single_node, addr, journal_path.as_deref()));
-        match plan {
-            Ok(plan) => plan,
-            Err(e) => {
-                tracing::error!("{e}");
-                eprintln!("nanobpm: refusing to start: {e}");
-                std::process::exit(2);
-            }
-        }
-    };
+    let standby_source =
+        standby::source_plan_or_exit(partition_count_from_env(), journal_path.as_deref());
 
     let server = match journal_path {
         Some(journal_path) => {
