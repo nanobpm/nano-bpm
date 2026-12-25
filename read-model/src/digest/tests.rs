@@ -459,3 +459,69 @@ fn digest_cost_on_a_million_jobs() {
         peak.saturating_sub(rss_before)
     );
 }
+
+#[test]
+fn a_same_version_copy_missing_a_table_has_no_plan() {
+    let dir = TempDir::new("shape");
+    let (src, dst) = (dir.file("src.sqlite"), dir.file("dst.sqlite"));
+    seeded_store(&src, 3);
+    copy_store(&src, &dst);
+    exec(&dst, "DROP TABLE sequence_flows_taken");
+    let (ca, cb) = (
+        open_for_digest(&src).unwrap(),
+        open_for_digest(&dst).unwrap(),
+    );
+    let (a, b) = (schema_info(&ca).unwrap(), schema_info(&cb).unwrap());
+    assert_eq!(a.version, b.version);
+    assert_eq!(DigestPlan::between(&a, &b), None);
+    assert_eq!(DigestPlan::between(&b, &a), None);
+}
+
+#[test]
+fn archiving_jobs_to_cold_storage_does_not_change_the_digest() {
+    let dir = TempDir::new("cold");
+    let (src, dst) = (dir.file("src.sqlite"), dir.file("dst.sqlite"));
+    seeded_store(&src, 10);
+    exec(&src, "UPDATE jobs SET state = 4");
+    copy_store(&src, &dst);
+    // The production archival pass, without advancing the position.
+    let moved = ReadStore::open(Some(&dst))
+        .unwrap()
+        .archive_cold_jobs(1_505, 100)
+        .unwrap();
+    assert!(moved > 0 && moved < 10, "moved {moved}");
+    let (a, b) = digest_pair(&src, &dst);
+    assert!(a.mismatches(&b).is_empty(), "{:?}", a.mismatches(&b));
+    assert!(a.tables.iter().all(|t| t.table != "jobs_cold"));
+    // ...while a job lost in the move still fails the check.
+    exec(&dst, "DELETE FROM jobs_cold WHERE key = 1000000");
+    let (a, b) = digest_pair(&src, &dst);
+    assert_eq!(a.mismatches(&b), vec!["jobs".to_string()]);
+}
+
+#[test]
+fn a_cross_version_plan_compares_lease_columns_by_text() {
+    let mut tables = BTreeMap::new();
+    tables.insert(
+        "jobs".to_string(),
+        ["key", "lease_token"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<BTreeSet<_>>(),
+    );
+    let old = SchemaInfo {
+        version: 53,
+        tables: tables.clone(),
+    };
+    let new = SchemaInfo {
+        version: 54,
+        tables,
+    };
+    let cross = DigestPlan::between(&old, &new).unwrap();
+    assert!(
+        cross
+            .as_text
+            .contains(&("jobs".to_string(), "lease_token".to_string()))
+    );
+    assert!(DigestPlan::between(&new, &new).unwrap().as_text.is_empty());
+}

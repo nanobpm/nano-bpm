@@ -169,13 +169,28 @@ fn meta_value(conn: &Connection, key: &str) -> rusqlite::Result<Option<i64>> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DigestPlan {
     pub tables: BTreeMap<String, BTreeSet<String>>,
+    /// `(table, column)` pairs hashed as `CAST(column AS TEXT)`: only in a
+    /// cross-version plan, for the lease columns whose storage type the
+    /// shape migration changed from INTEGER to TEXT ([`TEXT_SHAPED_COLUMNS`]).
+    pub as_text: BTreeSet<(String, String)>,
 }
+
+/// Columns the schema-shape migration re-types to TEXT while preserving
+/// their values (`read-model/src/store.rs`, `lease_affinity`). A
+/// cross-version plan compares them by their text form.
+pub const TEXT_SHAPED_COLUMNS: &[&str] = &["lease_token", "job_lease"];
+
+/// Tables that hold one logical table between them: background archival
+/// (`archive_cold_jobs`) moves unchanged rows from the first to the second
+/// without advancing the exported position, so they are digested as one.
+pub const MERGED_TABLES: &[(&str, &str)] = &[("jobs", "jobs_cold")];
 
 impl DigestPlan {
     /// Every column of every history table (same schema version).
     pub fn full(schema: &SchemaInfo) -> Self {
         Self {
             tables: schema.tables.clone(),
+            as_text: BTreeSet::new(),
         }
     }
 
@@ -183,11 +198,13 @@ impl DigestPlan {
     /// the normalized projection. Symmetric in its arguments.
     ///
     /// `None` when a migration between the two versions may change rows in
-    /// any table ([`ChangeScope::AllTables`]): no projection is comparable,
-    /// and a check must fail rather than pass on an empty plan.
+    /// any table ([`ChangeScope::AllTables`]), or when both sides claim the
+    /// same version but their shapes differ (an incomplete copy): no
+    /// projection is comparable, and a check must fail rather than pass on
+    /// a narrowed plan.
     pub fn between(a: &SchemaInfo, b: &SchemaInfo) -> Option<Self> {
-        if a.version == b.version && a.tables == b.tables {
-            return Some(Self::full(a));
+        if a.version == b.version {
+            return (a.tables == b.tables).then(|| Self::full(a));
         }
         let (low, high) = (a.version.min(b.version), a.version.max(b.version));
         let changes: Vec<&ChangeScope> = MIGRATION_CHANGES
@@ -199,6 +216,7 @@ impl DigestPlan {
             return None;
         }
         let mut tables = BTreeMap::new();
+        let mut as_text = BTreeSet::new();
         for (name, cols_a) in &a.tables {
             let Some(cols_b) = b.tables.get(name) else {
                 continue;
@@ -218,11 +236,16 @@ impl DigestPlan {
                 })
                 .cloned()
                 .collect();
+            for c in &cols {
+                if TEXT_SHAPED_COLUMNS.contains(&c.as_str()) {
+                    as_text.insert((name.clone(), c.clone()));
+                }
+            }
             if !cols.is_empty() {
                 tables.insert(name.clone(), cols);
             }
         }
-        Some(Self { tables })
+        Some(Self { tables, as_text })
     }
 }
 
@@ -287,31 +310,44 @@ fn hash_value(h: &mut ConsistencyHasher, v: ValueRef<'_>) {
 }
 
 /// Digests one table over `columns`, streaming its rows.
+/// `sources` are the physical tables folded into the logical table `name`
+/// (see [`MERGED_TABLES`]); the sum is order-independent, so a row hashes
+/// the same whichever of them holds it.
 fn digest_table(
     conn: &Connection,
     name: &str,
+    sources: &[&str],
     columns: &BTreeSet<String>,
+    as_text: &BTreeSet<(String, String)>,
 ) -> rusqlite::Result<TableDigest> {
-    let select = columns
-        .iter()
-        .map(|c| quote(c))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let mut stmt = conn.prepare(&format!("SELECT {select} FROM {}", quote(name)))?;
     let width = columns.len();
-    let mut rows = stmt.query([])?;
     let mut count: u64 = 0;
     let mut sum: u128 = 0;
-    while let Some(row) = rows.next()? {
-        let mut h = ConsistencyHasher::new();
-        for i in 0..width {
-            hash_value(&mut h, row.get_ref(i)?);
+    for source in sources {
+        let select = columns
+            .iter()
+            .map(|c| {
+                if as_text.contains(&(name.to_string(), c.clone())) {
+                    format!("CAST({} AS TEXT)", quote(c))
+                } else {
+                    quote(c)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut stmt = conn.prepare(&format!("SELECT {select} FROM {}", quote(source)))?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let mut h = ConsistencyHasher::new();
+            for i in 0..width {
+                hash_value(&mut h, row.get_ref(i)?);
+            }
+            // Re-hash the row hash so the order-independent sum mixes well.
+            let mut mixed = ConsistencyHasher::new();
+            mixed.update(&h.finish().to_le_bytes());
+            sum = sum.wrapping_add(mixed.finish());
+            count = count.saturating_add(1);
         }
-        // Re-hash the row hash so the order-independent sum mixes well.
-        let mut mixed = ConsistencyHasher::new();
-        mixed.update(&h.finish().to_le_bytes());
-        sum = sum.wrapping_add(mixed.finish());
-        count = count.saturating_add(1);
     }
     let mut table_hash = ConsistencyHasher::new();
     table_hash.update(&u64::from(DIGEST_FORMAT).to_le_bytes());
@@ -348,7 +384,20 @@ fn digest_in_txn(conn: &Connection, plan: &DigestPlan) -> rusqlite::Result<Histo
     let exported_position = meta_value(conn, "exported_position")?.unwrap_or(0);
     let mut tables = Vec::with_capacity(plan.tables.len());
     for (name, cols) in &plan.tables {
-        tables.push(digest_table(conn, name, cols)?);
+        if MERGED_TABLES
+            .iter()
+            .any(|(whole, part)| *part == name && plan.tables.get(*whole) == Some(cols))
+        {
+            continue;
+        }
+        let merged = MERGED_TABLES
+            .iter()
+            .find(|(whole, part)| *whole == name && plan.tables.get(*part) == Some(cols));
+        let sources: Vec<&str> = match merged {
+            Some((whole, part)) => vec![whole, part],
+            None => vec![name.as_str()],
+        };
+        tables.push(digest_table(conn, name, &sources, cols, &plan.as_text)?);
     }
     Ok(HistoryDigest {
         exported_position,
