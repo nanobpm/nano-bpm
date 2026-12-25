@@ -555,7 +555,7 @@ async fn attach_and_pull(args: AttachArgs) -> Result<u64, String> {
             })?;
         // The engine-dependent backfills a read-model upgrade leaves pending
         // (the same ones normal recovery runs; both are idempotent).
-        let backfill = |e: rusqlite::Error| {
+        let backfill = |e: nanobpmn_read_model::query::rusqlite::Error| {
             PullError::Io(io::Error::other(format!(
                 "backfilling the copied read model: {e}"
             )))
