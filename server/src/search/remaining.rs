@@ -4021,7 +4021,10 @@ mod audit_logs_layer_tests {
     #[test]
     fn bounded_fallback_reads_an_exact_key_by_key() {
         let model = sharded();
-        let key = nanobpmn_engine_core::compose_key(2, 5);
+        // Local key 4 on partition 2 seeds `k = 6`: it carries an instance
+        // (`k % 7 != 0`), so the `$neq` sibling below admits it (a missing
+        // instance never matches `$neq`).
+        let key = nanobpmn_engine_core::compose_key(2, 4);
         let global = key.to_string();
         for filter in [
             json!({ "auditLogKey": global }),
