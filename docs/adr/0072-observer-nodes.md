@@ -98,6 +98,21 @@ never promotes itself.
   operator re-runs the command with a higher generation, but only on a node without a durable
   promoted lineage: a node with a committed promotion marker (#3703, below) refuses any new
   promotion (409) and the operator restarts it to recover that lineage.
+- **Promotion reservation and its precondition (#4447).** Before an observer asks its peers for
+  their lineages, it reserves the promotion in its own register, and an observer holding a live
+  reservation reports itself to a peer that asks. Two observers promoted at overlapping times
+  that **can reach each other** therefore see each other, and at most one succeeds; a refused
+  promotion releases its reservation, so a retry works. The reservation does **not** cover
+  observers that cannot reach each other: a peer observer that does not answer counts as lost,
+  exactly like a voter (*Liveness probe*). Two observers cut off from each other while every
+  voter is down can both be promoted; preventing that would need a quorum that does not exist in
+  this situation. It is the operator's responsibility: before promoting, confirm that every other
+  observer is reachable or really stopped, and promote **only one**. If two are promoted anyway,
+  both serve writes until they can reach each other. Then, per partition, the ordinary promotion
+  fence decides (`fence::wins` in `handle_promotion`): the higher epoch wins (higher generation;
+  on an equal epoch the lower node id). The losing observer adopts the winning lineage, retires
+  that partition from its promotion marker and rebuilds as a receiver, discarding its own log, so
+  every write it accepted since its promotion is lost.
 - **Liveness probe.** A voter that answers the observer's handshake and refuses the link
   (version, observer-set or required-feature mismatch, an HTTP rejection) is alive, so it counts
   as reachable and refuses the promotion. Only a voter that does not answer counts as lost.
