@@ -62,11 +62,18 @@ impl CopyDigest {
         }
     }
 
-    /// The schema the digest was taken over.
+    /// The history schema the digest was taken over, without derived lookup
+    /// tables: a source rolled back to a release that predates such a table
+    /// still has it in its file and records it as history (#4422).
     pub fn schema_info(&self) -> SchemaInfo {
         SchemaInfo {
             version: self.schema_version,
-            tables: self.schema.clone(),
+            tables: self
+                .schema
+                .iter()
+                .filter(|(t, _)| !rm_digest::is_bookkeeping_table(t))
+                .map(|(t, cols)| (t.clone(), cols.clone()))
+                .collect(),
         }
     }
 
@@ -74,6 +81,7 @@ impl CopyDigest {
         let tables = self
             .tables
             .iter()
+            .filter(|t| !rm_digest::is_bookkeeping_table(&t.table))
             .map(|t| {
                 u128::from_str_radix(&t.digest, 16)
                     .map(|digest| TableDigest {

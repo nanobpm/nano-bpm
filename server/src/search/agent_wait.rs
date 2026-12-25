@@ -783,7 +783,11 @@ impl ServerImpl {
                     Ok(result)
                 }
                 Ok(Some(Err(e))) => {
-                    observe_layer_failure(started);
+                    // A too-broad request is not a failure: the in-memory
+                    // pipeline answers and observes it.
+                    if !matches!(e, AgentLayerError::TooBroad) {
+                        observe_layer_failure(started);
+                    }
                     Err(e)
                 }
                 _ => {
@@ -791,14 +795,19 @@ impl ServerImpl {
                     return Err(());
                 }
             };
-            return match page {
-                Ok(Ok(result)) => Ok(Resp::Status200_TheAgentInstanceSearchResult(result)),
-                Ok(Err(_)) => Err(()),
-                Err(AgentLayerError::InvalidCursor(e)) => Ok(
-                    Resp::Status400_TheProvidedDataIsNotValid(crate::invalid_cursor_problem(&e)),
-                ),
-                Err(AgentLayerError::Store) => Err(()),
-            };
+            match page {
+                Ok(Ok(result)) => return Ok(Resp::Status200_TheAgentInstanceSearchResult(result)),
+                Ok(Err(_)) => return Err(()),
+                Err(AgentLayerError::InvalidCursor(e)) => {
+                    return Ok(Resp::Status400_TheProvidedDataIsNotValid(
+                        crate::invalid_cursor_problem(&e),
+                    ));
+                }
+                Err(AgentLayerError::Store) => return Err(()),
+                // Too many associated agents to bind: the in-memory
+                // pipeline below answers it (#4422).
+                Err(AgentLayerError::TooBroad) => {}
+            }
         }
         // Per-route metrics + slow-query WARN for the fallback pipeline
         // (#3895): every summary row it reads (across consistency retries)
@@ -807,12 +816,16 @@ impl ServerImpl {
         // returned.
         let started = std::time::Instant::now();
         let scanned = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        // The slow-query line names the request's filter and sort FIELDS
+        // (never their values), so a slow fallback says what it served (#4422).
+        let shape = agent_fallback_shape(body.as_ref());
         let observe = |returned: usize| {
             crate::search::observe_query(
                 "searchAgentInstances",
                 &nanobpmn_read_model::query::QueryStats {
                     rows_scanned: scanned.load(std::sync::atomic::Ordering::Relaxed) as u64,
                     rows_returned: returned as u64,
+                    plan: vec![shape.clone()],
                     ..Default::default()
                 },
                 started.elapsed(),
@@ -874,6 +887,38 @@ impl ServerImpl {
     }
 }
 
+/// The in-memory pipeline's "plan" for the slow-query line (#4422): the
+/// request's filter field names and sort field names, never a value, so the
+/// log says which fields kept a search off the query layer without leaking
+/// keys or tenant ids.
+pub(crate) fn agent_fallback_shape(body: Option<&models::AgentInstanceSearchQuery>) -> String {
+    let filter: Vec<String> = body
+        .and_then(|b| b.filter.as_ref())
+        .and_then(|f| serde_json::to_value(f).ok())
+        .and_then(|v| match v {
+            serde_json::Value::Object(m) => Some(
+                m.into_iter()
+                    .filter(|(_, v)| !v.is_null())
+                    .map(|(k, _)| k)
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let sort: Vec<String> =
+        nanobpmn_search::query::sort_keys(body.and_then(|b| b.sort.as_ref()), |r| {
+            (r.field.clone(), r.order)
+        })
+        .into_iter()
+        .map(|s| s.field)
+        .collect();
+    format!(
+        "in-memory fallback filter=[{}] sort=[{}]",
+        filter.join(","),
+        sort.join(",")
+    )
+}
+
 /// Records a failed `searchAgentInstances` query-layer request in the route's
 /// metrics, with zero rows (#3641).
 fn observe_layer_failure(started: std::time::Instant) {
@@ -894,11 +939,17 @@ pub(crate) struct AgentLayerPlan {
     sort: Option<nanobpmn_read_model::query::Sort>,
     limit: usize,
     cursor: Option<(Key, nanobpmn_read_model::query::PageDirection)>,
+    /// The `elementInstanceKeys` candidate sets (#4422), resolved to agent
+    /// keys through the association inside the search snapshot.
+    element_keys: Vec<Vec<i64>>,
 }
 
 pub(crate) enum AgentLayerError {
     InvalidCursor(nanobpmn_search::query::InvalidCursor),
     Store,
+    /// The `elementInstanceKeys` filter matches more agents than one search
+    /// binds: the in-memory pipeline answers it (#4422).
+    TooBroad,
 }
 
 /// Filter fields the layer pushes down, with their REST JSON names.
@@ -911,7 +962,46 @@ const AGENT_LAYER_FIELDS: &[&str] = &[
     "status",
     "processDefinitionId",
     "tenantId",
+    "elementId",
+    "elementInstanceKeys",
 ];
+
+/// The exact values of an equality form (see [`agent_filter_value_is_exact`]):
+/// a bare string, `$eq` or `$in`.
+fn agent_filter_exact_strings(v: &serde_json::Value) -> Option<Vec<String>> {
+    match v {
+        serde_json::Value::String(s) => Some(vec![s.clone()]),
+        serde_json::Value::Object(m) if m.len() == 1 => match m.iter().next() {
+            Some((op, serde_json::Value::String(s))) if op == "$eq" => Some(vec![s.clone()]),
+            Some((op, serde_json::Value::Array(xs))) if op == "$in" => {
+                xs.iter().map(|x| x.as_str().map(str::to_owned)).collect()
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The `elementInstanceKeys` filter as the layer resolves it (#4422): one
+/// candidate key set per list entry (the matcher's "associated with all of
+/// the provided keys": an agent matches an entry when ANY of its associated
+/// keys is in the entry's set), or `None` when an entry is not an exact
+/// equality form of canonical keys.
+fn agent_element_key_sets(v: &serde_json::Value) -> Option<Vec<Vec<i64>>> {
+    let entries = v.as_array()?;
+    let mut sets = Vec::with_capacity(entries.len());
+    for e in entries {
+        if !agent_filter_value_is_exact(e, true) {
+            return None;
+        }
+        let keys = agent_filter_exact_strings(e)?
+            .iter()
+            .map(|k| k.parse::<u64>().ok().map(|k| k as i64))
+            .collect::<Option<Vec<i64>>>()?;
+        sets.push(keys);
+    }
+    Some(sets)
+}
 
 /// Whether `v` is an equality form whose meaning the pushdown captures
 /// exactly: a bare string, or an object holding only `$eq` or only `$in`
@@ -939,6 +1029,7 @@ pub(crate) fn agent_layer_plan(
     use nanobpmn_read_model::query::{Op, PageDirection, Predicate, Sort, Value};
     let filter = body.and_then(|b| b.filter.clone());
     let mut predicates = Vec::new();
+    let mut element_keys = Vec::new();
     if let Some(f) = filter.as_ref() {
         let json = serde_json::to_value(f).ok()?;
         for (name, v) in json.as_object()? {
@@ -947,6 +1038,24 @@ pub(crate) fn agent_layer_plan(
             }
             if !AGENT_LAYER_FIELDS.contains(&name.as_str()) {
                 return None;
+            }
+            if name == "elementInstanceKeys" {
+                element_keys = agent_element_key_sets(v)?;
+                continue;
+            }
+            if name == "elementId" {
+                if !agent_filter_value_is_exact(v, false) {
+                    return None;
+                }
+                predicates.push(Predicate::new(
+                    "elementId",
+                    Op::In,
+                    agent_filter_exact_strings(v)?
+                        .into_iter()
+                        .map(Value::Text)
+                        .collect(),
+                ));
+                continue;
             }
             let key = name.ends_with("Key");
             if !agent_filter_value_is_exact(v, key) {
@@ -1007,7 +1116,8 @@ pub(crate) fn agent_layer_plan(
         // Each pushed value is one SQLite bind parameter; an oversized set
         // would hit the bind-variable limit, so it keeps the in-memory
         // pipeline, as the pre-layer pushdown does (`PUSHDOWN_MAX_IN`).
-        let bound: usize = predicates.iter().map(|p| p.values.len()).sum();
+        let bound: usize = predicates.iter().map(|p| p.values.len()).sum::<usize>()
+            + element_keys.iter().map(Vec::len).sum::<usize>();
         if bound > nanobpmn_read_model::PUSHDOWN_MAX_IN {
             return None;
         }
@@ -1068,6 +1178,7 @@ pub(crate) fn agent_layer_plan(
         sort,
         limit,
         cursor,
+        element_keys,
     })
 }
 
@@ -1093,6 +1204,7 @@ pub(crate) fn agent_layer_page(
     };
     let store_err = |_| AgentLayerError::Store;
     let conns = snapshot.connections().map_err(|_| AgentLayerError::Store)?;
+    let (predicates, association_reads) = agent_element_key_predicates(&conns, plan)?;
     let cursor = match plan.cursor {
         None => None,
         Some((key, direction)) => {
@@ -1106,7 +1218,7 @@ pub(crate) fn agent_layer_page(
             let mut sort_values = None;
             for conn in &conns {
                 sort_values =
-                    cursor_sort_values(conn, &AGENT_INSTANCES, &plan.predicates, key as i64, &sort)
+                    cursor_sort_values(conn, &AGENT_INSTANCES, &predicates, key as i64, &sort)
                         .map_err(store_err)?;
                 if sort_values.is_some() {
                     break;
@@ -1125,7 +1237,7 @@ pub(crate) fn agent_layer_page(
         }
     };
     let spec = QuerySpec {
-        predicates: plan.predicates.clone(),
+        predicates: predicates.clone(),
         sort: plan.sort.clone().into_iter().collect(),
         direction: cursor.as_ref().map(|c| c.1).unwrap_or_default(),
         cursor: cursor.map(|c| c.0),
@@ -1178,7 +1290,7 @@ pub(crate) fn agent_layer_page(
     let mut total: u64 = 0;
     for conn in &conns {
         total = total.saturating_add(
-            count_matching(conn, &AGENT_INSTANCES, &plan.predicates).map_err(store_err)?,
+            count_matching(conn, &AGENT_INSTANCES, &predicates).map_err(store_err)?,
         );
     }
     let response = nanobpmn_search::query::page_response(
@@ -1187,10 +1299,56 @@ pub(crate) fn agent_layer_page(
         rows.last().map(|r| r.agent_instance_key),
     );
     stats.rows_returned = rows.len() as u64;
+    stats.rows_scanned = stats.rows_scanned.saturating_add(association_reads);
     Ok((
         nanobpmn_search::agent::AgentInstanceSearchPage { response, rows },
         stats,
     ))
+}
+
+/// The plan's predicates plus, for an `elementInstanceKeys` filter, the
+/// agents its association resolves to (#4422), as one `agentInstanceKey IN`
+/// predicate (ANDed with any other key filter), and the association rows
+/// read. Each entry's set is the union over every shard; the entries
+/// intersect. [`AgentLayerError::TooBroad`] once the agents outgrow the
+/// bind budget the plan left.
+fn agent_element_key_predicates(
+    conns: &[&nanobpmn_read_model::query::rusqlite::Connection],
+    plan: &AgentLayerPlan,
+) -> Result<(Vec<nanobpmn_read_model::query::Predicate>, u64), AgentLayerError> {
+    use nanobpmn_read_model::query::resources::agent_wait::agents_for_element_keys;
+    use nanobpmn_read_model::query::{Op, Predicate, Value};
+    let mut predicates = plan.predicates.clone();
+    if plan.element_keys.is_empty() {
+        return Ok((predicates, 0));
+    }
+    let bound: usize = predicates.iter().map(|p| p.values.len()).sum();
+    let max = nanobpmn_read_model::PUSHDOWN_MAX_IN.saturating_sub(bound);
+    let mut read = 0u64;
+    let mut agents: Option<std::collections::BTreeSet<i64>> = None;
+    for set in &plan.element_keys {
+        let mut found = std::collections::BTreeSet::new();
+        for conn in conns {
+            let (keys, n) =
+                agents_for_element_keys(conn, set, max).map_err(|_| AgentLayerError::Store)?;
+            read = read.saturating_add(n);
+            found.extend(keys.ok_or(AgentLayerError::TooBroad)?);
+            if found.len() > max {
+                return Err(AgentLayerError::TooBroad);
+            }
+        }
+        agents = Some(match agents {
+            None => found,
+            Some(prev) => prev.intersection(&found).copied().collect(),
+        });
+    }
+    let agents = agents.unwrap_or_default();
+    predicates.push(Predicate::new(
+        "agentInstanceKey",
+        Op::In,
+        agents.into_iter().map(Value::Int).collect(),
+    ));
+    Ok((predicates, read))
 }
 
 #[cfg(test)]
@@ -1395,11 +1553,12 @@ mod agent_layer_tests {
                          element_instance_key, element_id, process_instance_key, \
                          root_process_instance_key, process_definition_key, \
                          process_definition_id, tenant_id, status, agent_type, system_prompt, \
-                         creation_date_ms, last_updated_date_ms) \
-                         VALUES (?, ?, 1, 'agent', ?, ?, ?, ?, ?, ?, 'llm', 'p', ?, ?)",
+                         creation_date_ms, last_updated_date_ms, element_instance_keys_json) \
+                         VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, 'llm', 'p', ?, ?, ?)",
                         nanobpmn_read_model::query::rusqlite::params![
                             1000 + i * 7,
                             i % 3,
+                            ["agent", "triage", "review"][(i % 3) as usize],
                             10 + i % 5,
                             10 + i % 2,
                             20 + i % 4,
@@ -1407,14 +1566,33 @@ mod agent_layer_tests {
                             ["t1", "t2", "t3"][(i % 3) as usize],
                             STATUSES[(i % 5) as usize],
                             (i * 7) % 11,
-                            (i * 5) % 13
+                            (i * 5) % 13,
+                            serde_json::to_string(&element_keys(i)).expect("json")
                         ],
+                    )?;
+                    // The projector writes the association next to the row
+                    // (#4422); this fixture inserts rows directly.
+                    nanobpmn_read_model::query::resources::agent_wait::replace_element_keys(
+                        c,
+                        1000 + i * 7,
+                        &element_keys(i),
                     )?;
                 }
                 Ok(())
             })
             .expect("insert");
         Arc::new(store)
+    }
+
+    /// Agent `i`'s associated element instances: its own (`5000 + i`), one
+    /// shared by every third agent (`500 + i % 3`, a re-entry through a
+    /// non-owning element instance) and, for even agents, `700`.
+    fn element_keys(i: i64) -> Vec<i64> {
+        let mut keys = vec![5000 + i, 500 + i % 3];
+        if i % 2 == 0 {
+            keys.push(700);
+        }
+        keys
     }
 
     fn model() -> ReadModel {
@@ -1440,6 +1618,19 @@ mod agent_layer_tests {
             json!({"tenantId": {"$in": ["t1", "t3"]}}),
             json!({"status": "IDLE", "tenantId": {"$eq": "t1"}}),
             json!({"processInstanceKey": "99"}),
+            // #4422: the element id and the element-instance association.
+            json!({"elementId": "triage"}),
+            json!({"elementId": {"$in": ["agent", "review"]}}),
+            json!({"elementId": {"$eq": "none"}}),
+            json!({"elementInstanceKeys": ["5007"]}),
+            json!({"elementInstanceKeys": [{"$eq": "501"}]}),
+            json!({"elementInstanceKeys": [{"$in": ["500", "5003", "9"]}]}),
+            json!({"elementInstanceKeys": ["501", "700"]}),
+            json!({"elementInstanceKeys": ["501", "5004"]}),
+            json!({"elementInstanceKeys": ["9"]}),
+            json!({"elementInstanceKeys": []}),
+            json!({"elementInstanceKeys": ["700"], "agentInstanceKey": {"$in": ["1000", "1007", "1014"]}}),
+            json!({"elementInstanceKeys": ["500"], "status": "IDLE", "elementId": "agent"}),
         ]
     }
 
@@ -1591,7 +1782,10 @@ mod agent_layer_tests {
     #[test]
     fn unexpressible_requests_stay_on_the_in_memory_pipeline() {
         for q in [
-            json!({"filter": {"elementId": "agent"}}),
+            json!({"filter": {"elementId": {"$neq": "agent"}}}),
+            json!({"filter": {"elementInstanceKeys": [{"$neq": "501"}]}}),
+            json!({"filter": {"elementInstanceKeys": ["0501"]}}),
+            json!({"filter": {"creationDate": {"$gt": "2026-01-01T00:00:00Z"}}}),
             json!({"filter": {"agentInstanceKey": {"$neq": "1"}}}),
             json!({"filter": {"agentInstanceKey": "007"}}),
             json!({"filter": {"status": "INITIALIZING"}}),
@@ -1629,5 +1823,85 @@ mod agent_layer_tests {
             let q: models::AgentInstanceSearchQuery = serde_json::from_value(q).expect("query");
             assert!(agent_layer_plan(Some(&q)).is_none());
         }
+    }
+
+    /// #4422: an `elementInstanceKeys` lookup on a large table reads the
+    /// association and the page, never the table: one agent found through a
+    /// non-owning element instance reads a handful of rows, equal to the
+    /// in-memory pipeline's answer.
+    #[test]
+    fn element_instance_key_lookup_reads_o_matches_rows() {
+        let store = ReadModel::from_shards(vec![(1, shard(0..3_000)), (2, shard(3_000..6_000))]);
+        let q = query(
+            &json!({"elementInstanceKeys": ["9123"]}),
+            &json!(null),
+            json!({"limit": 50}),
+        );
+        let plan = agent_layer_plan(Some(&q)).expect("layer-eligible query");
+        let (page, stats) =
+            match store.with_agent_search_snapshot(|snap| Ok(agent_layer_page(snap, &plan))) {
+                Ok(Ok(out)) => out,
+                _ => panic!("layer page failed"),
+            };
+        assert_eq!(stats.rows_returned, 1);
+        assert!(stats.rows_scanned <= 4, "{stats:?}");
+        assert_eq!(outcome(page), reference(&store, &q));
+        assert_eq!(reference(&store, &q).3, vec![1000 + 4123 * 7]);
+    }
+
+    /// #4422: a fallback's slow-query line names the filter and sort fields,
+    /// never their values.
+    #[test]
+    fn fallback_shape_names_fields_not_values() {
+        let q = query(
+            &json!({"elementInstanceKeys": [{"$neq": "987654321"}], "tenantId": "secret-tenant"}),
+            &json!([{"field": "creationDate", "order": "DESC"}]),
+            json!({"limit": 5}),
+        );
+        let shape = super::agent_fallback_shape(Some(&q));
+        assert!(shape.contains("elementInstanceKeys"), "{shape}");
+        assert!(shape.contains("tenantId"), "{shape}");
+        assert!(shape.contains("sort=[creationDate]"), "{shape}");
+        assert!(
+            !shape.contains("987654321") && !shape.contains("secret-tenant"),
+            "{shape}"
+        );
+        let stats = nanobpmn_read_model::query::QueryStats {
+            plan: vec![shape],
+            ..Default::default()
+        };
+        let t = std::time::Duration::from_millis(1);
+        let line = crate::search::slow_query_warning(
+            "searchAgentInstances",
+            &stats,
+            std::time::Duration::ZERO,
+            None,
+            t,
+            t,
+        )
+        .expect("line");
+        assert!(line.contains("plan=in-memory fallback filter=["), "{line}");
+        assert_eq!(
+            super::agent_fallback_shape(None),
+            "in-memory fallback filter=[] sort=[]"
+        );
+    }
+
+    /// #4422: a key associated with more agents than one search binds is
+    /// answered by the in-memory pipeline, never failed.
+    #[test]
+    fn too_broad_element_instance_keys_fall_back() {
+        let n = nanobpmn_read_model::PUSHDOWN_MAX_IN as i64 + 1;
+        let store = ReadModel::from_shards(vec![(1, shard(0..2 * n))]);
+        let q = query(
+            &json!({"elementInstanceKeys": ["700"]}),
+            &json!(null),
+            json!({"limit": 5}),
+        );
+        let plan = agent_layer_plan(Some(&q)).expect("layer-eligible query");
+        let got = store
+            .with_agent_search_snapshot(|snap| Ok(agent_layer_page(snap, &plan)))
+            .expect("snapshot");
+        assert!(matches!(got, Err(super::AgentLayerError::TooBroad)));
     }
 }
