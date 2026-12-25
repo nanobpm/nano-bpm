@@ -259,6 +259,22 @@ const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
 const EXPORT_CLOCK_KEEP: i64 = 262_144;
 #[cfg(test)]
 const EXPORT_CLOCK_KEEP: i64 = 4;
+/// How far past [`EXPORT_CLOCK_KEEP`] the table may grow before it is pruned
+/// back, so pruning is amortized: one ordered walk of `EXPORT_CLOCK_SLACK`
+/// rows every `EXPORT_CLOCK_SLACK` batches, never a walk of the retained
+/// window on every export (#4455 review).
+#[cfg(not(test))]
+const EXPORT_CLOCK_SLACK: i64 = 4_096;
+#[cfg(test)]
+const EXPORT_CLOCK_SLACK: i64 = 2;
+/// `meta` key: the journal position from which `export_clock` has continuous
+/// coverage (#4455 review). A tail may start only here or at a recorded batch
+/// end above it. Set to the preserved cursor when an older store is upgraded
+/// (no times were recorded before it) and raised as pruning drops old batches.
+const EXPORT_CLOCK_FLOOR_KEY: &str = "export_clock_floor";
+/// `meta` key: the number of rows in `export_clock`, kept so pruning needs no
+/// count scan.
+const EXPORT_CLOCK_ROWS_KEY: &str = "export_clock_rows";
 
 /// The content fingerprint of [`SCHEMA`] as of the current [`SCHEMA_VERSION`].
 ///
@@ -1420,6 +1436,12 @@ fn create_fresh_schema(conn: &Connection) -> rusqlite::Result<()> {
         "INSERT INTO meta (k, v) VALUES ('exported_position', 0) \
          ON CONFLICT(k) DO UPDATE SET v = excluded.v",
         [],
+    )?;
+    // #4331: a fresh store has clock coverage from position 0.
+    conn.execute(
+        "INSERT INTO meta (k, v) VALUES (?1, 0), (?2, 0) \
+         ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+        params![EXPORT_CLOCK_FLOOR_KEY, EXPORT_CLOCK_ROWS_KEY],
     )?;
     // #2715: a store created with the tombstone table covers every archived
     // record. Explicit, so an absent marker can mean "unknown" (fail closed).
@@ -6200,6 +6222,57 @@ pub struct ReadStore {
     search_file: Option<String>,
 }
 
+/// [`ReadStore::export_clock_tail`]'s snapshot (#4331).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportClockTail {
+    /// The store's exported cursor at the snapshot.
+    pub exported: u64,
+    /// `(end_position, now_ms)` of the batches after the requested position.
+    pub batches: Vec<(u64, u64)>,
+}
+
+/// Counts `inserted` new `export_clock` rows and, once the table holds more
+/// than `EXPORT_CLOCK_KEEP + EXPORT_CLOCK_SLACK` rows, drops the oldest down
+/// to `EXPORT_CLOCK_KEEP` and raises the coverage floor to the oldest kept
+/// batch end (#4331, #4455 review). Amortized: the ordered walk covers only
+/// the rows being dropped.
+fn prune_export_clock(tx: &rusqlite::Transaction<'_>, inserted: i64) -> rusqlite::Result<()> {
+    let rows: i64 = tx.query_row(
+        "INSERT INTO meta (k, v) VALUES (?1, ?2) \
+         ON CONFLICT(k) DO UPDATE SET v = v + excluded.v RETURNING v",
+        params![EXPORT_CLOCK_ROWS_KEY, inserted],
+        |r| r.get(0),
+    )?;
+    if rows <= EXPORT_CLOCK_KEEP + EXPORT_CLOCK_SLACK {
+        return Ok(());
+    }
+    let drop = rows - EXPORT_CLOCK_KEEP;
+    // The oldest kept end: the first row after the `drop` oldest.
+    let Some(new_floor) = tx
+        .query_row(
+            "SELECT end_position FROM export_clock ORDER BY end_position LIMIT 1 OFFSET ?1",
+            params![drop],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?
+    else {
+        return Ok(());
+    };
+    let deleted = tx.execute(
+        "DELETE FROM export_clock WHERE end_position < ?1",
+        params![new_floor],
+    )? as i64;
+    tx.execute(
+        "UPDATE meta SET v = MAX(v, ?2) WHERE k = ?1",
+        params![EXPORT_CLOCK_FLOOR_KEY, new_floor],
+    )?;
+    tx.execute(
+        "UPDATE meta SET v = v - ?2 WHERE k = ?1",
+        params![EXPORT_CLOCK_ROWS_KEY, deleted],
+    )?;
+    Ok(())
+}
+
 /// Result of projecting a batch of events into the read model.
 pub struct ExportOutcome {
     /// Keys of instances that made a *genuine* Active->terminal transition in
@@ -6772,6 +6845,18 @@ impl ReadStore {
             "INSERT OR IGNORE INTO meta (k, v) VALUES ('exported_position', 0)",
             [],
         )?;
+        // #4331: an upgraded store recorded no batch times before now, so its
+        // clock coverage starts at its preserved cursor (the boundary anchor a
+        // base copy of an idle upgraded source tails from).
+        conn.execute(
+            "INSERT OR IGNORE INTO meta (k, v) \
+             SELECT ?1, v FROM meta WHERE k = 'exported_position'",
+            params![EXPORT_CLOCK_FLOOR_KEY],
+        )?;
+        conn.execute(
+            "INSERT OR IGNORE INTO meta (k, v) SELECT ?1, COUNT(*) FROM export_clock",
+            params![EXPORT_CLOCK_ROWS_KEY],
+        )?;
         Ok(())
     }
 
@@ -6833,19 +6918,59 @@ impl ReadStore {
         .map(|v| v.map(|n| n.max(0) as u64))
     }
 
-    /// Whether a batch ends exactly at `position` (or `position` is 0): only
-    /// then can a tail from `position` split the following events into the
-    /// source's batches (#4331).
-    pub fn export_clock_has_boundary(&self, position: u64) -> rusqlite::Result<bool> {
-        if position == 0 {
-            return Ok(true);
+    /// One consistent snapshot for a standby tail from `after` (#4331, #4455
+    /// review): `None` when the clocks no longer cover `after` (it is below the
+    /// coverage floor, or neither the floor nor a recorded batch end), else
+    /// the exported cursor and at most `limit` batches ending after `after`.
+    /// Read in one transaction under the connection lock, so a concurrent
+    /// export cannot prune the batches between the check and the read.
+    pub fn export_clock_tail(
+        &self,
+        after: u64,
+        limit: usize,
+    ) -> rusqlite::Result<Option<ExportClockTail>> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        let meta = |k: &str| -> rusqlite::Result<u64> {
+            Ok(tx
+                .query_row("SELECT v FROM meta WHERE k = ?1", params![k], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .optional()?
+                .unwrap_or(0)
+                .max(0) as u64)
+        };
+        let floor = meta(EXPORT_CLOCK_FLOOR_KEY)?;
+        let exported = meta("exported_position")?;
+        let after_i = i64::try_from(after).unwrap_or(i64::MAX);
+        let covered = after == floor
+            || (after > floor
+                && tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM export_clock WHERE end_position = ?1)",
+                    params![after_i],
+                    |r| r.get::<_, bool>(0),
+                )?);
+        if !covered {
+            return Ok(None);
         }
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM export_clock WHERE end_position = ?1)",
-            params![i64::try_from(position).unwrap_or(i64::MAX)],
-            |r| r.get(0),
-        )
+        let batches = {
+            let mut stmt = tx.prepare_cached(
+                "SELECT end_position, now_ms FROM export_clock \
+                 WHERE end_position > ?1 ORDER BY end_position LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(
+                params![after_i, i64::try_from(limit).unwrap_or(i64::MAX)],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?.max(0) as u64,
+                        r.get::<_, i64>(1)?.max(0) as u64,
+                    ))
+                },
+            )?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        tx.commit()?;
+        Ok(Some(ExportClockTail { exported, batches }))
     }
 
     /// The exporting phase this shard's exporter last recorded (#3276), and
@@ -7418,19 +7543,14 @@ impl ReadStore {
         // #4331: the batch's projection time at the cursor it ends at, for a
         // standby tail. An overlap that moved no cursor keeps the first time.
         if !events.is_empty() {
-            tx.execute(
+            let inserted = tx.execute(
                 "INSERT OR IGNORE INTO export_clock (end_position, now_ms) \
                  SELECT v, ?1 FROM meta WHERE k = 'exported_position'",
                 params![now as i64],
             )?;
-            // Bounded: only the newest EXPORT_CLOCK_KEEP batches stay. A
-            // standby further behind than that finds no boundary and is told
-            // to take a new base copy, as past the segment-hold budget.
-            tx.execute(
-                "DELETE FROM export_clock WHERE end_position < (SELECT end_position \
-                 FROM export_clock ORDER BY end_position DESC LIMIT 1 OFFSET ?1)",
-                params![EXPORT_CLOCK_KEEP],
-            )?;
+            if inserted > 0 {
+                prune_export_clock(&tx, inserted as i64)?;
+            }
         }
         tx.commit()?;
         Ok((terminal_keys, inflight_delta))
@@ -24961,7 +25081,7 @@ mod definition_xml_tests {
     #[test]
     fn export_clock_records_each_batch_time_at_its_end() {
         let store = ReadStore::open(None).unwrap();
-        assert!(store.export_clock_has_boundary(0).unwrap());
+        assert!(store.export_clock_tail(0, 1).unwrap().is_some());
         store
             .export_at_time(Some(0), &[&created_event(1), &created_event(2)], 100)
             .unwrap();
@@ -24984,8 +25104,15 @@ mod definition_xml_tests {
             vec![(2, 100), (3, 200), (4, 300)]
         );
         assert_eq!(store.export_clock_after(2, 1).unwrap(), vec![(3, 200)]);
-        assert!(store.export_clock_has_boundary(3).unwrap());
-        assert!(!store.export_clock_has_boundary(1).unwrap());
+        assert!(store.export_clock_tail(3, 1).unwrap().is_some());
+        assert!(store.export_clock_tail(1, 1).unwrap().is_none());
+        assert_eq!(
+            store.export_clock_tail(2, 10).unwrap(),
+            Some(super::ExportClockTail {
+                exported: 4,
+                batches: vec![(3, 200), (4, 300)]
+            })
+        );
     }
 
     /// #4331: `export_clock` keeps only the newest `EXPORT_CLOCK_KEEP` batches,
@@ -24999,9 +25126,55 @@ mod definition_xml_tests {
                 .unwrap();
         }
         let kept = store.export_clock_after(0, 100).unwrap();
-        assert_eq!(kept.len() as i64, super::EXPORT_CLOCK_KEEP + 1);
+        assert!(kept.len() as i64 >= super::EXPORT_CLOCK_KEEP);
+        assert!(kept.len() as i64 <= super::EXPORT_CLOCK_KEEP + super::EXPORT_CLOCK_SLACK);
         assert_eq!(kept.last(), Some(&(10, 1_009)));
-        assert!(!store.export_clock_has_boundary(2).unwrap());
+        assert!(store.export_clock_tail(2, 1).unwrap().is_none());
+        // #4455 review: position 0 lost its clock coverage with the pruned
+        // batches, so a copy at 0 must be retaken rather than tail with the
+        // first kept batch's later time.
+        assert!(store.export_clock_tail(0, 1).unwrap().is_none());
+        // The oldest kept batch end is the new coverage floor.
+        let (first, _) = kept[0];
+        assert!(store.export_clock_tail(first, 1).unwrap().is_some());
+    }
+
+    /// #4455 review: a store upgraded from before `export_clock` existed
+    /// (v55) keeps its cursor; the clock coverage starts there, so a base
+    /// copy of an idle upgraded source can tail from that cursor.
+    #[test]
+    fn upgraded_store_anchors_clock_coverage_at_its_cursor() {
+        let path = std::env::temp_dir().join(format!(
+            "nanobpm-export-clock-upgrade-{}.sqlite",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            store
+                .export_at_time(Some(0), &[&created_event(1), &created_event(2)], 100)
+                .unwrap();
+            // Simulate the v55 shape: no clock table, no coverage keys.
+            let conn = store.conn.lock().unwrap();
+            conn.execute_batch(
+                "DROP TABLE export_clock; \
+                 DELETE FROM meta WHERE k IN ('export_clock_floor', 'export_clock_rows'); \
+                 UPDATE meta SET v = 55 WHERE k = 'schema_version';",
+            )
+            .unwrap();
+        }
+        let store = ReadStore::open(Some(&path)).unwrap();
+        assert_eq!(store.exported_position(), 2);
+        assert_eq!(
+            store.export_clock_tail(2, 10).unwrap(),
+            Some(super::ExportClockTail {
+                exported: 2,
+                batches: vec![]
+            })
+        );
+        assert!(store.export_clock_tail(0, 10).unwrap().is_none());
+        drop(store);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

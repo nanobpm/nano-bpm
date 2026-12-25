@@ -764,4 +764,17 @@ fn a_standby_behind_the_hold_budget_is_told_to_recopy() {
         stderr.contains("standby must take a new base copy"),
         "{stderr}"
     );
+    // A new attach after the release gets a fresh copy with a new hold, not
+    // the cached copy it can no longer tail (#4455 review): it follows to
+    // caught-up instead of being told to recopy again.
+    let again = scratch.0.join("standby-again");
+    let (code, _, stderr) = run(standby(&source.standby_url, &again, &[], &[]));
+    assert_eq!(code, 0, "standby attach after release: {stderr}");
+    let (code, _, stderr) = run(follow(
+        &source.standby_url,
+        &again,
+        &["--until-caught-up"],
+        &[],
+    ));
+    assert_eq!(code, 0, "follow after a fresh copy: {stderr}");
 }

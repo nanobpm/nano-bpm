@@ -303,11 +303,19 @@ async fn outbox_manifest() -> Result<Manifest, (StatusCode, String)> {
     };
     let mut verified = VERIFIED.lock().await;
     if let Some(m) = verified.as_ref() {
-        return Ok(m.clone());
+        // A copy whose hold was released can no longer be tailed: hand it out
+        // again and every attach would end in 410 (#4455 review). Take a new
+        // one instead. A copy still held is reused, so a resumed pull keeps
+        // its manifest.
+        if hold_released().is_none_or(|released| !released) {
+            return Ok(m.clone());
+        }
+        *verified = None;
     }
     let dir = outbox.clone();
+    let reuse_existing = hold_released().is_none_or(|released| !released);
     let existing = tokio::task::spawn_blocking(move || {
-        if dir.join(basecopy::MANIFEST_NAME).exists() {
+        if reuse_existing && dir.join(basecopy::MANIFEST_NAME).exists() {
             basecopy::verify_base_copy(&dir).ok()
         } else {
             None
@@ -334,7 +342,19 @@ async fn outbox_manifest() -> Result<Manifest, (StatusCode, String)> {
                     format!("cannot clear {}: {e}\n", outbox.display()),
                 ));
             }
-            crate::base_copy_trigger::take(outbox).await?
+            // Hold the journal BEFORE the copy pins its positions: the copy
+            // releases the checkpoint permit before it streams files, and
+            // compaction must not remove events after its base position in
+            // that window (#4455 review). The read model's cursor now is at
+            // or below every position the copy can pin.
+            let previous = install_pre_copy_hold();
+            match crate::base_copy_trigger::take(outbox).await {
+                Ok(m) => m,
+                Err(e) => {
+                    restore_hold(previous);
+                    return Err(e);
+                }
+            }
         }
     };
     // Hold the journal from the lowest position the standby will ask for:
@@ -362,6 +382,33 @@ fn set_hold(acked: u64) {
         acked,
         released: false,
     });
+}
+
+/// Whether the current hold was released (`None`: no hold).
+fn hold_released() -> Option<bool> {
+    HOLD.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .map(|h| h.released)
+}
+
+/// Installs a hold at the source read model's cursor ahead of a new base
+/// copy, returning the hold it replaced (#4455 review). Without a
+/// registered source there is nothing to compact, so nothing is held.
+fn install_pre_copy_hold() -> Option<Hold> {
+    let mut hold = HOLD.lock().unwrap_or_else(|e| e.into_inner());
+    let previous = *hold;
+    if let Ok((_, shard)) = crate::base_copy_trigger::registered() {
+        *hold = Some(Hold {
+            acked: shard.exported_position() as u64,
+            released: false,
+        });
+    }
+    previous
+}
+
+/// Puts back the hold [`install_pre_copy_hold`] replaced, after a failed copy.
+fn restore_hold(previous: Option<Hold>) {
+    *HOLD.lock().unwrap_or_else(|e| e.into_inner()) = previous;
 }
 
 /// The highest position compaction may cover for the standby's sake
@@ -463,24 +510,23 @@ async fn tail(
                 .load(std::sync::atomic::Ordering::Acquire);
             let internal =
                 |e: &dyn std::fmt::Display| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}\n"));
-            match shard.export_clock_has_boundary(after) {
-                Ok(true) => {}
-                Ok(false) => {
-                    return Err(recopy_reply(format!(
-                        "no projection time is recorded at position {after}"
-                    )));
-                }
-                Err(e) => return Err(internal(&e)),
-            }
+            // The coverage check, the cursor and the batch clocks come from
+            // one snapshot, so a concurrent export cannot prune between them
+            // (#4455 review).
+            let Some(snap) = shard
+                .export_clock_tail(after, usize::try_from(max).unwrap_or(usize::MAX))
+                .map_err(|e| internal(&e))?
+            else {
+                return Err(recopy_reply(format!(
+                    "the projection times no longer cover position {after}"
+                )));
+            };
             // Only what the source has projected (its time is then known), at
             // most `max` records, but always one whole batch even if larger.
-            let ready = (shard.exported_position() as u64).min(head);
+            let ready = snap.exported.min(head);
             let upto = ready.min(after.saturating_add(max));
             let mut batches: Vec<(u64, u64)> = Vec::new();
-            for (end, now) in shard
-                .export_clock_after(after, usize::try_from(max).unwrap_or(usize::MAX))
-                .map_err(|e| internal(&e))?
-            {
+            for (end, now) in snap.batches {
                 if end <= upto || (batches.is_empty() && end <= ready) {
                     batches.push((end, now));
                 } else {
@@ -1025,6 +1071,13 @@ fn follow_blocking(
     let mut seg = seglog::ActiveSegment::open(Arc::clone(&shared)).map_err(|e| other(&e))?;
     let store = nanobpmn_read_model::ReadStore::open(Some(&dir.join("read-model.sqlite")))
         .map_err(|e| other(&e))?;
+    // Recovery replays terminal instances back into memory. When the read
+    // model has projected the whole journal they are all projected, so reap
+    // them now (#4455 review); otherwise the first round projects the rest
+    // and retires their keys below.
+    if store.exported_position() as u64 >= shared.total_events.load(Ordering::Acquire) {
+        engine.evict_completed();
+    }
     loop {
         let own = shared.total_events.load(Ordering::Acquire);
         // From the read model's cursor when it trails the journal (the
@@ -1059,9 +1112,13 @@ fn follow_blocking(
         let events: Vec<&nanobpmn_engine_core::Event> = records.iter().map(|r| &r.event).collect();
         for ((start, end), (_, now_ms)) in ranges.iter().zip(&batch.batches) {
             let base = after + *start as u64;
-            store
+            let outcome = store
                 .export_at_time(Some(base), &events[*start..*end], *now_ms)
                 .map_err(|e| other(&e))?;
+            // Retire projected terminal instances, as the serving exporter
+            // does, so memory tracks live work, not completed traffic
+            // (#4455 review).
+            engine.evict_instances(&outcome.terminal_keys);
         }
         let position = shared.total_events.load(Ordering::Acquire);
         let lag_events = batch.head.saturating_sub(position);
