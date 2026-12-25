@@ -5900,6 +5900,85 @@ pub(crate) mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// #4426: the boot path and `durable_engine_for` rebuild partitions from
+    /// `recover_multi*`, and fall back to `Engine::with_partition` only for a
+    /// partition the recovery does not return. A partition restored from a
+    /// pre-ledger (v0.25) snapshot and then a log TAIL never reports the lost
+    /// history as complete; the tail's `usage-metrics-v1` activation latch
+    /// bounds its coverage start, replayed from the journal alone. A
+    /// genuinely new (record-less) partition is returned by the recovery
+    /// itself and stays complete.
+    #[test]
+    fn a_pre_ledger_snapshot_plus_tail_recovers_incomplete_usage() {
+        let dir = temp_dir("pre-ledger-usage");
+        {
+            let (writer, recovery) =
+                crate::journal::SharedWriter::open_segmented(&dir, &[0, 1, 2], 3, None)
+                    .expect("open multi");
+            let mut engines: std::collections::BTreeMap<u64, Engine> =
+                recovery.engines.into_iter().collect();
+            let mut j0 = crate::journal::Journal::from_engine_shared(
+                0,
+                engines.remove(&0).expect("p0"),
+                true,
+                &writer,
+            );
+            let (tx, _rx) = std::sync::mpsc::channel::<crate::journal::ExportBatch>();
+            j0.set_exporter(tx, Arc::new(AtomicU64::new(0)));
+            j0.apply_synced(Command::DeployProcess(demo())).unwrap();
+            j0.apply_synced(Command::create_instance("demo")).unwrap();
+            // The combined snapshot a pre-ledger release writes: its state
+            // carries no `usage` field.
+            let (mut snapshot, covered) = j0.snapshot_and_rotate().expect("snapshot p0");
+            let mut state = serde_json::to_value(&snapshot.state).expect("state encodes");
+            state
+                .as_object_mut()
+                .expect("state is an object")
+                .remove("usage")
+                .expect("the current release serializes a ledger");
+            snapshot.state = serde_json::from_value(state).expect("state decodes");
+            write_multi_snapshot(&dir, vec![(0, covered, snapshot)])
+                .expect("write combined snapshot");
+            // The tail replayed on top of the pre-ledger snapshot: a start,
+            // then the idle `usage-metrics-v1` activation latch (#4426).
+            j0.apply_synced(Command::create_instance("demo")).unwrap();
+            j0.set_capability_activation_envelope(vec![
+                nanobpmn_engine_core::USAGE_METRICS_CAPABILITY.to_string(),
+            ]);
+            j0.apply_synced(Command::TriggerTimers { now: 0 }).unwrap();
+        }
+        let recovery = recover_multi(&dir, &[0, 1, 2], 3, None).expect("recover");
+        let mut ids: Vec<u64> = recovery.engines.iter().map(|(p, _)| *p).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![0, 1, 2], "every owned partition is recovered");
+        for (p, engine) in &recovery.engines {
+            let totals = engine.state().usage.totals(0, u64::MAX - 1);
+            if *p == 0 {
+                assert!(
+                    totals.incomplete,
+                    "p0: pre-ledger snapshot + tail: {totals:?}"
+                );
+                assert_eq!(
+                    totals.overall().process_instances,
+                    1,
+                    "restored from the snapshot: only the tail's start is counted"
+                );
+                // The tail's latch bounds coverage, replayed from the journal
+                // alone: bucket-aligned and after the tail's recorded usage.
+                let ledger = &engine.state().usage;
+                let start = ledger.coverage_starts_at;
+                assert_ne!(start, nanobpmn_engine_core::COVERAGE_UNKNOWN, "p0");
+                assert_eq!(start % nanobpmn_engine_core::USAGE_BUCKET_MS, 0);
+                let last = ledger.buckets.last_key_value().map(|(k, _)| *k);
+                assert!(last.is_some_and(|b| start > b), "after recorded usage");
+                assert!(!ledger.totals(start, u64::MAX - 1).incomplete);
+            } else {
+                assert!(!totals.incomplete, "p{p}: a new partition is complete");
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// #3624: the shared writer stamps each export batch with its
     /// partition's journal end position, and `read_partition_chunk` re-reads
     /// exactly those events — across a seal, one segment per chunk.

@@ -114,6 +114,7 @@ const QT: ResourceDecl = ResourceDecl {
     key_column: "key",
     identity: &[],
     fields: FIELDS,
+    prefix_guards: &[],
     seeds: &[],
     guards: &[],
 };
@@ -1458,6 +1459,7 @@ const QI_COMPOSITE: ResourceDecl = ResourceDecl {
     key_column: compiler::ROWID,
     identity: &["a", "b"],
     fields: ID_FIELDS,
+    prefix_guards: &[],
     seeds: &[],
     guards: &[],
 };

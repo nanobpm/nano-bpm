@@ -347,8 +347,15 @@ pub fn shape_is_page_bounded(
         let seeks = match filter {
             None => true,
             Some(f) => {
-                let alias = is_rowid_alias(conn, resource.table, f.column)?;
-                plan_seeks_eq(&plan, f.column, alias)
+                // A prefix-guarded field (#4363) seeks its expression index
+                // on the prefix only: rows sharing it are still tested in
+                // full before the LIMIT, so the seek is not page-bounded.
+                if resource.prefix_guards.iter().any(|g| g.field == f.name) {
+                    false
+                } else {
+                    let alias = is_rowid_alias(conn, resource.table, f.column)?;
+                    plan_seeks_eq(&plan, f.column, alias)
+                }
             }
         };
         // An unfiltered, unsorted page of a `rowid`-keyed resource walks the

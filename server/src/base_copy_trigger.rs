@@ -65,7 +65,7 @@ pub(crate) fn enabled() -> bool {
 
 /// Registers the single-partition segmented journal the copy reads.
 pub(crate) fn register(shared: Arc<SegShared>, store: Arc<crate::ReadModel>) {
-    if enabled() {
+    if enabled() || crate::standby::source_enabled() {
         let _ = SOURCE.set(Source { shared, store });
     }
 }
@@ -117,6 +117,69 @@ fn sources(shard: &nanobpmn_read_model::ReadStore) -> Result<BaseCopySources, St
     Ok(sources)
 }
 
+/// The copy's eligibility check plus every path it reads (journal, read
+/// model, SQLite stores, external directories), run before anything is
+/// cleared so a refusal can never come after a deletion (#4330 review).
+/// Errs when no source is registered, no shard exists, or [`sources`]
+/// refuses (e.g. a `local` document store): the caller must not clear.
+pub(crate) fn cleanup_preflight() -> Result<Vec<PathBuf>, (axum::http::StatusCode, String)> {
+    let (source, shard) = registered()?;
+    let sources = sources(&shard).map_err(|msg| (axum::http::StatusCode::CONFLICT, msg))?;
+    let mut paths = protected_paths(&source.shared.dir, &sources);
+    paths.extend(live_roots());
+    Ok(paths)
+}
+
+/// Live storage roots the copy does not read but a cleanup must never
+/// delete: the console workspace, the projects root and the extensions
+/// root, which may be configured independently of the data dir (#4330
+/// review).
+pub(crate) fn live_roots() -> Vec<PathBuf> {
+    #[cfg(feature = "console")]
+    {
+        vec![
+            nano_server_console::workspace::workspace_dir(),
+            nano_server_console::projects::projects_root(),
+            nano_server_console::extensions::extensions_root(),
+        ]
+    }
+    #[cfg(not(feature = "console"))]
+    {
+        Vec::new()
+    }
+}
+
+/// The paths a copy with `sources` reads from the journal at `journal`;
+/// derived from the same [`BaseCopySources`] the copy uses, so the two
+/// cannot drift.
+fn protected_paths(journal: &Path, sources: &BaseCopySources) -> Vec<PathBuf> {
+    let mut paths = vec![journal.to_path_buf(), sources.read_model.clone()];
+    paths.extend(sources.sqlite.iter().map(|(_, p)| p.clone()));
+    paths.extend(sources.external.iter().map(|(_, p)| p.clone()));
+    paths
+}
+
+fn registered()
+-> Result<(&'static Source, Arc<nanobpmn_read_model::ReadStore>), (axum::http::StatusCode, String)>
+{
+    use axum::http::StatusCode;
+    let Some(source) = SOURCE.get() else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "base copy unavailable (needs the segmented single-partition journal and \
+             NANOBPMN_DEBUG_BASE_COPY=1 or NANOBPMN_STANDBY_SOURCE=1)\n"
+                .into(),
+        ));
+    };
+    let Some(shard) = source.store.shard_for_partition(0) else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "base copy unavailable: no read-model shard for partition 0\n".into(),
+        ));
+    };
+    Ok((source, shard))
+}
+
 /// The test hooks (see [`REFERENCE_ENV`], [`HOLD_ENV`]).
 fn stage(read_model: &Path, stage: CopyStage) {
     match stage {
@@ -143,47 +206,58 @@ fn stage(read_model: &Path, stage: CopyStage) {
 pub(crate) async fn route(
     axum::extract::Query(q): axum::extract::Query<Query>,
 ) -> axum::response::Response {
-    use axum::http::StatusCode;
     use axum::response::IntoResponse;
-    let Some(source) = SOURCE.get() else {
+    // The debug route stays opt-in: enabling the standby source registers
+    // SOURCE too, but its copies go only through the secret-gated listener.
+    if !enabled() {
         return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "base copy unavailable (needs the segmented single-partition journal and \
-             NANOBPMN_DEBUG_BASE_COPY=1)\n",
+            axum::http::StatusCode::NOT_FOUND,
+            format!("base copy debug route disabled (set {ENABLE_ENV}=1)\n"),
         )
             .into_response();
-    };
-    let Some(shard) = source.store.shard_for_partition(0) else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "base copy unavailable: no read-model shard for partition 0\n",
-        )
-            .into_response();
-    };
-    let sources = match sources(&shard) {
-        Ok(sources) => sources,
-        Err(msg) => return (StatusCode::CONFLICT, msg).into_response(),
-    };
+    }
+    let started = Instant::now();
+    match take(PathBuf::from(q.dest)).await {
+        Ok(m) => {
+            let bytes: u64 = m.files.iter().map(|f| f.bytes).sum();
+            format!(
+                "base_position={} snapshot_covered={} files={} bytes={} elapsed_ms={}\n",
+                m.base_position,
+                m.snapshot_covered,
+                m.files.len(),
+                bytes,
+                started.elapsed().as_millis()
+            )
+            .into_response()
+        }
+        Err((status, msg)) => (status, msg).into_response(),
+    }
+}
+
+/// Writes a base copy of this node into `dest` (the debug route above, and
+/// the standby source's outbox, #4330).
+pub(crate) async fn take(
+    dest: PathBuf,
+) -> Result<basecopy::Manifest, (axum::http::StatusCode, String)> {
+    use axum::http::StatusCode;
+    let (source, shard) = registered()?;
+    let sources = sources(&shard).map_err(|msg| (StatusCode::CONFLICT, msg))?;
     let started = Instant::now();
     // No checkpoint, seal or compaction while the copy pins the journal.
     let permit = source.shared.checkpoint_permit().await;
     // The copy's read model must cover the newest snapshot (R >= C).
-    let covered = match basecopy::latest_snapshot_covered(&source.shared.dir) {
-        Ok(c) => c,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}\n")).into_response(),
-    };
+    let covered = basecopy::latest_snapshot_covered(&source.shared.dir)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}\n")))?;
     while (shard.exported_position() as u64) < covered {
         if started.elapsed() > EXPORT_WAIT {
-            return (
+            return Err((
                 StatusCode::SERVICE_UNAVAILABLE,
-                "the read model has not projected the newest snapshot yet\n",
-            )
-                .into_response();
+                "the read model has not projected the newest snapshot yet\n".into(),
+            ));
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let shared = Arc::clone(&source.shared);
-    let dest = PathBuf::from(q.dest);
     let result = tokio::task::spawn_blocking(move || {
         let read_model = sources.read_model.clone();
         basecopy::create_base_copy(&shared, permit, &shard, &dest, &sources, &|s| {
@@ -202,22 +276,13 @@ pub(crate) async fn route(
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 "base copy written"
             );
-            format!(
-                "base_position={} snapshot_covered={} files={} bytes={} elapsed_ms={}\n",
-                m.base_position,
-                m.snapshot_covered,
-                m.files.len(),
-                bytes,
-                started.elapsed().as_millis()
-            )
-            .into_response()
+            Ok(m)
         }
-        Ok(Err(e)) => (StatusCode::CONFLICT, format!("{e}\n")).into_response(),
-        Err(e) => (
+        Ok(Err(e)) => Err((StatusCode::CONFLICT, format!("{e}\n"))),
+        Err(e) => Err((
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("base copy task failed: {e}\n"),
-        )
-            .into_response(),
+        )),
     }
 }
 

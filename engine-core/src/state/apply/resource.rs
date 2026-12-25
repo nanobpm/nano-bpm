@@ -208,7 +208,8 @@ pub(super) fn apply_resource(state: &mut State, event: &Event) {
             // decisions) is one evaluated decision instance (Zeebe's EDI).
             if failure.is_none() {
                 for _ in evaluated_decisions.iter() {
-                    state.usage.record(
+                    crate::state::usage::fold(
+                        state,
                         Some(*evaluated_at),
                         crate::cluster_vars::DEFAULT_TENANT,
                         crate::state::usage::UsageRecord::DecisionInstance,

@@ -3550,6 +3550,7 @@ mod tests {
                     sortable: false,
                 },
             ],
+            prefix_guards: &[],
             seeds: &[],
             guards: &[],
         };
