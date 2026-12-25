@@ -402,7 +402,11 @@ fn finish(dest: &Path, manifest: &Manifest) -> Result<(), PullError> {
     // Outlives the manifest (adoption retires it) until the attach is done.
     write_atomic(dest, RECOVERING_NAME, &raw)?;
     fs::remove_file(dest.join(PULL_STATE_NAME))?;
-    sync_dir(dest)?;
+    // Every directory the pull created (e.g. `external/history-archive/p0`)
+    // and `dest`'s own entry in its parent must be durable before the marker
+    // goes: adoption later retires the manifest, so a lost directory entry
+    // could no longer be caught by copy verification.
+    crate::basecopy::sync_dirs_under(dest)?;
     fs::remove_file(dest.join(IN_PROGRESS_NAME))?;
     sync_dir(dest)?;
     Ok(())

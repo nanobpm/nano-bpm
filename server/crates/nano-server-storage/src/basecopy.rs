@@ -929,7 +929,7 @@ fn write(
 /// Fsyncs every directory under `root` (children before parents), then
 /// `root` and its parent, so the entries the copy created survive a power
 /// loss. A missing `root` is nothing to sync.
-fn sync_dirs_under(root: &Path) -> io::Result<()> {
+pub(crate) fn sync_dirs_under(root: &Path) -> io::Result<()> {
     if !root.exists() {
         return Ok(());
     }
