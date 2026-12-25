@@ -131,14 +131,16 @@ pub(crate) fn cleanup_preflight() -> Result<Vec<PathBuf>, (axum::http::StatusCod
 }
 
 /// Live storage roots the copy does not read but a cleanup must never
-/// delete: the console workspace and the projects root, which may be
-/// configured independently of the data dir (#4330 review).
+/// delete: the console workspace, the projects root and the extensions
+/// root, which may be configured independently of the data dir (#4330
+/// review).
 pub(crate) fn live_roots() -> Vec<PathBuf> {
     #[cfg(feature = "console")]
     {
         vec![
             nano_server_console::workspace::workspace_dir(),
             nano_server_console::projects::projects_root(),
+            nano_server_console::extensions::extensions_root(),
         ]
     }
     #[cfg(not(feature = "console"))]

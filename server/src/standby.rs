@@ -412,7 +412,21 @@ fn outbox_holds_only_copy_output(outbox: &Path) -> Result<(), String> {
             return Err(foreign(&path, "a symlink"));
         }
         if name == "external" && kind.is_dir() {
-            let mut dirs = vec![path];
+            // Only the labelled trees a copy writes may sit under
+            // `external/`; any other name there (an extensions root, an
+            // imported checkout) is live data, not copy output.
+            let mut dirs = Vec::new();
+            for sub in read(&path)? {
+                let sub = sub.map_err(|e| format!("cannot read {}: {e}\n", path.display()))?;
+                let p = sub.path();
+                let t = std::fs::symlink_metadata(&p)
+                    .map_err(|e| format!("cannot stat {}: {e}\n", p.display()))?
+                    .file_type();
+                if !t.is_dir() || sub.file_name() != basecopy::HISTORY_ARCHIVE_LABEL {
+                    return Err(foreign(&p, "not an external tree a base copy writes"));
+                }
+                dirs.push(p);
+            }
             while let Some(dir) = dirs.pop() {
                 for sub in read(&dir)? {
                     let sub = sub.map_err(|e| format!("cannot read {}: {e}\n", dir.display()))?;
@@ -420,6 +434,10 @@ fn outbox_holds_only_copy_output(outbox: &Path) -> Result<(), String> {
                     let t = std::fs::symlink_metadata(&p)
                         .map_err(|e| format!("cannot stat {}: {e}\n", p.display()))?
                         .file_type();
+                    // A history archive never holds a VCS checkout.
+                    if sub.file_name() == ".git" {
+                        return Err(foreign(&p, "a checkout"));
+                    }
                     if t.is_dir() {
                         dirs.push(p);
                     } else if !t.is_file() {
@@ -802,6 +820,27 @@ mod tests {
         std::fs::write(outbox.join("read-model.sqlite"), b"x").unwrap();
         std::fs::write(outbox.join(super::basecopy::IN_PROGRESS_NAME), b"").unwrap();
         assert!(super::outbox_clearable(&outbox).is_ok());
+    }
+
+    /// Under `external/` only the labels a copy writes are accepted: live
+    /// data nested there (an extensions root, an imported checkout) is
+    /// refused rather than deleted (#4330 review).
+    #[test]
+    fn foreign_trees_under_external_are_refused() {
+        for nested in [
+            "external/extensions/pack/nano.ext.json",
+            "external/checkout/nano.app.json",
+            "external/history-archive/checkout/.git/HEAD",
+            "external/stray-file",
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let outbox = tmp.path().join("copy");
+            let at = outbox.join(nested);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(&at, b"x").unwrap();
+            std::fs::write(outbox.join(super::basecopy::IN_PROGRESS_NAME), b"").unwrap();
+            assert!(super::outbox_clearable(&outbox).is_err(), "{nested}");
+        }
     }
 
     /// A symlink in a stale outbox (e.g. a workspace link to a live root
