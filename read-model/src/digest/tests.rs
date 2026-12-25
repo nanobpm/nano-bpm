@@ -822,7 +822,7 @@ fn the_repair_is_a_fixed_point_after_one_open() {
     );
     copy_store(&src, &dst);
     drop(ReadStore::open(Some(&dst)).unwrap());
-    let completion = |p: &Path| -> f64 {
+    let completion = |p: &Path| -> rusqlite::types::Value {
         Connection::open(p)
             .unwrap()
             .query_row(
@@ -833,12 +833,13 @@ fn the_repair_is_a_fixed_point_after_one_open() {
             .unwrap()
     };
     let once = completion(&dst);
-    drop(ReadStore::open(Some(&dst)).unwrap());
     assert_eq!(
-        completion(&dst).to_bits(),
-        once.to_bits(),
-        "second open changed the row"
+        once,
+        rusqlite::types::Value::Real(9_223_372_036_854_775_808.0),
+        "first open did not lift the completion to the REAL floor"
     );
+    drop(ReadStore::open(Some(&dst)).unwrap());
+    assert_eq!(completion(&dst), once, "second open changed the row");
     let (a, b) = digest_pair(&src, &dst);
     assert_eq!(a.compare(&b), HistoryComparison::FullMatch);
 }
