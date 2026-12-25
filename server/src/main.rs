@@ -27096,6 +27096,51 @@ impl ServerImpl {
         Ok(report)
     }
 
+    /// The current-lineage incumbents the other configured observers know
+    /// (#3782). An observer that does not answer adds nothing (it is lost,
+    /// like a voter); one that answers but does not report refuses the
+    /// promotion ([`observer_promotion::discovered_incumbents`]).
+    async fn discover_peer_observer_incumbents(&self) -> Result<Vec<u32>, ObserverPromotionError> {
+        let topology = self.engine.topology().clone();
+        let others: Vec<u32> = topology
+            .observers
+            .iter()
+            .copied()
+            .filter(|&o| o != topology.node_id)
+            .collect();
+        let mut answered = Vec::with_capacity(others.len());
+        let mut reported = Vec::with_capacity(others.len());
+        for &o in &others {
+            let answers = self.promotion_witness_answers(o).await;
+            answered.push(answers);
+            reported.push(if answers {
+                self.peer_observer_incumbents(o).await
+            } else {
+                None
+            });
+        }
+        nano_server_runtime::observer_promotion::discovered_incumbents(
+            &others, &answered, &reported,
+        )
+        .map_err(ObserverPromotionError::Refused)
+    }
+
+    /// One peer observer's reported current-lineage incumbents (#3782), or
+    /// `None` when it did not report them.
+    async fn peer_observer_incumbents(&self, node: u32) -> Option<Vec<u32>> {
+        let link = self.peers.link(node).await.ok()?;
+        let res = link.promotion_lineages().await.ok()?;
+        if res.status != 200 {
+            return None;
+        }
+        let list = res.body?.get("incumbents")?.as_array()?.clone();
+        let mut out = Vec::with_capacity(list.len());
+        for v in list {
+            out.push(u32::try_from(v.as_u64()?).ok()?);
+        }
+        Some(out)
+    }
+
     /// The body of [`Self::promote_observer`], run under its node-wide guard.
     async fn promote_observer_serialized(
         &self,
@@ -27105,11 +27150,17 @@ impl ServerImpl {
             decide_promotion, preflight_partitions, promotion_witnesses,
         };
         let topology = self.engine.topology().clone();
-        let voters = promotion_witnesses(
-            &topology.voters(),
-            &self.current_lineage_incumbents(topology.num_partitions),
-            topology.node_id,
-        );
+        if !topology.is_local_observer() {
+            return Err(ObserverPromotionError::Refused(
+                nano_server_runtime::observer_promotion::PromotionRefusal::NotAnObserver,
+            ));
+        }
+        // #3782: an earlier promotion this observer missed is known only to
+        // the observers that adopted it, so ask every other observer first.
+        let discovered = self.discover_peer_observer_incumbents().await?;
+        let mut incumbents = self.current_lineage_incumbents(topology.num_partitions);
+        incumbents.extend(discovered);
+        let voters = promotion_witnesses(&topology.voters(), &incumbents, topology.node_id);
         let mut reachable = Vec::with_capacity(voters.len());
         for &v in &voters {
             reachable.push(self.promotion_witness_answers(v).await);
@@ -27281,7 +27332,7 @@ impl ServerImpl {
     /// voters of each local member's membership. A previously promoted
     /// observer is not a configured voter, so these must also be unreachable
     /// before another observer may replace its lineage.
-    fn current_lineage_incumbents(&self, num_partitions: u64) -> Vec<u32> {
+    pub(crate) fn current_lineage_incumbents(&self, num_partitions: u64) -> Vec<u32> {
         let mut out = Vec::new();
         {
             let map = self
