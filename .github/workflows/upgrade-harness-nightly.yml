@@ -92,6 +92,10 @@ jobs:
           # mappings (cluster version 22) across the upgrade.
           - feature: adhoc-container-outputs-v1
             allow-unreleased: '1'
+          # #4237 (RELEASE.md section 1e2): the capability activation latch
+          # (cluster version 23) across the upgrade.
+          - feature: capability-activation-latch-v1
+            allow-unreleased: ''
           # #3954: the engine enforcement setting (#4083) turned on across a
           # rolling upgrade. The setting is not a cluster capability, so
           # `old-ref` cannot derive the release: pin the newest one that has
