@@ -860,3 +860,9 @@ fn the_repair_is_a_fixed_point_after_one_open() {
     let (a, b) = digest_pair(&src, &dst);
     assert_eq!(a.compare(&b), HistoryComparison::FullMatch);
 }
+
+/// TEMPORARY (#4457 demonstration): must fail CI; reverted in the next commit.
+#[test]
+fn deliberately_failing_gate_demonstration() {
+    panic!("deliberate failure: proves read-model (test) gates server (clippy + test)");
+}
