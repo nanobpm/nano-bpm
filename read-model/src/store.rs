@@ -17875,6 +17875,19 @@ const AGENT_HISTORY_COLS: &str = "agent_history_key, agent_instance_key, element
      history_item_id, tools_json, model, provider, is_duplicate, commit_status, \
      CAST(job_lease AS TEXT), limits_json, metrics_json, system_prompt_json";
 
+/// Decodes a stored `element_instance_keys_json` array: the one decoder of
+/// the row projection and the `elementInstanceKeys` association (#4422), so
+/// the two can never disagree. A key above `i64::MAX` (a high-partition key,
+/// serialised as its `u64`) decodes too; a malformed array decodes empty.
+pub(crate) fn decode_element_instance_keys(json: &str) -> Vec<Key> {
+    serde_json::from_str::<Vec<u64>>(json)
+        .or_else(|_| {
+            serde_json::from_str::<Vec<i64>>(json)
+                .map(|v| v.into_iter().map(|k| k as Key).collect())
+        })
+        .unwrap_or_default()
+}
+
 /// Full-record UPSERT of an [`AgentInstance`] into the `agent_instances` table.
 /// Keyed by `agent_instance_key`; on conflict the mutable state (status, metrics,
 /// tools, job key, last-updated / completion timestamps) is refreshed while the
@@ -17950,11 +17963,21 @@ fn project_agent_instance(tx: &rusqlite::Transaction, ai: &AgentInstance) -> rus
             ai.last_updated_at as i64,
             completion,
             ai.process_definition_version_tag.as_ref(),
-            element_instance_keys_json,
+            &element_instance_keys_json,
             ai.job_lease,
             ai.definition.system_prompt.as_ref().map(serde_json::to_string).transpose()
                 .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?,
         ],
+    )?;
+    // The `elementInstanceKeys` association (#4422), in the same transaction.
+    let keys: Vec<i64> = decode_element_instance_keys(&element_instance_keys_json)
+        .into_iter()
+        .map(|k| k as i64)
+        .collect();
+    crate::query::resources::agent_wait::replace_element_keys(
+        tx,
+        ai.agent_instance_key as i64,
+        &keys,
     )?;
     Ok(())
 }
@@ -18454,12 +18477,7 @@ fn map_agent_instance(r: &rusqlite::Row) -> rusqlite::Result<AgentInstanceRow> {
         last_updated_date_ms: r.get::<_, i64>(28)? as u64,
         completion_date_ms: r.get::<_, Option<i64>>(29)?.map(|v| v as u64),
         process_definition_version_tag: r.get(30)?,
-        element_instance_keys: {
-            let json: String = r.get(31)?;
-            serde_json::from_str::<Vec<i64>>(&json)
-                .map(|v| v.into_iter().map(|k| k as Key).collect())
-                .unwrap_or_default()
-        },
+        element_instance_keys: decode_element_instance_keys(&r.get::<_, String>(31)?),
         job_lease: r.get(32)?,
     })
 }
@@ -41075,6 +41093,149 @@ mod agent_instance_search_tests {
             .query_map(rusqlite::params_from_iter(args), |r| r.get::<_, String>(3))
             .unwrap();
         rows.map(Result::unwrap).collect::<Vec<_>>().join(" | ")
+    }
+
+    /// Every `(element_instance_key, agent)` pair of the association table.
+    fn element_key_pairs(store: &ReadStore) -> Vec<(i64, i64)> {
+        store
+            .with_read_conn(|c| {
+                let mut stmt = c.prepare(
+                    "SELECT element_instance_key, agent_instance_key \
+                     FROM qx_agent_instance_element_keys ORDER BY 1, 2",
+                )?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            })
+            .unwrap()
+    }
+
+    /// The pairs the stored arrays imply (the in-memory matcher's view).
+    fn expected_pairs(store: &ReadStore) -> Vec<(i64, i64)> {
+        let mut out: Vec<(i64, i64)> = store
+            .try_agent_instances()
+            .unwrap()
+            .iter()
+            .flat_map(|r| {
+                r.element_instance_keys
+                    .iter()
+                    .map(|k| (*k as i64, r.agent_instance_key as i64))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// #4422: the association holds exactly the pairs of every stored
+    /// `element_instance_keys_json` array, through re-entry (an update that
+    /// grows the array, including a high-partition key) and row deletion.
+    #[test]
+    fn element_key_association_follows_every_write() {
+        let store = store(30, 8);
+        assert_eq!(element_key_pairs(&store).len(), 60);
+        assert_eq!(element_key_pairs(&store), expected_pairs(&store));
+        // Re-entry through a non-owning element instance, and a key above
+        // `i64::MAX` (stored as a negative `i64`, as every key column is).
+        let mut a = agent(4, 8);
+        a.element_instance_keys = vec![104_000, 9_999, u64::MAX - 3];
+        let ev = Event::AgentInstanceUpdated {
+            instance_key: a.process_instance_key,
+            agent_instance: a,
+        };
+        store.export(&[&ev]).unwrap();
+        assert_eq!(element_key_pairs(&store), expected_pairs(&store));
+        assert!(element_key_pairs(&store).contains(&(9_999, 4)));
+        assert!(element_key_pairs(&store).contains(&((u64::MAX - 3) as i64, 4)));
+        assert!(!element_key_pairs(&store).contains(&(200_004, 4)));
+        // Any row delete (history deletion, prune) clears its pairs.
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "DELETE FROM agent_instances WHERE agent_instance_key <= 10",
+                [],
+            )
+            .unwrap();
+        assert_eq!(element_key_pairs(&store), expected_pairs(&store));
+        assert_eq!(element_key_pairs(&store).len(), 40);
+    }
+
+    /// #4422: a store written before the association existed (or one whose
+    /// rebuild dropped its trigger) gets it rebuilt from the arrays on open.
+    #[test]
+    fn element_key_association_is_backfilled_on_open() {
+        let dir = std::env::temp_dir().join(format!(
+            "nanobpm-agent-element-keys-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rm.db");
+        {
+            let store = ReadStore::open(Some(path.as_path())).unwrap();
+            let events: Vec<Event> = (1..=12)
+                .map(|k| Event::AgentInstanceCreated {
+                    instance_key: 1_000 + k % 50,
+                    agent_instance: agent(k, 4),
+                })
+                .collect();
+            let refs: Vec<&Event> = events.iter().collect();
+            store.export(&refs).unwrap();
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute_batch("DROP TABLE qx_agent_instance_element_keys")
+                .unwrap();
+        }
+        let store = ReadStore::open(Some(path.as_path())).unwrap();
+        assert_eq!(element_key_pairs(&store).len(), 24);
+        assert_eq!(element_key_pairs(&store), expected_pairs(&store));
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #4422: an `elementInstanceKeys` lookup on a large table seeks the
+    /// association's primary key and reads only the matching rows.
+    #[test]
+    fn element_key_lookup_reads_only_its_matches() {
+        use crate::query::resources::agent_wait::agents_for_element_keys;
+        let store = store(2_000, 0);
+        store
+            .with_read_conn(|c| {
+                let plan: Vec<String> = c
+                    .prepare(
+                        "EXPLAIN QUERY PLAN SELECT agent_instance_key \
+                         FROM qx_agent_instance_element_keys WHERE element_instance_key = 1",
+                    )?
+                    .query_map([], |r| r.get::<_, String>(3))?
+                    .collect::<rusqlite::Result<_>>()?;
+                let plan = plan.join(" | ");
+                assert!(
+                    plan.contains("SEARCH qx_agent_instance_element_keys")
+                        && !plan.contains("SCAN"),
+                    "{plan}"
+                );
+                // A non-owning (re-entry) key finds its agent.
+                let (keys, read) = agents_for_element_keys(c, &[201_234], 10)?;
+                assert_eq!(keys, Some(vec![1_234]));
+                assert_eq!(read, 1);
+                let (keys, read) = agents_for_element_keys(c, &[101_234, 100_007, 5], 10)?;
+                assert_eq!(keys, Some(vec![7, 1_234]));
+                assert_eq!(read, 2);
+                // More matches than allowed: the caller keeps its own path.
+                let (keys, _) = agents_for_element_keys(c, &[100_001, 100_002], 1)?;
+                assert_eq!(keys, None);
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]
