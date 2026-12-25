@@ -1290,13 +1290,25 @@ fn assert_recovered_from_checkpoint(c: &Cluster, id: usize, checkpoint: &[(usize
 /// over committed entries (an ex-leader's uncommitted tail is excluded by
 /// construction) makes the check neither vacuous nor timing-dependent; it is
 /// polled only to let replication and apply catch up.
-fn assert_restarted_matches_prefix(c: &Cluster, id: usize) {
+///
+/// A member that caught up by snapshot install holds no Raft entry through
+/// the snapshot (the install purges its whole log), and neither does a peer
+/// that purged eagerly, so a pair can share no committed interval until new
+/// entries commit (#4445). With `drive`, whenever a pair shares no non-empty
+/// interval the check commits fresh `demo` instances on every partition
+/// through `id` (keys appended to `drive`) and polls again; without it (a
+/// test whose creates may be refused) it only polls. A missing interval
+/// never passes: it keeps polling until the deadline fails the test, and a
+/// differing interval fails at once.
+fn assert_restarted_matches_prefix(c: &Cluster, id: usize, mut drive: Option<&mut Vec<String>>) {
     use std::collections::BTreeMap;
     for p in 0..PARTITIONS as usize {
         let deadline = Instant::now() + Duration::from_secs(60);
         let mut target: Option<i128> = None;
         let mut last = String::from("no /debug/raft answer yet");
+        let mut last_drive: Option<Instant> = None;
         loop {
+            let mut starved = false;
             let done = (|| {
                 let mine = raft_status(c, id)?[p];
                 if target.is_none() {
@@ -1339,6 +1351,7 @@ fn assert_restarted_matches_prefix(c: &Cluster, id: usize) {
                     // equal payloads. Disjoint or empty logs keep polling.
                     let (Some(a), Some(b)) = (logs[id].keys().next(), theirs.keys().next()) else {
                         last = format!("node {id} or node {other} holds no committed batch");
+                        starved = true;
                         return None;
                     };
                     let lo = *a.max(b);
@@ -1346,6 +1359,7 @@ fn assert_restarted_matches_prefix(c: &Cluster, id: usize) {
                     let their_iv: Vec<_> = theirs.range(lo..).collect();
                     if mine_iv.is_empty() {
                         last = format!("no shared committed interval with node {other}");
+                        starved = true;
                         return None;
                     }
                     if mine_iv != their_iv {
@@ -1360,6 +1374,16 @@ fn assert_restarted_matches_prefix(c: &Cluster, id: usize) {
             })();
             if done.is_some() {
                 break;
+            }
+            if starved
+                && let Some(keys) = drive.as_deref_mut()
+                && last_drive.is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+            {
+                // New committed entries on every partition give each pair a
+                // shared interval past any snapshot install or purge.
+                keys.extend(create_on_every_partition(c, id, "demo"));
+                last_drive = Some(Instant::now());
+                continue;
             }
             if Instant::now() >= deadline {
                 panic!(
@@ -1694,7 +1718,7 @@ fn capability_latch_survives_a_real_mixed_binary_rolling_upgrade() {
         // Drive traffic; `assert_fresh_digest_claims` adds bounded extra
         // creates until every partition and member holds a fresh claim.
         keys.extend(create_instances(&c, (id + 1) % NODES, PARTITIONS as usize));
-        assert_restarted_matches_prefix(&c, id);
+        assert_restarted_matches_prefix(&c, id, Some(&mut keys));
         assert_fresh_digest_claims(&c, &before, id, &mut keys);
         assert_visible_everywhere(&mut c, &keys);
         c.assert_no_divergence(&format!("after post-latch recovery of node {id}"));
@@ -2949,7 +2973,7 @@ fn adhoc_script_tools_survive_a_real_rolling_upgrade() {
         wait_ready(&c, id);
         assert_recovered_from_checkpoint(&c, id, &checkpoint);
         keys.extend(create_instances(&c, (id + 1) % NODES, PARTITIONS as usize));
-        assert_restarted_matches_prefix(&c, id);
+        assert_restarted_matches_prefix(&c, id, Some(&mut keys));
         // Every partition and member holds a fresh, locally applied digest
         // claim, so the no-divergence check below compares restored state.
         assert_fresh_digest_claims(&c, &before, id, &mut keys);
@@ -3233,7 +3257,7 @@ fn adhoc_container_outputs_survive_a_real_rolling_upgrade() {
         wait_ready(&c, id);
         assert_recovered_from_checkpoint(&c, id, &checkpoint);
         keys.extend(create_instances(&c, (id + 1) % NODES, PARTITIONS as usize));
-        assert_restarted_matches_prefix(&c, id);
+        assert_restarted_matches_prefix(&c, id, Some(&mut keys));
         assert_fresh_digest_claims(&c, &before, id, &mut keys);
         assert_visible_everywhere(&mut c, &keys);
         c.assert_no_divergence(&format!("after snapshot recovery of node {id}"));
@@ -3805,7 +3829,7 @@ fn scope_teardown_stages_survive_a_real_rolling_upgrade() {
         wait_ready(&c, id);
         assert_recovered_from_checkpoint(&c, id, &checkpoint);
         keys.extend(create_instances(&c, (id + 1) % NODES, PARTITIONS as usize));
-        assert_restarted_matches_prefix(&c, id);
+        assert_restarted_matches_prefix(&c, id, Some(&mut keys));
         assert_state_on(&mut c, &[id], &probes, "COMPLETED");
         assert_visible_everywhere(&mut c, &keys);
         assert_eq!(
@@ -3824,7 +3848,7 @@ fn scope_teardown_stages_survive_a_real_rolling_upgrade() {
         c.start(id, Bin::New);
         wait_ready(&c, id);
         keys.extend(create_on_every_partition(&c, (id + 1) % NODES, "demo"));
-        assert_restarted_matches_prefix(&c, id);
+        assert_restarted_matches_prefix(&c, id, Some(&mut keys));
     }
     let lagging = 2;
     let up = [0, 1];
@@ -3895,7 +3919,7 @@ fn scope_teardown_stages_survive_a_real_rolling_upgrade() {
     c.start(lagging, Bin::New);
     wait_ready(&c, lagging);
     keys.extend(create_on_every_partition(&c, lagging, "demo"));
-    assert_restarted_matches_prefix(&c, lagging);
+    assert_restarted_matches_prefix(&c, lagging, Some(&mut keys));
     let data = c.members[lagging].data.clone();
     drive_until_covered(
         &mut c,
@@ -3915,7 +3939,7 @@ fn scope_teardown_stages_survive_a_real_rolling_upgrade() {
     wait_ready(&c, lagging);
     wait_all_partitions_led(&c);
     keys.extend(create_on_every_partition(&c, lagging, "demo"));
-    assert_restarted_matches_prefix(&c, lagging);
+    assert_restarted_matches_prefix(&c, lagging, Some(&mut keys));
     assert_state_on(&mut c, &all, &probes, "COMPLETED");
     assert_visible_everywhere(&mut c, &keys);
     c.assert_no_divergence("after the rollback attempt");
@@ -4595,7 +4619,7 @@ fn signal_output_staging_survives_a_real_rolling_upgrade() {
         c.start(id, Bin::New);
         wait_ready(&c, id);
         // Wait for the restarted member to catch up before reading its log.
-        assert_restarted_matches_prefix(&c, id);
+        assert_restarted_matches_prefix(&c, id, Some(&mut keys));
         let log = strip_ansi(&c.log_of_boot(id, c.last_boot(id)));
         let recovered = log.lines().filter(|l| l.contains(RECOVERED)).count();
         assert!(
@@ -4949,7 +4973,7 @@ fn engine_enforcement_turns_on_across_a_real_rolling_upgrade() {
     // unrelated stamp. The fence-specific rollback check is case 2 of
     // https://github.com/nanobpm/nano-bpm/issues/3954; the fence and its
     // stamp are pinned at unit level in `nano-server-raft`.
-    assert_restarted_matches_prefix(&c, 2);
+    assert_restarted_matches_prefix(&c, 2, None);
     c.kill(2);
     c.start(2, Bin::Old);
     await_rollback_refusal(&mut c, 2, "enforcing post-upgrade data");
@@ -5706,7 +5730,7 @@ fn oversized_scope_teardown_is_staged_after_a_real_rolling_upgrade() {
     // No snapshot was taken, so it replays all of it: over 2 GB.
     wait_ready_within(OVERSIZED_LIMIT, &c, owner);
     keys.extend(create_on_every_partition(&c, owner, "demo"));
-    assert_restarted_matches_prefix(&c, owner);
+    assert_restarted_matches_prefix(&c, owner, Some(&mut keys));
     assert_state_on(&mut c, &all, &probes, "COMPLETED");
     assert_visible_everywhere(&mut c, &keys);
     c.assert_no_divergence("after replaying the oversized teardown");
