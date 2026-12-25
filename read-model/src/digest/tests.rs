@@ -262,7 +262,7 @@ fn digests_match_across_a_read_model_migration() {
     not_compared.extend(
         UNGATED_REPAIRS
             .iter()
-            .map(|(t, c)| NotCompared::Column(t.to_string(), c.to_string())),
+            .map(|r| NotCompared::Column(r.table.to_string(), r.column.to_string())),
     );
     assert_eq!(
         a.compare(&b),
@@ -680,7 +680,12 @@ fn a_cross_version_plan_leaves_out_every_ungated_repair() {
         ),
     ];
     let plan = DigestPlan::between(&schema(55, tables), &schema(56, tables)).unwrap();
-    for (t, c) in UNGATED_REPAIRS {
+    for UngatedRepair {
+        table: t,
+        column: c,
+        ..
+    } in UNGATED_REPAIRS
+    {
         assert!(
             plan.not_compared
                 .contains(&NotCompared::Column(t.to_string(), c.to_string())),
@@ -696,10 +701,145 @@ fn ungated_repairs_name_real_columns() {
     let path = dir.file("s.sqlite");
     drop(ReadStore::open(Some(&path)).unwrap());
     let info = schema_info(&open_for_digest(&path).unwrap()).unwrap();
-    for (t, c) in UNGATED_REPAIRS {
+    for UngatedRepair {
+        table: t,
+        column: c,
+        ..
+    } in UNGATED_REPAIRS
+    {
         assert!(
             info.tables.get(*t).is_some_and(|cols| cols.contains(*c)),
             "{t}.{c} is not in the schema"
         );
     }
+}
+
+/// Rows an older release wrote with every legacy shape the on-open repair
+/// rewrites, beside rows it leaves alone.
+fn seed_legacy_timestamps(path: &Path) {
+    exec(
+        path,
+        "INSERT INTO incidents (key, instance_key, element_instance_key, element_id, \
+         kind, state, reason, created_at_ms, process_definition_id, \
+         process_definition_key) VALUES (1, 10, 11, 'a', 0, 0, 'r', 7, 'p', 1), \
+         (2, 10, 12, 'b', 0, 0, 'r', -1, 'p', 1); \
+         INSERT INTO user_tasks (key, instance_key, element_instance_key, element_id, \
+         state, created_at_ms, process_definition_id, process_definition_key, \
+         process_definition_version, completion_date_ms) VALUES \
+         (1, 10, 11, 'a', 0, 5, 'p', '1', 1, NULL), \
+         (2, 10, 12, 'b', 0, -1, 'p', '1', 1, NULL), \
+         (3, 10, 13, 'c', 1, -1, 'p', '1', 1, -1), \
+         (4, 10, 14, 'd', 1, 5, 'p', '1', 1, 7), \
+         (5, 10, 15, 'e', 1, -1, 'p', '1', 1, 5000), \
+         (6, 10, 16, 'f', 1, 9, 'p', '1', 1, 3), \
+         (7, 10, 17, 'g', 1, 9, 'p', '1', 1, -4);",
+    );
+}
+
+/// #4402: the repairs run on every open, so two faithful copies at one
+/// schema version differ in raw values when only one was opened by this
+/// release. The digest must see through that, and still hash the columns.
+#[test]
+fn an_unrepaired_copy_fully_matches_its_repaired_copy() {
+    let dir = TempDir::new("unrepaired");
+    let (src, dst) = (dir.file("src.sqlite"), dir.file("dst.sqlite"));
+    seeded_store(&src, 3);
+    seed_legacy_timestamps(&src);
+    copy_store(&src, &dst);
+    drop(ReadStore::open(Some(&dst)).unwrap());
+    let raw = |p: &Path| -> i64 {
+        Connection::open(p)
+            .unwrap()
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM incidents WHERE created_at_ms < 0) + \
+                 (SELECT COUNT(*) FROM user_tasks WHERE created_at_ms < 0 \
+                  OR completion_date_ms < created_at_ms)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!((raw(&src), raw(&dst)), (6, 0), "only the copy was repaired");
+    let (a, b) = digest_pair(&src, &dst);
+    assert_eq!(a.compare(&b), HistoryComparison::FullMatch);
+    assert_eq!(raw(&src), 6, "digesting never writes the repair");
+
+    // A shifted value in each repaired column still fails the check.
+    for UngatedRepair { table, column, .. } in UNGATED_REPAIRS {
+        let bad = dir.file(&format!("{table}-{column}.sqlite"));
+        copy_store(&dst, &bad);
+        let key = if *table == "incidents" { 1 } else { 4 };
+        exec(
+            &bad,
+            &format!("UPDATE {table} SET {column} = {column} + 1 WHERE key = {key}"),
+        );
+        let (a, b) = digest_pair(&src, &bad);
+        assert_eq!(a.mismatches(&b), vec![table.to_string()], "{column}");
+    }
+}
+
+/// #4411 review: the floor applies even when the plan hashes the repaired
+/// column without its floor, so opening a copy never changes its digest.
+#[test]
+fn a_completion_only_projection_still_applies_the_floor() {
+    let dir = TempDir::new("projection");
+    let (src, dst) = (dir.file("src.sqlite"), dir.file("dst.sqlite"));
+    seeded_store(&src, 1);
+    seed_legacy_timestamps(&src);
+    copy_store(&src, &dst);
+    drop(ReadStore::open(Some(&dst)).unwrap());
+    let (ca, cb) = (
+        open_for_digest(&src).unwrap(),
+        open_for_digest(&dst).unwrap(),
+    );
+    let mut plan = DigestPlan::full(&schema_info(&ca).unwrap());
+    plan.tables.retain(|t, _| t == "user_tasks");
+    plan.tables.insert(
+        "user_tasks".to_string(),
+        ["key", "completion_date_ms"]
+            .iter()
+            .map(|c| c.to_string())
+            .collect(),
+    );
+    let (a, b) = (digest(&ca, &plan).unwrap(), digest(&cb, &plan).unwrap());
+    assert_eq!(a.compare(&b), HistoryComparison::FullMatch);
+}
+
+/// #4411 review: a creation stored as a `REAL` past `i64::MAX` with a wrapped
+/// completion is repaired in one pass, so a second open changes nothing and
+/// the unrepaired copy digests as the opened one.
+#[test]
+fn the_repair_is_a_fixed_point_after_one_open() {
+    let dir = TempDir::new("fixed-point");
+    let (src, dst) = (dir.file("src.sqlite"), dir.file("dst.sqlite"));
+    seeded_store(&src, 1);
+    exec(
+        &src,
+        "INSERT INTO user_tasks (key, instance_key, element_instance_key, element_id, \
+         state, created_at_ms, process_definition_id, process_definition_key, \
+         process_definition_version, completion_date_ms) VALUES \
+         (8, 10, 18, 'h', 1, 9223372036854775808.0, 'p', '1', 1, -1);",
+    );
+    copy_store(&src, &dst);
+    drop(ReadStore::open(Some(&dst)).unwrap());
+    let completion = |p: &Path| -> rusqlite::types::Value {
+        Connection::open(p)
+            .unwrap()
+            .query_row(
+                "SELECT completion_date_ms FROM user_tasks WHERE key = 8",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    let once = completion(&dst);
+    assert_eq!(
+        once,
+        rusqlite::types::Value::Real(9_223_372_036_854_775_808.0),
+        "first open did not lift the completion to the REAL floor"
+    );
+    drop(ReadStore::open(Some(&dst)).unwrap());
+    assert_eq!(completion(&dst), once, "second open changed the row");
+    let (a, b) = digest_pair(&src, &dst);
+    assert_eq!(a.compare(&b), HistoryComparison::FullMatch);
 }
