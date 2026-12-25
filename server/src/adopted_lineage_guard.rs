@@ -85,26 +85,39 @@ pub(crate) fn pin_before_publish(
     }
 }
 
-/// The leader of the receiver's own adoption pin that the sender guard also
-/// admits (#4303 review). Pure. A hand-off reserved with no prior promotion
-/// announcement pins the incumbent while the promotion register is absent or
-/// names another leader; without this the guard would refuse the
-/// incumbent's snapshot and append RPCs to the empty receiver, so it could
-/// never catch up. Only a pin at least as new as the register counts: a
-/// newer adoption the register already records keeps fencing an older pin.
-pub(crate) fn pin_leader_admitted(
+/// The single leader the sender guard admits besides the receiver's
+/// members (#4303 review). Pure. The promotion register and the receiver's
+/// own adoption pin each name a `(epoch, leader)`; a hand-off reserved with
+/// no prior promotion announcement pins the incumbent while the register is
+/// absent or names another leader. Exactly one is authoritative: the winner
+/// under [`crate::fence::wins`] (higher epoch, then the lower node id), so a
+/// defeated leader can never seed the receiver with the wrong lineage.
+pub(crate) fn admitted_leader(
     register: Option<(u64, u64)>,
     pin: Option<(u64, u64)>,
     no_leader: u64,
 ) -> Option<u64> {
-    let (pin_epoch, pin_leader) = pin?;
-    if pin_leader == no_leader {
-        return None;
+    let register = register.filter(|(_, l)| *l != no_leader);
+    let pin = pin.filter(|(_, l)| *l != no_leader);
+    match (register, pin) {
+        (Some((re, rl)), Some((pe, pl))) => {
+            if crate::fence::wins(pe, pl, re, rl) {
+                Some(rl)
+            } else {
+                Some(pl)
+            }
+        }
+        (Some((_, rl)), None) => Some(rl),
+        (None, Some((_, pl))) => Some(pl),
+        (None, None) => None,
     }
-    match register {
-        Some((reg_epoch, _)) if reg_epoch > pin_epoch => None,
-        _ => Some(pin_leader),
-    }
+}
+
+/// Whether a durable hand-off receiver registered for `registered` (`None`:
+/// unknown) may serve a hand-off from `incumbent` (#4303 review). Pure. An
+/// unbound registration is accepted (it is dropped on a clean failure).
+pub(crate) fn receiver_bound_to(registered: Option<u64>, incumbent: u64) -> bool {
+    registered.is_none_or(|r| r == incumbent)
 }
 
 /// Whether a fresh receiver rebuilt for a reserved hand-off target goes onto
@@ -256,10 +269,10 @@ pub(crate) fn recovered_core_is_handoff_receiver(
 #[cfg(test)]
 mod tests {
     use super::{
-        PinRelease, RecordState, discard_old_log_after_publish, fresh_receiver_goes_durable,
-        is_durable_handoff_target, pin_advances, pin_before_publish, pin_leader_admitted,
-        pin_release, recovered_core_is_handoff_receiver, recovery_rebuild, refuses,
-        sole_voter_election_blocked, volatile_voter_refuses_recovery,
+        PinRelease, RecordState, admitted_leader, discard_old_log_after_publish,
+        fresh_receiver_goes_durable, is_durable_handoff_target, pin_advances, pin_before_publish,
+        pin_release, receiver_bound_to, recovered_core_is_handoff_receiver, recovery_rebuild,
+        refuses, sole_voter_election_blocked, volatile_voter_refuses_recovery,
     };
 
     /// #4280 review: only a non-adopted disposable-mode voter whose core ran
@@ -454,12 +467,19 @@ mod tests {
     #[test]
     fn a_handoff_pin_admits_its_incumbent_unless_a_newer_register_fences_it() {
         const NL: u64 = u64::MAX;
-        assert_eq!(pin_leader_admitted(None, Some((6, 3)), NL), Some(3));
-        assert_eq!(pin_leader_admitted(Some((4, 1)), Some((6, 3)), NL), Some(3));
-        assert_eq!(pin_leader_admitted(Some((6, 1)), Some((6, 3)), NL), Some(3));
-        assert_eq!(pin_leader_admitted(Some((7, 1)), Some((6, 3)), NL), None);
-        assert_eq!(pin_leader_admitted(None, Some((6, NL)), NL), None);
-        assert_eq!(pin_leader_admitted(Some((1, 1)), None, NL), None);
+        assert_eq!(admitted_leader(None, Some((6, 3)), NL), Some(3));
+        // #4303 review: exactly one leader, the `fence::wins` winner.
+        assert_eq!(admitted_leader(Some((4, 1)), Some((6, 3)), NL), Some(3));
+        assert_eq!(admitted_leader(Some((6, 1)), Some((6, 3)), NL), Some(1));
+        assert_eq!(admitted_leader(Some((6, 3)), Some((6, 1)), NL), Some(1));
+        assert_eq!(admitted_leader(Some((7, 1)), Some((6, 3)), NL), Some(1));
+        assert_eq!(admitted_leader(Some((6, 3)), Some((6, 3)), NL), Some(3));
+        assert_eq!(admitted_leader(None, Some((6, NL)), NL), None);
+        assert_eq!(admitted_leader(Some((1, 1)), None, NL), Some(1));
+        assert_eq!(admitted_leader(Some((1, NL)), Some((0, 2)), NL), Some(2));
+        assert!(receiver_bound_to(Some(3), 3));
+        assert!(!receiver_bound_to(Some(3), 1));
+        assert!(receiver_bound_to(None, 1));
     }
 
     /// Exhaustive up to 4 nodes: refusal happens exactly when pinned and the

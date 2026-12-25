@@ -660,14 +660,11 @@ impl ServerImpl {
             .unwrap_or_else(|e| e.into_inner())
             .get(&p)
             .copied();
-        let register_leader = register.map(|(_, leader)| leader);
-        // #4303 review: a hand-off pin names its incumbent even when the
-        // register does not (no prior promotion announcement).
-        let pin_leader = crate::adopted_lineage_guard::pin_leader_admitted(
-            register,
-            pin,
-            crate::fence::NO_LEADER,
-        );
+        // #4303 review: exactly one leader is admitted, the winner of the
+        // register and the pin under `fence::wins` (a hand-off pin names its
+        // incumbent even when the register does not).
+        let admitted =
+            crate::adopted_lineage_guard::admitted_leader(register, pin, crate::fence::NO_LEADER);
         let members: Vec<u64> = part
             .raft
             .with_raft_state(|s| {
@@ -678,12 +675,10 @@ impl ServerImpl {
             })
             .await
             .map_err(|e| format!("cannot read the membership of partition {p}: {e}"))?;
-        if crate::adopted_lineage_guard::refuses(pinned, register_leader, &members, sender)
-            && crate::adopted_lineage_guard::refuses(pinned, pin_leader, &members, sender)
-        {
+        if crate::adopted_lineage_guard::refuses(pinned, admitted, &members, sender) {
             return Err(format!(
                 "raft rpc from node {sender:?} refused: partition {p} follows the adopted \
-                 lineage of node {register_leader:?}, and the sender is outside it (#3704)"
+                 lineage of node {admitted:?}, and the sender is outside it (#3704)"
             ));
         }
         Ok(())
@@ -970,24 +965,53 @@ impl ServerImpl {
     }
 
     /// Records `part` as the fresh durable hand-off receiver of `p` (#4303
-    /// review), built on an emptied member directory: the only core that
-    /// may receive the vote (see [`Self::is_durable_handoff_receiver`]).
+    /// review), built on an emptied member directory for the hand-off from
+    /// `incumbent` (`None`: unknown): the only core that may receive the vote
+    /// (see [`Self::is_durable_handoff_receiver`]).
     pub(crate) fn note_durable_handoff_receiver(
         &self,
         p: u64,
         part: &Arc<crate::raft::RaftPartition>,
+        incumbent: Option<u64>,
     ) {
         self.durable_handoff_receiver
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(p, Arc::downgrade(part));
+            .insert(p, (Arc::downgrade(part), incumbent));
     }
 
-    /// Ends this node's hand-off attempt of `p` (#3479 / #4303 review): the
-    /// single place that forgets both its in-memory reservation and its
-    /// durable-receiver registration, so neither outlives the attempt. A
-    /// later hand-off (possibly from a different incumbent) then never
-    /// confirms on a receiver built for this one, and rebuilds its own.
+    /// The incumbent the registered durable receiver of `p` was built for.
+    pub(crate) fn durable_handoff_receiver_incumbent(&self, p: u64) -> Option<u64> {
+        self.durable_handoff_receiver
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&p)
+            .and_then(|(_, i)| *i)
+    }
+
+    /// Forgets this node's in-memory hand-off reservation of `p` after a
+    /// clean failure (#3479 review). The durable-receiver registration is
+    /// bound to its incumbent and survives, so a retry by the same incumbent
+    /// keeps the receiver's accumulated snapshot and log (#4303 review); an
+    /// unbound registration (`None` incumbent) is dropped, so no other
+    /// incumbent can ever confirm on it.
+    pub(crate) fn end_handoff_reservation(&self, p: u64) {
+        self.handoff_reservation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&p);
+        let mut reg = self
+            .durable_handoff_receiver
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if reg.get(&p).is_some_and(|(_, i)| i.is_none()) {
+            reg.remove(&p);
+        }
+    }
+
+    /// Ends this node's hand-off of `p` on completion (#3479 / #4303 review):
+    /// forgets both its in-memory reservation and its durable-receiver
+    /// registration, so a later hand-off never confirms on this receiver.
     pub(crate) fn end_handoff_attempt(&self, p: u64) {
         self.handoff_reservation
             .lock()
@@ -1013,7 +1037,23 @@ impl ServerImpl {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .get(&p)
-                .is_some_and(|w| std::ptr::eq(w.as_ptr(), Arc::as_ptr(core)))
+                .is_some_and(|(w, _)| std::ptr::eq(w.as_ptr(), Arc::as_ptr(core)))
+    }
+
+    /// Whether `core` is the durable receiver built for the hand-off of `p`
+    /// from `incumbent` (#4303 review): a receiver built for another
+    /// incumbent holds that one's lineage and must be rebuilt.
+    pub(crate) fn is_durable_handoff_receiver_of(
+        &self,
+        p: u64,
+        core: &Arc<crate::raft::RaftPartition>,
+        incumbent: u64,
+    ) -> bool {
+        self.is_durable_handoff_receiver(p, core)
+            && crate::adopted_lineage_guard::receiver_bound_to(
+                self.durable_handoff_receiver_incumbent(p),
+                incumbent,
+            )
     }
 
     /// Whether this node confirmed a hand-off of `p` this process lifetime
@@ -1321,7 +1361,7 @@ impl ServerImpl {
                 // the reserved member directory IS the hand-off receiver:
                 // register it before publication, so a retry never rebuilds it.
                 if handoff_receiver {
-                    self.note_durable_handoff_receiver(p, &part);
+                    self.note_durable_handoff_receiver(p, &part, Some(adopted.leader));
                 }
                 // #4280 review: a reserved hand-off may complete on this
                 // replacement; it accepts no proposal until the durable

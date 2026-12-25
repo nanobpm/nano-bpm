@@ -2273,6 +2273,11 @@ type BroadcastRoutingGate = Arc<
     >,
 >;
 
+/// Per partition, the durable hand-off receiver core (Weak) and the
+/// incumbent it was built for (`None`: unknown; #4303 review).
+type DurableHandoffReceivers =
+    std::collections::HashMap<u64, (std::sync::Weak<crate::raft::RaftPartition>, Option<u64>)>;
+
 #[derive(Clone)]
 pub struct ServerImpl {
     engine: Partitions,
@@ -2812,12 +2817,11 @@ pub struct ServerImpl {
     /// hand-off receiver (on an emptied member directory). Only that core
     /// carries the incumbent's lineage; any other durable core (e.g. a
     /// predecessor whose retirement timed out) is of the old lineage and
-    /// must never receive the vote. Weak: a replaced core drops out.
-    durable_handoff_receiver: Arc<
-        std::sync::Mutex<
-            std::collections::HashMap<u64, std::sync::Weak<crate::raft::RaftPartition>>,
-        >,
-    >,
+    /// must never receive the vote. Weak: a replaced core drops out. The
+    /// second field is the incumbent the receiver was built for (`None`:
+    /// unknown), so a clean failure keeps that incumbent's catch-up progress
+    /// while a different incumbent rebuilds.
+    durable_handoff_receiver: Arc<std::sync::Mutex<DurableHandoffReceivers>>,
     /// Bounded ceiling (milliseconds) on the per-partition completion write-pause
     /// during a leadership hand-off catch-up (`NANOBPMN_HANDOFF_WRITE_PAUSE_MS`,
     /// default 2000; `0` disables the completion pause, leaving only the
@@ -27910,6 +27914,14 @@ impl ServerImpl {
         } else {
             None
         };
+        let incumbent = incumbent_node.unwrap_or_else(|| {
+            self.promotion_epoch
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&partition)
+                .map(|(_, leader)| *leader)
+                .unwrap_or(u64::MAX)
+        });
         {
             let cur = self.raft.get(partition);
             if handoff_receiver_needs_rebuild(
@@ -27917,16 +27929,8 @@ impl ServerImpl {
                 self.i_lead_raft(partition),
                 member_dir.is_some(),
                 cur.as_ref()
-                    .is_some_and(|c| self.is_durable_handoff_receiver(partition, c)),
+                    .is_some_and(|c| self.is_durable_handoff_receiver_of(partition, c, incumbent)),
             ) {
-                let incumbent = incumbent_node.unwrap_or_else(|| {
-                    self.promotion_epoch
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .get(&partition)
-                        .map(|(_, leader)| *leader)
-                        .unwrap_or(u64::MAX)
-                });
                 let guard = self.partition_rebuild_lock(partition).lock_owned().await;
                 if !self
                     .rebuild_as_receiver_on(partition, incumbent, None, guard, member_dir.clone())
@@ -28106,8 +28110,10 @@ impl ServerImpl {
         } else {
             pending.remove(&partition);
             // A clean failure ends this hand-off: a later attempt is a new
-            // hand-off and must not reuse its reservation (#3479 review).
-            self.end_handoff_attempt(partition);
+            // hand-off and must not reuse its reservation (#3479 review). The
+            // receiver keeps its incumbent-bound registration, so a retry by
+            // the SAME incumbent resumes its catch-up progress (#4303 review).
+            self.end_handoff_reservation(partition);
         }
     }
 
@@ -29250,7 +29256,7 @@ impl ServerImpl {
             Ok(part) => {
                 let part = Arc::new(part);
                 if replacement_durable {
-                    self.note_durable_handoff_receiver(p, &part);
+                    self.note_durable_handoff_receiver(p, &part, Some(leader_node));
                 }
                 // #3704 review: pin, then publish (see the helper).
                 self.publish_rebuilt_receiver(
@@ -29406,6 +29412,7 @@ impl ServerImpl {
             .raft
             .get(p)
             .is_some_and(|old| self.is_durable_handoff_receiver(p, &old));
+        let predecessor_incumbent = self.durable_handoff_receiver_incumbent(p);
         let Some((adopted_receiver, disposable, durable_voter)) =
             self.adopted_recovery_gate(p, me).await
         else {
@@ -29552,7 +29559,7 @@ impl ServerImpl {
                 );
                 let part = Arc::new(part);
                 if handoff_receiver {
-                    self.note_durable_handoff_receiver(p, &part);
+                    self.note_durable_handoff_receiver(p, &part, predecessor_incumbent);
                 }
                 // #3704 / #4280 review: pin, hold, then publish (see the helper).
                 self.publish_recovered_group(

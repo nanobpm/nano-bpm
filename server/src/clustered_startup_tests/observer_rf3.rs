@@ -3958,10 +3958,9 @@ async fn a_committed_promotion_keeps_a_newer_adoption_pin() {
     shutdown_cluster(&nodes, handles).await;
 }
 
-/// #4303 review: the durable-receiver registration ends with the hand-off
-/// attempt (a completion or a clean failure), so a later hand-off from a
-/// different incumbent can never confirm on a receiver built for this one.
-/// Red before the fix: the Weak registration survived the completion.
+/// #4303 review: the durable-receiver registration is bound to its
+/// incumbent: a clean failure keeps it for that incumbent's retry, a
+/// different incumbent never confirms on it, and a completion ends it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_handoff_receiver_registration_ends_with_the_attempt() {
     let (nodes, _peers, handles) = boot_observer_cluster(ReplicationMode::LeaderDurable).await;
@@ -3978,11 +3977,16 @@ async fn a_handoff_receiver_registration_ends_with_the_attempt() {
     let receiver = node.raft_registry().get(p).expect("hand-off receiver");
     assert!(node.is_durable_handoff_receiver(p, &receiver), "registered");
     node.handle_handoff_failed(p, false, "test".into()).await;
+    // #4303 review: a clean failure keeps the receiver for a retry by the
+    // SAME incumbent (its catch-up progress survives), never for another.
     assert!(
-        !node.is_durable_handoff_receiver(p, &receiver),
-        "a clean failure ends the registration"
+        node.is_durable_handoff_receiver_of(p, &receiver, observer),
+        "a clean failure keeps the same incumbent's receiver"
     );
-    node.note_durable_handoff_receiver(p, &receiver);
+    assert!(
+        !node.is_durable_handoff_receiver_of(p, &receiver, observer + 1),
+        "a different incumbent never confirms on it"
+    );
     node.handle_handoff_complete(p, 100, 1).await;
     assert!(
         !node.is_durable_handoff_receiver(p, &receiver),
