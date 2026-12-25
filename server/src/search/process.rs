@@ -511,10 +511,10 @@ impl ServerImpl {
             }
         }
         // The whole-table fallback: scan admission on a blocking worker
-        // (#4392). The unfiltered positional page (an indexed page plus the
-        // O(1) count) and a key-narrowed filter never walk the table, so
-        // they skip it.
-        let selective = positional_unfiltered || process_instance_fallback_is_selective(query_body);
+        // (#4392). Every page the unfiltered key-ordered fast path serves
+        // (an indexed page plus the O(1) count, at any offset) and a
+        // key-narrowed filter never walk the table, so they skip it.
+        let selective = unrestricted_instance_fallback_is_selective(query_body);
         let server = self.clone();
         let body = body.clone();
         super::read_blocking(selective, move || {
@@ -851,6 +851,16 @@ mod tests;
 /// (a key point lookup) rather than possibly the whole table: the read model's
 /// own pushdown selectivity, and no facet that reads live secondary tables
 /// (variables, element instances, jobs, incidents) (#4392).
+/// [`process_instance_fallback_is_selective`] for an unrestricted caller:
+/// also every request the unfiltered key-ordered fast path serves, by that
+/// path's own eligibility check (#4392).
+fn unrestricted_instance_fallback_is_selective(
+    body: Option<&models::ProcessInstanceSearchQuery>,
+) -> bool {
+    nanobpmn_search::process_instance::is_unfiltered_store_page(body)
+        || process_instance_fallback_is_selective(body)
+}
+
 fn process_instance_fallback_is_selective(
     body: Option<&models::ProcessInstanceSearchQuery>,
 ) -> bool {

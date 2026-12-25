@@ -664,3 +664,32 @@ fn only_a_key_narrowed_instance_filter_skips_scan_admission() {
         })
     ))));
 }
+
+/// Every page the unfiltered key-ordered fast path serves skips scan
+/// admission, not just the first: a nonzero offset is an indexed page too
+/// (#4392). A filtered or field-sorted page still queues.
+#[test]
+fn an_unfiltered_offset_page_skips_scan_admission() {
+    let q = |v: serde_json::Value| -> models::ProcessInstanceSearchQuery {
+        serde_json::from_value(v).unwrap()
+    };
+    assert!(unrestricted_instance_fallback_is_selective(None));
+    assert!(unrestricted_instance_fallback_is_selective(Some(&q(
+        serde_json::json!({"page": {"from": 20, "limit": 20}})
+    ))));
+    assert!(unrestricted_instance_fallback_is_selective(Some(&q(
+        serde_json::json!({
+            "page": {"from": 20, "limit": 20},
+            "sort": [{"field": "processInstanceKey", "order": "DESC"}]
+        })
+    ))));
+    assert!(!unrestricted_instance_fallback_is_selective(Some(&q(
+        serde_json::json!({"page": {"from": 20, "limit": 20}, "filter": {"state": "ACTIVE"}})
+    ))));
+    assert!(!unrestricted_instance_fallback_is_selective(Some(&q(
+        serde_json::json!({
+            "page": {"from": 20, "limit": 20},
+            "sort": [{"field": "startDate"}]
+        })
+    ))));
+}
