@@ -157,6 +157,10 @@ pub(super) struct Batcher {
     /// predicate the batcher stamps envelopes with (#1986).
     gate_raft: openraft::Raft<RaftConfig>,
     gate_transport: Arc<dyn RaftTransport>,
+    /// Whether every submission is refused (#3590, #3772). It lives here, at
+    /// the one boundary every proposer shares, so an internal proposer (the
+    /// orphan drainer) cannot bypass it.
+    held: Arc<tokio::sync::watch::Sender<bool>>,
 }
 
 /// The cluster-wide rolling-upgrade gate for a replicated capability envelope
@@ -1124,9 +1128,29 @@ impl Batcher {
             engine,
             gate_raft,
             gate_transport,
+            held: Arc::new(tokio::sync::watch::Sender::new(false)),
         }
     }
 
+    /// Holds (or releases) every submission.
+    pub(super) fn set_held(&self, held: bool) {
+        self.held.send_replace(held);
+    }
+
+    /// Whether submissions are currently refused.
+    pub(super) fn held(&self) -> bool {
+        *self.held.borrow()
+    }
+
+    /// Resolves once submissions are not held.
+    pub(super) async fn released(&self) {
+        // Errs only when the sender is gone, and `self` owns it.
+        let _ = self.held.subscribe().wait_for(|held| !*held).await;
+    }
+
+    /// The single submission boundary of the partition: every proposal,
+    /// public or internal, enters the log through it, so the proposal hold is
+    /// enforced here ([`ProposeError::Leader`], retryable).
     pub(super) async fn submit(
         &self,
         command: Command,
@@ -1134,7 +1158,18 @@ impl Batcher {
         operation_reference: Option<i64>,
         caller: Option<nanobpmn_engine_core::CallerClaims>,
     ) -> Result<ReplicatedItem, ProposeError> {
+        // Checked before stamping, so a held member refuses a cascading
+        // command without awaiting the engine actor (a stalled or dead actor
+        // must not delay or replace the retryable refusal).
+        if self.held() {
+            return Err(ProposeError::Leader);
+        }
         let (command, terminal_deadlines) = stamp_for_proposal(&self.engine, command).await;
+        // Re-checked after the last await before the enqueue, so a hold taken
+        // while the command was being stamped still refuses it.
+        if self.held() {
+            return Err(ProposeError::Leader);
+        }
         let (resp, rx) = tokio::sync::oneshot::channel();
         // Route fresh creation intake to the low-priority lane; the drain path
         // (completes, fails, ticks, admin) takes the high lane so it

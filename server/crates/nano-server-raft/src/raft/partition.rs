@@ -81,34 +81,39 @@ pub struct RaftPartition {
     /// wait for a fresh capture, not just a snapshot index an older (possibly
     /// stale) snapshot already covers.
     published_builds: Arc<AtomicU64>,
-    /// Whether this member refuses every proposal (#3590): a lineage a
-    /// manual observer promotion staged but has not published yet must not
-    /// acknowledge a write that a later partition's failure would roll back.
-    proposals_held: Arc<AtomicBool>,
 }
 
 impl RaftPartition {
-    /// Holds every proposal on this member (#3590): each is refused with the
-    /// retryable [`ProposeError::Leader`] until
-    /// [`release_proposals`](Self::release_proposals).
+    /// Holds every proposal on this member (#3590), client or internal: each
+    /// is refused at the batcher's submission boundary with the retryable
+    /// [`ProposeError::Leader`] until
+    /// [`release_proposals`](Self::release_proposals). A lineage a manual
+    /// observer promotion staged but has not published yet must not commit a
+    /// write that a later partition's failure would roll back.
     pub fn hold_proposals(&self) {
-        self.proposals_held.store(true, Ordering::SeqCst);
+        self.batcher.set_held(true);
     }
 
     /// Lifts [`hold_proposals`](Self::hold_proposals).
     pub fn release_proposals(&self) {
-        self.proposals_held.store(false, Ordering::SeqCst);
+        self.batcher.set_held(false);
     }
 
     /// Whether proposals are currently held.
     pub fn proposals_held(&self) -> bool {
-        self.proposals_held.load(Ordering::SeqCst)
+        self.batcher.held()
     }
 
     /// Test hook: the orphan-proposer task handles.
     #[cfg(test)]
     pub(crate) fn orphan_tasks_mut(&mut self) -> &mut [tokio::task::JoinHandle<()>; 2] {
         &mut self.orphan_tasks
+    }
+
+    /// Test hook: the propose batcher internal proposers submit to.
+    #[cfg(test)]
+    pub(super) fn batcher(&self) -> &Batcher {
+        &self.batcher
     }
 
     /// Test hook: the count of published snapshot builds.
@@ -201,7 +206,6 @@ impl RaftPartition {
             caught_up_with_leader: AtomicBool::new(false),
             outbound_open,
             published_builds,
-            proposals_held: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -297,7 +301,6 @@ impl RaftPartition {
             caught_up_with_leader: AtomicBool::new(false),
             outbound_open,
             published_builds,
-            proposals_held: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -581,7 +584,6 @@ impl RaftPartition {
             caught_up_with_leader: AtomicBool::new(false),
             outbound_open,
             published_builds,
-            proposals_held: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -1118,9 +1120,6 @@ impl RaftPartition {
         operation_reference: Option<i64>,
         caller: Option<nanobpmn_engine_core::CallerClaims>,
     ) -> Result<ReplicatedItem, ProposeError> {
-        if self.proposals_held() {
-            return Err(ProposeError::Leader);
-        }
         self.batcher
             .submit(command, now, operation_reference, caller)
             .await
