@@ -227,6 +227,12 @@ pub const VARIABLES: ResourceDecl = ResourceDecl {
 pub const VARIABLE_VALUE_PREFIX: crate::query::PrefixGuard = crate::query::PrefixGuard {
     field: "value",
     len: 64,
+    // A key equality picks a handful of rows through its own index; the
+    // prefix term would steer SQLite (no statistics) to the prefix index
+    // instead. `name` is deliberately absent: without statistics neither the
+    // name index nor the prefix index is always the better seek, so a
+    // `name` + `value` search keeps the prefix term.
+    unless_eq: &["variableKey", "processInstanceKey", "scopeKey"],
 };
 
 /// The operators `searchVariables` pushes on its key fields and `name`.
@@ -2658,6 +2664,100 @@ mod tests {
         assert_eq!(any.len(), 2, "{any:?}");
         let none = run(Predicate::new("value", Op::Eq, vec![json(&common)]));
         assert!(none.is_empty(), "{none:?}");
+    }
+
+    /// Every field that suppresses the prefix term is a declared field that
+    /// pushes `$eq`, so the exclusion can never name a field that drifted.
+    #[test]
+    fn value_prefix_exclusions_are_declared_equality_fields() {
+        for name in VARIABLE_VALUE_PREFIX.unless_eq {
+            let f = VARIABLES.field(name).unwrap();
+            assert!(f.ops.contains(&Op::Eq), "{name}");
+        }
+    }
+
+    /// A key equality with `value` seeks its key index, not the value prefix
+    /// index, so its work does not grow with unrelated instances sharing the
+    /// value (#4363 review). `name` + `value` + key likewise.
+    #[test]
+    fn key_and_value_search_seeks_the_key_index_not_the_prefix() {
+        let shapes: [(&str, Vec<Predicate>); 3] = [
+            (
+                "processInstanceKey + value",
+                vec![
+                    Predicate::new("processInstanceKey", Op::Eq, vec![Value::Int(7)]),
+                    Predicate::new("value", Op::Eq, vec![Value::Text("true".into())]),
+                ],
+            ),
+            (
+                "processInstanceKey + name + value",
+                vec![
+                    Predicate::new("processInstanceKey", Op::Eq, vec![Value::Int(7)]),
+                    Predicate::new("name", Op::Eq, vec![Value::Text("v0".into())]),
+                    Predicate::new("value", Op::Eq, vec![Value::Text("true".into())]),
+                ],
+            ),
+            (
+                "scopeKey + value",
+                vec![
+                    Predicate::new("scopeKey", Op::Eq, vec![Value::Int(7)]),
+                    Predicate::new("value", Op::Eq, vec![Value::Text("true".into())]),
+                ],
+            ),
+        ];
+        let steps_for = |instances: u64| -> Vec<i64> {
+            let s = ReadStore::open(None).unwrap();
+            for i in 1..=instances {
+                let vars: std::collections::BTreeMap<String, nanobpmn_engine_core::Value> = (0..5)
+                    .map(|n| (format!("v{n}"), nanobpmn_engine_core::Value::Bool(true)))
+                    .collect();
+                s.export(&[&Event::ScopedVariablesUpdated {
+                    instance_key: i,
+                    scope_key: i,
+                    variables: vars,
+                }])
+                .unwrap();
+            }
+            shapes
+                .iter()
+                .map(|(label, preds)| {
+                    let spec = QuerySpec {
+                        predicates: preds.clone(),
+                        limit: 10,
+                        ..QuerySpec::default()
+                    };
+                    let plan = s
+                        .with_read_conn(|c| explain_spec(c, &VARIABLES, &spec))
+                        .unwrap();
+                    assert!(
+                        !plan_uses_index(&plan, "qx_variables_value_prefix"),
+                        "{label}: {plan:?}"
+                    );
+                    let q = crate::query::compiler::compile(&VARIABLES, &spec, None, spec.limit)
+                        .unwrap();
+                    s.with_read_conn(|c| {
+                        let mut stmt = c.prepare(&q.sql)?;
+                        let n = stmt
+                            .query_map(rusqlite::params_from_iter(q.params.iter()), |_| Ok(()))?
+                            .count();
+                        assert!(n >= 1, "{label}: no rows");
+                        Ok(i64::from(
+                            stmt.get_status(rusqlite::StatementStatus::VmStep),
+                        ))
+                    })
+                    .unwrap()
+                })
+                .collect()
+        };
+        let (small, large) = (steps_for(200), steps_for(4_000));
+        for (i, (label, _)) in shapes.iter().enumerate() {
+            assert!(
+                large[i] <= small[i].saturating_mul(2).max(500),
+                "{label}: {} VM steps at 4k instances vs {} at 200",
+                large[i],
+                small[i]
+            );
+        }
     }
 
     /// An existing store (opened before #4137) gains the variable indexes on

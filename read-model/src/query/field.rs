@@ -183,9 +183,29 @@ pub struct PrefixGuard {
     pub field: &'static str,
     /// Prefix length in characters (SQLite `substr`).
     pub len: u32,
+    /// Declared fields (by name) whose pushed `$eq`/`$in` is more selective
+    /// than the prefix: when any is present the prefix term is omitted, so
+    /// that field's own index serves the search (#4363). With no `ANALYZE`
+    /// statistics SQLite otherwise prefers the prefix index and tests every
+    /// row sharing the prefix, a cost growing with unrelated rows.
+    pub unless_eq: &'static [&'static str],
 }
 
 impl PrefixGuard {
+    /// Whether the prefix term is emitted for `predicates` that the compiler
+    /// pushes on `resource`: not when one of [`Self::unless_eq`] is pushed
+    /// as a non-empty `$eq`/`$in`.
+    pub fn applies(&self, resource: &ResourceDecl, predicates: &[crate::query::Predicate]) -> bool {
+        !predicates.iter().any(|p| {
+            matches!(p.op, Op::Eq | Op::In)
+                && !p.values.is_empty()
+                && self.unless_eq.contains(&p.field.as_str())
+                && resource
+                    .field(&p.field)
+                    .is_some_and(|f| f.ops.contains(&p.op))
+        })
+    }
+
     /// `substr(operand, 1, len)`. An index serving this guard must declare
     /// exactly `expr(column)` as its column.
     pub fn expr(&self, operand: &str) -> String {
