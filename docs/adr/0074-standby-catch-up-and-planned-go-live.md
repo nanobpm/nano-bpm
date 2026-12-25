@@ -434,3 +434,68 @@ I2 and I3 are split in two, and an end-to-end test of the whole path is https://
   `nano_server_storage::basecopy_transfer`), then recovers it and opens its
   read model, so migrations run while the source keeps serving. Run it again
   after an interruption to resume.
+
+## Implementation notes: tail, lag and segment hold (#4331)
+
+- **Tail.** `standby follow --source <url> --data-dir <attached dir>
+  [--until-caught-up]` asks the source's `GET /standby/v1/tail?after=<n>`
+  (behind the cluster secret) from its own position: the lower of its
+  journal's end and its read model's cursor, so the `R`..`B` gap is
+  projected first. Each round it appends the new records to its own journal
+  and fsyncs (`standby_tail::append_records`), then applies them with
+  `apply_replayed_events`, then projects them. A restart recovers the
+  directory and asks again from its own position: no gap, no repeat.
+- **Projection time: option (b).** Every export batch records its `now` at
+  the position it ends at, in the read model's `export_clock` table (schema
+  v56, the newest 262 144 batches). The tail is served in whole batches with
+  their times, only up to what the source has projected, and the standby
+  projects each one with `export_at_time`. A standby so far behind that its
+  position has no recorded batch boundary is told to take a new base copy.
+- **The other clock reads in `read-model/src/store.rs`.** None is reached by
+  `follow`, which only calls `export_at_time`. At `attach`:
+  `backfill_pending_event_waits` (a newer standby's read-model upgrade) now
+  stamps rows with the source's batch time at the copy's cursor. The schema
+  rebuild and its deletion-coverage stamp, and the terminal-archive backfill
+  (`delete_history_from_archive`), run only when a copied store is rebuilt
+  by an upgrade; they stamp node-local bookkeeping, not projected history.
+  The live exporter (`export`), `seed_from_engine_state`,
+  `reconcile_from_engine_state`, `reconcile_orphaned_active_scoped` and the
+  tombstone pruner run only on a serving node, so a standby reaches them only
+  after go-live, when its own clock is the serving clock.
+- **What events keep current.** Settled by the `follow` end-to-end tests
+  (`server/tests/standby_attach_e2e.rs`): with variable spill parking
+  payloads and with the lean snapshot's variable store, the standby's engine
+  state equals the source's at the same position. The events carry the
+  values, so neither `var-spill.sqlite` (a derived cache) nor
+  `var-store.sqlite` (rewritten at the standby's own checkpoints) needs a
+  tail. The document store is not kept current by events (its writes and
+  deletions are file operations), and a `local` document store is still
+  refused at base copy; its tail is https://github.com/nanobpm/nano-bpm/issues/4454.
+- **Lag.** Each round prints `STANDBY_LAG position= head= events= bytes=`
+  and logs the same: events behind the source's journal end, and the bytes
+  of the source's segments after the standby's position.
+- **Segment hold.** A base copy holds compaction at the lower of `R` and
+  `B`; each tail request moves the hold to the standby's position. When the
+  held segment bytes pass `NANOBPMN_STANDBY_HOLD_BYTES` (default 512 MiB)
+  the hold is released, at the next compaction or tail request, and every
+  later tail answers 410 until a new base copy. The source never waits on
+  the standby. The decision is the pure kernel `standby_tail::decide_hold`
+  (Kani harness `decide_hold_is_total_and_bounded`).
+- **Unknown events.** A record this release cannot decode stops `follow`
+  with the typed `TailError::UnknownVariant` and exit code 4. Nothing after
+  it is journaled or applied, so the standby cannot reach the source's
+  position and cannot go live.
+- **Retention.** The source's history retention (moving terminal history
+  to the archive, deleting old history and tombstones) runs on its own
+  schedule and is not in the event journal. A following standby runs none
+  of it. Every date it compares is the source's (projection time above), so
+  the age rules give the same answer on both sides; the standby applies
+  them from its first pass after go-live, with the source's configuration.
+  Until then its history is the source's at the same position plus what the
+  source's retention removed since the base copy. The ready check (https://github.com/nanobpm/nano-bpm/issues/4332)
+  must compare history through the retention cutoff, not raw row counts.
+- **Continuation.** Everything the engine needs to go on after the last
+  applied event (key allocators per partition, timers, subscriptions,
+  in-flight jobs) is engine state, rebuilt by the snapshot at `B` plus
+  `apply_replayed_events`. The `follow` tests compare the whole engine
+  snapshot, key allocators included, with the source's at the same position.

@@ -952,9 +952,17 @@ async fn attach_and_pull(args: AttachArgs) -> Result<u64, String> {
         store
             .backfill_retained_definition_versions(engine.state())
             .map_err(backfill)?;
-        store
-            .backfill_pending_event_waits(engine.state())
+        // Stamped with the source's projection time at the copy's cursor,
+        // never this node's clock (#4331); only a source that has projected
+        // nothing yet leaves no such time.
+        let source_now = store
+            .export_clock_at_or_before(store.exported_position() as u64)
             .map_err(backfill)?;
+        match source_now {
+            Some(now) => store.backfill_pending_event_waits_at(engine.state(), now),
+            None => store.backfill_pending_event_waits(engine.state()),
+        }
+        .map_err(backfill)?;
         basecopy_transfer::finish_recovery(&dest).map_err(PullError::Io)?;
         Ok::<u64, PullError>(recovery.total_events.min(manifest.base_position))
     })

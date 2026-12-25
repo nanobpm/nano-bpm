@@ -6819,6 +6819,20 @@ impl ReadStore {
         rows.collect()
     }
 
+    /// The projection time of the latest export batch ending at or before
+    /// `pos` (#4331), if any batch is recorded there.
+    pub fn export_clock_at_or_before(&self, pos: u64) -> rusqlite::Result<Option<u64>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.query_row(
+            "SELECT now_ms FROM export_clock WHERE end_position <= ?1 \
+             ORDER BY end_position DESC LIMIT 1",
+            params![pos as i64],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+        .map(|v| v.map(|n| n.max(0) as u64))
+    }
+
     /// Whether a batch ends exactly at `position` (or `position` is 0): only
     /// then can a tail from `position` split the following events into the
     /// source's batches (#4331).
@@ -8015,6 +8029,17 @@ impl ReadStore {
         &self,
         state: &nanobpmn_engine_core::State,
     ) -> rusqlite::Result<bool> {
+        self.backfill_pending_event_waits_at(state, now_ms())
+    }
+
+    /// [`Self::backfill_pending_event_waits`], stamping rows with `now`
+    /// instead of this node's clock: a standby passes the source's
+    /// projection time, so its history carries the source's dates (#4331).
+    pub fn backfill_pending_event_waits_at(
+        &self,
+        state: &nanobpmn_engine_core::State,
+        now: u64,
+    ) -> rusqlite::Result<bool> {
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction()?;
@@ -8042,7 +8067,7 @@ impl ReadStore {
             .optional()?
             .is_some();
         if start_pending {
-            project_message_start_subscriptions_from_state(&tx, state, now_ms())?;
+            project_message_start_subscriptions_from_state(&tx, state, now)?;
             tx.execute(
                 "DELETE FROM meta WHERE k = ?1",
                 params![MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY],
@@ -25595,10 +25620,26 @@ mod definition_xml_tests {
                 tool_properties: std::collections::BTreeMap::new(),
             },
         );
-        assert!(store.backfill_pending_event_waits(&state).unwrap());
+        // Stamped with the supplied (source) time, not this node's clock.
+        assert!(
+            store
+                .backfill_pending_event_waits_at(&state, 4_242)
+                .unwrap()
+        );
         let rows = store.message_start_subscriptions();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].tool_name.as_deref(), Some("tool"));
+        let created: i64 = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT created_at_ms FROM message_start_subscriptions",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(created, 4_242);
         // The flag is cleared: the backfill runs once.
         assert!(!store.backfill_pending_event_waits(&state).unwrap());
         drop(store);
