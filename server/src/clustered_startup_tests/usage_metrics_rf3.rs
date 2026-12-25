@@ -255,7 +255,8 @@ async fn usage_metrics_fail_closed_while_a_member_lacks_the_capability() {
 
 /// #4426: models a member whose partitions were written by a release
 /// without the usage ledger (v0.25): every replica of every partition is
-/// re-installed from its own snapshot with the `usage` field removed from
+/// re-installed from its own snapshot with the `usage` field (and the
+/// activation latch, which a pre-ledger release never recorded) removed from
 /// the serialized state, exactly as a pre-ledger release writes it.
 async fn reinstall_as_pre_ledger(nodes: &[&ServerImpl]) {
     for node in nodes {
@@ -265,11 +266,10 @@ async fn reinstall_as_pre_ledger(nodes: &[&ServerImpl]) {
                 .with(|j| {
                     let mut snapshot = j.engine_snapshot();
                     let mut state = serde_json::to_value(&snapshot.state).expect("state encodes");
-                    state
-                        .as_object_mut()
-                        .expect("state is an object")
-                        .remove("usage")
+                    let obj = state.as_object_mut().expect("state is an object");
+                    obj.remove("usage")
                         .expect("the current release serializes a ledger");
+                    obj.remove("activated_capabilities");
                     snapshot.state = serde_json::from_value(state).expect("state decodes");
                     j.restore_engine_from_snapshot(snapshot)
                         .expect("pre-ledger snapshot installs");
@@ -294,12 +294,14 @@ async fn usage_since(
 }
 
 /// #4426: after a rolling upgrade from a pre-ledger release, usage made
-/// before activation is gone from every replica's ledger. Once the capability
-/// is active, every node answers a window covering that time with the
-/// post-activation counts flagged `incomplete` (coverage unknown, so no
-/// `coverageStartTime`), never a 200 that under-counts while claiming to be
-/// complete. Coverage of a pre-ledger ledger stays unknown for good, so a
-/// later window is flagged too.
+/// before activation is gone from every replica's ledger. The
+/// `usage-metrics-v1` activation latch, recorded on every partition (an idle
+/// one through the timer tick), bounds each ledger's coverage from
+/// replicated data. Every node then answers a window covering the lost
+/// history `incomplete` with the same `coverageStartTime`, and a window
+/// starting there complete; never a 200 that under-counts while claiming to
+/// be complete. Partition 1 receives no usage after activation and must
+/// still get a start, or the whole cluster would stay unknown.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn usage_metrics_flag_pre_ledger_history_on_every_node_after_activation() {
     use apis::system::GetUsageMetricsResponse as Resp;
@@ -311,6 +313,7 @@ async fn usage_metrics_flag_pre_ledger_history_on_every_node_after_activation() 
     }
     assign_on(&n1, 1, "erin").await;
     applied_barrier(&nodes).await;
+    let before_activation = now_millis();
     reinstall_as_pre_ledger(&nodes).await;
     for n in nodes {
         for p in 0..3u64 {
@@ -321,25 +324,25 @@ async fn usage_metrics_flag_pre_ledger_history_on_every_node_after_activation() 
             );
         }
     }
-    // The activation instant, rounded down to its usage interval (a window
-    // selects the intervals that START within it).
-    let activated: chrono::DateTime<chrono::Utc> = chrono::DateTime::from_timestamp_millis(
-        nanobpmn_engine_core::UsageLedger::bucket_of(now_millis()) as i64,
-    )
-    .expect("now");
 
-    // Post-activation usage: a timed assignment and two starts.
+    // Post-activation usage on partitions 0 and 2 only: a timed assignment
+    // and two starts. Partition 1 stays idle.
     start_on(&n0, 0, "usage-bob").await;
     assert_ne!(
         assign_on(&n2, 2, "frank").await,
         0,
         "assigned_at is stamped"
     );
-    applied_barrier(&nodes).await;
 
-    for gateway in nodes {
-        for start in ["2000-01-01T00:00:00Z".parse().expect("start"), activated] {
-            match usage_since(gateway, start).await {
+    // Every partition's latch lands (the idle one through the tick) and
+    // every node agrees on one bucket-aligned coverage start.
+    let history: chrono::DateTime<chrono::Utc> = "2000-01-01T00:00:00Z".parse().expect("start");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let coverage = loop {
+        applied_barrier(&nodes).await;
+        let mut starts = Vec::new();
+        for gateway in nodes {
+            match usage_since(gateway, history).await {
                 Resp::Status200_TheUsageMetricsSearchResult(r) => {
                     assert_eq!(r.process_instances, 2, "post-activation starts: {r:?}");
                     assert_eq!(r.assignees, 2, "bob and frank: {r:?}");
@@ -348,10 +351,39 @@ async fn usage_metrics_flag_pre_ledger_history_on_every_node_after_activation() 
                         Some(true),
                         "never a silent under-count: {r:?}"
                     );
-                    assert_eq!(r.coverage_start_time, None, "coverage unknown: {r:?}");
+                    starts.push(r.coverage_start_time);
                 }
                 other => panic!("expected 200, got {other:?}"),
             }
+        }
+        if let Some(Some(start)) = starts.first().copied()
+            && starts.iter().all(|s| *s == Some(start))
+        {
+            break start;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "every partition, the idle one included, gets a start: {starts:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    };
+    let start_ms = coverage.timestamp_millis() as u64;
+    assert_eq!(
+        start_ms % nanobpmn_engine_core::USAGE_BUCKET_MS,
+        0,
+        "aligned"
+    );
+    assert!(
+        start_ms > before_activation,
+        "after every pre-activation usage: {coverage}"
+    );
+    for gateway in nodes {
+        match usage_since(gateway, coverage).await {
+            Resp::Status200_TheUsageMetricsSearchResult(r) => {
+                assert_ne!(r.incomplete, Some(true), "complete from the start: {r:?}");
+                assert_eq!(r.coverage_start_time, None, "complete: {r:?}");
+            }
+            other => panic!("expected 200, got {other:?}"),
         }
     }
 

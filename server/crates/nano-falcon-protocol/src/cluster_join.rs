@@ -684,7 +684,7 @@ pub const FEATURE_PAGED_COLLECTION: &str = "paged-collection-v1";
 /// `UserTaskAssigned::assigned_at`: a replicated entry stamps it only while
 /// every member advertises this, so a mixed-version group keeps byte-identical
 /// event digests (the assignment's usage is then reported incomplete).
-pub const FEATURE_USAGE_METRICS: &str = "usage-metrics-v1";
+pub const FEATURE_USAGE_METRICS: &str = nanobpmn_engine_core::USAGE_METRICS_CAPABILITY;
 
 /// Paged instance-fact collection (#3411): this binary answers a
 /// `CollectInstanceFacts` frame carrying a `page` request with one

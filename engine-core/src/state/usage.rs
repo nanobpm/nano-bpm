@@ -23,11 +23,25 @@
 //! be counted: it was folded by a pre-#3278 release (an older snapshot carries
 //! no ledger, and recovery replays only the journal suffix after it), or it is
 //! an assignment journalled without a timestamp (`assigned_at` `0`, a legacy
-//! record or one written during a rolling upgrade). Logical time may roll
-//! back, so the instant of such missing usage is unbounded and coverage then
-//! stays unknown for good. A window starting before
-//! the coverage start is still answered, but flagged
-//! [`UsageTotals::incomplete`]; there is no journal backfill.
+//! record or one written during a rolling upgrade). Coverage is then unknown
+//! ([`COVERAGE_UNKNOWN`]) until a bound is established from **replicated data
+//! only** (#4426), so every replica and every replay derives the same start:
+//!
+//! - when the partition journals the `usage-metrics-v1` activation latch
+//!   ([`crate::Event::CapabilitiesActivated`], recorded on every partition,
+//!   an idle one included, at the latch command's logical instant), and
+//! - after that, at the next timed record, when an untimed record had made
+//!   coverage unknown again.
+//!
+//! The start is [`coverage_bound`]: the later of that instant and the highest
+//! usage interval already in the ledger, rounded up to the next interval, so
+//! it is bucket-aligned and after the bucket of any usage the ledger could be
+//! missing (#3357 rollback protection: the missing usage was journalled
+//! before the bounding instant). A latch record written without its instant
+//! bounds nothing, and the partition stays unknown until its next timed
+//! record. Usage before the start stays uncounted: a window starting before
+//! it is still answered, but flagged [`UsageTotals::incomplete`]; there is no
+//! journal backfill.
 //!
 //! Each partition keeps its own ledger. The gateway merges the partitions'
 //! [`UsageTotals`] cluster-wide: counts add, and assignee sets union, so a
@@ -44,6 +58,27 @@ pub const USAGE_BUCKET_MS: u64 = 60 * 1000;
 /// [`UsageLedger::coverage_starts_at`] when no instant is known from which the
 /// ledger is complete: every window is then incomplete.
 pub const COVERAGE_UNKNOWN: u64 = u64::MAX;
+
+/// The capability whose activation latch establishes a ledger's coverage
+/// start (#4426): the single source of the `usage-metrics-v1` name peers
+/// advertise.
+pub const USAGE_METRICS_CAPABILITY: &str = "usage-metrics-v1";
+
+/// The coverage start a bound at logical instant `at` establishes (#4426),
+/// given the highest interval start already in the ledger (`last_bucket`):
+/// the later of the two, rounded up to the NEXT interval, so the start is
+/// bucket-aligned and after the bucket of any usage the ledger could be
+/// missing. Pure and total: saturates to [`COVERAGE_UNKNOWN`] at the top of
+/// the clock, which then bounds nothing.
+pub fn coverage_bound(at: u64, last_bucket: Option<u64>) -> u64 {
+    let seen = match last_bucket {
+        Some(b) if b > at => b,
+        _ => at,
+    };
+    (seen - seen % USAGE_BUCKET_MS)
+        .checked_add(USAGE_BUCKET_MS)
+        .unwrap_or(COVERAGE_UNKNOWN)
+}
 
 /// The usage recorded for one tenant in one interval.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -70,12 +105,13 @@ pub struct UsageLedger {
     pub buckets: SharedMap<u64, BTreeMap<String, UsageBucket>>,
     /// The bucket-aligned instant (ms) from which this ledger holds every
     /// usage record: `0` for a ledger that saw its partition's whole history,
-    /// [`COVERAGE_UNKNOWN`] while no such instant is known. Only moves
-    /// forward (see the module docs).
+    /// [`COVERAGE_UNKNOWN`] while no such instant is known (see the module
+    /// docs for how a start is established from replicated data).
     #[cfg_attr(feature = "serde", serde(default))]
     pub coverage_starts_at: u64,
-    /// An untimed record was folded: some usage has no known instant, so
-    /// coverage stays [`COVERAGE_UNKNOWN`] (see [`Self::record`]).
+    /// An untimed record was folded and no bound was established since: some
+    /// usage has no known instant, so coverage is [`COVERAGE_UNKNOWN`] (see
+    /// [`Self::record`]).
     #[cfg_attr(feature = "serde", serde(default))]
     pub untimed_gap: bool,
 }
@@ -105,8 +141,9 @@ pub enum UsageRecord {
 
 impl UsageLedger {
     /// The ledger a snapshot without one restores (a pre-#3278 snapshot):
-    /// the history it summarises was never recorded and nothing bounds its
-    /// instants, so coverage stays unknown for good (see [`Self::record`]).
+    /// the history it summarises was never recorded, so coverage is unknown
+    /// until the `usage-metrics-v1` activation bounds it
+    /// ([`Self::establish_coverage`]).
     pub fn unknown_coverage() -> Self {
         Self {
             buckets: SharedMap::default(),
@@ -127,13 +164,11 @@ impl UsageLedger {
     /// counted and coverage becomes [`COVERAGE_UNKNOWN`]. `Some(0)` is a valid
     /// instant (a fresh engine's clock starts at 0) and is counted (#3357).
     ///
-    /// [`COVERAGE_UNKNOWN`] is **permanent** (#3357 review): logical time may
-    /// roll back (`plan_command_at` permits decreasing timestamps), so no
-    /// later timed record bounds the instant of usage the ledger is missing,
-    /// whether that is an untimed assignment or the unrecorded history of a
-    /// pre-ledger snapshot ([`Self::unknown_coverage`]). A minute-2 start
-    /// after a missing minute-100 start must not make minute 100 look
-    /// complete. New usage is still counted; only the complete flag is lost.
+    /// Coverage stays unknown until [`Self::establish_coverage`] bounds it
+    /// from replicated data (#4426): a timed record alone never does, since
+    /// logical time may roll back (`plan_command_at` permits decreasing
+    /// timestamps) and a minute-2 start after a missing minute-100 start must
+    /// not make minute 100 look complete. New usage is still counted.
     pub fn record(&mut self, at: Option<u64>, tenant: &str, record: UsageRecord) {
         let Some(at) = at else {
             self.coverage_starts_at = COVERAGE_UNKNOWN;
@@ -159,6 +194,32 @@ impl UsageLedger {
         }
     }
 
+    /// Establishes the coverage start from replicated instant `at` (#4426)
+    /// while coverage is unknown: [`coverage_bound`] of `at` and the highest
+    /// interval already recorded. A known coverage start never moves.
+    pub fn establish_coverage(&mut self, at: u64) {
+        if self.coverage_starts_at != COVERAGE_UNKNOWN {
+            return;
+        }
+        let last = self.buckets.last_key_value().map(|(k, _)| *k);
+        self.coverage_starts_at = coverage_bound(at, last);
+        if self.coverage_starts_at != COVERAGE_UNKNOWN {
+            self.untimed_gap = false;
+        }
+    }
+
+    /// Folds one usage `record` ([`Self::record`]) on a partition that has
+    /// (`activated`) or has not yet journalled the `usage-metrics-v1`
+    /// activation latch. After the latch a timed record re-establishes a
+    /// coverage start an untimed record made unknown (#4426); before it,
+    /// coverage waits for the latch.
+    pub fn fold(&mut self, at: Option<u64>, tenant: &str, record: UsageRecord, activated: bool) {
+        self.record(at, tenant, record);
+        if let (Some(at), true) = (at, activated) {
+            self.establish_coverage(at);
+        }
+    }
+
     /// The usage of every interval starting within the inclusive window
     /// `[start, end]`, per tenant, flagged [`UsageTotals::incomplete`] when the
     /// window starts before this ledger's coverage. Empty (and complete) when
@@ -177,6 +238,15 @@ impl UsageLedger {
         }
         totals
     }
+}
+
+/// Folds one usage record into `state`'s ledger, knowing whether the
+/// partition journalled the `usage-metrics-v1` activation latch (#4426).
+pub(crate) fn fold(state: &mut super::State, at: Option<u64>, tenant: &str, record: UsageRecord) {
+    let activated = state
+        .activated_capabilities
+        .contains(USAGE_METRICS_CAPABILITY);
+    state.usage.fold(at, tenant, record, activated);
 }
 
 /// Usage totals per tenant over a window, mergeable across partitions.
@@ -675,7 +745,7 @@ mod tests {
     }
 
     #[test]
-    fn restored_pre_ledger_snapshot_stays_incomplete_after_new_usage() {
+    fn restored_pre_ledger_snapshot_stays_incomplete_until_activation() {
         let mut ledger = UsageLedger::unknown_coverage();
         assert!(ledger.totals(0, u64::MAX - 1).incomplete);
         ledger.record(
@@ -734,6 +804,81 @@ mod tests {
         let mut complete = fresh.clone();
         complete.merge(&later.totals(2 * USAGE_BUCKET_MS, 3 * USAGE_BUCKET_MS));
         assert!(!complete.incomplete);
+    }
+
+    /// #4426: the activation latch bounds a pre-ledger ledger at the next
+    /// interval after the later of its instant and the highest recorded one.
+    #[test]
+    fn activation_establishes_a_bucket_aligned_start_after_everything_seen() {
+        let m = USAGE_BUCKET_MS;
+        // Idle partition: nothing recorded, the latch instant alone bounds it.
+        let mut idle = UsageLedger::unknown_coverage();
+        idle.establish_coverage(5 * m + 7);
+        assert_eq!(idle.coverage_starts_at, 6 * m);
+        assert!(!idle.totals(6 * m, u64::MAX - 1).incomplete);
+        assert!(idle.totals(6 * m - 1, u64::MAX - 1).incomplete);
+        // An aligned instant still moves to the NEXT interval.
+        let mut aligned = UsageLedger::unknown_coverage();
+        aligned.establish_coverage(5 * m);
+        assert_eq!(aligned.coverage_starts_at, 6 * m);
+        // Clock rolled back below recorded usage: the recorded bucket wins.
+        let mut rolled = UsageLedger::unknown_coverage();
+        rolled.record(Some(100 * m + 3), "t", UsageRecord::ProcessInstance);
+        rolled.establish_coverage(2 * m);
+        assert_eq!(rolled.coverage_starts_at, 101 * m);
+        // A known start never moves.
+        rolled.establish_coverage(500 * m);
+        assert_eq!(rolled.coverage_starts_at, 101 * m);
+        let mut fresh = UsageLedger::default();
+        fresh.establish_coverage(500 * m);
+        assert_eq!(fresh.coverage_starts_at, 0);
+        // The top of the clock bounds nothing.
+        let mut top = UsageLedger::unknown_coverage();
+        top.establish_coverage(u64::MAX - 1);
+        assert_eq!(top.coverage_starts_at, COVERAGE_UNKNOWN);
+    }
+
+    /// #4426: an untimed record after the start was set makes coverage
+    /// unknown again; once activated, the next timed record re-bounds it the
+    /// same way. Before activation a timed record never does.
+    #[test]
+    fn an_untimed_record_after_activation_is_rebounded_by_the_next_timed_one() {
+        let m = USAGE_BUCKET_MS;
+        let mut ledger = UsageLedger::unknown_coverage();
+        ledger.fold(Some(3 * m), "t", UsageRecord::ProcessInstance, false);
+        assert_eq!(ledger.coverage_starts_at, COVERAGE_UNKNOWN, "not activated");
+        ledger.establish_coverage(4 * m);
+        assert_eq!(ledger.coverage_starts_at, 5 * m);
+        ledger.fold(None, "t", UsageRecord::Assignee("ann".into()), true);
+        assert_eq!(ledger.coverage_starts_at, COVERAGE_UNKNOWN);
+        assert!(ledger.untimed_gap);
+        // Rolled back to minute 2: still after the highest recorded bucket.
+        ledger.fold(Some(2 * m), "t", UsageRecord::ProcessInstance, true);
+        assert_eq!(ledger.coverage_starts_at, 4 * m);
+        assert!(!ledger.untimed_gap);
+        ledger.fold(Some(9 * m), "t", UsageRecord::ProcessInstance, true);
+        assert_eq!(
+            ledger.coverage_starts_at,
+            4 * m,
+            "a known start never moves"
+        );
+    }
+
+    /// #4426: merging takes the latest start; one unknown partition wins.
+    #[test]
+    fn merge_takes_the_latest_start_and_unknown_wins() {
+        let m = USAGE_BUCKET_MS;
+        let mut a = UsageLedger::unknown_coverage();
+        a.establish_coverage(2 * m);
+        let mut b = UsageLedger::unknown_coverage();
+        b.establish_coverage(7 * m);
+        let mut merged = a.totals(8 * m, 9 * m);
+        merged.merge(&b.totals(8 * m, 9 * m));
+        assert_eq!(merged.coverage_starts_at, 8 * m);
+        assert!(!merged.incomplete);
+        merged.merge(&UsageLedger::unknown_coverage().totals(8 * m, 9 * m));
+        assert_eq!(merged.coverage_starts_at, COVERAGE_UNKNOWN);
+        assert!(merged.incomplete);
     }
 
     #[cfg(feature = "serde")]

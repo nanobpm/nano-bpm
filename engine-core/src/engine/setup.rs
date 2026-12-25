@@ -631,6 +631,7 @@ impl Engine {
             Event::CapabilitiesActivated {
                 partition,
                 features,
+                activated_at: Some(self.now),
             },
         );
     }

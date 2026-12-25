@@ -400,6 +400,7 @@
   },
   {
     "CapabilitiesActivated": {
+      "activated_at": 120000,
       "features": [
         "terminal-deadlines-v1"
       ],
