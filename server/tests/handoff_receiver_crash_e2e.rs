@@ -263,9 +263,11 @@ fn wait_caught_up(c: &Cluster, leader: usize, step: &str) {
 
 /// Records every member other than [`OWNER`] seen in the `Leader` state of
 /// [`P`] while it runs, so no transient leader slips between two checks.
+/// The watched survivors stay up throughout, so an unreadable view is a
+/// monitoring gap (a leader could hide in it) and is recorded too.
 struct LeaderWatch {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    handle: std::thread::JoinHandle<Vec<(usize, RaftView)>>,
+    handle: std::thread::JoinHandle<(Vec<(usize, RaftView)>, Vec<usize>)>,
 }
 
 impl LeaderWatch {
@@ -274,22 +276,23 @@ impl LeaderWatch {
         let flag = stop.clone();
         let handle = std::thread::spawn(move || {
             let mut seen = Vec::new();
+            let mut unreadable = Vec::new();
             while !flag.load(std::sync::atomic::Ordering::SeqCst) {
                 for &(id, port) in &ports {
-                    if let Some(v) = raft_view(port)
-                        && v.leading
-                    {
-                        seen.push((id, v));
+                    match raft_view(port) {
+                        Some(v) if v.leading => seen.push((id, v)),
+                        Some(_) => {}
+                        None => unreadable.push(id),
                     }
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
-            seen
+            (seen, unreadable)
         });
         Self { stop, handle }
     }
 
-    fn finish(self) -> Vec<(usize, RaftView)> {
+    fn finish(self) -> (Vec<(usize, RaftView)>, Vec<usize>) {
         self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
         self.handle.join().unwrap()
     }
@@ -502,7 +505,12 @@ fn a_killed_handoff_receiver_resumes_the_same_lineage_with_every_acknowledged_en
     c.kill(OWNER);
     c.start(OWNER);
     let resumed = wait_leads(&c, OWNER, "every member to see the resumed receiver");
-    let other_led = watch.finish();
+    let (other_led, unreadable) = watch.finish();
+    assert_eq!(
+        unreadable,
+        Vec::<usize>::new(),
+        "a survivor's raft view was unreadable while watching for a competing leader"
+    );
     assert!(
         crashed_at.elapsed() < RESUME_BUDGET,
         "the receiver took {:?} to resume, past the {RESUME_BUDGET:?} budget kept below \
