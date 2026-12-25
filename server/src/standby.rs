@@ -114,12 +114,15 @@ pub(crate) fn source_plan_or_exit(partitions: usize, journal: Option<&Path>) -> 
         .and_then(|addr| plan_source(single_node, addr, journal));
     match plan {
         Ok(plan) => plan,
-        Err(e) => {
-            tracing::error!("{e}");
-            eprintln!("nanobpm: refusing to start: {e}");
-            std::process::exit(2);
-        }
+        Err(e) => refuse_boot(&e),
     }
+}
+
+/// Reports why the boot is refused and exits with code 2.
+fn refuse_boot(reason: &str) -> ! {
+    tracing::error!("{reason}");
+    eprintln!("nanobpm: refusing to start: {reason}");
+    std::process::exit(2);
 }
 
 /// Checks the source configuration at boot: `None` when this node is not a
@@ -173,9 +176,21 @@ pub(crate) fn router() -> axum::Router {
         .route(FILE_PATH, axum::routing::get(file))
 }
 
+/// [`serve_source`] at boot: a listener that cannot start refuses it (exit 2).
+pub(crate) async fn serve_source_or_exit(
+    plan: SourcePlan,
+    tls: Option<Arc<nano_server_net::cluster_tls::rustls::ServerConfig>>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    match serve_source(plan, tls, shutdown).await {
+        Ok(task) => task,
+        Err(e) => refuse_boot(&e),
+    }
+}
+
 /// Binds the source's internal listener and serves the standby routes, and only
 /// them, until `shutdown`. An error refuses the boot.
-pub(crate) async fn serve_source(
+async fn serve_source(
     plan: SourcePlan,
     tls: Option<Arc<nano_server_net::cluster_tls::rustls::ServerConfig>>,
     shutdown: tokio::sync::watch::Receiver<bool>,

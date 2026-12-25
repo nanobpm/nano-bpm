@@ -210,9 +210,6 @@ struct Spy {
 }
 
 impl ReadSource for Spy {
-    fn process_instances(&self) -> Vec<ProcessInstanceRow> {
-        self.store.process_instances()
-    }
     fn process_instance(&self, key: Key) -> Option<ProcessInstanceRow> {
         ReadSource::process_instance(&self.store, key)
     }
@@ -225,20 +222,8 @@ impl ReadSource for Spy {
     fn oldest_process_instances(&self, offset: usize, limit: usize) -> Vec<ProcessInstanceRow> {
         ReadSource::oldest_process_instances(&self.store, offset, limit)
     }
-    fn suspended_process_instance_keys(&self) -> Vec<Key> {
-        ReadSource::suspended_process_instance_keys(&self.store)
-    }
-    fn element_instances(&self) -> Vec<ElementInstanceRow> {
-        ReadSource::element_instances(&self.store)
-    }
-    fn jobs(&self) -> Vec<JobRow> {
-        ReadSource::jobs(&self.store)
-    }
-    fn incidents(&self) -> Vec<IncidentRow> {
-        ReadSource::incidents(&self.store)
-    }
-    fn user_tasks(&self) -> Vec<UserTaskRow> {
-        ReadSource::user_tasks(&self.store)
+    fn suspended_among(&self, keys: &[Key]) -> Vec<Key> {
+        ReadSource::suspended_among(&self.store, keys)
     }
     fn variables_matching(&self, pushdown: &VariablePushdown) -> Vec<VariableRow> {
         let rows = ReadSource::variables_matching(&self.store, pushdown);

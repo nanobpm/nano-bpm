@@ -39,7 +39,7 @@ mod cold_jobs_latency_tests;
 mod cold_jobs_tests;
 mod export_window;
 mod open_waits;
-pub use audit::AuditLogRow;
+pub use audit::{AuditLogRow, fetch_audit_logs};
 pub use open_waits::{
     OPEN_WAITS_COUNT_CAP, OPEN_WAITS_ROW_BUDGET, OpenWait, OpenWaitKinds, OpenWaitQuery,
     merge_open_wait_pages,
@@ -51,7 +51,7 @@ pub use open_waits::{
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 54;
+const SCHEMA_VERSION: i64 = 55;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -261,7 +261,7 @@ const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = 3029925038505549623;
+const SCHEMA_FINGERPRINT: i64 = -6447326217333441400;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -752,6 +752,7 @@ CREATE TABLE message_start_subscriptions (
     -- strictly later position, so an overlapping replay never regresses it.
     last_event_position    INTEGER NOT NULL DEFAULT 0
 );
+CREATE INDEX idx_message_start_subscriptions_tool ON message_start_subscriptions(tool_name) WHERE tool_name <> '';
 CREATE TABLE event_waits (
     wait_key               INTEGER PRIMARY KEY,
     wait_type              TEXT NOT NULL,
@@ -2055,6 +2056,25 @@ pub fn fetch_decision_instances(
     Ok(out)
 }
 
+/// The generic-resource metadata rows of `keys` (`resource_key`s) on `conn`,
+/// in `keys` order; a key no row holds is skipped (#4311). Phase 2 of a
+/// query-layer read of [`crate::query::resources::remaining::RESOURCE_META`].
+pub fn fetch_resources_meta(
+    conn: &Connection,
+    keys: &[i64],
+) -> rusqlite::Result<Vec<ResourceMetaRow>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {RESOURCE_META_COLS} FROM resources WHERE resource_key = ?1"
+    ))?;
+    let mut out = Vec::with_capacity(keys.len());
+    for &k in keys {
+        if let Some(row) = stmt.query_row([k], map_resource_meta).optional()? {
+            out.push(row);
+        }
+    }
+    Ok(out)
+}
+
 /// The decision-definition rows holding `keys` (`decision_key`s) on
 /// `conn`, in `keys` order; a key no row holds is skipped (#4310). Phase 2
 /// of a query-layer read of [`crate::query::resources::decisions::DECISION_DEFINITIONS`].
@@ -3343,51 +3363,28 @@ fn deletion_tombstones(conn: &Connection) -> rusqlite::Result<Vec<i64>> {
 /// creation-time cursors disagree with stored order and repeat a page.
 /// Idempotent and runs on every open, so an already-current database that a
 /// legacy build wrote is healed too.
+///
+/// The columns and the repair itself, including the lift of a terminal task's
+/// completion to its creation, are declared in
+/// [`crate::digest::UNGATED_REPAIRS`], which the digest applies too.
 fn normalize_legacy_created_timestamps(conn: &Connection) -> rusqlite::Result<()> {
-    // The retained completion instant of a terminal user task wrapped the
-    // same way (it is bounded below by creation), so it is listed too; NULL
-    // (an open task) is never `< 0` and stays NULL.
-    for (table, col) in crate::digest::UNGATED_REPAIRS {
-        if !table_exists(conn, table)? {
+    for repair in crate::digest::UNGATED_REPAIRS {
+        let (table, col) = (repair.table, repair.column);
+        if !column_exists(conn, table, col)? {
             continue;
         }
-        {
-            let has_col = conn
-                .query_row(
-                    &format!("SELECT 1 FROM pragma_table_info('{table}') WHERE name = '{col}'"),
-                    [],
-                    |_| Ok(()),
-                )
-                .optional()?
-                .is_some();
-            if has_col {
-                conn.execute(
-                    &format!("UPDATE {table} SET {col} = ?1 WHERE {col} < 0"),
-                    params![i64::MAX],
-                )?;
-            }
-        }
-    }
-    // A terminal update stores `MAX(created_at_ms, completed_at)`, so a legacy
-    // row with a wrapped creation keeps a small completion instant that is now
-    // below the repaired creation; replay yields completion >= creation, so
-    // lift it to match. NULL (an open task) stays NULL.
-    if table_exists(conn, "user_tasks")? {
-        let has_col = conn
-            .query_row(
-                "SELECT 1 FROM pragma_table_info('user_tasks') WHERE name = 'completion_date_ms'",
-                [],
-                |_| Ok(()),
-            )
-            .optional()?
-            .is_some();
-        if has_col {
-            conn.execute(
-                "UPDATE user_tasks SET completion_date_ms = created_at_ms \
-                 WHERE completion_date_ms IS NOT NULL AND completion_date_ms < created_at_ms",
-                [],
-            )?;
-        }
+        let has_floor = match repair.floor {
+            Some(floor) => column_exists(conn, table, floor)?,
+            None => false,
+        };
+        conn.execute(
+            &format!(
+                "UPDATE {table} SET {col} = {} WHERE {}",
+                repair.repaired_sql(|_| has_floor),
+                repair.needs_repair_sql(|_| has_floor)
+            ),
+            [],
+        )?;
     }
     Ok(())
 }
@@ -8534,6 +8531,56 @@ impl ReadStore {
             .collect()
     }
 
+    /// Keys of the `Active` rows `suspect` accepts, read in keyset pages of
+    /// [`ACTIVE_KEY_PAGE`] so the scan never holds the whole active backlog
+    /// nor the store lock across it (#4311). The orphan sweep passes "absent
+    /// from the live set", so it keeps only the few keys worth judging. Like
+    /// [`Self::active_instance_candidates`], capture this BEFORE the live set
+    /// that decides the retire (#3106). Empty on a read error (retires
+    /// nothing).
+    pub fn active_instance_keys_where(&self, suspect: &dyn Fn(Key) -> bool) -> Vec<Key> {
+        // Bound the sweep to the keys present when it starts: a row projected
+        // after this capture is left for the next sweep, so a steady stream
+        // of creates cannot keep the paging loop alive (#4311).
+        let upper: rusqlite::Result<Option<i64>> = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            conn.query_row(
+                "SELECT MAX(key) FROM process_instances WHERE state = 0",
+                [],
+                |r| r.get(0),
+            )
+        };
+        let Ok(upper) = upper else {
+            return Vec::new();
+        };
+        let Some(upper) = upper else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut after = i64::MIN;
+        loop {
+            let page: rusqlite::Result<Vec<i64>> = {
+                let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+                conn.prepare_cached(
+                    "SELECT key FROM process_instances \
+                     WHERE state = 0 AND key > ?1 AND key <= ?3 ORDER BY key LIMIT ?2",
+                )
+                .and_then(|mut stmt| {
+                    stmt.query_map(params![after, ACTIVE_KEY_PAGE, upper], |r| r.get(0))?
+                        .collect()
+                })
+            };
+            let Ok(page) = page else {
+                return Vec::new();
+            };
+            let Some(&last) = page.last() else {
+                return out;
+            };
+            after = last;
+            out.extend(page.into_iter().map(|k| k as Key).filter(|k| suspect(*k)));
+        }
+    }
+
     /// Reconciles orphaned `Active` rows against authoritative engine state.
     ///
     /// A read row can be stranded in `Active` (`state = 0`) when its CREATE was
@@ -9189,22 +9236,34 @@ impl ReadStore {
         rows.map(|r| r.or_corrupt("decode row") as Key).collect()
     }
 
-    /// Keys of every live instance whose derived state is `Suspended`, in one
-    /// query (the `isSuspended` user-task filter's bulk index, instead of one
-    /// point lookup per owning instance). Rows decode through `map_instance`,
-    /// so terminal-state precedence is the same single derivation.
-    pub fn suspended_process_instance_keys(&self) -> Vec<Key> {
+    /// The subset of `keys` whose instance is live with derived state
+    /// `Suspended` (the `isSuspended` user-task filter's bulk index, instead
+    /// of one point lookup per owning instance), read in chunks (#4311). Rows
+    /// decode through `map_instance`, so terminal-state precedence is the same
+    /// single derivation.
+    pub fn suspended_among(&self, keys: &[Key]) -> Vec<Key> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let mut stmt = conn
-            .prepare(SUSPENDED_PROCESS_INSTANCES_SQL)
-            .or_corrupt("prepare suspended process_instances");
-        let rows = stmt
-            .query_map([], map_instance)
-            .or_corrupt("query suspended process_instances");
-        rows.map(|r| r.or_corrupt("decode row"))
-            .filter(|r| r.state == ProcessInstanceState::Suspended)
-            .map(|r| r.key)
-            .collect()
+        let mut out = Vec::new();
+        for chunk in keys.chunks(PUSHDOWN_MAX_IN) {
+            let marks = vec!["?"; chunk.len()].join(", ");
+            let mut stmt = conn
+                .prepare(&format!(
+                    "{SUSPENDED_PROCESS_INSTANCES_SQL} AND key IN ({marks})"
+                ))
+                .or_corrupt("prepare suspended process_instances");
+            let rows = stmt
+                .query_map(
+                    rusqlite::params_from_iter(chunk.iter().map(|k| *k as i64)),
+                    map_instance,
+                )
+                .or_corrupt("query suspended process_instances");
+            out.extend(
+                rows.map(|r| r.or_corrupt("decode row"))
+                    .filter(|r| r.state == ProcessInstanceState::Suspended)
+                    .map(|r| r.key),
+            );
+        }
+        out
     }
 
     /// Whether `key`'s history was explicitly deleted (#1783): a
@@ -9466,6 +9525,17 @@ impl ReadStore {
         let moved = move_cold_jobs(&tx, cutoff, batch)?;
         tx.commit()?;
         Ok(moved)
+    }
+
+    /// The open message subscriptions — every one, or one process instance's
+    /// (#4311). The table holds open subscriptions only (a correlated one
+    /// leaves it), so the read is bounded by the live wait states, like
+    /// [`Self::open_jobs`].
+    pub fn open_message_subscriptions(&self, instance: Option<Key>) -> Vec<MessageSubscriptionRow> {
+        match instance {
+            Some(k) => self.message_subscriptions_of_instance(k),
+            None => self.message_subscriptions(),
+        }
     }
 
     /// The OPEN (`Created`/`Activated`) jobs — every one, or one process
@@ -10570,6 +10640,9 @@ impl ReadStore {
         self.rows_matching(PushdownTable::UserTasks, pushdown, map_user_task)
     }
 }
+
+/// Page size of [`ReadStore::active_instance_keys_where`].
+const ACTIVE_KEY_PAGE: i64 = 1_000;
 
 /// Above this many `$in` values a pushdown predicate is skipped (left to the
 /// in-memory matcher) so the statement stays well inside SQLite's bound-
@@ -23765,6 +23838,74 @@ mod definition_xml_tests {
 
         // Net gauge over the whole life is zero, and the row is terminal.
         assert_eq!(store.active_instance_count(), 0);
+    }
+
+    #[test]
+    fn active_instance_keys_where_pages_the_whole_backlog_and_keeps_only_suspects() {
+        use super::ACTIVE_KEY_PAGE;
+        let store = ReadStore::open(None).expect("open");
+        let last = ACTIVE_KEY_PAGE as u64 * 2 + 1;
+        let events: Vec<Event> = (1..=last)
+            .map(|k| Event::ProcessInstanceCreated {
+                instance_key: k,
+                process_id: "p".to_string(),
+                variables: std::collections::BTreeMap::new(),
+                created_at: 0,
+                tags: Vec::new(),
+                business_id: None,
+                process_definition_key: 0,
+                version: 0,
+                parent_process_instance_key: None,
+                parent_element_instance_key: None,
+            })
+            .chain([Event::ProcessInstanceCompleted { instance_key: 2 }])
+            .collect();
+        store.export(&events.iter().collect::<Vec<_>>()).unwrap();
+        assert_eq!(
+            store.active_instance_keys_where(&|_| true),
+            store.active_instance_candidates()
+        );
+        // One suspect per page, page edges included; the ended row never.
+        let page = ACTIVE_KEY_PAGE as u64;
+        let suspects = [1, 2, page + 1, last];
+        assert_eq!(
+            store.active_instance_keys_where(&|k| suspects.contains(&k)),
+            vec![1, page + 1, last]
+        );
+    }
+
+    #[test]
+    fn active_instance_keys_where_ignores_rows_projected_after_the_sweep_starts() {
+        use super::ACTIVE_KEY_PAGE;
+        let created = |k: u64| Event::ProcessInstanceCreated {
+            instance_key: k,
+            process_id: "p".to_string(),
+            variables: std::collections::BTreeMap::new(),
+            created_at: 0,
+            tags: Vec::new(),
+            business_id: None,
+            process_definition_key: 0,
+            version: 0,
+            parent_process_instance_key: None,
+            parent_element_instance_key: None,
+        };
+        let store = ReadStore::open(None).expect("open");
+        let page = ACTIVE_KEY_PAGE as u64;
+        let events: Vec<Event> = (1..=page).map(created).collect();
+        store.export(&events.iter().collect::<Vec<_>>()).unwrap();
+        // Every page read projects a newer Active row beyond the cursor.
+        let next = std::cell::Cell::new(page + 1);
+        let got = store.active_instance_keys_where(&|k| {
+            if k % page == 0 {
+                let n = next.get();
+                if n < page * 4 {
+                    next.set(n + 1);
+                    store.export(&[&created(n)]).unwrap();
+                }
+            }
+            true
+        });
+        assert_eq!(got, (1..=page).collect::<Vec<_>>());
     }
 
     #[test]
@@ -39597,6 +39738,11 @@ mod suspension_index_tests {
             instances.contains("idx_process_instances_suspended"),
             "{instances}"
         );
+        let among = plan(
+            &store,
+            &format!("{SUSPENDED_PROCESS_INSTANCES_SQL} AND key IN (?1)"),
+        );
+        assert!(!among.contains("SCAN process_instances"), "{among}");
         let by_key = plan(&store, PROCESS_DEFINITION_BY_KEY_SQL);
         assert!(!by_key.contains("SCAN pd"), "{by_key}");
     }

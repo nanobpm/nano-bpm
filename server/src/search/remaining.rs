@@ -127,7 +127,27 @@ impl ServerImpl {
                 Ok(Resp::Status200_TheAuditLogsSearchResult(result))
             }
             Ok(None) => {
-                let rows = self.store.audit_logs();
+                let filter = body.as_ref().and_then(|q| q.filter.as_ref());
+                let rows = match super::decisions::bounded_rows(
+                    audit_logs_layer::fallback_rows(
+                        &self.store,
+                        filter,
+                        super::jobs::FALLBACK_MAX_ROWS,
+                    ),
+                    "audit log entries",
+                ) {
+                    Ok(rows) => rows,
+                    Err(Some(detail)) => {
+                        return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                            ProblemKind::InvalidArgument,
+                            detail,
+                        )));
+                    }
+                    Err(None) => {
+                        tracing::error!(route = "searchAuditLogs", "bounded fallback read failed");
+                        return Err(());
+                    }
+                };
                 Ok(Resp::Status200_TheAuditLogsSearchResult(page_or_400!(
                     nanobpmn_search::audit_log::search_audit_logs(&rows, body.as_ref()),
                     Resp
@@ -257,7 +277,27 @@ impl ServerImpl {
                 }
             }
         }
-        let rows = self.store.resources_meta();
+        let filter = body.as_ref().and_then(|q| q.filter.as_ref());
+        let rows = match super::decisions::bounded_rows(
+            self.store.resources_meta_matching(
+                &filter.map(resources_layer::pushdown).unwrap_or_default(),
+                super::jobs::FALLBACK_MAX_ROWS,
+                &|r| filter.is_none_or(|f| match_resource_filter(r, f)),
+            ),
+            "resources",
+        ) {
+            Ok(rows) => rows,
+            Err(Some(detail)) => {
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                    ProblemKind::InvalidArgument,
+                    detail,
+                )));
+            }
+            Err(None) => {
+                tracing::error!(route = "searchResources", "bounded fallback read failed");
+                return Err(());
+            }
+        };
         Ok(Resp::Status200_TheResourceSearchResult(page_or_400!(
             search_resources_in_memory(&rows, body.as_ref()),
             Resp
@@ -2141,6 +2181,55 @@ pub(crate) mod resources_layer {
         Some(preds)
     }
 
+    /// The parts of `f` SQL expresses, each classified on its own by
+    /// [`predicates`] (#4311): a superset of the filter's rows, which the
+    /// in-memory fallback's matcher then narrows.
+    pub(crate) fn pushdown(f: &models::ResourceFilter) -> Vec<Predicate> {
+        let none = models::ResourceFilter::new;
+        // An `$eq` key pins at most one row even beside sibling operators,
+        // which the matcher then applies: push it alone so the fallback
+        // reads that row instead of scanning the table (#4311).
+        let key = match &f.resource_key {
+            Some(models::ResourceKeyFilterProperty::AdvancedResourceKeyFilter(a)) => {
+                match &a.dollar_eq {
+                    Some(k) => Some(models::ResourceKeyFilterProperty::ResourceKey(k.clone())),
+                    None => f.resource_key.clone(),
+                }
+            }
+            other => other.clone(),
+        };
+        [
+            models::ResourceFilter {
+                resource_key: key,
+                ..none()
+            },
+            models::ResourceFilter {
+                resource_id: f.resource_id.clone(),
+                ..none()
+            },
+            models::ResourceFilter {
+                resource_name: f.resource_name.clone(),
+                ..none()
+            },
+            models::ResourceFilter {
+                version: f.version.clone(),
+                ..none()
+            },
+            models::ResourceFilter {
+                version_tag: f.version_tag.clone(),
+                ..none()
+            },
+            models::ResourceFilter {
+                tenant_id: f.tenant_id.clone(),
+                ..none()
+            },
+        ]
+        .iter()
+        .filter_map(predicates)
+        .flatten()
+        .collect()
+    }
+
     /// Whether the filter × sort combination is one an index bounds, so
     /// page selection cannot exhaust its step budget: a `resourceKey` pin
     /// or the `resourceId` + `version` pair (at most one row per tenant),
@@ -2416,6 +2505,64 @@ pub(crate) mod audit_logs_layer {
             Some(_) => return None,
         }
         Some(preds)
+    }
+
+    /// The indexed parts of `f` SQL expresses, each classified on its own by
+    /// [`predicates`] (#4311): a superset of the filter's rows, which the
+    /// in-memory fallback's matcher then narrows. `auditLogKey` is left to the
+    /// matcher: the stored key is shard-local.
+    pub(crate) fn pushdown(f: &models::AuditLogFilter) -> Vec<Predicate> {
+        [
+            models::AuditLogFilter {
+                process_instance_key: f.process_instance_key.clone(),
+                ..models::AuditLogFilter::new()
+            },
+            models::AuditLogFilter {
+                user_task_key: f.user_task_key.clone(),
+                ..models::AuditLogFilter::new()
+            },
+        ]
+        .iter()
+        .filter_map(predicates)
+        .flatten()
+        .collect()
+    }
+
+    /// The global `auditLogKey` `f` pins (a bare value, or `$eq` with any siblings): the
+    /// fallback then reads that one entry by key rather than scanning (#4311).
+    /// The matcher stays authoritative over the fetched row, so a
+    /// non-canonical spelling still selects exactly what the filter admits.
+    fn exact_key(f: &models::AuditLogFilter) -> Option<u64> {
+        match f.audit_log_key.as_ref()? {
+            models::AuditLogKeyFilterProperty::AuditLogKey(k) => k.0.parse().ok(),
+            // `$eq` pins one key whatever sibling operators accompany it:
+            // they are conjunctive, so the matcher over the fetched row
+            // applies them (#4311).
+            models::AuditLogKeyFilterProperty::AdvancedAuditLogKeyFilter(a) => {
+                a.dollar_eq.as_ref()?.0.parse().ok()
+            }
+        }
+    }
+
+    /// The bounded in-memory fallback's rows: those `filter` admits, at most
+    /// `cap`, plus whether more match. A filter pinning an exact
+    /// `auditLogKey` reads that entry by key, so it finds its row however
+    /// large the table is; any other filter scans with its pushed parts.
+    pub(crate) fn fallback_rows(
+        store: &nano_server_storage::readstore::ReadModel,
+        filter: Option<&models::AuditLogFilter>,
+        cap: usize,
+    ) -> Result<(Vec<AuditLogRow>, bool), nanobpmn_read_model::query::ReadModelError> {
+        let keep = |r: &AuditLogRow| filter.is_none_or(|f| match_audit_log_filter(r, f));
+        if let Some(key) = filter.and_then(exact_key) {
+            let rows: Vec<AuditLogRow> = store
+                .audit_logs_by_keys(&[key])
+                .into_iter()
+                .filter(|r| keep(r))
+                .collect();
+            return Ok((rows, false));
+        }
+        store.audit_logs_matching(&filter.map(pushdown).unwrap_or_default(), cap, &keep)
     }
 
     /// The `searchUserTaskAuditLogs` filter: the layer serves only an empty
@@ -4639,6 +4786,99 @@ mod audit_logs_layer_tests {
         }
     }
 
+    /// The bounded fallback read (#4311) selects exactly the rows the filter
+    /// admits from the whole table, for pushed and unpushed filter forms, with
+    /// global keys, and reports a match set above its cap.
+    #[test]
+    fn bounded_fallback_reads_the_rows_the_filter_selects() {
+        let model = sharded();
+        let global = nanobpmn_engine_core::compose_key(2, 5).to_string();
+        for filter in filters().into_iter().chain([
+            json!({ "auditLogKey": global }),
+            json!({ "processInstanceKey": { "$in": ["100", "102"] } }),
+            json!({ "processInstanceKey": { "$neq": "101" }, "userTaskKey": "201" }),
+            json!({ "userTaskKey": { "$exists": false } }),
+            json!({ "result": "FAIL", "processInstanceKey": "101" }),
+        ]) {
+            let f: models::AuditLogFilter = match &filter {
+                Value::Null => models::AuditLogFilter::new(),
+                f => serde_json::from_value(f.clone()).unwrap(),
+            };
+            let keep = |r: &nanobpmn_read_model::AuditLogRow| {
+                nanobpmn_search::audit_log::match_audit_log_filter(r, &f)
+            };
+            let pushed = audit_logs_layer::pushdown(&f);
+            let (rows, more) = model.audit_logs_matching(&pushed, 1_000, &keep).unwrap();
+            assert!(!more, "{filter}");
+            let mut got: Vec<u64> = rows.iter().map(|r| r.key).collect();
+            got.sort_unstable();
+            let mut want: Vec<u64> = model
+                .audit_logs()
+                .into_iter()
+                .filter(|r| keep(r))
+                .map(|r| r.key)
+                .collect();
+            want.sort_unstable();
+            assert_eq!(got, want, "{filter}");
+            if want.len() > 1 {
+                let cap = want.len() - 1;
+                assert!(model.audit_logs_matching(&pushed, cap, &keep).unwrap().1);
+                // Not below the scan bound, which also reports more: an
+                // unpushed filter reads the whole (small) table.
+                let cap = want.len().max(50);
+                assert!(!model.audit_logs_matching(&pushed, cap, &keep).unwrap().1);
+            }
+        }
+        // Each expressible part is pushed even when a sibling is not.
+        let f = serde_json::from_value(
+            json!({ "processInstanceKey": { "$neq": "101" }, "userTaskKey": "201" }),
+        )
+        .unwrap();
+        assert_eq!(audit_logs_layer::pushdown(&f).len(), 1);
+    }
+
+    /// An exact `auditLogKey` beside an unpushed sibling is read by key, so
+    /// the fallback finds its row whatever the scan cap (#4311): a scan would
+    /// report more rows than a cap of 0 admits.
+    #[test]
+    fn bounded_fallback_reads_an_exact_key_by_key() {
+        let model = sharded();
+        // Local key 4 on partition 2 seeds `k = 6`: it carries an instance
+        // (`k % 7 != 0`), so the `$neq` sibling below admits it (a missing
+        // instance never matches `$neq`).
+        let key = nanobpmn_engine_core::compose_key(2, 4);
+        let global = key.to_string();
+        for filter in [
+            json!({ "auditLogKey": global }),
+            json!({ "auditLogKey": { "$eq": global } }),
+            json!({ "auditLogKey": global, "processInstanceKey": { "$neq": "1" } }),
+            json!({ "auditLogKey": { "$eq": global, "$exists": true } }),
+            json!({ "auditLogKey": { "$eq": global, "$neq": "1" } }),
+            json!({ "auditLogKey": { "$eq": global, "$in": [global] } }),
+        ] {
+            let f: models::AuditLogFilter = serde_json::from_value(filter.clone()).unwrap();
+            let (rows, more) = audit_logs_layer::fallback_rows(&model, Some(&f), 0).unwrap();
+            assert!(!more, "{filter}");
+            assert_eq!(
+                rows.iter().map(|r| r.key).collect::<Vec<_>>(),
+                vec![key],
+                "{filter}"
+            );
+        }
+        // A pinned key its own sibling operator excludes selects nothing.
+        let f: models::AuditLogFilter =
+            serde_json::from_value(json!({ "auditLogKey": { "$eq": global, "$neq": global } }))
+                .unwrap();
+        let (rows, more) = audit_logs_layer::fallback_rows(&model, Some(&f), 0).unwrap();
+        assert!(rows.is_empty() && !more);
+        // A pinned key the sibling excludes selects nothing.
+        let f: models::AuditLogFilter =
+            serde_json::from_value(json!({ "auditLogKey": global, "userTaskKey": "999999" }))
+                .unwrap();
+        let (rows, more) = audit_logs_layer::fallback_rows(&model, Some(&f), 0).unwrap();
+        assert!(rows.is_empty() && !more);
+    }
+
     /// A global key filter reaches its own shard only.
     #[test]
     fn sharded_key_filter_finds_the_composed_key() {
@@ -5028,6 +5268,83 @@ mod resources_layer_tests {
             json!({ "resourceId": "Zeta", "version": 3 }),
             json!({ "resourceKey": "3", "resourceId": "Zeta", "tenantId": "t1" }),
         ]
+    }
+
+    /// The bounded fallback read (#4311) selects exactly the rows the filter
+    /// admits from the whole table, counts a replicated resource once, and
+    /// reports a match set above its cap.
+    #[test]
+    fn bounded_fallback_reads_the_rows_the_filter_selects() {
+        let model = sharded();
+        for filter in filters().into_iter().chain([
+            json!({ "resourceId": "alpha", "resourceName": "B.txt" }),
+            json!({ "resourceId": { "$neq": "alpha" }, "tenantId": "t1" }),
+            json!({ "resourceName": { "$like": "a*" } }),
+            json!({ "version": { "$gt": 2 } }),
+            json!({ "versionTag": { "$exists": false } }),
+        ]) {
+            let f: models::ResourceFilter = match &filter {
+                Value::Null => models::ResourceFilter::new(),
+                f => serde_json::from_value(f.clone()).unwrap(),
+            };
+            let keep =
+                |r: &nanobpmn_read_model::ResourceMetaRow| super::match_resource_filter(r, &f);
+            let pushed = resources_layer::pushdown(&f);
+            let (rows, more) = model
+                .resources_meta_matching(&pushed, 1_000, &keep)
+                .unwrap();
+            assert!(!more, "{filter}");
+            let mut got: Vec<u64> = rows.iter().map(|r| r.resource_key).collect();
+            got.sort_unstable();
+            let mut want: Vec<u64> = model
+                .resources_meta()
+                .into_iter()
+                .filter(|r| keep(r))
+                .map(|r| r.resource_key)
+                .collect();
+            want.sort_unstable();
+            assert_eq!(got, want, "{filter}");
+            if want.len() > 1 {
+                let cap = want.len() - 1;
+                assert!(
+                    model
+                        .resources_meta_matching(&pushed, cap, &keep)
+                        .unwrap()
+                        .1
+                );
+                // Not below the scan bound, which also reports more: an
+                // unpushed filter reads the whole (small) table.
+                let cap = want.len().max(50);
+                assert!(
+                    !model
+                        .resources_meta_matching(&pushed, cap, &keep)
+                        .unwrap()
+                        .1
+                );
+            }
+        }
+        // Each expressible part is pushed even when a sibling is not.
+        let f =
+            serde_json::from_value(json!({ "resourceId": { "$neq": "alpha" }, "tenantId": "t1" }))
+                .unwrap();
+        assert_eq!(resources_layer::pushdown(&f).len(), 1);
+    }
+
+    /// An `$eq` resource key beside sibling operators still pins the
+    /// fallback read to that one row (#4311): with a scan cap below the
+    /// table size it returns exactly that resource and reports no more.
+    #[test]
+    fn bounded_fallback_pins_an_eq_key_beside_siblings() {
+        let model = sharded();
+        let f: models::ResourceFilter =
+            serde_json::from_value(json!({ "resourceKey": { "$eq": "7", "$neq": "8" } })).unwrap();
+        let keep = |r: &nanobpmn_read_model::ResourceMetaRow| super::match_resource_filter(r, &f);
+        let (rows, more) = model
+            .resources_meta_matching(&resources_layer::pushdown(&f), 1, &keep)
+            .unwrap();
+        assert!(!more);
+        let got: Vec<u64> = rows.iter().map(|r| r.resource_key).collect();
+        assert_eq!(got, vec![7]);
     }
 
     /// Two filters no index leads with together would walk one side's

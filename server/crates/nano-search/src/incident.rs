@@ -8,16 +8,26 @@ use nanobpmn_read_model as readstore;
 
 use crate::{convert::epoch, models, query, source::ReadSource, types};
 
+/// The indexed candidate rows of an incident search (#1890): every incident
+/// when unfiltered, else the superset its key predicates admit.
+fn incident_candidates<S: ReadSource + ?Sized>(
+    store: &S,
+    body: Option<&models::IncidentSearchQuery>,
+) -> Vec<readstore::IncidentRow> {
+    let pushdown = body
+        .and_then(|q| q.filter.as_ref())
+        .map(crate::pushdown::incident_pushdown)
+        .unwrap_or_default();
+    store.incidents_matching(&pushdown)
+}
+
 /// `POST /v2/incidents/search`: filter, sort and paginate every incident.
 pub fn search_incidents<S: ReadSource + ?Sized>(
     store: &S,
     body: Option<&models::IncidentSearchQuery>,
 ) -> Result<models::IncidentSearchQueryResult, query::InvalidCursor> {
     // Indexed candidates (#1890); the shared matcher still runs over them.
-    let rows = match body.and_then(|q| q.filter.as_ref()) {
-        Some(f) => store.incidents_matching(&crate::pushdown::incident_pushdown(f)),
-        None => store.incidents(),
-    };
+    let rows = incident_candidates(store, body);
     search_incident_rows(&rows, body, |_| true)
 }
 
@@ -29,10 +39,7 @@ pub fn search_incidents_visible<S: ReadSource + ?Sized>(
     body: Option<&models::IncidentSearchQuery>,
     visible: &nanobpmn_engine_core::identity::read_scope::ReadScope,
 ) -> Result<models::IncidentSearchQueryResult, query::InvalidCursor> {
-    let rows = match body.and_then(|q| q.filter.as_ref()) {
-        Some(f) => store.incidents_matching(&crate::pushdown::incident_pushdown(f)),
-        None => store.incidents(),
-    };
+    let rows = incident_candidates(store, body);
     search_incident_rows(&rows, body, |inc| {
         visible.admits(&inc.process_definition_id)
     })

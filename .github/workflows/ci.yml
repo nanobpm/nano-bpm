@@ -1798,10 +1798,9 @@ jobs:
           set -euo pipefail
           uv sync
           make generate
-      - name: No new unbounded read-model loader calls in server code (#3641)
-        # Ratchet: full-table loaders (store.jobs(), store.incidents(), ...)
-        # are O(table) on a request path. The baseline in the script may only
-        # shrink; a new non-test call site fails here.
+      - name: No unbounded read-model loader calls in server code (#3641)
+        # Full-table loaders (store.jobs(), store.incidents(), ...) are
+        # O(table) on a request path: any non-test call site fails here.
         run: |
           node --test scripts/unbounded-loader-guard.test.mjs
           node scripts/unbounded-loader-guard.mjs

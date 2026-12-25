@@ -1,4 +1,5 @@
 import type { UpdatePlan } from "../gen";
+import { postUpdateFailure } from "./templateUpdate";
 
 /// The exact copy the post-extension-update dialog must show, per issue #1143.
 /// Kept in this pure module (no JSX) so the wording has one source of truth that
@@ -128,6 +129,22 @@ export async function runProjectUpdate(
       restarted,
       error: message(e),
       restoreError,
+    };
+  }
+
+  // A blocking post-update failure (#4427: the dependency install failed) left
+  // the project unable to run: report the update as failed and do not restart
+  // it into a crash loop.
+  const refreshError = postUpdateFailure(plan);
+  if (refreshError !== null) {
+    onPhase?.("done");
+    return {
+      ...base,
+      status: "update-failed",
+      restarted: false,
+      plan,
+      conflicts: plan.conflicts,
+      error: refreshError,
     };
   }
 

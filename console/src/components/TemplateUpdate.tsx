@@ -13,6 +13,7 @@ import {
   planChangeCount,
   planIsClean,
   planNothingToDo,
+  postUpdateFailure,
   targetTitle,
   type BatchItemResult,
   type UpdateTarget,
@@ -173,6 +174,12 @@ export function useTemplateUpdate(opts?: {
             await onApplied?.(target.name);
             if (plan.conflicts.length > 0) {
               setReviewPlan({ target, plan, takeTheirs: [] });
+              break;
+            }
+            // A blocking refresh failure (#4427) stops the batch like an error.
+            const refreshError = postUpdateFailure(plan);
+            if (refreshError !== null) {
+              setError(`${target.name}: ${refreshError}`);
               break;
             }
           } catch (e) {
@@ -440,18 +447,25 @@ export function UpdatePlanModal({
           {plan.postUpdate && (
             <div className="rounded-md border border-edge bg-bg-subtle px-3 py-2 text-xs">
               <p className="font-semibold text-fg">
-                {plan.postUpdate.installedDeps || plan.postUpdate.generated
-                  ? "✓ Project refreshed"
-                  : "Project refresh"}
+                {plan.postUpdate.ok === false
+                  ? "Project not runnable yet"
+                  : plan.postUpdate.installedDeps || plan.postUpdate.generated
+                    ? "✓ Project refreshed"
+                    : "Project refresh"}
               </p>
               <ul className="mt-1 space-y-0.5 text-fg-faint">
                 {plan.postUpdate.installedDeps && (
-                  <li>Reinstalled npm dependencies.</li>
+                  <li>
+                    {plan.postUpdate.cleanInstall
+                      ? "Installed npm dependencies from the pack's lockfile (npm ci)."
+                      : "Reinstalled npm dependencies."}
+                  </li>
                 )}
                 {plan.postUpdate.generated && (
                   <li>Regenerated app artifacts (urban gen).</li>
                 )}
-                {!plan.postUpdate.installedDeps &&
+                {plan.postUpdate.ok !== false &&
+                  !plan.postUpdate.installedDeps &&
                   !plan.postUpdate.generated &&
                   (plan.postUpdate.warnings?.length ?? 0) === 0 && (
                     <li>
@@ -459,6 +473,11 @@ export function UpdatePlanModal({
                     </li>
                   )}
               </ul>
+              {plan.postUpdate.ok === false && (
+                <p className="mt-1 font-semibold text-danger" role="alert">
+                  ✕ {plan.postUpdate.error ?? "Dependency install failed."}
+                </p>
+              )}
               {(plan.postUpdate.warnings?.length ?? 0) > 0 && (
                 <ul className="mt-1 space-y-0.5 text-danger">
                   {plan.postUpdate.warnings?.map((w, i) => (
