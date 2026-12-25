@@ -1497,6 +1497,7 @@ fn restarted_member_behind_purge_point_needs_fresh_entries_to_match_prefix() {
     let behind = raft_field(&c, lagging, "applied").expect("node answers /debug/raft");
     kill_and_await_reelection(&mut c, lagging);
     drive_until_purged_past(&c, &up, lagging, &behind, &mut keys);
+    await_tip_snapshots(&c, &up, &mut keys);
     c.start(lagging, Bin::New);
     wait_ready(&c, lagging);
     wait_caught_up(&c, lagging);
@@ -3781,6 +3782,42 @@ fn drive_until_purged_past(
         );
         keys.extend(create_on_every_partition(c, up[via], "demo"));
         via = (via + 1) % up.len();
+    }
+}
+
+/// Quiesce until every member in `up` holds a snapshot covering its applied
+/// tip on every partition. Snapshot builds run asynchronously and a trigger
+/// that lands during a build is skipped, so `SNAPSHOT_LOGS=1` alone can leave
+/// the last entries outside any snapshot; a peer would then ship a snapshot
+/// plus trailing entries. With writes paused, an uncovered tip that stays
+/// uncovered after the in-flight build settles gets one fresh entry, whose
+/// trigger now finds no build running.
+fn await_tip_snapshots(c: &Cluster, up: &[usize], keys: &mut Vec<String>) {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let settle = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < settle {
+            let covered = up.iter().all(|&j| {
+                let (Some(applied), Some(snap), Some(tip)) = (
+                    raft_field(c, j, "applied"),
+                    raft_field(c, j, "snapshot"),
+                    raft_field(c, j, "last_log"),
+                ) else {
+                    return false;
+                };
+                (0..PARTITIONS as usize).all(|p| applied[p] == tip[p] && snap[p] >= applied[p])
+            });
+            if covered {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        assert!(
+            Instant::now() < deadline,
+            "members {up:?} never held a snapshot covering their applied tip\n{}",
+            tail(&c.all_logs())
+        );
+        keys.extend(create_on_every_partition(c, up[0], "demo"));
     }
 }
 
