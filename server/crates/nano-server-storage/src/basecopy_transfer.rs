@@ -227,7 +227,11 @@ fn fetch_from(
     throttle: &mut Throttle,
 ) -> Result<(u64, String), PullError> {
     let mut hasher = Sha256::new();
-    let mut out = OpenOptions::new().create(true).write(true).truncate(false).open(part)?;
+    let mut out = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(part)?;
     out.set_len(offset)?;
     if offset > 0 {
         let mut prefix = File::open(part)?.take(offset);
@@ -244,7 +248,9 @@ fn fetch_from(
         let mut reader = source.read_from(&file.path, offset)?;
         let mut buf = vec![0u8; 64 * 1024];
         while remaining > 0 {
-            let want = buf.len().min(usize::try_from(remaining).unwrap_or(buf.len()));
+            let want = buf
+                .len()
+                .min(usize::try_from(remaining).unwrap_or(buf.len()));
             let n = reader.read(&mut buf[..want])?;
             if n == 0 {
                 out.flush()?;
@@ -424,7 +430,10 @@ impl DirSource {
         if offset > entry.bytes {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("offset {offset} is past the end of {path} ({})", entry.bytes),
+                format!(
+                    "offset {offset} is past the end of {path} ({})",
+                    entry.bytes
+                ),
             ));
         }
         let mut f = File::open(self.dir.join(path))?;

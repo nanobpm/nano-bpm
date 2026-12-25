@@ -22,13 +22,17 @@ impl CopySource for Flaky {
 
     fn read_from(&mut self, path: &str, offset: u64) -> io::Result<Box<dyn Read + Send>> {
         let mut bytes = Vec::new();
-        self.inner.read_from(path, offset)?.read_to_end(&mut bytes)?;
+        self.inner
+            .read_from(path, offset)?
+            .read_to_end(&mut bytes)?;
         if self.corrupt.as_deref() == Some(path)
             && let Some(b) = bytes.first_mut()
         {
             *b ^= 0xff;
         }
-        let allowed = usize::try_from(self.budget).unwrap_or(usize::MAX).min(bytes.len());
+        let allowed = usize::try_from(self.budget)
+            .unwrap_or(usize::MAX)
+            .min(bytes.len());
         self.budget -= allowed as u64;
         bytes.truncate(allowed);
         Ok(Box::new(io::Cursor::new(bytes)))
@@ -145,14 +149,29 @@ fn a_new_source_copy_restarts_the_pull() {
     let mut changed = node.copy(&outbox2).unwrap();
     // Same node, same B: make the manifest differ as a later copy's would.
     changed.base_position = manifest.base_position;
-    assert_eq!(changed, manifest, "a second copy of an idle node is identical");
+    assert_eq!(
+        changed, manifest,
+        "a second copy of an idle node is identical"
+    );
     let mut state: Manifest =
         serde_json::from_slice(&fs::read(dest.join(PULL_STATE_NAME)).unwrap()).unwrap();
     state.base_position += 1;
-    fs::write(dest.join(PULL_STATE_NAME), serde_json::to_vec(&state).unwrap()).unwrap();
-    let report =
-        pull_base_copy(&mut DirSource::new(&outbox2), &dest, &PullOptions::default()).unwrap();
-    assert_eq!(report.transferred, total(&manifest), "pulled from the start");
+    fs::write(
+        dest.join(PULL_STATE_NAME),
+        serde_json::to_vec(&state).unwrap(),
+    )
+    .unwrap();
+    let report = pull_base_copy(
+        &mut DirSource::new(&outbox2),
+        &dest,
+        &PullOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        report.transferred,
+        total(&manifest),
+        "pulled from the start"
+    );
 }
 
 #[test]
@@ -219,4 +238,18 @@ fn the_source_serves_only_listed_files_within_their_length() {
     assert!(src.open(&manifest, &f.path, f.bytes + 1).is_err());
     let (_, left) = src.open(&manifest, &f.path, f.bytes).unwrap();
     assert_eq!(left, 0);
+}
+
+#[test]
+fn an_outbox_copy_verifies_again_after_it_was_served() {
+    let (_node, outbox, manifest) = source_copy("pull-reverify");
+    assert_eq!(verify_base_copy(&outbox).unwrap(), manifest);
+    let dest = temp_dir("pull-reverify-dest");
+    pull_base_copy(&mut DirSource::new(&outbox), &dest, &PullOptions::default()).unwrap();
+    assert_eq!(verify_base_copy(&outbox).unwrap(), manifest);
+    let names: Vec<_> = fs::read_dir(&outbox)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(verify_base_copy(&outbox).unwrap(), manifest, "{names:?}");
 }

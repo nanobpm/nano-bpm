@@ -36,7 +36,7 @@ pub mod remote_sink;
 pub mod seglog;
 pub mod snapshot_health;
 pub mod snapstream;
-pub mod standby_attach;
 pub mod sqlite_space;
+pub mod standby_attach;
 pub mod varspill;
 pub mod varstore;

@@ -86,10 +86,17 @@ impl Source {
         let mut child = command.spawn().expect("spawn source");
         let stdout = child.stdout.take().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
+        let log_path = data.with_extension("log");
         std::thread::spawn(move || {
+            let mut log = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log_path)
+                .unwrap();
             let mut reader = BufReader::new(stdout);
             let mut line = String::new();
             while reader.read_line(&mut line).is_ok_and(|n| n > 0) {
+                let _ = log.write_all(line.as_bytes());
                 let l = line.trim();
                 if let Some(p) = l.strip_prefix("LISTENING_PORT=") {
                     let _ = tx.send(("port", p.to_string()));
@@ -331,7 +338,7 @@ fn an_interrupted_pull_resumes_without_corruption() {
     let slow = ["--rate-bytes-per-sec", "200000"];
     let partial = |dest: &Path| {
         let marker = dest.join(basecopy::IN_PROGRESS_NAME).exists();
-        let parts = std::fs::read_dir(dest).map_or(false, |d| {
+        let parts = std::fs::read_dir(dest).is_ok_and(|d| {
             d.flatten().any(|e| {
                 e.file_name()
                     .to_string_lossy()
@@ -365,7 +372,11 @@ fn an_interrupted_pull_resumes_without_corruption() {
     std::thread::sleep(Duration::from_millis(500));
     source.kill();
     let out = child.wait_with_output().unwrap();
-    assert_ne!(out.status.code(), Some(0), "a pull without its source fails");
+    assert_ne!(
+        out.status.code(),
+        Some(0),
+        "a pull without its source fails"
+    );
     assert!(matches!(
         basecopy::startup_check(&dest, None),
         Err(basecopy::BaseCopyError::Incomplete)
@@ -376,9 +387,17 @@ fn an_interrupted_pull_resumes_without_corruption() {
     let source = Source::boot(&data, &outbox, &[]);
     let (code, stdout, stderr) = run(standby(&source.standby_url, &dest, &[], &[]));
     assert_eq!(code, 0, "resumed standby attach: {stderr}");
+    // Only what was not on disk yet moved: the pull resumed the same copy.
+    let manifest = basecopy::verify_base_copy(&outbox).unwrap();
+    let total: u64 = manifest.files.iter().map(|f| f.bytes).sum();
+    let moved: u64 = stderr
+        .split_once("pulled (")
+        .and_then(|(_, r)| r.split_whitespace().next())
+        .and_then(|n| n.parse().ok())
+        .expect("bytes moved reported");
     assert!(
-        stderr.contains("files resumed") && !stderr.contains(" 0 files resumed"),
-        "the pull resumed: {stderr}"
+        moved < total,
+        "resumed: {moved} of {total} bytes moved: {stderr}"
     );
     let b = base_position(&stdout);
     let (_, recovery) = seglog::recover(&dest).unwrap();
@@ -401,12 +420,33 @@ fn bad_attaches_are_refused_with_a_clear_error() {
     let source = Source::boot(&data, &outbox, &[]);
     let url = source.standby_url.clone();
     let dest = scratch.0.join("standby");
-    let cases: Vec<(&str, Vec<(&str, &str)>, &str)> = vec![
-        ("no secret", vec![("NANOBPMN_CLUSTER_SECRET", "")], "missing or wrong cluster secret"),
-        ("wrong secret", vec![("NANOBPMN_CLUSTER_SECRET", "not-the-secret-0123456789")], "missing or wrong cluster secret"),
-        ("partitions", vec![("NANOBPMN_PARTITIONS", "2")], "NANOBPMN_PARTITIONS differs"),
-        ("durability", vec![("NANOBPMN_DURABILITY", "async")], "NANOBPMN_DURABILITY differs"),
-        ("compression", vec![("NANOBPMN_JOURNAL_COMPRESS", "1")], "NANOBPMN_JOURNAL_COMPRESS differs"),
+    type Case<'a> = (&'a str, Vec<(&'a str, &'a str)>, &'a str);
+    let cases: Vec<Case> = vec![
+        (
+            "no secret",
+            vec![("NANOBPMN_CLUSTER_SECRET", "")],
+            "missing or wrong cluster secret",
+        ),
+        (
+            "wrong secret",
+            vec![("NANOBPMN_CLUSTER_SECRET", "not-the-secret-0123456789")],
+            "missing or wrong cluster secret",
+        ),
+        (
+            "partitions",
+            vec![("NANOBPMN_PARTITIONS", "2")],
+            "NANOBPMN_PARTITIONS differs",
+        ),
+        (
+            "durability",
+            vec![("NANOBPMN_DURABILITY", "async")],
+            "NANOBPMN_DURABILITY differs",
+        ),
+        (
+            "compression",
+            vec![("NANOBPMN_JOURNAL_COMPRESS", "1")],
+            "NANOBPMN_JOURNAL_COMPRESS differs",
+        ),
     ];
     for (name, env, want) in cases {
         let (code, _, stderr) = run(standby(&url, &dest, &[], &env));
@@ -432,6 +472,9 @@ fn bad_attaches_are_refused_with_a_clear_error() {
     let open = Source::boot(&data, &outbox, &[("NANOBPMN_CLUSTER_SECRET", "")]);
     let (code, _, stderr) = run(standby(&open.standby_url, &dest, &[], &[]));
     assert_ne!(code, 0);
-    assert!(stderr.contains("the source has no cluster secret"), "{stderr}");
+    assert!(
+        stderr.contains("the source has no cluster secret"),
+        "{stderr}"
+    );
     assert!(!dest.exists());
 }

@@ -34,11 +34,9 @@ use std::sync::OnceLock;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use nano_server_storage::basecopy::{self, Manifest};
-use nano_server_storage::basecopy_transfer::{
-    self, CopySource, DirSource, PullError, PullOptions,
-};
+use nano_server_storage::basecopy_transfer::{self, CopySource, DirSource, PullError, PullOptions};
 use nano_server_storage::standby_attach::{
-    self, AttachInfo, PROTOCOL_VERSION, SECRET_REJECTED, SECRET_REQUIRED, check_attach,
+    AttachInfo, PROTOCOL_VERSION, SECRET_REJECTED, SECRET_REQUIRED, check_attach,
 };
 
 pub(crate) const SOURCE_ENV: &str = "NANOBPMN_STANDBY_SOURCE";
@@ -151,23 +149,23 @@ pub(crate) fn router() -> axum::Router {
 }
 
 /// Refuses unless a cluster secret is configured and presented.
-fn secret_gate(headers: &HeaderMap) -> Result<(), Response> {
+fn secret_gate(headers: &HeaderMap) -> Result<(), (StatusCode, String)> {
     let Some(secrets) = nano_falcon_protocol::cluster_secrets() else {
-        return Err((StatusCode::FORBIDDEN, format!("{SECRET_REQUIRED}\n")).into_response());
+        return Err((StatusCode::FORBIDDEN, format!("{SECRET_REQUIRED}\n")));
     };
     let presented = headers
         .get(nano_server_net::secret::CLUSTER_SECRET_HEADER)
         .map(|v| v.as_bytes())
         .unwrap_or_default();
     if presented.is_empty() || !secrets.accept(presented) {
-        return Err((StatusCode::UNAUTHORIZED, format!("{SECRET_REJECTED}\n")).into_response());
+        return Err((StatusCode::UNAUTHORIZED, format!("{SECRET_REJECTED}\n")));
     }
     Ok(())
 }
 
 async fn attach(headers: HeaderMap, body: axum::body::Bytes) -> Response {
     if let Err(r) = secret_gate(&headers) {
-        return r;
+        return r.into_response();
     }
     let standby: AttachInfo = match serde_json::from_slice(&body) {
         Ok(i) => i,
@@ -196,7 +194,7 @@ static VERIFIED: tokio::sync::Mutex<Option<Manifest>> = tokio::sync::Mutex::cons
 
 async fn base_copy(headers: HeaderMap) -> Response {
     if let Err(r) = secret_gate(&headers) {
-        return r;
+        return r.into_response();
     }
     match outbox_manifest().await {
         Ok(m) => axum::Json(m).into_response(),
@@ -254,9 +252,12 @@ pub(crate) struct FileQuery {
     len: Option<u64>,
 }
 
-async fn file(headers: HeaderMap, axum::extract::Query(q): axum::extract::Query<FileQuery>) -> Response {
+async fn file(
+    headers: HeaderMap,
+    axum::extract::Query(q): axum::extract::Query<FileQuery>,
+) -> Response {
     if let Err(r) = secret_gate(&headers) {
-        return r;
+        return r.into_response();
     }
     let (Some(outbox), Some(manifest)) = (OUTBOX.get().cloned(), VERIFIED.lock().await.clone())
     else {
@@ -458,7 +459,11 @@ async fn attach_and_pull(args: AttachArgs) -> Result<u64, String> {
         let (_engine, recovery, manifest) = basecopy::recover_base_copy(&dest, archive.as_ref())
             .map_err(|e| PullError::Io(io::Error::other(format!("recovering the copy: {e}"))))?;
         nanobpmn_read_model::ReadStore::open(Some(&dest.join("read-model.sqlite"))).map_err(
-            |e| PullError::Io(io::Error::other(format!("opening the copied read model: {e}"))),
+            |e| {
+                PullError::Io(io::Error::other(format!(
+                    "opening the copied read model: {e}"
+                )))
+            },
         )?;
         Ok::<u64, PullError>(recovery.total_events.min(manifest.base_position))
     })
@@ -566,6 +571,6 @@ mod tests {
     #[test]
     fn this_build_attaches_to_itself() {
         let me = local_info();
-        assert_eq!(standby_attach::check_attach(&me, &me), Ok(()));
+        assert_eq!(check_attach(&me, &me), Ok(()));
     }
 }

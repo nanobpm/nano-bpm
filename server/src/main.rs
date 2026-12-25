@@ -27,7 +27,6 @@ macro_rules! page_or_400 {
 
 mod archive_target;
 mod base_copy_trigger;
-mod standby;
 mod capability_latches;
 mod config_file;
 #[cfg(feature = "console")]
@@ -44,6 +43,7 @@ mod instance_collection_tests;
 mod instance_statistics;
 mod keep_alive;
 mod read_authz;
+mod standby;
 #[cfg(test)]
 use instance_statistics::{MessageSubscriptionStatistics, element_statistics};
 use instance_statistics::{
@@ -42724,9 +42724,8 @@ async fn main() {
         let partitions = partition_count_from_env();
         let single_node = crate::cluster::Topology::try_from_env(partitions as u64)
             .is_ok_and(|t| t.is_single_node());
-        let plan = falcon::internal_addr_from_env().and_then(|addr| {
-            standby::plan_source(single_node, addr, journal_path.as_deref())
-        });
+        let plan = falcon::internal_addr_from_env()
+            .and_then(|addr| standby::plan_source(single_node, addr, journal_path.as_deref()));
         match plan {
             Ok(plan) => plan,
             Err(e) => {

@@ -407,3 +407,18 @@ I2 and I3 are split in two, and an end-to-end test of the whole path is https://
 4. Whether a Falcon stream can lose a pushed, unjournaled activation at the switch (section 6).
 5. Measured write pause and source cost on a 9 GB data directory (sections 3 and 5).
 6. Whether two exporters on one history archive directory are safe (section 2).
+
+## Implementation notes: attach and base copy (#4330)
+
+- **Source.** A single node started with `NANOBPMN_STANDBY_SOURCE=1`,
+  `NANOBPMN_INTERNAL_ADDR` and `NANOBPMN_STANDBY_OUTBOX` (a directory outside
+  the data directory) serves the standby routes, and only them, on its
+  internal listener. It runs no Raft. Every route is refused unless
+  `NANOBPMN_CLUSTER_SECRET` is configured and presented.
+- **Standby.** `nanobpm-gateway-rest-server standby attach --source <url>
+  --data-dir <dir> [--rate-bytes-per-sec <n>]` exchanges the attach
+  handshake (`nano_server_storage::standby_attach`), pulls the base copy file
+  by file (resumable, SHA-256 checked, rate-limited:
+  `nano_server_storage::basecopy_transfer`), then recovers it and opens its
+  read model, so migrations run while the source keeps serving. Run it again
+  after an interruption to resume.

@@ -64,12 +64,25 @@ pub struct AttachInfo {
 /// Why an attach is refused. Every variant's message names both values.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AttachRefusal {
-    Protocol { source: u32, standby: u32 },
+    Protocol {
+        source: u32,
+        standby: u32,
+    },
     UnparsableRelease(String),
-    SourceNewer { source: String, standby: String },
-    SnapshotFormatNewer { source: u32, standby: u32 },
+    SourceNewer {
+        source: String,
+        standby: String,
+    },
+    SnapshotFormatNewer {
+        source: u32,
+        standby: u32,
+    },
     MissingCapabilities(Vec<String>),
-    Setting { name: &'static str, source: String, standby: String },
+    Setting {
+        name: &'static str,
+        source: String,
+        standby: String,
+    },
 }
 
 impl std::fmt::Display for AttachRefusal {
@@ -261,11 +274,14 @@ mod tests {
 
     #[test]
     fn every_mismatched_setting_is_refused_by_name() {
-        let cases: [(&str, fn(&mut AttachInfo)); 6] = [
+        type Mutate = fn(&mut AttachInfo);
+        let cases: [(&str, Mutate); 6] = [
             ("NANOBPMN_PARTITIONS", |i| i.partitions = 3),
             ("NANOBPMN_DURABILITY", |i| i.durability = "async".into()),
             ("NANOBPMN_LEAN_SNAPSHOT", |i| i.lean_snapshots = true),
-            ("NANOBPMN_JOURNAL_COMPRESS", |i| i.journal_compression = true),
+            ("NANOBPMN_JOURNAL_COMPRESS", |i| {
+                i.journal_compression = true
+            }),
             ("segmented journal", |i| i.segmented = false),
             ("protocol", |i| i.protocol = 2),
         ];
