@@ -2243,12 +2243,10 @@ pub(crate) mod resources_layer {
     /// Whether the fallback reads by an exact key (at most one row per shard)
     /// rather than scanning, so it needs no scan admission (#4392).
     pub(crate) fn fallback_is_selective(filter: Option<&models::ResourceFilter>) -> bool {
-        filter.is_some_and(|f| {
-            matches!(
-                pushdown_key(f),
-                Some(models::ResourceKeyFilterProperty::ResourceKey(_))
-            )
-        })
+        // Derived from what [`pushdown`] actually pushes: a key `predicates`
+        // rejects (a non-canonical spelling such as `"07"`) is dropped there,
+        // so the read would scan and must take scan admission.
+        filter.is_some_and(|f| pushdown(f).iter().any(|p| p.field == "resourceKey"))
     }
 
     /// The `resourceKey` part of [`pushdown`]: an `$eq` key alone, so it
@@ -5261,6 +5259,13 @@ mod resources_layer_tests {
         ))));
         assert!(!resources_layer::fallback_is_selective(Some(&f(
             json!({"resourceKey": {"$in": ["7"]}})
+        ))));
+        // A non-canonical key is not pushed down, so the read scans.
+        assert!(!resources_layer::fallback_is_selective(Some(&f(
+            json!({"resourceKey": "07"})
+        ))));
+        assert!(!resources_layer::fallback_is_selective(Some(&f(
+            json!({"resourceKey": {"$eq": "07"}})
         ))));
         assert!(!resources_layer::fallback_is_selective(Some(&f(json!({})))));
         assert!(!resources_layer::fallback_is_selective(None));
