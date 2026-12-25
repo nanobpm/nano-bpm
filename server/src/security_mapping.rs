@@ -507,6 +507,7 @@ pub fn falcon_engine_checked(frame: &ClientFrame) -> bool {
         | F::ApplyClusterVariable { .. }
         | F::ExportingPhase { .. }
         | F::ExportingReplicaPhase { .. }
+        | F::PromotionLineages { .. }
         | F::ApplyIdentityCommand { .. }
         | F::ApplyResourceDeletion { .. }
         | F::ApplyResourceDeletionFence { .. } => false,
@@ -602,6 +603,7 @@ pub fn falcon(frame: &ClientFrame) -> (Action, Resource) {
         | F::ApplyClusterVariable { .. }
         | F::ExportingPhase { .. }
         | F::ExportingReplicaPhase { .. }
+        | F::PromotionLineages { .. }
         | F::ApplyIdentityCommand { .. }
         | F::ApplyResourceDeletion { .. }
         | F::ApplyResourceDeletionFence { .. } => (Action::ClusterPeer, R::System),
