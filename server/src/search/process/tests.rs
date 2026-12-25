@@ -643,3 +643,85 @@ async fn unrestricted_fallback_past_the_window_is_rejected() {
         other => panic!("expected 400, got {other:?}"),
     }
 }
+
+#[test]
+fn only_a_key_narrowed_instance_filter_skips_scan_admission() {
+    let q = |filter: serde_json::Value| -> models::ProcessInstanceSearchQuery {
+        serde_json::from_value(serde_json::json!({ "filter": filter })).unwrap()
+    };
+    assert!(!process_instance_fallback_is_selective(None));
+    assert!(process_instance_fallback_is_selective(Some(&q(
+        serde_json::json!({"processInstanceKey": "7"})
+    ))));
+    assert!(!process_instance_fallback_is_selective(Some(&q(
+        serde_json::json!({"state": "ACTIVE"})
+    ))));
+    // A secondary-table facet may read the whole variables table.
+    assert!(!process_instance_fallback_is_selective(Some(&q(
+        serde_json::json!({
+            "processInstanceKey": "7",
+            "variables": [{"name": "x", "value": "1"}]
+        })
+    ))));
+}
+
+/// Every page the unfiltered key-ordered fast path serves skips scan
+/// admission, not just the first: a nonzero offset is an indexed page too
+/// (#4392). A filtered or field-sorted page still queues.
+#[test]
+fn an_unfiltered_offset_page_skips_scan_admission() {
+    let q = |v: serde_json::Value| -> models::ProcessInstanceSearchQuery {
+        serde_json::from_value(v).unwrap()
+    };
+    assert!(unrestricted_instance_fallback_is_selective(None));
+    assert!(unrestricted_instance_fallback_is_selective(Some(&q(
+        serde_json::json!({"page": {"from": 20, "limit": 20}})
+    ))));
+    assert!(unrestricted_instance_fallback_is_selective(Some(&q(
+        serde_json::json!({
+            "page": {"from": 20, "limit": 20},
+            "sort": [{"field": "processInstanceKey", "order": "DESC"}]
+        })
+    ))));
+    assert!(!unrestricted_instance_fallback_is_selective(Some(&q(
+        serde_json::json!({"page": {"from": 20, "limit": 20}, "filter": {"state": "ACTIVE"}})
+    ))));
+    assert!(!unrestricted_instance_fallback_is_selective(Some(&q(
+        serde_json::json!({
+            "page": {"from": 20, "limit": 20},
+            "sort": [{"field": "startDate"}]
+        })
+    ))));
+}
+
+/// A deep offset walks every skipped row on an indexed reader, so it queues
+/// for scan admission like any other scan (#4392 review).
+#[test]
+fn a_deep_unfiltered_offset_page_queues_for_scan_admission() {
+    let max = nanobpmn_search::process_instance::MAX_UNADMITTED_PAGE_ROWS;
+    let q = |from: usize| -> models::ProcessInstanceSearchQuery {
+        serde_json::from_value(serde_json::json!({"page": {"from": from, "limit": 20}})).unwrap()
+    };
+    assert!(unrestricted_instance_fallback_is_selective(Some(&q(
+        max - 20
+    ))));
+    assert!(!unrestricted_instance_fallback_is_selective(Some(&q(
+        max - 19
+    ))));
+    assert!(!unrestricted_instance_fallback_is_selective(Some(&q(
+        1_000_000
+    ))));
+}
+
+/// A count-only page (`limit: 0`) fetches no rows and walks no offset, so even
+/// a deep `from` skips scan admission (#4392 review).
+#[test]
+fn a_count_only_unfiltered_page_skips_scan_admission_at_any_offset() {
+    let q = |from: usize| -> models::ProcessInstanceSearchQuery {
+        serde_json::from_value(serde_json::json!({"page": {"from": from, "limit": 0}})).unwrap()
+    };
+    assert!(unrestricted_instance_fallback_is_selective(Some(&q(0))));
+    assert!(unrestricted_instance_fallback_is_selective(Some(&q(
+        1_000_000
+    ))));
+}

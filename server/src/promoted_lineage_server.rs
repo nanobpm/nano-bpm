@@ -772,17 +772,23 @@ impl ServerImpl {
         req: &crate::raft_net::RaftRpcRequest,
     ) -> Result<(), String> {
         self.release_adoption_pin_once_voter(p, part).await;
-        let pinned = self.receiver_adopted_for(p).is_some();
+        let pin = self.receiver_adopted_for(p);
+        let pinned = pin.is_some();
         if !pinned {
             return Ok(());
         }
         let sender = crate::raft_net::sender_of(req);
-        let register_leader = self
+        let register = self
             .promotion_epoch
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&p)
-            .map(|(_, leader)| *leader);
+            .copied();
+        // #4303 review: exactly one leader is admitted, the winner of the
+        // register and the pin under `fence::wins` (a hand-off pin names its
+        // incumbent even when the register does not).
+        let admitted =
+            crate::adopted_lineage_guard::admitted_leader(register, pin, crate::fence::NO_LEADER);
         let members: Vec<u64> = part
             .raft
             .with_raft_state(|s| {
@@ -793,10 +799,10 @@ impl ServerImpl {
             })
             .await
             .map_err(|e| format!("cannot read the membership of partition {p}: {e}"))?;
-        if crate::adopted_lineage_guard::refuses(pinned, register_leader, &members, sender) {
+        if crate::adopted_lineage_guard::refuses(pinned, admitted, &members, sender) {
             return Err(format!(
                 "raft rpc from node {sender:?} refused: partition {p} follows the adopted \
-                 lineage of node {register_leader:?}, and the sender is outside it (#3704)"
+                 lineage of node {admitted:?}, and the sender is outside it (#3704)"
             ));
         }
         Ok(())
@@ -886,13 +892,33 @@ impl ServerImpl {
             incumbent_node.unwrap_or(u64::MAX),
             offered.saturating_sub(1),
         );
-        adopted_lineage::reserve_adoption_for_handoff(&root, me, p, from)
+        // #4303 review: a leader-durable hand-off target records its
+        // confirmation intent durably even without an adoption entry, so a
+        // restart never hosts it as a volatile receiver the incumbent could
+        // still move the vote to.
+        let intent = (self.replication_mode == crate::ReplicationMode::LeaderDurable).then(|| {
+            adopted_lineage::HandoffIntent {
+                discard_old: !self.raft.get(p).is_some_and(|c| c.has_durable_log()),
+            }
+        });
+        adopted_lineage::reserve_adoption_for_handoff(&root, me, p, from, intent)
             .map(|reserved| {
+                if !reserved {
+                    return;
+                }
+                // The reserved entry is pinned in memory too, so the sender
+                // guard and the durable retirement
+                // ([`Self::release_adoption_pin_locked`]) see it this lifetime.
+                self.receiver_adopted
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .entry(p)
+                    .or_insert((from.1, from.0));
                 // #4280 review: hold proposals BEFORE the vote moves, so an
                 // automatic election cannot accept a write while the record
                 // still names this node a receiver; released only after the
                 // durable retirement ([`Self::release_adoption_pin_locked`]).
-                if reserved && let Some(part) = self.raft.get(p) {
+                if let Some(part) = self.raft.get(p) {
                     part.hold_proposals();
                 }
             })
@@ -902,6 +928,28 @@ impl ServerImpl {
                      it (#4280)"
                 );
             })
+    }
+
+    /// Ends the preparation of a reserved hand-off of `p` right before the
+    /// confirmation that moves the vote (#4303 review), once the target runs
+    /// on the durable member directory. `false`: it could not be recorded
+    /// durably, so the confirmation must not be sent (the incumbent keeps
+    /// the vote). Without a data root there is nothing to record.
+    pub(crate) fn complete_handoff_preparation(&self, p: u64, offer: (u64, u64)) -> bool {
+        let Some(root) = self.observer_promotion_root() else {
+            return true;
+        };
+        let me = u64::from(self.engine.topology().node_id);
+        match adopted_lineage::complete_handoff_preparation(&root, me, p, offer) {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::error!(
+                    "partition {p}: cannot record the end of the hand-off preparation ({e}); \
+                     not confirming it (#4303)"
+                );
+                false
+            }
+        }
     }
 
     /// Leader-durable sole-voter election (#4280 review): `observed` is the
@@ -925,6 +973,19 @@ impl ServerImpl {
         if !sole_voter_core_unchanged(installed.as_ref(), observed, me) {
             return Some(false);
         }
+        // #4303 review: while a hand-off is being prepared the installed core
+        // may be the competing OLD-lineage core, and superseding would drop the
+        // preparing reservation while its directory survives. Refuse without
+        // falling through to self-promotion; the next tick re-evaluates.
+        if crate::adopted_lineage_guard::sole_voter_election_blocked(self.adoption_record_state(p))
+        {
+            tracing::warn!(
+                partition = p,
+                "leader-durable: a hand-off of this partition is still being prepared; not \
+                 electing the sole voter (#4303)"
+            );
+            return Some(false);
+        }
         if !self.supersede_adoption_before_leading(p, None) {
             return None;
         }
@@ -937,6 +998,31 @@ impl ServerImpl {
             );
         }
         Some(true)
+    }
+
+    /// What the adoption record says about `p` (#4303 review): the single
+    /// reader behind every [`RecordState`] decision. No data root: `Absent`.
+    pub(crate) fn adoption_record_state(
+        &self,
+        p: u64,
+    ) -> crate::adopted_lineage_guard::RecordState {
+        use crate::adopted_lineage_guard::RecordState;
+        match self
+            .observer_promotion_root()
+            .as_deref()
+            .map(adopted_lineage::read_record)
+        {
+            None | Some(Ok(None)) => RecordState::Absent,
+            Some(Ok(Some(r))) => match r.of(p) {
+                None => RecordState::Absent,
+                Some(e) if e.handoff_reserved && e.handoff_preparing => {
+                    RecordState::HandoffPreparing
+                }
+                Some(e) if e.handoff_reserved => RecordState::HandoffReserved,
+                Some(_) => RecordState::Adopted,
+            },
+            Some(Err(_)) => RecordState::Unreadable,
+        }
     }
 
     /// Inbound-RPC entry of [`Self::release_adoption_pin_locked`]: takes the
@@ -978,6 +1064,134 @@ impl ServerImpl {
             Ok(Some(r)) => r.of(p).is_some_and(|e| e.handoff_reserved),
             Err(_) => true,
         }
+    }
+
+    /// The durable member directory a rebuilt receiver of `p` must live in
+    /// (#4303 review): `Some` iff this node is a leader-durable hand-off
+    /// target with a reservation still recorded (an unreadable record counts,
+    /// fail-closed). The incumbent may hold this node's confirmation and move
+    /// the vote to whatever core is installed, so every replacement receiver
+    /// is built on a durable log, never a volatile one.
+    ///
+    /// A confirmed hand-off with no adoption record leaves no reservation on
+    /// disk, so the in-process confirmation ([`Self::handoff_confirmed`])
+    /// also marks the target (#4303 review).
+    pub(crate) fn handoff_target_rebuild_dir(&self, p: u64) -> Option<PathBuf> {
+        let leader_durable = self.replication_mode == crate::ReplicationMode::LeaderDurable;
+        if !crate::adopted_lineage_guard::is_durable_handoff_target(
+            leader_durable,
+            leader_durable && self.replacement_must_hold_proposals(p),
+            self.handoff_confirmed(p),
+        ) {
+            return None;
+        }
+        self.raft_member_dir(p)
+    }
+
+    /// Records `part` as the fresh durable hand-off receiver of `p` (#4303
+    /// review), built on an emptied member directory for the hand-off from
+    /// `incumbent` offering lineage epoch `epoch` (`None`: unknown): the only
+    /// core that may receive the vote (see
+    /// [`Self::is_durable_handoff_receiver`]).
+    pub(crate) fn note_durable_handoff_receiver(
+        &self,
+        p: u64,
+        part: &Arc<crate::raft::RaftPartition>,
+        incumbent: Option<u64>,
+        epoch: Option<u64>,
+    ) {
+        self.durable_handoff_receiver
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(p, (Arc::downgrade(part), incumbent, epoch));
+    }
+
+    /// The incumbent node and offered lineage epoch the registered durable
+    /// receiver of `p` was built for.
+    pub(crate) fn durable_handoff_receiver_binding(&self, p: u64) -> (Option<u64>, Option<u64>) {
+        self.durable_handoff_receiver
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&p)
+            .map_or((None, None), |(_, i, e)| (*i, *e))
+    }
+
+    /// Forgets this node's in-memory hand-off reservation of `p` after a
+    /// clean failure (#3479 review). The durable-receiver registration is
+    /// bound to its incumbent and survives, so a retry by the same incumbent
+    /// keeps the receiver's accumulated snapshot and log (#4303 review); an
+    /// unbound registration (`None` incumbent) is dropped, so no other
+    /// incumbent can ever confirm on it.
+    pub(crate) fn end_handoff_reservation(&self, p: u64) {
+        self.handoff_reservation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&p);
+        let mut reg = self
+            .durable_handoff_receiver
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if reg.get(&p).is_some_and(|(_, i, _)| i.is_none()) {
+            reg.remove(&p);
+        }
+    }
+
+    /// Ends this node's hand-off of `p` on completion (#3479 / #4303 review):
+    /// forgets both its in-memory reservation and its durable-receiver
+    /// registration, so a later hand-off never confirms on this receiver.
+    pub(crate) fn end_handoff_attempt(&self, p: u64) {
+        self.handoff_reservation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&p);
+        self.durable_handoff_receiver
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&p);
+    }
+
+    /// Whether `core` is the durable receiver built for a hand-off of `p`
+    /// (#4303 review): only that core holds the incumbent's lineage. A
+    /// retained durable core of the old lineage is never one.
+    pub(crate) fn is_durable_handoff_receiver(
+        &self,
+        p: u64,
+        core: &Arc<crate::raft::RaftPartition>,
+    ) -> bool {
+        core.has_durable_log()
+            && self
+                .durable_handoff_receiver
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&p)
+                .is_some_and(|(w, _, _)| std::ptr::eq(w.as_ptr(), Arc::as_ptr(core)))
+    }
+
+    /// Whether `core` is the durable receiver built for the hand-off of `p`
+    /// from `incumbent` offering lineage epoch `epoch` (#4303 review): a
+    /// receiver built for another incumbent, or for another lineage epoch of
+    /// the same incumbent, holds that lineage and must be rebuilt.
+    pub(crate) fn is_durable_handoff_receiver_of(
+        &self,
+        p: u64,
+        core: &Arc<crate::raft::RaftPartition>,
+        incumbent: u64,
+        epoch: u64,
+    ) -> bool {
+        let (bound_node, bound_epoch) = self.durable_handoff_receiver_binding(p);
+        self.is_durable_handoff_receiver(p, core)
+            && crate::adopted_lineage_guard::receiver_bound_to(bound_node, incumbent)
+            && crate::adopted_lineage_guard::receiver_bound_to(bound_epoch, epoch)
+    }
+
+    /// Whether this node confirmed a hand-off of `p` this process lifetime
+    /// (its reservation, [`Self::reserve_handoff_epoch`], is tracked
+    /// independently of any adoption record).
+    pub(crate) fn handoff_confirmed(&self, p: u64) -> bool {
+        self.handoff_reservation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&p)
     }
 
     /// The single proposal-hold gate for every published replacement
@@ -1056,22 +1270,19 @@ impl ServerImpl {
             return true;
         }
         let me = u64::from(self.engine.topology().node_id);
-        let root = self.observer_promotion_root();
-        let record = match root.as_deref().map(adopted_lineage::read_record) {
-            None | Some(Ok(None)) => RecordState::Absent,
-            Some(Ok(Some(r))) => match r.of(p) {
-                None => RecordState::Absent,
-                Some(e) if e.handoff_reserved => RecordState::HandoffReserved,
-                Some(_) => RecordState::Adopted,
-            },
-            Some(Err(_)) => RecordState::Unreadable,
-        };
+        let record = self.adoption_record_state(p);
         // #4280 review: a shut-down core whose membership is not provably
         // committed gives no evidence; a reserved hand-off then stays fenced
         // and the partition stays down rather than retire on an uncommitted
         // joint configuration or rebuild a possible voter as a receiver.
         let Some(voter) = voting_role_evidence(part, me).await else {
-            if record == RecordState::HandoffReserved {
+            // #4303 review: a confirmed hand-off target may have acknowledged
+            // the final membership; unknown evidence keeps it fenced too.
+            if matches!(
+                record,
+                RecordState::HandoffReserved | RecordState::HandoffPreparing
+            ) || self.handoff_confirmed(p)
+            {
                 tracing::error!(
                     "partition {p}: the committed membership of the shut-down core is unknown; \
                      keeping the hand-off fence and refusing to recover (#4280)"
@@ -1202,20 +1413,95 @@ impl ServerImpl {
         if self.raft_registry().get(p).is_some() {
             return;
         }
-        match crate::raft::RaftPartition::bootstrap_receiver_healing(
-            me,
-            p,
-            engine,
-            transport,
-            evict_terminal,
-        )
-        .await
-        {
+        // #4303: a reserved hand-off's member directory holds the lineage the
+        // incumbent transferred (or was transferring) onto this node's durable
+        // receiver log, possibly with this node already its sole voter:
+        // resume it, so a crash after the vote moved loses nothing. A plain
+        // adoption never resumes the directory (its old voting log is gone).
+        let resume_dir = if adopted.handoff_reserved {
+            self.raft_member_dir(p)
+        } else {
+            None
+        };
+        let handoff_receiver = resume_dir.is_some() && !adopted.handoff_preparing;
+        let hosted = match resume_dir {
+            // #4303 review: classify the directory FALLIBLY. Only a
+            // positively unseeded one (no published snapshot, no replicated
+            // entry, no commit) is discarded and restarted afresh: nothing of
+            // the transferred lineage is applied and the incumbent kept the
+            // vote. Unreadable, corrupt or ambiguous state may be the sole
+            // voter's log, so it is left untouched and the partition stays
+            // down for an operator.
+            Some(dir) => match crate::raft::probe_handoff_target_dir(&dir) {
+                Ok(crate::raft::HandoffTargetDir::Unseeded) => {
+                    match crate::discard_member_dir(&dir) {
+                        Ok(()) => {
+                            crate::raft::RaftPartition::bootstrap_fresh_durable_receiver(
+                                me,
+                                p,
+                                engine,
+                                transport,
+                                dir,
+                                evict_terminal,
+                            )
+                            .await
+                        }
+                        Err(e) => Err(anyhow::anyhow!(
+                            "cannot discard the unseeded hand-off log {}: {e}",
+                            dir.display()
+                        )),
+                    }
+                }
+                // Seeded: resume from the transferred lineage's snapshot, never
+                // from an engine journal that may still name the old lineage
+                // (a crash between pointer publication and adoption).
+                Ok(crate::raft::HandoffTargetDir::Seeded(_)) => {
+                    crate::raft::RaftPartition::bootstrap_handoff_target_member(
+                        me,
+                        p,
+                        engine,
+                        transport,
+                        dir,
+                        evict_terminal,
+                    )
+                    .await
+                }
+                Err(e) => Err(anyhow::anyhow!(
+                    "refusing to host the reserved hand-off of partition {p}: its member \
+                     directory {} cannot be classified ({e}); it is left untouched",
+                    dir.display()
+                )),
+            },
+            None => {
+                crate::raft::RaftPartition::bootstrap_receiver_healing(
+                    me,
+                    p,
+                    engine,
+                    transport,
+                    evict_terminal,
+                )
+                .await
+            }
+        };
+        match hosted {
             Ok(part) => {
+                let part = Arc::new(part);
+                // #4303 review: boot finished any pending preparation (the old
+                // directory discarded) before hosting, so a receiver built on
+                // the reserved member directory IS the hand-off receiver:
+                // register it before publication, so a retry never rebuilds it.
+                if handoff_receiver {
+                    self.note_durable_handoff_receiver(
+                        p,
+                        &part,
+                        Some(adopted.leader),
+                        Some(adopted.offered_handoff_epoch()),
+                    );
+                }
                 // #4280 review: a reserved hand-off may complete on this
                 // replacement; it accepts no proposal until the durable
                 // retirement ([`Self::release_adoption_pin_locked`]).
-                self.install_recovered_receiver(p, Arc::new(part), adopted.epoch, adopted.leader);
+                self.install_recovered_receiver(p, part, adopted.epoch, adopted.leader);
                 tracing::warn!(
                     "node {me} hosts partition {p} as a receiver of node {}'s lineage (epoch \
                      {}) it adopted before the restart; it does not resume its old voting \
@@ -1283,14 +1569,6 @@ pub(crate) fn promotion_supersedes_pin(
     me: u64,
 ) -> bool {
     (pin_epoch, pin_leader) == (epoch, me) || crate::fence::wins(pin_epoch, pin_leader, epoch, me)
-}
-
-/// Whether `me` holds a voting role in `part`'s committed membership; a
-/// shut-down core answers from its last published membership only when
-/// that membership is provably committed, else `false`
-/// ([`voting_role_evidence`]).
-pub(crate) async fn holds_voting_role(part: &crate::raft::RaftPartition, me: u64) -> bool {
-    voting_role_evidence(part, me).await.unwrap_or(false)
 }
 
 /// This node's voting role in `part`'s COMMITTED membership (#4280 review).
@@ -1373,8 +1651,13 @@ pub(crate) fn sole_voter_core_unchanged(
 impl ServerImpl {
     /// Recovery gate for an adopted lineage (#3704, #4280), kept out of
     /// `main.rs`: `None` leaves `p` down untouched; otherwise returns
-    /// `(adopted_receiver, disposable)` for the rebuild decision.
-    pub(crate) async fn adopted_recovery_gate(&self, p: u64, me: u64) -> Option<(bool, bool)> {
+    /// `(adopted_receiver, disposable, durable_voter)` for the rebuild
+    /// decision; `durable_voter` is a voting role on a durable log (#4303).
+    pub(crate) async fn adopted_recovery_gate(
+        &self,
+        p: u64,
+        me: u64,
+    ) -> Option<(bool, bool, bool)> {
         let topology = self.engine.topology().clone();
         // #3704 review: a node that adopted another lineage is a receiver of
         // it in every mode, never a voter resuming the old membership.
@@ -1388,10 +1671,28 @@ impl ServerImpl {
             topology.is_local_observer(),
         );
         let (voter, volatile) = match self.raft.get(p) {
-            Some(old) => (
-                crate::promoted_lineage_server::holds_voting_role(&old, me).await,
-                !old.has_durable_log(),
-            ),
+            Some(old) => {
+                // #4303 review: unknown voting-role evidence is never read as
+                // "not a voter" on a hand-off target (reserved or confirmed):
+                // it may hold the acknowledged final membership, so its
+                // member directory must not be treated as disposable.
+                let voter = match voting_role_evidence(&old, me).await {
+                    Some(voter) => voter,
+                    None if self.handoff_target_rebuild_dir(p).is_some()
+                        || self.handoff_confirmed(p) =>
+                    {
+                        tracing::error!(
+                            partition = p,
+                            "the committed membership of the shut-down core of a hand-off \
+                             target is unknown; keeping it down rather than discarding a \
+                             possible voter's log (#4303)"
+                        );
+                        return None;
+                    }
+                    None => false,
+                };
+                (voter, !old.has_durable_log())
+            }
             None => (false, false),
         };
         if crate::adopted_lineage_guard::volatile_voter_refuses_recovery(
@@ -1409,7 +1710,7 @@ impl ServerImpl {
             );
             return None;
         }
-        Some((adopted_receiver, disposable))
+        Some((adopted_receiver, disposable, voter && !volatile))
     }
 }
 
@@ -1427,6 +1728,7 @@ impl ServerImpl {
         leader_node: u64,
         expected: Option<(u64, u64)>,
         adoption_token: u64,
+        replacement_durable: bool,
     ) {
         let observed = if expected.is_some() {
             adoption_token
@@ -1449,7 +1751,11 @@ impl ServerImpl {
         self.bind_adopted_receiver(p, part);
         self.install_raft_group(p, part.clone(), observed);
         self.bind_unseeded_generation(p, part);
-        if expected.is_some() {
+        // #4303 review: a durable replacement lives in the member directory.
+        if crate::adopted_lineage_guard::discard_old_log_after_publish(
+            expected.is_some(),
+            replacement_durable,
+        ) {
             self.discard_adopted_voting_log(p);
         }
     }
@@ -1464,6 +1770,7 @@ impl ServerImpl {
         part: &Arc<crate::raft::RaftPartition>,
         observed: u64,
         adopted_fresh: bool,
+        replacement_durable: bool,
     ) {
         self.pin_adoption_before_publish(p, observed, adopted_fresh);
         self.hold_proposals_if_reserved(p, part);
@@ -1473,6 +1780,12 @@ impl ServerImpl {
             // #3773: the fresh receiver of the adopted lineage is the member
             // a duplicate announcement must find live.
             self.bind_adopted_receiver(p, part);
+        }
+        // #4303 review: a durable replacement lives in the member directory.
+        if crate::adopted_lineage_guard::discard_old_log_after_publish(
+            adopted_fresh,
+            replacement_durable,
+        ) {
             self.discard_adopted_voting_log(p);
         }
     }

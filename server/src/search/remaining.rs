@@ -127,31 +127,43 @@ impl ServerImpl {
                 Ok(Resp::Status200_TheAuditLogsSearchResult(result))
             }
             Ok(None) => {
-                let filter = body.as_ref().and_then(|q| q.filter.as_ref());
-                let rows = match super::decisions::bounded_rows(
-                    audit_logs_layer::fallback_rows(
-                        &self.store,
-                        filter,
-                        super::jobs::FALLBACK_MAX_ROWS,
-                    ),
-                    "audit log entries",
-                ) {
-                    Ok(rows) => rows,
-                    Err(Some(detail)) => {
-                        return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                            ProblemKind::InvalidArgument,
-                            detail,
-                        )));
-                    }
-                    Err(None) => {
-                        tracing::error!(route = "searchAuditLogs", "bounded fallback read failed");
-                        return Err(());
-                    }
-                };
-                Ok(Resp::Status200_TheAuditLogsSearchResult(page_or_400!(
-                    nanobpmn_search::audit_log::search_audit_logs(&rows, body.as_ref()),
-                    Resp
-                )))
+                let server = self.clone();
+                let body = body.clone();
+                // An exact key reads one row by key: no scan admission (#4392).
+                let selective = audit_logs_layer::fallback_is_selective(
+                    body.as_ref().and_then(|q| q.filter.as_ref()),
+                );
+                super::read_blocking(selective, move || {
+                    let filter = body.as_ref().and_then(|q| q.filter.as_ref());
+                    let rows = match super::decisions::bounded_rows(
+                        audit_logs_layer::fallback_rows(
+                            &server.store,
+                            filter,
+                            super::jobs::FALLBACK_MAX_ROWS,
+                        ),
+                        "audit log entries",
+                    ) {
+                        Ok(rows) => rows,
+                        Err(Some(detail)) => {
+                            return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                                ProblemKind::InvalidArgument,
+                                detail,
+                            )));
+                        }
+                        Err(None) => {
+                            tracing::error!(
+                                route = "searchAuditLogs",
+                                "bounded fallback read failed"
+                            );
+                            return Err(());
+                        }
+                    };
+                    Ok(Resp::Status200_TheAuditLogsSearchResult(page_or_400!(
+                        nanobpmn_search::audit_log::search_audit_logs(&rows, body.as_ref()),
+                        Resp
+                    )))
+                })
+                .await?
             }
             Err(layer::LayerError::Cursor(e)) => Ok(Resp::Status400_TheProvidedDataIsNotValid(
                 crate::invalid_cursor_problem(&e),
@@ -219,14 +231,22 @@ impl ServerImpl {
             .read_scope(crate::read_authz::ReadFamily::ProcessInstance)
             .await;
         if !visible.is_all() {
-            return Ok(Resp::Status200_TheIncidentSearchResult(page_or_400!(
-                nanobpmn_search::incident::search_incidents_visible(
-                    &self.read_source(),
-                    body.as_ref(),
-                    &visible,
-                ),
-                Resp
-            )));
+            // A restricted search may walk the whole table: run it under scan
+            // admission on a blocking worker, never on a Tokio worker (#4392).
+            let server = self.clone();
+            let body = body.clone();
+            let selective = incident_fallback_is_selective(body.as_ref());
+            return super::read_blocking(selective, move || {
+                Ok(Resp::Status200_TheIncidentSearchResult(page_or_400!(
+                    nanobpmn_search::incident::search_incidents_visible(
+                        &server.read_source(),
+                        body.as_ref(),
+                        &visible,
+                    ),
+                    Resp
+                )))
+            })
+            .await?;
         }
         let started = std::time::Instant::now();
         match incidents_layer::search(&self.read_source(), body.as_ref()) {
@@ -234,10 +254,21 @@ impl ServerImpl {
                 super::observe_query("searchIncidents", &stats, started.elapsed());
                 Ok(Resp::Status200_TheIncidentSearchResult(result))
             }
-            Ok(None) => Ok(Resp::Status200_TheIncidentSearchResult(page_or_400!(
-                nanobpmn_search::incident::search_incidents(&self.read_source(), body.as_ref()),
-                Resp
-            ))),
+            Ok(None) => {
+                let server = self.clone();
+                let body = body.clone();
+                let selective = incident_fallback_is_selective(body.as_ref());
+                super::read_blocking(selective, move || {
+                    Ok(Resp::Status200_TheIncidentSearchResult(page_or_400!(
+                        nanobpmn_search::incident::search_incidents(
+                            &server.read_source(),
+                            body.as_ref()
+                        ),
+                        Resp
+                    )))
+                })
+                .await?
+            }
             Err(incidents_layer::LayerError::Cursor(e)) => Ok(
                 Resp::Status400_TheProvidedDataIsNotValid(crate::invalid_cursor_problem(&e)),
             ),
@@ -277,31 +308,39 @@ impl ServerImpl {
                 }
             }
         }
-        let filter = body.as_ref().and_then(|q| q.filter.as_ref());
-        let rows = match super::decisions::bounded_rows(
-            self.store.resources_meta_matching(
-                &filter.map(resources_layer::pushdown).unwrap_or_default(),
-                super::jobs::FALLBACK_MAX_ROWS,
-                &|r| filter.is_none_or(|f| match_resource_filter(r, f)),
-            ),
-            "resources",
-        ) {
-            Ok(rows) => rows,
-            Err(Some(detail)) => {
-                return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                    ProblemKind::InvalidArgument,
-                    detail,
-                )));
-            }
-            Err(None) => {
-                tracing::error!(route = "searchResources", "bounded fallback read failed");
-                return Err(());
-            }
-        };
-        Ok(Resp::Status200_TheResourceSearchResult(page_or_400!(
-            search_resources_in_memory(&rows, body.as_ref()),
-            Resp
-        )))
+        let server = self.clone();
+        let body = body.clone();
+        // An exact key pushdown reads at most one row: no scan admission (#4392).
+        let selective =
+            resources_layer::fallback_is_selective(body.as_ref().and_then(|q| q.filter.as_ref()));
+        super::read_blocking(selective, move || {
+            let filter = body.as_ref().and_then(|q| q.filter.as_ref());
+            let rows = match super::decisions::bounded_rows(
+                server.store.resources_meta_matching(
+                    &filter.map(resources_layer::pushdown).unwrap_or_default(),
+                    super::jobs::FALLBACK_MAX_ROWS,
+                    &|r| filter.is_none_or(|f| match_resource_filter(r, f)),
+                ),
+                "resources",
+            ) {
+                Ok(rows) => rows,
+                Err(Some(detail)) => {
+                    return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                        ProblemKind::InvalidArgument,
+                        detail,
+                    )));
+                }
+                Err(None) => {
+                    tracing::error!(route = "searchResources", "bounded fallback read failed");
+                    return Err(());
+                }
+            };
+            Ok(Resp::Status200_TheResourceSearchResult(page_or_400!(
+                search_resources_in_memory(&rows, body.as_ref()),
+                Resp
+            )))
+        })
+        .await?
     }
 
     /// `POST /v2/agent-instances/{agentInstanceKey}/history/search` — search an
@@ -351,14 +390,21 @@ impl ServerImpl {
         use apis::user_task::SearchUserTasksResponse as Resp;
         let visible = self.user_task_read_scope().await;
         if !visible.is_all() {
-            return Ok(Resp::Status200_TheUserTaskSearchResult(page_or_400!(
-                nanobpmn_search::user_task::search_user_tasks_visible(
-                    &self.read_source(),
-                    body.as_ref(),
-                    &visible,
-                ),
-                Resp
-            )));
+            // A restricted search may walk the whole table: scan admission on
+            // a blocking worker, never a Tokio worker (#4392).
+            let server = self.clone();
+            let body = body.clone();
+            return super::scan_blocking(move || {
+                Ok(Resp::Status200_TheUserTaskSearchResult(page_or_400!(
+                    nanobpmn_search::user_task::search_user_tasks_visible(
+                        &server.read_source(),
+                        body.as_ref(),
+                        &visible,
+                    ),
+                    Resp
+                )))
+            })
+            .await?;
         }
         let started = std::time::Instant::now();
         match user_tasks_layer::search(&self.read_source(), body.as_ref()) {
@@ -366,10 +412,20 @@ impl ServerImpl {
                 super::observe_query("searchUserTasks", &stats, started.elapsed());
                 Ok(Resp::Status200_TheUserTaskSearchResult(result))
             }
-            Ok(None) => Ok(Resp::Status200_TheUserTaskSearchResult(page_or_400!(
-                nanobpmn_search::user_task::search_user_tasks(&self.read_source(), body.as_ref()),
-                Resp
-            ))),
+            Ok(None) => {
+                let server = self.clone();
+                let body = body.clone();
+                super::scan_blocking(move || {
+                    Ok(Resp::Status200_TheUserTaskSearchResult(page_or_400!(
+                        nanobpmn_search::user_task::search_user_tasks(
+                            &server.read_source(),
+                            body.as_ref()
+                        ),
+                        Resp
+                    )))
+                })
+                .await?
+            }
             Err(layer::LayerError::Cursor(e)) => Ok(Resp::Status400_TheProvidedDataIsNotValid(
                 crate::invalid_cursor_problem(&e),
             )),
@@ -412,22 +468,25 @@ impl ServerImpl {
         let visible = self
             .read_scope(crate::read_authz::ReadFamily::ProcessInstance)
             .await;
-        let permit = PERMITS
-            .get_or_init(|| tokio::sync::Semaphore::new(variable_search_concurrency()))
-            .acquire()
-            .await
-            .map_err(|_| ())?;
+        let permit = nanobpmn_read_model::hold::waiting_for(
+            "a search permit",
+            PERMITS
+                .get_or_init(|| tokio::sync::Semaphore::new(variable_search_concurrency()))
+                .acquire(),
+        )
+        .await
+        .map_err(|_| ())?;
         let server = self.clone();
         let body = body.clone();
         // The permit moves into the blocking task, so a cancelled caller still
         // holds it until the blocking work really ends.
-        tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(nanobpmn_read_model::hold::propagate(move || {
             let _permit = permit;
             if cancelled.load(Ordering::SeqCst) {
                 return Err(());
             }
             server.search_variables_blocking(truncate, body.as_ref(), &visible)
-        })
+        }))
         .await
         .map_err(|_| ())?
     }
@@ -2181,6 +2240,29 @@ pub(crate) mod resources_layer {
         Some(preds)
     }
 
+    /// Whether the fallback reads by an exact key (at most one row per shard)
+    /// rather than scanning, so it needs no scan admission (#4392).
+    pub(crate) fn fallback_is_selective(filter: Option<&models::ResourceFilter>) -> bool {
+        // Derived from what [`pushdown`] actually pushes: a key `predicates`
+        // rejects (a non-canonical spelling such as `"07"`) is dropped there,
+        // so the read would scan and must take scan admission.
+        filter.is_some_and(|f| pushdown(f).iter().any(|p| p.field == "resourceKey"))
+    }
+
+    /// The `resourceKey` part of [`pushdown`]: an `$eq` key alone, so it
+    /// pins at most one row (#4311).
+    fn pushdown_key(f: &models::ResourceFilter) -> Option<models::ResourceKeyFilterProperty> {
+        match &f.resource_key {
+            Some(models::ResourceKeyFilterProperty::AdvancedResourceKeyFilter(a)) => {
+                match &a.dollar_eq {
+                    Some(k) => Some(models::ResourceKeyFilterProperty::ResourceKey(k.clone())),
+                    None => f.resource_key.clone(),
+                }
+            }
+            other => other.clone(),
+        }
+    }
+
     /// The parts of `f` SQL expresses, each classified on its own by
     /// [`predicates`] (#4311): a superset of the filter's rows, which the
     /// in-memory fallback's matcher then narrows.
@@ -2189,15 +2271,7 @@ pub(crate) mod resources_layer {
         // An `$eq` key pins at most one row even beside sibling operators,
         // which the matcher then applies: push it alone so the fallback
         // reads that row instead of scanning the table (#4311).
-        let key = match &f.resource_key {
-            Some(models::ResourceKeyFilterProperty::AdvancedResourceKeyFilter(a)) => {
-                match &a.dollar_eq {
-                    Some(k) => Some(models::ResourceKeyFilterProperty::ResourceKey(k.clone())),
-                    None => f.resource_key.clone(),
-                }
-            }
-            other => other.clone(),
-        };
+        let key = pushdown_key(f);
         [
             models::ResourceFilter {
                 resource_key: key,
@@ -2532,6 +2606,11 @@ pub(crate) mod audit_logs_layer {
     /// fallback then reads that one entry by key rather than scanning (#4311).
     /// The matcher stays authoritative over the fetched row, so a
     /// non-canonical spelling still selects exactly what the filter admits.
+    /// Whether [`fallback_rows`] reads by an exact key rather than scanning.
+    pub(crate) fn fallback_is_selective(filter: Option<&models::AuditLogFilter>) -> bool {
+        filter.and_then(exact_key).is_some()
+    }
+
     fn exact_key(f: &models::AuditLogFilter) -> Option<u64> {
         match f.audit_log_key.as_ref()? {
             models::AuditLogKeyFilterProperty::AuditLogKey(k) => k.0.parse().ok(),
@@ -4606,6 +4685,26 @@ mod audit_logs_layer_tests {
     use super::{audit_logs_layer, layer};
     use crate::ServerReadSource;
 
+    /// An exact `auditLogKey` (plain or `$eq`) reads one row by key, so it
+    /// skips scan admission; anything else scans (#4392).
+    #[test]
+    fn fallback_is_selective_only_for_an_exact_key() {
+        let f = |v: Value| serde_json::from_value::<models::AuditLogFilter>(v).unwrap();
+        assert!(audit_logs_layer::fallback_is_selective(Some(&f(
+            json!({"auditLogKey": "7"})
+        ))));
+        assert!(audit_logs_layer::fallback_is_selective(Some(&f(
+            json!({"auditLogKey": {"$eq": "7", "$neq": "8"}})
+        ))));
+        assert!(!audit_logs_layer::fallback_is_selective(Some(&f(
+            json!({"auditLogKey": {"$in": ["7"]}})
+        ))));
+        assert!(!audit_logs_layer::fallback_is_selective(Some(&f(
+            json!({})
+        ))));
+        assert!(!audit_logs_layer::fallback_is_selective(None));
+    }
+
     /// Inserts entry `key` (shard-local) straight into `store`'s
     /// `audit_logs`: timestamps collide (`k % 5`), and some entries carry no
     /// instance (`k % 7 == 0`) or no user task (`k % 5 == 0`).
@@ -5146,6 +5245,31 @@ mod resources_layer_tests {
 
     const IDS: [&str; 4] = ["alpha", "Zeta", "\u{e9}t\u{e9}", "beta"];
     const NAMES: [&str; 3] = ["a.json", "B.txt", "a.json "];
+
+    /// An exact `resourceKey` (plain or `$eq`) pushes down to at most one row per shard, so it
+    /// skips scan admission; anything else scans (#4392).
+    #[test]
+    fn resource_fallback_is_selective_only_for_an_exact_key() {
+        let f = |v: Value| serde_json::from_value::<models::ResourceFilter>(v).unwrap();
+        assert!(resources_layer::fallback_is_selective(Some(&f(
+            json!({"resourceKey": "7"})
+        ))));
+        assert!(resources_layer::fallback_is_selective(Some(&f(
+            json!({"resourceKey": {"$eq": "7", "$neq": "8"}})
+        ))));
+        assert!(!resources_layer::fallback_is_selective(Some(&f(
+            json!({"resourceKey": {"$in": ["7"]}})
+        ))));
+        // A non-canonical key is not pushed down, so the read scans.
+        assert!(!resources_layer::fallback_is_selective(Some(&f(
+            json!({"resourceKey": "07"})
+        ))));
+        assert!(!resources_layer::fallback_is_selective(Some(&f(
+            json!({"resourceKey": {"$eq": "07"}})
+        ))));
+        assert!(!resources_layer::fallback_is_selective(Some(&f(json!({})))));
+        assert!(!resources_layer::fallback_is_selective(None));
+    }
 
     /// Inserts resource `key` straight into `store`'s `resources`: ids,
     /// names, versions and tags collide, some tags are absent, and two
@@ -5779,4 +5903,12 @@ mod variable_search_concurrency_tests {
             assert!(n >= 1 && n < pool, "pool {pool}: {n}");
         }
     }
+}
+
+/// Whether the incident fallback's indexed candidates are a few rows (a key
+/// or instance point lookup) rather than possibly the whole table: the same
+/// pushdown and selectivity decision the read model applies (#4392).
+fn incident_fallback_is_selective(body: Option<&models::IncidentSearchQuery>) -> bool {
+    body.and_then(|q| q.filter.as_ref())
+        .is_some_and(|f| nanobpmn_search::pushdown::incident_pushdown(f).is_selective())
 }
