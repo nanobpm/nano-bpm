@@ -707,6 +707,20 @@ pub(crate) async fn console_catalog_admitted(
         .map_err(|()| "Internal error: the tool catalog could not be read".to_string())?
 }
 
+/// The `/console/api/mcp/processes` response: the admitted catalog as JSON,
+/// or a 500 with `{ "error": msg }`.
+pub(crate) async fn console_catalog_response(server: &ServerImpl) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    match console_catalog_admitted(server, crate::mcp::mcp_enabled()).await {
+        Ok(catalog) => axum::Json(catalog).into_response(),
+        Err(msg) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+    }
+}
+
 /// `tools/list` provider: the current dynamic tools.
 fn list_tools(server: &ServerImpl) -> Result<Vec<Value>, String> {
     Ok(open_tools(server, None)?.iter().map(descriptor).collect())

@@ -44225,24 +44225,8 @@ async fn main() {
                     "/console/api/mcp/processes",
                     axum::routing::get(move || {
                         let srv = srv.clone();
-                        async move {
-                            // Scan admission on a blocking worker, never a
-                            // Tokio worker (#4392).
-                            match mcp::processes_tools::console_catalog_admitted(
-                                &srv,
-                                mcp::mcp_enabled(),
-                            )
-                            .await
-                            {
-                                Ok(catalog) => {
-                                    axum::response::IntoResponse::into_response(axum::Json(catalog))
-                                }
-                                Err(msg) => axum::response::IntoResponse::into_response((
-                                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                                    axum::Json(serde_json::json!({ "error": msg })),
-                                )),
-                            }
-                        }
+                        // Scan admission on a blocking worker (#4392).
+                        async move { mcp::processes_tools::console_catalog_response(&srv).await }
                     }),
                 );
             }
