@@ -44,6 +44,7 @@ mod instance_collection_tests;
 mod instance_statistics;
 mod keep_alive;
 mod read_authz;
+mod standby;
 #[cfg(test)]
 use instance_statistics::{MessageSubscriptionStatistics, element_statistics};
 use instance_statistics::{
@@ -42724,6 +42725,11 @@ async fn main() {
     if let Some(code) = run_cluster_admin_cli(&cli_args).await {
         std::process::exit(code);
     }
+    // `standby attach` (#4330, ADR 0074): a client that pulls and recovers a
+    // source's base copy, not a server.
+    if let Some(code) = standby::run_cli(&cli_args).await {
+        std::process::exit(code);
+    }
     // Structured logging. Route through a non-blocking (lossy) writer so a burst
     // of log lines can never stall the emitting task on synchronous stdout/journald
     // I/O — critical on the Raft replication hot path, where openraft can emit
@@ -42804,6 +42810,9 @@ async fn main() {
     // Resolve where the journal (durable event log) and read-model database live.
     let (journal_path, db_path) = resolve_data_paths();
     base_copy_trigger::check_restored_copies(journal_path.as_deref(), db_path.as_deref());
+    // A standby source (#4330) opens the internal listener on a single node.
+    let standby_source =
+        standby::source_plan_or_exit(partition_count_from_env(), journal_path.as_deref());
 
     let server = match journal_path {
         Some(journal_path) => {
@@ -45294,6 +45303,19 @@ async fn main() {
                         .expect("internal cluster server error");
                 }),
             ));
+        }
+    }
+
+    // A standby source (#4330) serves the standby routes, and only them, on its
+    // internal listener.
+    if let Some(plan) = standby_source {
+        match standby::serve_source(plan, cluster_tls.clone(), shutdown_rx.clone()).await {
+            Ok(task) => drain_tasks.push(("standby source listener", task)),
+            Err(e) => {
+                tracing::error!("{e}");
+                eprintln!("nanobpm: refusing to start: {e}");
+                std::process::exit(2);
+            }
         }
     }
 
