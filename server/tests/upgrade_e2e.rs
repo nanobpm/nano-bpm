@@ -576,14 +576,24 @@ fn raft_batches(data: &Path, partition: u64) -> Vec<(u64, serde_json::Value)> {
     // lazily). After a snapshot install the follower never held the
     // snapshot's own last index, so reading those stale lines would compare a
     // purged prefix with a gap in it against a peer's live log.
-    let purged = std::fs::read_to_string(dir.join("state.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|v| v["last_purged"]["index"].as_u64());
+    let purged = raft_last_purged(data, partition);
     by_index
         .into_iter()
         .filter(|(i, _)| purged.is_none_or(|purged| *i > purged))
         .collect()
+}
+
+/// The index a member's log for `partition` is purged through
+/// (`last_purged` in `state.json`); after a snapshot install, the snapshot's
+/// last index. `None` when nothing was purged.
+fn raft_last_purged(data: &Path, partition: u64) -> Option<u64> {
+    let path = data
+        .join("raft")
+        .join(format!("p{partition}"))
+        .join("state.json");
+    let state: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    state["last_purged"]["index"].as_u64()
 }
 
 /// The variant name of every replicated item in a `payload.Normal` batch
@@ -1522,47 +1532,51 @@ fn restarted_member_behind_purge_point_needs_fresh_entries_to_match_prefix() {
     wait_caught_up(&c, lagging);
 
     // Red, judged on ONE read of every member's on-disk log per partition,
-    // taken while node 2's log is empty: the install purged its whole log
-    // through the snapshot, so the old polling check finds no shared committed
-    // interval with any peer (the old check's `node 2 or node 0 holds no
-    // committed batch`, #4445). A single read never depends on the cluster
-    // committing nothing afterwards: the peers keep committing entries of
-    // their own (named below), which a polling window would pick up.
+    // cut at the index node 2 installed (its `last_purged`, read in the same
+    // pass): that is node 2's log while it was empty, right after the
+    // install purged it through the snapshot. The peers keep committing
+    // entries after the install (#4465, named below), and some reach node 2
+    // before any read, so neither a polling window nor "node 2's log is empty
+    // now" is stable; the cut is. As of the install node 2 holds no committed
+    // entry, so it shares no committed interval with any peer (the old
+    // check's `node 2 or node 0 holds no committed batch`, #4445).
     for p in 0..PARTITIONS {
         let logs: Vec<std::collections::BTreeMap<u64, serde_json::Value>> = c
             .members
             .iter()
             .map(|m| raft_batches(&m.data, p).into_iter().collect())
             .collect();
-        assert!(
-            logs[lagging].is_empty(),
-            "partition {p}: node {lagging} kept Raft entries {:?} after catching up by \
-             snapshot install",
-            logs[lagging].keys().collect::<Vec<_>>()
+        let installed = raft_last_purged(&c.members[lagging].data, p)
+            .expect("node 2 purged its log through an installed snapshot");
+        let arrived: Vec<(u64, Vec<String>)> = logs[lagging]
+            .iter()
+            .map(|(i, normal)| (*i, batch_item_kinds(normal)))
+            .collect();
+        eprintln!(
+            "[upgrade] partition {p}: node {lagging} installed through {installed}; entries \
+             that reached it after the install, before any create through it: {arrived:?}"
         );
+        assert!(
+            i128::from(installed) > behind[p as usize],
+            "partition {p}: node {lagging} purged only through {installed}, not past its \
+             applied {}: it did not catch up by snapshot install",
+            behind[p as usize]
+        );
+        let at_install: std::collections::BTreeMap<u64, serde_json::Value> = logs[lagging]
+            .range(..=installed)
+            .map(|(i, v)| (*i, v.clone()))
+            .collect();
         for (other, theirs) in logs.iter().enumerate() {
             if other != lagging {
                 assert_eq!(
-                    shared_interval(&logs[lagging], theirs),
+                    shared_interval(&at_install, theirs),
                     SharedInterval::Starved,
-                    "partition {p}: node {lagging} with an empty log shared a committed \
-                     interval with node {other}: the #4445 cause did not reproduce"
+                    "partition {p}: node {lagging}'s log as of its install shared a committed \
+                     interval with node {other}: the #4445 cause did not reproduce \
+                     (arrived after the install: {arrived:?})"
                 );
             }
         }
-    }
-
-    // Which entries reach the member after the install without any create
-    // through it: printed so the run log names them (#4465).
-    for p in 0..PARTITIONS {
-        let arrived: Vec<(u64, Vec<String>)> = raft_batches(&c.members[lagging].data, p)
-            .into_iter()
-            .map(|(i, normal)| (i, batch_item_kinds(&normal)))
-            .collect();
-        eprintln!(
-            "[upgrade] partition {p}: entries on node {lagging} after the install, \
-             before any create through it: {arrived:?}"
-        );
     }
 
     // Green: committing fresh entries through the member gives every pair a
