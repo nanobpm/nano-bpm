@@ -17,9 +17,9 @@
 //!   that migration and the older side did not, so those values cannot be
 //!   compared; every other value is still compared exactly. What the plan
 //!   leaves out is carried into the result ([`NotCompared`]), so agreement is
-//!   [`HistoryComparison::PartialMatch`], never a full match. Checking the base
-//!   copy with the full digest before it is migrated is
-//!   <https://github.com/nanobpm/nano-bpm/issues/4397>.
+//!   [`HistoryComparison::PartialMatch`], never a full match. The base copy
+//!   itself is checked with the full digest at the copy position, before the
+//!   standby migrates it (#4397), so the left-out values are verified there.
 //!
 //! Storage bookkeeping is never hashed: the `meta` table (schema version,
 //! fingerprint, backfill flags, cursors), SQLite's own tables and migration
@@ -564,6 +564,13 @@ pub fn digest(conn: &Connection, plan: &DigestPlan) -> rusqlite::Result<HistoryD
     let out = result?;
     end?;
     Ok(out)
+}
+
+/// Digests the history on `conn` under `plan` inside a read transaction the
+/// caller already holds (a pinned snapshot, as a base copy holds at its
+/// barrier), so the digest describes exactly that snapshot.
+pub fn digest_in_snapshot(conn: &Connection, plan: &DigestPlan) -> rusqlite::Result<HistoryDigest> {
+    digest_in_txn(conn, plan)
 }
 
 fn digest_in_txn(conn: &Connection, plan: &DigestPlan) -> rusqlite::Result<HistoryDigest> {
