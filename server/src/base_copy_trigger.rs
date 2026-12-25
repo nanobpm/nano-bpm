@@ -117,27 +117,46 @@ fn sources(shard: &nanobpmn_read_model::ReadStore) -> Result<BaseCopySources, St
     Ok(sources)
 }
 
-/// Every path the copy reads (journal, read model, SQLite stores, external
-/// directories), so a destination that overlaps one can be refused before
-/// anything is cleared (#4330 review). `None` when no source is registered.
-pub(crate) fn source_paths() -> Option<Vec<PathBuf>> {
-    let source = SOURCE.get()?;
-    let mut paths = vec![source.shared.dir.clone()];
-    if let Some(shard) = source.store.shard_for_partition(0) {
-        if let Some(p) = shard.path() {
-            paths.push(p.to_path_buf());
-        }
-        if let Some(p) = shard.terminal_archive() {
-            paths.push(p.to_path_buf());
-        }
-    }
-    for (_, path) in STORES.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-        paths.push(path.clone());
-    }
-    if let Some(archive) = ARCHIVE.get() {
-        paths.push(archive.dir.clone());
-    }
-    Some(paths)
+/// The copy's eligibility check plus every path it reads (journal, read
+/// model, SQLite stores, external directories), run before anything is
+/// cleared so a refusal can never come after a deletion (#4330 review).
+/// Errs when no source is registered, no shard exists, or [`sources`]
+/// refuses (e.g. a `local` document store): the caller must not clear.
+pub(crate) fn cleanup_preflight() -> Result<Vec<PathBuf>, (axum::http::StatusCode, String)> {
+    let (source, shard) = registered()?;
+    let sources = sources(&shard).map_err(|msg| (axum::http::StatusCode::CONFLICT, msg))?;
+    Ok(protected_paths(&source.shared.dir, &sources))
+}
+
+/// The paths a copy with `sources` reads from the journal at `journal`;
+/// derived from the same [`BaseCopySources`] the copy uses, so the two
+/// cannot drift.
+fn protected_paths(journal: &Path, sources: &BaseCopySources) -> Vec<PathBuf> {
+    let mut paths = vec![journal.to_path_buf(), sources.read_model.clone()];
+    paths.extend(sources.sqlite.iter().map(|(_, p)| p.clone()));
+    paths.extend(sources.external.iter().map(|(_, p)| p.clone()));
+    paths
+}
+
+fn registered()
+-> Result<(&'static Source, Arc<nanobpmn_read_model::ReadStore>), (axum::http::StatusCode, String)>
+{
+    use axum::http::StatusCode;
+    let Some(source) = SOURCE.get() else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "base copy unavailable (needs the segmented single-partition journal and \
+             NANOBPMN_DEBUG_BASE_COPY=1 or NANOBPMN_STANDBY_SOURCE=1)\n"
+                .into(),
+        ));
+    };
+    let Some(shard) = source.store.shard_for_partition(0) else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "base copy unavailable: no read-model shard for partition 0\n".into(),
+        ));
+    };
+    Ok((source, shard))
 }
 
 /// The test hooks (see [`REFERENCE_ENV`], [`HOLD_ENV`]).
@@ -200,20 +219,7 @@ pub(crate) async fn take(
     dest: PathBuf,
 ) -> Result<basecopy::Manifest, (axum::http::StatusCode, String)> {
     use axum::http::StatusCode;
-    let Some(source) = SOURCE.get() else {
-        return Err((
-            StatusCode::SERVICE_UNAVAILABLE,
-            "base copy unavailable (needs the segmented single-partition journal and \
-             NANOBPMN_DEBUG_BASE_COPY=1 or NANOBPMN_STANDBY_SOURCE=1)\n"
-                .into(),
-        ));
-    };
-    let Some(shard) = source.store.shard_for_partition(0) else {
-        return Err((
-            StatusCode::SERVICE_UNAVAILABLE,
-            "base copy unavailable: no read-model shard for partition 0\n".into(),
-        ));
-    };
+    let (source, shard) = registered()?;
     let sources = sources(&shard).map_err(|msg| (StatusCode::CONFLICT, msg))?;
     let started = Instant::now();
     // No checkpoint, seal or compaction while the copy pins the journal.

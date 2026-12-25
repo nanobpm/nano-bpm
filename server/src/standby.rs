@@ -285,13 +285,10 @@ async fn outbox_manifest() -> Result<Manifest, (StatusCode, String)> {
             // A cut-off or stale outbox copy: take a new one. Only a
             // directory positively identified as a base copy is cleared,
             // and never one that overlaps a storage source of this node.
-            let sources = crate::base_copy_trigger::source_paths().unwrap_or_default();
-            if let Err(msg) = outbox_disjoint(&outbox, &sources) {
-                return Err((StatusCode::CONFLICT, msg));
-            }
-            if let Err(msg) = outbox_clearable(&outbox) {
-                return Err((StatusCode::INTERNAL_SERVER_ERROR, msg));
-            }
+            // The copy's eligibility and its full source inventory are
+            // checked first: a missing inventory or a refused copy never
+            // gets as far as a deletion (#4330 review).
+            outbox_clear_preflight(&outbox, crate::base_copy_trigger::cleanup_preflight())?;
             if outbox.exists()
                 && let Err(e) = std::fs::remove_dir_all(&outbox)
             {
@@ -305,6 +302,18 @@ async fn outbox_manifest() -> Result<Manifest, (StatusCode, String)> {
     };
     *verified = Some(manifest.clone());
     Ok(manifest)
+}
+
+/// Whether the outbox may be cleared, given the copy's preflight (its
+/// eligibility and source inventory): a failed preflight refuses before
+/// any deletion, as does an overlap or a foreign directory.
+pub(crate) fn outbox_clear_preflight(
+    outbox: &Path,
+    preflight: Result<Vec<PathBuf>, (StatusCode, String)>,
+) -> Result<(), (StatusCode, String)> {
+    let sources = preflight?;
+    outbox_disjoint(outbox, &sources).map_err(|msg| (StatusCode::CONFLICT, msg))?;
+    outbox_clearable(outbox).map_err(|msg| (StatusCode::INTERNAL_SERVER_ERROR, msg))
 }
 
 /// Refuses an outbox that overlaps (either way) any storage path the copy
@@ -665,6 +674,29 @@ impl Read for ChunkReader {
 
 #[cfg(test)]
 mod tests {
+    /// A failed preflight (no registered source, or a refused copy such as
+    /// a `local` document store) refuses before anything is deleted, even
+    /// when the outbox holds an in-progress marker over live data.
+    #[test]
+    fn failed_preflight_refuses_before_clearing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outbox = tmp.path().join("copy");
+        let live = outbox.join("documents");
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::write(outbox.join(super::basecopy::IN_PROGRESS_NAME), b"").unwrap();
+        for refusal in [
+            super::StatusCode::SERVICE_UNAVAILABLE,
+            super::StatusCode::CONFLICT,
+        ] {
+            let r = super::outbox_clear_preflight(&outbox, Err((refusal, "refused".into())));
+            assert_eq!(r.unwrap_err().0, refusal);
+            assert!(live.exists());
+        }
+        // An inventory naming the live path refuses too; an empty one clears.
+        assert!(super::outbox_clear_preflight(&outbox, Ok(vec![live.clone()])).is_err());
+        assert!(super::outbox_clear_preflight(&outbox, Ok(vec![])).is_ok());
+    }
+
     #[test]
     fn outbox_overlapping_an_external_archive_is_refused() {
         let tmp = tempfile::tempdir().unwrap();
