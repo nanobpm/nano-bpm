@@ -3921,14 +3921,18 @@ mod tests {
         // #4419: start the drain from an empty WAL. A WAL reset that restarts
         // rather than truncates leaves the file at its old size and rewrites
         // it from the front, so a write phase can leave `start` anywhere up to
-        // the limit and a drain that appends plenty never grows past it. With
-        // no reader yet, TRUNCATE empties the file, so any append grows it.
+        // the limit and a drain that appends plenty never grows past it. After
+        // a TRUNCATE any append grows the file. The write phase leaves
+        // checkpoint requests queued, and a PASSIVE pass holds SQLite's
+        // checkpoint lock without `conn`, so finish the queue and reset the way
+        // production does: under the checkpointer mutex, so it cannot be busy.
+        assert!(store.flush_forgets(), "forget worker alive");
         {
-            let conn = store.conn.lock().unwrap();
-            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
-                r.get::<_, i64>(0)
-            })
-            .unwrap();
+            let checkpointer = store.checkpointer.as_ref().unwrap().lock().unwrap();
+            let busy =
+                VarSpillStore::reset_wal(&checkpointer, &store.conn, store.reader.as_deref())
+                    .unwrap();
+            assert_eq!(busy, 0, "the WAL reset lost the checkpoint lock");
         }
         let start = std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
         assert_eq!(start, 0, "the WAL was not emptied before the drain");
