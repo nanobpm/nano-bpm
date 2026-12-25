@@ -643,3 +643,24 @@ async fn unrestricted_fallback_past_the_window_is_rejected() {
         other => panic!("expected 400, got {other:?}"),
     }
 }
+
+#[test]
+fn only_a_key_narrowed_instance_filter_skips_scan_admission() {
+    let q = |filter: serde_json::Value| -> models::ProcessInstanceSearchQuery {
+        serde_json::from_value(serde_json::json!({ "filter": filter })).unwrap()
+    };
+    assert!(!process_instance_fallback_is_selective(None));
+    assert!(process_instance_fallback_is_selective(Some(&q(
+        serde_json::json!({"processInstanceKey": "7"})
+    ))));
+    assert!(!process_instance_fallback_is_selective(Some(&q(
+        serde_json::json!({"state": "ACTIVE"})
+    ))));
+    // A secondary-table facet may read the whole variables table.
+    assert!(!process_instance_fallback_is_selective(Some(&q(
+        serde_json::json!({
+            "processInstanceKey": "7",
+            "variables": [{"name": "x", "value": "1"}]
+        })
+    ))));
+}

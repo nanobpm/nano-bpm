@@ -59,7 +59,7 @@ fn indexed_searches(store: &ReadStore) {
     assert_eq!(store.variables_matching(&vars).len(), 1);
     assert_eq!(store.process_definitions().len(), 0);
     assert_eq!(store.open_jobs(None).len(), 0);
-    assert_eq!(store.event_waits_counted(None).1, 0);
+    assert_eq!(store.event_waits_counted(Some(1)).1, 0);
     assert!(store.try_agent_instance(1).unwrap().is_none());
     assert!(store.try_process_instance(1).unwrap().is_none());
     assert_eq!(store.instance_count_nonblocking(), 0);

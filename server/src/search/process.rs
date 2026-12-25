@@ -377,10 +377,12 @@ impl ServerImpl {
             .await;
         if !visible.is_all() {
             // A restricted search may walk the whole table: scan admission on
-            // a blocking worker, never a Tokio worker (#4392).
+            // a blocking worker, never a Tokio worker (#4392), unless an index
+            // narrows it to a few rows.
+            let selective = process_instance_fallback_is_selective(query_body);
             let server = self.clone();
             let body = body.clone();
-            return super::scan_blocking(move || {
+            return super::read_blocking(selective, move || {
                 Ok(Resp::Status200_TheProcessInstanceSearchResult(
                     page_or_400!(
                         nanobpmn_search::process_instance::search_process_instances_visible(
@@ -509,10 +511,13 @@ impl ServerImpl {
             }
         }
         // The whole-table fallback: scan admission on a blocking worker
-        // (#4392).
+        // (#4392). The unfiltered positional page (an indexed page plus the
+        // O(1) count) and a key-narrowed filter never walk the table, so
+        // they skip it.
+        let selective = positional_unfiltered || process_instance_fallback_is_selective(query_body);
         let server = self.clone();
         let body = body.clone();
-        super::scan_blocking(move || {
+        super::read_blocking(selective, move || {
             Ok(Resp::Status200_TheProcessInstanceSearchResult(
                 page_or_400!(
                     nanobpmn_search::process_instance::search_process_instances_visible(
@@ -841,3 +846,16 @@ fn definition_predicates(f: &models::ProcessDefinitionFilter) -> Option<Vec<Pred
 #[cfg(test)]
 #[path = "process/tests.rs"]
 mod tests;
+
+/// Whether the process-instance fallback's indexed candidates are a few rows
+/// (a key point lookup) rather than possibly the whole table: the read model's
+/// own pushdown selectivity, and no facet that reads live secondary tables
+/// (variables, element instances, jobs, incidents) (#4392).
+fn process_instance_fallback_is_selective(
+    body: Option<&models::ProcessInstanceSearchQuery>,
+) -> bool {
+    body.and_then(|q| q.filter.as_ref()).is_some_and(|f| {
+        nanobpmn_search::pushdown::process_instance_pushdown(f).is_selective()
+            && !nanobpmn_search::process_instance::ProcessInstanceMatcher::reads_live_secondary_data(f)
+    })
+}
