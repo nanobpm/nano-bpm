@@ -1349,25 +1349,20 @@ fn assert_restarted_matches_prefix(c: &Cluster, id: usize, mut drive: Option<&mu
                     // later of the two retained-log starts (purge boundary) up
                     // to the floor, both logs must cover the SAME indices with
                     // equal payloads. Disjoint or empty logs keep polling.
-                    let (Some(a), Some(b)) = (logs[id].keys().next(), theirs.keys().next()) else {
-                        last = format!("node {id} or node {other} holds no committed batch");
-                        starved = true;
-                        return None;
-                    };
-                    let lo = *a.max(b);
-                    let mine_iv: Vec<_> = logs[id].range(lo..).collect();
-                    let their_iv: Vec<_> = theirs.range(lo..).collect();
-                    if mine_iv.is_empty() {
-                        last = format!("no shared committed interval with node {other}");
-                        starved = true;
-                        return None;
-                    }
-                    if mine_iv != their_iv {
-                        panic!(
+                    match shared_interval(&logs[id], theirs) {
+                        SharedInterval::Starved => {
+                            last = format!("no shared committed interval with node {other}");
+                            starved = true;
+                            return None;
+                        }
+                        SharedInterval::Matches => {}
+                        SharedInterval::Differs(lo) => panic!(
                             "partition {p}: restarted node {id} disagrees with node {other} over \
-                             committed interval [{lo}, {floor}]: {mine_iv:?} vs {their_iv:?}\n{}",
+                             committed interval [{lo}, {floor}]: {:?} vs {:?}\n{}",
+                            logs[id].range(lo..).collect::<Vec<_>>(),
+                            theirs.range(lo..).collect::<Vec<_>>(),
                             tail(&c.all_logs())
-                        );
+                        ),
                     }
                 }
                 Some(())
@@ -1383,7 +1378,6 @@ fn assert_restarted_matches_prefix(c: &Cluster, id: usize, mut drive: Option<&mu
                 // shared interval past any snapshot install or purge.
                 keys.extend(create_on_every_partition(c, id, "demo"));
                 last_drive = Some(Instant::now());
-                continue;
             }
             if Instant::now() >= deadline {
                 panic!(
@@ -1394,6 +1388,68 @@ fn assert_restarted_matches_prefix(c: &Cluster, id: usize, mut drive: Option<&mu
             std::thread::sleep(Duration::from_millis(200));
         }
     }
+}
+
+/// How two members' committed logs (already cut at the committed floor)
+/// relate over their shared interval: from the later retained-log start
+/// (purge boundary) on, both must cover the same indices with equal
+/// payloads. An empty shared interval is `Starved` (never a pass).
+#[derive(Debug, PartialEq, Eq)]
+enum SharedInterval {
+    Starved,
+    Matches,
+    Differs(u64),
+}
+
+fn shared_interval(
+    mine: &std::collections::BTreeMap<u64, serde_json::Value>,
+    theirs: &std::collections::BTreeMap<u64, serde_json::Value>,
+) -> SharedInterval {
+    let (Some(a), Some(b)) = (mine.keys().next(), theirs.keys().next()) else {
+        return SharedInterval::Starved;
+    };
+    let lo = *a.max(b);
+    let mine_iv: Vec<_> = mine.range(lo..).collect();
+    let their_iv: Vec<_> = theirs.range(lo..).collect();
+    if mine_iv.is_empty() {
+        SharedInterval::Starved
+    } else if mine_iv != their_iv {
+        SharedInterval::Differs(lo)
+    } else {
+        SharedInterval::Matches
+    }
+}
+
+#[test]
+fn shared_interval_classifies_starved_matching_and_differing_logs() {
+    use std::collections::BTreeMap;
+    let log = |es: &[(u64, i64)]| -> BTreeMap<u64, serde_json::Value> {
+        es.iter().map(|(i, v)| (*i, serde_json::json!(v))).collect()
+    };
+    // Empty on either side: starved (the snapshot-install case, #4445).
+    assert_eq!(
+        shared_interval(&log(&[]), &log(&[(1, 1)])),
+        SharedInterval::Starved
+    );
+    assert_eq!(
+        shared_interval(&log(&[(1, 1)]), &log(&[])),
+        SharedInterval::Starved
+    );
+    // Restarted member's log ends before the peer's purge boundary: starved.
+    assert_eq!(
+        shared_interval(&log(&[(1, 1), (2, 2)]), &log(&[(5, 5)])),
+        SharedInterval::Starved
+    );
+    // After driving, a new entry gives a shared interval that matches.
+    assert_eq!(
+        shared_interval(&log(&[(6, 6)]), &log(&[(5, 5), (6, 6)])),
+        SharedInterval::Matches
+    );
+    // A differing payload in the shared interval fails at its start.
+    assert_eq!(
+        shared_interval(&log(&[(5, 5), (6, 7)]), &log(&[(5, 5), (6, 6)])),
+        SharedInterval::Differs(5)
+    );
 }
 
 /// Post-restart digest claims keep verifying, on every partition and member:
