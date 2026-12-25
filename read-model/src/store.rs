@@ -8562,6 +8562,23 @@ impl ReadStore {
     /// that decides the retire (#3106). Empty on a read error (retires
     /// nothing).
     pub fn active_instance_keys_where(&self, suspect: &dyn Fn(Key) -> bool) -> Vec<Key> {
+        // Bound the sweep to the keys present when it starts: a row projected
+        // after this capture is left for the next sweep, so a steady stream
+        // of creates cannot keep the paging loop alive (#4311).
+        let upper: rusqlite::Result<Option<i64>> = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            conn.query_row(
+                "SELECT MAX(key) FROM process_instances WHERE state = 0",
+                [],
+                |r| r.get(0),
+            )
+        };
+        let Ok(upper) = upper else {
+            return Vec::new();
+        };
+        let Some(upper) = upper else {
+            return Vec::new();
+        };
         let mut out = Vec::new();
         let mut after = i64::MIN;
         loop {
@@ -8569,10 +8586,10 @@ impl ReadStore {
                 let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
                 conn.prepare_cached(
                     "SELECT key FROM process_instances \
-                     WHERE state = 0 AND key > ?1 ORDER BY key LIMIT ?2",
+                     WHERE state = 0 AND key > ?1 AND key <= ?3 ORDER BY key LIMIT ?2",
                 )
                 .and_then(|mut stmt| {
-                    stmt.query_map(params![after, ACTIVE_KEY_PAGE], |r| r.get(0))?
+                    stmt.query_map(params![after, ACTIVE_KEY_PAGE, upper], |r| r.get(0))?
                         .collect()
                 })
             };
@@ -23878,6 +23895,40 @@ mod definition_xml_tests {
             store.active_instance_keys_where(&|k| suspects.contains(&k)),
             vec![1, page + 1, last]
         );
+    }
+
+    #[test]
+    fn active_instance_keys_where_ignores_rows_projected_after_the_sweep_starts() {
+        use super::ACTIVE_KEY_PAGE;
+        let created = |k: u64| Event::ProcessInstanceCreated {
+            instance_key: k,
+            process_id: "p".to_string(),
+            variables: std::collections::BTreeMap::new(),
+            created_at: 0,
+            tags: Vec::new(),
+            business_id: None,
+            process_definition_key: 0,
+            version: 0,
+            parent_process_instance_key: None,
+            parent_element_instance_key: None,
+        };
+        let store = ReadStore::open(None).expect("open");
+        let page = ACTIVE_KEY_PAGE as u64;
+        let events: Vec<Event> = (1..=page).map(created).collect();
+        store.export(&events.iter().collect::<Vec<_>>()).unwrap();
+        // Every page read projects a newer Active row beyond the cursor.
+        let next = std::cell::Cell::new(page + 1);
+        let got = store.active_instance_keys_where(&|k| {
+            if k % page == 0 {
+                let n = next.get();
+                if n < page * 4 {
+                    next.set(n + 1);
+                    store.export(&[&created(n)]).unwrap();
+                }
+            }
+            true
+        });
+        assert_eq!(got, (1..=page).collect::<Vec<_>>());
     }
 
     #[test]

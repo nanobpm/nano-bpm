@@ -231,10 +231,10 @@ function walk(dir, acc) {
 /** Violations: every non-test call of an unbounded loader in the server code. */
 export function check(root) {
   const errors = [];
-  const files = ["src", "crates"]
-    .map((d) => join(root, "server", d))
-    .filter((d) => existsSync(d))
-    .flatMap((d) => walk(d, []));
+  const dirs = ["src", "crates"].map((d) => join(root, "server", d)).filter((d) => existsSync(d));
+  // A root with no server code is a wrong root, never a clean scan.
+  if (dirs.length === 0) return [`${root}: neither server/src nor server/crates exists`];
+  const files = dirs.flatMap((d) => walk(d, []));
   for (const abs of files) {
     const rel = relative(root, abs).split(sep).join("/");
     if (isTestPath(rel)) continue;

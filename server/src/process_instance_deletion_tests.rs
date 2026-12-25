@@ -241,6 +241,39 @@ fn pushed_read(
     }
 }
 
+/// #4311 review: the ancestor walk reads only the frontier of newly found
+/// parents, one level at a time; every ancestor is requested exactly once.
+#[test]
+fn ended_history_selection_walks_ancestors_by_frontier() {
+    let depth = 20u64;
+    let mut rows: Vec<_> = (1000..1100)
+        .map(|k| history_row(k, "7", ProcessInstanceState::Completed))
+        .collect();
+    let mut leaf = history_row(1, "7", ProcessInstanceState::Completed);
+    leaf.parent_process_instance_key = Some(2);
+    rows.push(leaf);
+    for k in 2..=depth {
+        let mut a = history_row(k, "9", ProcessInstanceState::Completed);
+        a.parent_process_instance_key = (k < depth).then_some(k + 1);
+        rows.push(a);
+    }
+    let keyed = std::cell::RefCell::new(Vec::new());
+    let read = pushed_read(&rows);
+    let got = ended_definition_instance_keys(
+        |p| {
+            if let Some(k) = &p.keys {
+                keyed.borrow_mut().push(k.clone());
+            }
+            read(p)
+        },
+        &[7],
+    )
+    .expect("selection");
+    assert!(got.contains(&1) && got.len() == 101, "got {got:?}");
+    let expected: Vec<Vec<u64>> = (2..=depth).map(|k| vec![k]).collect();
+    assert_eq!(keyed.into_inner(), expected);
+}
+
 /// A corrupt parent cycle through another definition ends the ancestor walk.
 #[test]
 fn ended_history_selection_survives_a_parent_cycle() {

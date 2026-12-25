@@ -165,3 +165,9 @@ test("qualified-Result and multiline loader signatures are inventoried", () => {
     assert.deepEqual(findLoaderCalls(`fn h() { store.${l}(); }`), [{ loader: l, line: 1 }]);
   }
 });
+
+test("a root without server/src or server/crates fails instead of scanning nothing", () => {
+  const errs = check(repo({ "README.md": "x\n" }));
+  assert.equal(errs.length, 1);
+  assert.match(errs[0], /neither server\/src nor server\/crates exists/);
+});

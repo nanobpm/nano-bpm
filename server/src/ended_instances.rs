@@ -51,29 +51,32 @@ pub(crate) fn ended_definition_instance_keys<E: std::fmt::Display>(
             }
         }
     }
-    // Each pass reads only keys never read before, so a parent cycle ends it.
-    loop {
-        let missing: std::collections::BTreeSet<u64> = parents
-            .values()
-            .filter_map(|p| *p)
-            .filter(|p| !parents.contains_key(p))
-            .collect();
-        if missing.is_empty() {
-            break;
-        }
-        let missing: Vec<u64> = missing.into_iter().collect();
-        for chunk in missing.chunks(readstore::PUSHDOWN_MAX_IN) {
-            // A parent with no row anywhere ends its chain.
-            parents.extend(chunk.iter().map(|k| (*k, None)));
+    // Walk a frontier of parents found by the previous level and not read
+    // yet: a level never rescans rows already read, and a parent cycle ends.
+    let mut frontier: std::collections::BTreeSet<u64> = parents
+        .values()
+        .filter_map(|p| *p)
+        .filter(|p| !parents.contains_key(p))
+        .collect();
+    while !frontier.is_empty() {
+        let level: Vec<u64> = std::mem::take(&mut frontier).into_iter().collect();
+        // A parent with no row anywhere ends its chain.
+        parents.extend(level.iter().map(|k| (*k, None)));
+        for chunk in level.chunks(readstore::PUSHDOWN_MAX_IN) {
             let rows = read(readstore::RowPushdown {
                 keys: Some(chunk.to_vec()),
                 ..readstore::RowPushdown::default()
             })?;
-            parents.extend(
-                rows.into_iter()
-                    .map(|r| (r.key, r.parent_process_instance_key)),
-            );
+            for row in rows {
+                if chunk.contains(&row.key) {
+                    parents.insert(row.key, row.parent_process_instance_key);
+                    if let Some(p) = row.parent_process_instance_key {
+                        frontier.insert(p);
+                    }
+                }
+            }
         }
+        frontier.retain(|p| !parents.contains_key(p));
     }
     out.sort_unstable();
     out.dedup();
