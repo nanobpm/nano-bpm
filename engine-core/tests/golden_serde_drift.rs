@@ -1632,6 +1632,7 @@ fn build_event_witnesses() -> Vec<Event> {
         Event::CapabilitiesActivated {
             partition: 1,
             features: vec!["terminal-deadlines-v1".to_string()],
+            activated_at: Some(120_000),
         },
         // #1949 receipt settlement (additive variants).
         Event::MessageCorrelationSettled {

@@ -366,7 +366,7 @@ the overlay in sync.
 | `TopologyResponse` | `nano` | `getTopology` | Optional; its presence tells an SDK it talks to a nanobpmn gateway (Falcon upgrade). |
 | `JobSearchResult` | `fetchedVariables` | `searchJobs` | The worker's declared read-set (#986), engine-native read provenance. |
 | `UsageMetricsResponse` | `incomplete` | `getUsageMetrics` | Optional; `true` when the window starts before the usage ledger's coverage, so counts may omit older usage (https://github.com/nanobpm/nano-bpm/issues/3278). |
-| `UsageMetricsResponse` | `coverageStartTime` | `getUsageMetrics` | Optional; with `incomplete`, the earliest instant from which every node's usage ledger is complete. |
+| `UsageMetricsResponse` | `coverageStartTime` | `getUsageMetrics` | Optional; with `incomplete`, the earliest instant (minute-aligned, the latest across partitions) from which every partition's usage ledger is complete. After an upgrade from a release without the ledger, or after a timestamp-free assignment, each partition derives it from replicated data when `usage-metrics-v1` activates: the minute after the later of the activation and its newest recorded usage. Usage before it stays uncounted; absent while any partition has no such start yet (https://github.com/nanobpm/nano-bpm/issues/4426). |
 
 ---
 

@@ -163,7 +163,8 @@ fn stamp_terminal_at(task: &mut UserTask, at: u64) {
 /// #3278: an assignment is a task-user (TU) sighting in the usage ledger.
 fn record_assignee(state: &mut State, at: Option<u64>, assignee: Option<&str>) {
     if let Some(user) = assignee.filter(|a| !a.is_empty()) {
-        state.usage.record(
+        crate::state::usage::fold(
+            state,
             at,
             crate::cluster_vars::DEFAULT_TENANT,
             crate::state::usage::UsageRecord::Assignee(user.to_string()),
