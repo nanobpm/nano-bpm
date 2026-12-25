@@ -260,6 +260,7 @@ fn a_pulled_copy_is_owner_only() {
     use std::os::unix::fs::PermissionsExt;
     let (_node, outbox, _) = source_copy("pull-private");
     let dest = temp_dir("pull-private-dest");
+    fs::create_dir_all(&dest).unwrap();
     fs::set_permissions(&dest, fs::Permissions::from_mode(0o755)).unwrap();
     pull_base_copy(&mut DirSource::new(&outbox), &dest, &PullOptions::default()).unwrap();
     let mode = fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
@@ -289,6 +290,7 @@ fn a_completed_file_corrupted_at_the_same_size_is_fetched_again() {
 fn a_pull_cut_off_after_the_marker_alone_resumes() {
     let (_node, outbox, _) = source_copy("pull-marker-only");
     let dest = temp_dir("pull-marker-only-dest");
+    fs::create_dir_all(&dest).unwrap();
     File::create(dest.join(IN_PROGRESS_NAME)).unwrap();
     pull_base_copy(&mut DirSource::new(&outbox), &dest, &PullOptions::default()).unwrap();
 }
@@ -307,6 +309,7 @@ fn a_finished_pull_is_accepted_again() {
 #[test]
 fn replacing_a_changed_copy_keeps_the_marker_and_state() {
     let dest = temp_dir("pull-clear-payload");
+    fs::create_dir_all(&dest).unwrap();
     File::create(dest.join(IN_PROGRESS_NAME)).unwrap();
     File::create(dest.join(PULL_STATE_NAME)).unwrap();
     fs::write(dest.join("journal-0"), b"x").unwrap();
@@ -314,4 +317,28 @@ fn replacing_a_changed_copy_keeps_the_marker_and_state() {
     assert!(dest.join(IN_PROGRESS_NAME).exists());
     assert!(dest.join(PULL_STATE_NAME).exists());
     assert!(!dest.join("journal-0").exists());
+}
+
+#[test]
+fn an_attach_cut_off_during_recovery_resumes() {
+    let (_node, outbox, manifest) = source_copy("pull-recovering");
+    let dest = temp_dir("pull-recovering-dest");
+    pull_base_copy(&mut DirSource::new(&outbox), &dest, &PullOptions::default()).unwrap();
+    // Recovered (manifest retired), then killed before the backfills ended.
+    let (_, first, _) = recover_pulled_copy(&dest, None).unwrap();
+    assert!(!dest.join(MANIFEST_NAME).exists());
+    let again =
+        pull_base_copy(&mut DirSource::new(&outbox), &dest, &PullOptions::default()).unwrap();
+    assert_eq!(again.manifest, manifest);
+    assert_eq!(again.transferred, 0);
+    let (_, second, resumed) = recover_pulled_copy(&dest, None).unwrap();
+    assert_eq!(resumed, manifest);
+    assert_eq!(second.total_events, first.total_events);
+    finish_recovery(&dest).unwrap();
+    assert!(!dest.join(RECOVERING_NAME).exists());
+    // Done: the directory is now an ordinary node, never pulled into again.
+    assert!(matches!(
+        pull_base_copy(&mut DirSource::new(&outbox), &dest, &PullOptions::default()),
+        Err(PullError::DestinationNotEmpty(_))
+    ));
 }

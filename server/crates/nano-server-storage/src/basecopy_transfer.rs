@@ -28,11 +28,14 @@ use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use nanobpmn_engine_core::Engine;
 use sha2::{Digest, Sha256};
 
 use crate::basecopy::{
-    BaseCopyError, IN_PROGRESS_NAME, MANIFEST_NAME, Manifest, ManifestFile, verify_base_copy,
+    ArchiveBinding, BaseCopyError, IN_PROGRESS_NAME, MANIFEST_NAME, Manifest, ManifestFile,
+    RECOVERING_NAME, recover_base_copy, startup_check, verify_base_copy,
 };
+use crate::seglog::SegRecovery;
 
 /// The pull's own record of the manifest it is pulling (removed on success).
 pub const PULL_STATE_NAME: &str = "standby-pull.json";
@@ -112,6 +115,7 @@ pub fn safe_relative(path: &str) -> bool {
         || path == PULL_STATE_NAME
         || path == MANIFEST_NAME
         || path == IN_PROGRESS_NAME
+        || path == RECOVERING_NAME
     {
         return false;
     }
@@ -158,6 +162,19 @@ pub fn pull_base_copy(
                 // Cut off between the marker and the pull state: still ours.
                 clear_payload(dest)?;
                 start(dest, &remote)?;
+            } else if !dest.join(MANIFEST_NAME).is_file()
+                && let Some(recorded) = read_recovering(dest)?
+            {
+                // Pulled and adopted, then cut off during recovery or the
+                // backfills: resume them on the same copy.
+                if recorded == remote {
+                    return Ok(PullReport {
+                        manifest: recorded,
+                        transferred: 0,
+                        resumed_files: 0,
+                    });
+                }
+                return Err(PullError::DestinationNotEmpty(dest.to_path_buf()));
             } else if dest.join(MANIFEST_NAME).is_file() {
                 // A finished pull (cut off before the caller recovered it):
                 // the same copy when it verifies and matches the source.
@@ -382,11 +399,64 @@ fn start(dest: &Path, manifest: &Manifest) -> Result<(), PullError> {
 fn finish(dest: &Path, manifest: &Manifest) -> Result<(), PullError> {
     let raw = serde_json::to_vec_pretty(manifest).map_err(io::Error::other)?;
     write_atomic(dest, MANIFEST_NAME, &raw)?;
+    // Outlives the manifest (adoption retires it) until the attach is done.
+    write_atomic(dest, RECOVERING_NAME, &raw)?;
     fs::remove_file(dest.join(PULL_STATE_NAME))?;
     sync_dir(dest)?;
     fs::remove_file(dest.join(IN_PROGRESS_NAME))?;
     sync_dir(dest)?;
     Ok(())
+}
+
+fn read_recovering(dest: &Path) -> Result<Option<Manifest>, PullError> {
+    match fs::read(dest.join(RECOVERING_NAME)) {
+        Ok(raw) => serde_json::from_slice(&raw)
+            .map(Some)
+            .map_err(|e| PullError::Io(io::Error::other(format!("{RECOVERING_NAME}: {e}")))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Recovers a pulled copy ([`recover_base_copy`]), or resumes the recovery of
+/// one whose attach was cut off after adoption, from its recovery record.
+pub fn recover_pulled_copy(
+    dest: &Path,
+    archive: Option<&ArchiveBinding>,
+) -> io::Result<(Engine, SegRecovery, Manifest)> {
+    if dest.join(MANIFEST_NAME).is_file() {
+        return recover_base_copy(dest, archive);
+    }
+    let manifest = match read_recovering(dest) {
+        Ok(Some(m)) => m,
+        Ok(None) => {
+            return Err(io::Error::other(format!(
+                "{} holds neither a base copy nor its recovery record",
+                dest.display()
+            )));
+        }
+        Err(PullError::Io(e)) => return Err(e),
+        Err(e) => return Err(io::Error::other(e.to_string())),
+    };
+    // Finishes an adoption cut off mid-way (a no-op once it completed).
+    startup_check(dest, archive)?;
+    let (engine, recovery) = crate::seglog::recover(dest)?;
+    if recovery.total_events != manifest.base_position {
+        return Err(io::Error::other(format!(
+            "recovered journal ends at {}, the base copy was taken at {}",
+            recovery.total_events, manifest.base_position
+        )));
+    }
+    Ok((engine, recovery, manifest))
+}
+
+/// Ends an attach: the recovered copy needs no further resume.
+pub fn finish_recovery(dest: &Path) -> io::Result<()> {
+    match fs::remove_file(dest.join(RECOVERING_NAME)) {
+        Ok(()) => sync_dir(dest),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 fn write_atomic(dir: &Path, name: &str, raw: &[u8]) -> io::Result<()> {

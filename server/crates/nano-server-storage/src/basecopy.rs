@@ -84,6 +84,13 @@ pub const ADOPTING_NAME: &str = "base-copy.adopting.json";
 /// verification ignores it and the next start overwrites it.
 pub const ADOPTING_TMP_NAME: &str = "base-copy.adopting.json.tmp";
 
+/// The recovery record of a pulled base copy (#4330): the copy's manifest,
+/// written by the standby pull next to the manifest and removed only once the
+/// attach has recovered the copy and run the read-model backfills. Adoption
+/// retires the manifest, so this record is what lets an attach cut off during
+/// recovery or the backfills resume instead of finding a non-empty directory.
+pub const RECOVERING_NAME: &str = "base-copy.recovering.json";
+
 /// The label of the history archive among [`BaseCopySources::external`]: the
 /// copy holds it at `external/history-archive`.
 pub const HISTORY_ARCHIVE_LABEL: &str = "history-archive";
@@ -122,7 +129,7 @@ pub fn classify(name: &str) -> Option<Disposition> {
     if name == MANIFEST_NAME {
         return Some(Regenerated);
     }
-    if name == IN_PROGRESS_NAME || name == ADOPTING_NAME {
+    if name == IN_PROGRESS_NAME || name == ADOPTING_NAME || name == RECOVERING_NAME {
         // A cut-off copy, or one whose adoption has not finished: never a
         // source.
         return Some(Refused);
@@ -1328,7 +1335,9 @@ fn reject_unlisted(dir: &Path, manifest: &Manifest) -> Result<(), BaseCopyError>
             let entry = entry.map_err(BaseCopyError::Io)?;
             let name = entry.file_name().to_string_lossy().into_owned();
             let rel = format!("{prefix}{name}");
-            if prefix.is_empty() && (name == MANIFEST_NAME || name == ADOPTING_TMP_NAME) {
+            if prefix.is_empty()
+                && (name == MANIFEST_NAME || name == ADOPTING_TMP_NAME || name == RECOVERING_NAME)
+            {
                 continue;
             }
             let ty = entry.file_type().map_err(BaseCopyError::Io)?;

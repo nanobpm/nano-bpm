@@ -59,6 +59,14 @@ pub(crate) fn source_enabled() -> bool {
     )
 }
 
+/// Whether this process talks to a standby peer over the cluster transport:
+/// it serves as a standby source, or it is `standby attach`. Either way the
+/// cluster secret and copied durable data cross the link, so the TLS mode
+/// decision counts it as having a peer (auto mTLS, never silent plaintext).
+pub(crate) fn has_standby_peer(args: &[String]) -> bool {
+    source_enabled() || matches!(parse_args(args), Ok(Some(_)))
+}
+
 /// This build and configuration, as exchanged at attach.
 pub(crate) fn local_info() -> AttachInfo {
     let mut release = env!("CARGO_PKG_VERSION").to_string();
@@ -341,6 +349,8 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Option<AttachArgs>, String> 
         match (a.as_str(), rest.next()) {
             ("--source", Some(v)) => source = Some(v.trim_end_matches('/').to_string()),
             ("--data-dir", Some(v)) => data_dir = Some(PathBuf::from(v)),
+            // Read by the config loader (cluster secret and TLS).
+            ("--config", Some(_)) => {}
             ("--rate-bytes-per-sec", Some(v)) => {
                 rate = v
                     .parse()
@@ -370,6 +380,12 @@ pub(crate) async fn run_cli(args: &[String]) -> Option<i32> {
             return Some(2);
         }
     };
+    // The cluster secret and transport (config file, auto mTLS) the source
+    // expects, installed as a server start installs them; no server starts.
+    if let Err(e) = crate::config_file::boot(args) {
+        eprintln!("nanobpm: standby attach: {e}");
+        return Some(2);
+    }
     match attach_and_pull(parsed).await {
         Ok(b) => {
             println!("STANDBY_BASE_POSITION={b}");
@@ -385,7 +401,6 @@ pub(crate) async fn run_cli(args: &[String]) -> Option<i32> {
 struct Remote {
     client: reqwest::Client,
     base: String,
-    secret: Option<String>,
 }
 
 impl Remote {
@@ -402,14 +417,14 @@ impl Remote {
         Ok(Self {
             client: builder.build().map_err(|e| e.to_string())?,
             base,
-            secret: nano_falcon_protocol::cluster_secret_from_env(),
         })
     }
 
     fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
         let mut req = self.client.request(method, format!("{}{path}", self.base));
-        if let Some(s) = &self.secret {
-            req = req.header(nano_server_net::secret::CLUSTER_SECRET_HEADER, s);
+        // The installed secret set (config file or env), as peer probes send it.
+        if let Some((header, value)) = nano_server_net::secret::outbound_peer_credential() {
+            req = req.header(header, value);
         }
         req
     }
@@ -481,8 +496,10 @@ async fn attach_and_pull(args: AttachArgs) -> Result<u64, String> {
         // (read-model migrations included), while the source keeps serving.
         let archive =
             crate::base_copy_trigger::archive_binding(crate::archive_target_from_env().as_ref());
-        let (engine, recovery, manifest) = basecopy::recover_base_copy(&dest, archive.as_ref())
-            .map_err(|e| PullError::Io(io::Error::other(format!("recovering the copy: {e}"))))?;
+        let (engine, recovery, manifest) =
+            basecopy_transfer::recover_pulled_copy(&dest, archive.as_ref()).map_err(|e| {
+                PullError::Io(io::Error::other(format!("recovering the copy: {e}")))
+            })?;
         let store = nanobpmn_read_model::ReadStore::open(Some(&dest.join("read-model.sqlite")))
             .map_err(|e| {
                 PullError::Io(io::Error::other(format!(
@@ -502,6 +519,7 @@ async fn attach_and_pull(args: AttachArgs) -> Result<u64, String> {
         store
             .backfill_pending_event_waits(engine.state())
             .map_err(backfill)?;
+        basecopy_transfer::finish_recovery(&dest).map_err(PullError::Io)?;
         Ok::<u64, PullError>(recovery.total_events.min(manifest.base_position))
     })
     .await
@@ -603,6 +621,15 @@ mod tests {
         ] {
             assert!(parse_args(&args(bad)).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn attach_counts_as_a_cluster_peer_and_takes_a_config_file() {
+        let attach =
+            args("standby attach --source http://example.com --data-dir /d --config c.toml");
+        assert!(matches!(parse_args(&attach), Ok(Some(_))));
+        // Auto mTLS, never plaintext by default, on the attach link.
+        assert!(has_standby_peer(&attach));
     }
 
     #[test]
