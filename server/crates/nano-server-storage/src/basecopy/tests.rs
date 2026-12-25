@@ -23,7 +23,7 @@ fn demo() -> ProcessDefinition {
         .expect("valid demo process")
 }
 
-fn temp_dir(tag: &str) -> PathBuf {
+pub(crate) fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "nanobpmn-basecopy-{tag}-{}-{:?}",
         std::process::id(),
@@ -36,17 +36,17 @@ fn temp_dir(tag: &str) -> PathBuf {
 /// A loaded single-partition node directory: a compacted prefix (cold
 /// archive), a snapshot, sealed segments and an active tail. The read model
 /// projects every event but the last `unexported`.
-struct Node {
-    dir: PathBuf,
+pub(crate) struct Node {
+    pub(crate) dir: PathBuf,
     journal: Journal,
     shared: Arc<SegShared>,
     store: ReadStore,
-    events: Vec<Event>,
+    pub(crate) events: Vec<Event>,
     exported: usize,
 }
 
 impl Node {
-    fn loaded(tag: &str, unexported: usize) -> Self {
+    pub(crate) fn loaded(tag: &str, unexported: usize) -> Self {
         let dir = temp_dir(tag);
         let (journal, recovery) = Journal::open_segmented(&dir).expect("open segmented");
         let shared = Arc::clone(&recovery.shared);
@@ -114,7 +114,7 @@ impl Node {
         }
     }
 
-    fn copy(&self, dest: &Path) -> io::Result<Manifest> {
+    pub(crate) fn copy(&self, dest: &Path) -> io::Result<Manifest> {
         self.copy_with(dest, &self.sources(), &|_| {})
     }
 
@@ -136,7 +136,7 @@ impl Node {
 }
 
 /// Every table of a SQLite file, row by row, in a stable order.
-fn dump_tables(db: &Path) -> Vec<(String, Vec<String>)> {
+pub(crate) fn dump_tables(db: &Path) -> Vec<(String, Vec<String>)> {
     let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     let mut tables: Vec<String> = conn
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
@@ -169,7 +169,7 @@ fn dump_tables(db: &Path) -> Vec<(String, Vec<String>)> {
         .collect()
 }
 
-fn engine_json(engine: &Engine) -> serde_json::Value {
+pub(crate) fn engine_json(engine: &Engine) -> serde_json::Value {
     serde_json::to_value(engine.snapshot()).unwrap()
 }
 
@@ -1595,4 +1595,37 @@ fn a_copy_is_refused_unless_the_node_opens_its_stores() {
     // A crash part-way through adoption keeps the restriction.
     fs::write(dest.join(ADOPTING_NAME), b"{}").unwrap();
     assert!(check_store_paths(&dest, Some(&journal), Some(&renamed), other).is_err());
+}
+
+#[test]
+fn sync_dirs_under_parent_of_a_bare_relative_root_is_dot() {
+    assert_eq!(parent_dir_of(Path::new("standby")), Path::new("."));
+    assert_eq!(parent_dir_of(Path::new("a/standby")), Path::new("a"));
+    let root = temp_dir("sync-parent");
+    fs::create_dir_all(root.join("external/p0")).unwrap();
+    let seen = std::cell::RefCell::new(Vec::new());
+    sync_dirs_under_with(&root, &|d| {
+        seen.borrow_mut().push(d.to_path_buf());
+        Ok(())
+    })
+    .unwrap();
+    let seen = seen.into_inner();
+    assert_eq!(seen.last().map(PathBuf::as_path), root.parent());
+    assert!(seen.contains(&root.join("external/p0")));
+}
+
+#[test]
+fn sync_dirs_under_propagates_an_intermediate_sync_failure() {
+    let root = temp_dir("sync-fail");
+    let bad = root.join("external/history-archive/p0");
+    fs::create_dir_all(&bad).unwrap();
+    let err = sync_dirs_under_with(&root, &|d| {
+        if d == bad {
+            Err(io::Error::other("EIO"))
+        } else {
+            Ok(())
+        }
+    })
+    .unwrap_err();
+    assert_eq!(err.to_string(), "EIO");
 }
