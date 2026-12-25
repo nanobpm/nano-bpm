@@ -1,0 +1,222 @@
+//! Base-copy pull (#4330): resumable per file, checksum-checked,
+//! rate-limited, and never adoptable half-way.
+
+use std::io::Read;
+
+use super::*;
+use crate::basecopy::recover_base_copy;
+use crate::basecopy::tests::{Node, dump_tables, engine_json, temp_dir};
+
+/// A source that serves at most `budget` bytes in total, then fails as a
+/// dropped connection does, and can corrupt one file's bytes.
+struct Flaky {
+    inner: DirSource,
+    budget: u64,
+    corrupt: Option<String>,
+}
+
+impl CopySource for Flaky {
+    fn manifest(&mut self) -> io::Result<Manifest> {
+        self.inner.manifest()
+    }
+
+    fn read_from(&mut self, path: &str, offset: u64) -> io::Result<Box<dyn Read + Send>> {
+        let mut bytes = Vec::new();
+        self.inner.read_from(path, offset)?.read_to_end(&mut bytes)?;
+        if self.corrupt.as_deref() == Some(path)
+            && let Some(b) = bytes.first_mut()
+        {
+            *b ^= 0xff;
+        }
+        let allowed = usize::try_from(self.budget).unwrap_or(usize::MAX).min(bytes.len());
+        self.budget -= allowed as u64;
+        bytes.truncate(allowed);
+        Ok(Box::new(io::Cursor::new(bytes)))
+    }
+}
+
+fn source_copy(tag: &str) -> (Node, PathBuf, Manifest) {
+    let node = Node::loaded(tag, 3);
+    let outbox = temp_dir(&format!("{tag}-outbox"));
+    let manifest = node.copy(&outbox).unwrap();
+    (node, outbox, manifest)
+}
+
+fn total(m: &Manifest) -> u64 {
+    m.files.iter().map(|f| f.bytes).sum()
+}
+
+#[test]
+fn a_pulled_copy_recovers_the_source_state_at_b() {
+    let (node, outbox, manifest) = source_copy("pull-at-b");
+    let dest = temp_dir("pull-at-b-dest");
+    let report =
+        pull_base_copy(&mut DirSource::new(&outbox), &dest, &PullOptions::default()).unwrap();
+    assert_eq!(report.manifest, manifest);
+    assert_eq!(report.transferred, total(&manifest));
+    let b = manifest.base_position as usize;
+    let (engine, recovery, _) = recover_base_copy(&dest, None).unwrap();
+    assert_eq!(recovery.total_events, b as u64);
+    let reference = nanobpmn_engine_core::Engine::replay(node.events[..b].iter().cloned());
+    assert_eq!(engine_json(&engine), engine_json(&reference));
+    assert_eq!(
+        dump_tables(&dest.join("read-model.sqlite")),
+        dump_tables(&outbox.join("read-model.sqlite"))
+    );
+}
+
+#[test]
+fn a_pull_cut_off_anywhere_resumes_without_corruption() {
+    let (_node, outbox, manifest) = source_copy("pull-resume");
+    let size = total(&manifest);
+    // Cut the transfer at several points, including inside files.
+    for cut in [1, size / 3, size / 2 + 17, size - 1] {
+        let dest = temp_dir(&format!("pull-resume-dest-{cut}"));
+        let mut flaky = Flaky {
+            inner: DirSource::new(&outbox),
+            budget: cut,
+            corrupt: None,
+        };
+        let err = pull_base_copy(&mut flaky, &dest, &PullOptions::default()).unwrap_err();
+        assert!(matches!(err, PullError::Io(_)), "{err}");
+        // A cut-off pull is never adoptable.
+        assert!(matches!(
+            crate::basecopy::startup_check(&dest, None),
+            Err(BaseCopyError::Incomplete)
+        ));
+        let report =
+            pull_base_copy(&mut DirSource::new(&outbox), &dest, &PullOptions::default()).unwrap();
+        assert_eq!(report.transferred, size - cut, "resumed from {cut}");
+        assert_eq!(report.manifest, manifest);
+        assert!(!dest.join(PULL_STATE_NAME).exists());
+        recover_base_copy(&dest, None).unwrap();
+    }
+}
+
+#[test]
+fn a_torn_partial_file_is_fetched_again() {
+    let (_node, outbox, manifest) = source_copy("pull-torn");
+    let dest = temp_dir("pull-torn-dest");
+    let first = &manifest.files[0];
+    let mut flaky = Flaky {
+        inner: DirSource::new(&outbox),
+        budget: first.bytes / 2,
+        corrupt: None,
+    };
+    pull_base_copy(&mut flaky, &dest, &PullOptions::default()).unwrap_err();
+    // Garble the bytes already on disk (a torn write after a crash).
+    let part = part_path(&dest.join(&first.path));
+    let mut raw = fs::read(&part).unwrap();
+    assert!(!raw.is_empty());
+    raw[0] ^= 0xff;
+    fs::write(&part, raw).unwrap();
+    pull_base_copy(&mut DirSource::new(&outbox), &dest, &PullOptions::default()).unwrap();
+    recover_base_copy(&dest, None).unwrap();
+}
+
+#[test]
+fn bytes_that_do_not_match_the_manifest_are_refused() {
+    let (_node, outbox, manifest) = source_copy("pull-corrupt");
+    let dest = temp_dir("pull-corrupt-dest");
+    let victim = manifest.files[0].path.clone();
+    let mut flaky = Flaky {
+        inner: DirSource::new(&outbox),
+        budget: u64::MAX,
+        corrupt: Some(victim.clone()),
+    };
+    match pull_base_copy(&mut flaky, &dest, &PullOptions::default()) {
+        Err(PullError::Checksum(p)) => assert_eq!(p, victim),
+        other => panic!("expected a checksum refusal, got {other:?}"),
+    }
+    assert!(!dest.join(&victim).exists());
+}
+
+#[test]
+fn a_new_source_copy_restarts_the_pull() {
+    let (node, outbox, manifest) = source_copy("pull-newer");
+    let dest = temp_dir("pull-newer-dest");
+    let mut flaky = Flaky {
+        inner: DirSource::new(&outbox),
+        budget: total(&manifest) / 2,
+        corrupt: None,
+    };
+    pull_base_copy(&mut flaky, &dest, &PullOptions::default()).unwrap_err();
+    let outbox2 = temp_dir("pull-newer-outbox2");
+    let mut changed = node.copy(&outbox2).unwrap();
+    // Same node, same B: make the manifest differ as a later copy's would.
+    changed.base_position = manifest.base_position;
+    assert_eq!(changed, manifest, "a second copy of an idle node is identical");
+    let mut state: Manifest =
+        serde_json::from_slice(&fs::read(dest.join(PULL_STATE_NAME)).unwrap()).unwrap();
+    state.base_position += 1;
+    fs::write(dest.join(PULL_STATE_NAME), serde_json::to_vec(&state).unwrap()).unwrap();
+    let report =
+        pull_base_copy(&mut DirSource::new(&outbox2), &dest, &PullOptions::default()).unwrap();
+    assert_eq!(report.transferred, total(&manifest), "pulled from the start");
+}
+
+#[test]
+fn a_destination_with_other_files_is_refused() {
+    let (_node, outbox, _) = source_copy("pull-dirty");
+    let dest = temp_dir("pull-dirty-dest");
+    fs::create_dir_all(&dest).unwrap();
+    fs::write(dest.join("journal.jsonl"), b"{}\n").unwrap();
+    assert!(matches!(
+        pull_base_copy(&mut DirSource::new(&outbox), &dest, &PullOptions::default()),
+        Err(PullError::DestinationNotEmpty(_))
+    ));
+}
+
+#[test]
+fn the_rate_limit_holds_the_average_rate() {
+    let (_node, outbox, manifest) = source_copy("pull-rate");
+    let dest = temp_dir("pull-rate-dest");
+    let size = total(&manifest);
+    // Aim for about half a second.
+    let rate = (size * 2).max(1);
+    let started = Instant::now();
+    pull_base_copy(
+        &mut DirSource::new(&outbox),
+        &dest,
+        &PullOptions {
+            rate_bytes_per_sec: rate,
+        },
+    )
+    .unwrap();
+    assert!(
+        started.elapsed() >= Duration::from_millis(450),
+        "{size} bytes at {rate} B/s took {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn unsafe_manifest_paths_are_refused() {
+    for p in [
+        "../x",
+        "/etc/passwd",
+        "a/../../b",
+        "",
+        "x.part",
+        PULL_STATE_NAME,
+        MANIFEST_NAME,
+        IN_PROGRESS_NAME,
+        "a\\b",
+    ] {
+        assert!(!safe_relative(p), "{p:?}");
+    }
+    assert!(safe_relative("external/history-archive/seg.1"));
+    assert!(safe_relative("read-model.sqlite"));
+}
+
+#[test]
+fn the_source_serves_only_listed_files_within_their_length() {
+    let (_node, outbox, manifest) = source_copy("pull-serve");
+    let src = DirSource::new(&outbox);
+    assert!(src.open(&manifest, "../etc", 0).is_err());
+    assert!(src.open(&manifest, MANIFEST_NAME, 0).is_err());
+    let f = &manifest.files[0];
+    assert!(src.open(&manifest, &f.path, f.bytes + 1).is_err());
+    let (_, left) = src.open(&manifest, &f.path, f.bytes).unwrap();
+    assert_eq!(left, 0);
+}

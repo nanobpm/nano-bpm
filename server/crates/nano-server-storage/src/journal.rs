@@ -1803,6 +1803,15 @@ fn durability_mode_from_env() -> DurabilityMode {
     }
 }
 
+/// The durability tier from `NANOBPMN_DURABILITY`, as the label a standby
+/// attach compares (ADR 0074 section 3): `sync` or `async`.
+pub fn durability_label_from_env() -> &'static str {
+    match durability_mode_from_env() {
+        DurabilityMode::Sync => "sync",
+        DurabilityMode::Async => "async",
+    }
+}
+
 /// Async flush policy from env. `NANOBPMN_ASYNC_FLUSH_MS` (default 10, clamped to
 /// 1s) bounds the unfsynced time window; `NANOBPMN_ASYNC_FLUSH_BYTES` (default
 /// 8 MiB) bounds the unfsynced byte window. Either trigger forces an fsync.

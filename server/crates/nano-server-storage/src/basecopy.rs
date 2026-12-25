@@ -1593,4 +1593,4 @@ fn retire_startup_check(dir: &Path) -> io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
