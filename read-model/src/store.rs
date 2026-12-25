@@ -3343,51 +3343,28 @@ fn deletion_tombstones(conn: &Connection) -> rusqlite::Result<Vec<i64>> {
 /// creation-time cursors disagree with stored order and repeat a page.
 /// Idempotent and runs on every open, so an already-current database that a
 /// legacy build wrote is healed too.
+///
+/// The columns and the repair itself, including the lift of a terminal task's
+/// completion to its creation, are declared in
+/// [`crate::digest::UNGATED_REPAIRS`], which the digest applies too.
 fn normalize_legacy_created_timestamps(conn: &Connection) -> rusqlite::Result<()> {
-    for table in ["incidents", "user_tasks"] {
-        if !table_exists(conn, table)? {
+    for repair in crate::digest::UNGATED_REPAIRS {
+        let (table, col) = (repair.table, repair.column);
+        if !column_exists(conn, table, col)? {
             continue;
         }
-        // The retained completion instant of a terminal user task wrapped
-        // the same way (it is bounded below by creation), so repair it too;
-        // NULL (an open task) is never `< 0` and stays NULL.
-        for col in ["created_at_ms", "completion_date_ms"] {
-            let has_col = conn
-                .query_row(
-                    &format!("SELECT 1 FROM pragma_table_info('{table}') WHERE name = '{col}'"),
-                    [],
-                    |_| Ok(()),
-                )
-                .optional()?
-                .is_some();
-            if has_col {
-                conn.execute(
-                    &format!("UPDATE {table} SET {col} = ?1 WHERE {col} < 0"),
-                    params![i64::MAX],
-                )?;
-            }
-        }
-    }
-    // A terminal update stores `MAX(created_at_ms, completed_at)`, so a legacy
-    // row with a wrapped creation keeps a small completion instant that is now
-    // below the repaired creation; replay yields completion >= creation, so
-    // lift it to match. NULL (an open task) stays NULL.
-    if table_exists(conn, "user_tasks")? {
-        let has_col = conn
-            .query_row(
-                "SELECT 1 FROM pragma_table_info('user_tasks') WHERE name = 'completion_date_ms'",
-                [],
-                |_| Ok(()),
-            )
-            .optional()?
-            .is_some();
-        if has_col {
-            conn.execute(
-                "UPDATE user_tasks SET completion_date_ms = created_at_ms \
-                 WHERE completion_date_ms IS NOT NULL AND completion_date_ms < created_at_ms",
-                [],
-            )?;
-        }
+        let has_floor = match repair.floor {
+            Some(floor) => column_exists(conn, table, floor)?,
+            None => false,
+        };
+        conn.execute(
+            &format!(
+                "UPDATE {table} SET {col} = {} WHERE {}",
+                repair.repaired_sql(|_| has_floor),
+                repair.needs_repair_sql(|_| has_floor)
+            ),
+            [],
+        )?;
     }
     Ok(())
 }

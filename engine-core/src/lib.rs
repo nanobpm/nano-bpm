@@ -73,6 +73,8 @@ mod agent;
 mod caller;
 mod cluster_vars;
 mod command;
+#[cfg(feature = "serde")]
+pub mod digest;
 mod engine;
 mod event;
 mod global_listeners;

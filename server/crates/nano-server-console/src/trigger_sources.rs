@@ -387,22 +387,9 @@ pub(crate) fn spawn_sources(project: &str, manifest: &Json, handle: Arc<LoopHand
                 // `driver`, auto-launch + supervise it; otherwise it is a
                 // declaration-only source driven out-of-band (still emits over
                 // the ingress), so there is nothing to spawn.
-                let Some(driver) = super::extensions::trigger_driver(&src.kind) else {
+                let Some(driver) = approved_source_driver(project, &src.kind) else {
                     continue;
                 };
-                // Security gate (#460): a pack driver is out-of-process code —
-                // withhold it unless the contributing pack is trusted, mirroring
-                // the lang/app toolchain gate. Logged + skipped, never fatal.
-                if !super::extensions::is_trusted(&driver.id) {
-                    tracing::warn!(
-                        project,
-                        kind = %src.kind,
-                        ext = %driver.id,
-                        "pack trigger driver withheld: extension '{}' is not approved to run code; approve it (or enable yolo) in Extensions",
-                        driver.id
-                    );
-                    continue;
-                }
                 let Some(trigger) = raw_trigger(manifest, &src.id) else {
                     continue;
                 };
@@ -415,6 +402,30 @@ pub(crate) fn spawn_sources(project: &str, manifest: &Json, handle: Arc<LoopHand
             }
         }
     }
+}
+
+/// The driver to launch for a pack source `kind`: `None` when no installed pack
+/// ships one, or when the pack is not approved.
+///
+/// Security gate (#460): a pack driver is out-of-process code — withhold it
+/// unless the contributing pack is trusted, mirroring the lang/app toolchain
+/// gate. Logged + skipped, never fatal.
+pub(crate) fn approved_source_driver(
+    project: &str,
+    kind: &str,
+) -> Option<super::extensions::TriggerDriver> {
+    let driver = super::extensions::trigger_driver(kind)?;
+    if !super::extensions::is_pack_code_trusted(&driver.id) {
+        tracing::warn!(
+            project,
+            kind,
+            ext = %driver.id,
+            "pack trigger driver withheld: extension '{}' is not approved to run code; approve it (or enable yolo) in Extensions",
+            driver.id
+        );
+        return None;
+    }
+    Some(driver)
 }
 
 /// Find a trigger's raw manifest object by id (the parsed [`TriggerSource`]
@@ -650,6 +661,27 @@ fn parse_worker_types(manifest: &Json) -> Vec<String> {
     out
 }
 
+/// The connector worker to launch for a job `type`: `None` when no installed
+/// pack ships one, or when the pack is not approved. The outbound twin of
+/// [`approved_source_driver`], with the same security gate (#460).
+pub(crate) fn approved_worker_driver(
+    project: &str,
+    task_type: &str,
+) -> Option<super::extensions::WorkerDriver> {
+    let driver = super::extensions::worker_driver(task_type)?;
+    if !super::extensions::is_pack_code_trusted(&driver.id) {
+        tracing::warn!(
+            project,
+            worker = %task_type,
+            ext = %driver.id,
+            "pack connector worker withheld: extension '{}' is not approved to run code; approve it (or enable yolo) in Extensions",
+            driver.id
+        );
+        return None;
+    }
+    Some(driver)
+}
+
 /// Launch + supervise the out-of-process workers an App enables (ADR 0050 §4),
 /// the outbound-edge sibling of [`spawn_sources`]. For each `workers[]` entry
 /// whose job `type` resolves to an installed pack shipping a worker `entry`,
@@ -657,22 +689,9 @@ fn parse_worker_types(manifest: &Json) -> Vec<String> {
 /// worker (a project-local worker, or an `llm`) is left to its own path.
 pub(crate) fn spawn_workers(project: &str, manifest: &Json, handle: Arc<LoopHandle>) {
     for task_type in parse_worker_types(manifest) {
-        let Some(driver) = super::extensions::worker_driver(&task_type) else {
+        let Some(driver) = approved_worker_driver(project, &task_type) else {
             continue;
         };
-        // Security gate (#460): a connector worker is out-of-process code —
-        // withhold it unless the contributing pack is trusted, mirroring the
-        // lang/app toolchain gate. Logged + skipped, never fatal.
-        if !super::extensions::is_trusted(&driver.id) {
-            tracing::warn!(
-                project,
-                worker = %task_type,
-                ext = %driver.id,
-                "pack connector worker withheld: extension '{}' is not approved to run code; approve it (or enable yolo) in Extensions",
-                driver.id
-            );
-            continue;
-        }
         let (project, handle) = (project.to_string(), handle.clone());
         tokio::spawn(run_pack_worker(project, task_type, driver, handle));
     }
