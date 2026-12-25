@@ -51,7 +51,7 @@ pub use open_waits::{
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 55;
+const SCHEMA_VERSION: i64 = 56;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -261,7 +261,7 @@ const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = -6447326217333441400;
+const SCHEMA_FINGERPRINT: i64 = -6088030316736198431;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -504,6 +504,14 @@ CREATE TABLE incidents (
     sweep_resolved         INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL);
+-- The projection time of each export batch (ADR 0074 section 3, #4331): the
+-- batch ending at journal position `end_position` was projected with
+-- `now_ms`. A standby source sends it with the tail, so the standby projects
+-- the same events with the same time. Pruned below the compaction floor.
+CREATE TABLE export_clock (
+    end_position INTEGER PRIMARY KEY,
+    now_ms       INTEGER NOT NULL
+);
 -- A ProcessDefinitionSuspensionChanged projected BEFORE its definition's
 -- ProcessDeployed (a live transition overtaking a peer's startup seed, #2177).
 -- Retained under the same position/revision guard and merged into
@@ -6774,6 +6782,55 @@ impl ReadStore {
         v.max(0) as usize
     }
 
+    /// The recorded export batches ending after journal position `after`, in
+    /// order, as `(end_position, now_ms)`: each batch covers the positions
+    /// after the previous batch's end through its own (ADR 0074 section 3,
+    /// #4331). At most `limit` batches. A standby source sends them with the
+    /// tail so the standby projects each batch with the source's time.
+    pub fn export_clock_after(&self, after: u64, limit: usize) -> rusqlite::Result<Vec<(u64, u64)>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare_cached(
+            "SELECT end_position, now_ms FROM export_clock \
+             WHERE end_position > ?1 ORDER BY end_position LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                i64::try_from(after).unwrap_or(i64::MAX),
+                i64::try_from(limit).unwrap_or(i64::MAX)
+            ],
+            |r| Ok((r.get::<_, i64>(0)?.max(0) as u64, r.get::<_, i64>(1)?.max(0) as u64)),
+        )?;
+        rows.collect()
+    }
+
+    /// Whether a batch ends exactly at `position` (or `position` is 0): only
+    /// then can a tail from `position` split the following events into the
+    /// source's batches (#4331).
+    pub fn export_clock_has_boundary(&self, position: u64) -> rusqlite::Result<bool> {
+        if position == 0 {
+            return Ok(true);
+        }
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM export_clock WHERE end_position = ?1)",
+            params![i64::try_from(position).unwrap_or(i64::MAX)],
+            |r| r.get(0),
+        )
+    }
+
+    /// Drops the export batches ending strictly below `floor` (the compaction
+    /// floor: no tail is served from there any more), keeping the one ending
+    /// at `floor` so a tail from it still finds its boundary. Returns the
+    /// number removed.
+    pub fn prune_export_clock(&self, floor: u64) -> rusqlite::Result<usize> {
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "DELETE FROM export_clock WHERE end_position < ?1",
+            params![i64::try_from(floor).unwrap_or(i64::MAX)],
+        )
+    }
+
     /// The exporting phase this shard's exporter last recorded (#3276), and
     /// the compaction hold that came with it: `(phase, hold)`. Persisted in
     /// `meta` beside `exported_position`, so a restart resumes in the same
@@ -7341,6 +7398,15 @@ impl ReadStore {
             "UPDATE meta SET v = v + ?1 WHERE k = 'exported_position'",
             params![events.len() as i64],
         )?;
+        // #4331: the batch's projection time at the cursor it ends at, for a
+        // standby tail. An overlap that moved no cursor keeps the first time.
+        if !events.is_empty() {
+            tx.execute(
+                "INSERT OR IGNORE INTO export_clock (end_position, now_ms) \
+                 SELECT v, ?1 FROM meta WHERE k = 'exported_position'",
+                params![now as i64],
+            )?;
+        }
         tx.commit()?;
         Ok((terminal_keys, inflight_delta))
     }
@@ -24854,6 +24920,38 @@ mod definition_xml_tests {
     /// with this process's clock, so a standby projecting a transferred batch
     /// writes the dates the source wrote. The thread clock is pinned to a
     /// different value to prove no site falls back to it.
+    /// #4331: every export batch records the time it was projected with at the
+    /// position it ends at, an overlapping re-ship keeps the first time, and
+    /// pruning keeps the boundary at the floor.
+    #[test]
+    fn export_clock_records_each_batch_time_at_its_end() {
+        let store = ReadStore::open(None).unwrap();
+        assert!(store.export_clock_has_boundary(0).unwrap());
+        store
+            .export_at_time(Some(0), &[&created_event(1), &created_event(2)], 100)
+            .unwrap();
+        store
+            .export_at_time(Some(2), &[&created_event(3)], 200)
+            .unwrap();
+        // Overlap: positions 2..3 re-shipped later, with another time.
+        store
+            .export_at_time(Some(1), &[&created_event(2), &created_event(3)], 999)
+            .unwrap();
+        store
+            .export_at_time(Some(3), &[&Event::ProcessInstanceCompleted { instance_key: 1 }], 300)
+            .unwrap();
+        assert_eq!(
+            store.export_clock_after(0, 10).unwrap(),
+            vec![(2, 100), (3, 200), (4, 300)]
+        );
+        assert_eq!(store.export_clock_after(2, 1).unwrap(), vec![(3, 200)]);
+        assert!(store.export_clock_has_boundary(3).unwrap());
+        assert!(!store.export_clock_has_boundary(1).unwrap());
+        assert_eq!(store.prune_export_clock(3).unwrap(), 1);
+        assert_eq!(store.export_clock_after(0, 10).unwrap(), vec![(3, 200), (4, 300)]);
+        assert!(store.export_clock_has_boundary(3).unwrap());
+    }
+
     #[test]
     fn export_at_time_stamps_the_supplied_batch_time_not_the_clock() {
         const LOCAL: u64 = 1_111_111_111_111;
