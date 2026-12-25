@@ -31,6 +31,7 @@ mod capability_latches;
 mod config_file;
 #[cfg(feature = "console")]
 mod console_api;
+mod ended_instances;
 mod engine_enforcement;
 mod exporting_gate;
 mod forwarded_evaluation_dedupe;
@@ -21185,7 +21186,7 @@ impl ServerImpl {
         raft_fence: impl std::future::Future<Output = Result<(), (u16, String)>>,
     ) -> Result<Vec<u64>, (u16, String)> {
         self.raft_fenced_read_model_projection(raft_fence).await?;
-        ended_definition_instance_keys(
+        ended_instances::ended_definition_instance_keys(
             |pushdown| self.store.try_process_instances_any_matching(pushdown),
             process_definition_keys,
         )
@@ -27153,8 +27154,17 @@ impl ServerImpl {
                 .raft
                 .get(p)
                 .and_then(|part| part.raft.metrics().borrow().last_applied.map(|l| l.index));
-            staged.stage(p);
-            let prev = self.reserve_recovery_epoch(p, epoch);
+            // #3772 review: staging and an incumbent hand-off exclude each
+            // other on the hand-off lease, so an admitted hand-off can never
+            // run against (or rewrite the voters and register of) a staged
+            // member: a partition with a hand-off in flight fails the
+            // promotion and rolls everything back.
+            let admitted = staged.stage_unless_handing_off(&self.handoff_gated, p);
+            let prev = if admitted {
+                self.reserve_recovery_epoch(p, epoch)
+            } else {
+                None
+            };
             if let Some(prev) = prev {
                 reserved.push((p, epoch, prev));
             }
@@ -27228,29 +27238,18 @@ impl ServerImpl {
                 }
             }
         }
-        // #3703: make every promoted lineage durable before it accepts a write.
-        self.persist_promoted_lineage(
+        // Phase 2: every partition is promoted. Publish them as one step
+        // (#3772), then announce each and re-add the members as learners,
+        // then fence returning voters.
+        self.publish_promoted_lineage(
             root.as_deref(),
             (me, generation, n),
             &promoted_parts,
             &epochs,
             &reserved,
+            staged,
         )
         .await?;
-        // #4280 review: the marker committed; only now retire the adoptions.
-        self.retire_adoptions_after_promotion_commit(&promoted_parts)
-            .await;
-        // #3732: project every promoted partition locally before it accepts
-        // a write, so recovered and new instances are readable here.
-        let promoted: Vec<u64> = promoted_parts.iter().map(|(p, _, _)| *p).collect();
-        self.project_promoted_partitions(&promoted).await;
-        // Phase 2: every partition is promoted. Publish them (unstage), then
-        // announce each and re-add the members as learners, then fence
-        // returning voters.
-        for (_, _, part) in &promoted_parts {
-            part.release_proposals();
-        }
-        drop(staged);
         let mut fenced = Vec::with_capacity(promoted_parts.len());
         for (p, epoch, part) in &promoted_parts {
             self.announce_promoted_partition(part, *p, *epoch).await;
@@ -27541,10 +27540,13 @@ impl ServerImpl {
         }
         // #3590: a manually promoted observer never hands its partition to
         // an automatic request, even from an older or unaware node; only the
-        // operator hand-back command moves it.
-        if self
-            .partition_led_by_live_promoted_observer(partition)
-            .await
+        // operator hand-back command moves it. Nor does one that is only
+        // staged (#3772): publish decides on its register and its vote.
+        // Staged first: a promotion published in between is caught second.
+        if self.observer_lineage_staged(partition)
+            || self
+                .partition_led_by_live_promoted_observer(partition)
+                .await
         {
             let epoch = self.current_app_epoch(partition);
             tracing::warn!(
@@ -28013,12 +28015,13 @@ impl ServerImpl {
             configured.max(self.handoff_catchup_ceiling())
         };
         let deadline = std::time::Instant::now() + pause;
-        let mut gated = self.handoff_gated.lock().unwrap_or_else(|e| e.into_inner());
-        if gated.contains_key(&partition) {
-            return false;
-        }
-        gated.insert(partition, deadline);
-        true
+        reserve_handoff_unless_staged(
+            &self.handoff_gated,
+            &self.staged_observer_lineages,
+            partition,
+            deadline,
+            || self.leads_published_manual_promotion(partition),
+        )
     }
 
     /// Extend the completion write-pause for `partition` to at least `until`, so
@@ -28380,7 +28383,7 @@ impl ServerImpl {
                 return false;
             }
             let rejoined = self
-                .rebuild_as_receiver_locked(p, leader_node, Some((epoch, expected)), rebuild_guard)
+                .rebuild_as_receiver_locked(p, leader_node, Some((epoch, expected)), &rebuild_guard)
                 .await;
             if rejoined {
                 tracing::info!(
@@ -28446,7 +28449,7 @@ impl ServerImpl {
                 p,
                 leader_node,
                 Some((epoch, adopted_generation)),
-                rebuild_guard,
+                &rebuild_guard,
             )
             .await
         {
@@ -28990,7 +28993,7 @@ impl ServerImpl {
     /// the rebuild succeeded.
     async fn rebuild_as_receiver(&self, p: u64, leader_node: u64) -> bool {
         let guard = self.partition_rebuild_lock(p).lock_owned().await;
-        self.rebuild_as_receiver_locked(p, leader_node, None, guard)
+        self.rebuild_as_receiver_locked(p, leader_node, None, &guard)
             .await
     }
 
@@ -29010,7 +29013,7 @@ impl ServerImpl {
         p: u64,
         leader_node: u64,
         expected: Option<(u64, u64)>,
-        _rebuild_guard: tokio::sync::OwnedMutexGuard<()>,
+        _rebuild_guard: &tokio::sync::OwnedMutexGuard<()>,
     ) -> bool {
         use crate::raft::RaftPartition;
         // #3704 review: the fast path is only for a COMPLETED adoption; while
@@ -40936,11 +40939,60 @@ impl StagedObserverLineages {
         }
     }
 
-    fn stage(&self, p: u64) {
+    /// Stages `p` unless an incumbent hand-off of `p` holds its lease
+    /// (#3772 review). Decided under the hand-off lease lock, the same lock
+    /// [`reserve_handoff_unless_staged`] decides under, so the two are
+    /// mutually exclusive (lock order: lease, then staged set).
+    fn stage_unless_handing_off(
+        &self,
+        handoff_gated: &std::sync::Mutex<std::collections::HashMap<u64, std::time::Instant>>,
+        p: u64,
+    ) -> bool {
+        let gated = handoff_gated.lock().unwrap_or_else(|e| e.into_inner());
+        if gated.contains_key(&p) {
+            return false;
+        }
         self.set.lock().unwrap_or_else(|e| e.into_inner()).insert(p);
         self.mine.lock().unwrap_or_else(|e| e.into_inner()).push(p);
+        drop(gated);
+        true
     }
 }
+
+/// Reserves the incumbent hand-off lease of `p` (#3772 review): refused when
+/// a hand-off is already in flight or a manual observer promotion staged
+/// `p`. Decided under the lease lock, which
+/// [`StagedObserverLineages::stage_unless_handing_off`] also holds, so a
+/// hand-off admitted here can never overlap a staging of `p`.
+///
+/// `published` re-checks, under the same lock, whether this node now leads
+/// `p` through a PUBLISHED manual promotion (#3772 review): a request that
+/// passed the caller's early guard and was delayed until after publication
+/// cleared the staged flag is refused here, never handed the vote.
+fn reserve_handoff_unless_staged(
+    handoff_gated: &std::sync::Mutex<std::collections::HashMap<u64, std::time::Instant>>,
+    staged: &std::sync::Mutex<std::collections::BTreeSet<u64>>,
+    p: u64,
+    deadline: std::time::Instant,
+    published: impl FnOnce() -> bool,
+) -> bool {
+    let mut gated = handoff_gated.lock().unwrap_or_else(|e| e.into_inner());
+    if gated.contains_key(&p)
+        || staged
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&p)
+        || published()
+    {
+        return false;
+    }
+    gated.insert(p, deadline);
+    true
+}
+
+#[cfg(test)]
+#[path = "handoff_staging_exclusion_tests.rs"]
+mod handoff_staging_exclusion_tests;
 
 impl Drop for StagedObserverLineages {
     fn drop(&mut self) {
@@ -46757,83 +46809,6 @@ where
         PagedCollectError::Fetch(err) => err,
         PagedCollectError::Protocol(m) => (502, format!("{what} from peer {node}: {m}")),
     })
-}
-
-/// The keys of the ENDED (COMPLETED or TERMINATED) instances of
-/// `process_definition_keys` that `read` — the live store plus terminal archive
-/// enumeration, narrowed by a [`readstore::RowPushdown`] (#4311) — returns,
-/// sorted (#2281). A failed read is an error, never a fallback to the live
-/// store alone: that would silently leave archived history behind while the
-/// batch reports completed.
-///
-/// Descendants covered by a selected ancestor are dropped
-/// ([`dedupe_selected_descendants`]) using this node's own parent links,
-/// which may pass through instances of other definitions or states: those
-/// ancestors are read by key, one level at a time. A call-activity child runs
-/// in its parent's engine, so both rows live on the same node and every node
-/// dedupes its OWN selection — including a peer answering
-/// `ListDefinitionInstances { ended: true }`, whose parent rows the
-/// coordinator's store does not hold (#2281).
-fn ended_definition_instance_keys<E: std::fmt::Display>(
-    read: impl Fn(&readstore::RowPushdown) -> Result<Vec<readstore::ProcessInstanceRow>, E>,
-    process_definition_keys: &[u64],
-) -> Result<Vec<u64>, String> {
-    let read = |pushdown: readstore::RowPushdown| {
-        read(&pushdown).map_err(|e| format!("history enumeration failed (archive unreadable): {e}"))
-    };
-    let ended = [
-        ProcessInstanceState::Completed,
-        ProcessInstanceState::Terminated,
-    ];
-    let keys: std::collections::BTreeSet<String> =
-        process_definition_keys.iter().map(u64::to_string).collect();
-    let keys: Vec<String> = keys.into_iter().collect();
-    let mut parents: std::collections::HashMap<u64, Option<u64>> = std::collections::HashMap::new();
-    let mut out: Vec<u64> = Vec::new();
-    // A set above `PUSHDOWN_MAX_IN` would not be pushed at all: read in chunks.
-    for chunk in keys.chunks(readstore::PUSHDOWN_MAX_IN) {
-        let rows = read(readstore::RowPushdown {
-            definition_keys: Some(chunk.to_vec()),
-            states: Some(ended.to_vec()),
-            ..readstore::RowPushdown::default()
-        })?;
-        // The pushdown is a superset filter: re-check every row.
-        for row in rows {
-            if chunk.contains(&row.process_definition_key) && ended.contains(&row.state) {
-                parents.insert(row.key, row.parent_process_instance_key);
-                out.push(row.key);
-            }
-        }
-    }
-    // Each pass reads only keys never read before, so a parent cycle ends it.
-    loop {
-        let missing: std::collections::BTreeSet<u64> = parents
-            .values()
-            .filter_map(|p| *p)
-            .filter(|p| !parents.contains_key(p))
-            .collect();
-        if missing.is_empty() {
-            break;
-        }
-        let missing: Vec<u64> = missing.into_iter().collect();
-        for chunk in missing.chunks(readstore::PUSHDOWN_MAX_IN) {
-            // A parent with no row anywhere ends its chain.
-            parents.extend(chunk.iter().map(|k| (*k, None)));
-            let rows = read(readstore::RowPushdown {
-                keys: Some(chunk.to_vec()),
-                ..readstore::RowPushdown::default()
-            })?;
-            parents.extend(
-                rows.into_iter()
-                    .map(|r| (r.key, r.parent_process_instance_key)),
-            );
-        }
-    }
-    out.sort_unstable();
-    out.dedup();
-    Ok(dedupe_selected_descendants(out, |key| {
-        parents.get(&key).copied().flatten()
-    }))
 }
 
 /// Drops every key in `selected` that has an ancestor (via `parent_of`) also in
