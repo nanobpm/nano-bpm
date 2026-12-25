@@ -777,3 +777,68 @@ fn an_unrepaired_copy_fully_matches_its_repaired_copy() {
         assert_eq!(a.mismatches(&b), vec![table.to_string()], "{column}");
     }
 }
+
+/// #4411 review: the floor applies even when the plan hashes the repaired
+/// column without its floor, so opening a copy never changes its digest.
+#[test]
+fn a_completion_only_projection_still_applies_the_floor() {
+    let dir = TempDir::new("projection");
+    let (src, dst) = (dir.file("src.sqlite"), dir.file("dst.sqlite"));
+    seeded_store(&src, 1);
+    seed_legacy_timestamps(&src);
+    copy_store(&src, &dst);
+    drop(ReadStore::open(Some(&dst)).unwrap());
+    let (ca, cb) = (
+        open_for_digest(&src).unwrap(),
+        open_for_digest(&dst).unwrap(),
+    );
+    let mut plan = DigestPlan::full(&schema_info(&ca).unwrap());
+    plan.tables.retain(|t, _| t == "user_tasks");
+    plan.tables.insert(
+        "user_tasks".to_string(),
+        ["key", "completion_date_ms"]
+            .iter()
+            .map(|c| c.to_string())
+            .collect(),
+    );
+    let (a, b) = (digest(&ca, &plan).unwrap(), digest(&cb, &plan).unwrap());
+    assert_eq!(a.compare(&b), HistoryComparison::FullMatch);
+}
+
+/// #4411 review: a creation stored as a `REAL` past `i64::MAX` with a wrapped
+/// completion is repaired in one pass, so a second open changes nothing and
+/// the unrepaired copy digests as the opened one.
+#[test]
+fn the_repair_is_a_fixed_point_after_one_open() {
+    let dir = TempDir::new("fixed-point");
+    let (src, dst) = (dir.file("src.sqlite"), dir.file("dst.sqlite"));
+    seeded_store(&src, 1);
+    exec(
+        &src,
+        "INSERT INTO user_tasks (key, instance_key, element_instance_key, element_id, \
+         state, created_at_ms, process_definition_id, process_definition_key, \
+         process_definition_version, completion_date_ms) VALUES \
+         (8, 10, 18, 'h', 1, 9223372036854775808.0, 'p', '1', 1, -1);",
+    );
+    copy_store(&src, &dst);
+    drop(ReadStore::open(Some(&dst)).unwrap());
+    let completion = |p: &Path| -> f64 {
+        Connection::open(p)
+            .unwrap()
+            .query_row(
+                "SELECT completion_date_ms FROM user_tasks WHERE key = 8",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    let once = completion(&dst);
+    drop(ReadStore::open(Some(&dst)).unwrap());
+    assert_eq!(
+        completion(&dst).to_bits(),
+        once.to_bits(),
+        "second open changed the row"
+    );
+    let (a, b) = digest_pair(&src, &dst);
+    assert_eq!(a.compare(&b), HistoryComparison::FullMatch);
+}

@@ -151,21 +151,33 @@ impl UngatedRepair {
     }
 
     /// SQL for the repaired value. NULL (an open task) stays NULL.
+    ///
+    /// The floor is applied to the *saturated* value, so the repair is a
+    /// fixed point after one pass: a saturated `i64::MAX` below a floor
+    /// stored as a larger `REAL` is lifted in the same pass, not the next
+    /// open (#4411 review).
+    ///
+    /// `has_column` must answer for the stored table, not a digest
+    /// projection: the floor applies whether or not it is hashed.
     pub(crate) fn repaired_sql(&self, has_column: impl Fn(&str) -> bool) -> String {
-        let c = self.column;
-        let lift = self
-            .floor_sql(has_column)
-            .map(|f| format!(" WHEN {c} < ({f}) THEN ({f})"))
-            .unwrap_or_default();
-        format!("CASE WHEN {c} < 0 THEN {}{lift} ELSE {c} END", i64::MAX)
+        let saturated = format!(
+            "CASE WHEN {c} < 0 THEN {m} ELSE {c} END",
+            c = self.column,
+            m = i64::MAX
+        );
+        match self.floor_sql(has_column) {
+            Some(f) => format!("CASE WHEN ({saturated}) < ({f}) THEN ({f}) ELSE ({saturated}) END"),
+            None => saturated,
+        }
     }
 
     /// SQL predicate selecting the rows whose value the repair changes.
     pub(crate) fn needs_repair_sql(&self, has_column: impl Fn(&str) -> bool) -> String {
         let c = self.column;
+        let saturated = format!("CASE WHEN {c} < 0 THEN {} ELSE {c} END", i64::MAX);
         let lift = self
             .floor_sql(has_column)
-            .map(|f| format!(" OR {c} < ({f})"))
+            .map(|f| format!(" OR ({saturated}) < ({f})"))
             .unwrap_or_default();
         format!("{c} < 0{lift}")
     }
@@ -489,13 +501,20 @@ fn digest_table(
     let mut count: u64 = 0;
     let mut sum: u128 = 0;
     for source in sources {
+        // The repair's floor is a column of the stored table, whether or
+        // not this plan hashes it.
+        let stored: BTreeSet<String> = {
+            let mut stmt = conn.prepare(&format!("PRAGMA table_info({})", quote(source)))?;
+            let names = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            names.collect::<rusqlite::Result<_>>()?
+        };
         let select = columns
             .iter()
             .map(|c| {
                 if as_text.contains(&(name.to_string(), c.clone())) {
                     format!("CAST({} AS TEXT)", quote(c))
                 } else if let Some(repair) = UngatedRepair::of(name, c) {
-                    repair.repaired_sql(|f| columns.contains(f))
+                    repair.repaired_sql(|f| stored.contains(f))
                 } else {
                     quote(c)
                 }
