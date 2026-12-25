@@ -7595,7 +7595,11 @@ fn overlay_lockfile(
             plan.conflicts.push(lock);
             return Ok(false);
         }
-        Ok(cur) if cur == new_bytes => return retire_shrinkwrap(),
+        // Lock already current: nothing to write unless a stale project
+        // shrinkwrap still shadows it. Then schedule the (idempotent) lock
+        // rewrite so the plan carries a writable change and Apply is enabled.
+        Ok(cur) if cur == new_bytes && !local_shrink.is_file() => return Ok(false),
+        Ok(cur) if cur == new_bytes => plan.overwrite.push(lock),
         Ok(_) => plan.overwrite.push(lock),
     }
     if apply {
@@ -18506,6 +18510,62 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
         .unwrap();
         assert!(plan.conflicts.contains(&"package-lock.json".to_string()));
         assert_eq!(read(&proj, "npm-shrinkwrap.json"), "user shrinkwrap\n");
+    }
+
+    /// #4427 review: manifest and lock already match the pack, but a stale
+    /// project shrinkwrap remains. The dry run must still carry a writable
+    /// change (else it reports zero changes and Apply is disabled), and apply
+    /// retires the shrinkwrap.
+    #[test]
+    fn overlay_plan_retires_shrinkwrap_when_lock_already_current() {
+        let _g = lock();
+        let base = tree(&[("package.json", PKG_NEW)]);
+        let proj = tree(&[
+            ("package.json", PKG_NEW),
+            ("package-lock.json", "pack lock\n"),
+            ("npm-shrinkwrap.json", "stale shrinkwrap\n"),
+        ]);
+        let new = tree(&[
+            ("package.json", PKG_NEW),
+            ("npm-shrinkwrap.json", "pack lock\n"),
+        ]);
+        for apply in [false, true] {
+            let plan = overlay_plan(
+                &proj,
+                &new,
+                Some(base.as_path()),
+                apply,
+                "p",
+                None,
+                None,
+                &ConflictResolution::default(),
+            )
+            .unwrap();
+            assert!(
+                plan.overwrite.contains(&"package-lock.json".to_string()),
+                "{plan:?}"
+            );
+            assert!(plan.orphans.is_empty(), "{plan:?}");
+        }
+        assert_eq!(read(&proj, "package-lock.json"), "pack lock\n");
+        assert!(!proj.join("npm-shrinkwrap.json").exists());
+
+        // Without a project shrinkwrap a current lock is no change at all.
+        let plan = overlay_plan(
+            &proj,
+            &new,
+            Some(base.as_path()),
+            false,
+            "p",
+            None,
+            None,
+            &ConflictResolution::default(),
+        )
+        .unwrap();
+        assert!(
+            !plan.overwrite.contains(&"package-lock.json".to_string()),
+            "{plan:?}"
+        );
     }
 
     /// Without a shrinkwrap, a changed `package.json` makes the old lock stale:
