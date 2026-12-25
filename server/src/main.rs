@@ -27,6 +27,7 @@ macro_rules! page_or_400 {
 
 mod archive_target;
 mod base_copy_trigger;
+mod standby;
 mod capability_latches;
 mod config_file;
 #[cfg(feature = "console")]
@@ -42633,6 +42634,11 @@ async fn main() {
     if let Some(code) = run_cluster_admin_cli(&cli_args).await {
         std::process::exit(code);
     }
+    // `standby attach` (#4330, ADR 0074): a client that pulls and recovers a
+    // source's base copy, not a server.
+    if let Some(code) = standby::run_cli(&cli_args).await {
+        std::process::exit(code);
+    }
     // Structured logging. Route through a non-blocking (lossy) writer so a burst
     // of log lines can never stall the emitting task on synchronous stdout/journald
     // I/O — critical on the Raft replication hot path, where openraft can emit
@@ -42713,6 +42719,23 @@ async fn main() {
     // Resolve where the journal (durable event log) and read-model database live.
     let (journal_path, db_path) = resolve_data_paths();
     base_copy_trigger::check_restored_copies(journal_path.as_deref(), db_path.as_deref());
+    // A standby source (#4330) opens the internal listener on a single node.
+    let standby_source = {
+        let partitions = partition_count_from_env();
+        let single_node = crate::cluster::Topology::try_from_env(partitions as u64)
+            .is_ok_and(|t| t.is_single_node());
+        let plan = falcon::internal_addr_from_env().and_then(|addr| {
+            standby::plan_source(single_node, addr, journal_path.as_deref())
+        });
+        match plan {
+            Ok(plan) => plan,
+            Err(e) => {
+                tracing::error!("{e}");
+                eprintln!("nanobpm: refusing to start: {e}");
+                std::process::exit(2);
+            }
+        }
+    };
 
     let server = match journal_path {
         Some(journal_path) => {
@@ -45198,6 +45221,71 @@ async fn main() {
                         .expect("internal cluster server error");
                 }),
             ));
+        }
+    }
+
+    // ADR 0074 (#4330): a single node that is a standby source serves the
+    // standby routes, and only them, on its internal listener. The routes
+    // refuse every request unless a cluster secret is configured and
+    // presented.
+    if let Some(plan) = standby_source {
+        let listener = match tokio::net::TcpListener::bind(plan.addr).await {
+            Ok(l) => l,
+            Err(e) => {
+                let e = format!(
+                    "cannot bind the standby source listener {} ({e})",
+                    plan.addr
+                );
+                tracing::error!("{e}");
+                eprintln!("nanobpm: refusing to start: {e}");
+                std::process::exit(2);
+            }
+        };
+        let bound = listener
+            .local_addr()
+            .map(|a| a.to_string())
+            .unwrap_or_else(|_| plan.addr.to_string());
+        println!("STANDBY_SOURCE_ADDR={bound}");
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        tracing::info!(
+            outbox = %plan.outbox.display(),
+            "standby source on the internal listener {bound}"
+        );
+        let rx = shutdown_rx.clone();
+        let router = standby::router();
+        match cluster_tls.clone() {
+            Some(tls) => {
+                #[allow(
+                    clippy::expect_used,
+                    reason = "startup-only: wrapping the freshly bound standby listener; failure is an unrecoverable boot error"
+                )]
+                let tls_listener = nano_server_net::cluster_tls::TlsListener::new(listener, tls)
+                    .expect("standby source TLS listener");
+                drain_tasks.push((
+                    "standby source listener",
+                    tokio::spawn(async move {
+                        if let Err(e) = axum::serve(tls_listener, router)
+                            .with_graceful_shutdown(shutdown_wait(rx))
+                            .await
+                        {
+                            tracing::error!("standby source listener: {e}");
+                        }
+                    }),
+                ));
+            }
+            None => {
+                drain_tasks.push((
+                    "standby source listener",
+                    tokio::spawn(async move {
+                        if let Err(e) = axum::serve(NoDelayListener(listener), router)
+                            .with_graceful_shutdown(shutdown_wait(rx))
+                            .await
+                        {
+                            tracing::error!("standby source listener: {e}");
+                        }
+                    }),
+                ));
+            }
         }
     }
 

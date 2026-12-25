@@ -65,7 +65,7 @@ pub(crate) fn enabled() -> bool {
 
 /// Registers the single-partition segmented journal the copy reads.
 pub(crate) fn register(shared: Arc<SegShared>, store: Arc<crate::ReadModel>) {
-    if enabled() {
+    if enabled() || crate::standby::source_enabled() {
         let _ = SOURCE.set(Source { shared, store });
     }
 }
@@ -143,47 +143,62 @@ fn stage(read_model: &Path, stage: CopyStage) {
 pub(crate) async fn route(
     axum::extract::Query(q): axum::extract::Query<Query>,
 ) -> axum::response::Response {
-    use axum::http::StatusCode;
     use axum::response::IntoResponse;
+    let started = Instant::now();
+    match take(PathBuf::from(q.dest)).await {
+        Ok(m) => {
+            let bytes: u64 = m.files.iter().map(|f| f.bytes).sum();
+            format!(
+                "base_position={} snapshot_covered={} files={} bytes={} elapsed_ms={}\n",
+                m.base_position,
+                m.snapshot_covered,
+                m.files.len(),
+                bytes,
+                started.elapsed().as_millis()
+            )
+            .into_response()
+        }
+        Err((status, msg)) => (status, msg).into_response(),
+    }
+}
+
+/// Writes a base copy of this node into `dest` (the debug route above, and
+/// the standby source's outbox, #4330).
+pub(crate) async fn take(
+    dest: PathBuf,
+) -> Result<basecopy::Manifest, (axum::http::StatusCode, String)> {
+    use axum::http::StatusCode;
     let Some(source) = SOURCE.get() else {
-        return (
+        return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             "base copy unavailable (needs the segmented single-partition journal and \
-             NANOBPMN_DEBUG_BASE_COPY=1)\n",
-        )
-            .into_response();
+             NANOBPMN_DEBUG_BASE_COPY=1 or NANOBPMN_STANDBY_SOURCE=1)\n"
+                .into(),
+        ));
     };
     let Some(shard) = source.store.shard_for_partition(0) else {
-        return (
+        return Err((
             StatusCode::SERVICE_UNAVAILABLE,
-            "base copy unavailable: no read-model shard for partition 0\n",
-        )
-            .into_response();
+            "base copy unavailable: no read-model shard for partition 0\n".into(),
+        ));
     };
-    let sources = match sources(&shard) {
-        Ok(sources) => sources,
-        Err(msg) => return (StatusCode::CONFLICT, msg).into_response(),
-    };
+    let sources = sources(&shard).map_err(|msg| (StatusCode::CONFLICT, msg))?;
     let started = Instant::now();
     // No checkpoint, seal or compaction while the copy pins the journal.
     let permit = source.shared.checkpoint_permit().await;
     // The copy's read model must cover the newest snapshot (R >= C).
-    let covered = match basecopy::latest_snapshot_covered(&source.shared.dir) {
-        Ok(c) => c,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}\n")).into_response(),
-    };
+    let covered = basecopy::latest_snapshot_covered(&source.shared.dir)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}\n")))?;
     while (shard.exported_position() as u64) < covered {
         if started.elapsed() > EXPORT_WAIT {
-            return (
+            return Err((
                 StatusCode::SERVICE_UNAVAILABLE,
-                "the read model has not projected the newest snapshot yet\n",
-            )
-                .into_response();
+                "the read model has not projected the newest snapshot yet\n".into(),
+            ));
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let shared = Arc::clone(&source.shared);
-    let dest = PathBuf::from(q.dest);
     let result = tokio::task::spawn_blocking(move || {
         let read_model = sources.read_model.clone();
         basecopy::create_base_copy(&shared, permit, &shard, &dest, &sources, &|s| {
@@ -202,22 +217,13 @@ pub(crate) async fn route(
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 "base copy written"
             );
-            format!(
-                "base_position={} snapshot_covered={} files={} bytes={} elapsed_ms={}\n",
-                m.base_position,
-                m.snapshot_covered,
-                m.files.len(),
-                bytes,
-                started.elapsed().as_millis()
-            )
-            .into_response()
+            Ok(m)
         }
-        Ok(Err(e)) => (StatusCode::CONFLICT, format!("{e}\n")).into_response(),
-        Err(e) => (
+        Ok(Err(e)) => Err((StatusCode::CONFLICT, format!("{e}\n"))),
+        Err(e) => Err((
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("base copy task failed: {e}\n"),
-        )
-            .into_response(),
+        )),
     }
 }
 

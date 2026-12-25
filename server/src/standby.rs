@@ -1,0 +1,571 @@
+//! Standby attach and base-copy streaming (ADR 0074 sections 1 and 3, issue
+//! #4330).
+//!
+//! **Source.** A single node started with `NANOBPMN_STANDBY_SOURCE=1` opens
+//! its internal cluster listener at `NANOBPMN_INTERNAL_ADDR` (a single node
+//! has none otherwise) and serves only the standby routes there. It needs no
+//! Raft. Every route is refused unless a cluster secret is configured, and
+//! unless the standby presents it:
+//!
+//! - `POST /standby/v1/attach`: the standby's [`AttachInfo`] in, the
+//!   source's out, after [`check_attach`] admits the pair (409 otherwise).
+//! - `POST /standby/v1/base-copy`: makes sure the outbox
+//!   (`NANOBPMN_STANDBY_OUTBOX`, outside the data directory) holds a
+//!   verified base copy, taking one if not, and returns its manifest. A
+//!   copy already in the outbox is reused, so a standby that resumes after
+//!   either side restarted pulls the same copy.
+//! - `GET /standby/v1/file?path=&offset=&len=`: up to `len` bytes (at most
+//!   [`CHUNK_MAX`]) of a listed file from `offset`.
+//!
+//! **Standby.** `nanobpm-gateway-rest-server standby attach --source <url>
+//! --data-dir <dir> [--rate-bytes-per-sec <n>]` is a process, not a server:
+//! it answers no client writes, ticks no timers and runs no connectors. It
+//! checks the handshake, pulls the base copy resumably
+//! ([`basecopy_transfer`]), then recovers it once with the normal recovery
+//! (snapshot format migration by replay included) and opens its read model
+//! (read-model migrations included), while the source keeps serving. Run
+//! again after an interruption, it resumes the pull.
+
+use std::io::{self, Read};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use nano_server_storage::basecopy::{self, Manifest};
+use nano_server_storage::basecopy_transfer::{
+    self, CopySource, DirSource, PullError, PullOptions,
+};
+use nano_server_storage::standby_attach::{
+    self, AttachInfo, PROTOCOL_VERSION, SECRET_REJECTED, SECRET_REQUIRED, check_attach,
+};
+
+pub(crate) const SOURCE_ENV: &str = "NANOBPMN_STANDBY_SOURCE";
+pub(crate) const OUTBOX_ENV: &str = "NANOBPMN_STANDBY_OUTBOX";
+/// Test hook: the release this source reports (honoured only with
+/// `NANOBPMN_DEBUG_BASE_COPY=1`), to exercise the release-window refusal.
+const DEBUG_RELEASE_ENV: &str = "NANOBPMN_DEBUG_STANDBY_RELEASE";
+
+/// The most bytes one file request returns.
+pub(crate) const CHUNK_MAX: u64 = 8 * 1024 * 1024;
+
+pub(crate) const ATTACH_PATH: &str = "/standby/v1/attach";
+pub(crate) const BASE_COPY_PATH: &str = "/standby/v1/base-copy";
+pub(crate) const FILE_PATH: &str = "/standby/v1/file";
+
+pub(crate) fn source_enabled() -> bool {
+    matches!(
+        std::env::var(SOURCE_ENV).ok().as_deref().map(str::trim),
+        Some("1") | Some("true")
+    )
+}
+
+/// This build and configuration, as exchanged at attach.
+pub(crate) fn local_info() -> AttachInfo {
+    let mut release = env!("CARGO_PKG_VERSION").to_string();
+    if crate::base_copy_trigger::enabled()
+        && let Ok(r) = std::env::var(DEBUG_RELEASE_ENV)
+        && !r.trim().is_empty()
+    {
+        release = r.trim().to_string();
+    }
+    AttachInfo {
+        protocol: PROTOCOL_VERSION,
+        release,
+        snapshot_format: nanobpmn_engine_core::SNAPSHOT_FORMAT_VERSION,
+        model_capabilities: nanobpmn_engine_core::model_capability::MODEL_CAPABILITIES
+            .iter()
+            .map(|c| c.to_string())
+            .collect(),
+        partitions: u32::try_from(crate::partition_count_from_env()).unwrap_or(u32::MAX),
+        durability: nano_server_storage::journal::durability_label_from_env().to_string(),
+        lean_snapshots: nano_server_storage::varstore::lean_snapshot_enabled(),
+        journal_compression: nano_server_storage::seglog::journal_compress_from_env(),
+        segmented: crate::seglog::segmented_enabled(),
+        secret_resolution: crate::secrets::resolution_enabled(
+            std::env::var(crate::secrets::SECRET_RESOLUTION_ENABLED_ENV)
+                .ok()
+                .as_deref(),
+        ),
+    }
+}
+
+/// Where the source listens and keeps its outbox.
+pub(crate) struct SourcePlan {
+    pub(crate) addr: SocketAddr,
+    pub(crate) outbox: PathBuf,
+}
+
+static OUTBOX: OnceLock<PathBuf> = OnceLock::new();
+
+/// Checks the source configuration at boot: `None` when this node is not a
+/// standby source, an error (the boot refuses) when it is misconfigured.
+pub(crate) fn plan_source(
+    single_node: bool,
+    internal_addr: Option<SocketAddr>,
+    journal: Option<&Path>,
+) -> Result<Option<SourcePlan>, String> {
+    if !source_enabled() {
+        return Ok(None);
+    }
+    if !single_node {
+        return Err(format!(
+            "{SOURCE_ENV}=1 is for a single node; a cluster member is not a standby source"
+        ));
+    }
+    let Some(addr) = internal_addr else {
+        return Err(format!(
+            "{SOURCE_ENV}=1 needs NANOBPMN_INTERNAL_ADDR: the standby attaches on the internal \
+             cluster listener, never on the public port"
+        ));
+    };
+    let outbox = std::env::var_os(OUTBOX_ENV)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            format!("{SOURCE_ENV}=1 needs {OUTBOX_ENV}, a directory outside the data directory")
+        })?;
+    if let Some(journal) = journal {
+        let data = basecopy::parent_dir(journal);
+        let data = data.canonicalize().unwrap_or_else(|_| data.to_path_buf());
+        let out = outbox.canonicalize().unwrap_or_else(|_| outbox.clone());
+        if out.starts_with(&data) {
+            return Err(format!(
+                "{OUTBOX_ENV}={} is inside the data directory {}",
+                outbox.display(),
+                data.display()
+            ));
+        }
+    }
+    let _ = OUTBOX.set(outbox.clone());
+    Ok(Some(SourcePlan { addr, outbox }))
+}
+
+/// The standby routes, each behind [`secret_gate`].
+pub(crate) fn router() -> axum::Router {
+    axum::Router::new()
+        .route(ATTACH_PATH, axum::routing::post(attach))
+        .route(BASE_COPY_PATH, axum::routing::post(base_copy))
+        .route(FILE_PATH, axum::routing::get(file))
+}
+
+/// Refuses unless a cluster secret is configured and presented.
+fn secret_gate(headers: &HeaderMap) -> Result<(), Response> {
+    let Some(secrets) = nano_falcon_protocol::cluster_secrets() else {
+        return Err((StatusCode::FORBIDDEN, format!("{SECRET_REQUIRED}\n")).into_response());
+    };
+    let presented = headers
+        .get(nano_server_net::secret::CLUSTER_SECRET_HEADER)
+        .map(|v| v.as_bytes())
+        .unwrap_or_default();
+    if presented.is_empty() || !secrets.accept(presented) {
+        return Err((StatusCode::UNAUTHORIZED, format!("{SECRET_REJECTED}\n")).into_response());
+    }
+    Ok(())
+}
+
+async fn attach(headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    if let Err(r) = secret_gate(&headers) {
+        return r;
+    }
+    let standby: AttachInfo = match serde_json::from_slice(&body) {
+        Ok(i) => i,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("standby attach: unreadable handshake: {e}\n"),
+            )
+                .into_response();
+        }
+    };
+    let source = local_info();
+    if let Err(refusal) = check_attach(&source, &standby) {
+        tracing::warn!("{refusal}");
+        return (StatusCode::CONFLICT, format!("{refusal}\n")).into_response();
+    }
+    tracing::info!(
+        standby_release = %standby.release,
+        "standby attached"
+    );
+    axum::Json(source).into_response()
+}
+
+/// The verified manifest of the outbox copy, once per process.
+static VERIFIED: tokio::sync::Mutex<Option<Manifest>> = tokio::sync::Mutex::const_new(None);
+
+async fn base_copy(headers: HeaderMap) -> Response {
+    if let Err(r) = secret_gate(&headers) {
+        return r;
+    }
+    match outbox_manifest().await {
+        Ok(m) => axum::Json(m).into_response(),
+        Err((status, msg)) => (status, msg).into_response(),
+    }
+}
+
+async fn outbox_manifest() -> Result<Manifest, (StatusCode, String)> {
+    let Some(outbox) = OUTBOX.get().cloned() else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "this node is not a standby source\n".into(),
+        ));
+    };
+    let mut verified = VERIFIED.lock().await;
+    if let Some(m) = verified.as_ref() {
+        return Ok(m.clone());
+    }
+    let dir = outbox.clone();
+    let existing = tokio::task::spawn_blocking(move || {
+        if dir.join(basecopy::MANIFEST_NAME).exists() {
+            basecopy::verify_base_copy(&dir).ok()
+        } else {
+            None
+        }
+    })
+    .await
+    .ok()
+    .flatten();
+    let manifest = match existing {
+        Some(m) => m,
+        None => {
+            // A cut-off or stale outbox copy: take a new one.
+            if outbox.exists()
+                && let Err(e) = std::fs::remove_dir_all(&outbox)
+            {
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("cannot clear {}: {e}\n", outbox.display()),
+                ));
+            }
+            crate::base_copy_trigger::take(outbox).await?
+        }
+    };
+    *verified = Some(manifest.clone());
+    Ok(manifest)
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct FileQuery {
+    path: String,
+    #[serde(default)]
+    offset: u64,
+    #[serde(default)]
+    len: Option<u64>,
+}
+
+async fn file(headers: HeaderMap, axum::extract::Query(q): axum::extract::Query<FileQuery>) -> Response {
+    if let Err(r) = secret_gate(&headers) {
+        return r;
+    }
+    let (Some(outbox), Some(manifest)) = (OUTBOX.get().cloned(), VERIFIED.lock().await.clone())
+    else {
+        return (
+            StatusCode::CONFLICT,
+            format!("no base copy is offered yet: POST {BASE_COPY_PATH} first\n"),
+        )
+            .into_response();
+    };
+    let want = q.len.unwrap_or(CHUNK_MAX).min(CHUNK_MAX);
+    let read = tokio::task::spawn_blocking(move || -> io::Result<Vec<u8>> {
+        let (f, left) = DirSource::new(outbox).open(&manifest, &q.path, q.offset)?;
+        let mut buf = Vec::new();
+        f.take(left.min(want)).read_to_end(&mut buf)?;
+        Ok(buf)
+    })
+    .await;
+    match read {
+        Ok(Ok(bytes)) => bytes.into_response(),
+        Ok(Err(e)) if e.kind() == io::ErrorKind::NotFound => {
+            (StatusCode::NOT_FOUND, format!("{e}\n")).into_response()
+        }
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, format!("{e}\n")).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}\n")).into_response(),
+    }
+}
+
+// ---------------------------------------------------------------- standby
+
+const USAGE: &str = "usage: standby attach --source <source internal listener URL> \
+--data-dir <empty directory> [--rate-bytes-per-sec <n>]\n\n\
+Attaches this release as a standby of a running single node started with \
+NANOBPMN_STANDBY_SOURCE=1 (ADR 0074), pulls its base copy into <data-dir> and recovers it, \
+while the source keeps serving. Run it again after an interruption to resume the pull. \
+Needs the source's NANOBPMN_CLUSTER_SECRET and the same replication settings \
+(NANOBPMN_PARTITIONS, NANOBPMN_DURABILITY, NANOBPMN_LEAN_SNAPSHOT, NANOBPMN_JOURNAL_COMPRESS).";
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct AttachArgs {
+    pub(crate) source: String,
+    pub(crate) data_dir: PathBuf,
+    pub(crate) rate_bytes_per_sec: u64,
+}
+
+/// Parses `standby attach …`: `Ok(None)` for another command.
+pub(crate) fn parse_args(args: &[String]) -> Result<Option<AttachArgs>, String> {
+    if args.first().map(String::as_str) != Some("standby") {
+        return Ok(None);
+    }
+    if args.get(1).map(String::as_str) != Some("attach") {
+        return Err(USAGE.into());
+    }
+    let (mut source, mut data_dir, mut rate) = (None, None, 0);
+    let mut rest = args[2..].iter();
+    while let Some(a) = rest.next() {
+        match (a.as_str(), rest.next()) {
+            ("--source", Some(v)) => source = Some(v.trim_end_matches('/').to_string()),
+            ("--data-dir", Some(v)) => data_dir = Some(PathBuf::from(v)),
+            ("--rate-bytes-per-sec", Some(v)) => {
+                rate = v
+                    .parse()
+                    .map_err(|_| format!("error: --rate-bytes-per-sec {v:?}\n\n{USAGE}"))?;
+            }
+            _ => return Err(USAGE.into()),
+        }
+    }
+    match (source, data_dir) {
+        (Some(source), Some(data_dir)) => Ok(Some(AttachArgs {
+            source,
+            data_dir,
+            rate_bytes_per_sec: rate,
+        })),
+        _ => Err(USAGE.into()),
+    }
+}
+
+/// Runs `standby attach`, returning the exit code, or `None` for another
+/// command (the server starts).
+pub(crate) async fn run_cli(args: &[String]) -> Option<i32> {
+    let parsed = match parse_args(args) {
+        Ok(None) => return None,
+        Ok(Some(a)) => a,
+        Err(usage) => {
+            eprintln!("{usage}");
+            return Some(2);
+        }
+    };
+    match attach_and_pull(parsed).await {
+        Ok(b) => {
+            println!("STANDBY_BASE_POSITION={b}");
+            Some(0)
+        }
+        Err(e) => {
+            eprintln!("nanobpm: {e}");
+            Some(1)
+        }
+    }
+}
+
+struct Remote {
+    client: reqwest::Client,
+    base: String,
+    secret: Option<String>,
+}
+
+impl Remote {
+    fn new(base: String) -> Result<Self, String> {
+        let mut builder = reqwest::Client::builder();
+        let mut base = base;
+        let tls = nano_server_net::cluster_tls::ClusterTls::effective();
+        if let Some(cfg) = tls.client_config().map_err(|e| e.to_string())? {
+            builder = builder.use_preconfigured_tls((*cfg).clone());
+            if let Some(up) = nano_server_net::cluster_tls::upgrade_plaintext_url(&base) {
+                base = up;
+            }
+        }
+        Ok(Self {
+            client: builder.build().map_err(|e| e.to_string())?,
+            base,
+            secret: nano_falcon_protocol::cluster_secret_from_env(),
+        })
+    }
+
+    fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+        let mut req = self.client.request(method, format!("{}{path}", self.base));
+        if let Some(s) = &self.secret {
+            req = req.header(nano_server_net::secret::CLUSTER_SECRET_HEADER, s);
+        }
+        req
+    }
+
+    async fn send(&self, req: reqwest::RequestBuilder) -> io::Result<bytes::Bytes> {
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, e.to_string()))?;
+        let status = resp.status();
+        let body = resp
+            .bytes()
+            .await
+            .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, e.to_string()))?;
+        if !status.is_success() {
+            return Err(io::Error::other(format!(
+                "the source answered {status}: {}",
+                String::from_utf8_lossy(&body).trim()
+            )));
+        }
+        Ok(body)
+    }
+}
+
+async fn attach_and_pull(args: AttachArgs) -> Result<u64, String> {
+    let remote = std::sync::Arc::new(Remote::new(args.source.clone())?);
+    let local = local_info();
+    let body = serde_json::to_vec(&local).map_err(|e| e.to_string())?;
+    let raw = remote
+        .send(
+            remote
+                .request(reqwest::Method::POST, ATTACH_PATH)
+                .header("content-type", "application/json")
+                .body(body),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    let source: AttachInfo = serde_json::from_slice(&raw)
+        .map_err(|e| format!("standby attach: unreadable source handshake: {e}"))?;
+    // The source checked too; check here as well, with this build's rules.
+    check_attach(&source, &local).map_err(|e| e.to_string())?;
+    eprintln!(
+        "nanobpm: attached to source release {} (snapshot format {})",
+        source.release, source.snapshot_format
+    );
+    let manifest_raw = remote
+        .send(remote.request(reqwest::Method::POST, BASE_COPY_PATH))
+        .await
+        .map_err(|e| e.to_string())?;
+    let _: Manifest = serde_json::from_slice(&manifest_raw)
+        .map_err(|e| format!("unreadable base-copy manifest: {e}"))?;
+    let handle = tokio::runtime::Handle::current();
+    let dest = args.data_dir.clone();
+    let rate = args.rate_bytes_per_sec;
+    let pulled = tokio::task::spawn_blocking(move || {
+        let mut source = HttpSource { remote, handle };
+        let report = basecopy_transfer::pull_base_copy(
+            &mut source,
+            &dest,
+            &PullOptions {
+                rate_bytes_per_sec: rate,
+            },
+        )?;
+        eprintln!(
+            "nanobpm: base copy at B={} pulled ({} bytes this run, {} files resumed)",
+            report.manifest.base_position, report.transferred, report.resumed_files
+        );
+        // Recover once (format migration included) and open the read model
+        // (read-model migrations included), while the source keeps serving.
+        let archive =
+            crate::base_copy_trigger::archive_binding(crate::archive_target_from_env().as_ref());
+        let (_engine, recovery, manifest) = basecopy::recover_base_copy(&dest, archive.as_ref())
+            .map_err(|e| PullError::Io(io::Error::other(format!("recovering the copy: {e}"))))?;
+        nanobpmn_read_model::ReadStore::open(Some(&dest.join("read-model.sqlite"))).map_err(
+            |e| PullError::Io(io::Error::other(format!("opening the copied read model: {e}"))),
+        )?;
+        Ok::<u64, PullError>(recovery.total_events.min(manifest.base_position))
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    pulled.map_err(|e| e.to_string())
+}
+
+/// The source's outbox over HTTP, fetched in [`CHUNK_MAX`] ranges.
+struct HttpSource {
+    remote: std::sync::Arc<Remote>,
+    handle: tokio::runtime::Handle,
+}
+
+impl HttpSource {
+    fn chunk(&self, path: &str, offset: u64) -> io::Result<bytes::Bytes> {
+        let req = self
+            .remote
+            .request(reqwest::Method::GET, FILE_PATH)
+            .query(&[("path", path)])
+            .query(&[("offset", offset), ("len", CHUNK_MAX)]);
+        self.handle.block_on(self.remote.send(req))
+    }
+}
+
+impl CopySource for HttpSource {
+    fn manifest(&mut self) -> io::Result<Manifest> {
+        let raw = self.handle.block_on(
+            self.remote
+                .send(self.remote.request(reqwest::Method::POST, BASE_COPY_PATH)),
+        )?;
+        serde_json::from_slice(&raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+
+    fn read_from(&mut self, path: &str, offset: u64) -> io::Result<Box<dyn Read + Send>> {
+        Ok(Box::new(ChunkReader {
+            source: HttpSource {
+                remote: std::sync::Arc::clone(&self.remote),
+                handle: self.handle.clone(),
+            },
+            path: path.to_string(),
+            offset,
+            buf: bytes::Bytes::new(),
+            done: false,
+        }))
+    }
+}
+
+struct ChunkReader {
+    source: HttpSource,
+    path: String,
+    offset: u64,
+    buf: bytes::Bytes,
+    done: bool,
+}
+
+impl Read for ChunkReader {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.buf.is_empty() && !self.done {
+            self.buf = self.source.chunk(&self.path, self.offset)?;
+            if self.buf.is_empty() {
+                self.done = true;
+            }
+            self.offset += self.buf.len() as u64;
+        }
+        let n = out.len().min(self.buf.len());
+        out[..n].copy_from_slice(&self.buf[..n]);
+        self.buf = self.buf.slice(n..);
+        Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(s: &str) -> Vec<String> {
+        s.split_whitespace().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn parses_the_attach_command() {
+        assert_eq!(parse_args(&args("serve")), Ok(None));
+        assert_eq!(
+            parse_args(&args(
+                "standby attach --source http://example.com:9/ --data-dir /d --rate-bytes-per-sec 5"
+            )),
+            Ok(Some(AttachArgs {
+                source: "http://example.com:9".into(),
+                data_dir: "/d".into(),
+                rate_bytes_per_sec: 5,
+            }))
+        );
+        for bad in [
+            "standby",
+            "standby attach --source x",
+            "standby attach --data-dir d",
+            "standby attach --source x --data-dir d --rate-bytes-per-sec fast",
+            "standby promote",
+        ] {
+            assert!(parse_args(&args(bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn this_build_attaches_to_itself() {
+        let me = local_info();
+        assert_eq!(standby_attach::check_attach(&me, &me), Ok(()));
+    }
+}
