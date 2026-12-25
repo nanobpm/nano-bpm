@@ -3820,3 +3820,132 @@ async fn a_committed_promotion_keeps_a_newer_adoption_pin() {
     assert_eq!(node.receiver_adopted_for(p), None, "superseded pin cleared");
     shutdown_cluster(&nodes, handles).await;
 }
+
+/// Every process instance this node's local read model holds, read through
+/// the public REST search handler.
+async fn searched_instance_keys(node: &ServerImpl) -> Vec<String> {
+    use apis::process_instance::SearchProcessInstancesResponse as Resp;
+    let body = Some(models::ProcessInstanceSearchQuery {
+        page: None,
+        sort: None,
+        filter: None,
+    });
+    let Resp::Status200_TheProcessInstanceSearchResult(result) = node
+        .search_process_instances_impl(&body)
+        .await
+        .expect("search returns")
+    else {
+        panic!("expected a 200 search result");
+    };
+    result
+        .items
+        .into_iter()
+        .map(|i| i.process_instance_key.0)
+        .collect()
+}
+
+/// Polls the REST search on `node` until it lists `want` instances.
+async fn await_searched_instances(node: &ServerImpl, want: usize) -> Vec<String> {
+    let mut keys = Vec::new();
+    for _ in 0..500 {
+        keys = searched_instance_keys(node).await;
+        if keys.len() >= want {
+            return keys;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("the promoted observer projects {want} instances, got {keys:?}");
+}
+
+/// #3732 / ADR 0072: after a manual promotion the observer projects every
+/// partition it leads. The instances it recovered and the ones created on
+/// the promoted lineage are listed by the public REST search and returned
+/// by the by-key REST read, which is served locally instead of being
+/// forwarded to the lost static owners. Red before the fix: the observer
+/// held no shard, so the search was empty and by-key reads routed to a dead
+/// voter.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn promoted_observer_projects_and_serves_reads_of_every_partition() {
+    let nodes = start_observer_cluster().await;
+    let observer = &nodes[OBSERVER as usize];
+    assert!(
+        eventually(|| (0..3).all(|p| leader_view(&nodes[0], p).is_some())).await,
+        "every partition elects a leader"
+    );
+    deploy_obs(&nodes[leader_view(&nodes[0], 0).expect("p0 leader") as usize]).await;
+    for p in 0..3u64 {
+        let leader = &nodes[leader_view(&nodes[0], p).expect("leader") as usize];
+        assert!(
+            await_observer_learner(leader, p).await,
+            "the observer is a learner of p{p}"
+        );
+        let part = leader.raft_registry().get(p).expect("leader hosts p");
+        create_obs_instance(&part, p).await;
+        let idx = part.raft.metrics().borrow().last_log_index;
+        observer
+            .raft_registry()
+            .get(p)
+            .expect("observer hosts p")
+            .raft
+            .wait(Some(std::time::Duration::from_secs(30)))
+            .applied_index_at_least(idx, "the observer applies the leader's log")
+            .await
+            .unwrap_or_else(|e| panic!("observer p{p} up to {idx:?}: {e}"));
+    }
+    assert!(
+        searched_instance_keys(observer).await.is_empty(),
+        "an unpromoted observer projects nothing"
+    );
+
+    // Lose every voter, then promote the observer.
+    for i in 0..3u32 {
+        observer.peers.fail_node(i).await;
+        nodes[i as usize].peers.fail_node(OBSERVER).await;
+        for p in 0..3u64 {
+            if let Some(part) = nodes[i as usize].raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+    let report = observer
+        .promote_observer(1)
+        .await
+        .expect("promotion allowed once every voter is lost");
+    assert!(report.iter().all(|r| r.promoted), "{report:?}");
+
+    // The recovered instances are projected (backfilled from engine state).
+    let recovered = await_searched_instances(observer, 3).await;
+    assert_eq!(recovered.len(), 3, "{recovered:?}");
+    for p in 0..3u64 {
+        assert!(observer.projects_promoted_partition(p), "p{p} is projected");
+        assert!(observer.store.owns_partition(p), "p{p} has a local shard");
+    }
+
+    // New writes on the promoted lineage are projected too.
+    for _ in 0..3 {
+        observer
+            .create_via_raft(Some("obs".into()), None, std::collections::BTreeMap::new())
+            .await
+            .expect("a create is served by the promoted observer");
+    }
+    let all = await_searched_instances(observer, 6).await;
+    assert_eq!(all.len(), 6, "{all:?}");
+
+    // Every by-key read is served from the local projection.
+    use apis::process_instance::GetProcessInstanceResponse as Get;
+    for key in &all {
+        let k: u64 = key.parse().expect("numeric key");
+        assert_eq!(observer.read_route(k), None, "{key} is read locally");
+        let got = observer
+            .get_process_instance_impl(&models::GetProcessInstancePathParams {
+                process_instance_key: key.clone(),
+            })
+            .await
+            .expect("get returns");
+        assert!(
+            matches!(got, Get::Status200_TheProcessInstanceIsSuccessfullyReturned(ref r)
+                if &r.process_instance_key.0 == key),
+            "{key}: {got:?}"
+        );
+    }
+}
