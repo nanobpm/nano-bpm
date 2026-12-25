@@ -3344,14 +3344,14 @@ fn deletion_tombstones(conn: &Connection) -> rusqlite::Result<Vec<i64>> {
 /// Idempotent and runs on every open, so an already-current database that a
 /// legacy build wrote is healed too.
 fn normalize_legacy_created_timestamps(conn: &Connection) -> rusqlite::Result<()> {
-    for table in ["incidents", "user_tasks"] {
+    // The retained completion instant of a terminal user task wrapped the
+    // same way (it is bounded below by creation), so it is listed too; NULL
+    // (an open task) is never `< 0` and stays NULL.
+    for (table, col) in crate::digest::UNGATED_REPAIRS {
         if !table_exists(conn, table)? {
             continue;
         }
-        // The retained completion instant of a terminal user task wrapped
-        // the same way (it is bounded below by creation), so repair it too;
-        // NULL (an open task) is never `< 0` and stays NULL.
-        for col in ["created_at_ms", "completion_date_ms"] {
+        {
             let has_col = conn
                 .query_row(
                     &format!("SELECT 1 FROM pragma_table_info('{table}') WHERE name = '{col}'"),
