@@ -164,8 +164,10 @@ async fn variable_search_latency() {
             tokio::spawn(async move {
                 while !stop.load(Ordering::SeqCst) {
                     runs.fetch_add(1, Ordering::SeqCst);
-                    let _ = search(&server, &value).await;
+                    // A failed value search invalidates the "under load" figure.
+                    search(&server, &value).await?;
                 }
+                Ok::<(), String>(())
             }),
         ));
     }
@@ -182,6 +184,8 @@ async fn variable_search_latency() {
     );
     stop.store(true, Ordering::SeqCst);
     for (_, h) in loads {
-        h.await.expect("load task");
+        h.await
+            .expect("load task")
+            .unwrap_or_else(|e| panic!("background value search failed: {e}"));
     }
 }
