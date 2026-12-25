@@ -2322,7 +2322,7 @@ pub enum ClientFrame {
     /// the partitions' CURRENT lineages, as that observer knows them, so a
     /// lineage only the peer has adopted (an earlier promoted observer) still
     /// gates the promotion. Answered by a `CommandResult`: 200 with
-    /// `{"incumbents": [node, ...]}`. Any other answer, or none from a peer
+    /// `{"incumbents": [node, ...], "reservationAware": true}`. Any other answer, or none from a peer
     /// that answers the handshake, leaves the discovery inconclusive and the
     /// promotion refuses (fail closed).
     #[serde(rename_all = "camelCase")]

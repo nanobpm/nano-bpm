@@ -113,7 +113,13 @@ impl ServerImpl {
             || self.promotion_reserved(),
             || self.current_lineage_incumbents(num_partitions),
         );
-        (200, serde_json::json!({ "incumbents": incumbents }))
+        (
+            200,
+            serde_json::json!({
+                "incumbents": incumbents,
+                RESERVATION_AWARE_FIELD: true,
+            }),
+        )
     }
 
     /// One peer observer's reported current-lineage incumbents, or `None`
@@ -124,12 +130,48 @@ impl ServerImpl {
         if res.status != 200 {
             return None;
         }
-        let list = res.body?.get("incumbents")?.as_array()?.clone();
-        let mut out = Vec::with_capacity(list.len());
-        for v in list {
-            out.push(u32::try_from(v.as_u64()?).ok()?);
-        }
-        Some(out)
+        parse_incumbents_report(&res.body?)
+    }
+}
+
+/// The report field that marks a reservation-aware observer (#4447). An
+/// older observer in a mixed-version cluster answers without it: it never
+/// reports its own in-flight promotion, so its list cannot be trusted.
+pub(crate) const RESERVATION_AWARE_FIELD: &str = "reservationAware";
+
+/// Parses a peer's discovery report, or `None` (the peer did not report,
+/// which refuses the promotion) when it is malformed or comes from an
+/// observer that does not report promotion reservations.
+pub(crate) fn parse_incumbents_report(body: &serde_json::Value) -> Option<Vec<u32>> {
+    if body.get(RESERVATION_AWARE_FIELD)?.as_bool() != Some(true) {
+        return None;
+    }
+    let list = body.get("incumbents")?.as_array()?;
+    let mut out = Vec::with_capacity(list.len());
+    for v in list {
+        out.push(u32::try_from(v.as_u64()?).ok()?);
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod report_parse_tests {
+    use super::{RESERVATION_AWARE_FIELD, parse_incumbents_report};
+
+    /// #4447: a pre-reservation observer (mixed-version rolling upgrade)
+    /// answers 200 with a list but no marker; it must count as not reporting.
+    #[test]
+    fn a_report_without_reservation_support_is_not_trusted() {
+        let old = serde_json::json!({ "incumbents": [] });
+        assert_eq!(parse_incumbents_report(&old), None);
+        let off = serde_json::json!({ "incumbents": [], RESERVATION_AWARE_FIELD: false });
+        assert_eq!(parse_incumbents_report(&off), None);
+    }
+
+    #[test]
+    fn a_reservation_aware_report_is_parsed() {
+        let new = serde_json::json!({ "incumbents": [1, 2], RESERVATION_AWARE_FIELD: true });
+        assert_eq!(parse_incumbents_report(&new), Some(vec![1, 2]));
     }
 }
 

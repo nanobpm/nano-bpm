@@ -4404,3 +4404,31 @@ async fn an_observer_mid_promotion_reports_itself_to_a_peer() {
         }
     }
 }
+
+/// #4447: the race made deterministic. Both observers have reserved (as
+/// `promote_observer` does first) and BOTH run discovery before either
+/// installs an epoch: each must still see the other as a witness. With the
+/// reservation report removed both lists are empty and this turns red.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reserved_observers_discover_each_other_before_either_promotes() {
+    let nodes = start_cluster_with_observers(&[3, 4]).await;
+    assert!(
+        eventually(|| (0..3).all(|p| leader_view(&nodes[0], p).is_some())).await,
+        "every partition elects a leader"
+    );
+    let (a, b) = (&nodes[3], &nodes[4]);
+    let _ra = a.reserve_promotion();
+    let _rb = b.reserve_promotion();
+    let (ta, tb) = (a.engine.topology().clone(), b.engine.topology().clone());
+    let (va, vb) = tokio::join!(a.promotion_voters(&ta), b.promotion_voters(&tb));
+    let (va, vb) = (va.expect("A discovers"), vb.expect("B discovers"));
+    assert!(va.contains(&4), "A must consult the reserving B: {va:?}");
+    assert!(vb.contains(&3), "B must consult the reserving A: {vb:?}");
+    for node in &nodes {
+        for p in 0..3u64 {
+            if let Some(part) = node.raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+}
