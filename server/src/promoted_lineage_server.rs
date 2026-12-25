@@ -8,8 +8,8 @@ use std::sync::Arc;
 use crate::deepthi::DeepthiHandle;
 use crate::{
     CompletedObserverPromotion, ObserverPromotion, ObserverPromotionError, ServerImpl,
-    adopted_lineage, promoted_lineage, promotion_formed_epoch_marker, raft_log_dir_for,
-    refuse_to_start, restart_safe_formed_epoch,
+    StagedObserverLineages, adopted_lineage, promoted_lineage, promotion_formed_epoch_marker,
+    raft_log_dir_for, refuse_to_start, restart_safe_formed_epoch,
 };
 
 impl ServerImpl {
@@ -183,28 +183,104 @@ impl ServerImpl {
         }
     }
 
-    /// Makes every promoted lineage durable before it accepts a write (#3703):
-    /// each baseline is snapshotted into its durable log directory, then the
-    /// marker commits the promotion. On a failure every partition is rolled back,
+    /// Publishes a staged observer promotion, all or nothing (#3703, #3772):
+    /// snapshots every baseline into its durable log directory, then, with the
+    /// rebuild lock of EVERY partition held, revalidates each staged member,
+    /// commits the marker, projects the partitions, unstages them and releases
+    /// their proposals. An announcement moves a partition's
+    /// register and replaces its member only under that lock, and a staged
+    /// partition declines hand-offs, so nothing can supersede a partition
+    /// between its check and the publication. On a failure only the
+    /// partitions still holding this promotion's reservation are rolled back,
     /// so the node stays an observer.
-    pub(crate) async fn persist_promoted_lineage(
+    pub(crate) async fn publish_promoted_lineage(
         &self,
         root: Option<&Path>,
         (me, generation, n): (u64, u64, u64),
         promoted_parts: &[(u64, u64, Arc<crate::raft::RaftPartition>)],
         epochs: &[u64],
         reserved: &[(u64, u64, (u64, u64))],
+        staged: StagedObserverLineages,
     ) -> Result<(), ObserverPromotionError> {
-        let Some(root) = root else {
-            return Ok(());
-        };
         let mut failed = None;
-        for (p, _, part) in promoted_parts {
-            if !self.ensure_promotion_seed_snapshot(part, *p).await {
-                failed = Some(*p);
-                break;
+        // Before the locks: a snapshot may take seconds, and the validation
+        // below covers whatever happened meanwhile.
+        if root.is_some() {
+            for (p, _, part) in promoted_parts {
+                if !self.ensure_promotion_seed_snapshot(part, *p).await {
+                    failed = Some(*p);
+                    break;
+                }
             }
         }
+        let locks = self.lock_partition_rebuilds(n).await;
+        let failed = failed
+            .or_else(|| {
+                promoted_parts
+                    .iter()
+                    .find(|(p, epoch, part)| !self.staged_member_intact(*p, *epoch, part))
+                    .map(|(p, _, _)| *p)
+            })
+            .or_else(|| {
+                let committed = root.is_none_or(|root| {
+                    self.commit_promotion_marker(root, (me, generation), promoted_parts)
+                });
+                (!committed).then(|| n.saturating_sub(1))
+            });
+        if let Some(p) = failed {
+            tracing::error!(
+                "observer promotion: partition {p} was superseded, terminated or could not \
+                 persist its promoted lineage before publication; rolling back every partition \
+                 this promotion still reserves (#3703, #3772)"
+            );
+            let rolled_back = self
+                .roll_back_observer_promotion_locked(&locks, epochs, reserved, root)
+                .await;
+            return Err(ObserverPromotionError::Failed {
+                partition: p,
+                rolled_back,
+            });
+        }
+        // #4280 review: the marker committed; only now retire the adoptions.
+        self.retire_superseded_adoption_record();
+        for &(p, epoch, _) in promoted_parts {
+            self.clear_superseded_adoption_pin(p, epoch);
+        }
+        // #3732: project every promoted partition locally before it accepts
+        // a write, so recovered and new instances are readable here.
+        let promoted: Vec<u64> = promoted_parts.iter().map(|(p, _, _)| *p).collect();
+        self.project_promoted_partitions(&promoted).await;
+        for (_, _, part) in promoted_parts {
+            part.release_proposals();
+        }
+        drop(staged);
+        drop(locks);
+        Ok(())
+    }
+
+    /// Whether the member this promotion staged for `p` may be published
+    /// (#3772): the reservation at `epoch` still stands, and `part` is still
+    /// the installed member and still running. Called with `p`'s rebuild lock
+    /// held, so the answer stays true until the lock is released.
+    fn staged_member_intact(
+        &self,
+        p: u64,
+        epoch: u64,
+        part: &Arc<crate::raft::RaftPartition>,
+    ) -> bool {
+        self.holds_recovery_reservation(p, epoch)
+            && self.raft.get(p).is_some_and(|cur| Arc::ptr_eq(&cur, part))
+            && !part.is_shutdown()
+    }
+
+    /// Commits the promotion marker of `promoted_parts` under `root` (#3703).
+    /// `false` when nothing may be published.
+    fn commit_promotion_marker(
+        &self,
+        root: &Path,
+        (me, generation): (u64, u64),
+        promoted_parts: &[(u64, u64, Arc<crate::raft::RaftPartition>)],
+    ) -> bool {
         let marker = promoted_lineage::PromotionMarker {
             node: me,
             generation,
@@ -216,41 +292,38 @@ impl ServerImpl {
                 })
                 .collect(),
         };
-        if failed.is_none() {
-            // Revalidated under the marker lock (#3703 review): a
-            // partition that adopted a newer lineage while the baselines
-            // were snapshotted must not be published at its old epoch.
-            match promoted_lineage::commit_marker_if(root, &marker, |e| {
-                self.holds_recovery_reservation(e.partition, e.epoch)
-            }) {
-                Ok(true) => {}
-                Ok(false) => {
-                    tracing::error!(
-                        "observer promotion: a partition adopted a newer lineage before \
-                         the promotion marker committed"
-                    );
-                    failed = Some(n.saturating_sub(1));
-                }
-                Err(e) => {
-                    tracing::error!("observer promotion: cannot commit the promotion marker: {e}");
-                    failed = Some(n.saturating_sub(1));
-                }
+        // Revalidated under the marker lock (#3703 review): a
+        // partition that adopted a newer lineage while the baselines
+        // were snapshotted must not be published at its old epoch.
+        match promoted_lineage::commit_marker_if(root, &marker, |e| {
+            self.holds_recovery_reservation(e.partition, e.epoch)
+        }) {
+            Ok(true) => true,
+            Ok(false) => {
+                tracing::error!(
+                    "observer promotion: a partition adopted a newer lineage before \
+                     the promotion marker committed"
+                );
+                false
+            }
+            Err(e) => {
+                tracing::error!("observer promotion: cannot commit the promotion marker: {e}");
+                false
             }
         }
-        let Some(p) = failed else {
-            return Ok(());
-        };
-        tracing::error!(
-            "observer promotion: partition {p} could not persist its promoted lineage; \
-             rolling back every partition (#3703)"
-        );
-        let rolled_back = self
-            .roll_back_observer_promotion(n.saturating_sub(1), epochs, reserved, Some(root))
-            .await;
-        Err(ObserverPromotionError::Failed {
-            partition: p,
-            rolled_back,
-        })
+    }
+
+    /// Takes the rebuild lock of every partition `0..n`, in ascending order
+    /// (#3772). Every other path holds at most ONE rebuild lock and never
+    /// waits for another while it does, so this cannot deadlock. The one path
+    /// that moves a register without the lock, a leadership hand-off, is
+    /// declined for a staged partition.
+    async fn lock_partition_rebuilds(&self, n: u64) -> Vec<tokio::sync::OwnedMutexGuard<()>> {
+        let mut locks = Vec::new();
+        for p in 0..n {
+            locks.push(self.partition_rebuild_lock(p).lock_owned().await);
+        }
+        locks
     }
 
     /// Before adopting `leader_node`'s announced `epoch` of `p` (#3703): folds
@@ -446,10 +519,8 @@ impl ServerImpl {
     }
 
     /// Rolls back an observer promotion's partitions `0..=last` (#3590):
-    /// each partition still holding this promotion's reservation is rebuilt
-    /// as a leaderless receiver, every reservation is released, and a
-    /// staged durable lineage under `root` is discarded (#3703). Returns the
-    /// partitions rebuilt.
+    /// takes their rebuild locks, then
+    /// [`Self::roll_back_observer_promotion_locked`].
     pub(crate) async fn roll_back_observer_promotion(
         &self,
         last: u64,
@@ -457,15 +528,40 @@ impl ServerImpl {
         reserved: &[(u64, u64, (u64, u64))],
         root: Option<&Path>,
     ) -> Vec<u64> {
+        let locks = self.lock_partition_rebuilds(last.saturating_add(1)).await;
+        self.roll_back_observer_promotion_locked(&locks, epochs, reserved, root)
+            .await
+    }
+
+    /// Each partition whose rebuild lock is in `locks` (the locks of
+    /// partitions `0..locks.len()`) and that still holds this promotion's
+    /// reservation is rebuilt as a leaderless receiver, every reservation is
+    /// released, and a staged durable lineage under `root` is discarded
+    /// (#3703). Returns the partitions rebuilt.
+    ///
+    /// The reservation is read under the lock that also covers the rebuild
+    /// (#3772): a superseding announcement either installed its receiver
+    /// before the check, and is preserved, or waits until the rollback is
+    /// complete.
+    async fn roll_back_observer_promotion_locked(
+        &self,
+        locks: &[tokio::sync::OwnedMutexGuard<()>],
+        epochs: &[u64],
+        reserved: &[(u64, u64, (u64, u64))],
+        root: Option<&Path>,
+    ) -> Vec<u64> {
         let mut rolled_back = Vec::new();
-        for (q, &epoch_q) in (0..=last).zip(epochs.iter()) {
+        for ((q, &epoch_q), lock) in (0u64..).zip(epochs).zip(locks) {
             // A newer lineage adopted meanwhile is preserved: only a
             // partition still holding this promotion's reservation is rolled
             // back.
             if !self.holds_recovery_reservation(q, epoch_q) {
                 continue;
             }
-            if self.rebuild_as_receiver(q, crate::fence::NO_LEADER).await {
+            if self
+                .rebuild_as_receiver_locked(q, crate::fence::NO_LEADER, None, lock)
+                .await
+            {
                 rolled_back.push(q);
             }
         }
@@ -982,16 +1078,13 @@ impl ServerImpl {
     }
 
     /// After a staged observer promotion COMMITTED its marker (#4280
-    /// review): retires every adoption entry the marker supersedes and clears
-    /// those pins. Never before the commit, so a failed or crashed staging
-    /// keeps the previous adoption (record and pin) intact. A failure to
-    /// rewrite the record is safe: boot drops entries the committed marker
-    /// supersedes ([`adopted_lineage::reconcile_with_promotion`]) without
-    /// discarding the promoted lineage's log.
-    pub(crate) async fn retire_adoptions_after_promotion_commit(
-        &self,
-        committed: &[(u64, u64, Arc<crate::raft::RaftPartition>)],
-    ) {
+    /// review): retires every adoption entry the marker supersedes. Never
+    /// before the commit, so a failed or crashed staging keeps the previous
+    /// adoption (record and pin) intact. A failure to rewrite the record is
+    /// safe: boot drops entries the committed marker supersedes
+    /// ([`adopted_lineage::reconcile_with_promotion`]) without discarding the
+    /// promoted lineage's log.
+    fn retire_superseded_adoption_record(&self) {
         let me = u64::from(self.engine.topology().node_id);
         if let Some(root) = self.observer_promotion_root()
             && let Err(e) = adopted_lineage::retire_superseded_by_marker(&root, me)
@@ -1001,15 +1094,16 @@ impl ServerImpl {
                  boot retires it (#4280)"
             );
         }
-        // Under each partition's rebuild lock, clear only a pin the committed
-        // `(epoch, me)` supersedes: a newer adoption installed meanwhile keeps
-        // its sender fence (#4280 review).
-        for &(p, epoch, _) in committed {
-            let _rebuild_guard = self.partition_rebuild_lock(p).lock_owned().await;
-            let pin = self.receiver_adopted_for(p);
-            if pin.is_some_and(|(e, l)| promotion_supersedes_pin(e, l, epoch, me)) {
-                self.clear_adoption_pin(p);
-            }
+    }
+
+    /// Clears the adoption pin of `p` only when the committed `(epoch, me)`
+    /// supersedes it: a newer adoption keeps its sender fence (#4280 review).
+    /// Called with `p`'s rebuild lock held.
+    pub(crate) fn clear_superseded_adoption_pin(&self, p: u64, epoch: u64) {
+        let me = u64::from(self.engine.topology().node_id);
+        let pin = self.receiver_adopted_for(p);
+        if pin.is_some_and(|(e, l)| promotion_supersedes_pin(e, l, epoch, me)) {
+            self.clear_adoption_pin(p);
         }
     }
 
