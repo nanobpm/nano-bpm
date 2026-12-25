@@ -2753,6 +2753,11 @@ pub struct ServerImpl {
     /// completed promotion's report, so a repeated request returns it instead
     /// of rebuilding live lineages at a reused epoch.
     observer_promotion: Arc<tokio::sync::Mutex<Option<CompletedObserverPromotion>>>,
+    /// Whether this node's lineage state is authoritative for peer lineage
+    /// discovery (#3782): false until the Raft bootstrap has recovered any
+    /// promoted/adopted lineage and hosted every member, so a restarting
+    /// node never reports an empty, incomplete incumbent list.
+    pub(crate) lineage_discovery_authoritative: Arc<AtomicBool>,
     /// The read-model projections of partitions this node leads through a
     /// manual promotion (#3732).
     promoted: Arc<PromotedProjections>,
@@ -3713,6 +3718,7 @@ impl ServerImpl {
             replication_mode,
             promotion_epoch: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             observer_promotion: Arc::new(tokio::sync::Mutex::new(None)),
+            lineage_discovery_authoritative: Arc::new(AtomicBool::new(!raft_enabled())),
             promoted: Arc::new(PromotedProjections::default()),
             staged_observer_lineages: Arc::new(std::sync::Mutex::new(
                 std::collections::BTreeSet::new(),
@@ -25825,6 +25831,13 @@ impl ServerImpl {
             // scan at spawn time races this bootstrap and would miss deadlines
             // the snapshot restore introduces (see `boot_backoff_rearm_at_spawn`).
             server.reschedule_backoff_wakes().await;
+
+            // #3782: every promoted/adopted lineage is recovered and every
+            // member hosted, so this node's incumbents are now authoritative
+            // for peer lineage discovery.
+            server
+                .lineage_discovery_authoritative
+                .store(true, Ordering::Release);
         }
     }
 
@@ -27123,6 +27136,22 @@ impl ServerImpl {
             &others, &answered, &reported,
         )
         .map_err(ObserverPromotionError::Refused)
+    }
+
+    /// This node's answer to a peer's lineage discovery (#3782): 503 until
+    /// boot lineage recovery is authoritative (an early empty list would let
+    /// a stale observer drop a reachable incumbent from its witnesses), then
+    /// 200 with the current-lineage incumbents.
+    pub(crate) fn promotion_lineages_report(&self) -> (u16, serde_json::Value) {
+        if !self.lineage_discovery_authoritative.load(Ordering::Acquire) {
+            return (
+                503,
+                serde_json::json!({ "detail": "lineage recovery in progress" }),
+            );
+        }
+        let num_partitions = self.engine.topology().num_partitions;
+        let incumbents = self.current_lineage_incumbents(num_partitions);
+        (200, serde_json::json!({ "incumbents": incumbents }))
     }
 
     /// One peer observer's reported current-lineage incumbents (#3782), or

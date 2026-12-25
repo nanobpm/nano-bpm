@@ -3303,11 +3303,9 @@ async fn handle_client_frame_body(
         ClientFrame::PromotionLineages { corr } => {
             // #3782: what this node knows of the partitions' current
             // lineages, read from in-memory state only (no engine actor).
-            let num_partitions = server.engine.topology().num_partitions;
-            let incumbents = server.current_lineage_incumbents(num_partitions);
-            spawn_committed_reply(conn, corr, None, async move {
-                (200, Some(serde_json::json!({ "incumbents": incumbents })))
-            });
+            // Non-200 until boot lineage recovery is authoritative.
+            let (status, body) = server.promotion_lineages_report();
+            spawn_committed_reply(conn, corr, None, async move { (status, Some(body)) });
         }
         ClientFrame::ApplyResourceDeletion {
             corr,

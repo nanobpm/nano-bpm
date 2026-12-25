@@ -2335,6 +2335,21 @@ async fn an_observer_that_missed_a_promotion_discovers_it_before_promoting() {
         }
     }
     b.peers.heal_node(3).await;
+    // While A's boot lineage recovery is not authoritative (bootstrap paused
+    // before restoring its marker), it must not report an empty list: B
+    // refuses as inconclusive instead of dropping A from its witnesses.
+    a.lineage_discovery_authoritative
+        .store(false, std::sync::atomic::Ordering::Release);
+    assert_eq!(a.promotion_lineages_report().0, 503);
+    assert_eq!(
+        b.promote_observer(2).await.err(),
+        Some(crate::ObserverPromotionError::Refused(
+            PromotionRefusal::LineageDiscoveryInconclusive(3)
+        )),
+        "B never trusts A's pre-recovery lineage report"
+    );
+    a.lineage_discovery_authoritative
+        .store(true, std::sync::atomic::Ordering::Release);
     assert_eq!(
         b.promote_observer(2).await.err(),
         Some(crate::ObserverPromotionError::Refused(
