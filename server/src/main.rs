@@ -85,6 +85,7 @@ mod optional_body_guard;
 mod promoted_lineage;
 mod promoted_lineage_server;
 mod promoted_projection;
+mod promotion_lineage_discovery;
 use promoted_projection::{
     PromotedGauge, PromotedProjections, apply_inflight, retire_terminal_keys,
 };
@@ -2753,10 +2754,6 @@ pub struct ServerImpl {
     /// completed promotion's report, so a repeated request returns it instead
     /// of rebuilding live lineages at a reused epoch.
     observer_promotion: Arc<tokio::sync::Mutex<Option<CompletedObserverPromotion>>>,
-    /// Whether this node's lineage state is authoritative for peer lineage
-    /// discovery (#3782): false until the Raft bootstrap has recovered any
-    /// promoted/adopted lineage and hosted every member, so a restarting
-    /// node never reports an empty, incomplete incumbent list.
     pub(crate) lineage_discovery_authoritative: Arc<AtomicBool>,
     /// The read-model projections of partitions this node leads through a
     /// manual promotion (#3732).
@@ -25831,13 +25828,7 @@ impl ServerImpl {
             // scan at spawn time races this bootstrap and would miss deadlines
             // the snapshot restore introduces (see `boot_backoff_rearm_at_spawn`).
             server.reschedule_backoff_wakes().await;
-
-            // #3782: every promoted/adopted lineage is recovered and every
-            // member hosted, so this node's incumbents are now authoritative
-            // for peer lineage discovery.
-            server
-                .lineage_discovery_authoritative
-                .store(true, Ordering::Release);
+            server.mark_lineage_discovery_authoritative();
         }
     }
 
@@ -27109,87 +27100,14 @@ impl ServerImpl {
         Ok(report)
     }
 
-    /// The current-lineage incumbents the other configured observers know
-    /// (#3782). An observer that does not answer adds nothing (it is lost,
-    /// like a voter); one that answers but does not report refuses the
-    /// promotion ([`observer_promotion::discovered_incumbents`]).
-    async fn discover_peer_observer_incumbents(&self) -> Result<Vec<u32>, ObserverPromotionError> {
-        let topology = self.engine.topology().clone();
-        let others: Vec<u32> = topology
-            .observers
-            .iter()
-            .copied()
-            .filter(|&o| o != topology.node_id)
-            .collect();
-        let mut answered = Vec::with_capacity(others.len());
-        let mut reported = Vec::with_capacity(others.len());
-        for &o in &others {
-            let answers = self.promotion_witness_answers(o).await;
-            answered.push(answers);
-            reported.push(if answers {
-                self.peer_observer_incumbents(o).await
-            } else {
-                None
-            });
-        }
-        nano_server_runtime::observer_promotion::discovered_incumbents(
-            &others, &answered, &reported,
-        )
-        .map_err(ObserverPromotionError::Refused)
-    }
-
-    /// This node's answer to a peer's lineage discovery (#3782): 503 until
-    /// boot lineage recovery is authoritative (an early empty list would let
-    /// a stale observer drop a reachable incumbent from its witnesses), then
-    /// 200 with the current-lineage incumbents.
-    pub(crate) fn promotion_lineages_report(&self) -> (u16, serde_json::Value) {
-        if !self.lineage_discovery_authoritative.load(Ordering::Acquire) {
-            return (
-                503,
-                serde_json::json!({ "detail": "lineage recovery in progress" }),
-            );
-        }
-        let num_partitions = self.engine.topology().num_partitions;
-        let incumbents = self.current_lineage_incumbents(num_partitions);
-        (200, serde_json::json!({ "incumbents": incumbents }))
-    }
-
-    /// One peer observer's reported current-lineage incumbents (#3782), or
-    /// `None` when it did not report them.
-    async fn peer_observer_incumbents(&self, node: u32) -> Option<Vec<u32>> {
-        let link = self.peers.link(node).await.ok()?;
-        let res = link.promotion_lineages().await.ok()?;
-        if res.status != 200 {
-            return None;
-        }
-        let list = res.body?.get("incumbents")?.as_array()?.clone();
-        let mut out = Vec::with_capacity(list.len());
-        for v in list {
-            out.push(u32::try_from(v.as_u64()?).ok()?);
-        }
-        Some(out)
-    }
-
     /// The body of [`Self::promote_observer`], run under its node-wide guard.
     async fn promote_observer_serialized(
         &self,
         generation: u64,
     ) -> Result<Vec<ObserverPromotion>, ObserverPromotionError> {
-        use nano_server_runtime::observer_promotion::{
-            decide_promotion, preflight_partitions, promotion_witnesses,
-        };
+        use nano_server_runtime::observer_promotion::{decide_promotion, preflight_partitions};
         let topology = self.engine.topology().clone();
-        if !topology.is_local_observer() {
-            return Err(ObserverPromotionError::Refused(
-                nano_server_runtime::observer_promotion::PromotionRefusal::NotAnObserver,
-            ));
-        }
-        // #3782: an earlier promotion this observer missed is known only to
-        // the observers that adopted it, so ask every other observer first.
-        let discovered = self.discover_peer_observer_incumbents().await?;
-        let mut incumbents = self.current_lineage_incumbents(topology.num_partitions);
-        incumbents.extend(discovered);
-        let voters = promotion_witnesses(&topology.voters(), &incumbents, topology.node_id);
+        let voters = self.promotion_voters(&topology).await?;
         let mut reachable = Vec::with_capacity(voters.len());
         for &v in &voters {
             reachable.push(self.promotion_witness_answers(v).await);
