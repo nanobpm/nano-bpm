@@ -365,3 +365,46 @@ fn an_attach_cut_off_after_the_adoption_marker_resumes() {
     assert!(!dest.join(ADOPTING_NAME).exists());
     assert!(!dest.join(MANIFEST_NAME).exists());
 }
+
+fn active_bytes(dir: &Path) -> Vec<u8> {
+    fs::read(dir.join(crate::seglog::ACTIVE_NAME)).unwrap()
+}
+
+#[test]
+fn follow_refuses_an_ordinary_node_directory() {
+    // A node's own data directory: a journal at a batch boundary, never
+    // attached. Following it would append the source's records to it.
+    let node = Node::loaded("follow-ordinary", 3);
+    assert!(!adoption_pending(&node.dir));
+    let before = active_bytes(&node.dir);
+    let err = check_attached(&node.dir, "http://source.example.com").unwrap_err();
+    assert!(err.to_string().contains("not an attached standby"), "{err}");
+    assert_eq!(active_bytes(&node.dir), before);
+}
+
+#[test]
+fn follow_accepts_only_a_completed_attach_from_the_same_source() {
+    let (_node, outbox, _) = source_copy("follow-attached");
+    let dest = temp_dir("follow-attached-dest");
+    pull_base_copy(&mut DirSource::new(&outbox), &dest, &PullOptions::default()).unwrap();
+    recover_pulled_copy(&dest, None).unwrap();
+    finish_recovery(&dest).unwrap();
+    // Recovered but the attach did not record completion: refused.
+    assert!(check_attached(&dest, "http://a.example.com").is_err());
+    record_attached(&dest, "http://a.example.com/").unwrap();
+    check_attached(&dest, "http://a.example.com").unwrap();
+    let err = check_attached(&dest, "http://b.example.com").unwrap_err();
+    assert!(err.to_string().contains("was attached to"), "{err}");
+}
+
+#[test]
+fn a_second_follower_is_refused() {
+    let node = Node::loaded("follow-lock", 1);
+    let before = active_bytes(&node.dir);
+    let held = lock_follow_dir(&node.dir).unwrap();
+    let err = lock_follow_dir(&node.dir).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::WouldBlock, "{err}");
+    assert_eq!(active_bytes(&node.dir), before);
+    drop(held);
+    lock_follow_dir(&node.dir).unwrap();
+}

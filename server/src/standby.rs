@@ -1056,6 +1056,7 @@ async fn attach_and_pull(args: AttachArgs) -> Result<(u64, HistoryCoverage), Str
     let handle = tokio::runtime::Handle::current();
     let dest = args.data_dir.clone();
     let rate = args.rate_bytes_per_sec;
+    let source_url = args.source.clone();
     let pulled = tokio::task::spawn_blocking(move || {
         let mut source = HttpSource { remote, handle };
         let report = basecopy_transfer::pull_base_copy(
@@ -1110,6 +1111,8 @@ async fn attach_and_pull(args: AttachArgs) -> Result<(u64, HistoryCoverage), Str
         let coverage = history_coverage_of(&manifest, &dest.join("read-model.sqlite"))
             .map_err(PullError::Io)?;
         basecopy_transfer::finish_recovery(&dest).map_err(PullError::Io)?;
+        // Last durable step: `standby follow` requires it (#4455 review).
+        basecopy_transfer::record_attached(&dest, &source_url).map_err(PullError::Io)?;
         Ok::<_, PullError>((recovery.total_events.min(manifest.base_position), coverage))
     })
     .await
@@ -1144,7 +1147,8 @@ async fn follow(args: AttachArgs) -> Result<(), FollowError> {
     let handle = tokio::runtime::Handle::current();
     let dir = args.data_dir.clone();
     let until = args.until_caught_up;
-    tokio::task::spawn_blocking(move || follow_blocking(&remote, &handle, &dir, until))
+    let source = args.source.clone();
+    tokio::task::spawn_blocking(move || follow_blocking(&remote, &handle, &dir, &source, until))
         .await
         .map_err(|e| FollowError::Other(e.to_string()))?
 }
@@ -1153,18 +1157,17 @@ fn follow_blocking(
     remote: &Remote,
     handle: &tokio::runtime::Handle,
     dir: &Path,
+    source: &str,
     until_caught_up: bool,
 ) -> Result<(), FollowError> {
     use std::sync::atomic::Ordering;
 
     use nano_server_storage::seglog;
     let other = |e: &dyn std::fmt::Display| FollowError::Other(e.to_string());
-    if basecopy_transfer::adoption_pending(dir) {
-        return Err(FollowError::Other(format!(
-            "{} is not an attached standby yet: run `standby attach` first",
-            dir.display()
-        )));
-    }
+    // Held for the whole follow, before recovery: a second follower is
+    // refused (#4455 review). Then only a completed attach from this source.
+    let _lock = basecopy_transfer::lock_follow_dir(dir).map_err(|e| other(&e))?;
+    basecopy_transfer::check_attached(dir, source).map_err(|e| other(&e))?;
     let (mut engine, recovery) = seglog::recover(dir).map_err(|e| other(&e))?;
     let shared = Arc::clone(&recovery.shared);
     drop(recovery);

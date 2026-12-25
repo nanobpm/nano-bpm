@@ -474,6 +474,87 @@ pub fn adoption_pending(dest: &Path) -> bool {
         || !dest.join(crate::seglog::ACTIVE_NAME).exists()
 }
 
+/// The completed-attach record: written as the last durable step of
+/// `standby attach`, naming the source it attached to. `standby follow`
+/// requires it, so it never journals into a directory that was not attached
+/// (an ordinary node's data directory, say) or was attached to another
+/// source (#4455 review).
+pub const ATTACHED_NAME: &str = "standby-attached.json";
+
+/// The lock file `standby follow` holds for as long as it runs.
+pub const FOLLOW_LOCK_NAME: &str = ".standby-follow.lock";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct AttachedRecord {
+    source: String,
+}
+
+fn same_source(a: &str, b: &str) -> bool {
+    a.trim_end_matches('/') == b.trim_end_matches('/')
+}
+
+/// Records that the attach at `dest` from `source` completed.
+pub fn record_attached(dest: &Path, source: &str) -> io::Result<()> {
+    let raw = serde_json::to_vec(&AttachedRecord {
+        source: source.to_owned(),
+    })
+    .map_err(io::Error::other)?;
+    write_atomic(dest, ATTACHED_NAME, &raw)
+}
+
+/// Refuses `dest` unless an attach from `source` completed there.
+pub fn check_attached(dest: &Path, source: &str) -> io::Result<()> {
+    let not_attached = || {
+        io::Error::other(format!(
+            "{} is not an attached standby: run `standby attach` first",
+            dest.display()
+        ))
+    };
+    if adoption_pending(dest) {
+        return Err(not_attached());
+    }
+    let raw = match fs::read(dest.join(ATTACHED_NAME)) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(not_attached()),
+        Err(e) => return Err(e),
+    };
+    let rec: AttachedRecord = serde_json::from_slice(&raw)
+        .map_err(|e| io::Error::other(format!("{ATTACHED_NAME}: {e}")))?;
+    if !same_source(&rec.source, source) {
+        return Err(io::Error::other(format!(
+            "{} was attached to {}, not {source}: attach it to this source first",
+            dest.display(),
+            rec.source
+        )));
+    }
+    Ok(())
+}
+
+/// Takes the exclusive cross-process lock `standby follow` holds on `dest`
+/// for its whole run; a second follower is refused. Released when the
+/// returned file is dropped (or the process exits).
+pub fn lock_follow_dir(dest: &Path) -> io::Result<File> {
+    let path = dest.join(FOLLOW_LOCK_NAME);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(fs::TryLockError::WouldBlock) => Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!(
+                "{} is already followed by another process (lock {})",
+                dest.display(),
+                path.display()
+            ),
+        )),
+        Err(fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
 /// Ends an attach: the recovered copy needs no further resume.
 pub fn finish_recovery(dest: &Path) -> io::Result<()> {
     match fs::remove_file(dest.join(RECOVERING_NAME)) {
