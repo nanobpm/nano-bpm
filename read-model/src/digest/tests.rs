@@ -258,7 +258,12 @@ fn digests_match_across_a_read_model_migration() {
     // Agreement is not a full pass: the result names the backfilled column.
     let is_latest = NotCompared::Column("process_definitions".into(), "is_latest".into());
     assert_eq!(is_latest.to_string(), "process_definitions.is_latest");
-    let not_compared = BTreeSet::from([is_latest]);
+    let mut not_compared = BTreeSet::from([is_latest]);
+    not_compared.extend(
+        UNGATED_REPAIRS
+            .iter()
+            .map(|(t, c)| NotCompared::Column(t.to_string(), c.to_string())),
+    );
     assert_eq!(
         a.compare(&b),
         HistoryComparison::PartialMatch {
@@ -660,4 +665,41 @@ fn a_cold_only_column_is_not_silently_skipped() {
     drop(conn);
     let err = digest_file(&src, &plan).unwrap_err();
     assert!(err.to_string().contains("legacy_value"), "{err}");
+}
+
+/// `normalize_legacy_created_timestamps` repairs these columns on every
+/// open, whatever the stored version, so an older source can still hold the
+/// legacy value its migrated copy no longer does (#4396 review).
+#[test]
+fn a_cross_version_plan_leaves_out_every_ungated_repair() {
+    let tables: &[(&str, &[&str])] = &[
+        ("incidents", &["key", "created_at_ms"]),
+        (
+            "user_tasks",
+            &["key", "created_at_ms", "completion_date_ms"],
+        ),
+    ];
+    let plan = DigestPlan::between(&schema(55, tables), &schema(56, tables)).unwrap();
+    for (t, c) in UNGATED_REPAIRS {
+        assert!(
+            plan.not_compared
+                .contains(&NotCompared::Column(t.to_string(), c.to_string())),
+            "{t}.{c} is repaired on every open but still compared across versions"
+        );
+    }
+    assert!(plan.tables["incidents"].contains("key"));
+}
+
+#[test]
+fn ungated_repairs_name_real_columns() {
+    let dir = TempDir::new("ungated");
+    let path = dir.file("s.sqlite");
+    drop(ReadStore::open(Some(&path)).unwrap());
+    let info = schema_info(&open_for_digest(&path).unwrap()).unwrap();
+    for (t, c) in UNGATED_REPAIRS {
+        assert!(
+            info.tables.get(*t).is_some_and(|cols| cols.contains(*c)),
+            "{t}.{c} is not in the schema"
+        );
+    }
 }

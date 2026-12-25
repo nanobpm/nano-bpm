@@ -116,6 +116,17 @@ pub const MIGRATION_CHANGES: &[MigrationChange] = &[
     col(54, "process_definitions", "is_latest"),
 ];
 
+/// Columns the read model repairs on every open, whatever the stored schema
+/// version (`normalize_legacy_created_timestamps` in `store.rs`, which
+/// iterates this list, so it is the single source of truth). An older source
+/// may still hold the legacy value its migrated copy no longer does, so a
+/// cross-version plan never compares them.
+pub const UNGATED_REPAIRS: &[(&str, &str)] = &[
+    ("incidents", "created_at_ms"),
+    ("user_tasks", "created_at_ms"),
+    ("user_tasks", "completion_date_ms"),
+];
+
 /// Storage bookkeeping a digest never covers: the `meta` table, SQLite's own
 /// tables and migration scratch tables.
 pub fn is_bookkeeping_table(name: &str) -> bool {
@@ -257,6 +268,9 @@ impl DigestPlan {
                     !table_changed
                         && cols_a.contains(c)
                         && cols_b.contains(c)
+                        && !UNGATED_REPAIRS
+                            .iter()
+                            .any(|(t, cc)| *t == name && *cc == c.as_str())
                         && !changes.iter().any(|s| {
                             matches!(s, ChangeScope::Column(t, cc) if *t == name && *cc == c.as_str())
                         })
