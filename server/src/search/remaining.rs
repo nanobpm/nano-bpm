@@ -1803,9 +1803,21 @@ pub(crate) mod resources_layer {
     /// in-memory fallback's matcher then narrows.
     pub(crate) fn pushdown(f: &models::ResourceFilter) -> Vec<Predicate> {
         let none = models::ResourceFilter::new;
+        // An `$eq` key pins at most one row even beside sibling operators,
+        // which the matcher then applies: push it alone so the fallback
+        // reads that row instead of scanning the table (#4311).
+        let key = match &f.resource_key {
+            Some(models::ResourceKeyFilterProperty::AdvancedResourceKeyFilter(a)) => {
+                match &a.dollar_eq {
+                    Some(k) => Some(models::ResourceKeyFilterProperty::ResourceKey(k.clone())),
+                    None => f.resource_key.clone(),
+                }
+            }
+            other => other.clone(),
+        };
         [
             models::ResourceFilter {
-                resource_key: f.resource_key.clone(),
+                resource_key: key,
                 ..none()
             },
             models::ResourceFilter {
@@ -4495,6 +4507,23 @@ mod resources_layer_tests {
             serde_json::from_value(json!({ "resourceId": { "$neq": "alpha" }, "tenantId": "t1" }))
                 .unwrap();
         assert_eq!(resources_layer::pushdown(&f).len(), 1);
+    }
+
+    /// An `$eq` resource key beside sibling operators still pins the
+    /// fallback read to that one row (#4311): with a scan cap below the
+    /// table size it returns exactly that resource and reports no more.
+    #[test]
+    fn bounded_fallback_pins_an_eq_key_beside_siblings() {
+        let model = sharded();
+        let f: models::ResourceFilter =
+            serde_json::from_value(json!({ "resourceKey": { "$eq": "7", "$neq": "8" } })).unwrap();
+        let keep = |r: &nanobpmn_read_model::ResourceMetaRow| super::match_resource_filter(r, &f);
+        let (rows, more) = model
+            .resources_meta_matching(&resources_layer::pushdown(&f), 1, &keep)
+            .unwrap();
+        assert!(!more);
+        let got: Vec<u64> = rows.iter().map(|r| r.resource_key).collect();
+        assert_eq!(got, vec![7]);
     }
 
     /// Two filters no index leads with together would walk one side's
