@@ -17127,6 +17127,25 @@ async fn unseeded_mark_is_bound_to_the_rebuilt_member_generation() {
     let recovered = node1.recover_shutdown_partitions_once().await;
     assert!(recovered.contains(&0), "{recovered:?}");
     assert!(node1.replica_unseeded(0), "still unseeded before catch-up");
+    // #3774: Blank/Membership entries the replacement applies while catching
+    // up advance `last_applied` without restoring workflow state; the mark
+    // holds until it applies through a leader-confirmed commit position.
+    // This interim check is best-effort; the rule is pinned deterministically by
+    // `reseed_requires_the_bound_member_past_a_confirmed_catch_up` and
+    // `awaiting_leader_state_tests`.
+    for _ in 0..50 {
+        let cur = node1
+            .raft_registry()
+            .get(0)
+            .expect("the replacement member");
+        if cur.awaiting_leader_state() {
+            assert!(
+                node1.replica_unseeded(0),
+                "a member short of the confirmed catch-up boundary stays unseeded"
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
     let proc2 = ProcessBuilder::new("unseeded-generation-2")
         .start_event("s")
         .end_event("e")

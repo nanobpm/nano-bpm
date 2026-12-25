@@ -28965,8 +28965,11 @@ impl ServerImpl {
 
     /// Whether `p`'s replica was rebuilt empty
     /// ([`Self::rebuild_engine_for_receiver`]) and no leader has reseeded it
-    /// yet (its raft member has applied nothing since). Clears the mark once
-    /// the member has applied an entry from an authoritative leader.
+    /// yet. Clears the mark only once the member the rebuild installed has
+    /// applied through a leader-confirmed commit position
+    /// ([`crate::raft::RaftPartition::awaiting_leader_state`]): applying a
+    /// Blank or Membership entry alone advances `last_applied` without
+    /// restoring workflow state, so it is no reseeding evidence (#3774).
     fn replica_unseeded(&self, p: u64) -> bool {
         let mut map = self
             .unseeded_replicas
@@ -28982,9 +28985,10 @@ impl ServerImpl {
             generation.as_ref().and_then(|w| w.upgrade()),
             self.raft.get(p),
         ) {
-            (Some(bound), Some(cur)) => {
-                Arc::ptr_eq(&bound, &cur) && cur.raft.metrics().borrow().last_applied.is_some()
-            }
+            (Some(bound), Some(cur)) => nano_server_runtime::observer_promotion::replica_reseeded(
+                Arc::ptr_eq(&bound, &cur),
+                Arc::ptr_eq(&bound, &cur) && cur.awaiting_leader_state(),
+            ),
             _ => false,
         };
         if reseeded {
