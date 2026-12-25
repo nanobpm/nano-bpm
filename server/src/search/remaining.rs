@@ -623,6 +623,9 @@ pub(crate) mod layer {
     /// new-then-changed rows could otherwise keep it going forever) or
     /// ending with a null cursor that silently stops the client's paging.
     pub(crate) const MAX_SELECTIONS: usize = 16;
+    /// Rows an offset window skips per key selection, so the skipped rows'
+    /// sort values held at once stay bounded whatever the offset.
+    pub(crate) const SKIP_CHUNK: usize = 1_000;
 
     #[derive(Debug)]
     pub(crate) enum LayerError {
@@ -846,32 +849,70 @@ pub(crate) mod layer {
         };
 
         // An offset window first walks past its leading rows, selecting keys
-        // only (none is fetched), and resumes after the last one skipped.
+        // only (none is fetched), and resumes after the last one skipped. It
+        // skips in bounded chunks, keeping only the last cursor, so a large
+        // offset never holds every skipped row's sort values in memory. The
+        // chunks share one cumulative scan allowance: a client-chosen offset
+        // never raises the configured budget.
         let mut skipped_all = false;
         if let Window::Offset(skip) = window
             && skip > 0
             && limit > 0
         {
-            let spec = QuerySpec {
-                predicates: predicates.clone(),
-                sort: sort.clone(),
-                cursor: None,
-                direction: PageDirection::After,
-                limit: skip,
-            };
-            let (page, page_stats) = store.select_keys(
-                resource,
-                &spec,
-                ReadOptions {
-                    budget: budget(skip),
-                    explain: false,
-                },
-                &mut decide,
-            )?;
-            add(&mut stats, &page_stats);
-            match page.last {
-                Some(last) if page.has_more => cursor = Some(last),
-                _ => skipped_all = true,
+            let mut left_to_skip = skip;
+            // The allowance's floor is the page's own (as for the page's
+            // selection below), never the offset.
+            let mut allowance = scan_budget.map(|b| b.max(limit.saturating_add(2)));
+            while left_to_skip > 0 {
+                let chunk = left_to_skip.min(SKIP_CHUNK);
+                let chunk_budget = match allowance {
+                    Some(0) => {
+                        return Err(LayerError::Read(ReadModelError::RowBudgetExceeded {
+                            budget: scan_budget.unwrap_or(0),
+                        }));
+                    }
+                    Some(a) => a,
+                    None => chunk.saturating_add(2),
+                };
+                let spec = QuerySpec {
+                    predicates: predicates.clone(),
+                    sort: sort.clone(),
+                    cursor: cursor.clone(),
+                    direction: PageDirection::After,
+                    limit: chunk,
+                };
+                let (page, page_stats) = store
+                    .select_keys(
+                        resource,
+                        &spec,
+                        ReadOptions {
+                            budget: RowBudget(chunk_budget),
+                            explain: false,
+                        },
+                        &mut decide,
+                    )
+                    .map_err(|e| match e {
+                        ReadModelError::RowBudgetExceeded { .. } => {
+                            ReadModelError::RowBudgetExceeded {
+                                budget: scan_budget.unwrap_or(chunk_budget),
+                            }
+                        }
+                        e => e,
+                    })?;
+                add(&mut stats, &page_stats);
+                if let Some(a) = allowance.as_mut() {
+                    *a = a.saturating_sub(
+                        usize::try_from(page_stats.rows_scanned).unwrap_or(usize::MAX),
+                    );
+                }
+                left_to_skip = left_to_skip.saturating_sub(page.items.len());
+                match page.last {
+                    Some(last) if page.has_more => cursor = Some(last),
+                    _ => {
+                        skipped_all = true;
+                        break;
+                    }
+                }
             }
         }
 
@@ -922,7 +963,23 @@ pub(crate) mod layer {
             let keys: Vec<u64> = page.items.into_iter().map(|k| k as u64).collect();
             let fetched = fetch(&keys);
             stats.rows_scanned += fetched.len() as u64;
-            let kept = fetched.into_iter().filter(|r| keep(r));
+            // A row whose sort position changed between selection and fetch
+            // is dropped like a row that left the filter: serving it at its
+            // selected slot would break the page's order.
+            let selected: std::collections::HashMap<i64, &[Value]> = page
+                .rows
+                .iter()
+                .map(|c| (c.key, c.sort_values.as_slice()))
+                .collect();
+            let kept = fetched.into_iter().filter(|r| {
+                let (key, values) = position(r);
+                keep(r)
+                    && (sort.is_empty()
+                        || selected
+                            // The same key mapping the cursor uses.
+                            .get(&(key as i64))
+                            .is_some_and(|s| *s == values.as_slice()))
+            });
             // Resume from the selection's own retained cursor (its last
             // selected position in the walk direction), which survives rows
             // changed or deleted between selection and fetch.
@@ -1733,7 +1790,7 @@ pub(crate) mod variables_layer {
     }
 
     /// The row's values under `sort` (the cursor position).
-    fn position(row: &VariableRow, sort: &[Sort]) -> (u64, Vec<Value>) {
+    pub(super) fn position(row: &VariableRow, sort: &[Sort]) -> (u64, Vec<Value>) {
         if sort.is_empty() {
             return (row.key, vec![Value::Int(row.key as i64)]);
         }
@@ -1750,17 +1807,7 @@ pub(crate) mod variables_layer {
         (row.key, values)
     }
 
-    /// Whether the sort reads in an index's order: none, or one criterion
-    /// on an indexed column (`value` is unindexed, #4363).
-    fn index_order(sort: &[Sort]) -> bool {
-        match sort {
-            [] => true,
-            [s] => s.field != "value",
-            _ => false,
-        }
-    }
-
-    fn fetch<S: ReadSource + ?Sized>(store: &S, keys: &[u64]) -> Vec<VariableRow> {
+    pub(super) fn fetch<S: ReadSource + ?Sized>(store: &S, keys: &[u64]) -> Vec<VariableRow> {
         layer::fetch_in_order(
             keys,
             |r: &VariableRow| r.key,
@@ -1843,7 +1890,10 @@ pub(crate) mod variables_layer {
         // Shapes the in-memory pipeline answered before they moved to the
         // layer (#4364): past the budget they fall back to it rather than
         // turn a search that answered into a 400.
-        let shape_fallback = !index_order(&sort)
+        // Every explicit sort is such a shape (the in-memory pipeline sorted
+        // them all), whether or not an index serves its order: an indexed
+        // sort can still exhaust the budget scanning past non-matches.
+        let shape_fallback = !sort.is_empty()
             || matches!(window, Window::Before(_) | Window::Offset(1..))
             || !visible.is_all();
         let served = match layer::serve_window(
@@ -3680,6 +3730,118 @@ mod variables_layer_tests {
                 ReadModelError::RowBudgetExceeded { .. }
             ))
         ));
+    }
+
+    /// A client-chosen offset never raises the scan allowance (#4387): a
+    /// residual search skipping past its budget fails, as it would without
+    /// the offset.
+    #[test]
+    fn an_offset_never_raises_the_scan_budget() {
+        use nanobpmn_engine_core::identity::read_scope::ReadScope;
+        let s = store();
+        let q = body(
+            &json!({ "value": { "$like": "*" } }),
+            &Value::Null,
+            json!({ "limit": 1, "from": 20 }),
+        );
+        assert!(matches!(
+            variables_layer::search_with_budget(&s, true, Some(&q), &ReadScope::All, 5),
+            Err(layer::LayerError::Read(
+                ReadModelError::RowBudgetExceeded { .. }
+            ))
+        ));
+    }
+
+    /// A large offset skips in bounded chunks yet lands on the same row as
+    /// the in-memory pipeline.
+    #[test]
+    fn a_large_offset_skips_in_chunks_to_the_right_row() {
+        use nanobpmn_engine_core::identity::read_scope::ReadScope;
+        let s = ReadStore::open(None).unwrap();
+        let n = layer::SKIP_CHUNK * 2 + 7;
+        let vars: BTreeMap<String, FeelValue> = (0..n)
+            .map(|i| (format!("v{i:05}"), FeelValue::Int(i as i64)))
+            .collect();
+        s.export(&[&Event::ScopedVariablesUpdated {
+            instance_key: 100,
+            scope_key: 1000,
+            variables: vars,
+        }])
+        .unwrap();
+        let from = layer::SKIP_CHUNK * 2 + 3;
+        let q = body(
+            &json!({}),
+            &json!([{ "field": "name" }]),
+            json!({ "limit": 2, "from": from }),
+        );
+        let (l, _) =
+            variables_layer::search_with_budget(&s, true, Some(&q), &ReadScope::All, usize::MAX)
+                .unwrap()
+                .unwrap();
+        let names: Vec<&str> = l.items.iter().map(|v| v.name.as_str()).collect();
+        assert_eq!(names, [format!("v{from:05}"), format!("v{:05}", from + 1)]);
+    }
+
+    /// An explicit indexed sort past the budget, with no residual in the
+    /// filter, falls back to the in-memory pipeline that answered it before
+    /// (#4364) rather than turning into a 400.
+    #[test]
+    fn an_indexed_sort_past_its_budget_falls_back() {
+        use nanobpmn_engine_core::identity::read_scope::ReadScope;
+        let s = store();
+        let q = body(
+            &json!({ "name": "big" }),
+            &json!([{ "field": "name" }]),
+            json!({ "limit": 1 }),
+        );
+        let r = variables_layer::search_with_budget(&s, true, Some(&q), &ReadScope::All, 0);
+        assert!(
+            !matches!(r, Err(layer::LayerError::Read(_))),
+            "an indexed sort must fall back, not fail: {:?}",
+            r.as_ref().err().map(|_| ())
+        );
+    }
+
+    /// A row whose sort value changes between key selection and fetch is
+    /// never served at its stale slot: the page stays in sort order.
+    #[test]
+    fn a_row_moved_after_selection_never_breaks_the_page_order() {
+        use nanobpmn_read_model::query::Sort;
+        use nanobpmn_read_model::query::resources::remaining::VARIABLES;
+        let s = store();
+        let sort = vec![Sort {
+            field: "value".to_string(),
+            descending: false,
+        }];
+        let fetch = |keys: &[u64]| {
+            let mut rows = variables_layer::fetch(&s, keys);
+            // The first selected row is updated to sort last.
+            if let Some(r) = rows.first_mut() {
+                r.value = "\u{10FFFF}".to_string();
+            }
+            rows
+        };
+        let served = layer::serve_window(
+            &s,
+            layer::WindowRequest {
+                resource: &VARIABLES,
+                predicates: Vec::new(),
+                sort: sort.clone(),
+                window: layer::Window::After(None),
+                limit: 3,
+                fetch: &fetch,
+                keep: &|_| true,
+                position: &|r| variables_layer::position(r, &sort),
+                residual: None,
+                scan_budget: None,
+            },
+        )
+        .unwrap();
+        let values: Vec<&str> = served.rows.iter().map(|r| r.value.as_str()).collect();
+        let mut sorted = values.clone();
+        sorted.sort_unstable();
+        assert_eq!(values, sorted);
+        assert!(!values.contains(&"\u{10FFFF}"));
     }
 
     /// A scope that admits nothing answers an empty page, never the budget
