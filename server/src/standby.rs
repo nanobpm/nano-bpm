@@ -337,11 +337,16 @@ pub(crate) fn outbox_clear_preflight(
 /// reads: clearing it would delete live data such as an external history
 /// archive configured inside the outbox (#4330 review).
 pub(crate) fn outbox_disjoint(outbox: &Path, sources: &[PathBuf]) -> Result<(), String> {
-    let out = outbox
-        .canonicalize()
-        .unwrap_or_else(|_| outbox.to_path_buf());
+    // Canonical when the path exists, else absolute: a relative live root
+    // (e.g. the default `nanobpm-workspace`) still compares correctly.
+    let resolve = |p: &Path| {
+        p.canonicalize()
+            .or_else(|_| std::path::absolute(p))
+            .unwrap_or_else(|_| p.to_path_buf())
+    };
+    let out = resolve(outbox);
     for source in sources {
-        let src = source.canonicalize().unwrap_or_else(|_| source.clone());
+        let src = resolve(source);
         if src.starts_with(&out) || out.starts_with(&src) {
             return Err(format!(
                 "{OUTBOX_ENV}={} overlaps the storage path {}; refusing to clear it\n",
@@ -727,6 +732,26 @@ mod tests {
         let other = tmp.path().join("other");
         assert!(super::outbox_disjoint(&outbox, &[other]).is_ok());
         assert!(archive.exists());
+    }
+
+    /// The live console workspace and projects root are protected even
+    /// though the copy does not read them (#4330 review).
+    #[cfg(feature = "console")]
+    #[test]
+    fn live_console_roots_are_protected() {
+        let roots = crate::base_copy_trigger::live_roots();
+        assert!(roots.contains(&nano_server_console::workspace::workspace_dir()));
+        assert!(roots.contains(&nano_server_console::projects::projects_root()));
+    }
+
+    /// A workspace inside the outbox is refused, even given as a relative
+    /// path that does not exist yet.
+    #[test]
+    fn outbox_containing_a_relative_workspace_is_refused() {
+        let cwd = std::env::current_dir().unwrap();
+        let outbox = cwd.join("no-such-outbox-4330");
+        let workspace = PathBuf::from("no-such-outbox-4330/workspace");
+        assert!(super::outbox_disjoint(&outbox, &[workspace]).is_err());
     }
 
     use super::*;

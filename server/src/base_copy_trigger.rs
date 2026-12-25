@@ -125,7 +125,26 @@ fn sources(shard: &nanobpmn_read_model::ReadStore) -> Result<BaseCopySources, St
 pub(crate) fn cleanup_preflight() -> Result<Vec<PathBuf>, (axum::http::StatusCode, String)> {
     let (source, shard) = registered()?;
     let sources = sources(&shard).map_err(|msg| (axum::http::StatusCode::CONFLICT, msg))?;
-    Ok(protected_paths(&source.shared.dir, &sources))
+    let mut paths = protected_paths(&source.shared.dir, &sources);
+    paths.extend(live_roots());
+    Ok(paths)
+}
+
+/// Live storage roots the copy does not read but a cleanup must never
+/// delete: the console workspace and the projects root, which may be
+/// configured independently of the data dir (#4330 review).
+pub(crate) fn live_roots() -> Vec<PathBuf> {
+    #[cfg(feature = "console")]
+    {
+        vec![
+            nano_server_console::workspace::workspace_dir(),
+            nano_server_console::projects::projects_root(),
+        ]
+    }
+    #[cfg(not(feature = "console"))]
+    {
+        Vec::new()
+    }
 }
 
 /// The paths a copy with `sources` reads from the journal at `journal`;
