@@ -148,18 +148,27 @@ pub const USER_TASKS: ResourceDecl = ResourceDecl {
 
 /// `POST /v2/variables/search`.
 ///
-/// The layer serves key order only (the default sort, matching the in-memory
-/// pipeline's `variableKey` tie-break); every declared column is `NOT NULL`.
-/// `name` is compared byte-for-byte (SQLite's `BINARY` collation), exactly
-/// as the matcher's `$eq`. Only equality is declared on the indexed fields:
-/// an `$in` stays on the in-memory pipeline (its per-value seeks would need a
-/// temporary sort to merge into key order).
+/// Every declared column is `NOT NULL`. `name` and `value` are compared and
+/// ordered byte-for-byte (SQLite's `BINARY` collation), exactly as the
+/// matcher's `$eq` and the in-memory sort (`variable_sort_val`, Rust `String`
+/// order). Keys are ordered unsigned; ties break by the ascending unsigned
+/// variable key, as the in-memory `sort_items` tie-break (#4364).
+///
+/// The key fields and `name` push `$eq`, `$neq`, `$in` and `$notIn`; `$like`
+/// is always a residual (the compiler never pushes it). `$neq`/`$notIn`
+/// match nearly every row, so they walk the requested order under the
+/// search's row budget (the declared cost gaps).
 ///
 /// `value` (#4342) equality and `$in` are pushed as SQL with a redundant
 /// prefix term (#4363, [`VARIABLE_VALUE_PREFIX`]) that the expression index
 /// `qx_variables_value_prefix` serves; values can be large, so only their
-/// first 64 characters are indexed. Every other `value` operator is a
-/// residual the gateway decides.
+/// first 64 characters are indexed. A `value` sort orders with a
+/// temporary sort under the caller's row budget. Every other `value` operator
+/// is a residual the gateway decides.
+///
+/// `processDefinitionId` is not an API filter: the gateway pushes a
+/// caller's read scope (#2704) through it as an indexed `$in`, so a scoped
+/// search needs no residual (#4364).
 pub const VARIABLES: ResourceDecl = ResourceDecl {
     name: "variables",
     table: "variables",
@@ -170,35 +179,42 @@ pub const VARIABLES: ResourceDecl = ResourceDecl {
             name: "variableKey",
             column: "key",
             ty: ColumnType::Key,
-            ops: &[Op::Eq],
-            sortable: false,
+            ops: VARIABLE_OPS,
+            sortable: true,
         },
         FieldDecl {
             name: "processInstanceKey",
             column: "instance_key",
             ty: ColumnType::Key,
-            ops: &[Op::Eq],
-            sortable: false,
+            ops: VARIABLE_OPS,
+            sortable: true,
         },
         FieldDecl {
             name: "scopeKey",
             column: "scope_key",
             ty: ColumnType::Key,
-            ops: &[Op::Eq],
-            sortable: false,
+            ops: VARIABLE_OPS,
+            sortable: true,
         },
         FieldDecl {
             name: "name",
             column: "name",
             ty: ColumnType::Text,
-            ops: &[Op::Eq],
-            sortable: false,
+            ops: VARIABLE_OPS,
+            sortable: true,
         },
         FieldDecl {
             name: "value",
             column: "value",
             ty: ColumnType::Text,
             ops: &[Op::Eq, Op::In],
+            sortable: true,
+        },
+        FieldDecl {
+            name: "processDefinitionId",
+            column: "process_definition_id",
+            ty: ColumnType::Text,
+            ops: KEY_OPS,
             sortable: false,
         },
     ],
@@ -212,6 +228,9 @@ pub const VARIABLE_VALUE_PREFIX: crate::query::PrefixGuard = crate::query::Prefi
     field: "value",
     len: 64,
 };
+
+/// The operators `searchVariables` pushes on its key fields and `name`.
+const VARIABLE_OPS: &[Op] = &[Op::Eq, Op::Neq, Op::In, Op::NotIn];
 
 /// `POST /v2/audit-logs/search` and
 /// `POST /v2/user-tasks/{userTaskKey}/audit-logs/search` (#4138).
@@ -781,6 +800,51 @@ pub const INDEXES: &[IndexDecl] = &[
         columns: &["substr(value, 1, 64)", "(key < 0)", "key"],
         where_clause: None,
     },
+    // `searchVariables` sorts (#4364): each sortable indexed column in both
+    // directions, ties by the ascending unsigned key, so a sorted page reads
+    // in index order. `name` ascending shares `idx_variables_name`.
+    IndexDecl {
+        name: "qx_variables_instance_order",
+        table: "variables",
+        columns: &["(instance_key < 0)", "instance_key", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_variables_instance_order_desc",
+        table: "variables",
+        columns: &[
+            "(instance_key < 0) DESC",
+            "instance_key DESC",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_variables_scope_order",
+        table: "variables",
+        columns: &["(scope_key < 0)", "scope_key", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_variables_scope_order_desc",
+        table: "variables",
+        columns: &["(scope_key < 0) DESC", "scope_key DESC", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_variables_name_desc_key",
+        table: "variables",
+        columns: &["name DESC", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    // A caller's read scope (#4364): the visible process ids as an `$in`.
+    IndexDecl {
+        name: "qx_variables_definition_id_key",
+        table: "variables",
+        columns: &["process_definition_id", "(key < 0)", "key"],
+        where_clause: None,
+    },
     // `searchResources` (#4139): unsigned key order, unscoped and under each
     // pushed equality, and each sortable column in both directions (ties by
     // the ascending unsigned key), so the capped count and every page read in
@@ -1257,11 +1321,81 @@ pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[
         30,
         "https://github.com/nanobpm/nano-bpm/issues/4290",
     ),
+    // A `value` sort orders with a temporary sort under the search's row
+    // budget: only a `value` prefix is indexed, for equality (#4363). `$neq`/`$notIn` on the key fields and
+    // `name` (#4364) match nearly every row: each walks the requested order
+    // under the same budget.
+    (
+        "variables",
+        35,
+        "https://github.com/nanobpm/nano-bpm/issues/4363",
+    ),
 ];
 
 /// This family's entries of the cost-scaling allow-list (#3982); see
 /// [`Family::cost_gaps`](super::Family::cost_gaps).
-pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[];
+pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[
+    crate::query::cost_scaling::CostGap {
+        resource: "variables",
+        shape: "filter variableKey Neq",
+        reason: "`$neq` excludes a handful of values and matches nearly every row: it is tested walking the requested order, under the search's row budget",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4364",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "variables",
+        shape: "filter variableKey NotIn",
+        reason: "`$notIn` excludes a handful of values and matches nearly every row: it is tested walking the requested order, under the search's row budget",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4364",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "variables",
+        shape: "filter processInstanceKey Neq",
+        reason: "`$neq` excludes a handful of values and matches nearly every row: it is tested walking the requested order, under the search's row budget",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4364",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "variables",
+        shape: "filter processInstanceKey NotIn",
+        reason: "`$notIn` excludes a handful of values and matches nearly every row: it is tested walking the requested order, under the search's row budget",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4364",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "variables",
+        shape: "filter scopeKey Neq",
+        reason: "`$neq` excludes a handful of values and matches nearly every row: it is tested walking the requested order, under the search's row budget",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4364",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "variables",
+        shape: "filter scopeKey NotIn",
+        reason: "`$notIn` excludes a handful of values and matches nearly every row: it is tested walking the requested order, under the search's row budget",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4364",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "variables",
+        shape: "filter name Neq",
+        reason: "`$neq` excludes a handful of values and matches nearly every row: it is tested walking the requested order, under the search's row budget",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4364",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "variables",
+        shape: "filter name NotIn",
+        reason: "`$notIn` excludes a handful of values and matches nearly every row: it is tested walking the requested order, under the search's row budget",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4364",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "variables",
+        shape: "sort value asc",
+        reason: "only a `value` prefix is indexed: the sort orders every matching row with a temporary sort, under the search's row budget",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4363",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "variables",
+        shape: "sort value desc",
+        reason: "only a `value` prefix is indexed: the sort orders every matching row with a temporary sort, under the search's row budget",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4363",
+    },
+];
 
 /// This family's entries of the two-field cost ratchet (#3982); see
 /// [`Family::pair_cost_ratchet`](super::Family::pair_cost_ratchet).
@@ -1281,11 +1415,11 @@ pub const PAIR_COST_RATCHET: &[(&str, usize, &str)] = &[
         9,
         "https://github.com/nanobpm/nano-bpm/issues/4290",
     ),
-    // instance+value, scope+value and name+value: the value prefix index
-    // (#4363) serves one predicate, not both, so these pairs still scan.
+    // The value prefix index (#4363) serves one predicate, not both, so a
+    // pair with `value` still grows.
     (
         "variables",
-        3,
+        7,
         "https://github.com/nanobpm/nano-bpm/issues/4363",
     ),
 ];
@@ -2526,7 +2660,7 @@ mod tests {
             .filter(|i| i.table == "variables")
             .map(|i| i.name)
             .collect();
-        assert_eq!(new.len(), 6, "{new:?}");
+        assert_eq!(new.len(), 12, "{new:?}");
         drop(ReadStore::open(Some(&path)).unwrap());
         {
             let c = Connection::open(&path).unwrap();
