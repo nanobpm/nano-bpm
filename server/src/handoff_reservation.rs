@@ -80,6 +80,15 @@ pub(crate) fn handoff_lineage_current(
     at_reservation == now
 }
 
+/// Whether an accepted hand-off ACK offering promotion epoch `offered` may
+/// reserve at all (#4303 review). Refused when the authoritative register
+/// already holds an epoch at or past the offer: a delayed ACK from
+/// a former incumbent arriving after a newer hand-off finished would otherwise
+/// create a fresh intent whose rebuild deletes the current voter's log.
+pub(crate) fn handoff_ack_admissible(register: Option<(u64, u64)>, offered: u64) -> bool {
+    register.is_none_or(|(epoch, _)| epoch < offered)
+}
+
 impl ServerImpl {
     /// `partition`'s authoritative promotion register `(epoch, leader)`.
     pub(crate) fn promotion_register(&self, partition: u64) -> Option<(u64, u64)> {
@@ -196,5 +205,15 @@ mod offer_currency_tests {
         assert!(!handoff_lineage_current(None, Some((1, 0))));
         assert!(handoff_lineage_current(Some((10, 2)), Some((10, 2))));
         assert!(handoff_lineage_current(None, None));
+    }
+
+    /// #4303 review: the newer hand-off at (13, me) finished before the former incumbent's epoch-10 ACK (offer 11)
+    /// arrives; it must be refused before anything is reserved.
+    #[test]
+    fn a_stale_ack_after_a_newer_handoff_finished_is_not_admissible() {
+        assert!(!handoff_ack_admissible(Some((13, 1)), 11));
+        assert!(!handoff_ack_admissible(Some((11, 1)), 11));
+        assert!(handoff_ack_admissible(Some((10, 2)), 11));
+        assert!(handoff_ack_admissible(None, 11));
     }
 }

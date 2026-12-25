@@ -27817,6 +27817,18 @@ impl ServerImpl {
             // #4280 review: serialize with an adoption of `partition`.
             let _rebuild_guard = self.partition_rebuild_lock(partition).lock_owned().await;
             let seen = self.promotion_register(partition);
+            if !crate::handoff_reservation::handoff_ack_admissible(
+                seen,
+                incumbent_epoch.saturating_add(1),
+            ) {
+                tracing::warn!(
+                    partition,
+                    incumbent_epoch,
+                    "hand-off: a stale ACK (the lineage already moved past its offer); not \
+                     reserving (#4303)"
+                );
+                return;
+            }
             self.reserve_handoff_epoch(partition, incumbent_epoch.saturating_add(1), incumbent_node)
                 .ok()
                 .map(|e| (e, seen))
