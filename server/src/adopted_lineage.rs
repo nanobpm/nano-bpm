@@ -480,7 +480,10 @@ pub(crate) fn complete_handoff_preparation(
         )));
     }
     if !entry.handoff_preparing {
-        return Ok(());
+        // A concurrent handler may have renamed the record but failed its
+        // directory sync: repeat the barrier so no confirmation is sent
+        // before the cleared preparation is durable (#4303 review).
+        return retire_barrier(root);
     }
     entry.handoff_preparing = false;
     let bytes = serde_json::to_vec_pretty(&record).map_err(std::io::Error::other)?;
@@ -489,7 +492,8 @@ pub(crate) fn complete_handoff_preparation(
 
 /// The directory barrier every no-op [`supersede_adoption`] return runs, so
 /// a retry after a failed fsync never reports success before the earlier
-/// unlink or rename is durable.
+/// unlink or rename is durable. The idempotent
+/// [`complete_handoff_preparation`] return runs it too.
 fn retire_barrier(root: &Path) -> std::io::Result<()> {
     #[cfg(test)]
     NOOP_BARRIERS.with(|c| c.set(c.get() + 1));
@@ -1015,6 +1019,26 @@ mod tests {
         // No record: completing is a no-op.
         let root = tempfile::tempdir().expect("tempdir");
         complete_handoff_preparation(root.path(), 0, 1, (2, 11)).expect("noop");
+    }
+
+    /// #4303 review: a second ACK handler that finds the preparation already
+    /// cleared must repeat the directory barrier before it may confirm, so a
+    /// first completion whose rename landed but whose directory sync failed
+    /// never lets a confirmation through on an undurable record.
+    #[test]
+    fn an_already_completed_preparation_repeats_the_directory_barrier() {
+        let keep = Some(HandoffIntent { discard_old: false });
+        let root = tempfile::tempdir().expect("tempdir");
+        assert!(reserve_adoption_for_handoff(root.path(), 0, 1, (2, 10), keep).expect("intent"));
+        complete_handoff_preparation(root.path(), 0, 1, (2, 11)).expect("first");
+        let barriers = || NOOP_BARRIERS.with(std::cell::Cell::get);
+        let before = barriers();
+        complete_handoff_preparation(root.path(), 0, 1, (2, 11)).expect("idempotent");
+        assert_eq!(
+            barriers(),
+            before + 1,
+            "the idempotent path re-syncs the directory"
+        );
     }
 
     /// #4303 review: a delayed offer below the reserved one is refused and

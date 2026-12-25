@@ -27816,12 +27816,14 @@ impl ServerImpl {
         let reserved_epoch = if accepted {
             // #4280 review: serialize with an adoption of `partition`.
             let _rebuild_guard = self.partition_rebuild_lock(partition).lock_owned().await;
+            let seen = self.promotion_register(partition);
             self.reserve_handoff_epoch(partition, incumbent_epoch.saturating_add(1), incumbent_node)
                 .ok()
+                .map(|e| (e, seen))
         } else {
             None
         };
-        let Some(reserved_epoch) = reserved_epoch else {
+        let Some((reserved_epoch, seen_register)) = reserved_epoch else {
             self.handoff_pending
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -27859,15 +27861,16 @@ impl ServerImpl {
             // receiver (and maybe moved the vote) must never retire that core
             // or delete its member directory.
             let guard = self.partition_rebuild_lock(partition).lock_owned().await;
-            if !self.handoff_offer_is_current(
+            if !self.handoff_still_current(
                 partition,
                 incumbent_epoch.saturating_add(1),
                 incumbent_node,
+                seen_register,
             ) {
                 tracing::warn!(
                     partition,
-                    "hand-off: a newer offer superseded this one; not rebuilding or \
-                     confirming it (#4303)"
+                    "hand-off: a newer offer or promotion superseded this one; not \
+                     rebuilding or confirming it (#4303)"
                 );
                 return;
             }
@@ -27933,7 +27936,7 @@ impl ServerImpl {
             // reserved a newer offer and reinstalled the receiver since the
             // check above. Clear only this offer's preparation.
             let offer = (incumbent, incumbent_epoch.saturating_add(1));
-            if !self.handoff_offer_is_current(partition, offer.1, incumbent_node) {
+            if !self.handoff_still_current(partition, offer.1, incumbent_node, seen_register) {
                 return;
             }
             if member_dir.is_some()

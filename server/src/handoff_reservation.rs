@@ -68,7 +68,42 @@ pub(crate) fn handoff_offer_current(
     held.is_some_and(|h| h.offered == offered && h.incumbent_node == incumbent_node)
 }
 
+/// Whether `partition`'s authoritative promotion register is still the one
+/// the hand-off ACK observed when it reserved (#4303 review). A local
+/// self-promotion or an adopted peer promotion replaces the register while
+/// leaving the hand-off reservation untouched; the older ACK must then stop
+/// before it retires the newer core or confirms.
+pub(crate) fn handoff_lineage_current(
+    at_reservation: Option<(u64, u64)>,
+    now: Option<(u64, u64)>,
+) -> bool {
+    at_reservation == now
+}
+
 impl ServerImpl {
+    /// `partition`'s authoritative promotion register `(epoch, leader)`.
+    pub(crate) fn promotion_register(&self, partition: u64) -> Option<(u64, u64)> {
+        self.promotion_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&partition)
+            .copied()
+    }
+
+    /// [`handoff_offer_current`] plus [`handoff_lineage_current`]: the offer
+    /// is still reserved AND no promotion replaced the lineage since `seen`.
+    /// Call under the partition's rebuild lock.
+    pub(crate) fn handoff_still_current(
+        &self,
+        partition: u64,
+        offered: u64,
+        incumbent_node: Option<u64>,
+        seen: Option<(u64, u64)>,
+    ) -> bool {
+        self.handoff_offer_is_current(partition, offered, incumbent_node)
+            && handoff_lineage_current(seen, self.promotion_register(partition))
+    }
+
     /// [`handoff_offer_current`] against this node's in-memory reservation
     /// of `partition`. Call under the partition's rebuild lock.
     pub(crate) fn handoff_offer_is_current(
@@ -149,5 +184,17 @@ mod offer_currency_tests {
         assert!(!handoff_offer_current(res(11, Some(3)), 11, Some(2)));
         assert!(!handoff_offer_current(None, 11, Some(2)));
         assert!(handoff_offer_current(res(11, Some(2)), 11, Some(2)));
+    }
+
+    /// #4303 review: offer 11's ACK pauses after reservation while a local
+    /// self-promotion (or an adopted peer promotion) replaces the register;
+    /// the reservation is unchanged, but the ACK must not proceed.
+    #[test]
+    fn a_promotion_after_the_reservation_stops_the_older_ack() {
+        assert!(!handoff_lineage_current(Some((10, 2)), Some((12, 0))));
+        assert!(!handoff_lineage_current(Some((10, 2)), Some((12, 3))));
+        assert!(!handoff_lineage_current(None, Some((1, 0))));
+        assert!(handoff_lineage_current(Some((10, 2)), Some((10, 2))));
+        assert!(handoff_lineage_current(None, None));
     }
 }
