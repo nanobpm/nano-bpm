@@ -8,7 +8,9 @@
 //! Two plans decide what is hashed ([`DigestPlan`]):
 //!
 //! * **Full** (same schema version on both sides): every column of every
-//!   history table.
+//!   history table. A column the read model repairs on every open
+//!   ([`UNGATED_REPAIRS`]) is hashed as its repaired value, so a faithful copy
+//!   this release has not opened yet still matches.
 //! * **Normalized** (different schema versions): only the tables and columns
 //!   both schemas define, minus the columns a migration between the two
 //!   versions rewrites or backfills ([`MIGRATION_CHANGES`]). The newer side ran
@@ -116,15 +118,93 @@ pub const MIGRATION_CHANGES: &[MigrationChange] = &[
     col(54, "process_definitions", "is_latest"),
 ];
 
-/// Columns the read model repairs on every open, whatever the stored schema
-/// version (`normalize_legacy_created_timestamps` in `store.rs`, which
-/// iterates this list, so it is the single source of truth). An older source
-/// may still hold the legacy value its migrated copy no longer does, so a
-/// cross-version plan never compares them.
-pub const UNGATED_REPAIRS: &[(&str, &str)] = &[
-    ("incidents", "created_at_ms"),
-    ("user_tasks", "created_at_ms"),
-    ("user_tasks", "completion_date_ms"),
+/// A column the read model repairs on every open, whatever the stored schema
+/// version (`normalize_legacy_created_timestamps` in `store.rs`). A build
+/// before the saturating insert stored a `u64` instant past `i64::MAX` as a
+/// wrapped negative value; the repair saturates it to `i64::MAX`, and lifts
+/// the value to `floor`'s repaired value where one is named.
+///
+/// The repair is a pure function of the row, and its SQL is built only here:
+/// the store's `UPDATE` writes [`Self::repaired_sql`] and the digest hashes
+/// it, so an unrepaired copy digests exactly as it would after an open (#4402).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UngatedRepair {
+    pub table: &'static str,
+    pub column: &'static str,
+    /// A column of the same table the value is never below.
+    pub floor: Option<&'static str>,
+}
+
+impl UngatedRepair {
+    /// The declared repair of `table.column`, if any.
+    fn of(table: &str, column: &str) -> Option<&'static Self> {
+        UNGATED_REPAIRS
+            .iter()
+            .find(|r| r.table == table && r.column == column)
+    }
+
+    /// The floor's repaired value, when the table has the floor column.
+    fn floor_sql(&self, has_column: impl Fn(&str) -> bool) -> Option<String> {
+        self.floor
+            .filter(|f| has_column(f))
+            .map(|f| format!("CASE WHEN {f} < 0 THEN {} ELSE {f} END", i64::MAX))
+    }
+
+    /// SQL for the repaired value. NULL (an open task) stays NULL.
+    ///
+    /// The floor is applied to the *saturated* value, so the repair is a
+    /// fixed point after one pass: a saturated `i64::MAX` below a floor
+    /// stored as a larger `REAL` is lifted in the same pass, not the next
+    /// open (#4411 review).
+    ///
+    /// `has_column` must answer for the stored table, not a digest
+    /// projection: the floor applies whether or not it is hashed.
+    pub(crate) fn repaired_sql(&self, has_column: impl Fn(&str) -> bool) -> String {
+        let saturated = format!(
+            "CASE WHEN {c} < 0 THEN {m} ELSE {c} END",
+            c = self.column,
+            m = i64::MAX
+        );
+        match self.floor_sql(has_column) {
+            Some(f) => format!("CASE WHEN ({saturated}) < ({f}) THEN ({f}) ELSE ({saturated}) END"),
+            None => saturated,
+        }
+    }
+
+    /// SQL predicate selecting the rows whose value the repair changes.
+    pub(crate) fn needs_repair_sql(&self, has_column: impl Fn(&str) -> bool) -> String {
+        let c = self.column;
+        let saturated = format!("CASE WHEN {c} < 0 THEN {} ELSE {c} END", i64::MAX);
+        let lift = self
+            .floor_sql(has_column)
+            .map(|f| format!(" OR ({saturated}) < ({f})"))
+            .unwrap_or_default();
+        format!("{c} < 0{lift}")
+    }
+}
+
+/// Every [`UngatedRepair`]. A same-version digest hashes the repaired values,
+/// so these columns are fully compared. A cross-version plan leaves them out:
+/// the other release's digest may not apply the same repairs.
+pub const UNGATED_REPAIRS: &[UngatedRepair] = &[
+    UngatedRepair {
+        table: "incidents",
+        column: "created_at_ms",
+        floor: None,
+    },
+    UngatedRepair {
+        table: "user_tasks",
+        column: "created_at_ms",
+        floor: None,
+    },
+    // A terminal update stores `MAX(created_at_ms, completed_at)`, so a row
+    // with a wrapped creation keeps a small completion instant that is below
+    // the repaired creation; replay yields completion >= creation.
+    UngatedRepair {
+        table: "user_tasks",
+        column: "completion_date_ms",
+        floor: Some("created_at_ms"),
+    },
 ];
 
 /// Storage bookkeeping a digest never covers: the `meta` table, SQLite's own
@@ -268,9 +348,7 @@ impl DigestPlan {
                     !table_changed
                         && cols_a.contains(c)
                         && cols_b.contains(c)
-                        && !UNGATED_REPAIRS
-                            .iter()
-                            .any(|(t, cc)| *t == name && *cc == c.as_str())
+                        && UngatedRepair::of(name, c).is_none()
                         && !changes.iter().any(|s| {
                             matches!(s, ChangeScope::Column(t, cc) if *t == name && *cc == c.as_str())
                         })
@@ -423,11 +501,20 @@ fn digest_table(
     let mut count: u64 = 0;
     let mut sum: u128 = 0;
     for source in sources {
+        // The repair's floor is a column of the stored table, whether or
+        // not this plan hashes it.
+        let stored: BTreeSet<String> = {
+            let mut stmt = conn.prepare(&format!("PRAGMA table_info({})", quote(source)))?;
+            let names = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            names.collect::<rusqlite::Result<_>>()?
+        };
         let select = columns
             .iter()
             .map(|c| {
                 if as_text.contains(&(name.to_string(), c.clone())) {
                     format!("CAST({} AS TEXT)", quote(c))
+                } else if let Some(repair) = UngatedRepair::of(name, c) {
+                    repair.repaired_sql(|f| stored.contains(f))
                 } else {
                     quote(c)
                 }

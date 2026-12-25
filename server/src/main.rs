@@ -57,6 +57,8 @@ mod search_handler_bench;
 mod search_window;
 #[cfg(test)]
 mod search_window_tests;
+#[cfg(test)]
+mod variable_search_bench;
 // Always built (not console-gated): the REST poll registry feeds the published
 // `nanobpm_job_type_workers` gauge on every build — only the console *routes*
 // that render the data stay feature-gated (issue #1294).

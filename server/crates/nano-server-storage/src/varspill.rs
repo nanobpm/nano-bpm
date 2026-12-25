@@ -3736,14 +3736,22 @@ mod tests {
         // review). Flush at a fixed write interval (~1 MB, a few checkpoint
         // budgets) to bound that lag. The barrier requests no checkpoint
         // itself, so disabled write-driven checkpoints still grow the WAL.
+        //
+        // Sample the size after every barrier (#4269): the WAL limit resets the
+        // file, so its size at the end lands anywhere between empty and the
+        // limit, and a near-empty small run made the 2x bound fail on a large
+        // run that was itself bounded.
+        let wal_len = || std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
+        let mut peak = 0u64;
         for key in 0..rows {
             store.put(key, &vars).unwrap();
             if (key + 1) % 100 == 0 {
                 assert!(store.flush_forgets(), "forget worker alive");
+                peak = peak.max(wal_len());
             }
         }
         assert!(store.flush_forgets(), "forget worker alive");
-        let peak = std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
+        peak = peak.max(wal_len());
         drop(store);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&wal);

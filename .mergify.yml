@@ -36,7 +36,6 @@
 merge_queue:
   # Serial + single check stream = fewest CI runs. Speculative parallel checks
   # (max_parallel_checks > 1) would spend more CI to cut latency; we opt out.
-  mode: serial
   max_parallel_checks: 1
   # If a human merges something outside the queue, re-evaluate the queue.
   reset_on_external_merge: always

@@ -226,6 +226,9 @@ The standby reports lag in events and bytes, and `ready` only when:
   history projection: the `meta` table and other storage bookkeeping are excluded, and each table
   contributes only the columns both release schemas define, with columns a migration backfills
   compared after the same backfill runs on both sides. Same-release checks use the full digest.
+  At one schema version, the full digest hashes the columns the store repairs on every open
+  (`UNGATED_REPAIRS`) as their repaired values, so a copy not yet opened by the current release
+  still matches.
   **(open)** I3 (https://github.com/nanobpm/nano-bpm/issues/4332) defines both projections. The
   engine's are in `engine-core/src/digest.rs` (`full_engine_digest`, `neutral_engine_digest`). The
   read model's is in `read-model/src/digest.rs`: each version-gated migration declares the columns
