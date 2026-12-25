@@ -84,6 +84,14 @@ pub const AGENT_INSTANCES: ResourceDecl = ResourceDecl {
             ops: EQ_IN,
             sortable: false,
         },
+        // #4422.
+        FieldDecl {
+            name: "elementId",
+            column: "element_id",
+            ty: ColumnType::Text,
+            ops: EQ_IN,
+            sortable: false,
+        },
         FieldDecl {
             name: "creationDate",
             column: "creation_date_ms",
@@ -186,6 +194,11 @@ pub const ADMITTED_SHAPES: &[QueryShape] = &[
     admit(Some("processDefinitionId"), "creationDate", true),
     admit(Some("processDefinitionId"), "lastUpdatedDate", false),
     admit(Some("processDefinitionId"), "lastUpdatedDate", true),
+    // #4422.
+    admit(Some("elementId"), "creationDate", false),
+    admit(Some("elementId"), "creationDate", true),
+    admit(Some("elementId"), "lastUpdatedDate", false),
+    admit(Some("elementId"), "lastUpdatedDate", true),
 ];
 
 /// A wait-states source index (#3835): the `lead` columns, then the page
@@ -220,6 +233,7 @@ pub const INDEXES: &[IndexDecl] = &[
         "process_definition_id"
     ),
     agent_index!("qx_agent_instances_tenant", "tenant_id"),
+    agent_index!("qx_agent_instances_element_id", "element_id"),
     agent_index!("qx_agent_instances_created", "creation_date_ms"),
     agent_index!("qx_agent_instances_updated", "last_updated_date_ms"),
     // `ADMITTED_SHAPES` (#3887).
@@ -310,6 +324,19 @@ pub const INDEXES: &[IndexDecl] = &[
         "last_updated_date_ms"
     ),
     agent_desc_index!("qx_agent_instances_process_definition_id_updated_desc", "process_definition_id"; "last_updated_date_ms"),
+    // The element id filter × date sorts (#4422).
+    agent_index!(
+        "qx_agent_instances_element_id_created",
+        "element_id",
+        "creation_date_ms"
+    ),
+    agent_desc_index!("qx_agent_instances_element_id_created_desc", "element_id"; "creation_date_ms"),
+    agent_index!(
+        "qx_agent_instances_element_id_updated",
+        "element_id",
+        "last_updated_date_ms"
+    ),
+    agent_desc_index!("qx_agent_instances_element_id_updated_desc", "element_id"; "last_updated_date_ms"),
     // The wait-states keyset reader (#3756, #3835): each source's OPEN
     // rows in the full page order `(element_instance_key, (key < 0), key)`
     // (the unsigned key order, so no part of the order is a temp sort),
@@ -343,9 +370,237 @@ pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[];
 /// [`Family::pair_cost_ratchet`](super::Family::pair_cost_ratchet).
 pub const PAIR_COST_RATCHET: &[(&str, usize, &str)] = &[(
     "agent_instances",
-    21,
+    // Every pair of the eight `$eq` filters (#4422 added `elementId`).
+    28,
     "https://github.com/nanobpm/nano-bpm/issues/4182",
 )];
+
+/// The `elementInstanceKeys` association (#4422): one row per
+/// `(element_instance_key, agent_instance_key)` pair of every agent
+/// instance's `element_instance_keys_json` array, so an `elementInstanceKeys`
+/// search seeks the agents associated with a key instead of decoding the
+/// array of every row. The owning `element_instance_key` column alone is not
+/// enough: an agent re-entered through another element instance is
+/// associated with that one too.
+///
+/// It is derived data, kept outside `SCHEMA` like the declared indexes and
+/// applied at every open by [`apply_element_keys`]. The projector writes it
+/// next to each agent-instance upsert ([`replace_element_keys`]); a `DELETE`
+/// trigger clears it with the row, so history deletion and every other row
+/// delete keep it exact.
+///
+/// A release that predates the association (after a rollback) writes
+/// `agent_instances` without it. The triggers live in the database file, so
+/// that release runs them too: each write of an array records its agent in
+/// [`ELEMENT_KEYS_DIRTY_TABLE`], and the next open re-derives those agents.
+///
+/// The `qx_` prefix marks both tables as derived, so history digests leave
+/// them out ([`crate::digest::is_bookkeeping_table`]).
+pub const ELEMENT_KEYS_TABLE: &str = "qx_agent_instance_element_keys";
+
+/// The agents whose array was written but whose associations were not yet
+/// re-derived. [`replace_element_keys`] clears the mark in the writing
+/// transaction, so rows remain only after a write by an older release.
+pub const ELEMENT_KEYS_DIRTY_TABLE: &str = "qx_agent_instance_element_keys_dirty";
+
+/// The triggers on `agent_instances` that keep the association exact:
+/// `(name, everything after the name)`.
+///
+/// The mark is written with `WHERE NOT EXISTS`, not `OR IGNORE`: SQLite
+/// replaces a trigger statement's conflict clause with the firing upsert's
+/// (`ABORT`), so marking an already marked agent would fail the write.
+fn element_keys_triggers() -> [(&'static str, String); 3] {
+    let mark = format!(
+        "INSERT INTO {ELEMENT_KEYS_DIRTY_TABLE} (agent_instance_key) \
+         SELECT NEW.agent_instance_key WHERE NOT EXISTS (\
+             SELECT 1 FROM {ELEMENT_KEYS_DIRTY_TABLE} \
+             WHERE agent_instance_key = NEW.agent_instance_key);"
+    );
+    [
+        (
+            "qx_agent_instance_element_keys_del",
+            format!(
+                "AFTER DELETE ON main.agent_instances BEGIN \
+                 DELETE FROM {ELEMENT_KEYS_TABLE} \
+                     WHERE agent_instance_key = OLD.agent_instance_key; \
+                 DELETE FROM {ELEMENT_KEYS_DIRTY_TABLE} \
+                     WHERE agent_instance_key = OLD.agent_instance_key; END"
+            ),
+        ),
+        (
+            "qx_agent_instance_element_keys_ins",
+            format!("AFTER INSERT ON main.agent_instances BEGIN {mark} END"),
+        ),
+        (
+            "qx_agent_instance_element_keys_upd",
+            format!(
+                "AFTER UPDATE OF element_instance_keys_json ON main.agent_instances \
+                 WHEN NEW.element_instance_keys_json IS NOT OLD.element_instance_keys_json \
+                 BEGIN {mark} END"
+            ),
+        ),
+    ]
+}
+
+/// Creates the association's tables and triggers and (re)builds its rows from
+/// `agent_instances` whenever any of them was missing (first open after the
+/// upgrade, or a rebuild that dropped `agent_instances` and with it the
+/// triggers). Otherwise re-derives only the agents an older release wrote
+/// ([`ELEMENT_KEYS_DIRTY_TABLE`]). Idempotent; the steady state is a few
+/// `sqlite_master` lookups and one read of an empty table.
+pub fn apply_element_keys(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    let exists = |kind: &str, name: &str| -> rusqlite::Result<bool> {
+        conn.query_row(
+            "SELECT COUNT(*) FROM main.sqlite_master WHERE type = ?1 AND name = ?2",
+            [kind, name],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|n| n > 0)
+    };
+    if !exists("table", "agent_instances")? {
+        return Ok(());
+    }
+    let triggers = element_keys_triggers();
+    let mut intact =
+        exists("table", ELEMENT_KEYS_TABLE)? && exists("table", ELEMENT_KEYS_DIRTY_TABLE)?;
+    for (name, _) in &triggers {
+        intact = intact && exists("trigger", name)?;
+    }
+    if intact {
+        let clean: bool = conn.query_row(
+            &format!("SELECT NOT EXISTS (SELECT 1 FROM main.{ELEMENT_KEYS_DIRTY_TABLE})"),
+            [],
+            |r| r.get(0),
+        )?;
+        if clean {
+            return Ok(());
+        }
+    }
+    conn.execute_batch("SAVEPOINT qx_element_keys")?;
+    let applied = (|| -> rusqlite::Result<()> {
+        if !intact {
+            conn.execute_batch(&format!(
+                "CREATE TABLE IF NOT EXISTS main.{ELEMENT_KEYS_TABLE} (
+                     element_instance_key INTEGER NOT NULL,
+                     agent_instance_key   INTEGER NOT NULL,
+                     PRIMARY KEY (element_instance_key, agent_instance_key)
+                 ) WITHOUT ROWID;
+                 CREATE INDEX IF NOT EXISTS main.{ELEMENT_KEYS_TABLE}_agent
+                     ON {ELEMENT_KEYS_TABLE}(agent_instance_key);
+                 CREATE TABLE IF NOT EXISTS main.{ELEMENT_KEYS_DIRTY_TABLE} (
+                     agent_instance_key INTEGER PRIMARY KEY
+                 );
+                 DELETE FROM main.{ELEMENT_KEYS_TABLE};
+                 INSERT OR IGNORE INTO main.{ELEMENT_KEYS_DIRTY_TABLE}
+                     SELECT agent_instance_key FROM main.agent_instances;"
+            ))?;
+            for (name, body) in &triggers {
+                conn.execute_batch(&format!(
+                    "DROP TRIGGER IF EXISTS main.{name}; CREATE TRIGGER main.{name} {body};"
+                ))?;
+            }
+        }
+        rederive_marked_agents(conn)
+    })();
+    match applied {
+        Ok(()) => conn.execute_batch("RELEASE qx_element_keys"),
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK TO qx_element_keys; RELEASE qx_element_keys");
+            Err(e)
+        }
+    }
+}
+
+/// Re-derives the associations of every marked agent from its stored array
+/// and clears the marks.
+fn rederive_marked_agents(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    let rows: Vec<(i64, String)> = {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT a.agent_instance_key, a.element_instance_keys_json \
+             FROM main.{ELEMENT_KEYS_DIRTY_TABLE} d CROSS JOIN main.agent_instances a \
+             ON a.agent_instance_key = d.agent_instance_key"
+        ))?;
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    for (agent, json) in rows {
+        replace_element_keys(conn, agent, &parse_element_keys(&json))?;
+    }
+    // A mark without a row has nothing to re-derive.
+    conn.execute_batch(&format!("DELETE FROM main.{ELEMENT_KEYS_DIRTY_TABLE}"))
+}
+
+/// The keys of a stored `element_instance_keys_json` array, through the row
+/// projection's own decoder (so the in-memory matcher sees the same keys),
+/// as the `i64` every key column stores.
+fn parse_element_keys(json: &str) -> Vec<i64> {
+    crate::store::decode_element_instance_keys(json)
+        .into_iter()
+        .map(|k| k as i64)
+        .collect()
+}
+
+fn insert_element_keys(
+    conn: &rusqlite::Connection,
+    agent: i64,
+    keys: &[i64],
+) -> rusqlite::Result<()> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "INSERT OR IGNORE INTO main.{ELEMENT_KEYS_TABLE} \
+         (element_instance_key, agent_instance_key) VALUES (?1, ?2)"
+    ))?;
+    for k in keys {
+        stmt.execute([*k, agent])?;
+    }
+    Ok(())
+}
+
+/// Replaces agent `agent`'s associations with `keys` and clears the mark the
+/// row write left (the projector, next to its `agent_instances` upsert, in
+/// the same transaction).
+pub fn replace_element_keys(
+    conn: &rusqlite::Connection,
+    agent: i64,
+    keys: &[i64],
+) -> rusqlite::Result<()> {
+    conn.prepare_cached(&format!(
+        "DELETE FROM main.{ELEMENT_KEYS_TABLE} WHERE agent_instance_key = ?1"
+    ))?
+    .execute([agent])?;
+    insert_element_keys(conn, agent, keys)?;
+    conn.prepare_cached(&format!(
+        "DELETE FROM main.{ELEMENT_KEYS_DIRTY_TABLE} WHERE agent_instance_key = ?1"
+    ))?
+    .execute([agent])?;
+    Ok(())
+}
+
+/// The agent instances associated with ANY of `element_keys`, ascending and
+/// deduplicated, and the association rows read. `None` once more than `max`
+/// distinct agents match (the caller keeps its unindexed path): the read
+/// stops there, so it costs O(matches), never O(table).
+pub fn agents_for_element_keys(
+    conn: &rusqlite::Connection,
+    element_keys: &[i64],
+    max: usize,
+) -> rusqlite::Result<(Option<Vec<i64>>, u64)> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT agent_instance_key FROM main.{ELEMENT_KEYS_TABLE} WHERE element_instance_key = ?1"
+    ))?;
+    let mut out = std::collections::BTreeSet::new();
+    let mut read = 0u64;
+    for k in element_keys {
+        let mut rows = stmt.query([*k])?;
+        while let Some(r) = rows.next()? {
+            read = read.saturating_add(1);
+            out.insert(r.get::<_, i64>(0)?);
+            if out.len() > max {
+                return Ok((None, read));
+            }
+        }
+    }
+    Ok((Some(out.into_iter().collect()), read))
+}
 
 #[cfg(test)]
 mod tests {
@@ -373,6 +628,7 @@ mod tests {
         status: &'static str,
         pd_id: &'static str,
         tenant: &'static str,
+        element: &'static str,
         created: i64,
         updated: i64,
     }
@@ -390,6 +646,7 @@ mod tests {
                 status: STATUSES[(i % 4) as usize],
                 pd_id: ["a", "b"][(i % 2) as usize],
                 tenant: ["t1", "t2", "t3"][(i % 3) as usize],
+                element: ["agent", "triage", "review", "plan", "act"][(i % 5) as usize],
                 created: (i * 7) % 11,
                 updated: (i * 5) % 13,
             })
@@ -406,6 +663,7 @@ mod tests {
             "status" => Value::Text(r.status.into()),
             "processDefinitionId" => Value::Text(r.pd_id.into()),
             "tenantId" => Value::Text(r.tenant.into()),
+            "elementId" => Value::Text(r.element.into()),
             "creationDate" => Value::Int(r.created),
             "lastUpdatedDate" => Value::Int(r.updated),
             other => panic!("undeclared field {other}"),
@@ -423,10 +681,11 @@ mod tests {
                          root_process_instance_key, process_definition_key, \
                          process_definition_id, tenant_id, status, agent_type, system_prompt, \
                          creation_date_ms, last_updated_date_ms) \
-                         VALUES (?, ?, 1, 'agent', ?, ?, ?, ?, ?, ?, 'llm', ?, ?, ?)",
+                         VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, 'llm', ?, ?, ?)",
                         rusqlite::params![
                             r.key,
                             r.def,
+                            r.element,
                             r.pi,
                             r.root,
                             r.pd,
@@ -459,6 +718,7 @@ mod tests {
             ("status", vec![txt("IDLE"), txt("FAILED"), txt("NOPE")]),
             ("processDefinitionId", vec![txt("a"), txt("b"), txt("z")]),
             ("tenantId", vec![txt("t1"), txt("t3"), txt("zz")]),
+            ("elementId", vec![txt("triage"), txt("act"), txt("none")]),
         ];
         for (field, vals) in samples {
             for op in AGENT_INSTANCES.field(field).unwrap().ops {
@@ -612,7 +872,7 @@ mod tests {
                     )
             })
             .collect();
-        assert_eq!(new.len(), 30, "{new:?}");
+        assert_eq!(new.len(), 34, "{new:?}");
         let (store, dir) = super::super::tests::reopen_without_indexes("3887", &new);
         drop(store);
         std::fs::remove_dir_all(&dir).unwrap();
