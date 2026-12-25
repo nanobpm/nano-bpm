@@ -17127,6 +17127,25 @@ async fn unseeded_mark_is_bound_to_the_rebuilt_member_generation() {
     let recovered = node1.recover_shutdown_partitions_once().await;
     assert!(recovered.contains(&0), "{recovered:?}");
     assert!(node1.replica_unseeded(0), "still unseeded before catch-up");
+    // #3774: Blank/Membership entries the replacement applies while catching
+    // up advance `last_applied` without restoring workflow state; the mark
+    // holds until it applies through a leader-confirmed commit position.
+    // This interim check is best-effort; the rule is pinned deterministically by
+    // `reseed_requires_the_bound_member_past_a_confirmed_catch_up` and
+    // `awaiting_leader_state_tests`.
+    for _ in 0..50 {
+        let cur = node1
+            .raft_registry()
+            .get(0)
+            .expect("the replacement member");
+        if cur.awaiting_leader_state() {
+            assert!(
+                node1.replica_unseeded(0),
+                "a member short of the confirmed catch-up boundary stays unseeded"
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
     let proc2 = ProcessBuilder::new("unseeded-generation-2")
         .start_event("s")
         .end_event("e")
@@ -17183,6 +17202,44 @@ async fn concurrent_duplicate_promotion_announcements_rebuild_the_receiver_once(
             .load(std::sync::atomic::Ordering::SeqCst),
         after
     );
+    part0.raft.shutdown().await.ok();
+    if let Some(p) = node1.raft_registry().get(0) {
+        p.raft.shutdown().await.ok();
+    }
+}
+
+/// #3773: a completed adoption is bound to the live receiver member. After
+/// that core shuts down, a duplicate announcement must not answer "followed"
+/// on the recorded adoption alone (red before the fix: it answered `true`
+/// with no core able to receive replication). Once the recovery supervisor
+/// installs a live receiver, the duplicate is acknowledged again.
+#[tokio::test]
+async fn a_duplicate_announcement_after_the_adopted_core_shut_down_is_refused() {
+    let (_node0, node1, part0, _part1) = two_node_p0_group(ReplicationMode::LeaderDurable).await;
+    assert!(node1.handle_promotion(0, 7, 0).await);
+    assert!(node1.adopted_receiver_live(0));
+    let adopted = node1.raft_registry().get(0).expect("the adopted receiver");
+    adopted
+        .raft
+        .shutdown()
+        .await
+        .expect("drive the adopted receiver to shutdown");
+    assert!(
+        !node1.adopted_receiver_live(0),
+        "a shut-down receiver invalidates the completed adoption"
+    );
+    assert!(
+        !node1.handle_promotion(0, 7, 0).await,
+        "no live receiver: the duplicate is refused"
+    );
+    assert_eq!(node1.receiver_adopted_for(0), Some((7, 0)), "pin kept");
+    // The recovery supervisor replaces the member with a live receiver.
+    let recovered = node1.recover_shutdown_partitions_once().await;
+    assert!(recovered.contains(&0), "{recovered:?}");
+    let live = node1.raft_registry().get(0).expect("a live receiver");
+    assert!(!Arc::ptr_eq(&live, &adopted) && !live.is_shutdown());
+    assert!(node1.adopted_receiver_live(0), "the replacement is bound");
+    assert!(node1.handle_promotion(0, 7, 0).await, "acknowledged again");
     part0.raft.shutdown().await.ok();
     if let Some(p) = node1.raft_registry().get(0) {
         p.raft.shutdown().await.ok();

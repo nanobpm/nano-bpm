@@ -3061,22 +3061,51 @@ components:
             Present only when the pre-update snapshot could not be taken
             (best-effort): the update still proceeded, but no restore point was
             created.
+        lockfileFromPack:
+          type: boolean
+          description: >-
+            True when the pack ships an `npm-shrinkwrap.json`, which the overlay
+            installs as the project's `package-lock.json`; the refresh then runs
+            `npm ci` against it.
+        lockfileDiscarded:
+          type: boolean
+          description: >-
+            True when the pack ships no lockfile but changed `package.json`, so
+            the project's stale `package-lock.json` is discarded (removed on
+            apply; the checkpoint keeps a copy) and re-resolved by `npm install`.
         postUpdate:
           $ref: '#/components/schemas/PostUpdateOutcome'
     PostUpdateOutcome:
       type: object
       description: >-
         Outcome of the automatic refresh run after a clean template apply
-        (`npm install` + `urban gen`), so the updated project is immediately
-        runnable without those two manual steps. Present only on a clean apply
-        (no conflicts); omitted for a dry run or when conflicts remain.
-      required: [installedDeps, generated]
+        (`npm ci` / `npm install` + `urban gen`), so the updated project is
+        immediately runnable without those manual steps. Present only on a
+        clean apply (no conflicts); omitted for a dry run or when conflicts
+        remain. A failed dependency install is blocking: `ok` is false and
+        `error` says what to run.
+      required: [ok, installedDeps, generated]
       properties:
+        ok:
+          type: boolean
+          description: >-
+            False when the refresh left the project unable to run (a failed
+            dependency install). The overlay files are written regardless.
+        error:
+          type: string
+          description: >-
+            The blocking failure when `ok` is false, naming the command to run
+            in the project.
         installedDeps:
           type: boolean
           description: >-
-            True when `npm install` ran to materialise dependencies the update
-            introduced or bumped out of the installed range.
+            True when `npm ci` / `npm install` ran to materialise dependencies
+            the update introduced or bumped out of the installed range.
+        cleanInstall:
+          type: boolean
+          description: >-
+            True when the install was an exact `npm ci` from the lockfile the
+            pack shipped (`npm-shrinkwrap.json`).
         generated:
           type: boolean
           description: >-
@@ -3086,9 +3115,8 @@ components:
           type: array
           items: { type: string }
           description: >-
-            Non-fatal problems (npm/urban unavailable, an install or gen
-            failure). The overlay itself still succeeded; these tell the maker
-            what to re-run by hand.
+            Non-fatal problems (urban unavailable, a gen failure). The overlay
+            itself still succeeded; these tell the maker what to re-run by hand.
     ActiveRunConfigRequest:
       type: object
       properties:

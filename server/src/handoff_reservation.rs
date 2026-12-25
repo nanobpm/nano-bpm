@@ -56,28 +56,13 @@ pub(crate) fn same_handoff_reservation(
     }
 }
 
-/// Whether the reservation `held` for a partition still belongs to the
-/// hand-off `offered` by `incumbent_node` (#4303 review). A handler for an
-/// older (or another incumbent's) offer whose reservation was replaced must
-/// stop before it retires a core or deletes the member directory.
-pub(crate) fn handoff_offer_current(
-    held: Option<HandoffReservation>,
-    offered: u64,
-    incumbent_node: Option<u64>,
-) -> bool {
-    held.is_some_and(|h| h.offered == offered && h.incumbent_node == incumbent_node)
-}
-
-/// Whether `partition`'s authoritative promotion register is still the one
-/// the hand-off ACK observed when it reserved (#4303 review). A local
-/// self-promotion or an adopted peer promotion replaces the register while
-/// leaving the hand-off reservation untouched; the older ACK must then stop
-/// before it retires the newer core or confirms.
-pub(crate) fn handoff_lineage_current(
-    at_reservation: Option<(u64, u64)>,
-    now: Option<(u64, u64)>,
-) -> bool {
-    at_reservation == now
+/// The hand-off an ACK handler acts for (#4303, R9232): the incumbent's
+/// offer and the promotion register the handler saw when it reserved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HandoffOffer {
+    pub(crate) incumbent_node: Option<u64>,
+    pub(crate) offered: u64,
+    pub(crate) seen_register: Option<(u64, u64)>,
 }
 
 /// Whether an accepted hand-off ACK offering promotion epoch `offered` may
@@ -99,35 +84,65 @@ impl ServerImpl {
             .copied()
     }
 
-    /// [`handoff_offer_current`] plus [`handoff_lineage_current`]: the offer
-    /// is still reserved AND no promotion replaced the lineage since `seen`.
-    /// Call under the partition's rebuild lock.
-    pub(crate) fn handoff_still_current(
+    /// The collector of [`crate::handoff_teardown_guard::handoff_teardown_decision`]
+    /// (#4303, R9232): re-reads the in-memory reservation, the promotion
+    /// register, the persisted adoption/intent record and the installed core
+    /// of `partition`, then decides whether the hand-off `incumbent_node`
+    /// offered at `offered` may still retire the receiver core, delete the
+    /// member directory or confirm. Call under the partition's rebuild lock,
+    /// immediately before the destructive step. `seen` is the register the
+    /// ACK observed when it reserved.
+    pub(crate) fn handoff_teardown_decision(
         &self,
+        step: crate::handoff_teardown_guard::Step,
         partition: u64,
         offered: u64,
         incumbent_node: Option<u64>,
         seen: Option<(u64, u64)>,
-    ) -> bool {
-        self.handoff_offer_is_current(partition, offered, incumbent_node)
-            && handoff_lineage_current(seen, self.promotion_register(partition))
-    }
-
-    /// [`handoff_offer_current`] against this node's in-memory reservation
-    /// of `partition`. Call under the partition's rebuild lock.
-    pub(crate) fn handoff_offer_is_current(
-        &self,
-        partition: u64,
-        offered: u64,
-        incumbent_node: Option<u64>,
-    ) -> bool {
-        let held = self
+    ) -> Result<(), crate::handoff_teardown_guard::Refusal> {
+        use crate::handoff_teardown_guard::{InstalledCore, RecordView, TeardownView};
+        let reserved = self
             .handoff_reservation
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&partition)
-            .copied();
-        handoff_offer_current(held, offered, incumbent_node)
+            .map(|h| (h.incumbent_node, h.offered));
+        let root = self.observer_promotion_root();
+        let record = match root.as_deref().map(crate::adopted_lineage::read_record) {
+            None | Some(Ok(None)) => RecordView::NoEntry,
+            Some(Err(_)) => RecordView::Unreadable,
+            Some(Ok(Some(r))) => match r.of(partition) {
+                None => RecordView::NoEntry,
+                Some(e) if e.handoff_reserved => RecordView::Reserved {
+                    incumbent: e.leader,
+                    offered: e.offered_handoff_epoch(),
+                },
+                Some(_) => RecordView::Adopted,
+            },
+        };
+        let installed = match self.raft.get(partition) {
+            None => InstalledCore::Absent,
+            Some(c) if self.is_durable_handoff_receiver(partition, &c) => {
+                let (incumbent, offered) = self.durable_handoff_receiver_binding(partition);
+                InstalledCore::Receiver { incumbent, offered }
+            }
+            Some(_) => InstalledCore::Other,
+        };
+        let view = TeardownView {
+            reserved,
+            seen_register: seen,
+            register: self.promotion_register(partition),
+            record_required: root.is_some()
+                && self.replication_mode == crate::ReplicationMode::LeaderDurable,
+            record,
+            installed,
+        };
+        crate::handoff_teardown_guard::handoff_teardown_decision(
+            step,
+            incumbent_node,
+            offered,
+            &view,
+        )
     }
 
     /// Requester side: durably reserve the hand-off promotion epoch, at least
@@ -176,36 +191,6 @@ impl ServerImpl {
 #[cfg(test)]
 mod offer_currency_tests {
     use super::*;
-
-    fn res(offered: u64, node: Option<u64>) -> Option<HandoffReservation> {
-        Some(HandoffReservation {
-            offered,
-            incumbent_node: node,
-            epoch: offered,
-        })
-    }
-
-    /// Overlapping ACKs (#4303 review): offer 11's handler resumes after offer
-    /// 13 replaced its reservation; it must not proceed.
-    #[test]
-    fn an_overlapping_older_ack_is_not_current() {
-        assert!(!handoff_offer_current(res(13, Some(2)), 11, Some(2)));
-        assert!(!handoff_offer_current(res(11, Some(3)), 11, Some(2)));
-        assert!(!handoff_offer_current(None, 11, Some(2)));
-        assert!(handoff_offer_current(res(11, Some(2)), 11, Some(2)));
-    }
-
-    /// #4303 review: offer 11's ACK pauses after reservation while a local
-    /// self-promotion (or an adopted peer promotion) replaces the register;
-    /// the reservation is unchanged, but the ACK must not proceed.
-    #[test]
-    fn a_promotion_after_the_reservation_stops_the_older_ack() {
-        assert!(!handoff_lineage_current(Some((10, 2)), Some((12, 0))));
-        assert!(!handoff_lineage_current(Some((10, 2)), Some((12, 3))));
-        assert!(!handoff_lineage_current(None, Some((1, 0))));
-        assert!(handoff_lineage_current(Some((10, 2)), Some((10, 2))));
-        assert!(handoff_lineage_current(None, None));
-    }
 
     /// #4303 review: the newer hand-off at (13, me) finished before the former incumbent's epoch-10 ACK (offer 11)
     /// arrives; it must be refused before anything is reserved.

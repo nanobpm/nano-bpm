@@ -1,0 +1,389 @@
+//! Consistency digests of engine state (ADR 0074 section 4, #4332).
+//!
+//! A standby is `ready` only when its engine state equals the source's at one
+//! journal position both sides name. Two digests answer that question:
+//!
+//! * [`full_engine_digest`] hashes the canonical snapshot encoding (ordered
+//!   collections, see `tests/canonical_snapshot_encoding.rs`) **without** the
+//!   wall-clock `now` and the node-local Raft applied record. Both sides must
+//!   run the same release: a release that adds a field changes the encoding.
+//! * [`neutral_engine_digest`] hashes a release-neutral projection: the keys of
+//!   every instance, job, timer, incident and message subscription with their
+//!   states. Releases that only change the snapshot format agree on it.
+//!
+//! [`ConsistencyHasher`] is the one hash both digests (and the read-model's
+//! per-table digest) use, so a peer on another release computes the same value
+//! for the same input. It is a 128-bit FNV-1a: deterministic, dependency-free
+//! and stable across platforms. It detects divergence; it is not a defence
+//! against an adversary who forges state.
+
+use std::io;
+
+use crate::engine::EngineSnapshot;
+use crate::state::State;
+
+/// The digest format revision. Bump it if the hash or either projection
+/// changes, so peers on different releases compare like with like.
+pub const DIGEST_FORMAT: u32 = 1;
+
+/// Streaming 128-bit FNV-1a. Implements [`io::Write`] so a serializer can feed
+/// it directly: a digest never materialises the encoding, whatever the state
+/// size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConsistencyHasher {
+    state: u128,
+}
+
+const FNV128_OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+const FNV128_PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+
+impl Default for ConsistencyHasher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ConsistencyHasher {
+    /// A fresh hasher at the FNV offset basis.
+    pub fn new() -> Self {
+        Self {
+            state: FNV128_OFFSET,
+        }
+    }
+
+    /// Feeds raw bytes.
+    pub fn update(&mut self, bytes: &[u8]) {
+        let mut h = self.state;
+        for b in bytes {
+            h ^= u128::from(*b);
+            h = h.wrapping_mul(FNV128_PRIME);
+        }
+        self.state = h;
+    }
+
+    /// Feeds a length-prefixed byte string, so adjacent fields cannot shift
+    /// bytes between each other and still collide.
+    pub fn update_field(&mut self, bytes: &[u8]) {
+        self.update(&(bytes.len() as u64).to_le_bytes());
+        self.update(bytes);
+    }
+
+    /// Feeds a `u64` as fixed-width little-endian bytes.
+    pub fn update_u64(&mut self, v: u64) {
+        self.update(&v.to_le_bytes());
+    }
+
+    /// The digest so far.
+    pub fn finish(&self) -> u128 {
+        self.state
+    }
+}
+
+impl io::Write for ConsistencyHasher {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The snapshot fields the full digest covers: everything except `now` (a
+/// wall-clock reading, not state) and `raft_applied` (node-local replication
+/// bookkeeping).
+#[derive(serde::Serialize)]
+struct DigestView<'a> {
+    state: &'a State,
+    partition_id: u64,
+    next_local: u64,
+    num_partitions: u64,
+    start_dispatch_rr: u64,
+}
+
+/// Full engine digest: same-release peers holding equal state agree on it.
+///
+/// Streams the canonical JSON encoding through the hasher, so memory stays
+/// bounded by the serializer's stack, not by the state size.
+pub fn full_engine_digest(snapshot: &EngineSnapshot) -> Result<u128, serde_json::Error> {
+    let mut hasher = ConsistencyHasher::new();
+    hasher.update_u64(u64::from(DIGEST_FORMAT));
+    serde_json::to_writer(
+        &mut hasher,
+        &DigestView {
+            state: &snapshot.state,
+            partition_id: snapshot.partition_id,
+            next_local: snapshot.next_local,
+            num_partitions: snapshot.num_partitions,
+            start_dispatch_rr: snapshot.start_dispatch_rr,
+        },
+    )?;
+    Ok(hasher.finish())
+}
+
+/// Hashes one `(section, key, state)` record of the neutral projection. The
+/// state is its serde name (a fieldless enum serializes to its variant name),
+/// which is what stays stable across releases.
+fn neutral_record<S: serde::Serialize>(
+    hasher: &mut ConsistencyHasher,
+    section: u8,
+    key: u64,
+    state: &S,
+) -> Result<(), serde_json::Error> {
+    hasher.update(&[section]);
+    hasher.update_u64(key);
+    let mut inner = ConsistencyHasher::new();
+    serde_json::to_writer(&mut inner, state)?;
+    hasher.update(&inner.finish().to_le_bytes());
+    Ok(())
+}
+
+/// Release-neutral engine digest: the keys of every process instance, job,
+/// timer, incident and message subscription with their states, in key order.
+///
+/// Peers on different releases compare this one: it ignores every field a
+/// release may add, rename or re-encode, and still fails on a missing, extra
+/// or differently-stated entity.
+pub fn neutral_engine_digest(state: &State) -> Result<u128, serde_json::Error> {
+    let mut hasher = ConsistencyHasher::new();
+    hasher.update_u64(u64::from(DIGEST_FORMAT));
+    hasher.update_u64(state.instances.len() as u64);
+    for (key, instance) in state.instances.iter() {
+        neutral_record(&mut hasher, 1, *key, &instance.state)?;
+    }
+    hasher.update_u64(state.jobs.len() as u64);
+    for (key, job) in state.jobs.iter() {
+        neutral_record(&mut hasher, 2, *key, &job.state)?;
+    }
+    hasher.update_u64(state.timers.len() as u64);
+    for (key, timer) in state.timers.iter() {
+        neutral_record(&mut hasher, 3, *key, &timer.state)?;
+    }
+    hasher.update_u64(state.incidents.len() as u64);
+    for (key, incident) in state.incidents.iter() {
+        neutral_record(&mut hasher, 4, *key, &incident.state)?;
+    }
+    hasher.update_u64(state.message_subscriptions.len() as u64);
+    for (key, sub) in state.message_subscriptions.iter() {
+        neutral_record(&mut hasher, 5, *key, &sub.state)?;
+    }
+    Ok(hasher.finish())
+}
+
+/// Which engine digest two peers compare.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EngineDigestKind {
+    /// Same release on both sides: the full digest.
+    Full,
+    /// Different releases: the release-neutral projection.
+    Neutral,
+}
+
+impl EngineDigestKind {
+    /// The digest two peers compare, given their release versions.
+    pub fn for_releases(ours: &str, theirs: &str) -> Self {
+        if ours == theirs {
+            Self::Full
+        } else {
+            Self::Neutral
+        }
+    }
+}
+
+/// The engine digest of `kind` for `snapshot`.
+pub fn engine_digest(
+    snapshot: &EngineSnapshot,
+    kind: EngineDigestKind,
+) -> Result<u128, serde_json::Error> {
+    match kind {
+        EngineDigestKind::Full => full_engine_digest(snapshot),
+        EngineDigestKind::Neutral => neutral_engine_digest(&snapshot.state),
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test code; the production deny-unwrap gate applies to the library"
+)]
+mod tests {
+    use super::*;
+    use crate::{Command, Engine, ProcessBuilder};
+
+    const T0: u64 = 1_700_000_000_000;
+
+    fn engine_with(n: u64) -> Engine {
+        let mut engine = Engine::new();
+        let def = ProcessBuilder::new("p")
+            .start_event("s")
+            .service_task("t", "work")
+            .end_event("e")
+            .connect("s", "t")
+            .connect("t", "e")
+            .build()
+            .expect("build");
+        engine
+            .apply_command_at(Command::DeployProcess(def), T0)
+            .expect("deploy");
+        for i in 0..n {
+            engine
+                .apply_command_at(Command::create_instance("p"), T0 + 1 + i)
+                .expect("create");
+        }
+        engine
+    }
+
+    #[test]
+    fn fnv128_matches_the_reference_vectors() {
+        // FNV-1a 128 reference values (draft-eastlake-fnv).
+        assert_eq!(ConsistencyHasher::new().finish(), FNV128_OFFSET);
+        let mut h = ConsistencyHasher::new();
+        h.update(b"a");
+        assert_eq!(h.finish(), 0xd228_cb69_6f1a_8caf_7891_2b70_4e4a_8964_u128);
+    }
+
+    #[test]
+    fn equal_states_agree_and_now_is_ignored() {
+        let a = engine_with(5);
+        let b = engine_with(5);
+        let mut sa = a.snapshot();
+        let sb = b.snapshot();
+        sa.now = sa.now.wrapping_add(123_456);
+        sa.raft_applied = Some((7, "node-local".to_string()));
+        assert_eq!(
+            full_engine_digest(&sa).unwrap(),
+            full_engine_digest(&sb).unwrap()
+        );
+        assert_eq!(
+            neutral_engine_digest(&sa.state).unwrap(),
+            neutral_engine_digest(&sb.state).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_missing_instance_fails_both_digests() {
+        let a = engine_with(5).snapshot();
+        let b = engine_with(4).snapshot();
+        assert_ne!(
+            full_engine_digest(&a).unwrap(),
+            full_engine_digest(&b).unwrap()
+        );
+        assert_ne!(
+            neutral_engine_digest(&a.state).unwrap(),
+            neutral_engine_digest(&b.state).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_changed_job_state_fails_both_digests() {
+        let a = engine_with(2);
+        let mut b = engine_with(2);
+        b.apply_command_at(
+            Command::activate_jobs("work", "w", 1, 60_000, T0 + 100),
+            T0 + 100,
+        )
+        .expect("activate");
+        let (sa, sb) = (a.snapshot(), b.snapshot());
+        assert_ne!(
+            full_engine_digest(&sa).unwrap(),
+            full_engine_digest(&sb).unwrap()
+        );
+        assert_ne!(
+            neutral_engine_digest(&sa.state).unwrap(),
+            neutral_engine_digest(&sb.state).unwrap()
+        );
+    }
+
+    #[test]
+    fn the_neutral_digest_ignores_fields_outside_the_projection() {
+        // A field a newer release adds or re-encodes (here: a job's worker
+        // string) changes the full digest but not the neutral one.
+        let a = engine_with(1).snapshot();
+        let mut b = a.clone();
+        let (key, job) = b
+            .state
+            .jobs
+            .iter()
+            .next()
+            .map(|(k, j)| (*k, j.clone()))
+            .unwrap();
+        let mut job = job;
+        job.worker = Some("renamed-by-a-newer-release".into());
+        b.state.jobs.insert(key, job);
+        assert_ne!(
+            full_engine_digest(&a).unwrap(),
+            full_engine_digest(&b).unwrap()
+        );
+        assert_eq!(
+            neutral_engine_digest(&a.state).unwrap(),
+            neutral_engine_digest(&b.state).unwrap()
+        );
+    }
+
+    #[test]
+    fn the_kind_follows_the_releases() {
+        assert_eq!(
+            EngineDigestKind::for_releases("1.2.0", "1.2.0"),
+            EngineDigestKind::Full
+        );
+        assert_eq!(
+            EngineDigestKind::for_releases("1.2.0", "1.3.0"),
+            EngineDigestKind::Neutral
+        );
+    }
+
+    /// Time of both engine digests over one million instances, each parked on
+    /// a job (reported in the PR for #4332). Run by hand:
+    /// `cargo test --release --features serde --lib digest_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "measurement: builds a million-job engine"]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a hand-run measurement reads the wall clock and its size from the environment"
+    )]
+    fn digest_cost_on_a_million_jobs() {
+        let build = std::time::Instant::now();
+        let n: u64 = std::env::var("NANO_DIGEST_JOBS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1_000_000);
+        // Driving a million commands through the engine is far slower than
+        // the digest; replicate one instance and its job under fresh keys.
+        let mut snapshot = engine_with(1).snapshot();
+        let (ik, instance) = snapshot
+            .state
+            .instances
+            .iter()
+            .next()
+            .map(|(k, v)| (*k, v.clone()))
+            .unwrap();
+        let (jk, job) = snapshot
+            .state
+            .jobs
+            .iter()
+            .next()
+            .map(|(k, v)| (*k, v.clone()))
+            .unwrap();
+        for i in 1..n {
+            let (mut inst, mut j) = (instance.clone(), job.clone());
+            inst.key = ik + 2 * n + i;
+            j.key = jk + 4 * n + i;
+            j.instance_key = inst.key;
+            snapshot.state.instances.insert(inst.key, inst);
+            snapshot.state.jobs.insert(j.key, j);
+        }
+        assert_eq!(snapshot.state.jobs.len() as u64, n);
+        eprintln!("built {n} instances + jobs in {:?}", build.elapsed());
+        let start = std::time::Instant::now();
+        let full = full_engine_digest(&snapshot).unwrap();
+        eprintln!("full engine digest: {:?} ({full:032x})", start.elapsed());
+        let start = std::time::Instant::now();
+        let neutral = neutral_engine_digest(&snapshot.state).unwrap();
+        eprintln!(
+            "neutral engine digest: {:?} ({neutral:032x})",
+            start.elapsed()
+        );
+    }
+}

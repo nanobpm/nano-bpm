@@ -103,6 +103,16 @@ export function projectsNewlyUpdatable(
   });
 }
 
+/// The blocking post-update refresh failure (#4427) of an applied plan, or
+/// `null` when the refresh succeeded or did not run. The overlay files are
+/// written either way, but a failed dependency install leaves the project
+/// unable to run, so every caller (batch summary, batch continuation,
+/// stop/update/restart) must treat it as a failed update — never a success.
+export function postUpdateFailure(plan: UpdatePlan): string | null {
+  if (plan.postUpdate?.ok !== false) return null;
+  return plan.postUpdate.error ?? "Dependency install failed.";
+}
+
 /// One project's outcome in an "Update all" batch: the plan the apply returned
 /// (or the error that aborted it).
 export type BatchItemResult = {
@@ -124,7 +134,7 @@ export function summarizeBatch(results: BatchItemResult[]): {
   const conflicted: string[] = [];
   const errored: string[] = [];
   for (const r of results) {
-    if (r.error) {
+    if (r.error || (r.plan && postUpdateFailure(r.plan) !== null)) {
       errored.push(r.name);
     } else if (r.plan && r.plan.conflicts.length > 0) {
       conflicted.push(r.name);
