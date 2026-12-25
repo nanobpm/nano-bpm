@@ -1548,13 +1548,12 @@ impl ReadModel {
         }
         let cancelled = Arc::new(AtomicBool::new(false));
         let _cancel = CancelOnDrop(Arc::clone(&cancelled));
-        let permit = permits
-            .acquire()
+        let permit = nanobpmn_read_model::hold::waiting_for("a search permit", permits.acquire())
             .await
             .map_err(|_| AgentSearchFailure::Closed)?;
         // The permit moves into the blocking task, so a cancelled caller still
         // holds it until the blocking work really ends.
-        tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(nanobpmn_read_model::hold::propagate(move || {
             let _permit = permit;
             if cancelled.load(Ordering::SeqCst) {
                 return Ok(None);
@@ -1571,7 +1570,7 @@ impl ReadModel {
             })
             .map(|read| read.map(finish))
             .map_err(AgentSearchFailure::Read)
-        })
+        }))
         .await
         .map_err(|_| AgentSearchFailure::Join)?
     }
@@ -2731,6 +2730,16 @@ impl ReadModel {
     /// Total process instances across every shard (`COUNT(*)` per shard).
     pub fn instance_count(&self) -> usize {
         self.topo().shards.iter().map(|s| s.instance_count()).sum()
+    }
+
+    /// [`Self::instance_count`] that never queues behind a shard's writer
+    /// (#4392), for searches.
+    pub fn instance_count_nonblocking(&self) -> usize {
+        self.topo()
+            .shards
+            .iter()
+            .map(|s| s.instance_count_nonblocking())
+            .sum()
     }
 
     /// One newest-first page across every shard: each shard contributes at

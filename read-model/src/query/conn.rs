@@ -24,17 +24,21 @@
 //!   (`NANOBPMN_READ_POOL_SIZE`, default [`DEFAULT_READ_POOL_SIZE`], minimum [`MIN_READ_POOL_SIZE`]).
 //!   They open lazily on demand; a caller that finds every connection busy
 //!   waits for one to be returned (it never falls back to the writer lock).
+//! * **Whole-table reads** (#4392) use a second pool of [`SCAN_POOL_SIZE`]
+//!   connections, so they never take a reader an indexed search needs.
 //! * **In-memory stores** (no path, `:memory:`, `file:` URIs — see
 //!   `search_file_for` in `store.rs`) cannot be reopened as the same database,
 //!   so they keep reading through the single shared connection. That is the
 //!   engine-wasm path, which is unchanged.
 
+use std::panic::Location;
 use std::sync::{Condvar, Mutex};
 
 use rusqlite::Connection;
 
 use super::ReadModelError;
 use crate::ReadStore;
+use crate::hold::{self, HeldGuard, Timer};
 
 /// Pool size used when `NANOBPMN_READ_POOL_SIZE` is unset or invalid.
 pub const DEFAULT_READ_POOL_SIZE: usize = 4;
@@ -56,6 +60,16 @@ fn parse_pool_size(raw: Option<&str>) -> usize {
         .map_or(DEFAULT_READ_POOL_SIZE, |n| n.max(MIN_READ_POOL_SIZE))
 }
 
+/// Connections for reads that may walk a whole table (#4392). They are apart
+/// from the read pool, so such reads wait only for each other.
+pub const SCAN_POOL_SIZE: usize = 2;
+
+thread_local! {
+    /// Pooled connections this thread holds. A thread that already holds one
+    /// never waits for another (it could be waiting for itself).
+    static HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(Default)]
 struct PoolState {
     idle: Vec<Connection>,
@@ -64,6 +78,7 @@ struct PoolState {
 
 /// A bounded pool of read-only connections to one WAL database file.
 pub(crate) struct ReadPool {
+    what: &'static str,
     file: String,
     size: usize,
     state: Mutex<PoolState>,
@@ -72,7 +87,12 @@ pub(crate) struct ReadPool {
 
 impl ReadPool {
     pub(crate) fn new(file: String, size: usize) -> Self {
+        Self::named("read pool", file, size)
+    }
+
+    pub(crate) fn named(what: &'static str, file: String, size: usize) -> Self {
         Self {
+            what,
             file,
             size: size.max(1),
             state: Mutex::new(PoolState::default()),
@@ -90,30 +110,76 @@ impl ReadPool {
         Ok(conn)
     }
 
+    fn checked_out(&self, conn: Connection, at: &'static Location<'static>) -> PooledConn<'_> {
+        HELD.with(|h| h.set(h.get().saturating_add(1)));
+        PooledConn {
+            pool: self,
+            at,
+            since: Timer::start(),
+            conn: Some(conn),
+        }
+    }
+
     /// Takes an idle connection, opens a new one under the bound, or waits for
-    /// one to be returned.
+    /// one to be returned. A thread that already holds a pooled connection
+    /// opens one past the bound instead of waiting (closed on return).
+    #[track_caller]
     fn acquire(&self) -> rusqlite::Result<PooledConn<'_>> {
+        let at = Location::caller();
+        let nested = HELD.with(|h| h.get() > 0);
+        let mut waited = None;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let idle = loop {
+            if let Some(conn) = state.idle.pop() {
+                break Some(conn);
+            }
+            if nested || state.opened < self.size {
+                state.opened = state.opened.saturating_add(1);
+                break None;
+            }
+            waited.get_or_insert_with(Timer::start);
+            state = self.returned.wait(state).unwrap_or_else(|e| e.into_inner());
+        };
+        drop(state);
+        if let Some(since) = waited {
+            hold::record_wait(
+                &format!("{} (all {} connections busy)", self.what, self.size),
+                since.elapsed(),
+            );
+        }
+        let conn = match idle {
+            Some(conn) => conn,
+            None => match self.open() {
+                Ok(conn) => conn,
+                Err(e) => {
+                    self.forget_one();
+                    match self.wait_for_open_one(nested) {
+                        Some(conn) => conn,
+                        None => return Err(e),
+                    }
+                }
+            },
+        };
+        Ok(self.checked_out(conn, at))
+    }
+
+    /// After a failed open (e.g. descriptor exhaustion): waits for one of the
+    /// connections this pool already has. `None` when it has none, or when the
+    /// caller holds one itself and could be waiting for itself.
+    fn wait_for_open_one(&self, nested: bool) -> Option<Connection> {
+        let since = Timer::start();
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if let Some(conn) = state.idle.pop() {
-                return Ok(PooledConn {
-                    pool: self,
-                    conn: Some(conn),
-                });
-            }
-            if state.opened < self.size {
-                state.opened += 1;
                 drop(state);
-                return match self.open() {
-                    Ok(conn) => Ok(PooledConn {
-                        pool: self,
-                        conn: Some(conn),
-                    }),
-                    Err(e) => {
-                        self.forget_one();
-                        Err(e)
-                    }
-                };
+                hold::record_wait(
+                    &format!("{} (a connection could not be opened)", self.what),
+                    since.elapsed(),
+                );
+                return Some(conn);
+            }
+            if nested || state.opened == 0 {
+                return None;
             }
             state = self.returned.wait(state).unwrap_or_else(|e| e.into_inner());
         }
@@ -123,7 +189,8 @@ impl ReadPool {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.opened = state.opened.saturating_sub(1);
         drop(state);
-        self.returned.notify_one();
+        // Every waiter: one in `wait_for_open_one` must notice an empty pool.
+        self.returned.notify_all();
     }
 
     #[cfg(test)]
@@ -133,8 +200,10 @@ impl ReadPool {
 }
 
 /// A connection checked out of a [`ReadPool`]; returned on drop.
-struct PooledConn<'p> {
+pub(crate) struct PooledConn<'p> {
     pool: &'p ReadPool,
+    at: &'static Location<'static>,
+    since: Timer,
     conn: Option<Connection>,
 }
 
@@ -143,25 +212,103 @@ impl Drop for PooledConn<'_> {
         let Some(conn) = self.conn.take() else {
             return;
         };
-        // A connection left inside a transaction (the rollback itself failed)
-        // would pin a stale snapshot: close it instead of reusing it.
+        HELD.with(|h| h.set(h.get().saturating_sub(1)));
+        hold::released(self.pool.what, self.at, self.since);
+        // End the snapshot `read_conn` opened. A connection still inside a
+        // transaction (the rollback itself failed) would pin a stale snapshot:
+        // close it instead of reusing it.
         if !conn.is_autocommit() {
+            let _ = conn.execute_batch("ROLLBACK");
+        }
+        let mut state = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
+        if conn.is_autocommit() && state.opened <= self.pool.size {
+            state.idle.push(conn);
+            drop(state);
+        } else {
+            drop(state);
             drop(conn);
             self.pool.forget_one();
             return;
         }
-        let mut state = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.idle.push(conn);
-        drop(state);
         self.pool.returned.notify_one();
     }
 }
 
+/// A connection for one read, see [`ReadStore::read_conn`].
+pub(crate) enum ReadConn<'a> {
+    /// An in-memory store's only connection.
+    Shared(HeldGuard<'a, Connection>),
+    Pooled(PooledConn<'a>),
+}
+
+impl std::ops::Deref for ReadConn<'_> {
+    type Target = Connection;
+
+    #[allow(
+        clippy::expect_used,
+        reason = "`PooledConn::conn` is only taken by its `Drop`"
+    )]
+    fn deref(&self) -> &Connection {
+        match self {
+            Self::Shared(conn) => conn,
+            Self::Pooled(p) => p.conn.as_ref().expect("connection present until drop"),
+        }
+    }
+}
+
 impl ReadStore {
+    /// The connection for a point or index-bounded read (#4392): a pooled
+    /// read-only one inside one read snapshot, never the writer connection,
+    /// so the read cannot queue behind an export batch, a prune or another
+    /// read. An in-memory store has only the shared connection.
+    #[track_caller]
+    pub(crate) fn read_conn(&self) -> ReadConn<'_> {
+        // The shared connection serves in-memory stores, and a file-backed one
+        // only when no reader is open and none can be opened.
+        self.pooled_from(self.read_pool.as_ref())
+            .unwrap_or_else(|| {
+                ReadConn::Shared(self.conn.lock().unwrap_or_else(|e| e.into_inner()))
+            })
+    }
+
+    /// The connection for a read that may walk a whole table: like
+    /// [`Self::read_conn`], from the separate scan pool. When that pool cannot
+    /// open a single connection it borrows a reader: holding the writer
+    /// connection for a whole scan would stall every other search.
+    #[track_caller]
+    pub(crate) fn scan_conn(&self) -> ReadConn<'_> {
+        self.pooled_from(self.scan_pool.as_ref())
+            .unwrap_or_else(|| self.read_conn())
+    }
+
+    /// [`Self::read_conn`] when an index bounds the read, else
+    /// [`Self::scan_conn`].
+    #[track_caller]
+    pub(crate) fn read_or_scan_conn(&self, bounded: bool) -> ReadConn<'_> {
+        if bounded {
+            self.read_conn()
+        } else {
+            self.scan_conn()
+        }
+    }
+
+    #[track_caller]
+    fn pooled_from<'a>(&'a self, pool: Option<&'a ReadPool>) -> Option<ReadConn<'a>> {
+        let pool = pool?;
+        let pooled = pool.acquire().map(ReadConn::Pooled);
+        pooled
+            .and_then(|c| c.execute_batch("BEGIN").map(|()| c))
+            .inspect_err(|e| {
+                tracing::warn!(error = %e, "read-model {} connection unavailable", pool.what);
+            })
+            .ok()
+    }
+
     /// Runs `f` against a connection suitable for read-only queries.
     ///
     /// `f` must not write: on a file-backed store the connection is a pooled
     /// read-only one (see the module docs). All of `f` sees one snapshot.
+    #[track_caller]
     pub fn with_read_conn<R>(
         &self,
         f: impl FnOnce(&Connection) -> Result<R, ReadModelError>,
@@ -266,6 +413,42 @@ mod tests {
                 let _ = std::fs::remove_file(format!("{}{suffix}", base.display()));
             }
         }
+    }
+
+    /// #4392 review: a reader that cannot open a connection waits for an open
+    /// one, and a scan borrows a reader; neither takes the writer connection.
+    #[test]
+    fn a_failed_open_never_takes_the_writer_connection() {
+        let path = scratch();
+        let mut store = ReadStore::open(Some(&path)).unwrap();
+        let mut pool = ReadPool::new(path.to_string_lossy().into_owned(), 2);
+        drop(pool.acquire().unwrap());
+        let missing = path
+            .with_extension("missing")
+            .to_string_lossy()
+            .into_owned();
+        pool.file = missing.clone();
+        store.read_pool = Some(pool);
+        store.scan_pool = Some(ReadPool::new(missing, 1));
+
+        let writer = store.conn.lock().unwrap();
+        let only = store.read_conn();
+        assert!(matches!(only, super::ReadConn::Pooled(_)));
+        let (tx, rx) = mpsc::channel();
+        let store = &store;
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                let scan = store.scan_conn();
+                tx.send(matches!(scan, super::ReadConn::Pooled(_))).unwrap();
+            });
+            // It has nowhere to go until the only open reader is returned.
+            assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+            drop(only);
+            let pooled = rx.recv_timeout(HANG);
+            drop(writer);
+            assert_eq!(pooled, Ok(true), "the scan queued for the writer");
+        });
+        cleanup(&path);
     }
 
     /// A long-running read (parked mid-query on a channel) blocks neither a
