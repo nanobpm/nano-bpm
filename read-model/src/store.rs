@@ -1814,6 +1814,24 @@ fn archive_correlation_upsert(cols: &str, select: &str, source: &str) -> String 
 /// v5: #3241 (`sequence_flow_ids_taken`).
 const TERMINAL_ARCHIVE_BACKFILL_VERSION: i64 = 5;
 
+/// #4331: an upgraded store recorded no batch times before now, so its clock
+/// coverage starts at its preserved cursor (the boundary anchor a base copy
+/// of an idle upgraded source tails from). Idempotent: it only fills absent
+/// keys, so it runs both before the schema version is published and on every
+/// current-version open (#4455 review: an interrupted upgrade).
+fn ensure_export_clock_meta(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO meta (k, v) \
+         SELECT ?1, v FROM meta WHERE k = 'exported_position'",
+        params![EXPORT_CLOCK_FLOOR_KEY],
+    )?;
+    conn.execute(
+        "INSERT OR IGNORE INTO meta (k, v) SELECT ?1, COUNT(*) FROM export_clock",
+        params![EXPORT_CLOCK_ROWS_KEY],
+    )?;
+    Ok(())
+}
+
 /// Ends a `BEGIN IMMEDIATE` transaction: COMMIT on `Ok`, ROLLBACK on any
 /// error — including a failed COMMIT (e.g. `SQLITE_BUSY`/IO on an attached
 /// archive), which otherwise leaves the shared connection inside an open
@@ -6616,6 +6634,9 @@ impl ReadStore {
             // a run crashed mid-restore; mint their keys on every open (an
             // index probe for `decision_instance_key = 0`, a no-op normally).
             assign_decision_instance_keys(conn)?;
+            // #4455 review: an upgrade interrupted after publishing the
+            // version must still get its clock metadata.
+            ensure_export_clock_meta(conn)?;
             return Ok(());
         }
         // Older (or legacy fingerprint-only) database: migrate forward without
@@ -6830,6 +6851,13 @@ impl ReadStore {
         if stored_version.is_none_or(|v| v < PROCESS_DEFINITION_IS_LATEST_SCHEMA_VERSION) {
             refresh_all_process_latest(conn)?;
         }
+        conn.execute(
+            "INSERT OR IGNORE INTO meta (k, v) VALUES ('exported_position', 0)",
+            [],
+        )?;
+        // Before the version is published, so an interrupted upgrade never
+        // leaves a current-version store without clock metadata (#4455 review).
+        ensure_export_clock_meta(conn)?;
         let new_version = stored_version.map_or(SCHEMA_VERSION, |v| v.max(SCHEMA_VERSION));
         conn.execute(
             "INSERT INTO meta (k, v) VALUES ('schema_version', ?1) \
@@ -6845,18 +6873,7 @@ impl ReadStore {
             "INSERT OR IGNORE INTO meta (k, v) VALUES ('exported_position', 0)",
             [],
         )?;
-        // #4331: an upgraded store recorded no batch times before now, so its
-        // clock coverage starts at its preserved cursor (the boundary anchor a
-        // base copy of an idle upgraded source tails from).
-        conn.execute(
-            "INSERT OR IGNORE INTO meta (k, v) \
-             SELECT ?1, v FROM meta WHERE k = 'exported_position'",
-            params![EXPORT_CLOCK_FLOOR_KEY],
-        )?;
-        conn.execute(
-            "INSERT OR IGNORE INTO meta (k, v) SELECT ?1, COUNT(*) FROM export_clock",
-            params![EXPORT_CLOCK_ROWS_KEY],
-        )?;
+        ensure_export_clock_meta(conn)?;
         Ok(())
     }
 
@@ -25173,6 +25190,40 @@ mod definition_xml_tests {
             })
         );
         assert!(store.export_clock_tail(0, 10).unwrap().is_none());
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// #4455 review: an upgrade interrupted after it published the current
+    /// schema version but before it wrote the clock metadata must still
+    /// anchor coverage at the cursor on the next (fast-path) open.
+    #[test]
+    fn interrupted_upgrade_still_anchors_clock_coverage() {
+        let path = std::env::temp_dir().join(format!(
+            "nanobpm-export-clock-interrupted-{}.sqlite",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            store
+                .export_at_time(Some(0), &[&created_event(1), &created_event(2)], 100)
+                .unwrap();
+            let conn = store.conn.lock().unwrap();
+            conn.execute_batch(
+                "DELETE FROM export_clock; \
+                 DELETE FROM meta WHERE k IN ('export_clock_floor', 'export_clock_rows');",
+            )
+            .unwrap();
+        }
+        let store = ReadStore::open(Some(&path)).unwrap();
+        assert_eq!(
+            store.export_clock_tail(2, 10).unwrap(),
+            Some(super::ExportClockTail {
+                exported: 2,
+                batches: vec![]
+            })
+        );
         drop(store);
         let _ = std::fs::remove_file(&path);
     }

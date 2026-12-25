@@ -358,8 +358,18 @@ async fn outbox_manifest() -> Result<Manifest, (StatusCode, String)> {
         }
     };
     // Hold the journal from the lowest position the standby will ask for:
-    // its read model's cursor, or the base position (#4331).
-    set_hold(manifest.read_model_position.min(manifest.base_position));
+    // its read model's cursor, or the base position (#4331). If compaction
+    // released the pre-copy hold while the copy streamed, the records it
+    // needs may be gone: refuse this copy and keep the release, so the next
+    // attach takes a new one (#4455 review).
+    if !finalize_copy_hold(manifest.read_model_position.min(manifest.base_position)) {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the segment hold was released while the base copy was taken; \
+             attach again to take a new one\n"
+                .into(),
+        ));
+    }
     *verified = Some(manifest.clone());
     Ok(manifest)
 }
@@ -377,11 +387,30 @@ struct Hold {
 
 static HOLD: std::sync::Mutex<Option<Hold>> = std::sync::Mutex::new(None);
 
-fn set_hold(acked: u64) {
-    *HOLD.lock().unwrap_or_else(|e| e.into_inner()) = Some(Hold {
+/// Sets the hold for a finished base copy, atomically with checking that
+/// the hold in place (the pre-copy hold, or a reused copy's) was not released
+/// meanwhile. Returns `false`, leaving the release in place, when it was.
+fn finalize_copy_hold(acked: u64) -> bool {
+    finalize_hold(&mut HOLD.lock().unwrap_or_else(|e| e.into_inner()), acked)
+}
+
+fn finalize_hold(hold: &mut Option<Hold>, acked: u64) -> bool {
+    if hold.is_some_and(|h| h.released) {
+        return false;
+    }
+    *hold = Some(Hold {
         acked,
         released: false,
     });
+    true
+}
+
+/// Releases the current hold: its copy can no longer be tailed, so the next
+/// attach takes a new one instead of reusing it (#4455 review).
+fn release_hold() {
+    if let Some(h) = HOLD.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        h.released = true;
+    }
 }
 
 /// Whether the current hold was released (`None`: no hold).
@@ -517,6 +546,10 @@ async fn tail(
                 .export_clock_tail(after, usize::try_from(max).unwrap_or(usize::MAX))
                 .map_err(|e| internal(&e))?
             else {
+                // Pruned clock coverage cannot come back: release the hold so
+                // the next attach regenerates the copy instead of handing out
+                // this one again (#4455 review).
+                release_hold();
                 return Err(recopy_reply(format!(
                     "the projection times no longer cover position {after}"
                 )));
@@ -543,7 +576,10 @@ async fn tail(
                         from += chunk.len() as u64;
                         records.extend(chunk);
                     }
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(recopy_reply(e)),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        release_hold();
+                        return Err(recopy_reply(e));
+                    }
                     // A seal raced the read: read again.
                     Err(e) if e.kind() == io::ErrorKind::Interrupted && retries < 8 => {
                         retries += 1;
@@ -1075,8 +1111,14 @@ fn follow_blocking(
     // model has projected the whole journal they are all projected, so reap
     // them now (#4455 review); otherwise the first round projects the rest
     // and retires their keys below.
-    if store.exported_position() as u64 >= shared.total_events.load(Ordering::Acquire) {
+    // `swept` stays false until the projection covers the journal recovered
+    // at startup; the first round that does reaps them once (#4455 review),
+    // so a live batch never scans the whole state.
+    let recovered_to = shared.total_events.load(Ordering::Acquire);
+    let mut swept = false;
+    if store.exported_position() as u64 >= recovered_to {
         engine.evict_completed();
+        swept = true;
     }
     loop {
         let own = shared.total_events.load(Ordering::Acquire);
@@ -1119,6 +1161,10 @@ fn follow_blocking(
             // does, so memory tracks live work, not completed traffic
             // (#4455 review).
             engine.evict_instances(&outcome.terminal_keys);
+        }
+        if !swept && store.exported_position() as u64 >= recovered_to {
+            engine.evict_completed();
+            swept = true;
         }
         let position = shared.total_events.load(Ordering::Acquire);
         let lag_events = batch.head.saturating_sub(position);
@@ -1212,6 +1258,33 @@ mod tests {
     /// A failed preflight (no registered source, or a refused copy such as
     /// a `local` document store) refuses before anything is deleted, even
     /// when the outbox holds an in-progress marker over live data.
+    /// #4455 review: a release observed while the copy was taken survives
+    /// finalization, so the copy is refused and the next attach recopies.
+    #[test]
+    fn finalizing_a_copy_keeps_a_release_seen_during_the_copy() {
+        let mut hold = Some(Hold {
+            acked: 5,
+            released: true,
+        });
+        assert!(!finalize_hold(&mut hold, 7));
+        assert_eq!(
+            hold,
+            Some(Hold {
+                acked: 5,
+                released: true
+            })
+        );
+        let mut none = None;
+        assert!(finalize_hold(&mut none, 7));
+        assert_eq!(
+            none,
+            Some(Hold {
+                acked: 7,
+                released: false
+            })
+        );
+    }
+
     #[test]
     fn failed_preflight_refuses_before_clearing() {
         let tmp = tempfile::tempdir().unwrap();
