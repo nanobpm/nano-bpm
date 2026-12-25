@@ -1,10 +1,15 @@
-//! #4404: crash-point matrix for the leader-durable hand-off (#4303).
+//! #4404: requester-side crash-point matrix for the leader-durable hand-off
+//! (#4303).
 //!
 //! The main-path tests in `observer_rf3.rs` crash the hand-off target once,
-//! after its voting role committed. This matrix crashes the requester's core
-//! AND the incumbent's core at every step of the hand-off, with and without a
-//! stale formed-epoch marker on disk, and checks the single-resumer
-//! invariant (ADR 0072) at each point:
+//! after its voting role committed. This matrix crashes the requester at every
+//! step of the hand-off (the incumbent's core is stopped too, but it is an
+//! in-memory observer and is neither recovered nor checked), with and without
+//! a stale formed-epoch marker on disk, and checks the requester side of the
+//! single-resumer invariant (ADR 0072) at each point. The voting role is
+//! taken with `initialize` on a fresh group, not a snapshot install and
+//! `change_voters_to` from a populated incumbent. The incumbent side is
+//! tracked in #4475.
 //!
 //! - before the voting role commits, the requester holds no lineage, so
 //!   recovery never resumes it as a voter; a re-driven hand-off still makes
@@ -24,8 +29,10 @@ enum CrashPoint {
     Reservation,
     /// The ACK rebuilt the receiver on an empty durable log.
     DurableRebuild,
-    /// The receiver's state was reset for the seed snapshot install.
-    SeedInstall,
+    /// The receiver was checked to start empty (`ensure_fresh_receiver_state`).
+    /// No snapshot is installed here: this only checks the receiver holds no
+    /// prior state before it takes the voting role.
+    EmptyReceiverCheck,
     /// The voting role (`change_voters_to` the requester) committed.
     Confirmation,
     /// The hand-off completed and retired the reservation record.
@@ -35,7 +42,7 @@ enum CrashPoint {
 const CRASH_POINTS: [CrashPoint; 5] = [
     CrashPoint::Reservation,
     CrashPoint::DurableRebuild,
-    CrashPoint::SeedInstall,
+    CrashPoint::EmptyReceiverCheck,
     CrashPoint::Confirmation,
     CrashPoint::Released,
 ];
@@ -81,7 +88,7 @@ async fn drive_to(node: &ServerImpl, p: u64, offer: u64, stop: CrashPoint) -> Op
         .ensure_fresh_receiver_state()
         .await
         .expect("it starts empty");
-    if stop == CrashPoint::SeedInstall {
+    if stop == CrashPoint::EmptyReceiverCheck {
         return None;
     }
     let mut members = std::collections::BTreeMap::new();
@@ -192,9 +199,10 @@ async fn crash_at(point: CrashPoint, stale_marker: bool) {
     shutdown_cluster(&nodes, handles).await;
 }
 
-/// #4404: crash the requester and the incumbent after every hand-off step,
-/// with and without a stale formed-epoch marker; exactly one member resumes
-/// and the receiver completes catch-up.
+/// #4404 (requester side only): crash the requester after every hand-off
+/// step, with and without a stale formed-epoch marker; the requester never
+/// resumes as a voter before its role commits, resumes exactly as the
+/// committed voter afterwards, and a re-driven hand-off still completes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_handoff_crash_at_any_step_leaves_one_resumable_voter() {
     for stale_marker in [false, true] {
