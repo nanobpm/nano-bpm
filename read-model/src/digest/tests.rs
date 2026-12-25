@@ -130,6 +130,42 @@ fn storage_bookkeeping_does_not_change_the_digest() {
     assert!(a.mismatches(&b).is_empty());
 }
 
+/// #4422: a store written before the derived lookup tables existed and its
+/// upgraded copy are at one schema version, so they compare in full.
+#[test]
+fn derived_lookup_tables_do_not_change_the_digest() {
+    let dir = TempDir::new("derived");
+    let (src, dst) = (dir.file("src.sqlite"), dir.file("dst.sqlite"));
+    seeded_store(&src, 5);
+    let derived: Vec<String> = {
+        let conn = Connection::open(&src).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name GLOB 'qx_*'")
+            .unwrap();
+        let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+        rows.collect::<rusqlite::Result<_>>().unwrap()
+    };
+    assert!(!derived.is_empty());
+    for t in &derived {
+        exec(&src, &format!("DROP TABLE \"{t}\""));
+    }
+    copy_store(&src, &dst);
+    drop(ReadStore::open(Some(&dst)).unwrap());
+    let upgraded = open_for_digest(&dst).unwrap();
+    for t in &derived {
+        let n: i64 = upgraded
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name = ?1",
+                [t],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1, "{t} is recreated on open");
+    }
+    let (a, b) = digest_pair(&src, &dst);
+    assert_eq!(a.compare(&b), HistoryComparison::FullMatch);
+}
+
 #[test]
 fn a_missing_row_fails_the_check() {
     let dir = TempDir::new("missing");
@@ -182,15 +218,34 @@ fn swapped_values_across_rows_fail_the_check() {
     assert_eq!(a.mismatches(&b), vec!["process_instances".to_string()]);
 }
 
-/// Turns a current store into the previous schema version's shape: the
-/// column the latest migration added is dropped and the version rewound.
-fn downgrade_to_previous_version(path: &Path) {
+/// The newest migration that changes data, by [`MIGRATION_CHANGES`]. Later
+/// versions are purely additive (indexes, defaulted columns) and need no
+/// undoing to rebuild an older store's data shape.
+fn latest_data_migration() -> MigrationChange {
+    *MIGRATION_CHANGES
+        .iter()
+        .max_by_key(|c| c.version)
+        .expect("MIGRATION_CHANGES is not empty")
+}
+
+/// Turns a current store into the shape of the version before the newest
+/// data-changing migration: the column that migration added is dropped and
+/// the version rewound to just below it. Independent of how many additive
+/// versions follow it; returns the rewound version.
+fn downgrade_to_previous_version(path: &Path) -> i64 {
+    // The drift guard ties this helper to the migration it undoes: a newer
+    // data-changing migration needs this helper (and the test) extended.
+    let latest = latest_data_migration();
+    assert_eq!(
+        latest.scope,
+        ChangeScope::Column("process_definitions", "is_latest"),
+        "the newest data-changing migration (v{}) is no longer \
+         process_definitions.is_latest: extend downgrade_to_previous_version \
+         (read-model/src/digest/tests.rs) to undo {:?}",
+        latest.version,
+        latest.scope
+    );
     let conn = Connection::open(path).unwrap();
-    let current: i64 = conn
-        .query_row("SELECT v FROM meta WHERE k = 'schema_version'", [], |r| {
-            r.get(0)
-        })
-        .unwrap();
     let indexes: Vec<String> = conn
         .prepare(
             "SELECT name FROM sqlite_master WHERE type = 'index' \
@@ -204,16 +259,13 @@ fn downgrade_to_previous_version(path: &Path) {
     for ix in indexes {
         conn.execute_batch(&format!("DROP INDEX \"{ix}\"")).unwrap();
     }
-    conn.execute_batch(
+    let rewound = latest.version - 1;
+    conn.execute_batch(&format!(
         "ALTER TABLE process_definitions DROP COLUMN is_latest; \
-         UPDATE meta SET v = v - 1 WHERE k = 'schema_version';",
-    )
+         UPDATE meta SET v = {rewound} WHERE k = 'schema_version';"
+    ))
     .unwrap();
-    // The drift guard ties this helper to the migration it undoes.
-    assert!(MIGRATION_CHANGES.contains(&MigrationChange {
-        version: current,
-        scope: ChangeScope::Column("process_definitions", "is_latest"),
-    }));
+    rewound
 }
 
 fn seed_definitions(path: &Path) {
@@ -230,7 +282,7 @@ fn digests_match_across_a_read_model_migration() {
     let (old, copy) = (dir.file("old.sqlite"), dir.file("copy.sqlite"));
     seeded_store(&old, 30);
     seed_definitions(&old);
-    downgrade_to_previous_version(&old);
+    let rewound = downgrade_to_previous_version(&old);
     // The standby runs the newer release: its copy of the older store is
     // migrated (and `is_latest` backfilled) when it opens.
     copy_store(&old, &copy);
@@ -240,7 +292,8 @@ fn digests_match_across_a_read_model_migration() {
         open_for_digest(&copy).unwrap(),
     );
     let (so, sc) = (schema_info(&co).unwrap(), schema_info(&cc).unwrap());
-    assert_eq!(sc.version, so.version + 1, "the copy was migrated");
+    assert_eq!(so.version, rewound, "the original keeps the older schema");
+    assert!(sc.version > so.version, "the copy was migrated");
     let plan = DigestPlan::between(&so, &sc).unwrap();
     assert_eq!(
         plan,
