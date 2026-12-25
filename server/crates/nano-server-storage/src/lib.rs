@@ -14,6 +14,7 @@
 //! `coldspill`/`memory`/`metrics`/`seglog`/`varspill`/`varstore`, and
 //! `remote_sink` on `metrics`/`readstore`.
 
+pub mod basecopy;
 pub mod caller_scope;
 pub mod coldspill;
 pub mod digest;
@@ -29,6 +30,7 @@ pub mod metrics;
 pub mod migration_progress;
 pub mod offheap_validation;
 pub mod readstore;
+pub mod reclaim_pace;
 pub mod remote_sink;
 pub mod seglog;
 pub mod snapshot_health;

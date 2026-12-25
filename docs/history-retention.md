@@ -380,3 +380,23 @@ I/O runs on the pruner thread *outside* the write lock that the projection
 (exporter) takes, so a slow archive only slows pruning. Disk-pressure shedding
 bounds the history that accumulates meanwhile. The lock is held only for the
 short delete transaction.
+
+## Cold jobs of live instances
+
+Completed and canceled jobs leave the hot `jobs` table once they ended more
+than `NANOBPMN_COLD_JOB_RETENTION_SECS` ago (default `3600`), even while their
+instance is still running: a background task
+(`NANOBPMN_COLD_JOB_INTERVAL_SECS`, default `60`, `0` disables) moves them to
+the `jobs_cold` table of the same shard in short batches of at most 1000 jobs.
+Every job read, including `POST /v2/jobs/search` with its cursors and
+`totalItems`, reads both tables, so results do not change; open-job reads and
+their indexes no longer carry the completed history. Failed and errored jobs
+stay hot (they can still be retried). Cold jobs are deleted and archived with
+their instance like every other history row.
+
+The archiver pauses between batches for at least as long as each batch took,
+so reads on the shard get its connection between batches. After an upgrade
+that adds `jobs_cold` to a store with a large job history, the first move can
+take many passes and reads may be slower until it ends; the log has one line
+when such a backlog move starts and one, with the row count, when it ends.
+Set `NANOBPMN_COLD_JOB_INTERVAL_SECS=0` to postpone it to a quiet time.

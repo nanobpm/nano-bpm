@@ -413,6 +413,7 @@ fn cluster_variables_and_messages_are_checked() {
             tenant_id: None,
             name: "x".into(),
             distributed: false,
+            revision: 0,
         },
     ));
     assert!(msg.contains("'CLUSTER_VARIABLE'"), "{msg}");
@@ -1104,6 +1105,7 @@ fn global_task_listener_writes_are_checked() {
     let create = Command::CreateGlobalTaskListener {
         listener: listener("a"),
         distributed: false,
+        revision: 0,
     };
     let update = Command::UpdateGlobalTaskListener {
         listener: listener("b"),
@@ -1111,6 +1113,7 @@ fn global_task_listener_writes_are_checked() {
     let delete = Command::DeleteGlobalTaskListener {
         id: "audit".into(),
         distributed: false,
+        revision: 0,
     };
     let (mut engine, _) = engine_with(ENABLED);
 
@@ -1159,6 +1162,7 @@ fn global_task_listener_writes_are_checked() {
         Command::CreateGlobalTaskListener {
             listener: listener("c"),
             distributed: true,
+            revision: 0,
         },
     )
     .expect("distributed create is unchecked");
@@ -1168,6 +1172,7 @@ fn global_task_listener_writes_are_checked() {
         Command::DeleteGlobalTaskListener {
             id: "audit".into(),
             distributed: true,
+            revision: 0,
         },
     )
     .expect("distributed delete is unchecked");
@@ -1293,7 +1298,7 @@ fn exporting_phase_changes_need_exporter_pause() {
         let msg = forbidden(as_user(
             &mut engine,
             "alice",
-            Command::SetExportingPhase { phase },
+            Command::SetExportingPhase { phase, revision: 0 },
         ));
         assert!(msg.contains("'EXPORTER'"), "{msg}");
     }
@@ -1310,6 +1315,7 @@ fn exporting_phase_changes_need_exporter_pause() {
         "alice",
         Command::SetExportingPhase {
             phase: ExportingPhase::Paused,
+            revision: 0,
         },
     )
     .expect("authorized pause");

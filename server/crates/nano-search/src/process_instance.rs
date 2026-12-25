@@ -3,6 +3,7 @@
 //! gateway's process-instance batch operations share with it.
 
 use nanobpmn_engine_core::ProcessInstanceState;
+use nanobpmn_engine_core::identity::read_scope::ReadScope;
 use nanobpmn_read_model as readstore;
 
 use crate::{convert::epoch, models, query, source::ReadSource, types};
@@ -13,12 +14,27 @@ pub fn search_process_instances<S: ReadSource + ?Sized>(
     store: &S,
     body: Option<&models::ProcessInstanceSearchQuery>,
 ) -> Result<models::ProcessInstanceSearchQueryResult, query::InvalidCursor> {
+    search_process_instances_visible(store, body, &ReadScope::All)
+}
+
+/// [`search_process_instances`] restricted to the instances of the process
+/// ids `visible` admits (#2704: `PROCESS_DEFINITION` `READ_PROCESS_INSTANCE`).
+/// The restriction is part of the match, before sorting and paging, so the
+/// total and the pages count only visible instances.
+pub fn search_process_instances_visible<S: ReadSource + ?Sized>(
+    store: &S,
+    body: Option<&models::ProcessInstanceSearchQuery>,
+    visible: &ReadScope,
+) -> Result<models::ProcessInstanceSearchQueryResult, query::InvalidCursor> {
     let filter = body.and_then(|q| q.filter.as_ref());
-    if let Some(result) = unfiltered_store_page(store, body) {
+    if visible.is_all()
+        && let Some(result) = unfiltered_store_page(store, body)
+    {
         return Ok(result);
     }
     let instances = process_instance_candidates(store, filter);
     let mut matched = matched_process_instances(store, &instances, filter);
+    matched.retain(|inst| visible.admits(&inst.process_id));
 
     let sort = query::sort_keys(
         body.and_then(|q| q.sort.as_ref()),
@@ -568,6 +584,26 @@ pub enum ProcessInstanceStatePolicy {
     /// narrow. A completed instance's historical elements never stay in the
     /// totals.
     RunningHonourFilter,
+}
+
+impl ProcessInstanceStatePolicy {
+    /// The process-instance states this policy can ever admit, as a
+    /// superset-safe candidate narrowing pushed into the read model's
+    /// `state` index (#4308). `None` = unconstrained (the caller's `state`
+    /// predicate alone decides). Derived from the same gate as
+    /// [`ProcessInstanceMatcher::matches`]; `candidate_states_cover_the_gate`
+    /// pins the two together.
+    pub fn candidate_states(self) -> Option<Vec<ProcessInstanceState>> {
+        use ProcessInstanceState as S;
+        match self {
+            Self::HonourFilter => None,
+            Self::ActiveOnly | Self::ActiveHonourFilter => Some(vec![S::Active]),
+            Self::LiveOnly => Some(vec![S::Active, S::Suspended]),
+            Self::SuspendedOnly => Some(vec![S::Suspended]),
+            Self::EndedOnly => Some(vec![S::Completed, S::Terminated]),
+            Self::RunningHonourFilter => Some(vec![S::Active, S::Terminating, S::Suspended]),
+        }
+    }
 }
 
 /// One AND-group of a process-instance filter (the top-level fields, or one
@@ -1226,6 +1262,46 @@ mod rows_page_tests {
         );
     }
 
+    /// #4308: every state a policy's gate admits is in its pushed-down
+    /// candidate set, so narrowing the candidates never drops a match.
+    #[test]
+    fn candidate_states_cover_the_gate() {
+        use nanobpmn_engine_core::ProcessInstanceState as S;
+
+        use crate::process_instance::{
+            BatchHierarchyPolicy, ProcessInstanceMatcher, ProcessInstanceStatePolicy as P,
+        };
+        let store = store_with(1..=1);
+        let row = store.process_instances().remove(0);
+        let empty = models::ProcessInstanceFilter::new();
+        let m = ProcessInstanceMatcher::new(&empty, &store);
+        let policies = [
+            P::HonourFilter,
+            P::ActiveOnly,
+            P::LiveOnly,
+            P::SuspendedOnly,
+            P::ActiveHonourFilter,
+            P::EndedOnly,
+            P::RunningHonourFilter,
+        ];
+        let states = [
+            S::Active,
+            S::Completed,
+            S::Terminated,
+            S::Terminating,
+            S::Suspended,
+        ];
+        for p in policies {
+            for state in states {
+                let mut r = row.clone();
+                r.state = state;
+                let admitted = m.matches(&r, p, BatchHierarchyPolicy::HonourFilters);
+                let candidate = p.candidate_states().is_none_or(|c| c.contains(&state));
+                assert_eq!(admitted, candidate, "{p:?} / {state:?}");
+            }
+        }
+    }
+
     /// #3206 review: definition statistics count only running instances —
     /// a COMPLETED or TERMINATED instance never contributes, with or without
     /// a `state` predicate — while the predicate still narrows.
@@ -1431,6 +1507,12 @@ mod scan_guard_tests {
         ) -> Vec<nanobpmn_read_model::IncidentRow> {
             self.n(self.inner.incidents_matching(p))
         }
+        fn user_tasks_matching(
+            &self,
+            p: &nanobpmn_read_model::RowPushdown,
+        ) -> Vec<nanobpmn_read_model::UserTaskRow> {
+            self.n(self.inner.user_tasks_matching(p))
+        }
         fn select_keys(
             &self,
             resource: &nanobpmn_read_model::query::ResourceDecl,
@@ -1445,6 +1527,15 @@ mod scan_guard_tests {
             nanobpmn_read_model::query::ReadModelError,
         > {
             self.inner.select_keys(resource, spec, opts, residual)
+        }
+        fn audit_logs_by_keys(&self, keys: &[Key]) -> Vec<nanobpmn_read_model::AuditLogRow> {
+            self.inner.audit_logs_by_keys(keys)
+        }
+        fn resources_meta_by_keys(
+            &self,
+            keys: &[Key],
+        ) -> Vec<nanobpmn_read_model::ResourceMetaRow> {
+            self.inner.resources_meta_by_keys(keys)
         }
         fn form_by_key(&self, key: Key) -> Option<nanobpmn_read_model::FormRow> {
             self.inner.form_by_key(key)

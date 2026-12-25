@@ -205,6 +205,7 @@ impl Engine {
             | Command::CreateGlobalTaskListener { .. }
             | Command::UpdateGlobalTaskListener { .. }
             | Command::DeleteGlobalTaskListener { .. }
+            | Command::AcknowledgeDistribution { .. }
             | Command::EvaluateDecision { .. }
             | Command::CreateInstance { .. }
             | Command::ActivateJobs { .. }
@@ -236,7 +237,8 @@ impl Engine {
             | Command::QuarantineColdOrphan { .. }
             | Command::SetLenientCompletion { .. }
             | Command::SetExportingPhase { .. }
-            | Command::ActivateDeploymentInstallStaging {} => false,
+            | Command::ActivateDeploymentInstallStaging {}
+            | Command::FenceEnforcementPolicy => false,
         }
     }
 
@@ -298,6 +300,7 @@ impl Engine {
             | Command::CreateGlobalTaskListener { .. }
             | Command::UpdateGlobalTaskListener { .. }
             | Command::DeleteGlobalTaskListener { .. }
+            | Command::AcknowledgeDistribution { .. }
             | Command::EvaluateDecision { .. }
             | Command::CreateInstance { .. }
             | Command::ActivateJobs { .. }
@@ -328,7 +331,8 @@ impl Engine {
             | Command::QuarantineColdOrphan { .. }
             | Command::SetLenientCompletion { .. }
             | Command::SetExportingPhase { .. }
-            | Command::ActivateDeploymentInstallStaging {} => false,
+            | Command::ActivateDeploymentInstallStaging {}
+            | Command::FenceEnforcementPolicy => false,
         }
     }
 

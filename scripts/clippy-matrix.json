@@ -226,11 +226,25 @@
       "trackedIn": null
     },
     {
+      "file": "engine-core/src/engine/signal_output_chunk.rs",
+      "pred": "kani",
+      "count": 1,
+      "reason": "gates the staged signal-output chunk kernel Kani harnesses (signal_output_chunk/kani_proofs.rs), which reference the `kani` crate that only `cargo kani` injects; plain cargo clippy cannot compile them. They are compiled and checked by the non-gating nightly `.github/workflows/kani-nightly.yml` (formal/kani/check.sh).",
+      "trackedIn": 3276
+    },
+    {
       "file": "engine-core/src/engine/exporting_phase.rs",
       "pred": "kani",
       "count": 1,
       "reason": "gates the exporting-phase transition kernel Kani harnesses, which reference the `kani` crate that only `cargo kani` injects; plain cargo clippy cannot compile them. They are compiled and checked by the non-gating nightly `.github/workflows/kani-nightly.yml` (formal/kani/check.sh).",
       "trackedIn": 3276
+    },
+    {
+      "file": "engine-core/src/engine/exporting_record.rs",
+      "pred": "kani",
+      "count": 1,
+      "reason": "gates the exporter phase-record kernel Kani harnesses (exporting_record/kani_proofs.rs), which reference the `kani` crate that only `cargo kani` injects; plain cargo clippy cannot compile them. They are compiled and checked by the non-gating nightly `.github/workflows/kani-nightly.yml` (formal/kani/check.sh).",
+      "trackedIn": 3971
     },
     {
       "file": "engine-core/src/engine/adhoc_tool_boundary.rs",
@@ -252,6 +266,13 @@
       "count": 1,
       "reason": "gates the cluster-channel planner Kani harnesses, which reference the `kani` crate that only `cargo kani` injects; plain cargo clippy cannot compile them. They are compiled and checked by the non-gating nightly `.github/workflows/kani-nightly.yml` (formal/kani/check.sh).",
       "trackedIn": 2674
+    },
+    {
+      "file": "server/crates/nano-server-runtime/src/takeover.rs",
+      "pred": "kani",
+      "count": 1,
+      "reason": "gates the takeover (go-live) kernel Kani harnesses, which reference the `kani` crate that only `cargo kani` injects; plain cargo clippy cannot compile them. They are compiled and checked by the non-gating nightly `.github/workflows/kani-nightly.yml` (formal/kani/check.sh).",
+      "trackedIn": 4328
     },
     {
       "file": "server/crates/nano-server-storage/src/offheap_validation.rs",
@@ -352,6 +373,13 @@
       "trackedIn": 1960
     },
     {
+      "file": "engine-core/src/engine/distribution_guard.rs",
+      "pred": "kani",
+      "count": 1,
+      "reason": "gates the config-distribution guard Kani harnesses, which reference the `kani` crate that only `cargo kani` injects; plain cargo clippy cannot compile them. They are compiled and checked by the non-gating nightly `.github/workflows/kani-nightly.yml` (formal/kani/check.sh).",
+      "trackedIn": 3606
+    },
+    {
       "file": "engine-core/src/engine/ack_outcome.rs",
       "pred": "kani",
       "count": 1,
@@ -406,6 +434,13 @@
       "count": 1,
       "reason": "gates the start-dispatch decision Kani harnesses, which reference the `kani` crate that only `cargo kani` injects; plain cargo clippy cannot compile them. They are compiled and checked by the non-gating nightly `.github/workflows/kani-nightly.yml` (formal/kani/check.sh).",
       "trackedIn": 1960
+    },
+    {
+      "file": "engine-core/src/state/announce_count.rs",
+      "pred": "kani",
+      "count": 1,
+      "reason": "gates the announced-scope-teardown count kernel Kani harness (next_count_is_total_and_inverse), which references the `kani` crate that only `cargo kani` injects; plain cargo clippy cannot compile it. It is compiled and checked by the non-gating nightly `.github/workflows/kani-nightly.yml` (formal/kani/check.sh).",
+      "trackedIn": 3699
     },
     {
       "file": "engine-core/src/state/start_dispatch_dedup.rs",

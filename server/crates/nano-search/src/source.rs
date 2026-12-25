@@ -8,7 +8,7 @@
 use nanobpmn_engine_core::Key;
 use nanobpmn_read_model::query;
 use nanobpmn_read_model::{
-    ElementInstanceRow, FormRow, IncidentRow, JobRow, ProcessInstanceRow, ReadStore,
+    AuditLogRow, ElementInstanceRow, FormRow, IncidentRow, JobRow, ProcessInstanceRow, ReadStore,
     ResourceMetaRow, RowPushdown, UserTaskRow, VariablePushdown, VariableRow,
 };
 
@@ -35,6 +35,15 @@ pub trait ReadSource {
     fn element_instances_matching(&self, pushdown: &RowPushdown) -> Vec<ElementInstanceRow>;
     fn jobs_matching(&self, pushdown: &RowPushdown) -> Vec<JobRow>;
     fn incidents_matching(&self, pushdown: &RowPushdown) -> Vec<IncidentRow>;
+    fn user_tasks_matching(&self, pushdown: &RowPushdown) -> Vec<UserTaskRow>;
+    /// The audit-log entries of `keys` (as the store's audit-log listing keys
+    /// them), in no particular order; a key without an entry is skipped. The
+    /// fetch phase of the audit-log searches on the query layer (#4138).
+    fn audit_logs_by_keys(&self, keys: &[Key]) -> Vec<AuditLogRow>;
+    /// The generic-resource metadata of `keys`, in no particular order; a
+    /// key without a row is skipped. The fetch phase of `searchResources` on
+    /// the query layer (#4139).
+    fn resources_meta_by_keys(&self, keys: &[Key]) -> Vec<ResourceMetaRow>;
     fn form_by_key(&self, key: Key) -> Option<FormRow>;
     fn resource_by_key_meta(&self, key: Key) -> Option<ResourceMetaRow>;
     /// Phase 1 of a declarative search (ADR 0073): the page's keys in sort
@@ -140,6 +149,24 @@ macro_rules! impl_read_source {
                 let $s = self;
                 $inner.incidents_matching(pushdown)
             }
+            fn user_tasks_matching(
+                &self,
+                pushdown: &$crate::readstore::RowPushdown,
+            ) -> Vec<$crate::readstore::UserTaskRow> {
+                let $s = self;
+                $inner.user_tasks_matching(pushdown)
+            }
+            fn audit_logs_by_keys(&self, keys: &[u64]) -> Vec<$crate::readstore::AuditLogRow> {
+                let $s = self;
+                $inner.audit_logs_by_keys(keys)
+            }
+            fn resources_meta_by_keys(
+                &self,
+                keys: &[u64],
+            ) -> Vec<$crate::readstore::ResourceMetaRow> {
+                let $s = self;
+                $inner.resources_meta_by_keys(keys)
+            }
             fn form_by_key(&self, key: u64) -> Option<$crate::readstore::FormRow> {
                 let $s = self;
                 $inner.form_by_key(key)
@@ -182,6 +209,7 @@ mod tests {
         name: "jobs",
         table: "jobs",
         key_column: "key",
+        identity: &[],
         fields: &[FieldDecl {
             name: "jobKey",
             column: "key",
@@ -189,6 +217,8 @@ mod tests {
             ops: &[Op::Eq],
             sortable: true,
         }],
+        seeds: &[],
+        guards: &[],
     };
 
     /// The ADR 0073 phase-1 read is reachable through the shared source

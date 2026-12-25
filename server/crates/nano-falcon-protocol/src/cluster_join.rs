@@ -64,11 +64,44 @@ pub const FEATURE_CLUSTER_VARIABLES: &str = "cluster-variables-v1";
 /// only when every voter and learner advertises this.
 pub const FEATURE_GLOBAL_LISTENERS: &str = "global-listeners-v1";
 
+/// Ordered, durable configuration distribution (#3606): partition 0 stamps
+/// every cluster-variable / global-listener write with a revision and
+/// records it pending until `AcknowledgeDistribution`; other partitions
+/// apply a revisioned copy only when it is newer (tombstones included). A
+/// peer predating it cannot decode the acknowledgement and would apply the
+/// copies last-writer-wins, so its replica would diverge; a gateway writes
+/// configuration only when every voter and learner advertises this.
+pub const FEATURE_CONFIG_DISTRIBUTION: &str = "config-distribution-v1";
+
 /// Replicated exporting control (#3276): this binary decodes and applies
 /// `Command::SetExportingPhase` / `Event::ExportingPhaseSet` and serves the
 /// intra-cluster `ExportingPhase` frame. A gateway pauses or resumes exporting
 /// only when every peer advertises it (ADR 0066 rolling-upgrade gate).
 pub const FEATURE_EXPORTING_CONTROL: &str = "exporting-control-v1";
+
+/// Revision-fenced exporting control (#3427): this binary honours the
+/// `revision` of `Command::SetExportingPhase` (ignores a stale one, records a
+/// newer one even when the phase is unchanged). A binary with only
+/// [`FEATURE_EXPORTING_CONTROL`] discards the revision and would apply the
+/// command differently, so a revision-bearing request is admitted, and a
+/// revision-bearing entry ships, only while every peer advertises this.
+pub const FEATURE_EXPORTING_REVISION: &str = "exporting-revision-v1";
+
+/// Safe soft pause (#3430): this binary installs the soft-pause compaction
+/// hold atomically with the cursor read and restores the exporting phase on a
+/// compacted-gap reseed and a snapshot adoption. An older binary applies
+/// `ExportingPhase::SoftPaused` without those guarantees, so a soft-pause
+/// request is admitted, and a soft-pause entry ships, only while every peer
+/// advertises this.
+pub const FEATURE_EXPORTING_SOFT_PAUSE: &str = "exporting-soft-pause-v1";
+
+/// Per-replica exporting status (#3740): this binary answers the
+/// intra-cluster `ExportingReplicaPhase` frame with its own applied exporting
+/// phase of a partition it hosts. An older binary decodes no such frame, so
+/// `GET /v2/exporting` aggregates over every replica only while every peer
+/// advertises this, and otherwise fails closed (503): a replica it cannot
+/// check makes the status unknowable.
+pub const FEATURE_EXPORTING_REPLICA_STATUS: &str = "exporting-replica-status-v1";
 
 /// Replica divergence digests (ADR 0066 slice 5, #1664): this binary records a
 /// chain digest per applied Raft entry and compares the leader's claim. A
@@ -239,6 +272,35 @@ pub const FEATURE_FANOUT_BYTE_BOUNDS: &str = "fanout-byte-bounds-v1";
 /// `CLUSTER_VERSION` 15 (`nano_server_raft::raft::CLUSTER_VERSION_FANOUT_TEARDOWN_CONTINUATIONS`),
 /// which a previous release refuses on log reload.
 pub const FEATURE_FANOUT_TEARDOWN_CONTINUATIONS: &str = "fanout-teardown-continuations-v1";
+/// Staged scope-teardown announcements (#3698): a same-instance scope
+/// teardown journals its containers' `ElementTerminating` announcements
+/// within the fan-out byte budget, across commands, where a previous release
+/// journals them all in the starting command, so replicas would journal
+/// different commands. The Raft leader marks an entry
+/// `scope_teardown_stages` only while every member advertises this, every
+/// replica applies the entry under its mark (an unmarked entry announces
+/// every container at once, as before), a marked entry never ships to a peer
+/// that does not advertise it, and it carries `CLUSTER_VERSION` 20
+/// (`nano_server_raft::raft::CLUSTER_VERSION_SCOPE_TEARDOWN_STAGES`), which
+/// a previous release refuses on log reload. A partition that staged a
+/// teardown also requires it of every peer (its snapshot and journal carry
+/// announcement-stage records an older reader would misread).
+pub const FEATURE_SCOPE_TEARDOWN_STAGES: &str = "scope-teardown-stages-v1";
+/// Staged signal recipient output (#3611, #4052): a byte-bounded broadcast
+/// stages an oversized recipient's output-mapping writes across commands as
+/// `SignalOutputStaged` / `SignalOutputCommitted` /
+/// `SignalOutputStagingCleared` records, which a previous release cannot
+/// decode (it would reject them as `UnknownVariant` and fail closed). The
+/// Raft leader marks an entry `signal_output_staging` only while every
+/// member advertises this, every replica applies the entry under its mark
+/// (an unmarked entry delivers the recipient whole, as before), a marked
+/// entry never ships to a peer that does not advertise it, and it carries
+/// `CLUSTER_VERSION` 21
+/// (`nano_server_raft::raft::CLUSTER_VERSION_SIGNAL_OUTPUT_STAGING`), which a
+/// previous release refuses on log reload. A partition that ever staged an
+/// output also requires it of every peer (its journal and snapshot carry the
+/// records and the staging buffer).
+pub const FEATURE_SIGNAL_OUTPUT_STAGING: &str = "signal-output-staging-v1";
 /// Ad-hoc script tools (#2906): an ad-hoc container may carry an inline-FEEL
 /// script-task tool (a definition shape a previous release cannot decode), and
 /// an ad-hoc tool's job result lands in the tool's own scope (Zeebe's
@@ -263,6 +325,30 @@ pub const FEATURE_ADHOC_SCRIPT_TOOLS: &str = "adhoc-script-tools-v1";
 /// ships to a peer that does not advertise it, and it carries
 /// `CLUSTER_VERSION` 13, which a previous release refuses on log reload.
 pub const FEATURE_DEPLOYMENT_REUSED_DEFINITION: &str = "deployment-reused-definition-v1";
+/// Ad-hoc container output mappings (#4222): an ad-hoc sub-process applies its
+/// own `zeebe:output` mappings when it completes (after propagating its
+/// `outputCollection`, as Camunda does), where a previous release drops them,
+/// so replicas would reach different variable state for the same
+/// `CompleteJob`. The Raft leader marks an entry `adhoc_container_outputs`
+/// only while every member advertises this, every replica applies the entry
+/// under its mark (an unmarked entry completes the container as before), a
+/// marked entry never ships to a peer that does not advertise it, and it
+/// carries `CLUSTER_VERSION` 22
+/// (`nano_server_raft::raft::CLUSTER_VERSION_ADHOC_CONTAINER_OUTPUTS`), which a
+/// previous release refuses on log reload.
+pub const FEATURE_ADHOC_CONTAINER_OUTPUTS: &str = "adhoc-container-outputs-v1";
+/// The generic one-way capability activation latch (#4237): this binary
+/// decodes an entry's `activate_capabilities` list, journals the partition's
+/// `CapabilitiesActivated` record, and from then on applies every entry under
+/// each activated capability whatever a later entry's envelope says, so a
+/// member that restarts or is unreachable no longer switches a fully upgraded
+/// cluster back to the previous release's behaviour. The Raft leader
+/// activates a capability only while every member advertises it AND this, an
+/// activating entry never ships to a peer that does not advertise both, and
+/// it carries `CLUSTER_VERSION` 23
+/// (`nano_server_raft::raft::CLUSTER_VERSION_CAPABILITY_ACTIVATION`), which a
+/// previous release refuses on log reload.
+pub const FEATURE_CAPABILITY_ACTIVATION_LATCH: &str = "capability-activation-latch-v1";
 /// Disk-pressure start admission (#2277): this binary honours an entry's
 /// `start_admission_shed` stamp, withholding the engine-internal starts
 /// (message starts, timer starts, routed start dispatches) of a command the
@@ -483,22 +569,51 @@ pub const FEATURE_IDENTITY: &str = "identity-v1";
 /// snapshot format 11. v0.24.1 advertises `-v2` but refuses both, so the
 /// gates exclude it too.
 ///
-/// This binary advertises ONLY `-v3`, never the older tokens
-/// ([`RETIRED_FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE`],
-/// [`RETIRED_FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE`]) (#3455 review). An older
-/// leader gates the policy command on every peer advertising ITS token; were
-/// this binary to advertise it, a v0.24.1 (or earlier) leader in a rolling
-/// upgrade would accept the policy before every peer advertises `-v3`. Not
-/// advertising them makes such a leader refuse the policy until the whole
-/// cluster runs this build. The cost: a cluster that already applied the
-/// policy on an older release no longer admits this binary mid-roll, so it
-/// upgrades by a coordinated full-cluster restart (docs/upgrading.md).
+/// #3597: this binary also still WRITES the v0.24.1 stamp and snapshot
+/// format until the partition's downgrade fence is applied, so it advertises `-v2`
+/// ([`FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE`]) as well: an enforcing
+/// v0.24.1 cluster rolls onto it without losing quorum. Policy content
+/// requires only `-v2`; `-v3` guards the #3455 stamp, and the one-way fence
+/// (the replicated `FenceEnforcementPolicy`, snapshot format 12 and, once a
+/// partition is fenced, peer admission) is keyed on
+/// [`FEATURE_AUTHZ_ENFORCEMENT_POLICY_FENCE`]. It never advertises
+/// `-v1` ([`RETIRED_FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE`]): a v0.21–v0.24.0
+/// leader requiring it would accept the policy it does not enforce.
 pub const FEATURE_AUTHZ_ENFORCEMENT_POLICY: &str = "authz-enforcement-policy-v3";
 
-/// The #2828 enforcement-policy token (enforces, but reads only the previous
-/// policy stamp and snapshot format): what a v0.24.1 peer advertises and its
-/// leader's gates require. Neither advertised nor required by this build.
-pub const RETIRED_FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE: &str = "authz-enforcement-policy-v2";
+/// The #3597 enforcement-policy downgrade fence: this binary decodes and
+/// applies the replicated `FenceEnforcementPolicy` command and its
+/// `EnforcementPolicyFenced` event. The #3455 release advertises `-v3`
+/// ([`FEATURE_AUTHZ_ENFORCEMENT_POLICY`]) but decodes neither, so `-v3`
+/// alone guards only the stamp and snapshot format: every fence gate (the
+/// leader's emission, the entry's replication requirement and peer
+/// admission once a partition is fenced) is keyed on this token instead. It
+/// implies `-v3` ([`parse_features`]).
+pub const FEATURE_AUTHZ_ENFORCEMENT_POLICY_FENCE: &str = "authz-enforcement-policy-fence-v1";
+
+/// The #2828 enforcement-policy token: the peer enforces the policy per
+/// command and reads the pre-#3455 policy stamp and snapshot format. What a
+/// v0.24.1 peer advertises and its leader's gates require; this build
+/// advertises it too (#3597) and requires it of a peer for policy content
+/// until the partition is fenced. `-v3` implies it: [`parse_features`] adds
+/// it for a peer advertising only `-v3` (a #3455 release).
+pub const FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE: &str = "authz-enforcement-policy-v2";
+
+/// The guarded enforcement-policy command (#4091): this binary decodes and
+/// applies `IdentityCommand::SetEnforcementPolicyGuarded`, which checks for a
+/// reachable administrator on the state it applies to. An older binary
+/// cannot deserialize the variant, so the guarded command is refused until
+/// every peer advertises this, and an entry carrying it never ships to a
+/// peer that does not.
+pub const FEATURE_AUTHZ_ENFORCEMENT_POLICY_GUARD: &str = "authz-enforcement-policy-guard-v1";
+
+/// Caller retention under enforcement (#3519): a leader on this binary never
+/// strips a command's caller claims while the enforcement policy is in force
+/// on its partition. An older leader may strip them, which makes the engine
+/// skip the check, so a gateway leaves engine-checked commands to the engine
+/// only once every peer advertises this, and from then on refuses links to a
+/// peer that does not.
+pub const FEATURE_AUTHZ_CALLER_RETENTION: &str = "authz-caller-retention-v1";
 
 /// The pre-#2828 enforcement-policy token (decode only, no per-command
 /// checks): what v0.21–v0.24.0 peers advertise and their leaders' gates
@@ -599,13 +714,25 @@ pub const FEATURE_MESSAGE_CORRELATION_AUTHZ: &str = "message-correlation-authz-v
 /// a peer that does not.
 pub const FEATURE_SUBSCRIPTION_PROCESS_ID: &str = "subscription-process-id-v1";
 
+/// Replicated subscription-process-id envelope bit (#3927): this binary
+/// decodes `ReplicatedCommand::subscription_process_id` and arms the engine's
+/// routed-opening emission from it, never from local knowledge. A leader sets
+/// the bit only while every member advertises this, so a binary that would
+/// drop the field on decode (and re-encode its log without it) never receives
+/// it, and every replica keeps the committed entry byte-identical.
+pub const FEATURE_SUBSCRIPTION_PROCESS_ID_ENVELOPE: &str = "subscription-process-id-envelope-v1";
+
 /// Every replicated-command feature this binary supports — the single source
 /// of truth for what the handshake advertises.
 pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_REPLICATED_LENIENT_COMPLETION,
     FEATURE_CLUSTER_VARIABLES,
     FEATURE_GLOBAL_LISTENERS,
+    FEATURE_CONFIG_DISTRIBUTION,
     FEATURE_EXPORTING_CONTROL,
+    FEATURE_EXPORTING_REVISION,
+    FEATURE_EXPORTING_SOFT_PAUSE,
+    FEATURE_EXPORTING_REPLICA_STATUS,
     FEATURE_REPLICA_DIGEST,
     FEATURE_REPLICA_DIGEST_CUTOVER,
     FEATURE_TERMINAL_DEADLINES,
@@ -643,7 +770,11 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_START_ADMISSION_SHED,
     FEATURE_IDENTITY,
     FEATURE_CALLER_ATTRIBUTION,
+    FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE,
     FEATURE_AUTHZ_ENFORCEMENT_POLICY,
+    FEATURE_AUTHZ_ENFORCEMENT_POLICY_FENCE,
+    FEATURE_AUTHZ_ENFORCEMENT_POLICY_GUARD,
+    FEATURE_AUTHZ_CALLER_RETENTION,
     FEATURE_IDENTITY_REVISION,
     FEATURE_ADHOC_TOOL_BOUNDARIES,
     FEATURE_LEADER_QUORUM_PROBE,
@@ -652,16 +783,21 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_RECEIVE_TASK,
     FEATURE_FANOUT_BYTE_BOUNDS,
     FEATURE_DEPLOYMENT_REUSED_DEFINITION,
+    FEATURE_ADHOC_CONTAINER_OUTPUTS,
+    FEATURE_CAPABILITY_ACTIVATION_LATCH,
     FEATURE_PAGED_COLLECTION,
     FEATURE_PAGED_INSTANCE_FACTS,
     FEATURE_INSTANCE_LESS_CREATE_FORWARD,
     FEATURE_FANOUT_TEARDOWN_CONTINUATIONS,
+    FEATURE_SCOPE_TEARDOWN_STAGES,
+    FEATURE_SIGNAL_OUTPUT_STAGING,
     FEATURE_RAFT_READ_INDEX,
     FEATURE_USAGE_METRICS,
     FEATURE_INSTANCE_LESS_CREATE_DEDUPE,
     FEATURE_HANDOFF_RESERVATION,
     FEATURE_MESSAGE_CORRELATION_AUTHZ,
     FEATURE_SUBSCRIPTION_PROCESS_ID,
+    FEATURE_SUBSCRIPTION_PROCESS_ID_ENVELOPE,
 ];
 
 /// The [`CLUSTER_FEATURES_HEADER`] value this binary advertises.
@@ -776,16 +912,38 @@ fn straddled_boundary(local_version: &str, peer_version: &str) -> Option<&'stati
     })
 }
 
-/// Parses a [`CLUSTER_FEATURES_HEADER`] value into its feature tokens. An
-/// absent header (a pre-#1661 binary) supports nothing.
+/// Features a token implies (#3597): a peer advertising the left one
+/// supports the right one too, even when an older binary did not advertise
+/// it (the #3455 release advertises only `-v3`). Applied in order, so a
+/// chain (fence ⇒ `-v3` ⇒ `-v2`) closes transitively.
+const IMPLIED_FEATURES: &[(&str, &str)] = &[
+    (
+        FEATURE_AUTHZ_ENFORCEMENT_POLICY_FENCE,
+        FEATURE_AUTHZ_ENFORCEMENT_POLICY,
+    ),
+    (
+        FEATURE_AUTHZ_ENFORCEMENT_POLICY,
+        FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE,
+    ),
+];
+
+/// Parses a [`CLUSTER_FEATURES_HEADER`] value into its feature tokens, plus
+/// every token they imply ([`IMPLIED_FEATURES`]). An absent header (a
+/// pre-#1661 binary) supports nothing.
 pub fn parse_features(header: Option<&str>) -> Vec<String> {
-    header
+    let mut features: Vec<String> = header
         .unwrap_or_default()
         .split(',')
         .map(str::trim)
         .filter(|f| !f.is_empty())
         .map(str::to_string)
-        .collect()
+        .collect();
+    for (token, implied) in IMPLIED_FEATURES {
+        if features.iter().any(|f| f == token) && !features.iter().any(|f| f == implied) {
+            features.push((*implied).to_string());
+        }
+    }
+    features
 }
 
 /// Why a cluster join was refused.
@@ -1016,33 +1174,82 @@ mod tests {
     }
 
     /// #3455: v0.24.1 advertises `-v2` but cannot read the policy stamp and
-    /// snapshot format this build writes, so every policy gate requires a
-    /// newer token. #3455 review: this binary must NOT advertise `-v2` (or
-    /// `-v1`): an older leader gates the policy command on every peer
-    /// advertising its own token, so advertising it would let a v0.24.1
-    /// leader accept the policy mid-roll before every peer has `-v3`.
+    /// snapshot format 12, so the transition gates require `-v3`. #3597:
+    /// this binary advertises `-v2` again (it writes the v0.24.1 stamp and
+    /// format until the transition), so an enforcing v0.24.1 cluster admits
+    /// it mid-roll; it never advertises `-v1`, which a non-enforcing leader
+    /// would take as leave to accept the policy.
     #[test]
-    fn enforcement_gate_excludes_releases_without_the_policy_stamp() {
+    fn enforcement_tokens_advertise_the_rolling_transition() {
         assert_eq!(
-            RETIRED_FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE,
+            FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE,
             "authz-enforcement-policy-v2"
         );
-        for previous in [
-            RETIRED_FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE,
-            RETIRED_FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE,
+        assert_ne!(
+            FEATURE_AUTHZ_ENFORCEMENT_POLICY,
+            FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE
+        );
+        let advertised = parse_features(Some(&local_features_header()));
+        for token in [
+            FEATURE_AUTHZ_ENFORCEMENT_POLICY,
+            FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE,
         ] {
-            assert_ne!(FEATURE_AUTHZ_ENFORCEMENT_POLICY, previous);
-            assert!(
-                !LOCAL_CLUSTER_FEATURES.contains(&previous),
-                "{previous} would satisfy an older leader's policy gate"
-            );
-            assert!(
-                !local_features_header()
-                    .split(',')
-                    .any(|f| f.trim() == previous)
-            );
+            assert!(LOCAL_CLUSTER_FEATURES.contains(&token), "{token}");
+            assert!(advertised.iter().any(|f| f == token), "{token}");
         }
-        assert!(LOCAL_CLUSTER_FEATURES.contains(&FEATURE_AUTHZ_ENFORCEMENT_POLICY));
+        assert!(!LOCAL_CLUSTER_FEATURES.contains(&RETIRED_FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE));
+    }
+
+    /// #3597: `-v3` implies `-v2`, so a #3455 peer (which advertises only
+    /// `-v3`) passes a `-v2` gate; `-v2` alone (v0.24.1) does not pass a
+    /// `-v3` gate.
+    #[test]
+    fn the_v3_policy_token_implies_v2() {
+        let v3_only = parse_features(Some("a,authz-enforcement-policy-v3"));
+        assert!(
+            v3_only
+                .iter()
+                .any(|f| f == FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE)
+        );
+        let v2_only = parse_features(Some("authz-enforcement-policy-v2"));
+        assert!(
+            !v2_only
+                .iter()
+                .any(|f| f == FEATURE_AUTHZ_ENFORCEMENT_POLICY)
+        );
+        assert_eq!(
+            parse_features(Some(
+                "authz-enforcement-policy-v3,authz-enforcement-policy-v2"
+            ))
+            .len(),
+            2
+        );
+    }
+
+    /// #3597 review: the fence token is distinct from `-v3` (a #3455 peer
+    /// advertises `-v3` but cannot decode the fence) and implies the whole
+    /// chain, so a fence-capable peer passes every older policy gate.
+    #[test]
+    fn the_fence_token_is_distinct_and_implies_v3_and_v2() {
+        assert_ne!(
+            FEATURE_AUTHZ_ENFORCEMENT_POLICY_FENCE,
+            FEATURE_AUTHZ_ENFORCEMENT_POLICY
+        );
+        assert!(LOCAL_CLUSTER_FEATURES.contains(&FEATURE_AUTHZ_ENFORCEMENT_POLICY_FENCE));
+        let fence_only = parse_features(Some(FEATURE_AUTHZ_ENFORCEMENT_POLICY_FENCE));
+        for token in [
+            FEATURE_AUTHZ_ENFORCEMENT_POLICY,
+            FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE,
+        ] {
+            assert!(fence_only.iter().any(|f| f == token), "{token}");
+        }
+        let v3_only = parse_features(Some(FEATURE_AUTHZ_ENFORCEMENT_POLICY));
+        assert!(
+            !v3_only
+                .iter()
+                .any(|f| f == FEATURE_AUTHZ_ENFORCEMENT_POLICY_FENCE),
+            "a #3455 peer must not pass a fence gate"
+        );
     }
 
     /// #2471: a withholding header is the local one minus exactly the named

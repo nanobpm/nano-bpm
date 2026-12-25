@@ -439,6 +439,7 @@ fn pinned_canceling_chain_holds_body_after_its_global_listener_is_deleted() {
                 source: GlobalListenerSource::Api,
             },
             distributed: false,
+            revision: 0,
         })
         .unwrap();
     let tasks: Vec<Key> = created
@@ -481,6 +482,7 @@ fn pinned_canceling_chain_holds_body_after_its_global_listener_is_deleted() {
         .apply_command(Command::DeleteGlobalTaskListener {
             id: "gc".to_string(),
             distributed: false,
+            revision: 0,
         })
         .unwrap();
 

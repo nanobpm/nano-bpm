@@ -531,9 +531,13 @@ impl apis::instances::Instances for ServerImpl {
         _cookies: &CookieJar,
         query_params: &models::ListProcessDefinitionsQueryParams,
     ) -> Result<apis::instances::ListProcessDefinitionsResponse, ()> {
-        let rows = self.store.process_definitions();
+        // One summary per process id, aggregated in SQL (#4309): the
+        // version rows are never materialised.
+        let groups = self.store.process_definition_groups().map_err(|e| {
+            tracing::error!(error = %e, "console: reading process definition groups failed");
+        })?;
         let dto = nano_server_console::process_definition_groups(
-            &rows,
+            &groups,
             query_params.page.map(i64::from).unwrap_or(0),
             query_params.page_size.map(i64::from).unwrap_or(50),
             query_params.search.as_deref(),
@@ -552,7 +556,15 @@ impl apis::instances::Instances for ServerImpl {
         _cookies: &CookieJar,
         query_params: &models::ListProcessDefinitionVersionsQueryParams,
     ) -> Result<apis::instances::ListProcessDefinitionVersionsResponse, ()> {
-        let rows = self.store.process_definitions();
+        // Only the requested id's versions, read keyed by process id (#4309).
+        let rows = self
+            .store
+            .process_definitions_by_process_ids(std::slice::from_ref(
+                &query_params.process_definition_id,
+            ))
+            .map_err(|e| {
+                tracing::error!(error = %e, "console: reading process definition versions failed");
+            })?;
         let dto = nano_server_console::process_definition_versions(
             &rows,
             &query_params.process_definition_id,
@@ -592,16 +604,22 @@ impl apis::instances::Instances for ServerImpl {
         // a JobNoRetries incident's parked job is granted a retry before the
         // shared resolve core runs, so the single button doesn't dead-end on the
         // engine's Zeebe-parity "update its retries first" guard.
-        Ok(match self.resolve_incident_operator(incident_key).await {
-            Out::Resolved => Resp::Status204_TheIncidentWasResolved,
-            Out::NotFound(d) => Resp::Status404_NotFound(d),
-            Out::NotResolvable(d) => Resp::Status409_AlreadyExists(d),
-            // A transient Raft condition (handoff pause / leader election) is
-            // retryable — surface it as 503, not a 500 internal fault.
-            Out::Unavailable(d) => Resp::Status503_TheServiceIsCurrentlyUnavailable(d),
-            Out::Forbidden(d) => Resp::Status403_Forbidden(d),
-            Out::Internal(d) => Resp::Status500_InternalError(d),
-        })
+        Ok(
+            match nano_server_raft::caller::operator_origin(
+                self.resolve_incident_operator(incident_key),
+            )
+            .await
+            {
+                Out::Resolved => Resp::Status204_TheIncidentWasResolved,
+                Out::NotFound(d) => Resp::Status404_NotFound(d),
+                Out::NotResolvable(d) => Resp::Status409_AlreadyExists(d),
+                // A transient Raft condition (handoff pause / leader election) is
+                // retryable — surface it as 503, not a 500 internal fault.
+                Out::Unavailable(d) => Resp::Status503_TheServiceIsCurrentlyUnavailable(d),
+                Out::Forbidden(d) => Resp::Status403_Forbidden(d),
+                Out::Internal(d) => Resp::Status500_InternalError(d),
+            },
+        )
     }
 
     async fn cancel_instance(
@@ -627,13 +645,19 @@ impl apis::instances::Instances for ServerImpl {
 
         // Console operator action: reuses the same engine-command + leader-forward
         // core as `POST /v2/process-instances/{key}/cancellation`.
-        Ok(match self.cancel_instance_core(instance_key, None).await {
-            Out::Canceled => Resp::Status204_TheInstanceWasCancelled,
-            Out::NotFound(d) => Resp::Status404_NotFound(d),
-            Out::Unavailable(d) => Resp::Status503_TheServiceIsCurrentlyUnavailable(d),
-            Out::Forbidden(d) => Resp::Status403_Forbidden(d),
-            Out::Internal(d) => Resp::Status500_InternalError(d),
-        })
+        Ok(
+            match nano_server_raft::caller::operator_origin(
+                self.cancel_instance_core(instance_key, None),
+            )
+            .await
+            {
+                Out::Canceled => Resp::Status204_TheInstanceWasCancelled,
+                Out::NotFound(d) => Resp::Status404_NotFound(d),
+                Out::Unavailable(d) => Resp::Status503_TheServiceIsCurrentlyUnavailable(d),
+                Out::Forbidden(d) => Resp::Status403_Forbidden(d),
+                Out::Internal(d) => Resp::Status500_InternalError(d),
+            },
+        )
     }
 
     async fn suspend_instance(
@@ -659,14 +683,20 @@ impl apis::instances::Instances for ServerImpl {
 
         // Console operator action: reuses the same engine-command + leader-forward
         // core as `POST /v2/process-instances/{key}/suspension`.
-        Ok(match self.suspend_instance_core(instance_key, None).await {
-            Out::Ok => Resp::Status204_TheInstanceWasSuspended,
-            Out::Conflict(d) => Resp::Status400_InvalidRequest(d),
-            Out::NotFound(d) => Resp::Status404_NotFound(d),
-            Out::Unavailable(d) => Resp::Status503_TheServiceIsCurrentlyUnavailable(d),
-            Out::Forbidden(d) => Resp::Status403_Forbidden(d),
-            Out::Internal(d) => Resp::Status500_InternalError(d),
-        })
+        Ok(
+            match nano_server_raft::caller::operator_origin(
+                self.suspend_instance_core(instance_key, None),
+            )
+            .await
+            {
+                Out::Ok => Resp::Status204_TheInstanceWasSuspended,
+                Out::Conflict(d) => Resp::Status400_InvalidRequest(d),
+                Out::NotFound(d) => Resp::Status404_NotFound(d),
+                Out::Unavailable(d) => Resp::Status503_TheServiceIsCurrentlyUnavailable(d),
+                Out::Forbidden(d) => Resp::Status403_Forbidden(d),
+                Out::Internal(d) => Resp::Status500_InternalError(d),
+            },
+        )
     }
 
     async fn resume_instance(
@@ -692,14 +722,20 @@ impl apis::instances::Instances for ServerImpl {
 
         // Console operator action: reuses the same engine-command + leader-forward
         // core as `POST /v2/process-instances/{key}/resumption`.
-        Ok(match self.resume_instance_core(instance_key, None).await {
-            Out::Ok => Resp::Status204_TheInstanceWasResumed,
-            Out::Conflict(d) => Resp::Status400_InvalidRequest(d),
-            Out::NotFound(d) => Resp::Status404_NotFound(d),
-            Out::Unavailable(d) => Resp::Status503_TheServiceIsCurrentlyUnavailable(d),
-            Out::Forbidden(d) => Resp::Status403_Forbidden(d),
-            Out::Internal(d) => Resp::Status500_InternalError(d),
-        })
+        Ok(
+            match nano_server_raft::caller::operator_origin(
+                self.resume_instance_core(instance_key, None),
+            )
+            .await
+            {
+                Out::Ok => Resp::Status204_TheInstanceWasResumed,
+                Out::Conflict(d) => Resp::Status400_InvalidRequest(d),
+                Out::NotFound(d) => Resp::Status404_NotFound(d),
+                Out::Unavailable(d) => Resp::Status503_TheServiceIsCurrentlyUnavailable(d),
+                Out::Forbidden(d) => Resp::Status403_Forbidden(d),
+                Out::Internal(d) => Resp::Status500_InternalError(d),
+            },
+        )
     }
 
     async fn set_instance_variables(
@@ -734,9 +770,10 @@ impl apis::instances::Instances for ServerImpl {
         let local = body.local.unwrap_or(false);
 
         Ok(
-            match self
-                .set_variables_core(scope_key, variables, local, None)
-                .await
+            match nano_server_raft::caller::operator_origin(
+                self.set_variables_core(scope_key, variables, local, None),
+            )
+            .await
             {
                 Out::Updated => Resp::Status204_TheVariablesWereMerged,
                 Out::ScopeNotFound(d) => Resp::Status404_NotFound(d),

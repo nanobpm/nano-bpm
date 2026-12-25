@@ -2,6 +2,9 @@ use super::*;
 
 mod correlation_authz_rf3;
 mod deferred_history_failover_rf3;
+mod engine_enforcement_rf3;
+mod exporting_pause_rf3;
+mod exporting_replica_rf3;
 mod instance_less_forward_rf3;
 mod legacy_member_gates_rf3;
 mod message_delivery_rf3;
@@ -11,6 +14,7 @@ mod rf3_harness;
 mod signal_broadcast_rf3;
 mod staged_install_rf3;
 mod start_dispatch_rf3;
+mod subscription_process_id_snapshot_rf3;
 mod usage_metrics_rf3;
 
 // Generous poll budget for cluster-test *preconditions* that gate on
@@ -1020,6 +1024,7 @@ async fn raft_start_requires_cluster_variables_from_recovered_state() {
                 kind: Default::default(),
                 metadata: Default::default(),
                 distributed: false,
+                revision: 0,
             },
             1,
         )
@@ -1032,6 +1037,7 @@ async fn raft_start_requires_cluster_variables_from_recovered_state() {
                 tenant_id: None,
                 name: "x".into(),
                 distributed: false,
+                revision: 0,
             },
             2,
         )
@@ -1052,7 +1058,15 @@ async fn raft_start_requires_cluster_variables_from_recovered_state() {
     assert!(!server.peers.requires_feature(F), "precondition");
     let _transport = server.raft_transport_for_start().await;
     assert!(server.peers.requires_feature(F));
-    assert_eq!(server.required_cluster_features().await, Some(vec![F]));
+    // The recovered state carries revisioned (#3606) configuration, so it
+    // also requires the config-distribution feature.
+    assert_eq!(
+        server.required_cluster_features().await,
+        Some(vec![
+            F,
+            nano_falcon_protocol::cluster_join::FEATURE_CONFIG_DISTRIBUTION
+        ])
+    );
 }
 
 /// #3558 review: a node whose recovered state EVER recorded a forced
@@ -1170,6 +1184,173 @@ async fn raft_start_requires_message_buffering_from_recovered_state() {
     assert_eq!(server.required_cluster_features().await, Some(vec![F]));
 }
 
+/// #3429: a partition that ever applied an exporting-phase change requires
+/// `exporting-control-v1` from its recovered state, even after a resume and
+/// with the `SetExportingPhase` entries gone, so an older peer can never
+/// install a paused snapshot and ignore its phase.
+#[tokio::test]
+async fn raft_start_requires_exporting_control_from_recovered_state() {
+    use nano_falcon_protocol::cluster_join::FEATURE_EXPORTING_CONTROL as F;
+    use nanobpmn_engine_core::ExportingPhase as P;
+    let mut journal = Journal::in_memory();
+    for (at, phase) in [(1, P::Paused), (2, P::Exporting)] {
+        journal
+            .apply_command_at(Command::SetExportingPhase { phase, revision: 0 }, at)
+            .expect("set phase")
+            .1
+            .blocking_wait();
+    }
+    assert!(
+        journal.engine().exporting_control_required(),
+        "precondition: kept after resume"
+    );
+    let topology = cluster::Topology {
+        node_id: 0,
+        peers: vec![
+            "http://127.0.0.1:1".to_string(),
+            "http://127.0.0.1:2".to_string(),
+        ],
+        num_partitions: 1,
+        replication_factor: 2,
+        observers: Vec::new(),
+    };
+    let server = build_server_in_memory(vec![journal], topology);
+    assert!(!server.peers.requires_feature(F), "precondition");
+    let _transport = server.raft_transport_for_start().await;
+    assert!(server.peers.requires_feature(F));
+    assert_eq!(server.required_cluster_features().await, Some(vec![F]));
+}
+
+/// #3927: a partition that ever recorded a canonical subscription's process
+/// id requires `subscription-process-id-v1` from its recovered state, even
+/// after the subscription closed and from a snapshot alone, so a pre-#3595
+/// peer can never install a snapshot (or replay a log) and drop the id its
+/// peers authorize against.
+#[tokio::test]
+async fn raft_start_requires_subscription_process_id_from_recovered_state() {
+    use nano_falcon_protocol::cluster_join::FEATURE_SUBSCRIPTION_PROCESS_ID as F;
+    let mut journal = Journal::in_memory();
+    let ids = (
+        nanobpmn_engine_core::compose_key(1, 10),
+        nanobpmn_engine_core::compose_key(1, 11),
+        nanobpmn_engine_core::compose_key(1, 12),
+    );
+    journal
+        .apply_command_at(
+            Command::OpenMessageSubscription {
+                subscription_key: ids.0,
+                instance_key: ids.1,
+                element_instance_key: ids.2,
+                element_id: "catch".into(),
+                message_name: "m".into(),
+                correlation_key: "k".into(),
+                kind: nanobpmn_engine_core::MessageSubscriptionKind::IntermediateCatch,
+                delivery_key: 0,
+                start_message_key: None,
+                process_id: Some("p".into()),
+            },
+            1,
+        )
+        .expect("open")
+        .1
+        .blocking_wait();
+    journal
+        .apply_command_at(
+            Command::CloseMessageSubscription {
+                subscription_key: ids.0,
+                instance_key: ids.1,
+                element_instance_key: ids.2,
+                element_id: "catch".into(),
+                delivery_key: 0,
+            },
+            2,
+        )
+        .expect("close")
+        .1
+        .blocking_wait();
+    assert!(
+        journal.engine().subscription_process_id_required(),
+        "precondition: kept after close"
+    );
+    // Snapshot-only restart: compaction covered the open and the close, and
+    // the snapshot no longer holds the subscription record itself.
+    let mut snapshot = journal.engine_snapshot();
+    snapshot.state.message_subscriptions = Default::default();
+    let mut journal = Journal::in_memory();
+    journal
+        .restore_engine_from_snapshot(snapshot)
+        .expect("restore");
+    assert!(
+        journal.engine().subscription_process_id_required(),
+        "precondition: the latch survives the snapshot"
+    );
+    let topology = cluster::Topology {
+        node_id: 0,
+        peers: vec![
+            "http://127.0.0.1:1".to_string(),
+            "http://127.0.0.1:2".to_string(),
+        ],
+        num_partitions: 1,
+        replication_factor: 2,
+        observers: Vec::new(),
+    };
+    let server = build_server_in_memory(vec![journal], topology);
+    assert!(!server.peers.requires_feature(F), "precondition");
+    let _transport = server.raft_transport_for_start().await;
+    assert!(server.peers.requires_feature(F));
+    assert_eq!(server.required_cluster_features().await, Some(vec![F]));
+}
+
+/// #3430: a partition that ever applied a revisioned soft pause requires
+/// `exporting-soft-pause-v1` and `exporting-revision-v1` from its recovered
+/// state, even after a resume and with the `SetExportingPhase` entries gone,
+/// so an older peer can never install a soft-paused snapshot.
+#[tokio::test]
+async fn raft_start_requires_exporting_soft_pause_from_recovered_state() {
+    use nano_falcon_protocol::cluster_join::{
+        FEATURE_EXPORTING_CONTROL as EC, FEATURE_EXPORTING_REVISION as ER,
+        FEATURE_EXPORTING_SOFT_PAUSE as SP,
+    };
+    use nanobpmn_engine_core::ExportingPhase as P;
+    let mut journal = Journal::in_memory();
+    for (at, phase) in [(1, P::SoftPaused), (2, P::Exporting)] {
+        journal
+            .apply_command_at(
+                Command::SetExportingPhase {
+                    phase,
+                    revision: at,
+                },
+                at,
+            )
+            .expect("set phase")
+            .1
+            .blocking_wait();
+    }
+    assert!(
+        journal.engine().exporting_soft_pause_required(),
+        "precondition: kept after resume"
+    );
+    let topology = cluster::Topology {
+        node_id: 0,
+        peers: vec![
+            "http://127.0.0.1:1".to_string(),
+            "http://127.0.0.1:2".to_string(),
+        ],
+        num_partitions: 1,
+        replication_factor: 2,
+        observers: Vec::new(),
+    };
+    let server = build_server_in_memory(vec![journal], topology);
+    assert!(!server.peers.requires_feature(SP), "precondition");
+    let _transport = server.raft_transport_for_start().await;
+    assert!(server.peers.requires_feature(SP));
+    assert!(server.peers.requires_feature(ER));
+    assert_eq!(
+        server.required_cluster_features().await,
+        Some(vec![EC, ER, SP])
+    );
+}
+
 /// #2047 review: a partition whose recovered (e.g. snapshot-only) state
 /// carries the `event-gateway-runtime-v1` latch holds gateway-owned state
 /// a legacy peer cannot run, so the shared scan must require the feature
@@ -1232,20 +1413,23 @@ fn capability_activation_is_due_only_for_an_open_unrecorded_gate() {
     let l = |bits: u8| CapabilityLatches {
         remote_buffered_delivery: bits & 1 != 0,
         message_correlation_ack_v2: bits & 2 != 0,
+        adhoc_container_outputs: bits & 4 != 0,
     };
-    for latch in 0u8..4 {
-        for gate in 0u8..4 {
+    for latch in 0u8..8 {
+        for gate in 0u8..8 {
             assert_eq!(
                 capability_activation_due(l(latch), l(gate)),
                 gate & !latch != 0,
-                "latches {latch:02b} gates {gate:02b}"
+                "latches {latch:03b} gates {gate:03b}"
             );
         }
     }
     // Already activated: never a perpetual no-op proposal.
-    assert!(!capability_activation_due(l(3), l(3)));
-    assert!(l(3).all_recorded());
-    assert!(!l(1).all_recorded());
+    assert!(!capability_activation_due(l(7), l(7)));
+    assert!(l(7).all_recorded());
+    assert!(!l(3).all_recorded());
+    // #4222: an open ad-hoc container outputs gate alone is due.
+    assert!(capability_activation_due(l(3), l(4)));
 }
 
 /// #1949 cluster-wide capability gate (ADR 0066), non-Raft path: a
@@ -1800,8 +1984,9 @@ async fn identity_gates_on_peer_capability() {
         .await
         .expect_err("decode-only (pre-enforcement) peers must refuse the policy");
     assert_eq!(err.0, 503, "{err:?}");
-    // #3455: a v0.24.1 peer enforces (`-v2`) but cannot read the policy
-    // stamp or snapshot format this build writes, so it must refuse too.
+    // #3597: a v0.24.1 peer enforces (`-v2`), and this build keeps writing
+    // the policy stamp and snapshot format it reads until every voter
+    // advertises `-v3`, so a cluster of v0.24.1 peers accepts the policy.
     let server = build_server_in_memory(vec![Journal::in_memory()], topology());
     for node in [1, 2] {
         server
@@ -1811,16 +1996,15 @@ async fn identity_gates_on_peer_capability() {
                 &[
                     F,
                     nano_falcon_protocol::cluster_join::RETIRED_FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE,
-                    nano_falcon_protocol::cluster_join::RETIRED_FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE,
+                    nano_falcon_protocol::cluster_join::FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE,
                 ],
             )
             .await;
     }
-    let err = server
-        .identity_cluster_ready(&policy)
-        .await
-        .expect_err("v0.24.1 peers must refuse the policy");
-    assert_eq!(err.0, 503, "{err:?}");
+    assert!(
+        server.identity_cluster_ready(&policy).await.is_ok(),
+        "v0.24.1 peers enforce the policy and read its pre-transition stamp"
+    );
     let server = build_server_in_memory(vec![Journal::in_memory()], topology());
     for node in [1, 2] {
         server
@@ -1835,8 +2019,9 @@ async fn identity_gates_on_peer_capability() {
             .await;
     }
     assert!(server.identity_cluster_ready(&policy).await.is_ok());
-    // #3455 review: a MIXED roll — one peer upgraded (`-v3`), one still on
-    // v0.24.1 (`-v2` only) — must refuse until every peer advertises `-v3`.
+    // #3597: a MIXED roll — one peer on the #3455 release (`-v3` only, which
+    // implies `-v2`), one still on v0.24.1 (`-v2` only) — accepts the
+    // policy: every peer enforces it and reads the pre-transition stamp.
     // Three members (this node plus nodes 1 and 2), so both kinds of peer
     // are in the topology.
     let three = cluster::Topology {
@@ -1869,17 +2054,15 @@ async fn identity_gates_on_peer_capability() {
             &[
                 F,
                 nano_falcon_protocol::cluster_join::RETIRED_FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE,
-                nano_falcon_protocol::cluster_join::RETIRED_FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE,
+                nano_falcon_protocol::cluster_join::FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE,
             ],
         )
         .await;
-    let err = server
-        .identity_cluster_ready(&policy)
-        .await
-        .expect_err("a mixed cluster with one v0.24.1 peer must refuse the policy");
-    assert_eq!(err.0, 503, "{err:?}");
-    // The lagging peer finishes its upgrade: every peer now advertises
-    // `-v3`, so the same leader accepts the policy.
+    assert!(
+        server.identity_cluster_ready(&policy).await.is_ok(),
+        "a mixed roll of enforcing peers must accept the policy"
+    );
+    // The lagging peer finishes its upgrade: still accepted.
     server
         .peers
         .seed_link_with_features(
@@ -1896,28 +2079,32 @@ async fn identity_gates_on_peer_capability() {
     );
 }
 
-/// #3455 review: the reverse direction of a mixed roll. A v0.24.1 (or
-/// earlier) LEADER accepts the policy once every peer advertises its own
-/// token (`-v2`, or `-v1` before v0.24.1). This build advertises neither, so
-/// such a leader, seeing an upgraded peer, refuses the policy until the
-/// whole cluster runs this build — it cannot accept it before every peer
-/// advertises `-v3`.
+/// #3597: the reverse direction of a mixed roll. A v0.24.1 LEADER accepts
+/// the policy once every peer advertises `-v2`; this build advertises it,
+/// so such a leader admits an upgraded peer mid-roll (it reads the
+/// pre-transition stamp and format that leader writes). A v0.21–v0.24.0
+/// leader requires `-v1` and does not enforce the policy, so this build
+/// never advertises `-v1`: such a leader refuses the policy while an
+/// upgraded peer is present.
 #[test]
-fn an_older_leaders_policy_gate_refuses_while_an_upgraded_peer_is_present() {
+fn an_older_leaders_policy_gate_sees_an_upgraded_peer_as_enforcing() {
     use nano_falcon_protocol::cluster_join::{
-        RETIRED_FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE,
-        RETIRED_FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE, local_features_header, parse_features,
+        FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE, RETIRED_FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE,
+        local_features_header, parse_features,
     };
     let upgraded = parse_features(Some(&local_features_header()));
-    for older_leader_requires in [
-        RETIRED_FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE,
-        RETIRED_FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE,
-    ] {
-        assert!(
-            !upgraded.iter().any(|f| f == older_leader_requires),
-            "an older leader requiring {older_leader_requires} would accept the policy mid-roll"
-        );
-    }
+    assert!(
+        upgraded
+            .iter()
+            .any(|f| f == FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE),
+        "a v0.24.1 leader must admit an upgraded peer mid-roll"
+    );
+    assert!(
+        !upgraded
+            .iter()
+            .any(|f| f == RETIRED_FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE),
+        "a non-enforcing leader requiring -v1 would accept the policy mid-roll"
+    );
 }
 
 /// #2805: without Raft, an identity change a peer missed (its link failed
@@ -3105,11 +3292,12 @@ async fn raft_start_requires_fanout_bounds_from_a_recovered_fanout_latch() {
 #[tokio::test]
 async fn raft_start_requires_enforcement_policy_from_a_snapshot_only_recovery() {
     use nano_falcon_protocol::cluster_join::{
-        FEATURE_AUTHZ_ENFORCEMENT_POLICY as EP, FEATURE_IDENTITY as ID,
+        FEATURE_AUTHZ_ENFORCEMENT_POLICY as EP, FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE as EPE,
+        FEATURE_AUTHZ_ENFORCEMENT_POLICY_FENCE as EPF, FEATURE_IDENTITY as ID, JoinRejection,
+        check_join, features_header_without, local_version_header,
     };
-    let journal = Journal::in_memory_from_events(
-        0,
-        vec![Event::IdentityChanged {
+    for fenced in [false, true] {
+        let mut events = vec![Event::IdentityChanged {
             revision: 0,
             record: nanobpmn_engine_core::identity::IdentityRecord::EnforcementPolicySet(
                 nanobpmn_engine_core::identity::authz::AuthorizationPolicy {
@@ -3117,46 +3305,94 @@ async fn raft_start_requires_enforcement_policy_from_a_snapshot_only_recovery() 
                     multi_tenancy_checks_enabled: false,
                 },
             ),
-        }],
-    );
-    // Snapshot-only restart: compaction covered the policy entry.
-    let mut restarted = Journal::in_memory();
-    restarted
-        .restore_engine_from_snapshot(journal.engine_snapshot())
-        .expect("restore");
-    assert!(
-        restarted.engine().enforcement_policy_required(),
-        "precondition: the policy survives the snapshot"
-    );
-    let topology = cluster::Topology {
-        node_id: 0,
-        peers: vec![
-            "http://127.0.0.1:1".to_string(),
-            "http://127.0.0.1:2".to_string(),
-        ],
-        num_partitions: 1,
-        replication_factor: 2,
-        observers: Vec::new(),
-    };
-    let server = build_server_in_memory(vec![restarted], topology);
-    assert!(!server.peers.requires_feature(EP), "precondition");
-    let _transport = server.raft_transport_for_start().await;
-    assert!(server.peers.requires_feature(EP));
-    assert_eq!(server.required_cluster_features().await, Some(vec![ID, EP]));
+        }];
+        if fenced {
+            events.push(Event::EnforcementPolicyFenced { partition: 0 });
+        }
+        let journal = Journal::in_memory_from_events(0, events);
+        // Snapshot-only restart: compaction covered the policy entry.
+        let mut restarted = Journal::in_memory();
+        restarted
+            .restore_engine_from_snapshot(journal.engine_snapshot())
+            .expect("restore");
+        assert!(
+            restarted.engine().enforcement_policy_required(),
+            "precondition: the policy survives the snapshot"
+        );
+        let topology = cluster::Topology {
+            node_id: 0,
+            peers: vec![
+                "http://127.0.0.1:1".to_string(),
+                "http://127.0.0.1:2".to_string(),
+            ],
+            num_partitions: 1,
+            replication_factor: 2,
+            observers: Vec::new(),
+        };
+        let server = build_server_in_memory(vec![restarted], topology);
+        assert!(!server.peers.requires_feature(EPE), "precondition");
+        let _transport = server.raft_transport_for_start().await;
+        // #3597: an unfenced policy needs only `-v2` (v0.24.1 enforces it); the
+        // fence additionally needs the distinct fence capability, which a
+        // #3455 peer (`-v3` only) lacks.
+        assert!(server.peers.requires_feature(EPE));
+        let expected = if fenced {
+            vec![ID, EPE, EPF]
+        } else {
+            vec![ID, EPE]
+        };
+        let required = server
+            .required_cluster_features()
+            .await
+            .expect("requirements known");
+        assert_eq!(required, expected, "fenced={fenced}");
+        // Mixed-version admission after compaction: a #3455 peer advertises
+        // `-v3` but cannot decode the fence record, so a fenced partition
+        // refuses it; an unfenced one admits it.
+        let version = local_version_header();
+        let v3_without_fence = features_header_without(&[EPF]);
+        let admitted = check_join(
+            1,
+            Some("1"),
+            Some(&v3_without_fence),
+            &required,
+            &version,
+            Some(&version),
+        );
+        if fenced {
+            assert_eq!(admitted, Err(JoinRejection::MissingFeature(EPF)));
+        } else {
+            admitted.expect("an unfenced partition admits a #3455 peer");
+        }
+        // A v0.24.1 peer (no `-v3`, no fence) likewise only before the fence.
+        let v0_24_1 = features_header_without(&[EP, EPF]);
+        assert_eq!(
+            check_join(
+                1,
+                Some("1"),
+                Some(&v0_24_1),
+                &required,
+                &version,
+                Some(&version),
+            )
+            .is_ok(),
+            !fenced,
+            "fenced={fenced}"
+        );
+    }
 }
 
-/// #3455 review: a cluster that already enforces the policy under v0.24.1
-/// upgrades by a coordinated full-cluster restart (docs/upgrading.md). Each
-/// restarted node recovers the policy from its pre-upgrade log and requires
-/// `authz-enforcement-policy-v3` before Raft start, so a mixed roll cannot
-/// keep quorum; once every node runs this build, every peer advertises the
-/// requirement and the restarted members admit one another again, while a
-/// v0.24.1-shaped member stays refused.
+/// #3597: a cluster that already enforces the policy under v0.24.1 rolls
+/// node by node. A node upgraded onto its pre-upgrade log recovers the
+/// unfenced policy and requires only `authz-enforcement-policy-v2`, which a
+/// v0.24.1 peer advertises, so the mixed cluster keeps quorum; a
+/// pre-enforcement (v0.24.0-shaped) member stays refused.
 #[tokio::test]
-async fn coordinated_restart_readmits_peers_of_an_already_enforcing_cluster() {
+async fn an_already_enforcing_cluster_rolls_with_v0_24_1_peers() {
     use nano_falcon_protocol::cluster_join::{
-        FEATURE_AUTHZ_ENFORCEMENT_POLICY as EP, JoinRejection, check_join, features_header_without,
-        local_features_header,
+        FEATURE_AUTHZ_ENFORCEMENT_POLICY as EP, FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE as EPE,
+        FEATURE_AUTHZ_ENFORCEMENT_POLICY_FENCE as EPF, JoinRejection, check_join,
+        features_header_without, local_features_header,
     };
     // A partition whose v0.24.1 log already applied the policy.
     let journal = Journal::in_memory_from_events(
@@ -3187,7 +3423,11 @@ async fn coordinated_restart_readmits_peers_of_an_already_enforcing_cluster() {
         .required_cluster_features()
         .await
         .expect("requirements known");
-    assert!(required.contains(&EP), "{required:?}");
+    assert!(required.contains(&EPE), "{required:?}");
+    assert!(
+        !required.contains(&EP),
+        "unfenced: no -v3 yet: {required:?}"
+    );
     let version = nano_falcon_protocol::cluster_join::local_version_header();
     // Every member restarted on this build is admitted.
     let upgraded = local_features_header();
@@ -3199,9 +3439,20 @@ async fn coordinated_restart_readmits_peers_of_an_already_enforcing_cluster() {
         &version,
         Some(&version),
     )
-    .expect("an upgraded peer rejoins after the coordinated restart");
-    // A member still on v0.24.1 (no `-v3`) is not.
-    let previous = features_header_without(&[EP]);
+    .expect("an upgraded peer is admitted");
+    // A member still on v0.24.1 (`-v2`, no `-v3`) is admitted too.
+    let v0_24_1 = features_header_without(&[EP, EPF]);
+    check_join(
+        1,
+        Some("1"),
+        Some(&v0_24_1),
+        &required,
+        &version,
+        Some(&version),
+    )
+    .expect("a v0.24.1 peer is admitted before the fence");
+    // A member that does not enforce the policy is not.
+    let previous = features_header_without(&[EP, EPE, EPF]);
     assert_eq!(
         check_join(
             1,
@@ -3211,7 +3462,7 @@ async fn coordinated_restart_readmits_peers_of_an_already_enforcing_cluster() {
             &version,
             Some(&version),
         ),
-        Err(JoinRejection::MissingFeature(EP))
+        Err(JoinRejection::MissingFeature(EPE))
     );
 }
 
@@ -3871,11 +4122,15 @@ async fn raft_mode_create_with_empty_registry_is_not_applied_locally() {
 fn raft_mode_checks_go_through_raft_replicated() {
     // Scan every file that dispatches on Raft mode, for both spellings of
     // the registry-occupancy check.
-    let files: [(&str, &str); 3] = [
+    let files: Vec<(&str, &str)> = [
         ("main.rs", include_str!("../main.rs")),
         ("falcon.rs", include_str!("../falcon.rs")),
         ("console_api.rs", include_str!("../console_api.rs")),
-    ];
+    ]
+    .into_iter()
+    // REST handlers moved out of `main.rs` (#3380) stay under the scan.
+    .chain(crate::rest::AREA_SOURCES.iter().copied())
+    .collect();
     let needles = [
         concat!("raft", ".is_empty()"),
         concat!("raft_registry()", ".is_empty()"),
@@ -9931,6 +10186,21 @@ async fn search_message_subscriptions_surfaces_open_subscriptions_and_filters() 
             .is_err(),
         "a process-event search reads the over-budget source"
     );
+    // A CORRELATED-only search checks open membership by key (#3883): the
+    // open rows it can never return do not charge its budget.
+    let correlated_only: models::MessageSubscriptionFilter =
+        serde_json::from_value(serde_json::json!({ "messageSubscriptionState": "CORRELATED" }))
+            .unwrap();
+    assert!(
+        server
+            .matched_message_subscriptions_within(
+                Some(&correlated_only),
+                SubscriptionHistory::Include,
+                0,
+            )
+            .is_ok_and(|rows| rows.is_empty()),
+        "a correlated-only search skips the over-budget open read"
+    );
     let sub = &items[0];
     assert_eq!(sub.element_id, "await");
     assert_eq!(sub.message_name, "OrderPlaced");
@@ -14096,18 +14366,33 @@ async fn spawn_scripted_owner(reply: Option<u16>) -> std::net::SocketAddr {
                         let Some(status) = reply else {
                             break; // drop the link mid-request
                         };
-                        let corr = m
+                        let v = m
                             .to_text()
                             .ok()
-                            .and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok())
+                            .and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok());
+                        let corr = v
+                            .as_ref()
                             .and_then(|v| v.get("corr").and_then(|c| c.as_u64()));
+                        // The publication-gate probe is cluster-internal
+                        // plumbing, not the scripted command: answer it
+                        // `clear` so a publish reaches the scripted reply.
+                        let gate_probe = v.as_ref().and_then(|v| v.get("type"))
+                            == Some(&serde_json::json!("awaitPendingOpens"));
                         if let Some(corr) = corr {
-                            let frame = nano_falcon_protocol::ServerFrame::CommandResult {
-                                corr,
-                                status,
-                                body: Some(serde_json::Value::String(
-                                    "downstream outcome unknown".into(),
-                                )),
+                            let frame = if gate_probe {
+                                nano_falcon_protocol::ServerFrame::CommandResult {
+                                    corr,
+                                    status: 200,
+                                    body: Some(serde_json::json!({"outcome": "clear"})),
+                                }
+                            } else {
+                                nano_falcon_protocol::ServerFrame::CommandResult {
+                                    corr,
+                                    status,
+                                    body: Some(serde_json::Value::String(
+                                        "downstream outcome unknown".into(),
+                                    )),
+                                }
                             };
                             let txt = serde_json::to_string(&frame).expect("frame");
                             if ws
@@ -14275,6 +14560,107 @@ async fn forwarded_504_reply_is_relayed_not_collapsed_to_500() {
             "{op:?} must keep the 504 detail: {detail:?}"
         );
     }
+}
+
+/// #3440: a partition owner that DENIES a forwarded command answers `403`.
+/// The client of the forwarding gateway must see `403 FORBIDDEN` with the
+/// problem body: for job settlement (complete / fail / throwError, REST and
+/// stream) and for a message publish / correlate whose target partitions the
+/// denying peer owns — never a `500` or an `INVALID_ARGUMENT`.
+#[tokio::test]
+async fn forwarded_403_denial_reaches_the_client_as_forbidden() {
+    let node0 = clustered_node(0);
+    node0
+        .create_for_stream(Some("demo".into()), None, Default::default())
+        .await
+        .expect("owner creates the demo instance");
+    let jobs = node0
+        .activate_for_stream("demo-work", "w", 10, 60_000, None)
+        .await;
+    let job_key: u64 = jobs[0].job_key.0.parse().expect("numeric job key");
+
+    let addr = spawn_scripted_owner(Some(403)).await;
+    let topology = cluster::Topology {
+        node_id: 1,
+        peers: vec![
+            crate::test_peer_url::peer_url(addr.port()),
+            "http://unused".into(),
+        ],
+        num_partitions: 4,
+        replication_factor: 1,
+        observers: Vec::new(),
+    };
+    let local = topology.local_partitions();
+    let journals: Vec<Journal> = local
+        .iter()
+        .map(|p| Journal::in_memory_partition(*p))
+        .collect();
+    let node1 = build_server_in_memory(journals, topology);
+    let owner = node1.remote_owner_of(job_key).expect("peer-owned job");
+    let forbidden = |p: &models::ProblemDetail| p.status == 403 && p.title == "FORBIDDEN";
+
+    let complete = node1
+        .forward_complete_job(owner, job_key, JobCompletion::default())
+        .await;
+    assert!(
+        matches!(&complete, apis::job::CompleteJobResponse::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p) if forbidden(p)),
+        "complete: {complete:?}"
+    );
+    let fail = node1
+        .forward_fail_job(owner, job_key, None, 0, String::new(), 0, None)
+        .await;
+    assert!(
+        matches!(&fail, apis::job::FailJobResponse::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p) if forbidden(p)),
+        "fail: {fail:?}"
+    );
+    let throw = node1
+        .forward_throw_error(owner, job_key, None, "E".into(), String::new(), None)
+        .await;
+    assert!(
+        matches!(&throw, apis::job::ThrowJobErrorResponse::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p) if forbidden(p)),
+        "throwError: {throw:?}"
+    );
+    let (status, _) = node1
+        .forward_complete_job_stream(owner, job_key, JobCompletion::default())
+        .await;
+    assert_eq!(status, 403, "stream complete");
+    let (status, _) = node1
+        .forward_fail_job_stream(owner, job_key, None, 0, String::new(), 0, None)
+        .await;
+    assert_eq!(status, 403, "stream fail");
+    let (status, _) = node1
+        .forward_throw_error_stream(owner, job_key, None, "E".into(), String::new(), None)
+        .await;
+    assert_eq!(status, 403, "stream throwError");
+
+    // A message whose hash partition (and partition 0) the denying peer owns,
+    // so nothing applies locally and the peer's 403 is the whole answer.
+    assert!(!local.contains(&0), "partition 0 is peer-owned");
+    let key = (0..1000)
+        .map(|i| format!("k{i}"))
+        .find(|k| !local.contains(&nanobpmn_engine_core::subscription_partition(k, 4)))
+        .expect("a peer-owned correlation key");
+    let publish: models::MessagePublicationRequest =
+        serde_json::from_value(serde_json::json!({"name": "m", "correlationKey": key}))
+            .expect("publish body");
+    let published = node1.publish_message_impl(&publish).await.expect("publish");
+    assert!(
+        format!("{published:?}").contains("status: 403")
+            && format!("{published:?}").contains("title: \"FORBIDDEN\""),
+        "publish: {published:?}"
+    );
+    let correlate: models::MessageCorrelationRequest =
+        serde_json::from_value(serde_json::json!({"name": "m", "correlationKey": key}))
+            .expect("correlate body");
+    let correlated = node1
+        .correlate_message_impl(&correlate)
+        .await
+        .expect("correlate");
+    assert!(
+        format!("{correlated:?}").contains("status: 403")
+            && format!("{correlated:?}").contains("title: \"FORBIDDEN\""),
+        "correlate: {correlated:?}"
+    );
 }
 
 /// #2093 sibling: a user-task mutation (complete/assign/unassign/update)
@@ -16658,6 +17044,195 @@ async fn a_dead_predecessor_engine_actor_is_rebuilt_not_reused() {
     }
 }
 
+/// #3590: the reseeding evidence that clears an EMPTY replica's unseeded
+/// mark is bound to the member generation that rebuild installs. While a
+/// dead-engine rebuild has published its empty replacement engine but the
+/// predecessor member (which HAS applied entries) is still registered, the
+/// mark must hold; only the replacement member's own applied entries clear it.
+#[tokio::test]
+async fn unseeded_mark_is_bound_to_the_rebuilt_member_generation() {
+    let (_node0, node1, part0, part1) = two_node_p0_group(ReplicationMode::LeaderDurable).await;
+    let proc = ProcessBuilder::new("unseeded-generation")
+        .start_event("s")
+        .end_event("e")
+        .connect("s", "e")
+        .build()
+        .expect("valid process");
+    part0
+        .propose(Command::DeployProcess(proc), 1_000)
+        .await
+        .expect("propose deploy via the leader");
+    let mut applied = false;
+    for _ in 0..500 {
+        if part1.raft.metrics().borrow().last_applied.is_some() {
+            applied = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(applied, "the predecessor member applied entries");
+
+    // Kill the replica engine, so a receiver rebuild reconstructs it EMPTY.
+    let replica = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+    node1
+        .raft_replicas
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(0, replica.clone());
+    replica.spawn_job(|_journal| panic!("kill the engine actor"));
+    for _ in 0..300 {
+        if !replica.is_alive() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(!replica.is_alive(), "the engine actor died");
+
+    // The interleaving: the empty replacement engine is published, the
+    // predecessor member is still registered with applied entries.
+    let fresh = node1
+        .rebuild_engine_for_receiver(0)
+        .await
+        .expect("a fresh replica engine");
+    assert!(fresh.is_alive());
+    assert!(
+        node1.replica_unseeded(0),
+        "the predecessor's applied entries are no reseeding evidence"
+    );
+    assert!(
+        node1.replica_unseeded(0),
+        "a refused check never clears the mark"
+    );
+
+    // The actual dead-engine rebuild installs the replacement member; it is
+    // unseeded until it applies the leader's entries.
+    part1
+        .raft
+        .shutdown()
+        .await
+        .expect("drive the follower core to shutdown");
+    let recovered = node1.recover_shutdown_partitions_once().await;
+    assert!(recovered.contains(&0), "{recovered:?}");
+    // A SECOND receiver rebuild before catch-up keeps the (now healthy)
+    // engine; the outstanding mark must follow it to the newly installed
+    // member, or that member's applied entries can never clear it.
+    node1
+        .raft_registry()
+        .get(0)
+        .expect("the first replacement member")
+        .raft
+        .shutdown()
+        .await
+        .expect("drive the first replacement to shutdown");
+    let recovered = node1.recover_shutdown_partitions_once().await;
+    assert!(recovered.contains(&0), "{recovered:?}");
+    assert!(node1.replica_unseeded(0), "still unseeded before catch-up");
+    let proc2 = ProcessBuilder::new("unseeded-generation-2")
+        .start_event("s")
+        .end_event("e")
+        .connect("s", "e")
+        .build()
+        .expect("valid process");
+    part0
+        .propose(Command::DeployProcess(proc2), 2_000)
+        .await
+        .expect("propose via the leader");
+    let mut reseeded = false;
+    for _ in 0..500 {
+        if !node1.replica_unseeded(0) {
+            reseeded = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(reseeded, "the replacement member's own entries reseed it");
+
+    part0.raft.shutdown().await.ok();
+    if let Some(p) = node1.raft_registry().get(0) {
+        p.raft.shutdown().await.ok();
+    }
+}
+
+/// #3590: concurrent DUPLICATE announcements of the same promotion rebuild
+/// the receiver once. The adoption is rechecked and recorded under the
+/// partition rebuild lock, so the second never tears down the receiver the
+/// first already installed for that lineage.
+#[tokio::test]
+async fn concurrent_duplicate_promotion_announcements_rebuild_the_receiver_once() {
+    let (_node0, node1, part0, _part1) = two_node_p0_group(ReplicationMode::LeaderDurable).await;
+    let before = node1
+        .rebuild_depth_probe
+        .receiver_rebuilds
+        .load(std::sync::atomic::Ordering::SeqCst);
+    let (a, b) = tokio::join!(
+        node1.handle_promotion(0, 7, 0),
+        node1.handle_promotion(0, 7, 0)
+    );
+    assert!(a && b, "both report the lineage followed");
+    let after = node1
+        .rebuild_depth_probe
+        .receiver_rebuilds
+        .load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(after - before, 1, "the adopted receiver is rebuilt once");
+    // A later duplicate is a no-op too.
+    assert!(node1.handle_promotion(0, 7, 0).await);
+    assert_eq!(
+        node1
+            .rebuild_depth_probe
+            .receiver_rebuilds
+            .load(std::sync::atomic::Ordering::SeqCst),
+        after
+    );
+    part0.raft.shutdown().await.ok();
+    if let Some(p) = node1.raft_registry().get(0) {
+        p.raft.shutdown().await.ok();
+    }
+}
+
+/// #3590 review: an announcement whose rebuild queued behind the partition
+/// rebuild lock while a NEWER epoch was selected must not install its (older)
+/// receiver and acknowledge: the fence selection runs under the same lock as
+/// the receiver installation, so it sees the newer register and refuses.
+#[tokio::test]
+async fn an_announcement_superseded_while_queued_is_refused_not_installed() {
+    let (_node0, node1, part0, _part1) = two_node_p0_group(ReplicationMode::LeaderDurable).await;
+    let lock = node1.partition_rebuild_lock(0);
+    let held = lock.clone().lock_owned().await;
+    let older = {
+        let node1 = node1.clone();
+        tokio::spawn(async move { node1.handle_promotion(0, 7, 0).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    // A newer lineage is selected while the older handler is queued.
+    node1
+        .promotion_epoch
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(0, (9, 2));
+    drop(held);
+    let acked = older.await.expect("handler task");
+    assert!(!acked, "a superseded announcement is never acknowledged");
+    assert_ne!(
+        node1.receiver_adopted_for(0),
+        Some((7, 0)),
+        "the superseded lineage's receiver is never installed"
+    );
+    assert_eq!(
+        node1
+            .promotion_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&0)
+            .copied(),
+        Some((9, 2)),
+        "the newer register stands"
+    );
+    part0.raft.shutdown().await.ok();
+    if let Some(p) = node1.raft_registry().get(0) {
+        p.raft.shutdown().await.ok();
+    }
+}
+
 /// Defect-class guard (issue #53 follow-through): rebuilding a follower as a
 /// fresh receiver reverts its local log, and the leader's replication
 /// progress must NOT panic on that reversion (openraft's
@@ -16757,24 +17332,316 @@ fn cluster_variable_writes_refused_on_untagged_multi_partition_journal() {
 
 /// #3276: exporting-phase writes fail closed on the untagged multi-partition
 /// legacy journal (`ExportingPhaseSet` has no partition key, so recovery would
-/// route every phase to partition 0), and soft pause is refused everywhere.
+/// route every phase to partition 0), whatever the phase (#3430).
 #[test]
-fn exporting_phase_writes_refused_on_untagged_multi_partition_journal_and_soft_pause() {
+fn exporting_phase_writes_refused_on_untagged_multi_partition_journal() {
     use nanobpmn_engine_core::ExportingPhase as P;
-    for phase in [P::Paused, P::Exporting] {
-        let (status, msg) = check_exporting_phase_request(phase, true, 3)
+    for phase in [P::Exporting, P::SoftPaused, P::Paused] {
+        let (status, msg) = check_exporting_phase_request(true, 3, phase)
             .expect_err("untagged multi-partition refused");
         assert_eq!(status, 503);
         assert!(msg.contains("NANOBPMN_JOURNAL_SEGMENTED=0"), "{msg}");
-        check_exporting_phase_request(phase, true, 1).expect("single-partition legacy ok");
-        check_exporting_phase_request(phase, false, 3).expect("segmented / in-memory ok");
+        check_exporting_phase_request(false, 3, phase).expect("segmented / in-memory ok");
     }
-    for (legacy, partitions) in [(false, 1), (false, 3), (true, 1), (true, 3)] {
-        let (status, msg) = check_exporting_phase_request(P::SoftPaused, legacy, partitions)
-            .expect_err("soft pause refused");
-        assert_eq!(status, 503);
-        assert!(msg.contains("soft pause"), "{msg}");
-    }
+    check_exporting_phase_request(true, 1, P::SoftPaused).expect("single-partition legacy ok");
+    check_exporting_phase_request(true, 1, P::Exporting).expect("single-partition legacy ok");
+}
+
+/// #4009: a hard pause is refused on the legacy single-file journal, whose
+/// batches carry no journal position, so the paused suffix could only be held
+/// in memory until resume. Soft pause and resume stay available.
+#[test]
+fn hard_pause_refused_on_legacy_single_file_journal() {
+    use nanobpmn_engine_core::ExportingPhase as P;
+    let (status, msg) = check_exporting_phase_request(true, 1, P::Paused)
+        .expect_err("hard pause on the legacy journal refused");
+    assert_eq!(status, 503);
+    assert!(msg.contains("NANOBPMN_JOURNAL_SEGMENTED=0"), "{msg}");
+    assert!(msg.contains("soft"), "{msg}");
+    check_exporting_phase_request(false, 1, P::Paused).expect("segmented / in-memory ok");
+}
+
+/// #3427: a gateway's revisions are strictly increasing even when the clock
+/// stands still or steps back, and follow the clock otherwise.
+#[test]
+fn exporting_revisions_are_strictly_increasing_per_gateway() {
+    let r1 = next_exporting_revision(100, 0, 3);
+    assert_eq!(r1, (100 << 16) | 3);
+    let r2 = next_exporting_revision(100, r1, 3);
+    assert!(r2 > r1 && r2 & 0xffff == 3);
+    let r3 = next_exporting_revision(50, r2, 3);
+    assert!(r3 > r2 && r3 & 0xffff == 3);
+    // Saturates instead of overflowing, still carrying the node id.
+    assert_eq!(next_exporting_revision(0, u64::MAX, 3) & 0xffff, 3);
+}
+
+/// #3427 review: a gateway restarted with its clock stepped back mints a
+/// revision below the one its partitions persisted. The partition reports its
+/// floor (never a silent 204), and the re-minted revision exceeds it and
+/// applies.
+#[test]
+fn restarted_gateway_with_clock_rollback_remints_above_partition_floor() {
+    use nanobpmn_engine_core::{ExportingPhase as P, exporting_phase_applies};
+    let persisted = next_exporting_revision(1_000, 0, 1);
+    // Restart: counter back to 0, clock now earlier.
+    let stale = next_exporting_revision(500, 0, 1);
+    assert!(!exporting_phase_applies(
+        P::Paused,
+        persisted,
+        P::Exporting,
+        stale
+    ));
+    let detail = stale_exporting_revision_detail(persisted);
+    assert_eq!(parse_stale_exporting_revision(&detail), Some(persisted));
+    assert_eq!(parse_stale_exporting_revision("some other conflict"), None);
+    assert_eq!(parse_stale_exporting_revision(&format!("{detail}x")), None);
+    let remint = next_exporting_revision(500, stale.max(persisted), 1);
+    assert!(remint > persisted);
+    assert!(exporting_phase_applies(
+        P::Paused,
+        persisted,
+        P::Exporting,
+        remint
+    ));
+}
+
+/// #3427 review: two gateways issuing in the same millisecond (each with no
+/// prior revision) never tie, so every partition picks the same winner and
+/// opposing requests cannot leave the cluster `MIXED`.
+#[test]
+fn exporting_revisions_from_different_gateways_never_tie() {
+    use nanobpmn_engine_core::{ExportingPhase as P, exporting_phase_applies};
+    let a = next_exporting_revision(100, 0, 1);
+    let b = next_exporting_revision(100, 0, 2);
+    assert_ne!(a, b);
+    // Partition 0 sees a then b; partition 1 sees b then a.
+    let apply = |first: (P, u64), second: (P, u64)| {
+        let (mut phase, mut rev) = (P::Exporting, 0);
+        for (p, r) in [first, second] {
+            if exporting_phase_applies(phase, rev, p, r) {
+                phase = p;
+                rev = r;
+            }
+        }
+        phase
+    };
+    let pa = (P::Paused, a);
+    let pb = (P::Exporting, b);
+    assert_eq!(apply(pa, pb), apply(pb, pa));
+}
+
+/// #3427: a stale fan-out reaching a partition after a newer one is ignored
+/// on the node that persists the record, so it cannot overwrite the newer
+/// phase (the cross-gateway race that left the cluster `MIXED`).
+#[tokio::test]
+async fn exporting_phase_local_ignores_a_stale_revision() {
+    use nanobpmn_engine_core::ExportingPhase as P;
+    let server = build_server_in_memory(vec![Journal::in_memory()], cluster::Topology::single(1));
+    // The newer resume lands first (a no-op phase change that still fences)...
+    server
+        .exporting_phase_local(0, Some(P::Exporting), 2)
+        .await
+        .expect("resume");
+    // ...then the stale pause from another gateway.
+    let (status, detail) = server
+        .exporting_phase_local(0, Some(P::Paused), 1)
+        .await
+        .expect_err("stale pause is refused with the partition's floor");
+    assert_eq!(status, 409, "{detail}");
+    assert_eq!(parse_stale_exporting_revision(&detail), Some(2), "{detail}");
+    assert_eq!(
+        server
+            .exporting_phase_local(0, None, 0)
+            .await
+            .expect("read"),
+        P::Exporting
+    );
+    // A newer pause still applies.
+    server
+        .exporting_phase_local(0, Some(P::Paused), 3)
+        .await
+        .expect("pause");
+    assert_eq!(
+        server
+            .exporting_phase_local(0, None, 0)
+            .await
+            .expect("read"),
+        P::Paused
+    );
+}
+
+/// #3427 review: an ignored request is a success only when it is an exact
+/// repeat (same phase at the floor revision). A stale same-phase request did
+/// not install its fence and a reused nonzero stamp asking for the opposing
+/// phase is a conflict: both report the floor.
+#[tokio::test]
+async fn exporting_phase_local_refuses_stale_same_phase_and_reused_stamp() {
+    use nanobpmn_engine_core::ExportingPhase as P;
+    let server = build_server_in_memory(vec![Journal::in_memory()], cluster::Topology::single(1));
+    server
+        .exporting_phase_local(0, Some(P::Paused), 5)
+        .await
+        .expect("pause");
+    // Exact repeat (lost ack): success.
+    server
+        .exporting_phase_local(0, Some(P::Paused), 5)
+        .await
+        .expect("repeat is idempotent");
+    // Stale, same phase: refused with the floor.
+    let (status, detail) = server
+        .exporting_phase_local(0, Some(P::Paused), 4)
+        .await
+        .expect_err("stale same-phase request is refused");
+    assert_eq!(status, 409, "{detail}");
+    assert_eq!(parse_stale_exporting_revision(&detail), Some(5), "{detail}");
+    // Reused stamp, opposing phase: refused, phase unchanged.
+    let (status, detail) = server
+        .exporting_phase_local(0, Some(P::Exporting), 5)
+        .await
+        .expect_err("reused stamp is refused");
+    assert_eq!(status, 409, "{detail}");
+    assert_eq!(parse_stale_exporting_revision(&detail), Some(5), "{detail}");
+    assert_eq!(
+        server
+            .exporting_phase_local(0, None, 0)
+            .await
+            .expect("read"),
+        P::Paused
+    );
+}
+
+#[test]
+fn ignored_exporting_change_conflicts_unless_exact_repeat() {
+    use nanobpmn_engine_core::ExportingPhase as P;
+    assert!(!ignored_exporting_change_conflicts(
+        P::Paused,
+        5,
+        P::Paused,
+        5
+    ));
+    assert!(ignored_exporting_change_conflicts(
+        P::Paused,
+        5,
+        P::Paused,
+        4
+    ));
+    assert!(ignored_exporting_change_conflicts(
+        P::Paused,
+        5,
+        P::Exporting,
+        5
+    ));
+    assert!(ignored_exporting_change_conflicts(
+        P::Paused,
+        5,
+        P::Exporting,
+        4
+    ));
+    assert!(!ignored_exporting_change_conflicts(
+        P::Exporting,
+        0,
+        P::Exporting,
+        0
+    ));
+}
+
+/// The persisted floor of a partition well above anything this gateway's
+/// clock-based counter would mint (a restart with clock rollback).
+fn exporting_floor_above_clock() -> u64 {
+    (unix_millis_now() + 3_600_000) << 16
+}
+
+/// #3427 review: through the real fan-out, a stale reply from the FIRST
+/// partition re-mints above its floor and the request then applies.
+#[tokio::test]
+async fn exporting_fanout_remints_after_first_partition_floor() {
+    use nanobpmn_engine_core::ExportingPhase as P;
+    let server = build_server_in_memory(vec![Journal::in_memory()], cluster::Topology::single(1));
+    let floor = exporting_floor_above_clock();
+    server
+        .exporting_phase_local(0, Some(P::Paused), floor)
+        .await
+        .expect("seed floor");
+    server
+        .set_exporting_phase_everywhere(P::Exporting)
+        .await
+        .expect("re-minted above the floor");
+    assert_eq!(
+        server
+            .exporting_phase_local(0, None, 0)
+            .await
+            .expect("read"),
+        P::Exporting
+    );
+    assert!(*server.exporting_phase_writes.lock().await > floor);
+}
+
+/// #3427 review: once an earlier partition was written, a stale reply from a
+/// later one means a newer request overtook this fan-out: it stays fenced
+/// (409) and never re-mints over the newer request.
+#[tokio::test]
+async fn exporting_fanout_stays_fenced_after_a_later_partition_floor() {
+    use nanobpmn_engine_core::ExportingPhase as P;
+    let topology = cluster::Topology {
+        node_id: 0,
+        peers: vec!["http://127.0.0.1:1".to_string()],
+        num_partitions: 2,
+        replication_factor: 1,
+        observers: Vec::new(),
+    };
+    let server = build_server_in_memory(
+        vec![
+            Journal::in_memory_partition(0),
+            Journal::in_memory_partition(1),
+        ],
+        topology,
+    );
+    let floor = exporting_floor_above_clock();
+    server
+        .exporting_phase_local(1, Some(P::Exporting), floor)
+        .await
+        .expect("newer resume on partition 1");
+    let (status, detail) = server
+        .set_exporting_phase_everywhere(P::Paused)
+        .await
+        .expect_err("overtaken fan-out stays fenced");
+    assert_eq!(status, 409, "{detail}");
+    assert_eq!(
+        parse_stale_exporting_revision(&detail),
+        Some(floor),
+        "{detail}"
+    );
+    assert_eq!(
+        server
+            .exporting_phase_local(1, None, 0)
+            .await
+            .expect("read"),
+        P::Exporting,
+        "the newer resume survives"
+    );
+}
+
+/// #3427 review: re-minting is bounded; a floor no re-mint can exceed
+/// exhausts the retries and surfaces the 409.
+#[tokio::test]
+async fn exporting_fanout_remint_retries_are_bounded() {
+    use nanobpmn_engine_core::ExportingPhase as P;
+    let server = build_server_in_memory(vec![Journal::in_memory()], cluster::Topology::single(1));
+    server
+        .exporting_phase_local(0, Some(P::Paused), u64::MAX)
+        .await
+        .expect("seed unbeatable floor");
+    let (status, detail) = server
+        .set_exporting_phase_everywhere(P::Exporting)
+        .await
+        .expect_err("retries exhausted");
+    assert_eq!(status, 409, "{detail}");
+    assert!(exporting_fanout_remints(0, 0));
+    assert!(!exporting_fanout_remints(
+        0,
+        EXPORTING_REVISION_REMINT_ATTEMPTS
+    ));
+    assert!(!exporting_fanout_remints(1, 0));
 }
 
 #[test]
@@ -18490,11 +19357,19 @@ async fn rf3_mixed_version_cutover_gates_replicated_lenience() {
     // staged deployment install, the #2404 start-dispatch
     // acknowledgement protocol, the #2660 sticky fan-out bounds
     // latch, the #2906 ad-hoc script tools latch, the #3049 fan-out
-    // teardown continuations latch and the boundary canceling-listeners
-    // latch, so all are required too.
+    // teardown continuations latch, the boundary canceling-listeners
+    // latch, the #3698 scope-teardown stages latch, the #4052 signal
+    // output staging latch and the #4222 ad-hoc container outputs latch
+    // (listed once, though the transport latches it too), so all are
+    // required too. The #3927 transport latches the subscription
+    // process-id envelope for entries it replicates with the envelope bit.
+    // The #4237 capability-activation latch follows, with every latchable
+    // capability the upgraded leader activated, in `LATCHABLE_FEATURES`
+    // order (a name already required above is listed once).
     assert_eq!(
         n0.required_cluster_features().await,
         Some(vec![
+            nano_falcon_protocol::cluster_join::FEATURE_SUBSCRIPTION_PROCESS_ID_ENVELOPE,
             F,
             nano_falcon_protocol::cluster_join::FEATURE_MESSAGE_CORRELATION_ACK,
             nano_falcon_protocol::cluster_join::FEATURE_EVENT_GATEWAY_RUNTIME,
@@ -18503,8 +19378,22 @@ async fn rf3_mixed_version_cutover_gates_replicated_lenience() {
             nano_falcon_protocol::cluster_join::FEATURE_START_DISPATCH_ACK,
             nano_falcon_protocol::cluster_join::FEATURE_FANOUT_BOUNDS,
             nano_falcon_protocol::cluster_join::FEATURE_ADHOC_SCRIPT_TOOLS,
+            nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_DRAIN,
             nano_falcon_protocol::cluster_join::FEATURE_FANOUT_TEARDOWN_CONTINUATIONS,
             nano_falcon_protocol::cluster_join::FEATURE_BOUNDARY_CANCELING_LISTENERS,
+            nano_falcon_protocol::cluster_join::FEATURE_CONFIG_DISTRIBUTION,
+            nano_falcon_protocol::cluster_join::FEATURE_SCOPE_TEARDOWN_STAGES,
+            nano_falcon_protocol::cluster_join::FEATURE_SIGNAL_OUTPUT_STAGING,
+            nano_falcon_protocol::cluster_join::FEATURE_ADHOC_CONTAINER_OUTPUTS,
+            nano_falcon_protocol::cluster_join::FEATURE_CAPABILITY_ACTIVATION_LATCH,
+            nano_falcon_protocol::cluster_join::FEATURE_TERMINAL_DEADLINES,
+            nano_falcon_protocol::cluster_join::FEATURE_CANCEL_SUSPENDED_INSTANCE,
+            nano_falcon_protocol::cluster_join::FEATURE_STORED_VALUE_BOUNDS,
+            nano_falcon_protocol::cluster_join::FEATURE_STORED_VALUE_BOUNDS_V2,
+            nano_falcon_protocol::cluster_join::FEATURE_ADHOC_TOOL_BOUNDARIES,
+            nano_falcon_protocol::cluster_join::FEATURE_DEPLOYMENT_REUSED_DEFINITION,
+            nano_falcon_protocol::cluster_join::FEATURE_USAGE_METRICS,
+            nano_falcon_protocol::cluster_join::FEATURE_CALLER_ATTRIBUTION,
         ])
     );
     assert!(
@@ -23496,23 +24385,23 @@ async fn handoff_steps_past_a_lineage_the_requester_already_formed() {
 
 #[test]
 fn handoff_reservation_epoch_steps_past_formed_and_reuses_own_reservation() {
+    use crate::handoff_reservation::handoff_reservation_epoch;
     // Nothing formed, or formed below the offer: take the offer.
-    assert_eq!(crate::handoff_reservation_epoch(2, None, None), 2);
-    assert_eq!(crate::handoff_reservation_epoch(2, Some(1), None), 2);
+    assert_eq!(handoff_reservation_epoch(2, None, None), 2);
+    assert_eq!(handoff_reservation_epoch(2, Some(1), None), 2);
     // Formed at or above the offer (fresh promotion, then restart): step past.
-    assert_eq!(crate::handoff_reservation_epoch(2, Some(2), None), 3);
-    assert_eq!(crate::handoff_reservation_epoch(2, Some(5), Some(4)), 6);
+    assert_eq!(handoff_reservation_epoch(2, Some(2), None), 3);
+    assert_eq!(handoff_reservation_epoch(2, Some(5), Some(4)), 6);
     // An idempotent retry of our own reservation reuses it.
-    assert_eq!(crate::handoff_reservation_epoch(2, Some(3), Some(3)), 3);
-    assert_eq!(
-        crate::handoff_reservation_epoch(2, Some(u64::MAX), None),
-        u64::MAX
-    );
+    assert_eq!(handoff_reservation_epoch(2, Some(3), Some(3)), 3);
+    assert_eq!(handoff_reservation_epoch(2, Some(u64::MAX), None), u64::MAX);
 }
 
 #[test]
 fn handoff_reservation_is_reused_only_by_the_same_unfinished_handoff() {
-    use crate::{HandoffReservation as R, same_handoff_reservation as same};
+    use crate::handoff_reservation::{
+        HandoffReservation as R, handoff_reservation_epoch, same_handoff_reservation as same,
+    };
     let cur = |inc| R {
         offered: 3,
         incumbent_node: inc,
@@ -23551,7 +24440,7 @@ fn handoff_reservation_is_reused_only_by_the_same_unfinished_handoff() {
     assert_eq!(same(None, cur(Some(1))), None);
     // Successive hand-offs from different incumbents: the second steps past.
     let own = same(Some(prior), cur(Some(2)));
-    assert_eq!(crate::handoff_reservation_epoch(3, Some(3), own), 4);
+    assert_eq!(handoff_reservation_epoch(3, Some(3), own), 4);
 }
 
 /// #3479 review: a requester that does not advertise
@@ -24564,8 +25453,32 @@ async fn leader_durable_split_brain_reconverges_to_one_leader_via_epoch_tiebreak
     // Heal: each side now learns of the other's promotion (same epoch). Deliver
     // both announcements. The lowest-id winner (node 1) keeps leadership; node 2
     // adopts (1, 1) and steps down to a learner.
-    node1.handle_promotion(0, 1, 2).await; // tie-loser announcement: node 1 keeps lead
-    node2.handle_promotion(0, 1, 1).await; // winning announcement: node 2 yields
+    // The refusal is REPORTED (#3590): the synchronous step-down barrier
+    // answers 409 for it, so the tie-loser never counts node 1 as stepped down.
+    assert!(
+        !node1.handle_promotion(0, 1, 2).await,
+        "tie-loser announcement: node 1 keeps lead and reports the refusal"
+    );
+    // #3590: model a broadcast `Promote` whose fence update landed but whose
+    // receiver rebuild FAILED — the register names node 1 at epoch 1 while
+    // node 2 still leads its old core. The synchronous retry of the same
+    // promotion must not count as already followed: it retries the rebuild.
+    // The failed rebuild leaves the adoption pending (#3479 review), which
+    // is what routes the retry to a rebuild.
+    node2.promotion_epoch.lock().unwrap().insert(0, (1, 1));
+    node2
+        .promotion_adoption_pending
+        .lock()
+        .unwrap()
+        .insert(0, 1);
+    assert!(
+        leads(&node2, 2),
+        "the failed rebuild left node 2's old core leading"
+    );
+    assert!(
+        node2.handle_promotion(0, 1, 1).await,
+        "winning announcement: node 2 yields and reports adoption"
+    );
 
     // Convergence: both agree the leader is node 1 at epoch 1; node 2 no longer
     // leads partition 0 (it rebuilt as a receiver/learner). One history, one
@@ -27923,13 +28836,13 @@ async fn rf3_exporting_status_read_requires_leadership_barrier() {
         boot_rf3_intake_cluster_with(false, false, None, None, Vec::new()).await;
     let nodes = [&n0, &n1, &n2];
     rf3_transfer_leadership(nodes, 0, 0).await;
-    n0.exporting_phase_local(0, None)
+    n0.exporting_phase_local(0, None, 0)
         .await
         .expect("the confirmed leader serves the phase");
     n0.fail_reconcile_barrier_for_test
         .store(true, Ordering::SeqCst);
     let err = n0
-        .exporting_phase_local(0, None)
+        .exporting_phase_local(0, None, 0)
         .await
         .expect_err("an unconfirmed leader must not serve the phase");
     assert_eq!(err.0, 503, "retryable: {err:?}");
@@ -27937,7 +28850,7 @@ async fn rf3_exporting_status_read_requires_leadership_barrier() {
         .store(false, Ordering::SeqCst);
     // A follower that is not the leader fails the barrier on its own.
     let err = n1
-        .exporting_phase_local(0, None)
+        .exporting_phase_local(0, None, 0)
         .await
         .expect_err("a non-leader must not serve the phase locally");
     assert_eq!(err.0, 503, "{err:?}");
@@ -28312,6 +29225,82 @@ fn observer_definition_mirror_token_tracks_every_mirror_input() {
     }
 }
 
+/// #3606 review regression: the journal applies an entry to engine state
+/// before its write is durable, so partition 0's pending-distribution
+/// snapshot can hold an authoritative configuration write whose persistence
+/// failed. The distributor must not fan it out: with partition 0's writer
+/// gone, no copy reaches partition 1 and the record stays pending, so no
+/// recipient persists a revision partition 0 could lose on restart.
+#[tokio::test]
+async fn config_distribution_waits_for_partition_zero_durability() {
+    let dir = std::env::temp_dir().join(format!(
+        "nanobpmn-3606-config-barrier-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let topology = cluster::Topology {
+        node_id: 0,
+        peers: vec!["http://n0".into()],
+        num_partitions: 2,
+        replication_factor: 1,
+        observers: Vec::new(),
+    };
+    let owned = topology.local_partitions();
+    let varstore = Arc::new(varstore::VarStore::open(None).unwrap());
+    let (writer, recovery) =
+        SharedWriter::open_segmented(&dir, &owned, 2, Some(&varstore)).unwrap();
+    let mut engines: std::collections::HashMap<u64, nanobpmn_engine_core::Engine> =
+        recovery.engines.into_iter().collect();
+    let journals: Vec<Journal> = owned
+        .iter()
+        .map(|&p| {
+            let engine = engines
+                .remove(&p)
+                .unwrap_or_else(|| nanobpmn_engine_core::Engine::with_partition(p));
+            Journal::from_engine_shared(p, engine, true, &writer)
+        })
+        .collect();
+    let server = build_server_in_memory(journals, topology);
+    apply_on_partition(
+        &server,
+        0,
+        Command::CreateClusterVariable {
+            tenant_id: None,
+            name: "limit".into(),
+            value: nanobpmn_engine_core::Value::number(1.0),
+            kind: nanobpmn_engine_core::ClusterVariableKind::Json,
+            metadata: std::collections::BTreeMap::new(),
+            distributed: false,
+            revision: 0,
+        },
+    )
+    .await;
+    server
+        .engine_handle_for(0)
+        .expect("single node hosts all")
+        .with(|j| j.kill_writer())
+        .await;
+
+    assert!(
+        server.distribute_pending().await.is_err(),
+        "distribution must fail closed while partition 0 is not durable"
+    );
+    let on_one = server
+        .engine_handle_for(1)
+        .expect("single node hosts all")
+        .with(|j| j.engine().cluster_variables().get(None, "limit").is_some())
+        .await;
+    assert!(!on_one, "a copy must not outrun partition 0's durability");
+    let still_pending = server
+        .engine_handle_for(0)
+        .expect("single node hosts all")
+        .with(|j| j.engine().pending_distributions().len())
+        .await;
+    assert_eq!(still_pending, 1, "the record stays pending for the resumer");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #3479 review: a self-promotion re-validates its claim under the rebuild
 /// lock. A peer's promotion adopted while it queued supersedes it, and a
 /// fresh log never reuses an epoch an earlier fresh log of ours carried.
@@ -28582,6 +29571,75 @@ async fn reserved_self_promotion_is_fenced_until_installed() {
     parity_shutdown(nodes, serve).await;
 }
 
+/// #3590 review: a formed-epoch watermark raises a self-promotion's requested
+/// epoch (1 becomes 2). The announcement must carry the EFFECTIVE epoch: a
+/// peer already following epoch 1 would otherwise acknowledge a duplicate,
+/// keep the retired lineage and never receive the fresh log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn watermark_bumped_self_promotion_announces_the_effective_epoch() {
+    let (node0, node1, node2, mut handles) = boot_rf3_intake_cluster_cfg2(false, true).await;
+
+    // First promotion: node 1 forms a fresh log at epoch 1 (its formed
+    // watermark is now 1) and node 0 follows it.
+    node1.promote_partition(0, 1).await;
+    let mut follows = false;
+    for _ in 0..1500 {
+        let leader = node0
+            .raft_registry()
+            .get(0)
+            .and_then(|part| part.raft.metrics().borrow().current_leader);
+        if node0.promotion_epoch.lock().unwrap().get(&0).copied() == Some((1, 1))
+            && leader == Some(1)
+        {
+            follows = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(follows, "node 0 follows node 1's epoch-1 lineage");
+    let epoch1_member = node0.raft_registry().get(0).expect("node 0 hosts p0");
+
+    // Second promotion requested at epoch 1 again: the watermark forces 2.
+    node1.promote_partition(0, 1).await;
+    assert_eq!(
+        node1.promotion_epoch.lock().unwrap().get(&0).copied(),
+        Some((2, 1)),
+        "the fresh log carries the bumped epoch"
+    );
+
+    // The peer adopts the effective epoch and rebuilds onto the fresh log.
+    let mut rebuilt = false;
+    for _ in 0..500 {
+        let adopted = node0.promotion_epoch.lock().unwrap().get(&0).copied() == Some((2, 1));
+        let fresh = node0
+            .raft_registry()
+            .get(0)
+            .is_some_and(|cur| !Arc::ptr_eq(&cur, &epoch1_member));
+        if adopted && fresh {
+            rebuilt = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        rebuilt,
+        "a peer following epoch 1 must adopt epoch 2 and rebuild onto the fresh log, \
+         register {:?}",
+        node0.promotion_epoch.lock().unwrap().get(&0).copied()
+    );
+
+    for node in [&node0, &node1, &node2] {
+        for p in 0..3u64 {
+            if let Some(part) = node.raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+    for h in handles.drain(..) {
+        h.abort();
+    }
+}
+
 /// #3479 review: a shutdown recovery that resumes its durable log after a
 /// promotion was adopted keeps the OLD lineage, so it must not clear the
 /// adoption mark; only a fresh receiver binds the adopted epoch.
@@ -28590,6 +29648,17 @@ fn recovery_resuming_a_durable_log_keeps_the_adoption_mark() {
     assert_eq!(recovery_install_adoption_token(false, 42), 0);
     assert_eq!(recovery_install_adoption_token(true, 42), 42);
     assert_eq!(recovery_install_adoption_token(true, 0), 0);
+}
+
+/// #3704 review: a stale announcement that beat boot recovery leaves an
+/// adoption mark; installing the recovered receiver clears it when the
+/// register names the recovered lineage, but never a newer adoption's mark.
+#[test]
+fn recovered_receiver_clears_only_a_mark_its_lineage_satisfies() {
+    assert!(crate::promoted_lineage_server::recovered_receiver_clears_mark(Some((9, 3)), 9, 3));
+    assert!(!crate::promoted_lineage_server::recovered_receiver_clears_mark(Some((10, 2)), 9, 3));
+    assert!(!crate::promoted_lineage_server::recovered_receiver_clears_mark(Some((9, 2)), 9, 3));
+    assert!(!crate::promoted_lineage_server::recovered_receiver_clears_mark(None, 9, 3));
 }
 
 /// #3479 review: a peer's promotion adopted while this owner still LEADS its
@@ -28683,9 +29752,12 @@ async fn queued_promotion_retry_does_not_retire_a_receiver_installed_meanwhile()
     parity_shutdown(nodes, serve).await;
 }
 
-/// #3479 review: the INITIAL adoption's receiver rebuild, queued behind a
-/// recovery holding the partition rebuild lock that installs a receiver and
-/// clears the adoption mark, must not retire that receiver.
+/// #3479 review: the INITIAL adoption, queued behind a recovery holding the
+/// partition rebuild lock, must not let that recovery's install clear an
+/// adoption whose receiver was never built. Since #3590 the fence decision
+/// itself runs under the rebuild lock, so the adoption is not even recorded
+/// (no new epoch, no mark) until the lock holder is done, and then it builds
+/// and installs its OWN receiver, clearing the mark.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn queued_initial_adoption_does_not_retire_a_receiver_installed_meanwhile() {
     let (n0, n1, n2, serve) =
@@ -28699,20 +29771,167 @@ async fn queued_initial_adoption_does_not_retire_a_receiver_installed_meanwhile(
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     assert!(
         !adoption.is_finished(),
-        "the adoption's rebuild must queue on the rebuild lock"
+        "the adoption must queue on the rebuild lock"
     );
-    assert!(n0.promotion_adoption_pending(0));
-    // The lock holder (a recovery) installs a group, clearing the mark.
+    assert!(
+        !n0.promotion_adoption_pending(0) && !n0.promotion_epoch_is(0, 50, 1),
+        "the fence decision waits for the rebuild lock"
+    );
+    // The lock holder (a recovery) installs a group of the OLD lineage.
     let installed = n0.raft.get(0).expect("partition 0 group");
     let token = n0.promotion_adoption_token(0);
     n0.install_raft_group(0, installed.clone(), token);
-    assert!(!n0.promotion_adoption_pending(0));
     drop(held);
-    adoption.await.expect("adoption task");
+    assert!(
+        adoption.await.expect("adoption task"),
+        "the adoption completes"
+    );
+    assert!(n0.promotion_epoch_is(0, 50, 1));
+    assert!(
+        !n0.promotion_adoption_pending(0),
+        "the adoption installed its own receiver"
+    );
     let live = n0.raft.get(0).expect("partition 0 group");
     assert!(
-        std::sync::Arc::ptr_eq(&installed, &live),
-        "the queued initial adoption must not retire the receiver installed meanwhile"
+        !std::sync::Arc::ptr_eq(&installed, &live),
+        "the old-lineage group is replaced by the adoption's receiver"
     );
     parity_shutdown(nodes, serve).await;
+}
+
+/// #3597 review: an already-latched `authz-enforcement-policy-v3`
+/// requirement (the transport latches it for any stamp-17 policy entry,
+/// including historical unfenced ones) survives into `/cluster` admission
+/// on an unfenced partition, so inbound admission never accepts a peer
+/// outbound replication rejects.
+#[tokio::test]
+async fn latched_enforcement_policy_v3_survives_unfenced_admission() {
+    use nano_falcon_protocol::cluster_join::FEATURE_AUTHZ_ENFORCEMENT_POLICY as EP;
+    let topology = cluster::Topology {
+        node_id: 0,
+        peers: vec![
+            "http://127.0.0.1:1".to_string(),
+            "http://127.0.0.1:2".to_string(),
+        ],
+        num_partitions: 1,
+        replication_factor: 2,
+        observers: Vec::new(),
+    };
+    let server = build_server_in_memory(
+        vec![Journal::in_memory_from_events(0, Vec::new())],
+        topology,
+    );
+    server.peers.require_feature(EP).await;
+    let required = server
+        .required_cluster_features()
+        .await
+        .expect("engine answered");
+    assert!(required.contains(&EP), "latched -v3 dropped: {required:?}");
+}
+
+/// #3927 review: an already-latched `subscription-process-id-envelope-v1`
+/// requirement (the transport latches it for every entry it replicates with
+/// the envelope bit set) survives into `/cluster` admission, so inbound
+/// admission never accepts a peer outbound replication rejects.
+#[tokio::test]
+async fn latched_subscription_process_id_envelope_survives_admission() {
+    use nano_falcon_protocol::cluster_join::FEATURE_SUBSCRIPTION_PROCESS_ID_ENVELOPE as SPIE;
+    let topology = cluster::Topology {
+        node_id: 0,
+        peers: vec![
+            "http://127.0.0.1:1".to_string(),
+            "http://127.0.0.1:2".to_string(),
+        ],
+        num_partitions: 1,
+        replication_factor: 2,
+        observers: Vec::new(),
+    };
+    let server = build_server_in_memory(
+        vec![Journal::in_memory_from_events(0, Vec::new())],
+        topology,
+    );
+    let required = server
+        .required_cluster_features()
+        .await
+        .expect("engine answered");
+    assert!(
+        !required.contains(&SPIE),
+        "required before latch: {required:?}"
+    );
+    server.peers.require_feature(SPIE).await;
+    let required = server
+        .required_cluster_features()
+        .await
+        .expect("engine answered");
+    assert!(
+        required.contains(&SPIE),
+        "latched envelope dropped: {required:?}"
+    );
+}
+
+/// #4222 review: an already-latched `adhoc-container-outputs` requirement
+/// (the transport latches it for every entry it replicates with the bit set)
+/// survives into `/cluster` admission, so an otherwise-compatible older
+/// replacement is refused on the incoming join exactly as outbound
+/// replication refuses it.
+#[tokio::test]
+async fn latched_adhoc_container_outputs_survives_admission() {
+    use nano_falcon_protocol::cluster_join::FEATURE_ADHOC_CONTAINER_OUTPUTS as ACO;
+    let topology = cluster::Topology {
+        node_id: 0,
+        peers: vec![
+            "http://127.0.0.1:1".to_string(),
+            "http://127.0.0.1:2".to_string(),
+        ],
+        num_partitions: 1,
+        replication_factor: 2,
+        observers: Vec::new(),
+    };
+    let server = build_server_in_memory(
+        vec![Journal::in_memory_from_events(0, Vec::new())],
+        topology,
+    );
+    let required = server
+        .required_cluster_features()
+        .await
+        .expect("engine answered");
+    assert!(
+        !required.contains(&ACO),
+        "required before latch: {required:?}"
+    );
+    server.peers.require_feature(ACO).await;
+    let required = server
+        .required_cluster_features()
+        .await
+        .expect("engine answered");
+    assert!(
+        required.contains(&ACO),
+        "latched container outputs dropped: {required:?}"
+    );
+}
+
+/// #3597 review: the leader-tick fencing gate. The fence is proposed only by
+/// the current leader, only while the policy is in force and unfenced, and
+/// only once every member decodes the fence — never prematurely in a
+/// mixed-version rollout, never missed on an idle policy-bearing partition
+/// (the decision needs no pending command), never by a follower.
+#[test]
+fn enforcement_policy_fence_proposal_gate() {
+    use super::enforcement_policy_fence_proposal_due as due;
+    // Idle policy-bearing partition, every member fence-capable: fenced.
+    assert!(due(true, true, false, true));
+    // Mixed-version rollout (a `-v3`-only or legacy peer): not yet.
+    assert!(!due(true, true, false, false));
+    // Already fenced: no duplicate proposal.
+    assert!(!due(true, true, true, true));
+    // No policy in force: nothing to fence.
+    assert!(!due(true, false, false, true));
+    // A follower never proposes, whatever else holds.
+    for required in [false, true] {
+        for fenced in [false, true] {
+            for gate in [false, true] {
+                assert!(!due(false, required, fenced, gate));
+            }
+        }
+    }
 }

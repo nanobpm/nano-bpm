@@ -21,7 +21,7 @@
 //!   WAL and the next checkpoint after the read finishes catches up. Readers
 //!   never block the writer and the writer never blocks readers.
 //! * **Size.** At most [`read_pool_size`] connections are open per store
-//!   (`NANOBPMN_READ_POOL_SIZE`, default [`DEFAULT_READ_POOL_SIZE`], minimum 1).
+//!   (`NANOBPMN_READ_POOL_SIZE`, default [`DEFAULT_READ_POOL_SIZE`], minimum [`MIN_READ_POOL_SIZE`]).
 //!   They open lazily on demand; a caller that finds every connection busy
 //!   waits for one to be returned (it never falls back to the writer lock).
 //! * **In-memory stores** (no path, `:memory:`, `file:` URIs — see
@@ -39,8 +39,13 @@ use crate::ReadStore;
 /// Pool size used when `NANOBPMN_READ_POOL_SIZE` is unset or invalid.
 pub const DEFAULT_READ_POOL_SIZE: usize = 4;
 
+/// The smallest configured read pool (#4342): a slow search capped at half
+/// the pool must always leave a reader free for other routes, which a pool
+/// of one cannot do. A smaller `NANOBPMN_READ_POOL_SIZE` is raised to this.
+pub const MIN_READ_POOL_SIZE: usize = 2;
+
 /// The configured read-pool size: `NANOBPMN_READ_POOL_SIZE` (a positive
-/// integer) or [`DEFAULT_READ_POOL_SIZE`].
+/// integer, at least [`MIN_READ_POOL_SIZE`]) or [`DEFAULT_READ_POOL_SIZE`].
 pub fn read_pool_size() -> usize {
     parse_pool_size(std::env::var("NANOBPMN_READ_POOL_SIZE").ok().as_deref())
 }
@@ -48,7 +53,7 @@ pub fn read_pool_size() -> usize {
 fn parse_pool_size(raw: Option<&str>) -> usize {
     raw.and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|n| *n >= 1)
-        .unwrap_or(DEFAULT_READ_POOL_SIZE)
+        .map_or(DEFAULT_READ_POOL_SIZE, |n| n.max(MIN_READ_POOL_SIZE))
 }
 
 #[derive(Default)]
@@ -76,11 +81,12 @@ impl ReadPool {
     }
 
     fn open(&self) -> rusqlite::Result<Connection> {
-        let conn = Connection::open_with_flags(
+        let mut conn = Connection::open_with_flags(
             &self.file,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        super::step_budget::install(&mut conn)?;
         Ok(conn)
     }
 
@@ -184,6 +190,12 @@ impl ReadStore {
 /// needs through the same connection.
 pub type ResidualFn<'a> =
     dyn FnMut(&Connection, i64, &[super::Predicate]) -> Result<bool, ReadModelError> + 'a;
+
+/// Batched residual callback for [`super::select_page_batched`]: decides the
+/// residual predicates for a batch of candidate keys, one verdict per key in
+/// key-slice order.
+pub type BatchResidualFn<'a> =
+    dyn FnMut(&Connection, &[i64], &[super::Predicate]) -> Result<Vec<bool>, ReadModelError> + 'a;
 
 impl ReadStore {
     /// Phase 1 of a search (ADR 0073) on this store: the page's keys, in sort
@@ -389,5 +401,8 @@ mod tests {
         assert_eq!(parse_pool_size(Some(" 8 ")), 8);
         assert_eq!(parse_pool_size(Some("0")), DEFAULT_READ_POOL_SIZE);
         assert_eq!(parse_pool_size(Some("x")), DEFAULT_READ_POOL_SIZE);
+        // #4342: a pool of one would let one slow search hold every reader.
+        assert_eq!(parse_pool_size(Some("1")), super::MIN_READ_POOL_SIZE);
+        assert_eq!(parse_pool_size(Some("2")), 2);
     }
 }

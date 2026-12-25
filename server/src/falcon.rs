@@ -1282,9 +1282,14 @@ async fn session_watchdog(
 /// correlation id so the caller can match the denial to its pending request
 /// (`0` is reserved for uncorrelated frames and unparseable input).
 fn reject_frame(frame: &ClientFrame, reason: &str) -> ServerFrame {
+    reject_frame_with(frame, 403, reason)
+}
+
+/// [`reject_frame`] with an explicit status.
+fn reject_frame_with(frame: &ClientFrame, status: u16, reason: &str) -> ServerFrame {
     ServerFrame::CommandResult {
         corr: frame.corr(),
-        status: 403,
+        status,
         body: Some(Value::String(reason.to_string())),
     }
 }
@@ -1366,6 +1371,17 @@ async fn reader_loop(
                     refuse_forbidden_frame(server, conn, &frame);
                     continue;
                 }
+                // #4092: strict engine enforcement holds a client's ordinary
+                // write frames until the policy is in force on this node.
+                // Checked on both channels: a peer forwarding a client's
+                // create or cancellation reaches this node on `/cluster`, and
+                // this node may not have the policy yet even when the
+                // forwarding node does. Intra-cluster frames classify as
+                // `ClusterPeer`, which strict mode never holds.
+                if !strict_admits_on(server, channel, &text, &frame) {
+                    refuse_frame(server, conn, &frame, Refusal::EnforcementPending);
+                    continue;
+                }
                 // #2700: the frame's command records its caller. On the
                 // client channel that is the session's admitted principal; a
                 // `caller` member a client sends is never read. On the
@@ -1381,7 +1397,9 @@ async fn reader_loop(
                         }
                     },
                 };
-                nano_server_raft::caller::scope(
+                // #4020: a frame is a client's inbound command, so every
+                // queue in front of the engine bounds its wait.
+                nano_server_raft::caller::ingress(
                     caller,
                     handle_client_frame(server, registry, conn, default_worker, frame, channel),
                 )
@@ -1438,7 +1456,6 @@ async fn create_via_rest_path(
     rest: CreateInstanceRestFields,
     placement: crate::CreatePlacement,
 ) -> Result<(nanobpmn_engine_core::Key, bool), (u16, String)> {
-    use crate::apis::process_instance::CreateProcessInstanceResponse as Resp;
     let instruction = rest_create_instruction(
         process_definition_id,
         process_definition_key,
@@ -1450,6 +1467,17 @@ async fn create_via_rest_path(
         .create_process_instance_impl_placed(&instruction, placement, "stream")
         .await
         .map_err(|()| (500, "process instance creation failed".to_string()))?;
+    stream_create_outcome(resp)
+}
+
+/// The stream outcome for a typed REST create response: the single mapping
+/// shared by the local REST-backed create and the leader-forward fallback
+/// (`forward_create_to_leader`), so a FORBIDDEN problem riding the 500
+/// variant answers 403 on every stream create path (#2828).
+pub(crate) fn stream_create_outcome(
+    resp: crate::apis::process_instance::CreateProcessInstanceResponse,
+) -> Result<(nanobpmn_engine_core::Key, bool), (u16, String)> {
+    use crate::apis::process_instance::CreateProcessInstanceResponse as Resp;
     let problem = rest_create_problem;
     match resp {
         Resp::Status200_TheProcessInstanceWasCreated(r) => r
@@ -1675,6 +1703,7 @@ async fn handle_client_frame_body(
         ClientFrame::ResolveIncident { .. } => "resolve_incident",
         ClientFrame::ApplyClusterVariable { .. } => "apply_cluster_variable",
         ClientFrame::ExportingPhase { .. } => "exporting_phase",
+        ClientFrame::ExportingReplicaPhase { .. } => "exporting_replica_phase",
         ClientFrame::ApplyIdentityCommand { .. } => "apply_identity_command",
         ClientFrame::ApplyResourceDeletion { .. } => "apply_resource_deletion",
         ClientFrame::ApplyResourceDeletionFence { .. } => "apply_resource_deletion_fence",
@@ -2606,8 +2635,16 @@ async fn handle_client_frame_body(
             } else {
                 nanobpmn_engine_core::ProcessInstanceState::Active
             };
-            let keys = server.local_definition_instance_keys(&process_definition_keys, from);
-            conn.send(key_listing_reply(corr, page, Ok(keys)));
+            // Spawned (#4308): the keyed read runs on a blocking worker, never
+            // on this connection's reader.
+            let server = server.clone();
+            let conn = conn.clone();
+            nano_server_raft::caller::spawn(async move {
+                let keys = server
+                    .local_definition_instance_keys_blocking(process_definition_keys, from)
+                    .await;
+                conn.send(key_listing_reply(corr, page, keys));
+            });
         }
         ClientFrame::DeleteResource {
             corr,
@@ -3224,22 +3261,43 @@ async fn handle_client_frame_body(
             corr,
             partition,
             phase,
+            revision,
         } => {
-            let reply = match server.exporting_phase_local(partition, phase).await {
-                Ok(phase) => ServerFrame::CommandResult {
-                    corr,
-                    status: 200,
-                    body: Some(serde_json::to_value(phase).unwrap_or(Value::Null)),
-                },
-                Err((status, message)) => ServerFrame::CommandResult {
-                    corr,
-                    status,
-                    body: Some(Value::String(message)),
-                },
-            };
-            // A committed phase change: wait for writer room, never drop the
-            // reply (a dropped one turns a successful pause into a 503).
-            conn.send_committed(reply).await;
+            // Spawned, like `ForwardCreate`: a hard pause waits for a Raft
+            // commit and then for the exporter's acknowledgement (up to
+            // `EXPORTER_PAUSE_ACK_TIMEOUT`, #3448), so awaiting it inline would
+            // stall every other frame multiplexed on this peer connection.
+            // A committed phase change: the reply waits for writer room and is
+            // never dropped (a dropped one turns a successful pause into a 503).
+            let server = server.clone();
+            spawn_committed_reply(conn, corr, None, async move {
+                match server
+                    .exporting_phase_local(partition, phase, revision)
+                    .await
+                {
+                    Ok(phase) => (
+                        200,
+                        Some(serde_json::to_value(phase).unwrap_or(Value::Null)),
+                    ),
+                    Err((status, message)) => (status, Some(Value::String(message))),
+                }
+            });
+        }
+        ClientFrame::ExportingReplicaPhase { corr, partition } => {
+            // #3740: this replica's own applied phase, read off its engine
+            // actor. Spawned like `ExportingPhase`: a stalled engine actor has
+            // no timeout here, so awaiting inline would block every other frame
+            // multiplexed on this peer connection.
+            let server = server.clone();
+            spawn_committed_reply(conn, corr, None, async move {
+                match server.exporting_replica_phase_local(partition).await {
+                    Ok(phase) => (
+                        200,
+                        Some(serde_json::to_value(phase).unwrap_or(Value::Null)),
+                    ),
+                    Err((status, message)) => (status, Some(Value::String(message))),
+                }
+            });
         }
         ClientFrame::ApplyResourceDeletion {
             corr,
@@ -3609,10 +3667,14 @@ async fn handle_client_frame_body(
             // then land in the clean receiver instead of colliding with our
             // still-live prior-epoch committed log. Handled inline on this lane, so
             // the ack is sent only after the rebuild has completed.
-            server.handle_promotion(partition, epoch, leader_node).await;
+            // 200 only when we now follow `leader_node`'s lineage: a refused
+            // (fence-losing) or failed adoption answers 409, so the promoter
+            // never mistakes a voter that kept its lineage for one that
+            // stepped down (#3590).
+            let adopted = server.handle_promotion(partition, epoch, leader_node).await;
             conn.send(ServerFrame::CommandResult {
                 corr,
-                status: 200,
+                status: if adopted { 200 } else { 409 },
                 body: None,
             });
         }
@@ -4169,7 +4231,88 @@ fn reserve_await_slot(conn: &Connection, corr: u64) -> Option<tokio::sync::Owned
 /// the client's window with denied creates, and its later creates would hang
 /// waiting for credits instead of getting their `403`.
 fn refuse_forbidden_frame(server: &ServerImpl, conn: &Arc<Connection>, frame: &ClientFrame) {
-    crate::metrics::record_stream_frame("rejected_forbidden");
+    refuse_frame(server, conn, frame, Refusal::Forbidden);
+}
+
+/// Why a frame is refused before it runs: each reason carries its own status,
+/// so a temporary hold is never reported as an authorization denial.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Refusal {
+    /// The principal is not authorized: `403`.
+    Forbidden,
+    /// Strict mode holds the write until enforcement is in force (#4092):
+    /// `503`, retryable.
+    EnforcementPending,
+}
+
+impl Refusal {
+    fn status(self) -> u16 {
+        match self {
+            Refusal::Forbidden => 403,
+            Refusal::EnforcementPending => 503,
+        }
+    }
+
+    fn metric(self) -> &'static str {
+        match self {
+            Refusal::Forbidden => "rejected_forbidden",
+            Refusal::EnforcementPending => "rejected_enforcement_pending",
+        }
+    }
+
+    fn reason(self) -> &'static str {
+        match self {
+            Refusal::Forbidden => "forbidden",
+            Refusal::EnforcementPending => crate::engine_enforcement::STRICT_REFUSAL,
+        }
+    }
+
+    fn frame(self, frame: &ClientFrame) -> ServerFrame {
+        reject_frame_with(frame, self.status(), self.reason())
+    }
+}
+
+/// Whether strict engine enforcement (#4092) admits this client frame.
+pub(crate) fn strict_admits(server: &ServerImpl, frame: &ClientFrame) -> bool {
+    let status = &server.engine_enforcement;
+    if !status.strict() || status.effective() {
+        return true;
+    }
+    let (action, resource) = crate::security_mapping::falcon(frame);
+    status.admits(action, resource.kind)
+}
+
+/// [`strict_admits`] for a frame received on `channel` (#4092): a frame a
+/// peer forwarded on the authenticated cluster channel as a trusted operator
+/// action ([`nano_falcon_protocol::OPERATOR_MEMBER`]) keeps the exemption it
+/// had on the forwarding node. The member is ignored on the client channel,
+/// so a client can never claim it.
+pub(crate) fn strict_admits_on(
+    server: &ServerImpl,
+    channel: Channel,
+    text: &str,
+    frame: &ClientFrame,
+) -> bool {
+    // Strict off (the default) or policy in force: admit without re-parsing
+    // the frame text, so the hot forwarding path pays no second parse.
+    let status = &server.engine_enforcement;
+    if !status.strict() || status.effective() {
+        return true;
+    }
+    let operator =
+        matches!(channel, Channel::Cluster) && nano_falcon_protocol::decode_frame_operator(text);
+    operator || strict_admits(server, frame)
+}
+
+/// Refuses a frame before it runs, handing back a create's submission credit
+/// (see [`refuse_forbidden_frame`]).
+fn refuse_frame(
+    server: &ServerImpl,
+    conn: &Arc<Connection>,
+    frame: &ClientFrame,
+    refusal: Refusal,
+) {
+    crate::metrics::record_stream_frame(refusal.metric());
     if matches!(frame, ClientFrame::CreateInstance { .. })
         && consume_submission_credit(
             &conn.submission_outstanding,
@@ -4179,7 +4322,7 @@ fn refuse_forbidden_frame(server: &ServerImpl, conn: &Arc<Connection>, frame: &C
     {
         grant_submission_credit_if_clear(server, conn, 1);
     }
-    conn.send(reject_frame(frame, "forbidden"));
+    conn.send(refusal.frame(frame));
 }
 
 /// Grants `n` submission credits to a connection unless intake is hard-blocked,
@@ -5301,6 +5444,24 @@ mod registry_tests {
             rx.try_recv().is_err(),
             "the intra-cluster peer wire is never reconciled or rejected"
         );
+    }
+
+    /// #4092 review: with strict mode off the gate admits a cluster frame
+    /// before reading its text, so a forwarded frame is never parsed twice.
+    #[test]
+    fn strict_off_admits_a_cluster_frame_without_parsing_it() {
+        let server = crate::ServerImpl::default();
+        assert!(!server.engine_enforcement.strict());
+        let cancel: ClientFrame = serde_json::from_value(serde_json::json!({
+            "type": "cancelInstance", "corr": 1, "instanceKey": "1"
+        }))
+        .expect("a cancel frame");
+        assert!(strict_admits_on(
+            &server,
+            Channel::Cluster,
+            "not json {",
+            &cancel
+        ));
     }
 
     /// Review on #2841: a halted dispatcher sweep counts a withheld create only
@@ -8278,6 +8439,63 @@ mod limits_tests {
         assert_eq!(l.max_subscriptions, usize::MAX);
     }
 
+    /// A forwarded hard pause waits for a commit and then for the exporter's
+    /// acknowledgement (#3448); it must not stall the peer read loop: a frame
+    /// sent after it on the same connection is answered while it is pending.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pending_exporting_pause_does_not_block_the_peer_read_loop() {
+        let server = ServerImpl::default();
+        let registry = Registry::new();
+        let (conn, mut rx) = conn_with(limits(0), 1);
+        // Hold the partition worker so the pause stays pending (neither
+        // committed nor acknowledged by the exporter) until released.
+        let (release, hold) = std::sync::mpsc::channel::<()>();
+        let only = server.engine.all().first().cloned().expect("partition 0");
+        only.spawn_job(move |_journal| {
+            let _ = hold.recv();
+        });
+        let pause = ClientFrame::ExportingPhase {
+            corr: 7,
+            partition: 0,
+            phase: Some(nanobpmn_engine_core::ExportingPhase::Paused),
+            revision: 1,
+        };
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            handle_client_frame(&server, &registry, &conn, "w", pause, Channel::Client),
+        )
+        .await
+        .expect("the pending pause must not block the read loop");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            handle_client_frame(
+                &server,
+                &registry,
+                &conn,
+                "w",
+                subscribe("a"),
+                Channel::Client,
+            ),
+        )
+        .await
+        .expect("the second frame is handled");
+        let first = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("a reply arrives");
+        assert_eq!(status(first), 429, "the second frame is answered first");
+        release.send(()).expect("release the partition worker");
+        let paused = tokio::time::timeout(std::time::Duration::from_secs(30), rx.recv())
+            .await
+            .expect("the pause reply arrives once released");
+        match paused {
+            Some(ServerFrame::CommandResult { corr, status, .. }) => {
+                assert_eq!(corr, 7);
+                assert_eq!(status, 200);
+            }
+            other => panic!("expected the pause CommandResult, got {other:?}"),
+        }
+    }
+
     #[tokio::test]
     async fn subscriptions_past_the_cap_are_refused() {
         let server = ServerImpl::default();
@@ -8845,6 +9063,30 @@ mod reject_frame_tests {
         assert_eq!(rest_create_problem(400, p(400, "INVALID_ARGUMENT")).0, 400);
     }
 
+    /// The leader-forward fallback and the local REST create share
+    /// `stream_create_outcome`, so a FORBIDDEN problem on the 500 variant
+    /// is 403 on both (the fallback used to hard-code 500).
+    #[test]
+    fn stream_create_outcome_keeps_forbidden_on_the_500_variant() {
+        use crate::apis::process_instance::CreateProcessInstanceResponse as Resp;
+        let p = |status: u16, title: &str| crate::models::ProblemDetail {
+            r_type: "about:blank".into(),
+            title: title.into(),
+            status,
+            detail: "d".into(),
+            instance: String::new(),
+        };
+        let forbidden =
+            Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p(403, "FORBIDDEN"));
+        assert_eq!(
+            stream_create_outcome(forbidden),
+            Err((403, "d".to_string()))
+        );
+        let internal =
+            Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p(500, "INTERNAL"));
+        assert_eq!(stream_create_outcome(internal), Err((500, "d".to_string())));
+    }
+
     /// A denied, correlated frame keeps its correlation id on the 403; only an
     /// uncorrelated frame gets `0`.
     #[test]
@@ -8863,6 +9105,29 @@ mod reject_frame_tests {
         match reject_frame(&ClientFrame::Heartbeat, "forbidden") {
             ServerFrame::CommandResult { corr, .. } => assert_eq!(corr, 0),
             other => panic!("unexpected frame {other:?}"),
+        }
+    }
+
+    /// #4092: a strict-mode hold is a retryable `503`, a denial a `403`; both
+    /// keep the correlation id.
+    #[test]
+    fn refusals_carry_their_own_status() {
+        let frame = ClientFrame::GetByKey {
+            corr: 9,
+            kind: ReadKind::Incident,
+            key: 7,
+        };
+        for (refusal, want) in [
+            (Refusal::Forbidden, 403),
+            (Refusal::EnforcementPending, 503),
+        ] {
+            match refusal.frame(&frame) {
+                ServerFrame::CommandResult { corr, status, body } => {
+                    assert_eq!((corr, status), (9, want));
+                    assert_eq!(body, Some(Value::String(refusal.reason().to_string())));
+                }
+                other => panic!("unexpected frame {other:?}"),
+            }
         }
     }
 }

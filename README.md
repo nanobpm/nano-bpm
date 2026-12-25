@@ -625,7 +625,7 @@ behaviour.
 > topology variables below for you — `c8ctl nano start 3 --rf 3` brings up a
 > 3-node, Raft-replicated cluster on localhost. It passes your environment
 > through to every node, so export `NANOBPMN_CLUSTER_SECRET` first (see
-> [`docs/upgrading.md`](docs/upgrading.md#c8ctl-plugin-c8-nano-start)).
+> [`docs/upgrading/v0.15-to-v0.16.md`](docs/upgrading/v0.15-to-v0.16.md#c8ctl-plugin-c8-nano-start)).
 
 Two independent axes:
 

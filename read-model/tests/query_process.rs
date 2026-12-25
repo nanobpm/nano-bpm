@@ -14,7 +14,7 @@ use nanobpmn_read_model::query::testing::{
     differential_walk, explain_spec, plan_scans, plan_uses_index, spec_matches,
 };
 use nanobpmn_read_model::query::{
-    Op, PageDirection, Predicate, QuerySpec, ResourceDecl, Sort, Value,
+    Cursor, Op, PageDirection, Predicate, QuerySpec, ResourceDecl, Sort, Value,
 };
 
 #[derive(Clone, Debug)]
@@ -122,7 +122,6 @@ fn walk<R>(
     key_of: impl Fn(&R) -> i64,
     value_of: impl Fn(&R, &str) -> Value + Copy,
 ) {
-    let sort_field = spec.sort.as_ref().map(|s| s.field.clone());
     store
         .with_read_conn(|c| {
             let walked = differential_walk(
@@ -131,7 +130,7 @@ fn walk<R>(
                 spec,
                 rows,
                 &key_of,
-                |r| value_of(r, sort_field.as_deref().unwrap_or("")),
+                value_of,
                 |r| spec_matches(resource, r, &spec.predicates, value_of),
                 |_, _, _| panic!("process predicates are all pushed down"),
             );
@@ -191,7 +190,7 @@ fn process_instances_match_the_reference_for_every_operator_and_sort() {
             for limit in [1, 4, 100] {
                 let spec = QuerySpec {
                     predicates: predicates.clone(),
-                    sort: sort.clone(),
+                    sort: sort.clone().into_iter().collect(),
                     limit,
                     ..QuerySpec::default()
                 };
@@ -237,17 +236,39 @@ const INSTANCE_FILTER_INDEX: &[(&str, &[&str])] = &[
         &[
             "qx_process_instances_state_unsigned_key",
             "idx_process_instances_state",
+            // The #3999 filter × sort composites lead with `state` too.
+            "qx_process_instances_state_definition_id",
+            "qx_process_instances_state_definition_id_desc",
+            "qx_process_instances_state_start_date",
+            "qx_process_instances_state_start_date_desc",
+            "qx_process_instances_state_version",
+            "qx_process_instances_state_version_desc",
         ],
     ),
     (
         "suspended",
-        &["qx_process_instances_suspended_state_unsigned_key"],
+        &[
+            "qx_process_instances_suspended_state_unsigned_key",
+            "qx_process_instances_suspended_unsigned_key",
+            "qx_process_instances_suspended_definition_id",
+            "qx_process_instances_suspended_definition_id_desc",
+            "qx_process_instances_suspended_start_date",
+            "qx_process_instances_suspended_start_date_desc",
+            "qx_process_instances_suspended_version",
+            "qx_process_instances_suspended_version_desc",
+        ],
     ),
     (
         "hasIncident",
         &[
             "qx_process_instances_has_incident",
             "qx_process_instances_has_incident_desc",
+            "qx_process_instances_has_incident_definition_id",
+            "qx_process_instances_has_incident_definition_id_desc",
+            "qx_process_instances_has_incident_start_date",
+            "qx_process_instances_has_incident_start_date_desc",
+            "qx_process_instances_has_incident_version",
+            "qx_process_instances_has_incident_version_desc",
         ],
     ),
     (
@@ -300,7 +321,7 @@ fn assert_every_order_is_index_served(store: &ReadStore, resource: &ResourceDecl
     for sort in sorts(resource) {
         for direction in [PageDirection::After, PageDirection::Before] {
             let spec = QuerySpec {
-                sort: sort.clone(),
+                sort: sort.clone().into_iter().collect(),
                 direction,
                 limit: 50,
                 ..QuerySpec::default()
@@ -340,10 +361,10 @@ fn definition_id_filter_sorted_by_start_date_reads_the_composite_index() {
                 Op::Eq,
                 vec![Value::Text(instances()[0].def_id.clone())],
             )],
-            sort: Some(Sort {
+            sort: vec![Sort {
                 field: "startDate".into(),
                 descending,
-            }),
+            }],
             limit: 50,
             ..QuerySpec::default()
         };
@@ -459,9 +480,10 @@ fn definition_store(rows: &[Def]) -> ReadStore {
         .with_read_conn(|c| {
             for r in rows {
                 c.execute(
-                    "INSERT INTO process_definitions (key, process_id, version, suspended) \
-                     VALUES (?1, ?2, ?3, ?4)",
-                    rusqlite::params![r.key, r.id, r.version, r.suspended],
+                    "INSERT INTO process_definitions \
+                     (key, process_id, version, suspended, is_latest) \
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    rusqlite::params![r.key, r.id, r.version, r.suspended, r.latest],
                 )?;
             }
             Ok(())
@@ -499,7 +521,7 @@ fn process_definitions_match_the_reference_for_every_operator_and_sort() {
             for limit in [1, 3, 100] {
                 let spec = QuerySpec {
                     predicates: predicates.clone(),
-                    sort: sort.clone(),
+                    sort: sort.clone().into_iter().collect(),
                     limit,
                     ..QuerySpec::default()
                 };
@@ -533,11 +555,14 @@ fn process_definition_filters_read_their_index() {
                 plan.iter().any(|l| l.contains("INTEGER PRIMARY KEY")),
                 "{p:?}: {plan:?}"
             ),
-            "processDefinitionId" | "version" | "isLatestVersion" => {
-                // `version` alone narrows nothing without its id, and the
-                // latest-version flag is per-id; both still resolve the
-                // per-id maximum by a seek on the (id, version) index. The
-                // table is bounded by deployments, not by run volume.
+            "isLatestVersion" => assert!(
+                plan_uses_index(&plan, "qx_process_definitions_is_latest"),
+                "{p:?}: {plan:?}"
+            ),
+            "processDefinitionId" | "version" => {
+                // `version` alone narrows nothing without its id; the id
+                // filter seeks the (id, version) index. The table is
+                // bounded by deployments, not by run volume.
                 assert!(
                     plan_uses_index(&plan, "idx_process_definitions_id_version")
                         || (p.field == "processDefinitionId"
@@ -566,6 +591,192 @@ fn process_definition_filters_read_their_index() {
         }
         if p.field == "processDefinitionId" {
             assert!(!plan_scans(&plan, "process_definitions"), "{p:?}: {plan:?}");
+        }
+    }
+}
+
+/// Cursored pages (`searchAfter` / `searchBefore`) of every declared order
+/// seek the `qx_*` ordering index on a range of the sort key (or of the key
+/// tie-break), so a deep page costs work proportional to the page, not to the
+/// history before the cursor (#3922): no bare scan of the table, no indexed
+/// walk from the index start (`SCAN … USING INDEX`), and no temporary sort
+/// of an index range. A cursor compiles to disjoint seekable arms, each
+/// stopped by `LIMIT`; the only sort allowed is the outer merge of those
+/// bounded arms (at most `arms * (limit + 1)` rows).
+fn assert_every_cursored_order_seeks(
+    store: &ReadStore,
+    resource: &ResourceDecl,
+    table: &str,
+    sample: fn(&str) -> (Value, Value),
+    cursor_key: i64,
+) {
+    for sort in sorts(resource) {
+        let sort_value = match &sort {
+            Some(s) => sample(&s.field).0,
+            None => Value::Int(cursor_key),
+        };
+        for direction in [PageDirection::After, PageDirection::Before] {
+            let spec = QuerySpec {
+                sort: sort.clone().into_iter().collect(),
+                cursor: Some(Cursor {
+                    sort_values: vec![sort_value.clone()],
+                    key: cursor_key,
+                }),
+                direction,
+                limit: 50,
+                ..QuerySpec::default()
+            };
+            let plan = store
+                .with_read_conn(|c| explain_spec(c, resource, &spec))
+                .unwrap();
+            let ctx = format!("{table} {sort:?} {direction:?}: {plan:?}");
+            let compound = plan.iter().any(|l| l.contains("COMPOUND QUERY"));
+            for (i, l) in plan.iter().enumerate() {
+                if l.contains("TEMP B-TREE") {
+                    assert!(
+                        compound
+                            && i + 1 == plan.len()
+                            && l.trim() == "USE TEMP B-TREE FOR ORDER BY",
+                        "only the outer merge of bounded arms may sort: {ctx}"
+                    );
+                }
+            }
+            let reads: Vec<&String> = plan
+                .iter()
+                .filter(|l| {
+                    let l = l.trim_start();
+                    l.starts_with(&format!("SCAN {table}"))
+                        || l.starts_with(&format!("SEARCH {table}"))
+                })
+                .collect();
+            assert!(!reads.is_empty(), "{ctx}");
+            let mut ranged = false;
+            for l in reads {
+                let l = l.trim_start();
+                // `<expr>=?` is an expression-index equality, not a range:
+                // strip the placeholder before looking for a comparison.
+                let ops = l.replace("<expr>", "");
+                ranged |= ops.contains('>') || ops.contains('<');
+                assert!(l.starts_with("SEARCH "), "{ctx}");
+                assert!(
+                    l.contains("USING INDEX qx_")
+                        || l.contains("USING COVERING INDEX qx_")
+                        || l.contains("USING INTEGER PRIMARY KEY"),
+                    "{ctx}"
+                );
+                // A seek, never an unconstrained index walk.
+                assert!(l.ends_with(')') && l.contains(" ("), "{ctx}");
+            }
+            assert!(ranged, "a range on the sort key or tie-break: {ctx}");
+        }
+    }
+}
+
+#[test]
+fn every_cursored_order_seeks_the_ordering_index() {
+    let store = instance_store(&instances());
+    assert_every_cursored_order_seeks(
+        &store,
+        &PROCESS_INSTANCES,
+        "process_instances",
+        inst_sample,
+        (1 << 40) + 7,
+    );
+    let store = definition_store(&definitions());
+    assert_every_cursored_order_seeks(
+        &store,
+        &PROCESS_DEFINITIONS,
+        "process_definitions",
+        def_sample,
+        2_251_799_813_685_249 + 15,
+    );
+}
+
+/// Every page of `spec`, each read past the previous page's edge cursor, with
+/// `between` run once after the first page (#3886).
+fn walk_with_change(store: &ReadStore, spec: &QuerySpec, between: impl FnOnce()) -> Vec<i64> {
+    use nanobpmn_read_model::query::{ReadOptions, RowBudget};
+    let opts = ReadOptions {
+        budget: RowBudget(10_000),
+        explain: false,
+    };
+    let mut between = Some(between);
+    let mut spec = spec.clone();
+    let mut seen = Vec::new();
+    for _ in 0..1_000 {
+        let (page, _) = store
+            .select_keys(&PROCESS_INSTANCES, &spec, opts, &mut |_, _, _| Ok(true))
+            .unwrap();
+        seen.extend(page.items.iter().copied());
+        if !page.has_more {
+            return seen;
+        }
+        if let Some(f) = between.take() {
+            f();
+        }
+        spec.cursor = match spec.direction {
+            PageDirection::After => page.last,
+            PageDirection::Before => page.first,
+        };
+    }
+    panic!("walk did not terminate: {spec:?}");
+}
+
+#[test]
+/// An incident created or resolved between page reads (#3886) moves at most
+/// the toggled instance: under the default key order nothing repeats or is
+/// skipped (the sort key never changes); under a `hasIncident` sort every
+/// other instance is still returned exactly once, and the toggled one at
+/// most twice (keyset pagination follows the row to its new position — it
+/// is never duplicated by, nor hides, its neighbours).
+///
+/// Scope: this pins the read-model keyset walk, whose cursor carries the
+/// boundary row's sort value as read. The REST cursor is key-only and the
+/// handler re-reads the boundary row's current sort value, so a toggle of
+/// the boundary row itself is not covered by this guarantee at the REST
+/// layer (#4235).
+fn incident_toggled_between_pages_never_repeats_or_skips_other_rows() {
+    let rows = instances();
+    let mut orders = vec![None];
+    for descending in [false, true] {
+        orders.push(Some(Sort {
+            field: "hasIncident".into(),
+            descending,
+        }));
+    }
+    for sort in orders {
+        for direction in [PageDirection::After, PageDirection::Before] {
+            for toggled in &rows {
+                let store = instance_store(&rows);
+                let spec = QuerySpec {
+                    sort: sort.clone().into_iter().collect(),
+                    direction,
+                    limit: 5,
+                    ..QuerySpec::default()
+                };
+                let key = toggled.key;
+                let walked = walk_with_change(&store, &spec, || {
+                    store
+                        .with_read_conn(|c| {
+                            c.execute(
+                                "UPDATE process_instances SET has_incident = 1 - has_incident \
+                                 WHERE key = ?1",
+                                [key],
+                            )?;
+                            Ok(())
+                        })
+                        .unwrap();
+                });
+                let ctx = format!("{sort:?} {direction:?} toggling {key}");
+                for r in &rows {
+                    let n = walked.iter().filter(|k| **k == r.key).count();
+                    if r.key == key && sort.is_some() {
+                        assert!(n <= 2, "{ctx}: toggled row seen {n} times");
+                    } else {
+                        assert_eq!(n, 1, "{ctx}: row {} seen {n} times", r.key);
+                    }
+                }
+            }
         }
     }
 }

@@ -67,9 +67,26 @@ pub struct CallerClaims {
         serde(default, skip_serializing_if = "Vec::is_empty")
     )]
     pub user_groups_claims: Vec<String>,
+    /// Whether the token carried a groups claim at all (#2829). Camunda's
+    /// `MembershipStateAdapter.groupIds` uses a present groups claim even when
+    /// it is empty and falls back to stored memberships only when it is
+    /// absent. An empty `user_groups_claims` alone cannot tell the two apart.
+    /// Additive: records written before this field decode as `false`, and a
+    /// non-empty `user_groups_claims` always counts as present.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub user_groups_claim_present: bool,
 }
 
 impl CallerClaims {
+    /// Whether the groups claim was present on the token: flagged present, or
+    /// non-empty (a record from before the flag existed).
+    pub fn has_groups_claim(&self) -> bool {
+        self.user_groups_claim_present || !self.user_groups_claims.is_empty()
+    }
+
     /// A user caller (`authorized_username`).
     pub fn user(id: impl Into<String>) -> Self {
         Self {

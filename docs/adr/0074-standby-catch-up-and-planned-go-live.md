@@ -1,0 +1,418 @@
+# ADR 0074 — Standby catch-up with history, and planned go-live
+
+Status: **Accepted**, 2026-12-24.
+Date: 2026-12-24
+Relates to: issue https://github.com/nanobpm/nano-bpm/issues/4317 (this decision), epic
+https://github.com/nanobpm/nano-bpm/issues/4316; ADR 0072 (`0072-observer-nodes.md`), ADR 0070
+(`0070-dedicated-internal-cluster-listener.md`), ADR 0066 (`0066-replication-model.md`), ADR 0003
+(write-path durability tiers). Blocking for step 6: https://github.com/nanobpm/nano-bpm/issues/3704,
+https://github.com/nanobpm/nano-bpm/issues/4303. Related: https://github.com/nanobpm/nano-bpm/issues/1784,
+https://github.com/nanobpm/nano-bpm/issues/3732.
+
+Line references are to `main` at `c7eae302`. Claims marked **(open)** were not verified while
+writing this ADR. They must be settled before the slice that depends on them is built.
+
+## Context
+
+A single-node server (no Raft) can only be upgraded by stopping it. In a rehearsal on a 9.4 GB data
+directory, the first start of a newer release took 562 s, almost all of it with the API down. Changing
+the replication mode of an existing data directory is not supported, so there is no way from one node
+to RF=3 that keeps the data.
+
+Observers (ADR 0072) come close, but they do not do this:
+
+- they need Raft;
+- they hold engine state but no read-model history;
+- promotion is for disasters and refuses while a voter is reachable;
+- changing the observer set needs a full-cluster restart.
+
+The epic proposes a **standby**. A new node attaches to a running source, copies its state and
+history, tails its journal by applying events, and takes over when the operator says so. This ADR
+settles the design and answers the epic's questions from the code.
+
+## How the single node stores its state today
+
+- **Journal.** The active segment is `journal.jsonl`. It is sealed into
+  `journal.seg.<start:020>.jsonl` past `NANOBPMN_JOURNAL_SEGMENT_BYTES` (default 128 MiB) or when a
+  snapshot rotates it (`server/crates/nano-server-storage/src/seglog.rs:49-81`). A record is one JSON
+  line, or `<partition>\t<json>` on the multi-partition path. It may be wrapped in a CRC-checked
+  compressed frame (`seglog.rs:90-120`).
+- **Snapshot.** `snapshot.<covered:020>.bin` in the v3 chunked streaming framing
+  (`seglog.rs:1057`, `write_snapshot` `seglog.rs:2242`, `write_snapshot_streaming` `seglog.rs:2261`).
+  The engine snapshot format is `SNAPSHOT_FORMAT_VERSION = 18`
+  (`engine-core/src/engine/memory.rs:1743`). A newer one is refused (`seglog.rs:1627`, `:1869`).
+- **Compaction.** `compact` / `compact_multi` (`seglog.rs:2314`, `:3969`) remove sealed segments
+  covered both by the snapshot and by the read model's exported position. They archive each one into
+  `journal.cold.<start>.<end>.jsonl.z` before deleting it (`archive_cold_segment`, `seglog.rs:2465`).
+- **Recovery applies events. It never re-executes commands.** `recover` (`seglog.rs:1991-2203`) loads
+  the latest snapshot with `Engine::from_snapshot` and applies the tail with
+  `Engine::apply_replayed_events` (`engine-core/src/engine/memory.rs:357-382`), which runs
+  `state::apply` per event and advances the key allocator. Without a usable snapshot it runs
+  `Engine::replay_partition` (`engine-core/src/engine/setup.rs:1296-1336`) or `migrate_by_replay`
+  over the cold archive plus the hot tail, and fails closed when history has a gap.
+- **Read model.** The read model is a projection of the event stream: it "can always be rebuilt by
+  replaying the journal" (`read-model/src/store.rs:10-17`). Its cursor is `exported_position`
+  (`store.rs:6471`), and batches are written by `export_at` (`store.rs:6825`), one exporter thread
+  per partition (`server/src/main.rs:6232`, `:6464-6492`). After compaction a rebuild also needs
+  the terminal archive (`replay_terminal_archive`, `store.rs:7349`; `store.rs:2887-2902`). So in
+  practice the read model is **not** rebuildable from the hot journal alone.
+
+This is what makes the standby possible. The source already writes everything the engine needs as an
+ordered, versioned event log, and recovery already proves that "snapshot + events" rebuilds the
+engine.
+
+## Experiment: does applying the event tail reproduce live state?
+
+A throwaway program (not committed) was built three times: against `engine-core` at `v0.27.0`, at
+`v0.29.0`, and at `main`. Each build ran the same workload through **commands**, as a live engine
+does:
+
+- deploy a process `start → service task → 60 s timer → user task → end`;
+- create 40 instances, take a snapshot after 20 of them (event 191);
+- activate 30 jobs with a 30 s lease, complete 20 of them, and fire the timers at `t + 70 s`.
+
+That gives 672 events, with live instances in every waiting state (job open, job leased, timer
+fired, user task open). Each build wrote its events, its mid-run snapshot and its final live
+snapshot as JSON. A second program, built on `main` only, read each of the three outputs.
+
+| Check | main → main | v0.29.0 → main | v0.27.0 → main |
+|---|---|---|---|
+| On the generating release: live `State` == full replay of its events | equal | equal | equal |
+| On the generating release: snapshot@191 + events 191..672 == live `State` and key high-water | equal | equal | equal |
+| Old events decode under `main` serde | yes, 672/672 | yes | yes |
+| Old snapshot decodes under `main` | yes | yes | yes |
+| On `main`: old snapshot + old tail == `main` full replay (`State`, `next_local`) | equal | equal | equal |
+| Old live snapshot JSON vs `main` full replay snapshot JSON | only `now` differs | only `now` differs | only `now` differs |
+| `main` continues: `complete_job` on the 30 leased jobs | 10 accepted, 20 rejected as already completed | same | same |
+
+`now` differs by design. Replay starts with `now: 0` (`setup.rs:1325-1336`), and the server sets the
+clock from its wall clock on the next command.
+
+**Result.** For this workload, applying the recorded events reproduces the live engine state
+exactly, on the same release and across two release gaps. A newer engine continues correctly on the
+result.
+
+**What the experiment does not cover (open):**
+
+- Only one workload. Gateways, messages, call activities, multi-instance bodies, boundary events,
+  incidents, identity and cluster variables were not exercised. The cross-release harness (issue I5
+  below) must use the determinism and golden-replay corpora (`engine-core/tests/golden_replay.rs`,
+  `engine-core/tests/determinism_corpus.rs`), not this workload.
+- Engine only. Nothing went through the server's `seglog` recovery, the read model, lean snapshots
+  (`var-store.sqlite`, `server/src/main.rs:42754-42767`) or the variable spill.
+- State that recovery rebuilds outside the event fold was not compared: `terminal_deadline_stamps`
+  (empty after `from_snapshot`, `memory.rs:165`), `stranded_watch`, `spill_index`, `feel_env`
+  (`setup.rs:1325-1336`).
+- Partition 0 only. Multi-partition `recover_multi` (`seglog.rs:3377`) was not exercised.
+
+It also confirms the shape of the problem. Events carry outcomes, not decisions, so a newer release
+applying old events reproduces the old release's decisions. It does not re-decide them. This is the
+property the cross-release takeover relies on. Its limit: if the newer release changes the *meaning*
+of an event (what `state::apply` does with it), the standby diverges silently. That is what the
+attach check below must prevent.
+
+## Decision
+
+### 1. Applying events is the replication primitive, with a checked release window
+
+The standby applies the source's events with `apply_replayed_events`. It never re-executes commands.
+This is the same code path as recovery, so the standby is "recovery that never ends".
+
+Allowed release pairs: **source release ≤ standby release**, and the standby can decode and apply
+every event variant and snapshot format the source writes. Concretely, at attach the standby checks:
+
+1. the source's snapshot format version is ≤ its own `SNAPSHOT_FORMAT_VERSION`; otherwise it refuses
+   (the existing `FormatMismatch` rule, `seglog.rs:1627`);
+2. the source's model-capability set (`engine-core/src/model_capability.rs`, `MODEL_CAPABILITIES`)
+   is a subset of its own;
+3. the source release is not older than the oldest release in the golden replay corpus that the
+   standby's build passes (the corpus is the evidence that old events still apply with the same
+   meaning).
+
+A newer source than standby is refused. Downgrade is not supported this way. During catch-up,
+any event the standby cannot decode is the typed `EventDecodeError::UnknownVariant`
+(`engine-core/src/event.rs:4601`). The standby stops applying, reports it, and refuses to go live.
+It never skips an event.
+
+**(open)** Whether rule 3 can be a recorded minimum release number, or must be a capability
+handshake. The corpus today pins serde shapes. It does not, by itself, prove that `state::apply`
+gives an event the same meaning across releases. Issue I5 must add that check.
+
+### 2. Inventory: what is copied, replicated or not moved
+
+"Copied" means part of the base copy at one journal position. "Replicated" means kept current during
+catch-up by the event tail. "Not moved" means documented as staying behind.
+
+| Item | Where | Decision | Reason |
+|---|---|---|---|
+| Engine snapshot (`snapshot.*.bin`, `msnapshot.bin`) | data dir (`seglog.rs:56`, `:2280`) | Copied | The base of engine state. |
+| Sealed segments from the lowest copied read-model shard cursor `R_min` (or the snapshot, if lower) through the base position | data dir | Copied | The tail between the snapshot and `B`, plus the events from each shard's cursor to `B`, which the standby projects into that shard without reapplying them to the engine (section 3). |
+| Events after the base position | source journal | Replicated | The tail stream. |
+| Cold archive `journal.cold.*.jsonl.z` | data dir (`seglog.rs:2425-2431`) | Copied | `migrate_by_replay` needs it to rebuild on a format break. Without it, the standby's first breaking upgrade fails closed. |
+| Journal sidecars: `journal.head`, `journal.pphead`, `.ppmeta`, `journal.incarnation`, rebase and backfill floors, reseed markers (`seglog.rs:54-62`, `:1084`, `:1129`, `:1198`, `:4366`, `:4577`) | data dir | **Not copied, regenerated** | They describe the source's own files. The standby writes its own when it lays down the copy. **(open)** Whether the rebase floor must carry over. Issue I2 decides, with a test that recovery accepts the copy. |
+| Read model `read-model.sqlite` and shards `read-model.p<N>.sqlite` | data dir (`main.rs:45470`, `:5173-5186`) | Copied, then replicated | It holds history the journal no longer has. The standby projects the tail through its own exporter from the copy's `exported_position`. |
+| `<shard>.archive-epoch` | data dir (`main.rs:6838-6844`) | Copied | It belongs to the shard it sits next to. |
+| Terminal archive | **(open)**: the path was not located (named in a comment at `seglog.rs:2399`) | Copied | `replay_terminal_archive` needs it to rebuild history. |
+| Variable spill `var-spill.sqlite` | data dir (`main.rs:3490`, `:9689`) | Copied | Snapshots refer into it. **(open)** Whether the event tail keeps it current, or the spill writes are side-effects outside events. Issue I3 must test it. |
+| Lean-snapshot variable store `var-store.sqlite` | data dir (`main.rs:42767`) | Copied | It is authoritative when lean snapshots are on. **(open)** Same question as the spill. |
+| Identity (users, roles, tokens) | engine state; `Event::IdentityChanged` (`event.rs:656`) | Replicated | It is in the journal. |
+| Cluster variables | engine state; `Event::ClusterVariableCreated/Updated` (`event.rs:672`, `:701`) | Replicated | It is in the journal. |
+| Job statistics | process memory, `JobStatisticsState` (`server/src/main.rs:1898-1909`) | Not moved | Already lost on every restart (`recording_since_ms`). The standby starts a new recording window. |
+| Stored secrets | environment only (`server/src/secrets.rs:80-104`) | Not moved | Nothing on disk. The operator must configure the same environment on the standby. Attach reports whether secret resolution is enabled on each side. |
+| Console settings `console-settings.json` | data dir (`nano-server-console/src/terminal_settings.rs:27`, `:180`) | Copied | Small, operator-facing. |
+| Console workspace and projects (`NANOBPMN_WORKSPACE_DIR`, default `./nanobpm-workspace`) | outside the data dir (`nano-server-console/src/workspace.rs:1-26`; `projects.rs:755`, `extensions.rs:708`, `app_log.rs:60`) | Not moved | It is a separate directory by design, and is source code under the operator's own version control. Documented. |
+| Document store (`NANOBPM_DOCUMENT_STORE_PATH`) | outside the data dir (`server/src/documents.rs:95-123`) | **Copied** when configured | Running instances refer to documents by id. Without them, completed jobs lose their attachments. It is copied at the base position. Catch-up must carry **additions, deletions (`documents.rs:403-432`) and same-id replacements (delete then `create`, `documents.rs:295-335`)**, not only new ids, so a deleted document cannot reappear and a reused id cannot keep stale content after takeover. A final reconciliation pass (id plus content hash, both sides) runs in S1 before `F` is recorded. **(open)** Whether document writes are ordered with the journal at all; the mechanism (change log or full diff) is issue I3. |
+| History archive target | `NANOBPMN_HISTORY_ARCHIVE_DIR` is a local or mounted directory the server writes itself (`ArchiveTarget::Dir`, `main.rs:6894-6898`, `:9094-9102`); the endpoint and S3 targets are remote | Dir: **Copied, then replicated**, unless the operator mounts the same storage on the standby. Endpoint/S3: not moved | A source-local directory is lost with the old host. Attach requires either copying it (base copy plus new archive segments during catch-up) or an operator assertion that the destination mounts the same archive; it refuses otherwise. **(open)** Whether two writers on one shared archive are safe; go-live must stop the source's writer in S1 first. |
+| Raft dirs `raft/p<N>/`, promotion files | data dir (`main.rs:45510`; `server/src/promoted_lineage.rs:32-34`) | Not moved | A single-node source has none. Step 6 creates them fresh on the new leader. |
+| Cluster CA and TLS files | CLI `--out` directory (`nano-server-net/src/cluster_ca.rs:647-649`) | Not moved | The operator provisions them. The standby needs the cluster secret to attach anyway. |
+| Trace store (`NANOBPMN_TRACE_FILE`) | outside the data dir (`nano-trace-store/src/sink.rs:98`) | Not moved | Diagnostics only. |
+| Configuration and environment | process | Not moved | The operator's job. Attach compares a fingerprint of the replication-relevant settings (partition count, durability tier, lean snapshots, journal compression) and refuses on a mismatch. |
+
+**(open)** The data-directory inventory comes from code search, not from listing a real data
+directory. Issue I2 must add a test that walks a real loaded data directory and fails on any file
+that this table does not classify, so a new file cannot silently stay behind.
+
+### 3. Attach, base copy and catch-up
+
+- **Transport.** The standby connects to the source's dedicated internal cluster listener (ADR 0070;
+  `nano-server-net/src/cluster_channel_kernel.rs:21`, `:79`) and authenticates with the cluster
+  secret, compared in constant time (`server/src/falcon.rs:1003-1022`). Today a node with no secret
+  configured skips the check (`falcon.rs:1009`). **Attach must refuse unless a secret is
+  configured**, and the internal listener must exist on a single node, which today it does only on a
+  multi-node node. The source needs no Raft and no restart.
+- **Base copy.** The source pins one journal position `B`: it takes a snapshot covering `B`, holds
+  compaction at or below `B`, and streams the files marked Copied, each with a checksum. The read
+  model and the SQLite stores are copied with SQLite's online backup, at an `exported_position` `R` ≤ `B` per shard. The source pins and sends the journal events from each shard's `R` through `B`; the standby projects them into that shard only (they are already in the engine snapshot at `B`), so no history gap opens between `R` and `B`. Alternatively the source may align every shard at `B` before the copy; either way, the copy is rejected if any shard's cursor is below the lowest pinned event.
+- **Projection timestamps.** Projecting an event is not a pure function of the event: the exporter
+  stamps rows with its own wall clock (`now_ms()` at `read-model/src/store.rs:6928`), and for example
+  a completion sets `end_date_ms` from it (`store.rs:14779-14800`), because `ProcessInstanceCompleted`
+  carries no timestamp (`engine-core/src/event.rs:1627`). If the standby projected the `R`..`B` gap or
+  the tail with its own clock, `endDate` and every date-filtered search would drift from the source,
+  even with matching digests and row counts. So the standby must never take time from its own clock
+  when projecting transferred events. Two options, decided in issue I2: (a) the source sends the
+  projected row changes for `R`..`B` and the tail, not only the events; or (b) every transferred event
+  batch carries the source exporter's `now_ms` for that batch, and the projector takes it as a
+  parameter instead of reading the clock. Option (b) keeps one projector and is preferred. **(open)**
+  Whether every other projector clock read (not only completion) is covered; I2 must list them all
+  from a search of `now_ms` uses in `read-model/src/store.rs`.
+  The copy is resumable per file and rate-limited (bytes per second, set by the operator).
+- **Offline migration.** The standby lays down the copy and runs its own normal `recover` once. On a
+  newer release this is where `migrate_by_replay` and any read-model migration run, **while the
+  source is still serving**. This is what moves the 562 s first start out of the outage.
+- **Tail.** The standby then asks for events after `B` and applies them in order with
+  `apply_replayed_events`, writing them to its own journal first so that its restart resumes from its
+  own position. Its exporter projects them into its read model.
+- **Source cost.** The source keeps every segment after the standby's acknowledged position. If the
+  standby falls behind more than a configured byte budget (default: the size of 4 segments, 512 MiB),
+  the source releases the hold and the standby must start a new base copy. The source never blocks
+  writes or fills its disk for a standby. Disk overhead on the source is one extra snapshot plus the
+  held segments. CPU and I/O come from the backup reads, capped by the rate limit. **(open)** Measured
+  numbers on a 9 GB data directory. Issue I2 reports them.
+
+### 4. Ready
+
+The standby reports lag in events and bytes, and `ready` only when:
+
+- lag is below a bound (default 1 000 events) for a minimum time;
+- a consistency check passes at one position both sides name: a digest of the canonical engine
+  snapshot without `now` (canonical encoding exists, `engine-core/tests/canonical_snapshot_encoding.rs`),
+  and, per read-model table, row counts plus a digest of row values (including timestamps such as
+  `end_date_ms`), so a history that has the right rows with wrong dates fails the check. Across releases the engine digest can differ only by format;
+  the check then compares a release-neutral projection (instance, job, timer, incident and message
+  keys with their states). The read-model side needs the same treatment: offline migration
+  rewrites storage metadata (`meta.schema_version`, `meta.schema_fingerprint`, backfill keys,
+  `read-model/src/store.rs:6440-6465`) and can add or backfill columns, so raw row-value equality
+  would reject a valid upgrade. The read-model digest is therefore computed over a schema-normalized
+  history projection: the `meta` table and other storage bookkeeping are excluded, and each table
+  contributes only the columns both release schemas define, with columns a migration backfills
+  compared after the same backfill runs on both sides. Same-release checks use the full digest.
+  **(open)** I3 (https://github.com/nanobpm/nano-bpm/issues/4332) defines both projections. The
+  engine's are in `engine-core/src/digest.rs` (`full_engine_digest`, `neutral_engine_digest`). The
+  read model's is in `read-model/src/digest.rs`: each version-gated migration declares the columns
+  it rewrites, or the table whose rows it adds or removes, in `MIGRATION_CHANGES` (a test fails on
+  an undeclared gate). I3 does not yet run the same backfill on both sides: for now it leaves the
+  declared columns and tables out of a cross-version comparison. The result names everything it did
+  not compare and is a partial match, never a full one. The maintainer has not yet decided whether
+  that is enough. A migration that may delete rows in any table (v30) makes the two versions
+  incomparable, and the check fails instead of comparing an empty projection. Checking the base
+  copy with the full digest before it is migrated is
+  https://github.com/nanobpm/nano-bpm/issues/4397.
+
+### 5. Go-live state machine and the durable fence
+
+Both sides keep a small file next to the journal, `handover.json`, written by temp file, fsync,
+rename and directory fsync (the same discipline as `promoted_lineage.rs:118-130`). It holds the
+state, the handover id, the other side's node identity and the fence position.
+
+A journal can already be fenced in memory: a fenced journal's partition is out of service and the
+tick skips it (`server/src/main.rs:32229-32232`, #2447). The handover fence should reuse that flag at
+runtime and add the durable file for boot. **(open)** Whether the existing flag can carry this
+meaning without changing what #2447 relies on.
+
+| # | State | Source | Standby |
+|---|---|---|---|
+| S0 | `Tailing` | serves | applies the tail, may be `ready` |
+| S1 | `Draining` | stops accepting writes (503 with `Retry-After`), finishes in-flight commands, stops ticking timers and lease expiry, records its final position `F` | keeps applying |
+| S2 | `Applied` | waits | has applied and fsynced through `F`, runs the consistency check at `F`, replies `applied(F, digest)` |
+| S3 | `Fenced` | writes `fenced(F, standby id)` durably, **the commit point**, then replies | waits for the fence acknowledgement |
+| S4 | `Leading` | refuses writes and redirects; never starts as a leader again | writes `leading(F)`, then starts ticking and accepting writes |
+
+What each side does after a crash, by the state it finds in its own file:
+
+- **Source crashes before S3** (file says `Tailing` or `Draining`, no fence): it starts as a normal
+  leader. Draining is not durable on purpose, so a crash returns the source to service. The standby
+  sees the connection drop and goes back to `Tailing` when the source returns.
+- **Source crashes after S3** (file says `Fenced`): it refuses to start as a leader and starts in a
+  read-only "fenced" mode that only reports where the new leader is. To serve again, the operator must
+  run an explicit command, or delete the data directory.
+- **Standby crashes before S3**: it restarts in `Tailing` from its own journal. The source, which has
+  not fenced, aborts the go-live after a timeout (default 30 s) and resumes writes.
+- **Standby crashes between S3 and S4** (the source is fenced, the standby has not written
+  `leading`): on restart it finds the source's fence through the internal listener, or, if the source
+  is down, from its own durably recorded fence proof (below). If it recorded `applied(F)` but no proof,
+  it stays non-serving. It may lead only when its own applied position is
+  ≥ `F`, which it is, because S2 fsynced it. It then writes `leading` and leads.
+- **Fence acknowledgement lost** (the source wrote the fence but the reply did not arrive): the
+  standby keeps asking the source. A fenced source answers `fenced(F, this standby)`. If the source
+  is unreachable, the standby does **not** lead on its own: the operator runs
+  `go-live --source-unreachable`, which is the same command and path as observer promotion (section 7).
+  Failed reachability does not stop a standalone source from serving or restarting, so this command
+  also requires **independent fencing**: the operator confirms the source host is stopped and its data
+  directory is fenced (power off, volume detached, or `handover.json` written `fenced` by hand), and
+  moves the client address. The command refuses without that confirmation. **(open)** Whether a
+  machine-checkable fence (e.g. a storage lease) is available; issue I4 decides.
+- **Automatic leadership requires proof of the source's durable fence.** `applied(F)` proves only S2
+  on the standby, not S3 on the source. The standby therefore leads automatically only after it holds
+  the source's `fenced(F, standby id)` reply (which the source sends after its fsync), and records that
+  proof in its own `handover.json` before `leading(F)`. Without the proof it stays non-serving in
+  `Applied` and keeps asking; the only other way out is the independently fenced
+  `--source-unreachable` path above. The case "standby crashes between S3 and S4" above uses this
+  recorded proof, not `applied(F)`, when the source is down.
+
+So exactly one node can lead at any time: before the fence, only the source; after the fence, only a
+standby that has applied through `F`. Killing either process at any point never yields two leaders,
+and yields none only until the operator runs the command. The go-live acceptance test kills each
+process in each state.
+
+**Timers and outbound work around the switch.** On a single node, timer firing and lease expiry are
+journaled commands with no leader check (`server/src/main.rs:32227-32293`), driven by the local wall
+clock. In S1 the source stops its tick loop before it records `F`, so nothing fires after `F` on the
+source. The standby starts ticking only in S4. Each timer firing is an event, so a timer the source
+fired before `F` is in the tail, and the standby will not fire it again. Two engines never tick at the
+same time.
+
+Outbound connectors and job workers run outside the engine. A job activated on the source before `F`
+is in the tail with its lease (`Event::JobActivated`). After the switch the standby honours that
+lease. A worker that completes it against the new address succeeds. One that does not, has it expire
+and retried by the standby, as on a restart. So nothing is fired twice by the engine. An external
+side effect can still run twice if a worker ran it and then failed to report it. That is the
+at-least-once contract jobs already have, and the guide must say so.
+
+### 6. How clients follow the move
+
+- **Address.** Neither node changes its address. The operator moves the address (DNS, a load
+  balancer or a reverse proxy in front of the engine) during the pause. After S3 the fenced source
+  answers every API call with 503 and a header naming the new leader, so a client that ignores the
+  address change fails fast instead of hanging.
+- **Held jobs and leases.** As above: leases are engine state and move with it.
+- **Long polls.** `activateJobs` long polls (default 5 s, `main.rs:210-216`) on the source end in S1
+  with an empty response. Workers poll again and reach the new leader.
+- **Falcon streams.** Closed by the source in S1. The client reconnects. **(open)** Whether a stream
+  that has pushed a job without the activation being journaled can lose that job. The activation path
+  (`activate_for_stream_with_lease`, `main.rs:34035`) was not read.
+- **Console.** It reconnects. Workspace projects stay with the old host (section 2).
+
+### 7. One takeover path: shared with observer promotion
+
+Compared options:
+
+- **A. Extend ADR 0072 observers.** It would need Raft on the source, a full restart to add an
+  observer, read-model history added to observers (issue 3732), and a planned mode for promotion,
+  whose kernel exists to refuse while a voter is reachable (`observer_promotion.rs:71-95`). That is a
+  migration of the source before it can be migrated, which is the outage we want to avoid. It also
+  replicates commands, which a standby on a newer release cannot do safely (ADR 0066).
+- **B. A standby over events, as above.** It works on a plain single node, carries history, and is the
+  only option that supports a newer release on the standby.
+
+**Recommendation: B**, with one takeover path. "Become the leader" is one kernel with two inputs:
+
+- the handover fence (`planned`: the source is reachable and fenced at `F`);
+- the unreachable-witness check (`disaster`: what `decide_promotion` checks today).
+
+Both end in the same steps: write the durable lineage marker (`promoted_lineage.rs` `commit_marker`,
+`:207`), raise the epoch (`nano-server-raft/src/fence.rs:128-143`), refuse old leaders at boot
+(`recover_at_boot`, `promoted_lineage.rs:349`). Observer promotion becomes the `disaster` input of
+this kernel. Observers stay as an RF>1 disaster-recovery replica, and step 6 (grow to RF=3) uses the
+standby base copy to seed new learners with history. Issue I4 includes moving `decide_promotion`
+behind the shared kernel, so there is one implementation and two triggers, not two paths.
+
+### 8. Rollback
+
+- **Before the fence:** abort, and the source resumes. No data moves.
+- **After the fence, before any write on the standby:** the operator can run go-live in reverse, with
+  the old source as a standby, **only for a compatible reverse release pair** (the old source's
+  release may attach to the new node under section 1). For an upgrade it may not: the old release
+  would be a standby of a newer one, which section 1 refuses even if no write happened. In that case
+  the rollback is a separate no-write protocol: fence the new node durably (its `handover.json` says
+  `fenced`), verify its journal end is still `F`, then clear the old source's fence with the explicit
+  command and restart it as leader. **(open)** This protocol is not designed in detail; issue I4 owns it.
+- **After the standby has accepted writes:** going back means a new handover in the other direction.
+  The old source becomes a standby of the new leader and must apply the new events. If the new leader
+  runs a newer release than the old source, this is a downgrade and is refused (section 1). Then the
+  only way back is a restore from backup, losing the writes since the switch. The guide must say this
+  before the operator upgrades.
+
+## Consequences
+
+- One new on-disk file per side (`handover.json`) and one new protocol on the internal listener.
+- A single node must open the internal cluster listener and require a cluster secret to be a source.
+- The source keeps journal segments for a standby, bounded by a byte budget.
+- The 562 s first start moves to the standby, off the outage. The write pause is S1 to S4: one drain,
+  one apply of the last events, two fsyncs and two round trips. The target of under 10 s is plausible
+  but **(open)**; issue I4 measures it on a 9 GB data directory.
+- Observer promotion moves behind a shared takeover kernel.
+
+## Implementation issues
+
+I2 and I3 are split in two, and an end-to-end test of the whole path is https://github.com/nanobpm/nano-bpm/issues/4335.
+
+- **I1. Shared takeover kernel.** (https://github.com/nanobpm/nano-bpm/issues/4328) Extract a pure kernel `decide_takeover(planned | disaster, …)`
+  following the "provable code" rules in `AGENTS.md`, and move `decide_promotion` behind it. Acceptance:
+  an equivalence test against today's `decide_promotion` over all inputs up to a bound, and a Kani
+  harness for "never two leaders" over the state table above.
+- **I2. Attach and base copy.** (https://github.com/nanobpm/nano-bpm/issues/4329, https://github.com/nanobpm/nano-bpm/issues/4330) Internal listener on a single node, attach handshake (release window,
+  capability set, settings fingerprint), resumable rate-limited copy at position `B`, offline
+  `recover` on the standby. Acceptance: a real-process test copies a loaded single node with history,
+  the standby's recovery accepts it, engine digest and read-model counts match at `B`; a test that
+  fails on any unclassified file in a real data directory; measured source cost on 9 GB.
+- **I3. Tail, lag and ready.** (https://github.com/nanobpm/nano-bpm/issues/4331, https://github.com/nanobpm/nano-bpm/issues/4332) Event tail with journal-first apply, exporter projection, lag metrics,
+  segment hold with byte budget, and the release-neutral consistency projections (engine, and
+  schema-normalized read-model history). Acceptance: across a read-model schema migration the
+  normalized digests match while metadata differs; under
+  load, the standby's digest equals the source's at matching positions; a standby that falls behind
+  the budget is told to re-copy and the source's disk stays bounded; an unknown event variant stops
+  the tail.
+- **I4. Go-live with fence.** (https://github.com/nanobpm/nano-bpm/issues/4333) States S0 to S4, `handover.json`, fenced read-only mode, redirect
+  header, the operator command. Acceptance: kill either process in each state and check exactly one
+  node can lead; no acknowledged write is lost; no timer or job fires twice; search results and counts
+  match; write pause measured on ≥ 9 GB and documented.
+- **I5. Cross-release harness.** (https://github.com/nanobpm/nano-bpm/issues/4334) Generalise this ADR's experiment over the golden-replay and
+  determinism corpora: generate journals with the previous release, apply on the current one, compare
+  the release-neutral projection. Acceptance: runs in CI for the previous release; a change to an
+  event's meaning fails it.
+- **I6. Grow to RF=3.** (https://github.com/nanobpm/nano-bpm/issues/4337) Waits for https://github.com/nanobpm/nano-bpm/issues/3704 and
+  https://github.com/nanobpm/nano-bpm/issues/4303. The live node starts a Raft lineage from its
+  state; new nodes join as learners seeded by the I2 base copy, then become voters. Acceptance: a
+  single node with history becomes RF=3 with the same partition count, and search results match on
+  every node.
+- **I7. Operator guide.** (https://github.com/nanobpm/nano-bpm/issues/4336) Upgrade and move procedures, what is not moved (section 2), rollback limits.
+
+## Open questions (summary)
+
+1. Whether the release window can be a minimum release number or needs a semantic check (section 1).
+2. Whether the variable spill, the lean variable store and the document store are kept current by
+   events, or need their own tail (section 2).
+3. Where the terminal archive lives, and whether the rebase floor must be copied (section 2).
+4. Whether a Falcon stream can lose a pushed, unjournaled activation at the switch (section 6).
+5. Measured write pause and source cost on a 9 GB data directory (sections 3 and 5).
+6. Whether two exporters on one history archive directory are safe (section 2).

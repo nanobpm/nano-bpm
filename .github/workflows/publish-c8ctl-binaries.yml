@@ -372,6 +372,10 @@ jobs:
         # target: armv7-unknown-linux-gnueabihf
         # target: arm-unknown-linux-gnueabihf
         # target: x86_64-pc-windows-msvc
+        # The Windows leg also sets `lto_fast` (#3988): fat LTO made it the
+        # release critical path (~40 min). Windows is not a production or
+        # perf-matrix target; linux-x64 stays on fat LTO so release-to-release
+        # performance comparisons remain valid.
         include: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -577,7 +581,7 @@ jobs:
       # an actionable error) when the App is not configured.
       - name: Mint the release-automation GitHub App token
         id: app-token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3
         with:
           app-id: ${{ vars.RELEASE_APP_ID }}
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
@@ -785,7 +789,7 @@ jobs:
       # permissions the steps below need. Fails closed when unconfigured.
       - name: Mint the plugin-repo GitHub App token
         id: plugin-token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3
         with:
           client-id: ${{ vars.PLUGIN_RELEASE_APP_CLIENT_ID }}
           private-key: ${{ secrets.PLUGIN_RELEASE_APP_PRIVATE_KEY }}

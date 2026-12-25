@@ -73,6 +73,7 @@ mod determinism_compare;
 #[allow(dead_code)]
 mod determinism_corpus;
 
+use nanobpmn_engine_core::staged_output::StagedToken;
 use nanobpmn_engine_core::{
     ActivateElementInstruction, AncestorScopeInstruction, Command, Engine, EngineSnapshot, Event,
     ExecutionListener, IoMapping, ListenerEventType, Mapping, MessageStartCorrelation,
@@ -1061,6 +1062,7 @@ fn build_golden_corpus() -> (EngineSnapshot, Vec<Event>) {
                         Value::Str("ops".to_string()),
                     )]),
                     distributed: false,
+                    revision: 0,
                 },
                 T0 + 27,
             )
@@ -1234,6 +1236,46 @@ fn build_golden_corpus() -> (EngineSnapshot, Vec<Event>) {
         "the snapshot must persist the subscription's starting message key"
     );
 
+    // #3429: a pause then resume leaves the phase `Exporting` but latches
+    // `exporting_control_latched`, so the drift guard pins the sticky latch.
+    for phase in [
+        nanobpmn_engine_core::ExportingPhase::Paused,
+        nanobpmn_engine_core::ExportingPhase::Exporting,
+    ] {
+        journal.extend(
+            engine
+                .apply_command_at(Command::SetExportingPhase { phase, revision: 0 }, T0)
+                .expect("set exporting phase"),
+        );
+    }
+    assert!(engine.exporting_control_required());
+
+    // #3927 review: a routed canonical subscription carrying the subscribing
+    // process id sets the sticky `subscription_process_id_latched`, so the
+    // golden records the field as added and the determinism comparator
+    // erases it against a v0.27.0 checkpoint that never wrote it. Its keys
+    // are the subscribing instance partition's (1), as a routed open's are.
+    journal.extend(
+        engine
+            .apply_command_at(
+                Command::OpenMessageSubscription {
+                    subscription_key: nanobpmn_engine_core::compose_key(1, 1),
+                    instance_key: nanobpmn_engine_core::compose_key(1, 2),
+                    element_instance_key: nanobpmn_engine_core::compose_key(1, 3),
+                    element_id: "await".into(),
+                    message_name: "payment-received".into(),
+                    correlation_key: "order-3927".into(),
+                    kind: nanobpmn_engine_core::MessageSubscriptionKind::IntermediateCatch,
+                    delivery_key: 0,
+                    start_message_key: None,
+                    process_id: Some("order".into()),
+                },
+                T0,
+            )
+            .expect("open routed subscription"),
+    );
+    assert!(engine.subscription_process_id_required());
+
     let snapshot = engine.snapshot();
     (snapshot, journal)
 }
@@ -1298,6 +1340,7 @@ fn build_event_witnesses() -> Vec<Event> {
         // The #3276 replicated exporting-phase change (pause/resume exporting).
         Event::ExportingPhaseSet {
             phase: nanobpmn_engine_core::ExportingPhase::SoftPaused,
+            revision: 7,
         },
         // The #2118 retained call-activity release output, journaled just
         // before an output-consuming child's completion.
@@ -1530,6 +1573,7 @@ fn build_event_witnesses() -> Vec<Event> {
                     "\"ops\"".to_string(),
                 )]),
                 user_groups_claims: vec!["admins".to_string()],
+                user_groups_claim_present: true,
             },
             records: 3,
         },
@@ -1582,6 +1626,13 @@ fn build_event_witnesses() -> Vec<Event> {
         },
         // #2404 start-dispatch-ack-v1 latch record (additive variant).
         Event::StartDispatchAckActivated { partition: 1 },
+        // #4222 adhoc-container-outputs-v1 latch record (additive variant).
+        Event::AdhocContainerOutputsActivated { partition: 1 },
+        // #4237 generic capability activation latch record (additive variant).
+        Event::CapabilitiesActivated {
+            partition: 1,
+            features: vec!["terminal-deadlines-v1".to_string()],
+        },
         // #1949 receipt settlement (additive variants).
         Event::MessageCorrelationSettled {
             subscription_key: 21,
@@ -1640,12 +1691,57 @@ fn build_event_witnesses() -> Vec<Event> {
             partition: 0,
             key: 40,
         },
+        // #3611: a staged signal recipient output (additive variants),
+        // written only when one recipient's output alone exceeds the budget.
+        Event::SignalOutputStaged {
+            instance_key: 41,
+            subscription_key: 46,
+            signal_key: 40,
+            seq: 0,
+            now_ms: 1_700_000_000_000,
+            rng_state: 7,
+            // Every token variant, so the stream's encoding is pinned too.
+            tokens: vec![
+                StagedToken::Record {
+                    instance_key: 41,
+                    scope_key: Some(42),
+                },
+                StagedToken::Str("res".to_owned()),
+                StagedToken::StrMore("ult".to_owned()),
+                StagedToken::MapStart,
+                StagedToken::Str("copy0".to_owned()),
+                StagedToken::ListStart,
+                StagedToken::Scalar(Value::Int(1)),
+                StagedToken::End,
+                StagedToken::End,
+            ],
+        },
+        Event::SignalOutputCommitted {
+            instance_key: 41,
+            subscription_key: 46,
+            signal_key: 40,
+        },
+        Event::SignalOutputStagingCleared {
+            instance_key: 41,
+            subscription_key: 46,
+            signal_key: 40,
+        },
         // #3558: the forced-teardown replay fence, written only by a chunked
         // forced teardown the executed corpus never exceeds the cap for.
         Event::FanoutTeardownForced {
             partition: 0,
             key: 41,
         },
+        // #3698: the staged scope-teardown replay fence, written once per
+        // partition by the first teardown recorded under the staged semantics.
+        Event::ScopeTeardownStaged {
+            partition: 0,
+            key: 41,
+        },
+        // #3597: the enforcement-policy downgrade fence, written once per
+        // partition by the Raft leader's fence command or inline on a single
+        // node; the executed corpus never enables the policy.
+        Event::EnforcementPolicyFenced { partition: 0 },
         // The #1402 carried-selection frame: a split gateway journals the
         // outgoing-flow indices it picked while ACTIVATING so completion takes
         // exactly those flows. The executed corpus completes its gateways in
@@ -1820,6 +1916,8 @@ fn build_event_witnesses() -> Vec<Event> {
             value: Value::Str("EMEA".to_string()),
             kind: nanobpmn_engine_core::ClusterVariableKind::Json,
             metadata: std::collections::BTreeMap::from([("k".to_string(), Value::Int(1))]),
+            revision: 4,
+            distributed: true,
         },
         Event::ClusterVariableUpdated {
             tenant_id: Some("t1".to_string()),
@@ -1827,10 +1925,14 @@ fn build_event_witnesses() -> Vec<Event> {
             value: Value::Str("APAC".to_string()),
             metadata: std::collections::BTreeMap::from([("k".to_string(), Value::Int(2))]),
             kind: nanobpmn_engine_core::ClusterVariableKind::SecretReference,
+            revision: 5,
+            distributed: true,
         },
         Event::ClusterVariableDeleted {
             tenant_id: Some("t1".to_string()),
             name: "region".to_string(),
+            revision: 6,
+            distributed: true,
         },
         // #3277 global user-task listener lifecycle (additive variants, no
         // version bump), every field non-default.
@@ -1847,6 +1949,8 @@ fn build_event_witnesses() -> Vec<Event> {
                 priority: 7,
                 source: nanobpmn_engine_core::GlobalListenerSource::Configuration,
             },
+            revision: 7,
+            distributed: true,
         },
         Event::GlobalTaskListenerUpdated {
             listener: nanobpmn_engine_core::GlobalTaskListener {
@@ -1858,10 +1962,31 @@ fn build_event_witnesses() -> Vec<Event> {
                 priority: -3,
                 source: nanobpmn_engine_core::GlobalListenerSource::Api,
             },
+            revision: 8,
+            distributed: true,
         },
         Event::GlobalTaskListenerDeleted {
             id: "audit".to_string(),
+            revision: 9,
+            distributed: true,
         },
+        // #3606 distribution acknowledgements (additive variant, no version
+        // bump): partition 0 clears a pending distribution.
+        Event::DistributionAcknowledged {
+            target: nanobpmn_engine_core::DistributionTarget::ClusterVariable {
+                tenant_id: Some("t1".to_string()),
+                name: "region".to_string(),
+            },
+            revision: 6,
+        },
+        Event::DistributionAcknowledged {
+            target: nanobpmn_engine_core::DistributionTarget::GlobalTaskListener {
+                id: "audit".to_string(),
+            },
+            revision: 9,
+        },
+        // #3606 recipient journal fence (additive variant, no version bump).
+        Event::ConfigDistributionActivated { partition: 2 },
         // #2447 resource-deletion release outbox (additive variants, no
         // version bump): only a multi-partition engine emits them, so the
         // single-partition executed corpus never does. Pinned here with

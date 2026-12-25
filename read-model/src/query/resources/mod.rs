@@ -9,6 +9,7 @@
 
 use rusqlite::Connection;
 
+use super::testing::QueryShape;
 use super::{IndexDecl, ResourceDecl};
 
 pub mod agent_wait;
@@ -26,6 +27,34 @@ pub struct Family {
     pub name: &'static str,
     pub resources: &'static [ResourceDecl],
     pub indexes: &'static [IndexDecl],
+    /// Resources with an explicitly declared admitted filter × sort shape
+    /// list (#3887): every listed shape must be page-bounded (no temp B-tree
+    /// sort, no bare table scan) in both page directions.
+    pub admitted: &'static [(&'static str, &'static [QueryShape])],
+    /// The shrinking ratchet of the plan guard (#3887): per resource, the
+    /// exact number of its [`query_shapes`](super::testing::query_shapes)
+    /// whose first page is not page-bounded, and the issue tracking them. A
+    /// resource absent from every family's list must have none. The guard
+    /// fails if a count grows (a regression) or shrinks (lower the entry, or
+    /// drop it at zero). Each family owns its entries so parallel changes to
+    /// different families never touch this file.
+    pub unbounded_ratchet: &'static [(&'static str, usize, &'static str)],
+    /// The cost-scaling allow-list (#3982): every single-field
+    /// [`CostShape`](super::cost_scaling::CostShape) of the family's
+    /// resources whose cost grows with non-matching history (or that the
+    /// generic fixture cannot seed), each with its reason and tracking
+    /// issue. A ratchet: the guard fails on a shape that grows but is not
+    /// listed, and on a listed shape that is now flat (drop the entry).
+    pub cost_gaps: &'static [super::cost_scaling::CostGap],
+    /// The two-field `$eq` cost ratchet (#3982): per resource, the exact
+    /// number of [`pair_shapes`](super::cost_scaling::pair_shapes) that are
+    /// not flat, and the issue tracking them. Absent means none.
+    pub pair_cost_ratchet: &'static [(&'static str, usize, &'static str)],
+    /// Same-shape twins of the family's resources that searches also read
+    /// (#3982), as `(base resource name, twin)`: the cost guard measures
+    /// every twin against its base's `cost_gaps` and `pair_cost_ratchet`, so
+    /// a twin's cost regressions are guarded without a second declaration.
+    pub cost_twins: &'static [(&'static str, ResourceDecl)],
 }
 
 /// Every family, in a fixed order.
@@ -34,59 +63,107 @@ pub const FAMILIES: &[Family] = &[
         name: "jobs",
         resources: jobs::RESOURCES,
         indexes: jobs::INDEXES,
+        admitted: jobs::ADMITTED,
+        unbounded_ratchet: jobs::UNBOUNDED_SHAPE_RATCHET,
+        cost_gaps: jobs::COST_GAPS,
+        pair_cost_ratchet: jobs::PAIR_COST_RATCHET,
+        cost_twins: jobs::COST_TWINS,
     },
     Family {
         name: "message_subscriptions",
         resources: message_subscriptions::RESOURCES,
         indexes: message_subscriptions::INDEXES,
+        admitted: message_subscriptions::ADMITTED,
+        unbounded_ratchet: message_subscriptions::UNBOUNDED_SHAPE_RATCHET,
+        cost_gaps: message_subscriptions::COST_GAPS,
+        pair_cost_ratchet: message_subscriptions::PAIR_COST_RATCHET,
+        cost_twins: &[],
     },
     Family {
         name: "decisions",
         resources: decisions::RESOURCES,
         indexes: decisions::INDEXES,
+        admitted: decisions::ADMITTED,
+        unbounded_ratchet: decisions::UNBOUNDED_SHAPE_RATCHET,
+        cost_gaps: decisions::COST_GAPS,
+        pair_cost_ratchet: decisions::PAIR_COST_RATCHET,
+        cost_twins: &[],
     },
     Family {
         name: "process",
         resources: process::RESOURCES,
         indexes: process::INDEXES,
+        admitted: process::ADMITTED,
+        unbounded_ratchet: process::UNBOUNDED_SHAPE_RATCHET,
+        cost_gaps: process::COST_GAPS,
+        pair_cost_ratchet: process::PAIR_COST_RATCHET,
+        cost_twins: &[],
     },
     Family {
         name: "element_instances",
         resources: element_instances::RESOURCES,
         indexes: element_instances::INDEXES,
+        admitted: element_instances::ADMITTED,
+        unbounded_ratchet: element_instances::UNBOUNDED_SHAPE_RATCHET,
+        cost_gaps: element_instances::COST_GAPS,
+        pair_cost_ratchet: element_instances::PAIR_COST_RATCHET,
+        cost_twins: &[],
     },
     Family {
         name: "remaining",
         resources: remaining::RESOURCES,
         indexes: remaining::INDEXES,
+        admitted: remaining::ADMITTED,
+        unbounded_ratchet: remaining::UNBOUNDED_SHAPE_RATCHET,
+        cost_gaps: remaining::COST_GAPS,
+        pair_cost_ratchet: remaining::PAIR_COST_RATCHET,
+        cost_twins: &[],
     },
     Family {
         name: "agent_wait",
         resources: agent_wait::RESOURCES,
         indexes: agent_wait::INDEXES,
+        admitted: agent_wait::ADMITTED,
+        unbounded_ratchet: agent_wait::UNBOUNDED_SHAPE_RATCHET,
+        cost_gaps: agent_wait::COST_GAPS,
+        pair_cost_ratchet: agent_wait::PAIR_COST_RATCHET,
+        cost_twins: &[],
     },
 ];
 
 /// Creates every family's declared indexes that do not exist yet.
+/// Also the cold-jobs mirrors of the jobs family's indexes (#3979).
 pub fn apply_indexes(conn: &Connection) -> rusqlite::Result<()> {
-    apply(conn, FAMILIES.iter().flat_map(|f| f.indexes.iter()))
+    apply(conn, FAMILIES.iter().flat_map(|f| f.indexes.iter()))?;
+    apply_sql(conn, jobs::cold_indexes().into_iter())
 }
 
 fn apply<'a>(
     conn: &Connection,
     indexes: impl Iterator<Item = &'a IndexDecl>,
 ) -> rusqlite::Result<()> {
-    for idx in indexes {
+    apply_sql(
+        conn,
+        indexes.map(|idx| (idx.name.to_string(), idx.ddl(), idx.stored_sql())),
+    )
+}
+
+/// Creates each `(name, ddl, stored sql)` index.
+fn apply_sql(
+    conn: &Connection,
+    indexes: impl Iterator<Item = (String, String, String)>,
+) -> rusqlite::Result<()> {
+    for (name, ddl, stored) in indexes {
         // `IF NOT EXISTS` matches on the name alone: a same-named index left
         // with another table, column list or predicate (an older declaration)
         // would be kept silently and the search would not get the index it
         // declares. Rebuild any index whose shape differs from its declaration.
-        if let Some(found) = existing_sql(conn, idx.name)?
-            && found != idx.stored_sql()
+        if let Some(found) = existing_sql(conn, &name)?
+            && found != stored
         {
-            conn.execute_batch(&format!("DROP INDEX main.\"{}\"", idx.name))?;
+            conn.execute_batch(&format!("DROP INDEX main.\"{name}\""))?;
         }
-        conn.execute_batch(&idx.ddl())?;
+        conn.execute_batch(&ddl)?;
     }
     Ok(())
 }
@@ -108,142 +185,4 @@ fn existing_sql(conn: &Connection, name: &str) -> rusqlite::Result<Option<String
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::BTreeSet;
-
-    use super::*;
-    use crate::ReadStore;
-    use crate::query::INDEX_PREFIX;
-
-    const PROBE: IndexDecl = IndexDecl {
-        name: "qx_probe_jobs_key",
-        table: "jobs",
-        columns: &["key"],
-        where_clause: None,
-    };
-
-    #[test]
-    fn declared_names_are_prefixed_and_unique() {
-        let mut seen = BTreeSet::new();
-        let mut resources = BTreeSet::new();
-        for f in FAMILIES {
-            for i in f.indexes {
-                assert!(i.name.starts_with(INDEX_PREFIX), "{} lacks prefix", i.name);
-                assert!(seen.insert(i.name), "duplicate index {}", i.name);
-            }
-            for r in f.resources {
-                assert!(resources.insert(r.name), "duplicate resource {}", r.name);
-            }
-        }
-        assert_eq!(FAMILIES.len(), 7);
-    }
-
-    #[test]
-    fn indexes_apply_to_the_schema_and_reapply_idempotently() {
-        let store = ReadStore::open(None).unwrap();
-        store
-            .with_read_conn(|c| {
-                apply_indexes(c)?;
-                apply_indexes(c)?;
-                apply(c, [PROBE, PROBE].iter())?;
-                let n: i64 = c.query_row(
-                    "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?",
-                    [PROBE.name],
-                    |r| r.get(0),
-                )?;
-                assert_eq!(n, 1);
-                Ok(())
-            })
-            .unwrap();
-    }
-
-    fn columns_of(c: &Connection, name: &str) -> Vec<String> {
-        let mut st = c
-            .prepare("SELECT name FROM pragma_index_info(?1) ORDER BY seqno")
-            .unwrap();
-        st.query_map([name], |r| r.get(0))
-            .unwrap()
-            .collect::<rusqlite::Result<Vec<String>>>()
-            .unwrap()
-    }
-
-    #[test]
-    fn a_same_named_index_with_other_columns_is_rebuilt() {
-        let store = ReadStore::open(None).unwrap();
-        store
-            .with_read_conn(|c| {
-                // A stale index under the declared name, on the wrong columns.
-                c.execute_batch(&format!(
-                    "CREATE INDEX main.\"{}\" ON jobs (key, state)",
-                    PROBE.name
-                ))?;
-                apply(c, [PROBE].iter())?;
-                assert_eq!(columns_of(c, PROBE.name), vec!["key".to_string()]);
-                // A stale partial index under the declared name is rebuilt too.
-                c.execute_batch(&format!(
-                    "DROP INDEX main.\"{0}\"; CREATE INDEX main.\"{0}\" ON jobs (key) \
-                     WHERE key > 0",
-                    PROBE.name
-                ))?;
-                apply(c, [PROBE].iter())?;
-                let sql: String = c.query_row(
-                    "SELECT sql FROM sqlite_master WHERE name = ?1",
-                    [PROBE.name],
-                    |r| r.get(0),
-                )?;
-                assert!(!sql.contains("WHERE"), "{sql}");
-                Ok(())
-            })
-            .unwrap();
-    }
-
-    #[test]
-    fn unchanged_expression_and_desc_indexes_are_not_rebuilt() {
-        const EXPR: IndexDecl = IndexDecl {
-            name: "qx_probe_jobs_expr",
-            table: "jobs",
-            columns: &["(key < 0)", "key DESC"],
-            where_clause: Some("key > 0"),
-        };
-        let store = ReadStore::open(None).unwrap();
-        store
-            .with_read_conn(|c| {
-                apply(c, [EXPR].iter())?;
-                let sql: String = c.query_row(
-                    "SELECT sql FROM sqlite_master WHERE name = ?1",
-                    [EXPR.name],
-                    |r| r.get(0),
-                )?;
-                assert_eq!(sql, EXPR.stored_sql());
-                // `apply` rebuilds iff the stored text differs: equal text
-                // means a reopen keeps the index as is.
-                apply(c, [EXPR].iter())?;
-                // Every declared index is stored exactly as declared.
-                apply_indexes(c)?;
-                for f in FAMILIES {
-                    for i in f.indexes {
-                        let s: String = c.query_row(
-                            "SELECT sql FROM sqlite_master WHERE name = ?1",
-                            [i.name],
-                            |r| r.get(0),
-                        )?;
-                        assert_eq!(s, i.stored_sql(), "{}", i.name);
-                    }
-                }
-                Ok(())
-            })
-            .unwrap();
-    }
-
-    #[test]
-    fn file_store_reopens_with_its_indexes() {
-        let dir = std::env::temp_dir().join(format!("qx-reopen-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("rm.sqlite");
-        for _ in 0..2 {
-            let store = ReadStore::open(Some(&path)).unwrap();
-            store.with_read_conn(|c| Ok(apply_indexes(c)?)).unwrap();
-        }
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-}
+mod tests;

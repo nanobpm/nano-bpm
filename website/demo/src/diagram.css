@@ -1,0 +1,105 @@
+/* bpmn-js runtime palette + markers.
+   bpmn-js renders every element with a light default palette set INLINE
+   (white fill, dark stroke/text/icons), which is illegible on this dark canvas —
+   inactive task labels (dark-on-white forced to light-on-white) vanished. Re-skin
+   the whole diagram for the dark theme first, then layer the token/incident
+   highlights on top. Inline styles mean every override needs !important. */
+.diagram .djs-shape .djs-visual > rect,
+.diagram .djs-shape .djs-visual > circle,
+.diagram .djs-shape .djs-visual > polygon {
+  fill: #232a36 !important;
+  stroke: rgba(190, 200, 220, 0.7) !important;
+  stroke-width: 1.6px !important;
+}
+/* Shape glyphs (gateway markers, task-type + event icons). */
+.diagram .djs-shape .djs-visual > path {
+  fill: rgba(210, 218, 232, 0.92) !important;
+  stroke: rgba(190, 200, 220, 0.8) !important;
+}
+.diagram .djs-visual text {
+  fill: var(--ink) !important;
+}
+/* Sequence-flow lines + their arrowheads. */
+.diagram .djs-connection .djs-visual > path {
+  stroke: rgba(160, 170, 190, 0.8) !important;
+}
+.diagram marker path {
+  fill: rgba(160, 170, 190, 0.9) !important;
+  stroke: rgba(160, 170, 190, 0.9) !important;
+}
+
+/* Active (token) highlight — bold, glowing and pulsing so the moving frontier
+   is unmistakable. Declared after the base so the equal-specificity !important
+   overrides win by source order. */
+.nano-active .djs-visual > :nth-child(1) {
+  stroke: var(--emerald) !important;
+  stroke-width: 3.5px !important;
+}
+.nano-active .djs-visual > rect,
+.nano-active .djs-visual > circle,
+.nano-active .djs-visual > polygon {
+  fill: rgba(52, 211, 153, 0.35) !important;
+}
+.nano-active .djs-visual text {
+  fill: #eafff6 !important;
+}
+.nano-active {
+  animation: nanoTokenPulse 1.3s ease-in-out infinite;
+}
+@keyframes nanoTokenPulse {
+  0%,
+  100% {
+    filter: drop-shadow(0 0 3px rgba(52, 211, 153, 0.55));
+  }
+  50% {
+    filter: drop-shadow(0 0 12px rgba(52, 211, 153, 1));
+  }
+}
+.nano-incident .djs-visual > :nth-child(1) {
+  stroke: #f87171 !important;
+  stroke-width: 3.5px !important;
+}
+.nano-incident .djs-visual > rect,
+.nano-incident .djs-visual > circle,
+.nano-incident .djs-visual > polygon {
+  fill: rgba(248, 113, 113, 0.32) !important;
+}
+
+/* The token badge overlaid on each active element (BpmnRuntimeView adds it via
+   the bpmn-js overlays API). A pulsing emerald puck = "the token is here". */
+.nano-token {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: radial-gradient(circle at 35% 30%, #6ee7b7, var(--emerald));
+  border: 2px solid #052e21;
+  box-shadow:
+    0 0 0 3px rgba(52, 211, 153, 0.28),
+    0 0 12px 2px rgba(52, 211, 153, 0.85);
+  animation: nanoTokenBadge 1.3s ease-in-out infinite;
+  pointer-events: none;
+}
+@keyframes nanoTokenBadge {
+  0%,
+  100% {
+    transform: scale(0.9);
+    box-shadow:
+      0 0 0 3px rgba(52, 211, 153, 0.22),
+      0 0 8px 1px rgba(52, 211, 153, 0.7);
+  }
+  50% {
+    transform: scale(1.12);
+    box-shadow:
+      0 0 0 5px rgba(52, 211, 153, 0.12),
+      0 0 16px 3px rgba(52, 211, 153, 1);
+  }
+}
+
+/* Zoom in / out / fit, over the diagram (BpmnRuntimeView zoomControls). */
+.nano-zoom button {
+  width: 30px; height: 30px; display: grid; place-items: center; padding: 0;
+  font: 600 16px/1 system-ui, sans-serif; color: #e2e8f0; cursor: pointer;
+  background: rgba(15, 23, 42, .85); border: 1px solid rgba(148, 163, 184, .35); border-radius: 8px;
+}
+.nano-zoom button:hover { border-color: #38bdf8; color: #fff; }
+.nano-zoom button:focus-visible { outline: 2px solid #38bdf8; outline-offset: 2px; }

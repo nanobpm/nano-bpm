@@ -6,14 +6,15 @@
 //! the page's keys to the caller's `fetch`, so wide columns are read for the
 //! returned page and nothing else.
 
-use rusqlite::Connection;
+use rusqlite::{Connection, Statement, StatementStatus};
 
 use super::ReadModelError;
 use super::compiler::{
-    Cursor, PageDirection, Predicate, QuerySpec, WhereClauses, compile, predicate_clauses,
-    row_order,
+    Cursor, PageDirection, Predicate, QuerySpec, Sort, WhereClauses, compile, order_criteria,
+    predicate_clauses, resolved_order, row_order_resolved,
 };
 use super::field::{ResourceDecl, Value};
+use super::step_budget::{is_interrupt, steps_for_rows, with_step_budget};
 
 /// Candidate rows read per phase-1 chunk when residual predicates must be
 /// evaluated in memory.
@@ -21,6 +22,9 @@ pub const RESIDUAL_CHUNK: usize = 256;
 
 /// The maximum number of candidate rows phase 1 may scan. Exceeding it is an
 /// error ([`ReadModelError::RowBudgetExceeded`]), never a silent full scan.
+/// It also bounds the rows SQLite *examines* behind the SQL filter: phase 1
+/// may spend at most [`steps_for_rows`](super::step_budget::steps_for_rows)
+/// VM instructions for it, and running out is the same error (#4111).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RowBudget(pub usize);
 
@@ -38,6 +42,14 @@ pub struct ReadOptions {
 pub struct QueryStats {
     /// Candidate rows phase 1 read from SQLite.
     pub rows_scanned: u64,
+    /// SQLite VM instructions phase 1 executed (`SQLITE_STMTSTATUS_VM_STEP`):
+    /// the execution work behind `rows_scanned`, including every row a
+    /// non-seekable filter examined and rejected (#3759).
+    pub vm_steps: u64,
+    /// Rows phase 1 visited in full-scan loops
+    /// (`SQLITE_STMTSTATUS_FULLSCAN_STEP`): non-zero means a filter walked
+    /// a table or index instead of seeking it, however few rows it returned.
+    pub fullscan_steps: u64,
     /// Rows on the returned page.
     pub rows_returned: u64,
     /// Phase-1 statements executed (keyset chunks).
@@ -62,6 +74,11 @@ pub struct Page<T> {
     /// Cursor of the first / last row (for `searchBefore` / `searchAfter`).
     pub first: Option<Cursor>,
     pub last: Option<Cursor>,
+}
+
+/// A statement counter, read and cleared (`sqlite3_stmt_status` with reset).
+fn status(stmt: &Statement<'_>, which: StatementStatus) -> u64 {
+    u64::try_from(stmt.reset_status(which)).unwrap_or(0)
 }
 
 /// `EXPLAIN QUERY PLAN` detail lines for `sql`.
@@ -90,12 +107,64 @@ pub fn select_page<T>(
     mut residual: impl FnMut(&Connection, i64, &[Predicate]) -> Result<bool, ReadModelError>,
     fetch: impl FnOnce(&Connection, &[i64]) -> Result<Vec<T>, ReadModelError>,
 ) -> Result<(Page<T>, QueryStats), ReadModelError> {
+    select_page_in_batches(
+        conn,
+        resource,
+        spec,
+        opts,
+        1,
+        |c, keys, p| {
+            let mut out = Vec::with_capacity(keys.len());
+            for k in keys {
+                out.push(residual(c, *k, p)?);
+            }
+            Ok(out)
+        },
+        fetch,
+    )
+}
+
+/// Candidates whose residual predicates [`select_page_batched`] decides in
+/// one `residual` call.
+pub const RESIDUAL_BATCH: usize = 64;
+
+/// [`select_page`] with a batched residual: `residual(conn, keys,
+/// predicates)` decides up to [`RESIDUAL_BATCH`] candidates at once and
+/// returns one verdict per key, in `keys` order, so the caller reads the
+/// matcher's rows in one statement per batch instead of one per candidate
+/// (#3880). The page, cursor and stats are exactly [`select_page`]'s.
+pub fn select_page_batched<T>(
+    conn: &Connection,
+    resource: &ResourceDecl,
+    spec: &QuerySpec,
+    opts: ReadOptions,
+    residual: impl FnMut(&Connection, &[i64], &[Predicate]) -> Result<Vec<bool>, ReadModelError>,
+    fetch: impl FnOnce(&Connection, &[i64]) -> Result<Vec<T>, ReadModelError>,
+) -> Result<(Page<T>, QueryStats), ReadModelError> {
+    select_page_in_batches(conn, resource, spec, opts, RESIDUAL_BATCH, residual, fetch)
+}
+
+/// The one phase-1/phase-2 implementation behind [`select_page`] and
+/// [`select_page_batched`]: residual verdicts are asked for `batch`
+/// candidates at a time, in scan order, and only as far as the page needs.
+fn select_page_in_batches<T>(
+    conn: &Connection,
+    resource: &ResourceDecl,
+    spec: &QuerySpec,
+    opts: ReadOptions,
+    batch: usize,
+    mut residual: impl FnMut(&Connection, &[i64], &[Predicate]) -> Result<Vec<bool>, ReadModelError>,
+    fetch: impl FnOnce(&Connection, &[i64]) -> Result<Vec<T>, ReadModelError>,
+) -> Result<(Page<T>, QueryStats), ReadModelError> {
+    let batch = batch.max(1);
     let want = spec.limit.saturating_add(1);
     let mut stats = QueryStats::default();
-    let mut hits: Vec<(i64, Value)> = Vec::new();
+    let mut hits: Vec<(i64, Vec<Value>)> = Vec::new();
+    let width = order_criteria(resource, &spec.sort).len().max(1);
     let mut cursor = spec.cursor.clone();
     let budget = opts.budget.0;
     let mut scanned = 0usize;
+    let mut steps_left = steps_for_rows(u64::try_from(budget).unwrap_or(u64::MAX));
     let has_residual = !compile(resource, spec, None, 0)?.residual.is_empty();
     loop {
         // Conservative: a full chunk that ends exactly on the budget errors
@@ -118,28 +187,69 @@ pub fn select_page<T>(
             }
         }
         stats.statements += 1;
-        let rows: Vec<(i64, Value)> = {
-            let mut stmt = conn.prepare_cached(&q.sql)?;
-            let mut out = Vec::new();
+        let mut stmt = conn.prepare_cached(&q.sql)?;
+        // A cached statement keeps its counters across uses: clear them so
+        // the stats charge this execution only.
+        stmt.reset_status(StatementStatus::VmStep);
+        stmt.reset_status(StatementStatus::FullscanStep);
+        let (rows, spent) = with_step_budget(steps_left, || {
+            let mut out: Vec<(i64, Vec<Value>)> = Vec::new();
             let mut rs = stmt.query(rusqlite::params_from_iter(q.params.iter()))?;
             while let Some(r) = rs.next()? {
                 let k: i64 = r.get(0)?;
-                let s = Value::from_sql(r.get_ref(1)?, resource.key_column)?;
+                let mut s = Vec::with_capacity(width);
+                for i in 1..=width {
+                    s.push(Value::from_sql(r.get_ref(i)?, resource.key_column)?);
+                }
                 out.push((k, s));
             }
-            out
+            Ok::<_, ReadModelError>(out)
+        });
+        stats.vm_steps = stats
+            .vm_steps
+            .saturating_add(status(&stmt, StatementStatus::VmStep));
+        stats.fullscan_steps = stats
+            .fullscan_steps
+            .saturating_add(status(&stmt, StatementStatus::FullscanStep));
+        drop(stmt);
+        steps_left = steps_left.saturating_sub(spent.steps);
+        // The SQL filter examined more rows than the budget pays for (#4111):
+        // fail closed exactly as a candidate-row overrun does.
+        let rows = match rows {
+            Err(e) if spent.exhausted && is_interrupt(&e) => {
+                return Err(ReadModelError::RowBudgetExceeded { budget });
+            }
+            r => r?,
         };
         scanned += rows.len();
         stats.rows_scanned = scanned as u64;
         let full_chunk = rows.len() == fetch_n;
         let mut done = false;
-        for (k, s) in rows {
+        let mut verdicts: Vec<bool> = Vec::new();
+        for (i, (k, s)) in rows.iter().enumerate() {
             cursor = Some(Cursor {
-                sort_value: s.clone(),
-                key: k,
+                sort_values: s.clone(),
+                key: *k,
             });
-            if q.residual.is_empty() || residual(conn, k, &q.residual)? {
-                hits.push((k, s));
+            let keep = if q.residual.is_empty() {
+                true
+            } else {
+                let at = i % batch;
+                if at == 0 {
+                    let end = rows.len().min(i.saturating_add(batch));
+                    let keys: Vec<i64> = rows[i..end].iter().map(|(k, _)| *k).collect();
+                    verdicts = residual(conn, &keys, &q.residual)?;
+                    if verdicts.len() != keys.len() {
+                        return Err(ReadModelError::InvalidValue {
+                            field: resource.key_column.to_owned(),
+                            reason: "the batched residual must return one verdict per key",
+                        });
+                    }
+                }
+                verdicts.get(at).copied().unwrap_or(false)
+            };
+            if keep {
+                hits.push((*k, s.clone()));
                 if hits.len() >= want {
                     done = true;
                     break;
@@ -157,7 +267,7 @@ pub fn select_page<T>(
     }
     let rows: Vec<Cursor> = hits
         .into_iter()
-        .map(|(key, sort_value)| Cursor { sort_value, key })
+        .map(|(key, sort_values)| Cursor { sort_values, key })
         .collect();
     let first = rows.first().cloned();
     let last = rows.last().cloned();
@@ -182,7 +292,7 @@ pub fn select_page<T>(
 
 /// The `WHERE` of a read that must select exactly what `predicates` select:
 /// a predicate the SQL cannot express fails closed instead of widening it.
-fn exact_where(
+pub(crate) fn exact_where(
     resource: &ResourceDecl,
     predicates: &[Predicate],
 ) -> Result<(String, Vec<Value>), ReadModelError> {
@@ -227,29 +337,93 @@ pub fn count_matching(
     Ok(u64::try_from(n).unwrap_or(0))
 }
 
-/// The sort value of the row `key`, if that row exists AND matches every one
-/// of `predicates`: the check a cursor must pass before a page seeks from it
-/// (a cursor naming a vanished or filtered-out row cannot be placed). The
-/// value is `sort_field`'s column, or the key itself when there is no sort.
-pub fn cursor_sort_value(
+/// `COUNT(*)` of `resource`'s rows matching every one of `predicates`, read
+/// no further than `cap` rows: `(count, capped)`, where `capped` means `count`
+/// is a lower bound (as `hasMoreTotalItems` reports it). Like
+/// [`count_matching`] it carries no `ORDER BY`, so SQLite counts through
+/// whichever index filters cheapest (#3880).
+///
+/// Two bounds apply: at most `cap` matching rows, and at most
+/// [`steps_for_rows(cap)`](super::step_budget::steps_for_rows) SQLite VM
+/// instructions, so a filter no index can seek stops examining non-matching
+/// history once the budget is spent and reports the matches seen so far as a
+/// lower bound (#4111).
+pub fn count_matching_capped(
+    conn: &Connection,
+    resource: &ResourceDecl,
+    predicates: &[Predicate],
+    cap: u64,
+) -> Result<(u64, bool), ReadModelError> {
+    count_matching_capped_steps(conn, resource, predicates, cap, steps_for_rows(cap))
+        .map(|(n, capped, _)| (n, capped))
+}
+
+/// [`count_matching_capped`] with an explicit VM step budget, also returning
+/// the steps it spent (in [`STEP_GRANULARITY`](super::step_budget::STEP_GRANULARITY)
+/// units).
+pub fn count_matching_capped_steps(
+    conn: &Connection,
+    resource: &ResourceDecl,
+    predicates: &[Predicate],
+    cap: u64,
+    steps: u64,
+) -> Result<(u64, bool, u64), ReadModelError> {
+    let (filter, mut params) = exact_where(resource, predicates)?;
+    let sql = format!("SELECT 1 FROM {}{filter} LIMIT ?", resource.table);
+    params.push(Value::Int(
+        i64::try_from(cap.saturating_add(1)).unwrap_or(i64::MAX),
+    ));
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let mut n: u64 = 0;
+    let (r, spent) = with_step_budget(steps, || -> Result<(), ReadModelError> {
+        let mut rs = stmt.query(rusqlite::params_from_iter(params.iter()))?;
+        while rs.next()?.is_some() {
+            n = n.saturating_add(1);
+        }
+        Ok(())
+    });
+    match r {
+        Ok(()) => {}
+        Err(e) if spent.exhausted && is_interrupt(&e) => {
+            return Ok((n.min(cap), true, spent.steps));
+        }
+        Err(e) => return Err(e),
+    }
+    Ok(if n > cap {
+        (cap, true, spent.steps)
+    } else {
+        (n, false, spent.steps)
+    })
+}
+
+/// The sort values of the row `key`, if that row exists AND matches every
+/// one of `predicates`: the check a cursor must pass before a page seeks from
+/// it (a cursor naming a vanished or filtered-out row cannot be placed). The
+/// values are the [`order_criteria`] columns in order (`sort`, then any
+/// identity), or the key itself when there are none, exactly the [`Cursor::sort_values`] a page row would carry.
+pub fn cursor_sort_values(
     conn: &Connection,
     resource: &ResourceDecl,
     predicates: &[Predicate],
     key: i64,
-    sort_field: Option<&str>,
-) -> Result<Option<Value>, ReadModelError> {
-    let column = match sort_field {
-        None => resource.key_column,
-        Some(name) => {
+    sort: &[Sort],
+) -> Result<Option<Vec<Value>>, ReadModelError> {
+    let criteria = order_criteria(resource, sort);
+    let mut columns: Vec<&'static str> = Vec::with_capacity(criteria.len().max(1));
+    for s in &criteria {
+        columns.push(
             resource
-                .field(name)
+                .field(&s.field)
                 .ok_or_else(|| ReadModelError::UnknownField {
                     resource: resource.name,
-                    field: name.to_owned(),
+                    field: s.field.clone(),
                 })?
-                .column
-        }
-    };
+                .column,
+        );
+    }
+    if columns.is_empty() {
+        columns.push(resource.key_column);
+    }
     let (filter, mut params) = exact_where(resource, predicates)?;
     let key_clause = format!("{} = ?", resource.key_column);
     let filter = if filter.is_empty() {
@@ -257,16 +431,23 @@ pub fn cursor_sort_value(
     } else {
         format!("{filter} AND {key_clause}")
     };
-    let sql = format!(
-        "SELECT {} FROM {}{filter}",
-        super::compiler::operand(column),
-        resource.table,
-    );
+    let select = columns
+        .iter()
+        .map(|c| super::compiler::operand(c))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!("SELECT {select} FROM {}{filter}", resource.table);
     params.push(Value::Int(key));
     let mut stmt = conn.prepare_cached(&sql)?;
     let mut rows = stmt.query(rusqlite::params_from_iter(params.iter()))?;
     match rows.next()? {
-        Some(r) => Ok(Some(Value::from_sql(r.get_ref(0)?, column)?)),
+        Some(r) => {
+            let mut out = Vec::with_capacity(columns.len());
+            for (i, c) in columns.iter().enumerate() {
+                out.push(Value::from_sql(r.get_ref(i)?, c)?);
+            }
+            Ok(Some(out))
+        }
         None => Ok(None),
     }
 }
@@ -279,31 +460,62 @@ pub fn merge_key_pages(
     spec: &QuerySpec,
     pages: Vec<(Page<i64>, QueryStats)>,
 ) -> (Page<i64>, QueryStats) {
+    let (page, stats, _) = merge_key_pages_sourced(resource, spec, pages);
+    (page, stats)
+}
+
+/// [`merge_key_pages`], also naming for every merged row the index of the
+/// page (shard) it came from, so a caller fetching rows maps each merged row
+/// back by `(page, key)`: a key alone is only shard-local for a resource
+/// with a declared identity (its key may be a per-shard `rowid`).
+///
+/// Duplicates are dropped by the row's identity: its declared identity
+/// values when the resource has one (replicas of one identity carry
+/// different rowids, and distinct identities may share one), else its key.
+pub fn merge_key_pages_sourced(
+    resource: &ResourceDecl,
+    spec: &QuerySpec,
+    pages: Vec<(Page<i64>, QueryStats)>,
+) -> (Page<i64>, QueryStats, Vec<usize>) {
     let mut stats = QueryStats::default();
-    let mut rows: Vec<Cursor> = Vec::new();
+    let mut rows: Vec<(Cursor, usize)> = Vec::new();
     let mut has_more = false;
-    for (page, s) in pages {
+    for (source, (page, s)) in pages.into_iter().enumerate() {
         if stats.statements == 0 {
             stats.plan = s.plan;
         }
         stats.rows_scanned = stats.rows_scanned.saturating_add(s.rows_scanned);
+        stats.vm_steps = stats.vm_steps.saturating_add(s.vm_steps);
+        stats.fullscan_steps = stats.fullscan_steps.saturating_add(s.fullscan_steps);
         stats.statements = stats.statements.saturating_add(s.statements);
         stats.residual_predicates = stats.residual_predicates.max(s.residual_predicates);
         has_more |= page.has_more;
-        rows.extend(page.rows);
+        rows.extend(page.rows.into_iter().map(|c| (c, source)));
     }
-    rows.sort_by(|a, b| {
-        row_order(
-            resource,
-            spec,
-            (&a.sort_value, a.key),
-            (&b.sort_value, b.key),
-        )
+    let order = resolved_order(resource, spec);
+    rows.sort_by(|(a, _), (b, _)| {
+        row_order_resolved(&order, (&a.sort_values, a.key), (&b.sort_values, b.key))
     });
     // Replicated resources (definitions, resources) live on several shards:
-    // one key is one row, so keep its first occurrence before paging.
-    let mut seen = std::collections::HashSet::new();
-    rows.retain(|c| seen.insert(c.key));
+    // one identity is one row, so keep its first occurrence before paging.
+    let criteria = order_criteria(resource, &spec.sort);
+    let identity_at: Vec<usize> = resource
+        .identity
+        .iter()
+        .filter_map(|id| criteria.iter().position(|s| s.field == *id))
+        .collect();
+    let mut seen_keys = std::collections::HashSet::new();
+    let mut seen_ids: std::collections::BTreeSet<Vec<Value>> = std::collections::BTreeSet::new();
+    rows.retain(|(c, _)| {
+        if identity_at.is_empty() {
+            return seen_keys.insert(c.key);
+        }
+        let id: Vec<Value> = identity_at
+            .iter()
+            .map(|&i| c.sort_values.get(i).cloned().unwrap_or(Value::Null))
+            .collect();
+        seen_ids.insert(id)
+    });
     if rows.len() > spec.limit {
         has_more = true;
         match spec.direction {
@@ -313,6 +525,8 @@ pub fn merge_key_pages(
             }
         }
     }
+    let sources: Vec<usize> = rows.iter().map(|(_, s)| *s).collect();
+    let rows: Vec<Cursor> = rows.into_iter().map(|(c, _)| c).collect();
     let items: Vec<i64> = rows.iter().map(|c| c.key).collect();
     stats.rows_returned = items.len() as u64;
     let page = Page {
@@ -322,7 +536,7 @@ pub fn merge_key_pages(
         rows,
         has_more,
     };
-    (page, stats)
+    (page, stats, sources)
 }
 
 #[cfg(test)]

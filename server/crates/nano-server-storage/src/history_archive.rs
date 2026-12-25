@@ -1853,7 +1853,7 @@ fn in_flight_lock() -> std::sync::MutexGuard<'static, InFlight> {
 
 /// The registry key for `dir`: canonical when resolvable, so the pruner and
 /// the sweeper agree however each spelled the path.
-fn in_flight_key(dir: &Path) -> PathBuf {
+pub(crate) fn in_flight_key(dir: &Path) -> PathBuf {
     std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())
 }
 
@@ -1861,7 +1861,7 @@ fn in_flight_key(dir: &Path) -> PathBuf {
 /// waiting while a tombstone sweep holds the directory (#2716): admission is
 /// nonblocking so a sweep stuck in archive filesystem calls can never stall
 /// the pruner thread's WAL checkpoint.
-fn in_flight_try_register(key: &Path) -> bool {
+pub(crate) fn in_flight_try_register(key: &Path) -> bool {
     let mut st = in_flight_lock();
     if st.sweeping.contains(key) {
         return false;
@@ -1871,7 +1871,7 @@ fn in_flight_try_register(key: &Path) -> bool {
     true
 }
 
-fn in_flight_release(key: &Path) {
+pub(crate) fn in_flight_release(key: &Path) {
     let mut st = in_flight_lock();
     if let Some(n) = st.counts.get_mut(key) {
         *n = n.saturating_sub(1);
@@ -3154,6 +3154,137 @@ mod tests {
         (addr, rx)
     }
 
+    /// Read one whole HTTP/1.1 request: the head up to `\r\n\r\n`, then
+    /// `content-length` body bytes (or a chunked body up to its last chunk).
+    /// Framed, never timer-based (#4296): answering after a read timeout
+    /// while request bytes are still in flight makes the kernel RST the
+    /// connection, and the client sees `ConnectionReset`. The long timeout
+    /// only stops a broken client from hanging the test forever.
+    fn read_http_request(sock: &mut std::net::TcpStream) -> Vec<u8> {
+        use std::io::Read;
+        let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(60)));
+        let mut req = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            if let Some(head_end) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                let body_start = head_end + 4;
+                let head = String::from_utf8_lossy(&req[..head_end]).to_ascii_lowercase();
+                let mut content_length = None;
+                let mut chunked = false;
+                for line in head.split("\r\n") {
+                    if let Some(v) = line.strip_prefix("content-length:") {
+                        content_length = v.trim().parse::<usize>().ok();
+                    }
+                    if line.starts_with("transfer-encoding:") && line.contains("chunked") {
+                        chunked = true;
+                    }
+                }
+                let body = &req[body_start..];
+                let done = if chunked {
+                    chunked_body_complete(body)
+                } else {
+                    body.len() >= content_length.unwrap_or(0)
+                };
+                if done {
+                    return req;
+                }
+            }
+            match sock.read(&mut buf) {
+                Ok(0) | Err(_) => return req,
+                Ok(n) => req.extend_from_slice(&buf[..n]),
+            }
+        }
+    }
+
+    /// Whether `body` holds a whole chunked body: every chunk's declared
+    /// payload, then the zero-size last chunk and its (possibly empty)
+    /// trailers. Walks the framing, so bytes that merely look like a
+    /// terminator inside an incomplete chunk payload never end the read.
+    fn chunked_body_complete(body: &[u8]) -> bool {
+        let mut pos = 0;
+        loop {
+            let Some(rest) = body.get(pos..) else {
+                return false;
+            };
+            let Some(eol) = rest.windows(2).position(|w| w == b"\r\n") else {
+                return false;
+            };
+            let line = String::from_utf8_lossy(&rest[..eol]);
+            let hex = line.split(';').next().unwrap_or("").trim();
+            let Ok(size) = usize::from_str_radix(hex, 16) else {
+                // Malformed framing: stop reading; the test fails on content.
+                return true;
+            };
+            pos += eol + 2;
+            if size == 0 {
+                // Trailers end at an empty line.
+                let tail = body.get(pos..).unwrap_or_default();
+                return tail.starts_with(b"\r\n") || tail.windows(4).any(|w| w == b"\r\n\r\n");
+            }
+            pos += size + 2;
+            if body.len() < pos {
+                return false;
+            }
+        }
+    }
+
+    /// #4296: a chunk payload that arrives in pieces is read whole, even
+    /// when a piece ends in bytes that look like the last chunk.
+    #[test]
+    fn chunked_body_complete_follows_chunk_framing() {
+        assert!(!chunked_body_complete(b"10\r\n\r\n"));
+        assert!(!chunked_body_complete(b"10\r\n0\r\n\r\n"));
+        assert!(!chunked_body_complete(b"5\r\nhello\r\n"));
+        assert!(!chunked_body_complete(b"5\r\nhello\r\n0\r\n"));
+        assert!(chunked_body_complete(b"5\r\nhello\r\n0\r\n\r\n"));
+        assert!(chunked_body_complete(b"3;x=y\r\nabc\r\n0\r\nT: v\r\n\r\n"));
+        assert!(!chunked_body_complete(b"3\r\nabc\r\n0\r\nT: v\r\n"));
+        assert!(chunked_body_complete(
+            b"10\r\n0\r\n\r\n0123456789a\r\n0\r\n\r\n"
+        ));
+    }
+
+    /// #4296: a fragmented chunked request is read up to its last chunk.
+    #[test]
+    fn read_http_request_waits_for_fragmented_chunks() {
+        use std::io::Write as _;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = std::thread::spawn(move || {
+            let mut c = std::net::TcpStream::connect(addr).unwrap();
+            c.write_all(b"POST /x HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n10\r\n\r\n")
+                .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            c.write_all(b"0123456789ab\r\n\r\n0\r\n\r\n").unwrap();
+            c
+        });
+        let (mut sock, _) = listener.accept().unwrap();
+        let req = read_http_request(&mut sock);
+        assert!(String::from_utf8_lossy(&req).ends_with("0123456789ab\r\n\r\n0\r\n\r\n"));
+        drop(client.join().unwrap());
+    }
+
+    /// #4296: a request whose body arrives long after its head (a starved
+    /// client) is read whole, not cut off by a timer.
+    #[test]
+    fn read_http_request_waits_for_a_late_body() {
+        use std::io::Write as _;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = std::thread::spawn(move || {
+            let mut c = std::net::TcpStream::connect(addr).unwrap();
+            c.write_all(b"POST /x HTTP/1.1\r\ncontent-length: 5\r\n\r\n")
+                .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            c.write_all(b"hello").unwrap();
+            c
+        });
+        let (mut sock, _) = listener.accept().unwrap();
+        let req = read_http_request(&mut sock);
+        assert!(String::from_utf8_lossy(&req).ends_with("\r\n\r\nhello"));
+        drop(client.join().unwrap());
+    }
+
     /// Serves one connection per `(status_line, body)`, in order; an epoch
     /// reservation that is not scripted first (`404` scripted for it) is
     /// skipped. Sends each raw request on `tx`.
@@ -3162,21 +3293,16 @@ mod tests {
         script: &[(&str, &str)],
         tx: &std::sync::mpsc::Sender<String>,
     ) {
-        use std::io::Read;
         for (status_line, body) in script {
             let Ok((mut sock, _)) = listener.accept() else {
                 return;
             };
-            sock.set_read_timeout(Some(std::time::Duration::from_millis(300)))
-                .unwrap();
-            let mut req = Vec::new();
-            let mut buf = [0u8; 4096];
-            while let Ok(n) = sock.read(&mut buf) {
-                if n == 0 {
-                    break;
-                }
-                req.extend_from_slice(&buf[..n]);
-            }
+            let req = read_http_request(&mut sock);
+            // Record the request BEFORE answering it (#3974): the client's
+            // test reads `rx.try_iter()` as soon as its last response
+            // arrives, so a send after the write races that read and can
+            // miss the final request.
+            let _ = tx.send(String::from_utf8_lossy(&req).into_owned());
             let _ = sock.write_all(
                 format!(
                     "{status_line}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -3184,7 +3310,6 @@ mod tests {
                 )
                 .as_bytes(),
             );
-            let _ = tx.send(String::from_utf8_lossy(&req).into_owned());
         }
     }
 
@@ -3457,10 +3582,11 @@ mod tests {
             // Keep accepting and counting, so a re-reservation after the
             // boundary settled is observed rather than refused.
             while let Ok((mut sock, _)) = listener.accept() {
+                // Count before answering, as `scripted` does (#3974).
+                let _ = tx.send(String::new());
                 let _ = sock.write_all(
                     b"HTTP/1.1 204 No Content\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
                 );
-                let _ = tx.send(String::new());
             }
         });
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));

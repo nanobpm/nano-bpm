@@ -396,6 +396,7 @@ impl Engine {
             Command::CreateGlobalTaskListener {
                 listener,
                 distributed: false,
+                ..
             } => Req::Single(RequiredAuthorization::new(
                 R::GlobalListener,
                 P::CreateTaskListener,
@@ -407,6 +408,7 @@ impl Engine {
             Command::DeleteGlobalTaskListener {
                 id,
                 distributed: false,
+                ..
             } => Req::Single(RequiredAuthorization::new(
                 R::GlobalListener,
                 P::DeleteTaskListener,
@@ -484,7 +486,13 @@ impl Engine {
         caller: Option<&crate::CallerClaims>,
     ) -> Result<crate::ExportingPhase, EngineError> {
         let current = self.exporting_phase();
-        self.preflight_authorization(&Command::SetExportingPhase { phase: current }, caller)?;
+        self.preflight_authorization(
+            &Command::SetExportingPhase {
+                phase: current,
+                revision: 0,
+            },
+            caller,
+        )?;
         Ok(current)
     }
 
@@ -609,7 +617,9 @@ fn identity_requirement(command: &IdentityCommand) -> CommandRequirement {
             };
             identity(resource_type, P::Update, &m.target_id)
         }
-        I::Initialize(_) | I::SetEnforcementPolicy(_) => CommandRequirement::None,
+        I::Initialize(_) | I::SetEnforcementPolicy(_) | I::SetEnforcementPolicyGuarded { .. } => {
+            CommandRequirement::None
+        }
     }
 }
 

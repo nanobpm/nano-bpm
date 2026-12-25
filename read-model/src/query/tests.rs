@@ -112,7 +112,10 @@ const QT: ResourceDecl = ResourceDecl {
     name: "qt",
     table: "qt",
     key_column: "key",
+    identity: &[],
     fields: FIELDS,
+    seeds: &[],
+    guards: &[],
 };
 
 const QT_N: IndexDecl = IndexDecl {
@@ -209,7 +212,6 @@ fn values_for(op: Op, sample: &[Value], all: &[Vec<Value>]) -> Vec<Value> {
 
 fn check(store: &ReadStore, rows: &[Row], spec: &QuerySpec) {
     let by_key: BTreeMap<i64, Row> = rows.iter().map(|r| (r.key, r.clone())).collect();
-    let sort_field = spec.sort.as_ref().map(|s| s.field.clone());
     store
         .with_read_conn(|c| {
             differential_walk(
@@ -218,7 +220,7 @@ fn check(store: &ReadStore, rows: &[Row], spec: &QuerySpec) {
                 spec,
                 rows,
                 |r| r.key,
-                |r| value_of(r, sort_field.as_deref().unwrap_or("n")),
+                value_of,
                 |r| spec_matches(&QT, r, &spec.predicates, value_of),
                 |_: &Connection, k, preds| {
                     Ok(by_key
@@ -266,7 +268,7 @@ fn every_operator_matches_the_reference_across_sorts_and_pages() {
                     for limit in [1, 4, 25] {
                         let spec = QuerySpec {
                             predicates: vec![Predicate::new(field, op, values.clone())],
-                            sort: sort.clone(),
+                            sort: sort.clone().into_iter().collect(),
                             limit,
                             ..QuerySpec::default()
                         };
@@ -291,10 +293,10 @@ fn conjunctions_mixing_pushed_and_residual_predicates_match_the_reference() {
             Predicate::new("n_res", Op::Gte, vec![Value::Int(0)]),
             Predicate::new("tag", Op::IsNotNull, vec![]),
         ],
-        sort: Some(Sort {
+        sort: vec![Sort {
             field: "name".into(),
             descending: true,
-        }),
+        }],
         limit: 2,
         ..QuerySpec::default()
     };
@@ -359,10 +361,10 @@ fn stats_count_scanned_and_returned_rows_and_carry_the_plan() {
     setup(&store, &rows());
     let spec = QuerySpec {
         predicates: vec![Predicate::new("n", Op::Eq, vec![Value::Int(0)])],
-        sort: Some(Sort {
+        sort: vec![Sort {
             field: "n".into(),
             descending: false,
-        }),
+        }],
         limit: 2,
         ..QuerySpec::default()
     };
@@ -396,10 +398,10 @@ fn explain_harness_tells_index_use_from_table_scans() {
                     Op::Eq,
                     vec![Value::Text("t1".into())],
                 )],
-                sort: Some(Sort {
+                sort: vec![Sort {
                     field: "name".into(),
                     descending: false,
-                }),
+                }],
                 limit: 10,
                 ..QuerySpec::default()
             };
@@ -415,10 +417,13 @@ fn explain_harness_tells_index_use_from_table_scans() {
 fn compiler_rejects_undeclared_unsortable_and_ill_typed_input() {
     let spec = |p: Predicate, sort: Option<&str>| QuerySpec {
         predicates: vec![p],
-        sort: sort.map(|f| Sort {
-            field: f.into(),
-            descending: false,
-        }),
+        sort: sort
+            .map(|f| Sort {
+                field: f.into(),
+                descending: false,
+            })
+            .into_iter()
+            .collect(),
         limit: 1,
         ..QuerySpec::default()
     };
@@ -467,15 +472,15 @@ fn compiler_rejects_null_or_ill_typed_cursor_sort_values() {
         ("name", Value::Int(1)),
     ] {
         let spec = QuerySpec {
-            sort: Some(Sort {
+            sort: vec![Sort {
                 field: field.into(),
                 descending: false,
-            }),
+            }],
             limit: 1,
             ..QuerySpec::default()
         };
         let cur = Cursor {
-            sort_value: bad.clone(),
+            sort_values: vec![bad.clone()],
             key: 1,
         };
         for (c, s) in [
@@ -498,14 +503,14 @@ fn compiler_rejects_null_or_ill_typed_cursor_sort_values() {
         }
     }
     let good = Cursor {
-        sort_value: Value::Int(1),
+        sort_values: vec![Value::Int(1)],
         key: 1,
     };
     let spec = QuerySpec {
-        sort: Some(Sort {
+        sort: vec![Sort {
             field: "n".into(),
             descending: false,
-        }),
+        }],
         limit: 1,
         ..QuerySpec::default()
     };
@@ -516,32 +521,45 @@ fn compiler_rejects_null_or_ill_typed_cursor_sort_values() {
 fn compiled_keyset_sql_has_the_documented_shape() {
     let spec = QuerySpec {
         predicates: vec![Predicate::new("n", Op::Gt, vec![Value::Int(1)])],
-        sort: Some(Sort {
+        sort: vec![Sort {
             field: "name".into(),
             descending: true,
-        }),
+        }],
         cursor: Some(Cursor {
-            sort_value: Value::Text("m".into()),
+            sort_values: vec![Value::Text("m".into())],
             key: 7,
         }),
         limit: 10,
         ..QuerySpec::default()
     };
     let q = compile(&QT, &spec, None, 11).unwrap();
+    // One seekable arm per disjoint range, in scan order (#3881): ties with
+    // the key in the non-negative half past the cursor, ties in the negative
+    // half, then sort values beyond the cursor.
+    let order = "ORDER BY nano_sort_v DESC, (nano_key_v < 0) ASC, nano_key_v ASC";
+    // Predicate values bind once (`?1`), the limit once (`?2`), each arm's
+    // own values after them: the binding count does not scale with arms.
+    // Tie arms fix the sort value and the key half, so they order by the
+    // bare key (no full-range sort before `LIMIT`, #3987 review).
+    let tie_order = "ORDER BY nano_key_v ASC";
+    let arm_with = |cond: &str, order: &str| {
+        format!(
+            "SELECT * FROM (SELECT key AS nano_key_v, name AS nano_sort_v FROM qt \
+             WHERE likelihood(n > ?1, 0.001) AND {cond} {order} LIMIT ?2)"
+        )
+    };
+    let arm = |cond: &str| arm_with(cond, order);
     assert_eq!(
         q.sql,
-        "SELECT key, name AS nano_sort_v FROM qt WHERE n > ? AND (name < ? OR (name = ? AND (key < 0 OR key > 7))) \
-         ORDER BY nano_sort_v DESC, (key < 0) ASC, key ASC LIMIT ?"
+        format!(
+            "SELECT * FROM ({} UNION ALL {} UNION ALL {}) {order} LIMIT ?2",
+            arm_with("name = ?3 AND (key < 0) = 0 AND key > 7", tie_order),
+            arm_with("name = ?4 AND (key < 0) = 1", tie_order),
+            arm("name < ?5"),
+        )
     );
-    assert_eq!(
-        q.params,
-        vec![
-            Value::Int(1),
-            Value::Text("m".into()),
-            Value::Text("m".into()),
-            Value::Int(11)
-        ]
-    );
+    let (n, m, lim) = (Value::Int(1), Value::Text("m".into()), Value::Int(11));
+    assert_eq!(q.params, vec![n, lim, m.clone(), m.clone(), m]);
     assert!(q.residual.is_empty());
 }
 
@@ -584,18 +602,18 @@ fn merged_shard_pages_equal_the_single_store_page() {
         for direction in [PageDirection::After, PageDirection::Before] {
             let mut spec = QuerySpec {
                 predicates: vec![Predicate::new("n", Op::Gte, vec![Value::Int(-1)])],
-                sort: sort.clone(),
+                sort: sort.clone().into_iter().collect(),
                 direction,
                 limit: 4,
                 ..QuerySpec::default()
             };
             if direction == PageDirection::Before {
                 spec.cursor = Some(Cursor {
-                    sort_value: if sort.is_some() {
+                    sort_values: vec![if sort.is_some() {
                         Value::Text(String::new())
                     } else {
                         Value::Int(i64::MAX)
-                    },
+                    }],
                     key: if sort.is_some() { i64::MIN } else { i64::MAX },
                 });
             }
@@ -699,10 +717,10 @@ fn descending_sorts_break_ties_by_ascending_key_across_pages() {
         ],
     );
     let spec = QuerySpec {
-        sort: Some(Sort {
+        sort: vec![Sort {
             field: "name".into(),
             descending: true,
-        }),
+        }],
         limit: 1,
         ..QuerySpec::default()
     };
@@ -730,7 +748,7 @@ fn keys_follow_unsigned_order_for_high_partition_keys() {
         }),
     ] {
         let spec = QuerySpec {
-            sort,
+            sort: sort.into_iter().collect(),
             limit: 1,
             ..QuerySpec::default()
         };
@@ -819,10 +837,10 @@ fn key_fields_sort_and_compare_unsigned() {
     setup(&store, &rows);
     for descending in [false, true] {
         let spec = QuerySpec {
-            sort: Some(Sort {
+            sort: vec![Sort {
                 field: "keyf".into(),
                 descending,
-            }),
+            }],
             limit: 1,
             ..QuerySpec::default()
         };
@@ -940,10 +958,10 @@ fn expression_fields_keep_their_meaning_under_filters_cursors_and_sorts() {
                 &store,
                 &rows,
                 &QuerySpec {
-                    sort: Some(Sort {
+                    sort: vec![Sort {
                         field: "nexpr".into(),
                         descending,
-                    }),
+                    }],
                     limit,
                     ..QuerySpec::default()
                 },
@@ -964,10 +982,10 @@ fn constant_expression_sorts_page_both_ways() {
                     &store,
                     &rows,
                     &QuerySpec {
-                        sort: Some(Sort {
+                        sort: vec![Sort {
                             field: field.into(),
                             descending,
-                        }),
+                        }],
                         limit,
                         ..QuerySpec::default()
                     },
@@ -995,11 +1013,794 @@ fn differential_walk_handles_a_single_row_both_ways() {
                 &spec,
                 &rows,
                 |r| r.key,
-                |r| value_of(r, "n"),
+                value_of,
                 |_| true,
                 |_: &Connection, _, _| Ok(true),
             ))
         })
         .unwrap();
     assert!(err.is_ok(), "{err:?}");
+}
+
+/// A deep keyset page seeks the ordering index instead of scanning it from
+/// the start (#3881): the SQLite work for a page near the end of a large
+/// table is independent of how many rows precede the cursor, for every
+/// cursor half and direction.
+#[test]
+fn deep_cursor_pages_seek_the_ordering_index() {
+    const N: i64 = 20_000;
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE qt (key INTEGER NOT NULL, name TEXT NOT NULL, n INTEGER NOT NULL, tag TEXT); \
+         CREATE INDEX qx_key ON qt ((key < 0), key); \
+         CREATE INDEX qx_name ON qt (name, (key < 0), key);",
+    )
+    .unwrap();
+    {
+        let mut ins = conn
+            .prepare("INSERT INTO qt VALUES (?, 'x', 0, NULL)")
+            .unwrap();
+        for i in 0..N {
+            ins.execute([i]).unwrap();
+            ins.execute([i64::MIN + i]).unwrap();
+        }
+    }
+    let steps = |spec: &QuerySpec| {
+        let q = compile(&QT, spec, None, 11).unwrap();
+        let mut stmt = conn.prepare(&q.sql).unwrap();
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(q.params.iter()), |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap()
+            .count();
+        assert_eq!(rows, 11, "{}", q.sql);
+        stmt.get_status(rusqlite::StatementStatus::VmStep)
+    };
+    let shallow_deep = |sort: Option<&str>, direction, shallow: i64, deep: i64| {
+        let spec = |key| QuerySpec {
+            sort: sort
+                .map(|f| Sort {
+                    field: f.into(),
+                    descending: false,
+                })
+                .into_iter()
+                .collect(),
+            cursor: Some(Cursor {
+                sort_values: vec![Value::Text("x".into())],
+                key,
+            }),
+            direction,
+            limit: 10,
+            ..QuerySpec::default()
+        };
+        (steps(&spec(shallow)), steps(&spec(deep)))
+    };
+    let after = PageDirection::After;
+    let before = PageDirection::Before;
+    for (sort, direction, shallow, deep) in [
+        (None, after, 10, N - 100),
+        (None, after, i64::MIN + 10, i64::MIN + N - 100),
+        (None, before, N - 10, 100),
+        (None, before, i64::MIN + N - 10, i64::MIN + 100),
+        (Some("name"), after, 10, N - 100),
+        (Some("name"), after, i64::MIN + 10, i64::MIN + N - 100),
+        (Some("name"), before, N - 10, 100),
+        (Some("name"), before, i64::MIN + N - 10, i64::MIN + 100),
+    ] {
+        let (s, d) = shallow_deep(sort, direction, shallow, deep);
+        assert!(
+            d <= s.saturating_mul(2).max(1_000),
+            "{sort:?} {direction:?}: deep page took {d} VM steps vs {s} shallow"
+        );
+    }
+}
+
+/// A filter near the supported value cap that runs on the first page must
+/// also run on every later page: the cursor's arms share the predicate
+/// bindings instead of repeating them per arm, so pagination never exceeds
+/// SQLite's variable limit (#3987 review).
+#[test]
+fn large_filters_paginate_within_the_variable_limit() {
+    let store = ReadStore::open(None).unwrap();
+    let rs = rows();
+    setup(&store, &rs);
+    let values: Vec<Value> = (0..16_000)
+        .map(|i| Value::Text(format!("v{i}")))
+        .chain(["a", "ab", "B"].map(|s| Value::Text(s.into())))
+        .collect();
+    for descending in [false, true] {
+        for key in [5, -5] {
+            let spec = QuerySpec {
+                predicates: vec![Predicate::new("name", Op::In, values.clone())],
+                sort: vec![Sort {
+                    field: "name".into(),
+                    descending,
+                }],
+                cursor: Some(Cursor {
+                    sort_values: vec![Value::Text("ab".into())],
+                    key,
+                }),
+                limit: 10,
+                ..QuerySpec::default()
+            };
+            let q = compile(&QT, &spec, None, 11).unwrap();
+            assert!(q.params.len() < values.len() + 8, "{}", q.params.len());
+            store
+                .with_read_conn(|c| {
+                    let mut stmt = c.prepare(&q.sql)?;
+                    let n = stmt
+                        .query_map(rusqlite::params_from_iter(q.params.iter()), |_| Ok(()))?
+                        .count();
+                    assert!(n <= 11);
+                    Ok(())
+                })
+                .unwrap();
+        }
+    }
+}
+
+/// A tie arm (sort value equal to the cursor's) fixes the sort value, so it
+/// must order by the key alone: ordering it by the full `(sort, key)` tuple
+/// makes SQLite sort the whole tie range (`TEMP B-TREE FOR ORDER BY`) before
+/// applying `LIMIT`, on a plain `(sort)` index such as `jobs(instance_key)`
+/// (#3987 review). Page work must not grow with the size of the tie group.
+#[test]
+fn tie_arms_do_not_sort_the_whole_tie_range() {
+    let steps_for = |n: i64, sort: &str| {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE qt (key INTEGER PRIMARY KEY, name TEXT NOT NULL, n INTEGER NOT NULL, tag TEXT); \
+             CREATE INDEX qx_n ON qt (n);",
+        )
+        .unwrap();
+        {
+            let mut ins = conn
+                .prepare("INSERT INTO qt VALUES (?, 'x', 7, NULL)")
+                .unwrap();
+            for i in 0..n {
+                ins.execute([i]).unwrap();
+                ins.execute([i64::MIN + i]).unwrap();
+            }
+        }
+        let mut total = 0;
+        for (key, direction) in [
+            (10, PageDirection::After),
+            (i64::MIN + 10, PageDirection::After),
+            (n - 10, PageDirection::Before),
+            (i64::MIN + n - 10, PageDirection::Before),
+        ] {
+            let spec = QuerySpec {
+                sort: vec![Sort {
+                    field: sort.into(),
+                    descending: false,
+                }],
+                cursor: Some(Cursor {
+                    sort_values: vec![Value::Int(7)],
+                    key,
+                }),
+                direction,
+                limit: 10,
+                ..QuerySpec::default()
+            };
+            let q = compile(&QT, &spec, None, 11).unwrap();
+            let mut stmt = conn.prepare(&q.sql).unwrap();
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(q.params.iter()), |r| {
+                    r.get::<_, i64>(0)
+                })
+                .unwrap()
+                .count();
+            assert_eq!(rows, 11, "{}", q.sql);
+            total += stmt.get_status(rusqlite::StatementStatus::VmStep);
+        }
+        total
+    };
+    let (small, large) = (steps_for(2_000, "n"), steps_for(20_000, "n"));
+    assert!(
+        large <= small.saturating_mul(2).max(2_000),
+        "tie page took {large} VM steps at 20k ties vs {small} at 2k"
+    );
+}
+
+/// `rows()` with every fourth key negated, so the unsigned key order (and a
+/// `Key`-typed sort criterion) crosses the sign boundary.
+fn rows_with_negative_keys() -> Vec<Row> {
+    rows()
+        .into_iter()
+        .enumerate()
+        .map(|(i, mut r)| {
+            if i % 4 == 0 {
+                r.key = -r.key;
+            }
+            r
+        })
+        .collect()
+}
+
+fn sorts(criteria: &[(&str, bool)]) -> Vec<Sort> {
+    criteria
+        .iter()
+        .map(|(f, d)| Sort {
+            field: (*f).into(),
+            descending: *d,
+        })
+        .collect()
+}
+
+/// A multi-field sort (#3759) orders lexicographically by its criteria, each
+/// in its own direction, then by the ascending unsigned key, and pages
+/// through that order forwards and backwards exactly like the reference,
+/// for every pairing of text, integer, key, expression and constant fields,
+/// pushed and residual filters and every direction mix.
+#[test]
+fn multi_field_sorts_match_the_reference_across_directions_and_pages() {
+    let store = ReadStore::open(None).unwrap();
+    let rows = rows_with_negative_keys();
+    setup(&store, &rows);
+    let fields = ["name", "n", "keyf", "nexpr", "one", "kone"];
+    let filters: Vec<Vec<Predicate>> = vec![
+        vec![],
+        vec![Predicate::new("n", Op::Gte, vec![Value::Int(-1)])],
+        vec![Predicate::new("n_res", Op::Neq, vec![Value::Int(0)])],
+    ];
+    let mut cases = 0;
+    for a in fields {
+        for b in fields {
+            if a == b {
+                continue;
+            }
+            for (da, db) in [(false, false), (false, true), (true, false), (true, true)] {
+                for preds in &filters {
+                    for limit in [1, 3, 7] {
+                        let spec = QuerySpec {
+                            predicates: preds.clone(),
+                            sort: sorts(&[(a, da), (b, db)]),
+                            limit,
+                            ..QuerySpec::default()
+                        };
+                        check(&store, &rows, &spec);
+                        cases += 1;
+                    }
+                }
+            }
+        }
+    }
+    // Three criteria, mixed directions.
+    for (c, limit) in [
+        ([("nexpr", true), ("name", false), ("n", true)], 2),
+        ([("one", false), ("n", false), ("keyf", true)], 5),
+        ([("name", true), ("kone", true), ("n_res", false)], 4),
+    ] {
+        check(
+            &store,
+            &rows,
+            &QuerySpec {
+                sort: sorts(&c),
+                limit,
+                ..QuerySpec::default()
+            },
+        );
+        cases += 1;
+    }
+    assert!(cases > 1000, "only {cases} cases");
+}
+
+/// A multi-field sort merges across shards exactly as one store pages it.
+#[test]
+fn merged_shard_pages_equal_the_single_store_page_under_a_multi_field_sort() {
+    let rows = rows_with_negative_keys();
+    let whole = ReadStore::open(None).unwrap();
+    setup(&whole, &rows);
+    let (even, odd): (Vec<Row>, Vec<Row>) = rows.iter().cloned().partition(|r| r.key % 2 == 0);
+    let shards = [
+        ReadStore::open(None).unwrap(),
+        ReadStore::open(None).unwrap(),
+    ];
+    setup(&shards[0], &even);
+    setup(&shards[1], &odd);
+    let opts = ReadOptions {
+        budget: RowBudget(10_000),
+        explain: false,
+    };
+    let none = |_: &Connection, _: i64, _: &[Predicate]| Ok(true);
+    let mut spec = QuerySpec {
+        sort: sorts(&[("n", true), ("name", false)]),
+        limit: 4,
+        ..QuerySpec::default()
+    };
+    let mut pages_seen = 0;
+    loop {
+        let (want, _) = whole.select_keys(&QT, &spec, opts, &mut { none }).unwrap();
+        let pages = shards
+            .iter()
+            .map(|s| s.select_keys(&QT, &spec, opts, &mut { none }).unwrap())
+            .collect();
+        let (got, _) = merge_key_pages(&QT, &spec, pages);
+        assert_eq!(got, want, "{spec:?}");
+        pages_seen += 1;
+        if !want.has_more {
+            break;
+        }
+        spec.cursor = want.last;
+    }
+    assert!(pages_seen > 3);
+}
+
+/// A field named twice in the sort, or a cursor whose sort values do not
+/// line up with the sort criteria, is rejected rather than mis-paged.
+#[test]
+fn compiler_rejects_repeated_sort_fields_and_misaligned_cursors() {
+    let twice = QuerySpec {
+        sort: sorts(&[("n", false), ("n", true)]),
+        limit: 1,
+        ..QuerySpec::default()
+    };
+    assert!(matches!(
+        validate(&QT, &twice),
+        Err(ReadModelError::InvalidValue { .. })
+    ));
+    let spec = QuerySpec {
+        sort: sorts(&[("n", false), ("name", true)]),
+        limit: 1,
+        ..QuerySpec::default()
+    };
+    for values in [
+        vec![Value::Int(1)],
+        vec![Value::Int(1), Value::Text("a".into()), Value::Int(2)],
+        vec![Value::Int(1), Value::Int(2)],
+        vec![Value::Int(1), Value::Null],
+    ] {
+        let s = QuerySpec {
+            cursor: Some(Cursor {
+                sort_values: values.clone(),
+                key: 1,
+            }),
+            ..spec.clone()
+        };
+        assert!(
+            matches!(validate(&QT, &s), Err(ReadModelError::InvalidValue { .. })),
+            "{values:?}"
+        );
+    }
+    let ok = QuerySpec {
+        cursor: Some(Cursor {
+            sort_values: vec![Value::Int(1), Value::Text("a".into())],
+            key: 1,
+        }),
+        ..spec
+    };
+    validate(&QT, &ok).unwrap();
+}
+
+/// A deep page of a multi-field sort seeks through its cursor arms: its VM
+/// work does not grow with the history before the cursor (#3881's bound,
+/// kept for every criterion's arm).
+#[test]
+fn multi_field_sort_cursor_arms_are_seekable_ranges() {
+    let store = ReadStore::open(None).unwrap();
+    setup(&store, &rows());
+    store
+        .with_read_conn(|c| {
+            c.execute_batch(
+                &IndexDecl {
+                    name: "qx_qt_n_name",
+                    table: "qt",
+                    columns: &["n", "name", "key"],
+                    where_clause: None,
+                }
+                .ddl()
+                .replace("main.", "temp."),
+            )?;
+            let spec = QuerySpec {
+                sort: sorts(&[("n", false), ("name", false)]),
+                cursor: Some(Cursor {
+                    sort_values: vec![Value::Int(0), Value::Text("a".into())],
+                    key: 7,
+                }),
+                limit: 5,
+                ..QuerySpec::default()
+            };
+            let plan = explain_spec(c, &QT, &spec)?;
+            assert!(!plan_scans(&plan, "qt"), "{plan:?}");
+            assert!(plan_uses_index(&plan, "qx_qt_n_name"), "{plan:?}");
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// A row of the identity fixture: unique by the composite `(a, b)` and by
+/// the text `t`, keyed by its `rowid`.
+#[derive(Clone, Debug)]
+struct IdRow {
+    rowid: i64,
+    a: i64,
+    b: String,
+    t: String,
+    n: i64,
+}
+
+const ID_FIELDS: &[FieldDecl] = &[
+    FieldDecl {
+        name: "a",
+        column: "a",
+        ty: ColumnType::Key,
+        ops: &[Op::Eq, Op::Gt, Op::Lt],
+        sortable: false,
+    },
+    FieldDecl {
+        name: "b",
+        column: "b",
+        ty: ColumnType::Text,
+        ops: &[Op::Eq, Op::Like],
+        sortable: true,
+    },
+    FieldDecl {
+        name: "t",
+        column: "t",
+        ty: ColumnType::Text,
+        ops: &[Op::Eq],
+        sortable: false,
+    },
+    FieldDecl {
+        name: "n",
+        column: "n",
+        ty: ColumnType::Integer,
+        ops: &[Op::Eq, Op::Gte],
+        sortable: true,
+    },
+];
+
+/// Composite identity `(a, b)` (#3759).
+const QI_COMPOSITE: ResourceDecl = ResourceDecl {
+    name: "qi",
+    table: "qi",
+    key_column: compiler::ROWID,
+    identity: &["a", "b"],
+    fields: ID_FIELDS,
+    seeds: &[],
+    guards: &[],
+};
+
+/// Text identity `t` (#3759).
+const QI_TEXT: ResourceDecl = ResourceDecl {
+    identity: &["t"],
+    ..QI_COMPOSITE
+};
+
+fn id_rows() -> Vec<IdRow> {
+    let bs = ["x", "y", "", "Z", "x y"];
+    (0..48)
+        .map(|i: i64| {
+            let a = if i % 5 == 0 { -(i / 3) - 1 } else { i / 3 };
+            let b = bs[(i as usize * 7) % bs.len()].to_owned();
+            IdRow {
+                rowid: 1 + (i * 37) % 97,
+                t: format!("{a}/{b}"),
+                a,
+                b,
+                n: (i * 11) % 4,
+            }
+        })
+        .collect()
+}
+
+fn id_value_of(r: &IdRow, field: &str) -> Value {
+    match field {
+        "a" => Value::Int(r.a),
+        "b" => Value::Text(r.b.clone()),
+        "t" => Value::Text(r.t.clone()),
+        "n" => Value::Int(r.n),
+        other => panic!("unknown field {other}"),
+    }
+}
+
+fn id_setup(store: &ReadStore, rows: &[IdRow]) {
+    store
+        .with_read_conn(|c| {
+            c.execute_batch(
+                "CREATE TEMP TABLE qi (a INTEGER NOT NULL, b TEXT NOT NULL, \
+                 t TEXT NOT NULL UNIQUE, n INTEGER NOT NULL, PRIMARY KEY (a, b))",
+            )?;
+            for r in rows {
+                c.execute(
+                    "INSERT INTO qi (rowid, a, b, t, n) VALUES (?, ?, ?, ?, ?)",
+                    rusqlite::params![r.rowid, r.a, r.b, r.t, r.n],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// Text and composite identities (#3759) break sort ties in place of the
+/// key: every sort, filter (pushed and residual) and page size walks
+/// forwards and backwards exactly like the reference ordered by
+/// `(sort, identity)`.
+#[test]
+fn text_and_composite_identities_page_like_the_reference() {
+    let rows = id_rows();
+    // The fixture really has unique identities and colliding keys orders.
+    let ids: std::collections::BTreeSet<_> = rows.iter().map(|r| (r.a, r.b.clone())).collect();
+    assert_eq!(ids.len(), rows.len());
+    let store = ReadStore::open(None).unwrap();
+    id_setup(&store, &rows);
+    let by_rowid: BTreeMap<i64, IdRow> = rows.iter().map(|r| (r.rowid, r.clone())).collect();
+    let mut cases = 0;
+    for res in [&QI_COMPOSITE, &QI_TEXT] {
+        for sort in [
+            vec![],
+            sorts(&[("n", false)]),
+            sorts(&[("n", true)]),
+            sorts(&[("b", true)]),
+            sorts(&[("n", true), ("b", false)]),
+        ] {
+            for preds in [
+                vec![],
+                vec![Predicate::new("n", Op::Gte, vec![Value::Int(1)])],
+                vec![Predicate::new(
+                    "b",
+                    Op::Like,
+                    vec![Value::Text("x*".into())],
+                )],
+            ] {
+                for limit in [1, 4, 9] {
+                    let spec = QuerySpec {
+                        predicates: preds.clone(),
+                        sort: sort.clone(),
+                        limit,
+                        ..QuerySpec::default()
+                    };
+                    store
+                        .with_read_conn(|c| {
+                            differential_walk(
+                                c,
+                                res,
+                                &spec,
+                                &rows,
+                                |r| r.rowid,
+                                id_value_of,
+                                |r| spec_matches(res, r, &spec.predicates, id_value_of),
+                                |_: &Connection, k, p| {
+                                    Ok(by_rowid
+                                        .get(&k)
+                                        .is_some_and(|r| spec_matches(res, r, p, id_value_of)))
+                                },
+                            )
+                            .unwrap_or_else(|e| panic!("{} {spec:?}: {e}", res.name));
+                            Ok(())
+                        })
+                        .unwrap();
+                    cases += 1;
+                }
+            }
+        }
+    }
+    assert!(cases >= 90, "only {cases} cases");
+}
+
+/// The cursor of an identity resource is its identity's values: a page
+/// resumes right after its last row even when that row was rewritten under a
+/// new key (a new `rowid`), with no row repeated or skipped.
+#[test]
+fn identity_cursor_survives_its_row_changing_key() {
+    let rows = id_rows();
+    let store = ReadStore::open(None).unwrap();
+    id_setup(&store, &rows);
+    let spec = QuerySpec {
+        sort: sorts(&[("n", false)]),
+        limit: 5,
+        ..QuerySpec::default()
+    };
+    let opts = ReadOptions {
+        budget: RowBudget(10_000),
+        explain: false,
+    };
+    let all = |_: &Connection, _: i64, _: &[Predicate]| Ok(true);
+    let identity_of = |c: &Cursor| c.sort_values[1..].to_vec();
+    let (first, _) = store
+        .select_keys(&QI_COMPOSITE, &spec, opts, &mut { all })
+        .unwrap();
+    let last = first.last.clone().unwrap();
+    assert_eq!(last.sort_values.len(), 3, "n, a, b");
+    // Rewrite the cursor row under a fresh rowid.
+    store
+        .with_read_conn(|c| {
+            c.execute("UPDATE qi SET rowid = 1000 WHERE rowid = ?", [last.key])?;
+            Ok(())
+        })
+        .unwrap();
+    let mut seen: Vec<Vec<Value>> = first.rows.iter().map(identity_of).collect();
+    let mut spec = QuerySpec {
+        cursor: Some(last),
+        ..spec
+    };
+    loop {
+        let (page, _) = store
+            .select_keys(&QI_COMPOSITE, &spec, opts, &mut { all })
+            .unwrap();
+        seen.extend(page.rows.iter().map(identity_of));
+        if !page.has_more {
+            break;
+        }
+        spec.cursor = page.last;
+    }
+    let mut want: Vec<(i64, i64, String)> = rows.iter().map(|r| (r.n, r.a, r.b.clone())).collect();
+    want.sort_by(|x, y| {
+        x.0.cmp(&y.0)
+            .then(compiler::key_cmp(x.1, y.1))
+            .then(x.2.as_bytes().cmp(y.2.as_bytes()))
+    });
+    let want: Vec<Vec<Value>> = want
+        .into_iter()
+        .map(|(_, a, b)| vec![Value::Int(a), Value::Text(b)])
+        .collect();
+    assert_eq!(seen, want);
+}
+
+/// An identity field must be declared; an identity field need not be
+/// API-sortable, but a requested sort on it still must be.
+#[test]
+fn identity_fields_are_declared_tie_breakers_not_api_sorts() {
+    const BAD: ResourceDecl = ResourceDecl {
+        identity: &["nope"],
+        ..QI_COMPOSITE
+    };
+    assert!(matches!(
+        validate(&BAD, &QuerySpec::default()),
+        Err(ReadModelError::UnknownField { .. })
+    ));
+    validate(&QI_COMPOSITE, &QuerySpec::default()).unwrap();
+    assert!(matches!(
+        validate(
+            &QI_COMPOSITE,
+            &QuerySpec {
+                sort: sorts(&[("a", false)]),
+                ..QuerySpec::default()
+            }
+        ),
+        Err(ReadModelError::UnsortableField { .. })
+    ));
+    // Sorting on an identity field does not repeat it as a tie-breaker.
+    assert_eq!(
+        order_criteria(&QI_COMPOSITE, &sorts(&[("b", true)])),
+        sorts(&[("b", true), ("a", false)])
+    );
+}
+
+/// A pushed-down filter no index can seek returns nothing yet walks the
+/// whole table: the stats report that work (#3759) instead of
+/// `rows_scanned = 0`, and a seek reports no full-scan rows.
+#[test]
+fn stats_report_rows_visited_by_a_non_seekable_filter() {
+    let store = ReadStore::open(None).unwrap();
+    let rows = rows();
+    setup(&store, &rows);
+    let opts = ReadOptions {
+        budget: RowBudget(10_000),
+        explain: false,
+    };
+    let run = |p: Predicate| {
+        let spec = QuerySpec {
+            predicates: vec![p],
+            limit: 5,
+            ..QuerySpec::default()
+        };
+        store
+            .select_keys(
+                &QT,
+                &spec,
+                opts,
+                &mut |_: &Connection, _: i64, _: &[Predicate]| Ok(true),
+            )
+            .unwrap()
+            .1
+    };
+    // `name` has no index: the miss scans every row and returns none.
+    let scan = run(Predicate::new(
+        "name",
+        Op::Eq,
+        vec![Value::Text("no such name".into())],
+    ));
+    assert_eq!(scan.rows_scanned, 0);
+    // SQLite counts the scan's `Next` steps: one per row after the first.
+    assert!(scan.fullscan_steps + 1 >= rows.len() as u64, "{scan:?}");
+    assert!(scan.vm_steps > scan.fullscan_steps, "{scan:?}");
+    // A key seek visits no full-scan rows and does far less work.
+    let seek = run(Predicate::new("keyf", Op::Eq, vec![Value::Int(4)]));
+    assert_eq!(seek.rows_scanned, 1);
+    assert_eq!(seek.fullscan_steps, 0, "{seek:?}");
+    assert!(seek.vm_steps < scan.vm_steps, "{seek:?} vs {scan:?}");
+    // The counters are per search, not cumulative over the cached statement.
+    let again = run(Predicate::new(
+        "name",
+        Op::Eq,
+        vec![Value::Text("no such name".into())],
+    ));
+    assert_eq!(again.fullscan_steps, scan.fullscan_steps);
+    assert_eq!(again.vm_steps, scan.vm_steps);
+}
+
+/// Shards of an identity resource key rows by shard-local rowids: the merge
+/// must drop replicas of one identity (different rowids) and keep distinct
+/// identities that share a rowid, naming each row's source shard (#3759).
+#[test]
+fn merged_identity_pages_deduplicate_by_identity_not_rowid() {
+    let mk = |rowid: i64, a: i64, b: &str| IdRow {
+        rowid,
+        a,
+        b: b.to_owned(),
+        t: format!("{a}/{b}"),
+        n: 0,
+    };
+    let shard0 = vec![mk(1, 1, "x"), mk(2, 2, "x")];
+    // (1, "x") replicated under rowid 7; (3, "x") shares rowid 1 with shard 0.
+    let shard1 = vec![mk(7, 1, "x"), mk(1, 3, "x")];
+    for res in [&QI_COMPOSITE, &QI_TEXT] {
+        let spec = QuerySpec {
+            limit: 10,
+            ..QuerySpec::default()
+        };
+        let opts = ReadOptions {
+            budget: RowBudget(10_000),
+            explain: false,
+        };
+        let pages = [&shard0, &shard1]
+            .iter()
+            .map(|rows| {
+                let s = ReadStore::open(None).unwrap();
+                id_setup(&s, rows);
+                s.select_keys(
+                    res,
+                    &spec,
+                    opts,
+                    &mut |_: &Connection, _: i64, _: &[Predicate]| Ok(true),
+                )
+                .unwrap()
+            })
+            .collect();
+        let (got, _, sources) = merge_key_pages_sourced(res, &spec, pages);
+        let mut got: Vec<(usize, i64)> = sources.into_iter().zip(got.items).collect();
+        got.sort();
+        assert_eq!(got, vec![(0, 1), (0, 2), (1, 1)], "{}", res.name);
+    }
+}
+
+/// A non-key beyond arm (`a = ? AND b > ?`) orders from its own criterion
+/// on: the equality-fixed `a` prefix stays out of its `ORDER BY`, so an
+/// index on the sort columns serves it without a temporary sort (#3759
+/// review).
+#[test]
+fn non_key_beyond_arm_omits_fixed_prefix_from_order() {
+    let spec = QuerySpec {
+        predicates: Vec::new(),
+        sort: Vec::new(),
+        cursor: Some(Cursor {
+            sort_values: vec![Value::Int(3), Value::Text("x".into())],
+            key: 1,
+        }),
+        direction: PageDirection::After,
+        limit: 10,
+    };
+    let q = compiler::compile(&QI_COMPOSITE, &spec, None, 11).unwrap();
+    let arm = q
+        .sql
+        .split("UNION ALL")
+        .find(|a| a.contains("\"b\" > ?") || a.contains("b > ?"))
+        .unwrap_or_else(|| panic!("no b-beyond arm: {}", q.sql));
+    let order = arm
+        .split("ORDER BY")
+        .nth(1)
+        .unwrap()
+        .split("LIMIT")
+        .next()
+        .unwrap();
+    assert!(
+        order.trim_start().starts_with("nano_sort_v1 "),
+        "fixed prefix in arm order: {arm}"
+    );
+    assert!(
+        !order.contains("nano_sort_v "),
+        "fixed prefix in arm order: {arm}"
+    );
 }

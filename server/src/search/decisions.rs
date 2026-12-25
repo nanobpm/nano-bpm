@@ -4,7 +4,9 @@
 //! impl in `stub_impls.rs`) only dispatch here. A family migration onto the
 //! read-model query layer edits this file, never `main.rs`.
 
-use readstore::query::resources::decisions::{DECISION_DEFINITIONS, DECISION_REQUIREMENTS};
+use readstore::query::resources::decisions::{
+    DECISION_DEFINITIONS, DECISION_INSTANCES, DECISION_REQUIREMENTS,
+};
 use readstore::query::{self as layer, Op, Predicate, QuerySpec, ReadOptions, RowBudget, Value};
 
 #[allow(
@@ -17,6 +19,61 @@ use crate::*;
 /// pushed down to SQL (no residual), so phase 1 reads `limit + 1` rows; the
 /// budget only guards against a defect, never a legitimate page.
 const DECISION_ROW_BUDGET: usize = 100_000;
+
+/// The most rows the in-memory fallback of a decisions search sorts and
+/// pages (#4310): it reads only the rows its filter selects, through the
+/// query layer, and answers 400 when more match — the job search's bound
+/// ([`crate::search::jobs::FALLBACK_MAX_ROWS`]), one policy for both.
+pub(crate) const DECISION_FALLBACK_MAX_ROWS: usize = crate::search::jobs::FALLBACK_MAX_ROWS;
+
+/// The fallback's matched rows, or the reason it answers without a page.
+enum FallbackRows<T> {
+    Rows(Vec<T>),
+    /// More than [`DECISION_FALLBACK_MAX_ROWS`] rows match (400).
+    TooMany,
+    /// The filter's evaluation exhausted the read's row budget before it
+    /// finished, however few rows match (400: a narrower filter, not a
+    /// storage failure).
+    BudgetExceeded(usize),
+    /// The read failed (500).
+    Failed,
+}
+
+/// The rows a fallback read returned, as [`FallbackRows`].
+fn fallback_rows<T>(
+    read: Result<(Vec<T>, bool), readstore::query::ReadModelError>,
+) -> FallbackRows<T> {
+    match read {
+        Ok((_, true)) => FallbackRows::TooMany,
+        Ok((rows, false)) => FallbackRows::Rows(rows),
+        Err(readstore::query::ReadModelError::RowBudgetExceeded { budget }) => {
+            FallbackRows::BudgetExceeded(budget)
+        }
+        Err(_) => FallbackRows::Failed,
+    }
+}
+
+/// A restricted caller who may read no decision: the fallback answers an
+/// empty page without reading (#4310).
+fn scope_is_empty(scope: &nanobpmn_engine_core::identity::read_scope::ReadScope) -> bool {
+    matches!(scope, nanobpmn_engine_core::identity::read_scope::ReadScope::Only(ids) if ids.is_empty())
+}
+
+/// The 400 detail when a fallback matches more rows than it may sort.
+fn too_many_rows_detail(what: &str) -> String {
+    format!(
+        "more than {DECISION_FALLBACK_MAX_ROWS} {what} match; sorting or offset-paging them \
+         needs a narrower filter (the default order with cursor paging pages any number)"
+    )
+}
+
+/// The 400 detail when a fallback's filter exhausts the read's row budget.
+fn budget_exceeded_detail(what: &str, budget: usize) -> String {
+    format!(
+        "this {what} search reads more than {budget} rows to evaluate its filter; narrow the \
+         filter"
+    )
+}
 
 /// One `Eq` predicate on an integer field.
 fn eq_int(field: &str, v: i64) -> Predicate {
@@ -112,7 +169,7 @@ impl ServerImpl {
         };
         // Engine keys are `u64` stored as `i64`: keep the bit pattern.
         let cursor = after.map(|k| layer::Cursor {
-            sort_value: Value::Int(k as i64),
+            sort_values: vec![Value::Int(k as i64)],
             key: k as i64,
         });
         // One missing-cursor policy on every path (`query::paginate`): a
@@ -123,7 +180,7 @@ impl ServerImpl {
             probe.push(Predicate::new(key_field, Op::Eq, vec![Value::Int(c.key)]));
             let spec = QuerySpec {
                 predicates: probe,
-                sort: None,
+                sort: Vec::new(),
                 cursor: None,
                 direction: layer::PageDirection::After,
                 limit: 1,
@@ -141,7 +198,7 @@ impl ServerImpl {
         }
         let spec = QuerySpec {
             predicates,
-            sort: None,
+            sort: Vec::new(),
             cursor,
             direction: layer::PageDirection::After,
             limit,
@@ -240,9 +297,289 @@ pub(crate) fn decision_requirements_predicates(
     Some(p)
 }
 
+/// The decision-instance filter as query-layer predicates (#3871):
+/// `Ok(None)` when it matches no row, `Err(())` when it uses an advanced
+/// (operator) form the handler leaves to the in-memory path. Every pushed
+/// predicate is the exact equality `decision_instance_matches` applies.
+pub(crate) fn decision_instance_predicates(
+    f: Option<&models::DecisionInstanceFilter>,
+) -> Result<Option<Vec<Predicate>>, ()> {
+    instance_predicates(f, false)
+}
+
+/// The predicates of [`decision_instance_predicates`] for the forms SQL
+/// expresses, the advanced forms dropped (#4310): a superset of the
+/// filter's rows, which the fallback's residual matcher then narrows, so a
+/// filter mixing an exact key with an advanced date still reads one row.
+pub(crate) fn decision_instance_pushdown(
+    f: Option<&models::DecisionInstanceFilter>,
+) -> Option<Vec<Predicate>> {
+    instance_predicates(f, true).unwrap_or(None)
+}
+
+/// [`decision_instance_predicates`]; with `partial`, an advanced form is
+/// skipped (left to the residual matcher) instead of `Err(())`.
+fn instance_predicates(
+    f: Option<&models::DecisionInstanceFilter>,
+    partial: bool,
+) -> Result<Option<Vec<Predicate>>, ()> {
+    let mut p = Vec::new();
+    let Some(f) = f else {
+        return Ok(Some(p));
+    };
+    // `None` from a key filter: no row can match.
+    macro_rules! key {
+        ($field:literal, $v:expr) => {
+            match eq_key($field, $v) {
+                Some(pred) => p.push(pred),
+                None => return Ok(None),
+            }
+        };
+    }
+    use models::DecisionDefinitionKeyFilterProperty as DefKey;
+    use models::DecisionEvaluationInstanceKeyFilterProperty as EvalInstance;
+    use models::DecisionInstanceStateFilterProperty as State;
+    use models::DecisionRequirementsKeyFilterProperty as DrgKey;
+    use models::ElementInstanceKeyFilterProperty as ElementKey;
+    match &f.decision_evaluation_instance_key {
+        None => {}
+        Some(EvalInstance::String(v)) => p.push(eq_text("decisionEvaluationInstanceKey", v)),
+        Some(_) if partial => {}
+        Some(_) => return Err(()),
+    }
+    match &f.state {
+        None => {}
+        Some(State::DecisionInstanceStateEnum(e)) => p.push(eq_text("state", &e.to_string())),
+        Some(_) if partial => {}
+        Some(_) => return Err(()),
+    }
+    if let Some(v) = &f.evaluation_failure {
+        p.push(eq_text("evaluationFailure", v));
+    }
+    match &f.evaluation_date {
+        None => {}
+        Some(models::DateTimeFilterProperty::DateTimeUtc(dt)) => {
+            p.push(eq_int("evaluationDate", dt.timestamp_millis()));
+        }
+        Some(_) if partial => {}
+        Some(_) => return Err(()),
+    }
+    if let Some(v) = &f.decision_definition_id {
+        p.push(eq_text("decisionDefinitionId", v));
+    }
+    if let Some(v) = &f.decision_definition_name {
+        p.push(eq_text("decisionDefinitionName", v));
+    }
+    if let Some(v) = f.decision_definition_version {
+        p.push(eq_int("decisionDefinitionVersion", i64::from(v)));
+    }
+    if let Some(v) = &f.decision_definition_type {
+        p.push(eq_text("decisionDefinitionType", &v.to_string()));
+    }
+    if let Some(v) = &f.tenant_id {
+        p.push(eq_text("tenantId", v));
+    }
+    if let Some(v) = &f.decision_evaluation_key {
+        key!("decisionEvaluationKey", &v.0);
+    }
+    // Stored as the decimal string the in-memory path compares with.
+    if let Some(v) = &f.process_definition_key {
+        p.push(eq_text("processDefinitionKey", &v.0));
+    }
+    if let Some(v) = &f.process_instance_key {
+        key!("processInstanceKey", &v.0);
+    }
+    match &f.business_id {
+        None => {}
+        Some(models::StringFilterProperty::String(v)) => p.push(eq_text("businessId", v)),
+        Some(_) if partial => {}
+        Some(_) => return Err(()),
+    }
+    match &f.decision_definition_key {
+        None => {}
+        Some(DefKey::DecisionDefinitionKey(k)) => key!("decisionDefinitionKey", &k.0),
+        Some(_) if partial => {}
+        Some(_) => return Err(()),
+    }
+    match &f.element_instance_key {
+        None => {}
+        Some(ElementKey::ElementInstanceKey(k)) => key!("elementInstanceKey", &k.0),
+        Some(_) if partial => {}
+        Some(_) => return Err(()),
+    }
+    match &f.root_decision_definition_key {
+        None => {}
+        Some(DefKey::DecisionDefinitionKey(k)) => key!("rootDecisionDefinitionKey", &k.0),
+        Some(_) if partial => {}
+        Some(_) => return Err(()),
+    }
+    match &f.decision_requirements_key {
+        None => {}
+        Some(DrgKey::DecisionRequirementsKey(k)) => key!("decisionRequirementsKey", &k.0),
+        Some(_) if partial => {}
+        Some(_) => return Err(()),
+    }
+    Ok(Some(p))
+}
+
+/// A decision instance's page cursor key: `(decision_evaluation_key, idx)`,
+/// unique on every node however many shards it owns. Both paths encode it,
+/// so a cursor from one resumes on the other.
+fn decision_instance_cursor(row: &readstore::DecisionInstanceRow) -> (u64, u64) {
+    (row.decision_evaluation_key, row.idx as u64)
+}
+
+/// The outcome of [`ServerImpl::decision_instances_layer_page`].
+enum InstanceLayerRead {
+    /// Served by the query layer: the page's rows and its envelope.
+    Page(
+        Vec<readstore::DecisionInstanceRow>,
+        models::SearchQueryPageResponse,
+    ),
+    /// The request needs the in-memory path.
+    Fallback,
+    /// A malformed or vanished cursor (400).
+    BadCursor(query::InvalidCursor),
+    /// The read failed (500).
+    Failed,
+}
+
 impl ServerImpl {
+    /// The query-layer page of a decision-instance search (#3871), on the
+    /// [`decisions_layer_page`](Self::decisions_layer_page) policy: the
+    /// default (key) order on a single-shard node, as a first page or an
+    /// `after` page; anything else (a sort, a backward cursor, an offset, an
+    /// advanced filter form, several shards) falls back to the in-memory
+    /// path. The layer pages by the store-minted `decision_instance_key`;
+    /// the wire cursor stays `(decision_evaluation_key, idx)`.
+    fn decision_instances_layer_page(
+        &self,
+        filter: Option<&models::DecisionInstanceFilter>,
+        sort_requested: bool,
+        page: Option<&models::SearchQueryPageRequest>,
+    ) -> InstanceLayerRead {
+        const ROUTE: &str = "searchDecisionInstances";
+        // `decision_instance_key` is minted per store: unique, and in the
+        // in-memory default order, only within one shard.
+        if sort_requested || self.store.shard_count() != 1 {
+            return InstanceLayerRead::Fallback;
+        }
+        let Ok(predicates) = decision_instance_predicates(filter) else {
+            return InstanceLayerRead::Fallback;
+        };
+        let (after, limit) = match query::keyset_window::<(u64, u64)>(page) {
+            Ok(Some(w)) => w,
+            Ok(None) => return InstanceLayerRead::Fallback,
+            Err(e) => return InstanceLayerRead::BadCursor(e),
+        };
+        let bad_after = || InstanceLayerRead::BadCursor(query::InvalidCursor { field: "after" });
+        let Some(predicates) = predicates else {
+            if after.is_some() {
+                return bad_after();
+            }
+            return InstanceLayerRead::Page(
+                Vec::new(),
+                query::page_response::<(u64, u64)>(0, None, None),
+            );
+        };
+        let opts = ReadOptions {
+            budget: RowBudget(DECISION_ROW_BUDGET),
+            explain: false,
+        };
+        let started = std::time::Instant::now();
+        // The cursor's resolution, its validation and the page's keys and
+        // rows all come from ONE snapshot (#3871 review): across transactions
+        // a vanished cursor row's key could be re-minted (`MAX + 1`) to a
+        // replacement, which the probe would accept and the page then skip,
+        // and a page row could be deleted and re-minted to a row that fails
+        // the filter. A cursor whose row is gone or no longer matches is
+        // rejected (`query::paginate`'s policy), never resumed from.
+        let read = self.store.with_single_shard_read(|conn| {
+            let cursor = match after {
+                None => None,
+                Some((evaluation, idx)) => {
+                    let Some(key) = readstore::decision_instance_key_by_eval(
+                        conn,
+                        &format!("{evaluation}-{idx}"),
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    let mut probe = predicates.clone();
+                    probe.push(eq_int("decisionInstanceKey", key));
+                    let spec = QuerySpec {
+                        predicates: probe,
+                        sort: Vec::new(),
+                        cursor: None,
+                        direction: layer::PageDirection::After,
+                        limit: 1,
+                    };
+                    let (hit, _) = layer::select_page(
+                        conn,
+                        &DECISION_INSTANCES,
+                        &spec,
+                        opts,
+                        |_, _, _| Ok(true),
+                        |_, keys| Ok(keys.to_vec()),
+                    )?;
+                    if hit.items.is_empty() {
+                        return Ok(None);
+                    }
+                    Some(layer::Cursor {
+                        sort_values: vec![Value::Int(key)],
+                        key,
+                    })
+                }
+            };
+            let spec = QuerySpec {
+                predicates,
+                sort: Vec::new(),
+                cursor,
+                direction: layer::PageDirection::After,
+                limit,
+            };
+            layer::validate(&DECISION_INSTANCES, &spec)?;
+            layer::select_page(
+                conn,
+                &DECISION_INSTANCES,
+                &spec,
+                opts,
+                |_, _, _| Ok(true),
+                |c, keys| readstore::fetch_decision_instances(c, keys).map_err(Into::into),
+            )
+            .map(Some)
+        });
+        let (page, stats) = match read {
+            // Checked above; a shard set that changed since is re-answered
+            // in memory.
+            None => return InstanceLayerRead::Fallback,
+            Some(Ok(Some(read))) => read,
+            Some(Ok(None)) => return bad_after(),
+            Some(Err(_)) => return InstanceLayerRead::Failed,
+        };
+        crate::search::observe_query(ROUTE, &stats, started.elapsed());
+        // A row absent from the snapshot that selected its key cannot be, but
+        // a short page would silently shrink while the cursor and total stay:
+        // re-answer the whole page in memory if it ever happens.
+        if page.items.len() != page.rows.len() {
+            return InstanceLayerRead::Fallback;
+        }
+        let rows = page.items;
+        let seen = i64::try_from(rows.len()).unwrap_or(i64::MAX);
+        let mut response = query::page_response(
+            seen.saturating_add(i64::from(page.has_more)),
+            rows.first().map(decision_instance_cursor),
+            rows.last().map(decision_instance_cursor),
+        );
+        response.has_more_total_items = page.has_more || after.is_some();
+        InstanceLayerRead::Page(rows, response)
+    }
+
     /// Searches decision instances in the read model, applying the filter algebra,
     /// multi-field sort, and pagination shared by the other `search*` endpoints.
+    /// The default order is served by the query layer
+    /// ([`Self::decision_instances_layer_page`]); the in-memory path below
+    /// answers the rest and reports the exact total.
     pub(crate) async fn search_decision_instances_impl(
         &self,
         body: &Option<models::DecisionInstanceSearchQuery>,
@@ -250,12 +587,76 @@ impl ServerImpl {
         use apis::decision_instance::SearchDecisionInstancesResponse as Resp;
 
         let filter = body.as_ref().and_then(|q| q.filter.as_ref());
-        let rows = self.store.decision_instances();
+        // #2704: only instances of decisions the caller may read, inside the
+        // match so totals and pages count only visible rows. The query layer
+        // has no such restriction, so a restricted caller skips it.
+        let visible = self
+            .read_scope(crate::read_authz::ReadFamily::DecisionInstance)
+            .await;
+        let sort_requested = body
+            .as_ref()
+            .and_then(|q| q.sort.as_ref())
+            .is_some_and(|s| !s.is_empty());
+        let layer = if visible.is_all() {
+            self.decision_instances_layer_page(
+                filter,
+                sort_requested,
+                body.as_ref().and_then(|q| q.page.as_ref()),
+            )
+        } else {
+            InstanceLayerRead::Fallback
+        };
+        match layer {
+            InstanceLayerRead::Page(rows, response) => {
+                let items = rows.iter().map(decision_instance_result).collect();
+                return Ok(Resp::Status200_TheDecisionInstanceSearchResult(
+                    models::DecisionInstanceSearchQueryResult::new(response, items),
+                ));
+            }
+            InstanceLayerRead::BadCursor(e) => {
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(
+                    crate::invalid_cursor_problem(&e),
+                ));
+            }
+            InstanceLayerRead::Failed => return Err(()),
+            InstanceLayerRead::Fallback => {}
+        }
+        // Fallback (#4310): only the rows the pushed filter selects, bounded.
+        // An advanced form is left out of the SQL; the full matcher and the
+        // caller's scope run as the read's residual, so only rows the page
+        // could hold count toward the cap.
+        let keep = |row: &readstore::DecisionInstanceRow| {
+            visible.admits(&row.decision_id)
+                && filter.is_none_or(|f| decision_instance_matches(f, row))
+        };
+        let rows = match decision_instance_pushdown(filter) {
+            _ if scope_is_empty(&visible) => FallbackRows::Rows(Vec::new()),
+            None => FallbackRows::Rows(Vec::new()),
+            Some(p) => fallback_rows(self.store.decision_instances_matching(
+                &p,
+                DECISION_FALLBACK_MAX_ROWS,
+                &keep,
+            )),
+        };
+        let rows = match rows {
+            FallbackRows::Rows(rows) => rows,
+            FallbackRows::TooMany => {
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(crate::rejection(
+                    crate::ProblemKind::InvalidArgument,
+                    too_many_rows_detail("decision instances"),
+                )));
+            }
+            FallbackRows::BudgetExceeded(budget) => {
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(crate::rejection(
+                    crate::ProblemKind::InvalidArgument,
+                    budget_exceeded_detail("decision instance", budget),
+                )));
+            }
+            FallbackRows::Failed => return Err(()),
+        };
 
-        let mut matched: Vec<&readstore::DecisionInstanceRow> = rows
-            .iter()
-            .filter(|row| filter.is_none_or(|f| decision_instance_matches(f, row)))
-            .collect();
+        // The read kept only visible, matching rows.
+        let mut matched: Vec<&readstore::DecisionInstanceRow> = rows.iter().collect();
 
         // A unique cursor key for stable sort tiebreak + cursors. The decision
         // count within one evaluation is unbounded, so a synthetic
@@ -264,9 +665,7 @@ impl ServerImpl {
         // breaking `paginate`'s unique-key requirement. The composite
         // `(decision_evaluation_key, idx)` is unique per row however large an
         // evaluation grows (#1305 review).
-        let entity_key = |row: &readstore::DecisionInstanceRow| -> (u64, u64) {
-            (row.decision_evaluation_key, row.idx as u64)
-        };
+        let entity_key = decision_instance_cursor;
 
         let sort = query::sort_keys(
             body.as_ref().and_then(|q| q.sort.as_ref()),
@@ -294,11 +693,13 @@ impl ServerImpl {
                 "evaluationFailure" => query::opt_str_sort_val(row.evaluation_failure.as_deref()),
                 "processDefinitionKey" => query::key_sort_val(&row.process_definition_key),
                 "rootDecisionDefinitionKey" => query::SortVal::Num(row.root_decision_key as i128),
-                // Default (key) sort: by evaluation key, then the within-
-                // evaluation index via the composite tiebreak below.
+                // An unknown field: by evaluation, then the tiebreak below.
                 _ => query::SortVal::Num(row.decision_evaluation_key as i128),
             },
-            |row| entity_key(row),
+            // The default order (and every tie) is the store-minted key the
+            // query layer pages by (#3871), so both paths walk one order; the
+            // unique cursor key then orders rows of several shards.
+            |row| (row.decision_instance_key, entity_key(row)),
         );
 
         let sorted: Vec<((u64, u64), &readstore::DecisionInstanceRow)> = matched
@@ -331,14 +732,24 @@ impl ServerImpl {
             .as_ref()
             .and_then(|q| q.sort.as_ref())
             .is_some_and(|s| !s.is_empty());
-        match self.decisions_layer_page(
-            "searchDecisionDefinitions",
-            &DECISION_DEFINITIONS,
-            "decisionDefinitionKey",
-            decision_definition_predicates(filter),
-            sort_requested,
-            body.as_ref().and_then(|q| q.page.as_ref()),
-        ) {
+        // #2704: a caller restricted to some decisions is answered by the
+        // in-memory path with the restriction inside the match.
+        let visible = self
+            .read_scope(crate::read_authz::ReadFamily::DecisionDefinition)
+            .await;
+        let layer = if visible.is_all() {
+            self.decisions_layer_page(
+                "searchDecisionDefinitions",
+                &DECISION_DEFINITIONS,
+                "decisionDefinitionKey",
+                decision_definition_predicates(filter),
+                sort_requested,
+                body.as_ref().and_then(|q| q.page.as_ref()),
+            )
+        } else {
+            LayerRead::Fallback
+        };
+        match layer {
             LayerRead::Page(page) => {
                 // Phase 2: wide rows for the returned page only.
                 // A key replaced by a concurrent redeployment between the
@@ -365,10 +776,39 @@ impl ServerImpl {
             LayerRead::Fallback => {}
         }
         // In-memory path: a requested sort, a backward cursor or an offset.
-        let rows = self.store.decision_definitions();
+        // Fallback (#4310): only the rows the filter selects, bounded.
+        // The caller's scope is the read's residual, so only rows it may
+        // see count toward the cap.
+        let keep = |row: &readstore::DecisionDefinitionRow| visible.admits(&row.decision_id);
+        let rows = match decision_definition_predicates(filter) {
+            _ if scope_is_empty(&visible) => FallbackRows::Rows(Vec::new()),
+            None => FallbackRows::Rows(Vec::new()),
+            Some(p) => fallback_rows(self.store.decision_definitions_matching(
+                &p,
+                DECISION_FALLBACK_MAX_ROWS,
+                &keep,
+            )),
+        };
+        let rows = match rows {
+            FallbackRows::Rows(rows) => rows,
+            FallbackRows::TooMany => {
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(crate::rejection(
+                    crate::ProblemKind::InvalidArgument,
+                    too_many_rows_detail("decision definitions"),
+                )));
+            }
+            FallbackRows::BudgetExceeded(budget) => {
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(crate::rejection(
+                    crate::ProblemKind::InvalidArgument,
+                    budget_exceeded_detail("decision definition", budget),
+                )));
+            }
+            FallbackRows::Failed => return Err(()),
+        };
 
         let mut matched: Vec<&readstore::DecisionDefinitionRow> = rows
             .iter()
+            .filter(|row| visible.admits(&row.decision_id))
             .filter(|row| match filter {
                 None => true,
                 Some(f) => {
@@ -493,7 +933,31 @@ impl ServerImpl {
             LayerRead::Fallback => {}
         }
         // In-memory path: a requested sort, a backward cursor or an offset.
-        let rows = self.store.decision_requirements();
+        // Fallback (#4310): only the rows the filter selects, bounded.
+        let rows = match decision_requirements_predicates(filter) {
+            None => FallbackRows::Rows(Vec::new()),
+            Some(p) => fallback_rows(self.store.decision_requirements_matching(
+                &p,
+                DECISION_FALLBACK_MAX_ROWS,
+                &|_: &readstore::DecisionRequirementsRow| true,
+            )),
+        };
+        let rows = match rows {
+            FallbackRows::Rows(rows) => rows,
+            FallbackRows::TooMany => {
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(crate::rejection(
+                    crate::ProblemKind::InvalidArgument,
+                    too_many_rows_detail("decision requirements"),
+                )));
+            }
+            FallbackRows::BudgetExceeded(budget) => {
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(crate::rejection(
+                    crate::ProblemKind::InvalidArgument,
+                    budget_exceeded_detail("decision requirement", budget),
+                )));
+            }
+            FallbackRows::Failed => return Err(()),
+        };
 
         let mut matched: Vec<&readstore::DecisionRequirementsRow> = rows
             .iter()
@@ -558,3 +1022,7 @@ impl ServerImpl {
 #[cfg(test)]
 #[path = "../decisions_search_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../decision_instances_search_tests.rs"]
+mod decision_instances_search_tests;

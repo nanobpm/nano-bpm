@@ -94,8 +94,8 @@ pub(crate) fn read_store_method(query: ReadQuery) -> &'static str {
 ///   count only *genuine* state transitions, never raw event occurrences.
 /// * **Never lose a batch** — `export` must fully apply the batch or return an
 ///   error (so the exporter retries); it must not partially apply and report
-///   success. `exported_position` (the compaction watermark) advances by event
-///   count on the exporter thread only after `export` succeeds, so a silently
+///   success. `exported_position` (the compaction watermark) advances past
+///   the batch on the exporter thread only after `export_at` succeeds, so a silently
 ///   dropped batch is unrecoverable read-model loss.
 /// * **Per-shard order** — events within a shard arrive log-ordered; the sink
 ///   must preserve that order.
@@ -103,7 +103,14 @@ pub trait ProjectionSink: Send + Sync {
     /// Projects a batch of consecutive, log-ordered journal events, returning the
     /// exact in-flight delta and the keys of instances that genuinely reached a
     /// terminal state in this batch. See the trait-level invariants.
-    fn export(&self, events: &[&Event]) -> anyhow::Result<ExportOutcome>;
+    ///
+    /// `base` is the absolute partition journal position before `events[0]`
+    /// (the batch occupies `base + 1 ..= base + events.len()`), or `None` when
+    /// the caller does not know it and the batch continues the sink's cursor.
+    /// A position-keeping sink skips the events at or below its cursor, so a
+    /// re-shipped overlapping prefix is never re-projected at a position that
+    /// is not its own (#3611).
+    fn export_at(&self, base: Option<u64>, events: &[&Event]) -> anyhow::Result<ExportOutcome>;
 
     /// Caps retained terminal instances at `max_keep`, deleting up to
     /// `max_delete` of the oldest beyond the cap (0 = unbounded). Returns the
@@ -138,9 +145,25 @@ pub trait ProjectionSink: Send + Sync {
         Ok(0)
     }
 
+    /// The position the sink's target has acknowledged (#3430 review), or
+    /// `None` when `export` projects synchronously (nothing exported is left
+    /// unacknowledged). Gates clearing a durable adoption marker.
+    fn acknowledged_watermark(&self) -> Option<u64> {
+        None
+    }
+
     /// Called once the boot-staged tail has been fully redelivered (#2634),
     /// before the first live batch. A no-op for sinks with no boot state.
     fn boot_redelivered(&self) {}
+
+    /// Whether every export this sink accepted has reached its target
+    /// (#3448 review): a sink that delivers asynchronously (a remote HTTP
+    /// transport) reports `false` while batches are still queued, in flight
+    /// or retrying, so a hard pause is acknowledged only once exporting has
+    /// actually stopped. Synchronous sinks are always drained.
+    fn export_drained(&self) -> bool {
+        true
+    }
 
     /// Called after the exporter added an export's outcome to the in-flight
     /// gauge (#2634 review). A no-op for sinks with no in-flight index.
@@ -160,14 +183,17 @@ pub trait ProjectionSink: Send + Sync {
         Ok((nanobpmn_engine_core::ExportingPhase::Exporting, None))
     }
 
-    /// Records that the exporter entered `phase` (#3276), setting or lifting
-    /// the compaction hold per [`nanobpmn_engine_core::next_exporting_hold`].
-    /// A no-op for a sink that keeps no watermark.
+    /// Records that the exporter entered `phase`, set by request `revision`
+    /// (#3276, #3971), setting or lifting the compaction hold per
+    /// [`nanobpmn_engine_core::record_exporting_phase`]: a change older than
+    /// the recorded one is ignored. A no-op for a sink that keeps no
+    /// watermark.
     fn record_exporting_phase(
         &self,
         phase: nanobpmn_engine_core::ExportingPhase,
+        revision: u64,
     ) -> anyhow::Result<()> {
-        let _ = phase;
+        let _ = (phase, revision);
         Ok(())
     }
 }
@@ -177,18 +203,18 @@ pub trait ProjectionSink: Send + Sync {
 pub fn record_store_exporting_phase(
     store: &ReadStore,
     phase: nanobpmn_engine_core::ExportingPhase,
+    revision: u64,
 ) -> anyhow::Result<()> {
-    // Fallible read: a failure is retried by the caller instead of computing
-    // the new hold from the fail-closed placeholder.
-    let (_, hold) = store.try_exporting_state()?;
-    let hold =
-        nanobpmn_engine_core::next_exporting_hold(phase, hold, store.exported_position() as u64);
-    Ok(store.record_exporting_state(phase, hold)?)
+    // One transaction under the store's write lock (#3430): the hold is
+    // installed atomically with the cursor read it is computed from, so an ack
+    // plus a compaction cannot slip between them.
+    store.record_exporting_phase_at_cursor(phase, revision)?;
+    Ok(())
 }
 
 impl ProjectionSink for ReadStore {
-    fn export(&self, events: &[&Event]) -> anyhow::Result<ExportOutcome> {
-        Ok(ReadStore::export(self, events)?)
+    fn export_at(&self, base: Option<u64>, events: &[&Event]) -> anyhow::Result<ExportOutcome> {
+        Ok(ReadStore::export_at(self, base, events)?)
     }
 
     fn prune_terminal(
@@ -221,8 +247,114 @@ impl ProjectionSink for ReadStore {
     fn record_exporting_phase(
         &self,
         phase: nanobpmn_engine_core::ExportingPhase,
+        revision: u64,
     ) -> anyhow::Result<()> {
-        record_store_exporting_phase(self, phase)
+        record_store_exporting_phase(self, phase, revision)
+    }
+
+    fn boot_redelivered(&self) {
+        // #3448: the whole boot tail (held suffix included) has replayed, so
+        // a deletion reconcile boot catch-up deferred may run now. A transient
+        // failure is retried with backoff before later exports proceed; only
+        // a persistent one falls back to the persisted pending flag (the next
+        // boot reconciles).
+        if let Err(e) = retry_with_backoff(
+            DEFERRED_RECONCILE_ATTEMPTS,
+            DEFERRED_RECONCILE_BASE_DELAY,
+            std::thread::sleep,
+            || self.reconcile_deferred_engine_deletions(),
+        ) {
+            tracing::warn!(
+                error = %e,
+                "deferred read-model deletion reconcile failed; the next boot retries it"
+            );
+        }
+    }
+}
+
+/// How many times the deferred deletion reconcile is tried at boot (#3448).
+/// Rows one chunk of a bounded matching read fetches (#4310).
+const MATCHING_CHUNK: usize = 1024;
+/// A bounded matching read scans at most this many times its cap per shard
+/// (#4310): a residual that rejects most SQL-selected rows ends there.
+const MATCHING_SCAN_FACTOR: usize = 4;
+/// Ids per batched latest-version probe (#4310), under SQLite's bind cap.
+const LATEST_PROBE_CHUNK: usize = 500;
+
+/// What [`ReadModel::latest_matching`] probes: the definition resource, its
+/// id column, and the search's SQL predicates (re-applied to newer rows).
+struct LatestProbe<'a> {
+    resource: &'a nanobpmn_read_model::query::ResourceDecl,
+    id_field: &'a str,
+    predicates: &'a [nanobpmn_read_model::query::Predicate],
+}
+const DEFERRED_RECONCILE_ATTEMPTS: u32 = 6;
+/// The first retry delay; each further retry doubles it (~3 s total).
+const DEFERRED_RECONCILE_BASE_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Runs `op` up to `attempts` times, sleeping `base`, `2*base`, … between
+/// failures; returns the first success or the last error.
+fn retry_with_backoff<T, E>(
+    attempts: u32,
+    base: std::time::Duration,
+    mut sleep: impl FnMut(std::time::Duration),
+    mut op: impl FnMut() -> Result<T, E>,
+) -> Result<T, E> {
+    let mut delay = base;
+    let mut tried = 1;
+    loop {
+        match op() {
+            Ok(v) => return Ok(v),
+            Err(e) if tried >= attempts => return Err(e),
+            Err(_) => {
+                sleep(delay);
+                delay = delay.saturating_mul(2);
+                tried += 1;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod retry_with_backoff_tests {
+    use std::time::Duration;
+
+    use super::retry_with_backoff;
+
+    #[test]
+    fn transient_failure_is_retried_until_success() {
+        let mut calls = 0;
+        let mut sleeps = Vec::new();
+        let r: Result<u32, &str> = retry_with_backoff(
+            5,
+            Duration::from_millis(10),
+            |d| sleeps.push(d),
+            || {
+                calls += 1;
+                if calls < 3 { Err("busy") } else { Ok(calls) }
+            },
+        );
+        assert_eq!(r, Ok(3));
+        assert_eq!(
+            sleeps,
+            vec![Duration::from_millis(10), Duration::from_millis(20)]
+        );
+    }
+
+    #[test]
+    fn persistent_failure_gives_up_after_the_bound() {
+        let mut calls = 0;
+        let r: Result<(), &str> = retry_with_backoff(
+            4,
+            Duration::from_millis(1),
+            |_| {},
+            || {
+                calls += 1;
+                Err("down")
+            },
+        );
+        assert_eq!(r, Err("down"));
+        assert_eq!(calls, 4);
     }
 }
 
@@ -251,20 +383,101 @@ pub enum AgentSearchFailure {
 /// count. Process definitions are replicated to every owned partition under the
 /// same (partition-0) key, so any shard answers a definition query.
 pub struct ReadModel {
-    /// Shards indexed positionally; `slot_by_partition` maps a global partition
-    /// id to its index here.
-    shards: Vec<Arc<ReadStore>>,
-    slot_by_partition: BTreeMap<u64, usize>,
+    /// The shard set (shards, partition slots, exporter signals). Fixed at
+    /// boot on an owning node; a promoted observer (ADR 0072, #3732) adds a
+    /// shard per partition it promotes, so it is swapped whole under a lock
+    /// and every reader works on one consistent [`Self::topo`] snapshot.
+    topo: std::sync::RwLock<Arc<ShardTopology>>,
     /// Per-partition unacknowledged journal tails staged by boot catch-up in
     /// `remote` exporter mode (#2634), shipped through the configured
     /// projection sink before its exporter thread starts.
     boot_redelivery: std::sync::Mutex<BTreeMap<u64, Vec<Event>>>,
+    /// Per-partition phase changes to apply inside the staged boot tail
+    /// (#3430 review): `(offset into the tail, phase, revision)`, in offset order. See
+    /// [`crate::seglog::restore_pending_reseeds_before_tail`].
+    boot_phases: std::sync::Mutex<BTreeMap<u64, BootPhases>>,
     /// ADR 0072 (#3620): the definition projection of a shard-less OBSERVER,
     /// rebuilt from its replica engines' deployments
     /// ([`Self::replace_definition_mirror`]). Definition reads fall back to it
     /// when this model owns no shard; `None` on every owning node.
     definition_mirror: std::sync::RwLock<Option<Arc<ReadStore>>>,
 }
+
+/// One immutable snapshot of a [`ReadModel`]'s shard set.
+#[derive(Default)]
+struct ShardTopology {
+    /// Shards indexed positionally; `slot_by_partition` maps a global partition
+    /// id to its index here.
+    shards: Vec<Arc<ReadStore>>,
+    slot_by_partition: BTreeMap<u64, usize>,
+    /// Per-partition exporter signals (#3448), one per shard, shared by the
+    /// shard's exporting-phase gate (the single writer) and its readers.
+    export_signals: BTreeMap<u64, Arc<ExportSignals>>,
+}
+
+/// The per-shard signals the exporting-phase gate owns (#3448).
+///
+/// - `held`: the shard has a *held suffix pending*: a hard pause is in
+///   effect, or events it held (boot tail or live batches) have not all been
+///   delivered yet. Every reconciler that judges read rows against engine
+///   state (the boot and runtime orphan sweeps) skips a shard while it is
+///   set, since the rows lag behind events the gate still holds.
+/// - `paused_ack`: the highest hard-pause revision the exporter has
+///   acknowledged as *in effect*: every export admitted before that pause
+///   finished and nothing more is exported until resume. A pause request
+///   waits on it, so its success means exporter quiescence, not just journal
+///   durability.
+#[derive(Debug, Default)]
+pub struct ExportSignals {
+    held: std::sync::atomic::AtomicBool,
+    paused_ack: std::sync::atomic::AtomicU64,
+}
+
+impl ExportSignals {
+    /// Whether the shard has a held suffix pending.
+    pub fn held_suffix_pending(&self) -> bool {
+        self.held.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Sets the held-suffix-pending signal (the exporting gate only, plus a
+    /// conservative boot pre-mark before the gate starts).
+    pub fn set_held_suffix_pending(&self, held: bool) {
+        self.held.store(held, std::sync::atomic::Ordering::Release);
+    }
+
+    /// The highest hard-pause revision acknowledged as in effect.
+    pub fn paused_ack(&self) -> u64 {
+        self.paused_ack.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Acknowledges hard-pause `revision` as in effect (monotonic).
+    pub fn ack_paused(&self, revision: u64) {
+        self.paused_ack
+            .fetch_max(revision, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// Whether a shard starting its exporter will hold a suffix (#3448): its
+/// recorded phase is a hard pause, or its boot tail (events or staged phase
+/// changes) enters one. Conservative: a pause later lifted inside the tail
+/// still counts, which only defers a reconcile until the gate clears it.
+pub fn boot_holds_suffix(
+    recorded: nanobpmn_engine_core::ExportingPhase,
+    tail: &[Event],
+    phases: &[(usize, nanobpmn_engine_core::ExportingPhase, u64)],
+) -> bool {
+    use nanobpmn_engine_core::ExportingPhase::Paused;
+    recorded == Paused
+        || phases.iter().any(|(_, p, _)| *p == Paused)
+        || tail
+            .iter()
+            .any(|e| matches!(e, Event::ExportingPhaseSet { phase: Paused, .. }))
+}
+
+/// Phase changes no boot-tail event carries, each applied just before the
+/// tail event at its offset (#3430 review), in offset order, with the request
+/// revision that set it (#3971).
+pub type BootPhases = Vec<(usize, nanobpmn_engine_core::ExportingPhase, u64)>;
 
 /// Fetches the rows for a page's keys on the connection that selected them.
 pub type RowFetchFn<'a, T> = dyn Fn(&rusqlite::Connection, &[i64]) -> Result<Vec<T>, nanobpmn_read_model::query::ReadModelError>
@@ -286,10 +499,18 @@ impl ReadModel {
             );
             list.push(store);
         }
+        let export_signals = slot_by_partition
+            .keys()
+            .map(|&pid| (pid, Arc::new(ExportSignals::default())))
+            .collect();
         Self {
-            shards: list,
-            slot_by_partition,
+            topo: std::sync::RwLock::new(Arc::new(ShardTopology {
+                shards: list,
+                slot_by_partition,
+                export_signals,
+            })),
             boot_redelivery: std::sync::Mutex::new(BTreeMap::new()),
+            boot_phases: std::sync::Mutex::new(BTreeMap::new()),
             definition_mirror: std::sync::RwLock::new(None),
         }
     }
@@ -329,14 +550,116 @@ impl ReadModel {
         Self::from_shards(shards)
     }
 
+    /// The current shard set: one consistent snapshot, so positional slots
+    /// never mix two shard sets.
+    fn topo(&self) -> Arc<ShardTopology> {
+        Arc::clone(&self.topo.read().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Adds a shard for partition `pid` at runtime (ADR 0072, #3732): a
+    /// promoted observer starts projecting every partition it now leads.
+    /// Returns `false` (and changes nothing) when the model already holds a
+    /// shard for `pid`. Once a model holds a shard, definition reads come
+    /// from its shards rather than the observer definition mirror.
+    pub fn add_shard(&self, pid: u64, store: Arc<ReadStore>) -> bool {
+        let mut guard = self.topo.write().unwrap_or_else(|e| e.into_inner());
+        if guard.slot_by_partition.contains_key(&pid) {
+            return false;
+        }
+        let mut shards = guard.shards.clone();
+        let mut slot_by_partition = guard.slot_by_partition.clone();
+        let mut export_signals = guard.export_signals.clone();
+        slot_by_partition.insert(pid, shards.len());
+        shards.push(store);
+        export_signals.insert(pid, Arc::new(ExportSignals::default()));
+        *guard = Arc::new(ShardTopology {
+            shards,
+            slot_by_partition,
+            export_signals,
+        });
+        true
+    }
+
+    /// Swaps partition `pid`'s shard for `store` (#3732 review: a promoted
+    /// projection rebound to a rebuilt engine actor), with fresh exporter
+    /// signals for the new exporter thread. Returns the replaced shard, or
+    /// `None` (and changes nothing) when the model holds no shard for `pid`.
+    pub fn replace_shard(&self, pid: u64, store: Arc<ReadStore>) -> Option<Arc<ReadStore>> {
+        let mut guard = self.topo.write().unwrap_or_else(|e| e.into_inner());
+        let idx = *guard.slot_by_partition.get(&pid)?;
+        let mut shards = guard.shards.clone();
+        let old = std::mem::replace(shards.get_mut(idx)?, store);
+        let mut export_signals = guard.export_signals.clone();
+        export_signals.insert(pid, Arc::new(ExportSignals::default()));
+        *guard = Arc::new(ShardTopology {
+            shards,
+            slot_by_partition: guard.slot_by_partition.clone(),
+            export_signals,
+        });
+        Some(old)
+    }
+
+    /// Removes partition `pid`'s shard (#3732 review: a promoted projection
+    /// whose partition this node no longer leads, so no exporter feeds it and
+    /// its rows must stop answering reads and searches). Returns the removed
+    /// shard, or `None` (and changes nothing) when the model holds none.
+    pub fn remove_shard(&self, pid: u64) -> Option<Arc<ReadStore>> {
+        let mut guard = self.topo.write().unwrap_or_else(|e| e.into_inner());
+        let idx = *guard.slot_by_partition.get(&pid)?;
+        let mut shards = guard.shards.clone();
+        let old = Arc::clone(shards.get(idx)?);
+        // A shard serving other partitions too stays in place.
+        let shared = guard
+            .slot_by_partition
+            .iter()
+            .any(|(&p, &i)| p != pid && i == idx);
+        if !shared {
+            shards.remove(idx);
+        }
+        let slot_by_partition = guard
+            .slot_by_partition
+            .iter()
+            .filter(|&(&p, _)| p != pid)
+            .map(|(&p, &i)| (p, if !shared && i > idx { i - 1 } else { i }))
+            .collect();
+        let mut export_signals = guard.export_signals.clone();
+        export_signals.remove(&pid);
+        *guard = Arc::new(ShardTopology {
+            shards,
+            slot_by_partition,
+            export_signals,
+        });
+        Some(old)
+    }
+
     /// The shards paired with their global partition ids, for wiring exporter
     /// threads and gathering per-partition compaction watermarks.
     pub fn shards(&self) -> Vec<(u64, Arc<ReadStore>)> {
-        let mut out = vec![None; self.shards.len()];
-        for (&pid, &idx) in &self.slot_by_partition {
-            out[idx] = Some((pid, Arc::clone(&self.shards[idx])));
+        let topo = self.topo();
+        let mut out = vec![None; topo.shards.len()];
+        for (&pid, &idx) in &topo.slot_by_partition {
+            out[idx] = Some((pid, Arc::clone(&topo.shards[idx])));
         }
         out.into_iter().flatten().collect()
+    }
+
+    /// Partition `pid`'s exporter signals (#3448); `None` for a partition this
+    /// model holds no shard for.
+    pub fn export_signals(&self, pid: u64) -> Option<Arc<ExportSignals>> {
+        self.topo().export_signals.get(&pid).cloned()
+    }
+
+    /// Removes from `collected` every partition whose shard has a held suffix
+    /// pending (#3448), so an orphan sweep never judges rows that lag behind
+    /// events the exporting gate still holds.
+    pub fn exclude_held_suffix(&self, collected: &mut std::collections::BTreeSet<u64>) {
+        let topo = self.topo();
+        collected.retain(|pid| {
+            !topo
+                .export_signals
+                .get(pid)
+                .is_some_and(|s| s.held_suffix_pending())
+        });
     }
 
     /// Stages `tail` for redelivery through partition `pid`'s projection sink
@@ -362,9 +685,33 @@ impl ReadModel {
             .unwrap_or_default()
     }
 
+    /// Stages phase changes to apply inside partition `pid`'s boot tail
+    /// (#3430 review). Call before [`Self::stage_boot_redelivery`] stages the
+    /// tail they index into; empty lists are ignored.
+    pub fn stage_boot_phases(&self, pid: u64, phases: BootPhases) {
+        if phases.is_empty() {
+            return;
+        }
+        self.boot_phases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(pid)
+            .or_default()
+            .extend(phases);
+    }
+
+    /// Takes (and clears) partition `pid`'s staged boot-tail phase changes.
+    pub fn take_boot_phases(&self, pid: u64) -> BootPhases {
+        self.boot_phases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&pid)
+            .unwrap_or_default()
+    }
+
     /// Number of shards (owned partitions).
     pub fn shard_count(&self) -> usize {
-        self.shards.len()
+        self.topo().shards.len()
     }
 
     /// One bounded pass of the archived-correlation orphan GC (#2291) over
@@ -386,9 +733,9 @@ impl ReadModel {
         limit: usize,
         max_pages: usize,
     ) -> usize {
-        cursors.resize(self.shards.len(), None);
+        cursors.resize(self.topo().shards.len(), None);
         let mut deleted = 0;
-        for (shard, cursor) in self.shards.iter().zip(cursors.iter_mut()) {
+        for (shard, cursor) in self.topo().shards.iter().zip(cursors.iter_mut()) {
             for _ in 0..max_pages {
                 let page = self.gc_shard_page(shard, *cursor, limit);
                 match page {
@@ -423,16 +770,17 @@ impl ReadModel {
             // written back in the page's original order. Unrouted keys and a
             // short owner answer stay `false` (fail closed: keep the row).
             let mut out = vec![false; keys.len()];
+            let topo = self.topo();
             let mut groups: BTreeMap<usize, (Vec<usize>, Vec<Key>)> = BTreeMap::new();
             for (i, &k) in keys.iter().enumerate() {
-                if let Some(&slot) = self.slot_by_partition.get(&partition_of(k)) {
+                if let Some(&slot) = topo.slot_by_partition.get(&partition_of(k)) {
                     let g = groups.entry(slot).or_default();
                     g.0.push(i);
                     g.1.push(k);
                 }
             }
             for (slot, (idx, ks)) in groups {
-                let verdicts = self.shards[slot].instances_provably_absent(&ks)?;
+                let verdicts = topo.shards[slot].instances_provably_absent(&ks)?;
                 for (i, v) in idx.into_iter().zip(verdicts) {
                     out[i] = v;
                 }
@@ -441,12 +789,73 @@ impl ReadModel {
         })
     }
 
+    /// Moves every shard's completed / canceled jobs that ended at or before
+    /// `cutoff_ms` to its cold jobs table (#3979), in batches of at most
+    /// `batch` (one short write transaction each) and at most `max_batches`
+    /// per shard per call, pausing between batches as
+    /// [`ColdJobPacing::pause_after`] says (#4322) so reads queued on the
+    /// shard's connection get it between two batches. Returns the jobs moved;
+    /// a shard error is logged and that shard is retried on the next call.
+    pub fn archive_cold_jobs(&self, cutoff_ms: u64, batch: usize, max_batches: usize) -> usize {
+        self.archive_cold_jobs_paced(cutoff_ms, batch, max_batches, |d| {
+            std::thread::sleep(d);
+        })
+        .moved
+    }
+
+    /// [`Self::archive_cold_jobs`] with the between-batch pause injected
+    /// (#4322): `pause` runs after every full batch that another batch on the
+    /// same shard follows, with no shard lock held, and receives the pause
+    /// [`ColdJobPacing::pause_after`] computed from the batch's duration.
+    /// `backlog` in the result is true when a shard still had full batches
+    /// when it hit `max_batches`, i.e. a later pass has more to move;
+    /// `failed` is true when a shard's archival errored, so its remaining
+    /// work is unknown.
+    pub fn archive_cold_jobs_paced(
+        &self,
+        cutoff_ms: u64,
+        batch: usize,
+        max_batches: usize,
+        mut pause: impl FnMut(std::time::Duration),
+    ) -> ColdJobPass {
+        let mut pass = ColdJobPass::default();
+        for shard in &self.topo().shards {
+            let mut full = false;
+            for i in 0..max_batches {
+                if i > 0 {
+                    pause(ColdJobPacing::DEFAULT.pause_after(pass.last_batch));
+                }
+                let started = std::time::Instant::now();
+                match shard.archive_cold_jobs(cutoff_ms, batch) {
+                    Ok(n) => {
+                        pass.last_batch = started.elapsed();
+                        pass.moved = pass.moved.saturating_add(n);
+                        full = n >= batch && batch > 0;
+                        if !full {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        full = false;
+                        pass.failed = true;
+                        tracing::warn!(error = %e, "cold-job archival failed (#3979); retried next pass");
+                        break;
+                    }
+                }
+            }
+            if full {
+                pass.backlog = true;
+            }
+        }
+        pass
+    }
+
     /// Fixes every shard's archived-correlation GC floor (#2291) — the durable
     /// upgrade boundary. Call only after boot catch-up, so pre-upgrade rows a
     /// lagging catch-up archived are protected. A failure is logged and leaves
     /// that shard's GC fail-closed until the next boot.
     pub fn establish_correlation_gc_floors(&self) {
-        for shard in &self.shards {
+        for shard in &self.topo().shards {
             if let Err(e) = shard.establish_correlation_gc_floor() {
                 tracing::warn!(
                     error = %e,
@@ -459,10 +868,11 @@ impl ReadModel {
 
     /// The shard owning `key`'s partition, when this node holds it: where
     /// `key`'s instance (and its correlation snapshots, #2045) project.
-    pub fn shard_for(&self, key: Key) -> Option<&ReadStore> {
-        self.slot_by_partition
+    pub fn shard_for(&self, key: Key) -> Option<Arc<ReadStore>> {
+        let topo = self.topo();
+        topo.slot_by_partition
             .get(&partition_of(key))
-            .map(|&i| self.shards[i].as_ref())
+            .and_then(|&i| topo.shards.get(i).cloned())
     }
 
     // --- point lookups: route to the key's owning partition shard ---
@@ -506,7 +916,7 @@ impl ReadModel {
     /// Whether this node holds partition `pid`'s read-model shard, and with it
     /// that partition's deletion tombstones (#2717).
     pub fn owns_partition(&self, pid: u64) -> bool {
-        self.slot_by_partition.contains_key(&pid)
+        self.topo().slot_by_partition.contains_key(&pid)
     }
 
     /// Routes [`ReadStore::try_instance_history_deletion_covers`] (#2715,
@@ -603,8 +1013,9 @@ impl ReadModel {
     }
 
     /// The BPMN ids of the sequence flows one process instance took (#3241),
-    /// routed to its owning shard.
-    pub fn sequence_flow_ids_taken(&self, instance_key: Key) -> Vec<String> {
+    /// each with the process it was taken under (#2704), routed to its
+    /// owning shard.
+    pub fn sequence_flow_ids_taken(&self, instance_key: Key) -> Vec<TakenFlow<String>> {
         self.shard_for(instance_key)
             .map(|s| s.sequence_flow_ids_taken(instance_key))
             .unwrap_or_default()
@@ -613,7 +1024,7 @@ impl ReadModel {
     /// The distinct `(source, target)` element-id pairs of the sequence flows
     /// one process instance took by a legacy event without a flow id (#3206),
     /// routed to its owning shard.
-    pub fn sequence_flows_taken(&self, instance_key: Key) -> Vec<(String, String)> {
+    pub fn sequence_flows_taken(&self, instance_key: Key) -> Vec<TakenFlow<(String, String)>> {
         self.shard_for(instance_key)
             .map(|s| s.sequence_flows_taken(instance_key))
             .unwrap_or_default()
@@ -641,7 +1052,7 @@ impl ReadModel {
     /// deleted definition disappears with the next rebuild. A no-op on a node
     /// that owns shards: its shards already project every definition.
     pub fn replace_definition_mirror(&self, events: &[Event]) -> rusqlite::Result<()> {
-        if !self.shards.is_empty() {
+        if !self.topo().shards.is_empty() {
             return Ok(());
         }
         let store = ReadStore::open(None)?;
@@ -657,8 +1068,8 @@ impl ReadModel {
     /// The stores definition reads consult: every owned shard, or — on a
     /// shard-less observer — its definition mirror.
     fn definition_shards(&self) -> Vec<Arc<ReadStore>> {
-        if !self.shards.is_empty() {
-            return self.shards.clone();
+        if !self.topo().shards.is_empty() {
+            return self.topo().shards.clone();
         }
         self.definition_mirror
             .read()
@@ -676,6 +1087,161 @@ impl ReadModel {
         );
         recompute_process_latest(&mut rows);
         rows
+    }
+
+    /// The deployed definitions among `keys`, read in bounded keyed batches on
+    /// the definition shards' read connections (no writer lock, no full
+    /// definition load). Every shard holds every definition, so a later shard
+    /// is asked only for the keys the earlier ones did not know. `is_latest`
+    /// is per-shard (the read-connection snapshot of that shard). Absent keys
+    /// are missing from the result.
+    pub fn process_definitions_by_keys(
+        &self,
+        keys: &[Key],
+    ) -> Result<Vec<ProcessDefinitionRow>, nanobpmn_read_model::query::ReadModelError> {
+        let mut missing: std::collections::BTreeSet<Key> = keys.iter().copied().collect();
+        let mut out = Vec::with_capacity(missing.len());
+        for shard in self.definition_shards() {
+            if missing.is_empty() {
+                break;
+            }
+            let ask: Vec<Key> = missing.iter().copied().collect();
+            let rows = shard.with_read_conn(|c| {
+                nanobpmn_read_model::query::resources::message_subscriptions::process_definitions_by_keys(c, &ask)
+            })?;
+            for row in rows {
+                if missing.remove(&row.key) {
+                    out.push(row);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Every deployed version of the process ids in `process_ids`, read keyed
+    /// by `process_id` on each definition shard's read connection (one
+    /// transaction per shard, no full definition load). Rows are the
+    /// key-deduplicated union across shards, and `is_latest` is re-derived
+    /// over that union: it holds every version of each requested id, so the
+    /// per-id maximum is the cross-shard one.
+    pub fn process_definitions_by_process_ids(
+        &self,
+        process_ids: &[String],
+    ) -> Result<Vec<ProcessDefinitionRow>, nanobpmn_read_model::query::ReadModelError> {
+        if process_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let mut out = Vec::new();
+        for shard in self.definition_shards() {
+            let rows = shard.with_read_conn(|c| {
+                nanobpmn_read_model::query::resources::process::process_definitions_by_process_ids(
+                    c,
+                    process_ids,
+                )
+            })?;
+            for row in rows {
+                if seen.insert(row.key) {
+                    out.push(row);
+                }
+            }
+        }
+        recompute_process_latest(&mut out);
+        Ok(out)
+    }
+
+    /// Every deployed definition when there are at most `cap` of them, or
+    /// `None` when the definitions exceed `cap`. Each definition shard is read
+    /// on its read connection with a `LIMIT cap + 1` statement, so the read is
+    /// bounded by the window, never by the table (#4325). Rows are the
+    /// key-deduplicated union with `is_latest` re-derived over it; within the
+    /// window that union holds every version, so the per-id maximum is exact.
+    pub fn process_definitions_within(
+        &self,
+        cap: usize,
+    ) -> Result<Option<Vec<ProcessDefinitionRow>>, nanobpmn_read_model::query::ReadModelError> {
+        let probe = cap.saturating_add(1);
+        let mut seen = std::collections::BTreeSet::new();
+        let mut out = Vec::new();
+        for shard in self.definition_shards() {
+            let rows = shard.with_read_conn(|c| {
+                nanobpmn_read_model::query::resources::process::process_definitions_window(c, probe)
+            })?;
+            if rows.len() > cap {
+                return Ok(None);
+            }
+            for row in rows {
+                if seen.insert(row.key) {
+                    out.push(row);
+                }
+            }
+            if out.len() > cap {
+                return Ok(None);
+            }
+        }
+        recompute_process_latest(&mut out);
+        Ok(Some(out))
+    }
+
+    /// One summary per deployed process id (latest version's key, version and
+    /// name, and the version count), aggregated in SQL on each definition
+    /// shard and merged by `process_id`, ordered by `process_id`. The merge
+    /// keeps the highest latest version; the version count is the distinct
+    /// definition keys across shards.
+    pub fn process_definition_groups(
+        &self,
+    ) -> Result<
+        Vec<nanobpmn_read_model::query::resources::process::ProcessDefinitionGroupRow>,
+        nanobpmn_read_model::query::ReadModelError,
+    > {
+        use nanobpmn_read_model::query::resources::process::{
+            ProcessDefinitionGroupRow, process_definition_groups, process_definition_id_keys,
+        };
+        let shards = self.definition_shards();
+        let multi = shards.len() > 1;
+        let mut merged: BTreeMap<String, ProcessDefinitionGroupRow> = BTreeMap::new();
+        let mut keys: BTreeMap<String, std::collections::BTreeSet<Key>> = BTreeMap::new();
+        for shard in &shards {
+            // Summaries and the distinct keys come from ONE read transaction per
+            // shard, so a delete or deploy between them cannot pair stale
+            // latest metadata with a count from a different snapshot.
+            let (groups, id_keys) = shard.with_read_conn(|c| {
+                let groups = process_definition_groups(c)?;
+                let id_keys = if multi {
+                    process_definition_id_keys(c)?
+                } else {
+                    Vec::new()
+                };
+                Ok((groups, id_keys))
+            })?;
+            for (id, key) in id_keys {
+                keys.entry(id).or_default().insert(key);
+            }
+            for row in groups {
+                match merged.get_mut(&row.process_id) {
+                    None => {
+                        merged.insert(row.process_id.clone(), row);
+                    }
+                    Some(g) => {
+                        if row.latest_version > g.latest_version {
+                            g.latest_version = row.latest_version;
+                            g.latest_key = row.latest_key;
+                            g.latest_name = row.latest_name;
+                        }
+                    }
+                }
+            }
+        }
+        // Shard version sets are not nested once a version is deleted while
+        // another shard lags ({v1,v2} vs {v2,v3}), so with several shards the
+        // count is the distinct keys across all of them, as the key-deduplicated
+        // versions listing reports.
+        if multi {
+            for (id, g) in merged.iter_mut() {
+                g.version_count = keys.get(id).map_or(0, |k| k.len() as u64);
+            }
+        }
+        Ok(merged.into_values().collect())
     }
 
     /// Fetches a single process definition by key across shards (every shard
@@ -806,6 +1372,17 @@ impl ReadModel {
         None
     }
 
+    /// Metadata of the generic resources `keys` (#4139), read from every
+    /// shard holding definitions (a replicated row is kept once); a key
+    /// without a row is skipped.
+    pub fn resources_meta_by_keys(&self, keys: &[Key]) -> Vec<ResourceMetaRow> {
+        union_by_key(
+            &self.definition_shards(),
+            |s| s.resources_meta_by_keys(keys),
+            |r| r.resource_key,
+        )
+    }
+
     pub fn resources_meta(&self) -> Vec<ResourceMetaRow> {
         union_by_key(
             &self.definition_shards(),
@@ -815,7 +1392,8 @@ impl ReadModel {
     }
 
     pub fn process_instances(&self) -> Vec<ProcessInstanceRow> {
-        self.shards
+        self.topo()
+            .shards
             .iter()
             .flat_map(|s| s.process_instances())
             .collect()
@@ -825,38 +1403,61 @@ impl ReadModel {
     /// archive, #1948) over every shard.
     pub fn try_process_instances_any(&self) -> rusqlite::Result<Vec<ProcessInstanceRow>> {
         let mut out = Vec::new();
-        for shard in &self.shards {
+        for shard in &self.topo().shards {
             out.extend(shard.try_process_instances_any()?);
+        }
+        Ok(out)
+    }
+
+    /// Routes [`ReadStore::try_process_instances_any_matching`] (live +
+    /// terminal archive, narrowed by `pushdown`, #4308) over every shard.
+    pub fn try_process_instances_any_matching(
+        &self,
+        pushdown: &RowPushdown,
+    ) -> rusqlite::Result<Vec<ProcessInstanceRow>> {
+        let mut out = Vec::new();
+        for shard in &self.topo().shards {
+            out.extend(shard.try_process_instances_any_matching(pushdown)?);
         }
         Ok(out)
     }
 
     /// Routes [`ReadStore::suspended_process_instance_keys`] over every shard.
     pub fn suspended_process_instance_keys(&self) -> Vec<Key> {
-        self.shards
+        self.topo()
+            .shards
             .iter()
             .flat_map(|s| s.suspended_process_instance_keys())
             .collect()
     }
 
     pub fn jobs(&self) -> Vec<JobRow> {
-        self.shards.iter().flat_map(|s| s.jobs()).collect()
+        self.topo().shards.iter().flat_map(|s| s.jobs()).collect()
     }
 
     pub fn user_tasks(&self) -> Vec<UserTaskRow> {
-        self.shards.iter().flat_map(|s| s.user_tasks()).collect()
+        self.topo()
+            .shards
+            .iter()
+            .flat_map(|s| s.user_tasks())
+            .collect()
     }
 
     pub fn user_task(&self, key: Key) -> Option<UserTaskRow> {
-        self.shards.iter().find_map(|s| s.user_task(key))
+        self.topo().shards.iter().find_map(|s| s.user_task(key))
     }
 
     pub fn incidents(&self) -> Vec<IncidentRow> {
-        self.shards.iter().flat_map(|s| s.incidents()).collect()
+        self.topo()
+            .shards
+            .iter()
+            .flat_map(|s| s.incidents())
+            .collect()
     }
 
     pub fn element_instances(&self) -> Vec<ElementInstanceRow> {
-        self.shards
+        self.topo()
+            .shards
             .iter()
             .flat_map(|s| s.element_instances())
             .collect()
@@ -879,7 +1480,7 @@ impl ReadModel {
 
     pub fn try_agent_instances(&self) -> rusqlite::Result<Vec<AgentInstanceRow>> {
         let mut rows = Vec::new();
-        for shard in &self.shards {
+        for shard in &self.topo().shards {
             rows.extend(shard.try_agent_instances()?);
         }
         Ok(rows)
@@ -893,7 +1494,8 @@ impl ReadModel {
         &self,
         read: impl FnOnce(&AgentSearchSnapshot<'_, '_>) -> rusqlite::Result<T>,
     ) -> rusqlite::Result<T> {
-        let guards = self
+        let topo = self.topo();
+        let guards = topo
             .shards
             .iter()
             .map(|shard| shard.agent_search_guard())
@@ -976,7 +1578,7 @@ impl ReadModel {
     }
 
     pub fn try_agent_instance(&self, key: Key) -> rusqlite::Result<Option<AgentInstanceRow>> {
-        for shard in &self.shards {
+        for shard in &self.topo().shards {
             if let Some(row) = shard.try_agent_instance(key)? {
                 return Ok(Some(row));
             }
@@ -1010,15 +1612,33 @@ impl ReadModel {
         commit_statuses: &[AgentHistoryCommitStatus],
     ) -> rusqlite::Result<Vec<AgentHistoryRow>> {
         let mut rows = Vec::new();
-        for shard in &self.shards {
+        for shard in &self.topo().shards {
             rows.extend(shard.try_agent_history_of(agent_instance_key, commit_statuses)?);
         }
         Ok(rows)
     }
 
+    /// The open message subscriptions (MESSAGE wait states) — every one, or
+    /// one process instance's through the `instance_key` index — like
+    /// [`Self::open_jobs`] and [`Self::open_user_tasks`] (#4310). The table
+    /// holds open subscriptions only (a correlated one leaves it), so the
+    /// read is bounded by the live wait states, never the retained history.
+    pub fn open_message_subscriptions(&self, instance: Option<Key>) -> Vec<MessageSubscriptionRow> {
+        match instance {
+            Some(k) => self.message_subscriptions_of_instance(k),
+            None => self
+                .topo()
+                .shards
+                .iter()
+                .flat_map(|s| s.message_subscriptions())
+                .collect(),
+        }
+    }
+
     /// Every open message subscription across all shards (MESSAGE wait states).
     pub fn message_subscriptions(&self) -> Vec<MessageSubscriptionRow> {
-        self.shards
+        self.topo()
+            .shards
             .iter()
             .flat_map(|s| s.message_subscriptions())
             .collect()
@@ -1028,7 +1648,8 @@ impl ReadModel {
     /// definition-scoped `START_EVENT` subscriptions carrying MCP tool metadata,
     /// #1499).
     pub fn message_start_subscriptions(&self) -> Vec<MessageStartSubscriptionRow> {
-        self.shards
+        self.topo()
+            .shards
             .iter()
             .flat_map(|s| s.message_start_subscriptions())
             .collect()
@@ -1037,7 +1658,11 @@ impl ReadModel {
     /// Every open timer / signal / conditional wait across all shards
     /// (TIMER / SIGNAL / CONDITION wait states).
     pub fn event_waits(&self) -> Vec<EventWaitRow> {
-        self.shards.iter().flat_map(|s| s.event_waits()).collect()
+        self.topo()
+            .shards
+            .iter()
+            .flat_map(|s| s.event_waits())
+            .collect()
     }
 
     /// The JOB / USER_TASK / MESSAGE / event wait sources and element
@@ -1045,7 +1670,8 @@ impl ReadModel {
     /// `instance_key` index on every shard — so per-instance wait polling
     /// costs O(that instance's rows), not O(all retained history).
     pub fn jobs_of_instance(&self, key: Key) -> Vec<JobRow> {
-        self.shards
+        self.topo()
+            .shards
             .iter()
             .flat_map(|s| s.jobs_of_instance(key))
             .collect()
@@ -1055,7 +1681,8 @@ impl ReadModel {
     /// child can be projected on a different shard than its parent, so the
     /// one-step walk fans out like the other instance-scoped readers.
     pub fn child_process_instance_keys(&self, parent: Key) -> Vec<Key> {
-        self.shards
+        self.topo()
+            .shards
             .iter()
             .flat_map(|s| s.child_process_instance_keys(parent))
             .collect()
@@ -1065,7 +1692,8 @@ impl ReadModel {
     /// process instance — read through each shard's open-row partial index
     /// (#3634), never the retained terminal history.
     pub fn open_jobs(&self, instance: Option<Key>) -> Vec<JobRow> {
-        self.shards
+        self.topo()
+            .shards
             .iter()
             .flat_map(|s| s.open_jobs(instance))
             .collect()
@@ -1073,28 +1701,32 @@ impl ReadModel {
 
     /// The OPEN (`Created`) user tasks, like [`Self::open_jobs`] (#3634).
     pub fn open_user_tasks(&self, instance: Option<Key>) -> Vec<UserTaskRow> {
-        self.shards
+        self.topo()
+            .shards
             .iter()
             .flat_map(|s| s.open_user_tasks(instance))
             .collect()
     }
 
     pub fn user_tasks_of_instance(&self, key: Key) -> Vec<UserTaskRow> {
-        self.shards
+        self.topo()
+            .shards
             .iter()
             .flat_map(|s| s.user_tasks_of_instance(key))
             .collect()
     }
 
     pub fn element_instances_of_instance(&self, key: Key) -> Vec<ElementInstanceRow> {
-        self.shards
+        self.topo()
+            .shards
             .iter()
             .flat_map(|s| s.element_instances_of_instance(key))
             .collect()
     }
 
     pub fn message_subscriptions_of_instance(&self, key: Key) -> Vec<MessageSubscriptionRow> {
-        self.shards
+        self.topo()
+            .shards
             .iter()
             .flat_map(|s| s.message_subscriptions_of_instance(key))
             .collect()
@@ -1106,7 +1738,7 @@ impl ReadModel {
     pub fn event_waits_counted(&self, instance: Option<Key>) -> (Vec<EventWaitRow>, usize) {
         let mut waits = Vec::new();
         let mut read = 0usize;
-        for s in &self.shards {
+        for s in &self.topo().shards {
             let (w, n) = s.event_waits_counted(instance);
             waits.extend(w);
             read = read.saturating_add(n);
@@ -1115,7 +1747,8 @@ impl ReadModel {
     }
 
     pub fn event_waits_of_instance(&self, key: Key) -> Vec<EventWaitRow> {
-        self.shards
+        self.topo()
+            .shards
             .iter()
             .flat_map(|s| s.event_waits_of_instance(key))
             .collect()
@@ -1138,33 +1771,62 @@ impl ReadModel {
         &self,
         q: &OpenWaitQuery<'_>,
     ) -> Result<(Vec<OpenWait>, usize), nanobpmn_read_model::query::ReadModelError> {
-        let mut pages = Vec::with_capacity(self.shards.len());
+        let mut pages = Vec::with_capacity(self.topo().shards.len());
         let mut read = 0usize;
-        for shard in &self.shards {
-            let (page, n) = shard.open_waits_page_counted(q)?;
+        for shard in &self.topo().shards {
+            // The row budget is shared across the shards (#3835): each shard
+            // reads only what the earlier shards left of it.
+            let shard_q = OpenWaitQuery {
+                max_read: q.max_read.saturating_sub(read),
+                ..*q
+            };
+            let (page, n) = shard
+                .open_waits_page_counted(&shard_q)
+                .map_err(|e| match e {
+                    nanobpmn_read_model::query::ReadModelError::RowBudgetExceeded { .. } => {
+                        nanobpmn_read_model::query::ReadModelError::RowBudgetExceeded {
+                            budget: q.max_read,
+                        }
+                    }
+                    e => e,
+                })?;
             read = read.saturating_add(n);
             pages.push(page);
         }
         Ok((merge_open_wait_pages(pages, q.limit), read))
     }
 
+    /// How many per-source reads one page of `q` fans out to across every
+    /// shard (#3835 review): [`OpenWaitQuery::fan_out`] per shard.
+    pub fn open_waits_fan_out(&self, q: &OpenWaitQuery<'_>) -> usize {
+        q.fan_out().saturating_mul(self.topo().shards.len())
+    }
+
     /// How many open wait-state rows `instances` / `kinds` select across
-    /// every shard (#3756).
+    /// every shard (#3756), bounded by `cap` (#3835): the exact total when it
+    /// is at most `cap`, otherwise `(cap, true)`. Each shard counts at most
+    /// the entries the cap still leaves.
     pub fn count_open_waits(
         &self,
         instances: Option<&[Key]>,
         kinds: OpenWaitKinds,
-    ) -> Result<u64, nanobpmn_read_model::query::ReadModelError> {
+        cap: u64,
+    ) -> Result<(u64, bool), nanobpmn_read_model::query::ReadModelError> {
         let mut total = 0u64;
-        for shard in &self.shards {
-            total = total.saturating_add(shard.count_open_waits(instances, kinds)?);
+        for shard in &self.topo().shards {
+            let (n, more) = shard.count_open_waits(instances, kinds, cap.saturating_sub(total))?;
+            total = total.saturating_add(n);
+            if more {
+                return Ok((cap, true));
+            }
         }
-        Ok(total)
+        Ok((total, false))
     }
 
     /// Every correlated (historical) message subscription across all shards.
     pub fn correlated_message_subscriptions(&self) -> Vec<CorrelatedMessageSubscriptionRow> {
-        self.shards
+        self.topo()
+            .shards
             .iter()
             .flat_map(|s| s.correlated_message_subscriptions())
             .collect()
@@ -1173,7 +1835,8 @@ impl ReadModel {
     /// Every consumption-time correlation definition snapshot across all
     /// shards (#2045): `(message_key, subscription_key, process_definition_key)`.
     pub fn message_correlation_definitions(&self) -> Vec<(Key, Key, String)> {
-        self.shards
+        self.topo()
+            .shards
             .iter()
             .flat_map(|s| s.message_correlation_definitions())
             .collect()
@@ -1181,9 +1844,10 @@ impl ReadModel {
 
     /// The read-model shard of partition `pid`, if this node holds it.
     pub fn shard_for_partition(&self, pid: u64) -> Option<Arc<ReadStore>> {
-        self.slot_by_partition
+        let topo = self.topo();
+        topo.slot_by_partition
             .get(&pid)
-            .map(|&slot| Arc::clone(&self.shards[slot]))
+            .and_then(|&slot| topo.shards.get(slot).cloned())
     }
 
     /// Every audit-log entry (#2705) across all shards, keyed globally: a
@@ -1211,7 +1875,7 @@ impl ReadModel {
     ) -> bool {
         let shard = self
             .shard_for_partition(0)
-            .or_else(|| self.shards.first().map(Arc::clone));
+            .or_else(|| self.topo().shards.first().map(Arc::clone));
         shard.is_some_and(|s| {
             s.record_audit_failure(
                 command_kind,
@@ -1234,6 +1898,26 @@ impl ReadModel {
             .collect()
     }
 
+    /// The audit entries of `keys` (global keys, #4138), each read from its
+    /// partition's shard; a key without an entry is skipped.
+    pub fn audit_logs_by_keys(&self, keys: &[Key]) -> Vec<nanobpmn_read_model::AuditLogRow> {
+        let mut by_partition: std::collections::BTreeMap<u64, Vec<u64>> =
+            std::collections::BTreeMap::new();
+        for k in keys {
+            by_partition
+                .entry(nanobpmn_engine_core::partition_of(*k))
+                .or_default()
+                .push(nanobpmn_engine_core::local_of(*k));
+        }
+        let mut out = Vec::with_capacity(keys.len());
+        for (pid, local) in by_partition {
+            if let Some(shard) = self.shard_for_partition(pid) {
+                out.extend(globalise(pid, shard.audit_logs_by_keys(&local)));
+            }
+        }
+        out
+    }
+
     /// One audit entry by its global key.
     pub fn audit_log(&self, key: Key) -> Option<nanobpmn_read_model::AuditLogRow> {
         let pid = nanobpmn_engine_core::partition_of(key);
@@ -1246,17 +1930,29 @@ impl ReadModel {
     /// the shard of their owning process instance (routed by `max_key`), so a
     /// full listing must concatenate across shards.
     pub fn decision_instances(&self) -> Vec<DecisionInstanceRow> {
-        self.shards
+        self.topo()
+            .shards
             .iter()
             .flat_map(|s| s.decision_instances())
             .collect()
+    }
+
+    /// A single decision-instance by its store-minted `decision_instance_key`
+    /// (#3871). The key is unique only within one shard's store, so the query
+    /// layer pages by it only on a single-shard node; this answers the first
+    /// shard holding it.
+    pub fn decision_instance_by_instance_key(&self, key: i64) -> Option<DecisionInstanceRow> {
+        self.topo()
+            .shards
+            .iter()
+            .find_map(|s| s.decision_instance_by_instance_key(key))
     }
 
     /// A single decision-instance by its composite `<key>-<idx>` id. The row is
     /// keyed by a string (not a partition-encoding numeric key), so its shard is
     /// unknown — scan every shard for the first match.
     pub fn decision_instance(&self, eval_instance_key: &str) -> Option<DecisionInstanceRow> {
-        for s in &self.shards {
+        for s in &self.topo().shards {
             if let Some(row) = s.decision_instance(eval_instance_key) {
                 return Some(row);
             }
@@ -1271,7 +1967,8 @@ impl ReadModel {
         &self,
         decision_evaluation_key: Key,
     ) -> Vec<DecisionInstanceRow> {
-        self.shards
+        self.topo()
+            .shards
             .iter()
             .flat_map(|s| s.decision_instances_by_evaluation_key(decision_evaluation_key))
             .collect()
@@ -1285,6 +1982,7 @@ impl ReadModel {
         decision_requirements_key: Key,
     ) -> Vec<Key> {
         let keys: std::collections::BTreeSet<Key> = self
+            .topo()
             .shards
             .iter()
             .flat_map(|s| s.decision_evaluation_keys_by_requirements(decision_requirements_key))
@@ -1299,7 +1997,7 @@ impl ReadModel {
         decision_evaluation_key: Key,
     ) -> rusqlite::Result<Vec<DecisionInstanceRow>> {
         let mut out = Vec::new();
-        for s in &self.shards {
+        for s in &self.topo().shards {
             out.extend(s.try_decision_instances_by_evaluation_key(decision_evaluation_key)?);
         }
         Ok(out)
@@ -1311,10 +2009,361 @@ impl ReadModel {
         &self,
     ) -> rusqlite::Result<Vec<DecisionInstanceRow>> {
         let mut out = Vec::new();
-        for s in &self.shards {
-            out.extend(s.try_decision_instances_with_archive()?);
-        }
+        self.try_visit_decision_instances_with_archive(&mut |row| out.push(row))?;
         Ok(out)
+    }
+
+    /// [`Self::try_decision_instances_with_archive`] as a visit across
+    /// shards (#4310): each row is handed to `visit` as it is read, never
+    /// collected, so a reduction over the decision history holds only its
+    /// own state. Any shard's read failure fails the call.
+    pub fn try_visit_decision_instances_with_archive(
+        &self,
+        visit: &mut dyn FnMut(DecisionInstanceRow),
+    ) -> rusqlite::Result<()> {
+        for s in &self.topo().shards {
+            s.try_visit_decision_instances_with_archive(visit)?;
+        }
+        Ok(())
+    }
+
+    /// The rows of `resource` matching `predicates` and `keep` (#4310): a
+    /// query-layer read (ADR 0073) of each shard — or, with `definitions`,
+    /// of each definition shard, which on a shard-less observer is its
+    /// definition mirror — in key order and in chunks, phase 2 `fetch`ing
+    /// only the matched keys. `keep` is the caller's residual (its full
+    /// matcher and read scope): only rows it keeps count toward `cap`, so a
+    /// filter form SQL does not express, or a restricted caller, never
+    /// exhausts the cap on rows it then discards. Each shard keeps at most
+    /// `cap` rows and scans at most [`MATCHING_SCAN_FACTOR`]` × cap`; the
+    /// flag reports that more match (or the scan bound was hit). The kept
+    /// rows of all shards are returned: the caller reconciles and counts
+    /// them. It backs the in-memory search fallbacks (a sort the layer does
+    /// not page, an offset, a restricted caller), so they read what the
+    /// filter selects, bounded, never a whole table.
+    fn select_matching_rows<T>(
+        &self,
+        definitions: bool,
+        resource: &nanobpmn_read_model::query::ResourceDecl,
+        predicates: &[nanobpmn_read_model::query::Predicate],
+        cap: usize,
+        keep: &dyn Fn(&T) -> bool,
+        fetch: impl Fn(&rusqlite::Connection, &[i64]) -> rusqlite::Result<Vec<T>>,
+    ) -> Result<(Vec<T>, bool), nanobpmn_read_model::query::ReadModelError> {
+        use nanobpmn_read_model::query::{
+            PageDirection, QuerySpec, ReadOptions, RowBudget, select_page,
+        };
+        let shards = if definitions {
+            self.definition_shards()
+        } else {
+            self.topo().shards.clone()
+        };
+        let chunk = MATCHING_CHUNK.min(cap.saturating_add(1)).max(1);
+        // Every predicate is SQL (no residual), so a chunk scans at most
+        // `chunk + 1` rows; the budget is a guard.
+        let opts = ReadOptions {
+            budget: RowBudget(chunk.saturating_add(1).saturating_mul(2)),
+            explain: false,
+        };
+        let max_scan = cap.saturating_mul(MATCHING_SCAN_FACTOR).max(chunk);
+        let mut rows: Vec<T> = Vec::new();
+        let mut more = false;
+        for shard in &shards {
+            // One read connection — one snapshot — for the whole per-shard
+            // chunk loop: a redeploy landing between chunks must not let a
+            // later chunk see a newer version of an id an earlier chunk read.
+            let shard_more = shard.with_read_conn(|conn| {
+                let mut kept = 0usize;
+                let mut scanned = 0usize;
+                let mut cursor = None;
+                loop {
+                    let spec = QuerySpec {
+                        predicates: predicates.to_vec(),
+                        sort: Vec::new(),
+                        cursor: cursor.take(),
+                        direction: PageDirection::After,
+                        limit: chunk,
+                    };
+                    let (page, _) = select_page(
+                        conn,
+                        resource,
+                        &spec,
+                        opts,
+                        |_, _, _| Ok(true),
+                        |c, keys| fetch(c, keys).map_err(Into::into),
+                    )?;
+                    scanned = scanned.saturating_add(page.items.len());
+                    for row in page.items {
+                        if keep(&row) {
+                            kept = kept.saturating_add(1);
+                            rows.push(row);
+                        }
+                    }
+                    if kept > cap {
+                        return Ok(true);
+                    }
+                    if !page.has_more {
+                        return Ok(false);
+                    }
+                    if scanned >= max_scan {
+                        return Ok(true);
+                    }
+                    cursor = page.last;
+                }
+            })?;
+            more = more || shard_more;
+        }
+        Ok((rows, more))
+    }
+
+    /// The decision-instance rows matching `predicates` and `keep` over
+    /// every shard, at most `cap`, plus whether more match (#4310). See
+    /// [`Self::select_matching_rows`].
+    pub fn decision_instances_matching(
+        &self,
+        predicates: &[nanobpmn_read_model::query::Predicate],
+        cap: usize,
+        keep: &dyn Fn(&DecisionInstanceRow) -> bool,
+    ) -> Result<(Vec<DecisionInstanceRow>, bool), nanobpmn_read_model::query::ReadModelError> {
+        let (rows, more) = self.select_matching_rows(
+            false,
+            &nanobpmn_read_model::query::resources::decisions::DECISION_INSTANCES,
+            predicates,
+            cap,
+            keep,
+            nanobpmn_read_model::fetch_decision_instances,
+        )?;
+        let more = more || rows.len() > cap;
+        Ok((rows, more))
+    }
+
+    /// The latest-version decision definitions matching `predicates` and
+    /// `keep`, at most `cap`, plus whether more match (#4310) — the same
+    /// rows [`Self::decision_definitions`] holds and the filter selects.
+    /// With several definition shards a lagging shard may still hold an
+    /// older version of an id: that row is dropped when any shard holds a
+    /// newer one, exactly as the loader reconciles before it filters. The
+    /// cap counts the reconciled rows, never a duplicate or stale one.
+    pub fn decision_definitions_matching(
+        &self,
+        predicates: &[nanobpmn_read_model::query::Predicate],
+        cap: usize,
+        keep: &dyn Fn(&DecisionDefinitionRow) -> bool,
+    ) -> Result<(Vec<DecisionDefinitionRow>, bool), nanobpmn_read_model::query::ReadModelError>
+    {
+        let (rows, more) = self.select_matching_rows(
+            true,
+            &nanobpmn_read_model::query::resources::decisions::DECISION_DEFINITIONS,
+            predicates,
+            cap,
+            keep,
+            nanobpmn_read_model::fetch_decision_definitions,
+        )?;
+        let rows = self.latest_matching(
+            rows,
+            LatestProbe {
+                resource: &nanobpmn_read_model::query::resources::decisions::DECISION_DEFINITIONS,
+                id_field: "decisionDefinitionId",
+                predicates,
+            },
+            keep,
+            |r| (r.decision_id.clone(), r.version),
+            nanobpmn_read_model::fetch_decision_definitions,
+        )?;
+        let more = more || rows.len() > cap;
+        Ok((rows, more))
+    }
+
+    /// [`Self::decision_definitions_matching`] for decision requirements
+    /// (one row per DRG id, the latest version).
+    pub fn decision_requirements_matching(
+        &self,
+        predicates: &[nanobpmn_read_model::query::Predicate],
+        cap: usize,
+        keep: &dyn Fn(&DecisionRequirementsRow) -> bool,
+    ) -> Result<(Vec<DecisionRequirementsRow>, bool), nanobpmn_read_model::query::ReadModelError>
+    {
+        let (rows, more) = self.select_matching_rows(
+            true,
+            &nanobpmn_read_model::query::resources::decisions::DECISION_REQUIREMENTS,
+            predicates,
+            cap,
+            keep,
+            nanobpmn_read_model::fetch_decision_requirements,
+        )?;
+        let rows = self.latest_matching(
+            rows,
+            LatestProbe {
+                resource: &nanobpmn_read_model::query::resources::decisions::DECISION_REQUIREMENTS,
+                id_field: "decisionRequirementsId",
+                predicates,
+            },
+            keep,
+            |r| (r.drg_id.clone(), r.version),
+            nanobpmn_read_model::fetch_decision_requirements,
+        )?;
+        let more = more || rows.len() > cap;
+        Ok((rows, more))
+    }
+
+    /// The latest-version-per-id reconciliation of [`latest_per_id`] over
+    /// matched definition rows (#4310): one row per id (the first of the
+    /// highest version seen), and none for an id some definition shard holds
+    /// at a newer version — that newer row did not match the filter, and the
+    /// loader would have filtered it, not the stale one. A shard that moved
+    /// to a newer version after collection contributes its newer row when
+    /// that row still matches `predicates` and `keep` (#4357 review), so a
+    /// concurrent redeploy never drops an id. The versions are probed in
+    /// batches of [`LATEST_PROBE_CHUNK`] ids per shard on one snapshot: an
+    /// id/version metadata query, then full rows only for ids whose version
+    /// advanced (#4357 review), and only with several definition shards (a single
+    /// store holds one version per id).
+    fn latest_matching<T>(
+        &self,
+        rows: Vec<T>,
+        probe: LatestProbe<'_>,
+        keep: &dyn Fn(&T) -> bool,
+        id_version: impl Fn(&T) -> (String, i32),
+        fetch: impl Fn(&rusqlite::Connection, &[i64]) -> rusqlite::Result<Vec<T>>,
+    ) -> Result<Vec<T>, nanobpmn_read_model::query::ReadModelError> {
+        use nanobpmn_read_model::query::{
+            Op, PageDirection, Predicate, QuerySpec, ReadOptions, RowBudget, Value, select_page,
+        };
+        let LatestProbe {
+            resource,
+            id_field,
+            predicates,
+        } = probe;
+        let shards = self.definition_shards();
+        if shards.len() <= 1 {
+            return Ok(rows);
+        }
+        let mut slot: BTreeMap<String, usize> = BTreeMap::new();
+        let mut out: Vec<T> = Vec::new();
+        for row in rows {
+            let (id, version) = id_version(&row);
+            match slot.get(&id) {
+                Some(&i) => {
+                    if let Some(existing) = out.get_mut(i)
+                        && version > id_version(existing).1
+                    {
+                        *existing = row;
+                    }
+                }
+                None => {
+                    slot.insert(id, out.len());
+                    out.push(row);
+                }
+            }
+        }
+        // The highest version any definition shard holds per matched id, and
+        // the rows at each probed version that still match. Both probes run
+        // on one read snapshot per shard, so a shard that advanced to a newer
+        // version since collection contributes that newer row (if it
+        // matches) instead of only discarding the collected stale one.
+        let ids: Vec<String> = slot.keys().cloned().collect();
+        let mut newest: BTreeMap<String, i32> = BTreeMap::new();
+        for row in &out {
+            let (id, version) = id_version(row);
+            newest.insert(id, version);
+        }
+        let mut replacements: Vec<T> = Vec::new();
+        for batch in ids.chunks(LATEST_PROBE_CHUNK) {
+            // A shard holds one version per id, so a batch selects at most
+            // `batch.len()` rows; the budget is a guard.
+            let opts = ReadOptions {
+                budget: RowBudget(batch.len().saturating_add(1).saturating_mul(2)),
+                explain: false,
+            };
+            let spec_of = |preds: Vec<Predicate>| QuerySpec {
+                predicates: preds,
+                sort: Vec::new(),
+                cursor: None,
+                direction: PageDirection::After,
+                limit: batch.len(),
+            };
+            let column_of = |name: &str| {
+                resource
+                    .fields
+                    .iter()
+                    .find(|f| f.name == name)
+                    .map(|f| f.column)
+                    .ok_or_else(|| {
+                        nanobpmn_read_model::query::ReadModelError::from(
+                            rusqlite::Error::InvalidColumnName(name.to_string()),
+                        )
+                    })
+            };
+            let id_col = column_of(id_field)?;
+            let version_col = column_of("version")?;
+            let placeholders = vec!["?"; batch.len()].join(",");
+            let version_sql = format!(
+                "SELECT {id_col}, {version_col} FROM {} WHERE {id_col} IN ({placeholders})",
+                resource.table
+            );
+            for shard in &shards {
+                // One snapshot per shard: a cheap id/version probe, then the
+                // full matching rows only for ids whose version advanced past
+                // the newest seen so far (#4357 review) — an unchanged shard
+                // costs one metadata query per batch, no row fetches.
+                let known = &newest;
+                let (versions, matching) = shard.with_read_conn(|conn| {
+                    let mut stmt = conn.prepare_cached(&version_sql)?;
+                    let versions: Vec<(String, i32)> = stmt
+                        .query_map(rusqlite::params_from_iter(batch.iter()), |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, i32>(1)?))
+                        })?
+                        .collect::<rusqlite::Result<_>>()?;
+                    let advanced: Vec<String> = versions
+                        .iter()
+                        .filter(|(id, v)| known.get(id).is_none_or(|k| v > k))
+                        .map(|(id, _)| id.clone())
+                        .collect();
+                    if advanced.is_empty() {
+                        return Ok((versions, Vec::new()));
+                    }
+                    let mut preds = predicates.to_vec();
+                    preds.push(Predicate::new(
+                        id_field,
+                        Op::In,
+                        advanced.iter().cloned().map(Value::Text).collect(),
+                    ));
+                    let (matching, _) = select_page(
+                        conn,
+                        resource,
+                        &spec_of(preds),
+                        opts,
+                        |_, _, _| Ok(true),
+                        |c, keys| fetch(c, keys).map_err(Into::into),
+                    )?;
+                    Ok((versions, matching.items))
+                })?;
+                for (id, version) in versions {
+                    let v = newest.entry(id).or_insert(version);
+                    if version > *v {
+                        *v = version;
+                    }
+                }
+                replacements.extend(matching.into_iter().filter(|r| keep(r)));
+            }
+        }
+        // One row per id, at the newest version, if a row at that version
+        // matches; an id whose newest version does not match is dropped.
+        let mut chosen: Vec<Option<T>> = Vec::new();
+        chosen.resize_with(out.len(), || None);
+        for row in out.into_iter().chain(replacements) {
+            let (id, version) = id_version(&row);
+            let (Some(&i), Some(&v)) = (slot.get(&id), newest.get(&id)) else {
+                continue;
+            };
+            if version == v
+                && let Some(c) = chosen.get_mut(i)
+                && c.is_none()
+            {
+                *c = Some(row);
+            }
+        }
+        Ok(chosen.into_iter().flatten().collect())
     }
 
     /// Archive-aware [`Self::decision_evaluation_keys_by_requirements`]
@@ -1325,14 +2374,18 @@ impl ReadModel {
         decision_requirements_key: Key,
     ) -> rusqlite::Result<Vec<Key>> {
         let mut keys = std::collections::BTreeSet::new();
-        for s in &self.shards {
+        for s in &self.topo().shards {
             keys.extend(s.try_decision_evaluation_keys_by_requirements(decision_requirements_key)?);
         }
         Ok(keys.into_iter().collect())
     }
 
     pub fn variables(&self) -> Vec<VariableRow> {
-        self.shards.iter().flat_map(|s| s.variables()).collect()
+        self.topo()
+            .shards
+            .iter()
+            .flat_map(|s| s.variables())
+            .collect()
     }
 
     /// The variable rows satisfying `pushdown`'s indexed predicates (#1886),
@@ -1342,7 +2395,8 @@ impl ReadModel {
         if pushdown.is_empty_result() {
             return Vec::new();
         }
-        self.shards
+        self.topo()
+            .shards
             .iter()
             .flat_map(|s| s.variables_matching(pushdown))
             .collect()
@@ -1353,7 +2407,8 @@ impl ReadModel {
         if pushdown.is_empty_result() {
             return Vec::new();
         }
-        self.shards
+        self.topo()
+            .shards
             .iter()
             .flat_map(|s| s.process_instances_matching(pushdown))
             .collect()
@@ -1364,7 +2419,8 @@ impl ReadModel {
         if pushdown.is_empty_result() {
             return Vec::new();
         }
-        self.shards
+        self.topo()
+            .shards
             .iter()
             .flat_map(|s| s.element_instances_matching(pushdown))
             .collect()
@@ -1375,7 +2431,8 @@ impl ReadModel {
         if pushdown.is_empty_result() {
             return Vec::new();
         }
-        self.shards
+        self.topo()
+            .shards
             .iter()
             .flat_map(|s| s.jobs_matching(pushdown))
             .collect()
@@ -1386,10 +2443,38 @@ impl ReadModel {
         if pushdown.is_empty_result() {
             return Vec::new();
         }
-        self.shards
+        self.topo()
+            .shards
             .iter()
             .flat_map(|s| s.incidents_matching(pushdown))
             .collect()
+    }
+
+    /// Routes [`ReadStore::user_tasks_matching`] over every shard.
+    pub fn user_tasks_matching(&self, pushdown: &RowPushdown) -> Vec<UserTaskRow> {
+        if pushdown.is_empty_result() {
+            return Vec::new();
+        }
+        self.topo()
+            .shards
+            .iter()
+            .flat_map(|s| s.user_tasks_matching(pushdown))
+            .collect()
+    }
+
+    /// Runs `f` inside ONE read transaction of the node's only shard, so every
+    /// read it makes (resolving a cursor, validating it, selecting a page,
+    /// fetching its rows) sees the same snapshot (#3871 review). `None` when
+    /// the node does not own exactly one shard: a single snapshot cannot
+    /// span several shard databases, so callers fall back.
+    pub fn with_single_shard_read<R>(
+        &self,
+        f: impl FnOnce(&rusqlite::Connection) -> Result<R, nanobpmn_read_model::query::ReadModelError>,
+    ) -> Option<Result<R, nanobpmn_read_model::query::ReadModelError>> {
+        match self.topo().shards.as_slice() {
+            [shard] => Some(shard.with_read_conn(f)),
+            _ => None,
+        }
     }
 
     /// Phase 1 of a declarative search (ADR 0073) over every shard: each
@@ -1412,13 +2497,62 @@ impl ReadModel {
         // (no shards) must reject an invalid spec exactly like a ReadStore,
         // never answer it with an empty page.
         nanobpmn_read_model::query::validate(resource, spec)?;
-        let mut pages = Vec::with_capacity(self.shards.len());
-        for shard in &self.shards {
+        if nanobpmn_read_model::query::resources::remaining::has_shard_local_keys(resource) {
+            return self.select_shard_local_keys(resource, spec, opts, residual);
+        }
+        let mut pages = Vec::with_capacity(self.topo().shards.len());
+        for shard in &self.topo().shards {
             pages.push(shard.select_keys(resource, spec, opts, residual)?);
         }
         Ok(nanobpmn_read_model::query::merge_key_pages(
             resource, spec, pages,
         ))
+    }
+
+    /// [`Self::select_keys`] for a resource whose stored keys are shard-local
+    /// (the audit log, #4138): each shard's keys are composed with its
+    /// partition, exactly as [`Self::audit_logs`] globalises its rows, so the
+    /// merged page orders and pages by global key like the in-memory pipeline
+    /// over those rows. The global keys a spec carries (a key-field predicate,
+    /// the cursor) are translated per shard: a key predicate only reaches its
+    /// own partition's shard, and a cursor from another shard becomes a bound
+    /// that admits exactly the rows ordered after (or before) it globally.
+    fn select_shard_local_keys(
+        &self,
+        resource: &nanobpmn_read_model::query::ResourceDecl,
+        spec: &nanobpmn_read_model::query::QuerySpec,
+        opts: nanobpmn_read_model::query::ReadOptions,
+        residual: &mut nanobpmn_read_model::query::conn::ResidualFn<'_>,
+    ) -> Result<
+        (
+            nanobpmn_read_model::query::Page<i64>,
+            nanobpmn_read_model::query::QueryStats,
+        ),
+        nanobpmn_read_model::query::ReadModelError,
+    > {
+        use nanobpmn_engine_core::compose_key;
+        use nanobpmn_read_model::query as q;
+        let global = |pid: u64, local: i64| compose_key(pid, local as u64) as i64;
+        let mut pages = Vec::with_capacity(self.topo().shards.len());
+        for (pid, shard) in self.shards() {
+            let Some(local) = shard_local_spec(resource, spec, pid)? else {
+                continue;
+            };
+            let (page, stats) = shard.select_keys(resource, &local, opts, residual)?;
+            let map = |c: q::Cursor| q::Cursor {
+                sort_values: c.sort_values,
+                key: global(pid, c.key),
+            };
+            let page = q::Page {
+                items: page.items.iter().map(|k| global(pid, *k)).collect(),
+                rows: page.rows.into_iter().map(map).collect(),
+                has_more: page.has_more,
+                first: page.first.map(map),
+                last: page.last.map(map),
+            };
+            pages.push((page, stats));
+        }
+        Ok(q::merge_key_pages(resource, spec, pages))
     }
 
     /// Both phases of a declarative search (ADR 0073) over every shard: each
@@ -1445,9 +2579,17 @@ impl ReadModel {
     > {
         use nanobpmn_read_model::query as q;
         q::validate(resource, spec)?;
+        if q::resources::remaining::has_shard_local_keys(resource) {
+            // Its keys would need per-shard translation (see
+            // `select_shard_local_keys`), which this fused read does not do.
+            return Err(q::ReadModelError::InvalidValue {
+                field: resource.name.to_string(),
+                reason: "a resource with shard-local keys is read through select_keys",
+            });
+        }
         let mut by_key = std::collections::BTreeMap::new();
-        let mut pages = Vec::with_capacity(self.shards.len());
-        for shard in &self.shards {
+        let mut pages = Vec::with_capacity(self.topo().shards.len());
+        for (source, shard) in self.topo().shards.iter().enumerate() {
             let (page, stats) = shard.with_read_conn(|conn| {
                 q::select_page(conn, resource, spec, opts, &mut *residual, |c, keys| {
                     fetch(c, keys)
@@ -1461,15 +2603,18 @@ impl ReadModel {
                 last: page.last,
             };
             for row in page.items {
-                by_key.entry(key_of(&row)).or_insert(row);
+                // Shard-qualified: a key is only shard-local for a resource
+                // whose identity is declared (its key may be a rowid).
+                by_key.entry((source, key_of(&row))).or_insert(row);
             }
             pages.push((key_page, stats));
         }
-        let (merged, stats) = q::merge_key_pages(resource, spec, pages);
+        let (merged, stats, sources) = q::merge_key_pages_sourced(resource, spec, pages);
         let items = merged
             .items
             .iter()
-            .filter_map(|k| by_key.remove(k))
+            .zip(sources)
+            .filter_map(|(k, source)| by_key.remove(&(source, *k)))
             .collect();
         Ok((
             q::Page {
@@ -1487,7 +2632,7 @@ impl ReadModel {
 
     /// Total process instances across every shard (`COUNT(*)` per shard).
     pub fn instance_count(&self) -> usize {
-        self.shards.iter().map(|s| s.instance_count()).sum()
+        self.topo().shards.iter().map(|s| s.instance_count()).sum()
     }
 
     /// One newest-first page across every shard: each shard contributes at
@@ -1499,11 +2644,12 @@ impl ReadModel {
         if limit == 0 {
             return Vec::new();
         }
-        if let [only] = self.shards.as_slice() {
+        if let [only] = self.topo().shards.as_slice() {
             return only.newest_process_instances(offset, limit);
         }
         let window = offset.saturating_add(limit);
         let mut all: Vec<ProcessInstanceRow> = self
+            .topo()
             .shards
             .iter()
             .flat_map(|s| s.newest_process_instances(0, window))
@@ -1522,11 +2668,12 @@ impl ReadModel {
         if limit == 0 {
             return Vec::new();
         }
-        if let [only] = self.shards.as_slice() {
+        if let [only] = self.topo().shards.as_slice() {
             return only.oldest_process_instances(offset, limit);
         }
         let window = offset.saturating_add(limit);
         let mut all: Vec<ProcessInstanceRow> = self
+            .topo()
             .shards
             .iter()
             .flat_map(|s| s.oldest_process_instances(0, window))
@@ -1536,14 +2683,19 @@ impl ReadModel {
     }
 
     pub fn active_instance_count(&self) -> usize {
-        self.shards.iter().map(|s| s.active_instance_count()).sum()
+        self.topo()
+            .shards
+            .iter()
+            .map(|s| s.active_instance_count())
+            .sum()
     }
 
     /// Non-blocking [`Self::active_instance_count`] for `/metrics` (#2836): a
     /// shard whose connection is held by an export batch reports the count its
     /// last commit published instead of stalling the scrape.
     pub fn active_instance_count_nonblocking(&self) -> usize {
-        self.shards
+        self.topo()
+            .shards
             .iter()
             .map(|s| s.active_instance_count_nonblocking())
             .sum()
@@ -1564,10 +2716,29 @@ impl ReadModel {
     ) -> usize {
         // Each shard reconciles only the candidates it captured itself, so a
         // shard never runs UPDATEs for keys another shard owns (2·O, not 2·S·O).
-        self.shards
+        self.topo()
+            .shards
             .iter()
             .zip(candidates.per_shard.iter())
             .map(|(s, keys)| s.reconcile_orphaned_active(keys, live))
+            .sum()
+    }
+
+    /// [`Self::reconcile_orphaned_active`], but the absence-strike settlement
+    /// of previously sweep-retired rows is limited to keys of the `collected`
+    /// partitions (#3723): an uncollected partition contributes nothing to
+    /// `live`, so its still-running rows must not accumulate strikes.
+    pub fn reconcile_orphaned_active_scoped(
+        &self,
+        candidates: &OrphanCandidates,
+        live: &std::collections::BTreeSet<Key>,
+        collected: &std::collections::BTreeSet<u64>,
+    ) -> usize {
+        self.topo()
+            .shards
+            .iter()
+            .zip(candidates.per_shard.iter())
+            .map(|(s, keys)| s.reconcile_orphaned_active_scoped(keys, live, Some(collected)))
             .sum()
     }
 
@@ -1575,17 +2746,45 @@ impl ReadModel {
     /// restores a `Completed` row the orphan sweep retired while the instance
     /// was still running. See [`ReadStore::restore_live_completed`].
     pub fn restore_live_completed(&self, live: &std::collections::BTreeSet<Key>) -> usize {
-        let mut per_shard: Vec<Vec<Key>> = vec![Vec::new(); self.shards.len()];
+        let topo = self.topo();
+        let mut per_shard: Vec<Vec<Key>> = vec![Vec::new(); topo.shards.len()];
         for &k in live {
-            if let Some(&i) = self.slot_by_partition.get(&partition_of(k)) {
+            if let Some(&i) = topo.slot_by_partition.get(&partition_of(k)) {
                 per_shard[i].push(k);
             }
         }
-        self.shards
+        topo.shards
             .iter()
             .zip(per_shard.iter())
             .map(|(s, keys)| s.restore_live_completed(keys))
             .sum()
+    }
+
+    /// [`Self::restore_live_completed`], reporting whether EVERY shard's
+    /// repair committed (#3723): `(restored, complete)`. `restored` counts the
+    /// rows of the shards that did commit; `complete == false` means at least
+    /// one shard hit a storage error and rolled back, so the caller must keep
+    /// the repair pending and retry (the repair is idempotent).
+    pub fn try_restore_live_completed(
+        &self,
+        live: &std::collections::BTreeSet<Key>,
+    ) -> (usize, bool) {
+        let topo = self.topo();
+        let mut per_shard: Vec<Vec<Key>> = vec![Vec::new(); topo.shards.len()];
+        for &k in live {
+            if let Some(&i) = topo.slot_by_partition.get(&partition_of(k)) {
+                per_shard[i].push(k);
+            }
+        }
+        let mut restored = 0usize;
+        let mut complete = true;
+        for (s, keys) in topo.shards.iter().zip(per_shard.iter()) {
+            match s.try_restore_live_completed(keys) {
+                Ok(n) => restored = restored.saturating_add(n),
+                Err(_) => complete = false,
+            }
+        }
+        (restored, complete)
     }
 
     /// Every shard's `Active` row keys, grouped by owning shard — the retire
@@ -1594,6 +2793,7 @@ impl ReadModel {
     pub fn active_instance_candidates(&self) -> OrphanCandidates {
         OrphanCandidates {
             per_shard: self
+                .topo()
                 .shards
                 .iter()
                 .map(|s| s.active_instance_candidates())
@@ -1607,7 +2807,11 @@ impl ReadModel {
     /// vector from [`ReadModel::exported_watermarks`] (a global sum could pass
     /// while a lagging shard still needs the segment).
     pub fn exported_position(&self) -> usize {
-        self.shards.iter().map(|s| s.exported_position()).sum()
+        self.topo()
+            .shards
+            .iter()
+            .map(|s| s.exported_position())
+            .sum()
     }
 
     /// Per-partition exported watermarks indexed by global partition id (length
@@ -1617,9 +2821,9 @@ impl ReadModel {
     /// Feeds [`crate::seglog::compact_multi`]'s per-partition export gate.
     pub fn exported_watermarks(&self, num_partitions: usize) -> Vec<u64> {
         let mut v = vec![0u64; num_partitions];
-        for (&pid, &idx) in &self.slot_by_partition {
+        for (&pid, &idx) in &self.topo().slot_by_partition {
             if (pid as usize) < num_partitions {
-                let shard = &self.shards[idx];
+                let shard = &self.topo().shards[idx];
                 v[pid as usize] = nanobpmn_engine_core::exporting_compaction_watermark(
                     shard.exported_position() as u64,
                     shard.exporting_state().1,
@@ -1633,7 +2837,8 @@ impl ReadModel {
     /// `exported_position` capped by its exporting-pause hold. The single
     /// value the single-partition compaction tick gates on.
     pub fn compaction_watermark(&self) -> u64 {
-        self.shards
+        self.topo()
+            .shards
             .iter()
             .map(|s| {
                 nanobpmn_engine_core::exporting_compaction_watermark(
@@ -1662,6 +2867,15 @@ impl OrphanCandidates {
     /// Whether no candidate was captured.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Keeps only the candidates `keep` accepts (#3723): the orphan sweep
+    /// drops every key whose partition's live set it could not collect, so an
+    /// unavailable partition can never make its running instances look orphaned.
+    pub fn retain(&mut self, keep: impl Fn(Key) -> bool) {
+        for shard in &mut self.per_shard {
+            shard.retain(|k| keep(*k));
+        }
     }
 }
 
@@ -1734,6 +2948,112 @@ fn latest_per_id<S, T>(
     out
 }
 
+/// `spec` (over global keys) as partition `pid`'s shard-local spec, or `None`
+/// when no row of that shard can match it (#4138). Global order is
+/// `(partition, local key)`, so against a cursor of partition `c`: a shard
+/// below `c` holds only keys before the cursor's, and one above `c` only keys
+/// after it. Under a sort, ties order by key, so a lower shard must exclude
+/// rows equal to the cursor's sort value and a higher one include them; the
+/// cursor key `-1` (the unsigned maximum, which no local key reaches) with
+/// the value itself, or shifted one step back, expresses exactly that.
+fn shard_local_spec(
+    resource: &nanobpmn_read_model::query::ResourceDecl,
+    spec: &nanobpmn_read_model::query::QuerySpec,
+    pid: u64,
+) -> Result<Option<nanobpmn_read_model::query::QuerySpec>, nanobpmn_read_model::query::ReadModelError>
+{
+    use nanobpmn_engine_core::{local_of, partition_of};
+    use nanobpmn_read_model::query::{Cursor, Op, PageDirection, ReadModelError, Value};
+    const BEYOND_EVERY_LOCAL_KEY: i64 = -1;
+    let mut local = spec.clone();
+    for p in &mut local.predicates {
+        let on_key = resource
+            .fields
+            .iter()
+            .any(|f| f.name == p.field && f.column == resource.key_column);
+        if !on_key {
+            continue;
+        }
+        // Only operators whose shard-local rewrite is exact are accepted;
+        // anything else fails closed rather than being misread as equality
+        // (a `Neq`/`NotIn` value from another partition would alias a local
+        // key here).
+        match p.op {
+            Op::Eq | Op::In => {}
+            // A key is never NULL: nothing matches / every row matches.
+            Op::IsNull => return Ok(None),
+            Op::IsNotNull => continue,
+            Op::Neq | Op::NotIn | Op::Gt | Op::Gte | Op::Lt | Op::Lte | Op::Like => {
+                return Err(ReadModelError::InvalidValue {
+                    field: p.field.clone(),
+                    reason: "a sharded key filter supports only eq, in and exists",
+                });
+            }
+        }
+        let mut values = Vec::with_capacity(p.values.len());
+        for v in &p.values {
+            let Value::Int(g) = v else {
+                return Err(ReadModelError::InvalidValue {
+                    field: p.field.clone(),
+                    reason: "a shard-local key filter needs integer keys",
+                });
+            };
+            let g = *g as u64;
+            if partition_of(g) == pid {
+                values.push(Value::Int(local_of(g) as i64));
+            }
+        }
+        if values.is_empty() {
+            return Ok(None);
+        }
+        p.values = values;
+    }
+    let Some(cursor) = &spec.cursor else {
+        return Ok(Some(local));
+    };
+    let at = cursor.key as u64;
+    let cursor_pid = partition_of(at);
+    if cursor_pid == pid {
+        local.cursor = Some(Cursor {
+            sort_values: cursor.sort_values.clone(),
+            key: local_of(at) as i64,
+        });
+        return Ok(Some(local));
+    }
+    let lower = pid < cursor_pid;
+    let after = spec.direction == PageDirection::After;
+    // Ties on the whole sort tuple order by global key, so by shard: step
+    // the innermost criterion to put the tie group on the right side.
+    let Some(sort) = spec.sort.last() else {
+        // Key order: a whole shard is on one side of the cursor.
+        return Ok(if lower != after {
+            local.cursor = None;
+            Some(local)
+        } else {
+            None
+        });
+    };
+    let mut sort_values = cursor.sort_values.clone();
+    if !lower {
+        let Some(Value::Int(v)) = sort_values.last_mut() else {
+            return Err(ReadModelError::InvalidValue {
+                field: sort.field.clone(),
+                reason: "a shard-local cursor needs an integer sort value",
+            });
+        };
+        *v = if sort.descending {
+            v.saturating_add(1)
+        } else {
+            v.saturating_sub(1)
+        };
+    }
+    local.cursor = Some(Cursor {
+        sort_values,
+        key: BEYOND_EVERY_LOCAL_KEY,
+    });
+    Ok(Some(local))
+}
+
 /// Composes each shard-local audit key with its shard's partition (#2705).
 fn globalise(
     pid: u64,
@@ -1747,9 +3067,191 @@ fn globalise(
         .collect()
 }
 
+/// The outcome of one cold-job archiver pass (#3979, #4322).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ColdJobPass {
+    /// Jobs moved to the cold table in this pass.
+    pub moved: usize,
+    /// True when a shard stopped at the per-pass batch cap with more to move.
+    pub backlog: bool,
+    /// True when a shard's archival errored this pass (#4322): the pass did
+    /// not confirm that shard has nothing left, so `backlog == false` alone
+    /// must not be read as "the backlog is exhausted".
+    pub failed: bool,
+    /// How long the last batch's write transaction (lock wait included) took.
+    pub last_batch: std::time::Duration,
+}
+
 #[cfg(test)]
 mod tests {
+    /// #3732: a promoted observer adds a shard at runtime. It is routed by
+    /// key and partition, gets exporter signals, takes over definition
+    /// reads from the mirror, and a second add for the same partition is
+    /// refused without replacing the first shard.
+    #[test]
+    fn add_shard_extends_a_shardless_model() {
+        let model = ReadModel::from_shards(Vec::new());
+        assert!(!model.owns_partition(1));
+        assert!(model.export_signals(1).is_none());
+        let shard = Arc::new(ReadStore::open(None).unwrap());
+        assert!(model.add_shard(1, Arc::clone(&shard)));
+        assert!(model.owns_partition(1));
+        assert!(model.export_signals(1).is_some());
+        assert_eq!(model.shard_count(), 1);
+        let routed = model.shard_for_partition(1).unwrap();
+        assert!(Arc::ptr_eq(&routed, &shard));
+        let key = (1u64 << nanobpmn_engine_core::LOCAL_BITS) | 7;
+        assert!(Arc::ptr_eq(&model.shard_for(key).unwrap(), &shard));
+        assert!(
+            model
+                .shard_for((2u64 << nanobpmn_engine_core::LOCAL_BITS) | 7)
+                .is_none()
+        );
+        let other = Arc::new(ReadStore::open(None).unwrap());
+        assert!(!model.add_shard(1, other));
+        assert!(Arc::ptr_eq(&model.shard_for_partition(1).unwrap(), &shard));
+        assert_eq!(model.definition_shards().len(), 1);
+    }
+
+    /// #3732 review: retiring a promoted projection removes its shard from
+    /// routing, searches and exporter signals, keeps every other shard
+    /// routed, and removing an absent shard changes nothing.
+    #[test]
+    fn remove_shard_drops_only_that_partition() {
+        let model = ReadModel::from_shards(Vec::new());
+        assert!(model.remove_shard(1).is_none());
+        let a = Arc::new(ReadStore::open(None).unwrap());
+        let b = Arc::new(ReadStore::open(None).unwrap());
+        assert!(model.add_shard(1, Arc::clone(&a)));
+        assert!(model.add_shard(2, Arc::clone(&b)));
+        let removed = model.remove_shard(1).unwrap();
+        assert!(Arc::ptr_eq(&removed, &a));
+        assert!(!model.owns_partition(1));
+        assert!(model.export_signals(1).is_none());
+        assert_eq!(model.shard_count(), 1);
+        assert!(Arc::ptr_eq(&model.shard_for_partition(2).unwrap(), &b));
+        let key = (2u64 << nanobpmn_engine_core::LOCAL_BITS) | 7;
+        assert!(Arc::ptr_eq(&model.shard_for(key).unwrap(), &b));
+        assert!(model.add_shard(1, Arc::clone(&a)));
+        assert!(model.owns_partition(1));
+    }
+
+    /// #3732 review: a promoted projection rebound to a rebuilt engine actor
+    /// swaps its shard in place, with fresh exporter signals.
+    #[test]
+    fn replace_shard_swaps_a_held_shard_only() {
+        let model = ReadModel::from_shards(Vec::new());
+        let first = Arc::new(ReadStore::open(None).unwrap());
+        assert!(model.replace_shard(1, Arc::clone(&first)).is_none());
+        assert!(!model.owns_partition(1));
+        assert!(model.add_shard(1, Arc::clone(&first)));
+        let signals = model.export_signals(1).unwrap();
+        let second = Arc::new(ReadStore::open(None).unwrap());
+        let old = model.replace_shard(1, Arc::clone(&second)).unwrap();
+        assert!(Arc::ptr_eq(&old, &first));
+        assert!(Arc::ptr_eq(&model.shard_for_partition(1).unwrap(), &second));
+        assert!(!Arc::ptr_eq(&model.export_signals(1).unwrap(), &signals));
+        assert_eq!(model.shard_count(), 1);
+    }
+
+    #[test]
+    fn shard_local_spec_never_reads_a_non_equality_key_filter_as_equality() {
+        use nanobpmn_engine_core::compose_key;
+        use nanobpmn_read_model::query::{
+            Op, Predicate, QuerySpec, Value, resources::remaining::AUDIT_LOGS,
+        };
+        let spec = |op, values| QuerySpec {
+            predicates: vec![Predicate::new("auditLogKey", op, values)],
+            limit: 10,
+            ..QuerySpec::default()
+        };
+        // Exists: every shard is searched, unchanged.
+        for pid in 0..3 {
+            let s = spec(Op::IsNotNull, vec![]);
+            assert_eq!(
+                super::shard_local_spec(&AUDIT_LOGS, &s, pid).unwrap(),
+                Some(s)
+            );
+        }
+        // Null: no key is NULL, so no shard is searched.
+        assert_eq!(
+            super::shard_local_spec(&AUDIT_LOGS, &spec(Op::IsNull, vec![]), 0).unwrap(),
+            None
+        );
+        // Every other non-equality operator fails closed.
+        let g = Value::Int(compose_key(1, 5) as i64);
+        for op in [
+            Op::Neq,
+            Op::NotIn,
+            Op::Gt,
+            Op::Gte,
+            Op::Lt,
+            Op::Lte,
+            Op::Like,
+        ] {
+            assert!(
+                super::shard_local_spec(&AUDIT_LOGS, &spec(op, vec![g.clone()]), 0).is_err(),
+                "{op:?}"
+            );
+        }
+        // Equality still routes to its own partition only.
+        assert_eq!(
+            super::shard_local_spec(&AUDIT_LOGS, &spec(Op::Eq, vec![g.clone()]), 0).unwrap(),
+            None
+        );
+        assert_eq!(
+            super::shard_local_spec(&AUDIT_LOGS, &spec(Op::Eq, vec![g]), 1).unwrap(),
+            Some(spec(Op::Eq, vec![Value::Int(5)]))
+        );
+    }
     use super::*;
+
+    /// #3448: a shard with a held suffix pending is excluded from an orphan
+    /// sweep's collected partitions until the gate clears the signal.
+    #[test]
+    fn exclude_held_suffix_skips_shards_with_held_work() {
+        let model = ReadModel::in_memory_partitions(&[0, 1, 2]);
+        let mut collected: std::collections::BTreeSet<u64> = [0, 1, 2, 9].into();
+        model
+            .export_signals(1)
+            .unwrap()
+            .set_held_suffix_pending(true);
+        model.exclude_held_suffix(&mut collected);
+        assert_eq!(collected, [0, 2, 9].into());
+        model
+            .export_signals(1)
+            .unwrap()
+            .set_held_suffix_pending(false);
+        let mut collected: std::collections::BTreeSet<u64> = [0, 1].into();
+        model.exclude_held_suffix(&mut collected);
+        assert_eq!(collected, [0, 1].into());
+        assert!(model.export_signals(7).is_none());
+    }
+
+    /// #3448: the boot pre-mark is set when the recorded phase or the boot
+    /// tail enters a hard pause, never for a soft pause.
+    #[test]
+    fn boot_holds_suffix_detects_a_hard_pause() {
+        use nanobpmn_engine_core::ExportingPhase as P;
+        let pause = |phase| Event::ExportingPhaseSet { phase, revision: 1 };
+        assert!(!boot_holds_suffix(P::Exporting, &[], &[]));
+        assert!(boot_holds_suffix(P::Paused, &[], &[]));
+        assert!(!boot_holds_suffix(
+            P::Exporting,
+            &[pause(P::SoftPaused)],
+            &[]
+        ));
+        assert!(boot_holds_suffix(P::Exporting, &[pause(P::Paused)], &[]));
+        assert!(boot_holds_suffix(P::Exporting, &[], &[(0, P::Paused, 1)]));
+    }
+
+    #[test]
+    fn paused_ack_is_monotonic() {
+        let s = ExportSignals::default();
+        s.ack_paused(5);
+        s.ack_paused(3);
+        assert_eq!(s.paused_ack(), 5);
+    }
 
     /// `select_rows` reads each shard's rows in the transaction that selected
     /// their keys: a lifecycle update committed between the key walk and the
@@ -1794,7 +3296,7 @@ mod tests {
         let model = ReadModel::from_shards(vec![(0, shard.clone())]);
         let spec = q::QuerySpec {
             predicates: Vec::new(),
-            sort: None,
+            sort: Vec::new(),
             cursor: None,
             direction: q::PageDirection::After,
             limit: 10,
@@ -1841,6 +3343,59 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Every read inside one `with_single_shard_read` call sees one snapshot:
+    /// a write committed between two of its reads is invisible to the second
+    /// (#3871 review: a decision-instance cursor resolved, validated and paged
+    /// across transactions could match a re-minted key's replacement row).
+    #[test]
+    fn single_shard_read_spans_one_snapshot() {
+        let dir = std::env::temp_dir().join(format!(
+            "nano-3871-one-snap-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shard = Arc::new(ReadStore::open(Some(&dir.join("p0.sqlite"))).unwrap());
+        let created = |k: u64| Event::ProcessInstanceCreated {
+            instance_key: k,
+            process_id: "p".to_string(),
+            variables: BTreeMap::new(),
+            created_at: 0,
+            tags: Vec::new(),
+            business_id: None,
+            process_definition_key: 0,
+            version: 0,
+            parent_process_instance_key: None,
+            parent_element_instance_key: None,
+        };
+        shard.export(&[&created(1)]).unwrap();
+        let model = ReadModel::from_shards(vec![(0, shard.clone())]);
+        let count = |c: &rusqlite::Connection| -> i64 {
+            c.query_row("SELECT COUNT(*) FROM process_instances", [], |r| r.get(0))
+                .unwrap()
+        };
+        let (before, after) = model
+            .with_single_shard_read(|c| {
+                let before = count(c);
+                shard.export(&[&created(2)]).unwrap();
+                Ok((before, count(c)))
+            })
+            .expect("one shard")
+            .unwrap();
+        assert_eq!(before, after, "both reads come from one snapshot");
+        let fresh = model
+            .with_single_shard_read(|c| Ok(count(c)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(fresh, before + 1, "the write did land");
+        let none = ReadModel::from_shards(Vec::new());
+        assert!(none.with_single_shard_read(|_| Ok(())).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// An observer's empty read model must reject an invalid search spec
     /// exactly like a `ReadStore` does, never answer it with an empty page:
     /// undeclared fields (filter and sort), unsortable sort fields, and
@@ -1855,6 +3410,7 @@ mod tests {
             name: "jobs",
             table: "jobs",
             key_column: "key",
+            identity: &[],
             fields: &[
                 FieldDecl {
                     name: "jobKey",
@@ -1871,6 +3427,8 @@ mod tests {
                     sortable: false,
                 },
             ],
+            seeds: &[],
+            guards: &[],
         };
         let base = QuerySpec {
             limit: 10,
@@ -1884,7 +3442,7 @@ mod tests {
         };
         let cursor = |v: Value| {
             Some(Cursor {
-                sort_value: v,
+                sort_values: vec![v],
                 key: 1,
             })
         };
@@ -1894,20 +3452,20 @@ mod tests {
                 ..base.clone()
             },
             QuerySpec {
-                sort: sort("nope"),
+                sort: sort("nope").into_iter().collect(),
                 ..base.clone()
             },
             QuerySpec {
-                sort: sort("type"),
+                sort: sort("type").into_iter().collect(),
                 ..base.clone()
             },
             QuerySpec {
-                sort: sort("jobKey"),
+                sort: sort("jobKey").into_iter().collect(),
                 cursor: cursor(Value::Text("x".into())),
                 ..base.clone()
             },
             QuerySpec {
-                sort: sort("jobKey"),
+                sort: sort("jobKey").into_iter().collect(),
                 cursor: cursor(Value::Null),
                 ..base.clone()
             },
@@ -1991,6 +3549,31 @@ mod tests {
         assert!(rx_b.try_recv().is_ok(), "model b's hook was overwritten");
     }
 
+    /// #4322: the pause between cold-job batches scales with the batch, is
+    /// floored so the shard's mutex is handed over even after an instant
+    /// batch, is capped, and never overflows.
+    #[test]
+    fn cold_job_pacing_scales_floors_and_caps_the_pause() {
+        use std::time::Duration;
+        let p = ColdJobPacing::DEFAULT;
+        assert_eq!(p.pause_after(Duration::ZERO), p.min);
+        assert_eq!(
+            p.pause_after(Duration::from_millis(300)),
+            Duration::from_millis(300)
+        );
+        assert_eq!(p.pause_after(Duration::from_secs(60)), p.max);
+        assert_eq!(p.pause_after(Duration::MAX), p.max);
+        let odd = ColdJobPacing {
+            factor: u32::MAX,
+            min: Duration::from_secs(3),
+            max: Duration::from_secs(1),
+        };
+        assert_eq!(
+            odd.pause_after(Duration::from_secs(1)),
+            Duration::from_secs(3)
+        );
+    }
+
     fn shard() -> Arc<ReadStore> {
         Arc::new(ReadStore::open(None).expect("open in-memory read store"))
     }
@@ -2005,7 +3588,8 @@ mod tests {
             Box::leak(Box::new(tokio::sync::Semaphore::new(1)));
         let model = Arc::new(ReadModel::single_in_memory());
         let ran = Arc::new(AtomicBool::new(false));
-        let busy = model.shards[0].agent_search_guard().unwrap();
+        let topo = model.topo();
+        let busy = topo.shards[0].agent_search_guard().unwrap();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         arm_past_first_cancel_check(&model, ready_tx);
         let search = tokio::spawn(Arc::clone(&model).agent_search_cancellable(
@@ -2060,7 +3644,7 @@ mod tests {
                 move |n: i32| {
                     let (tx, rx) = std::sync::mpsc::channel();
                     std::thread::spawn(move || {
-                        let free = probe.shards[0].agent_search_guard().is_ok();
+                        let free = probe.topo().shards[0].agent_search_guard().is_ok();
                         let _ = tx.send(free);
                     });
                     let free = rx
@@ -2096,7 +3680,7 @@ mod tests {
         {
             let s = ReadStore::open(Some(&path)).expect("open");
             s.advance_exported(4).expect("advance");
-            record_store_exporting_phase(&s, ExportingPhase::Paused).expect("pause");
+            record_store_exporting_phase(&s, ExportingPhase::Paused, 1).expect("pause");
         }
         {
             let s = ReadStore::open(Some(&path)).expect("reopen");
@@ -2106,7 +3690,7 @@ mod tests {
                 exporting_compaction_watermark(s.exported_position() as u64, s.exporting_state().1),
                 4
             );
-            record_store_exporting_phase(&s, ExportingPhase::Exporting).expect("resume");
+            record_store_exporting_phase(&s, ExportingPhase::Exporting, 2).expect("resume");
         }
         let s = ReadStore::open(Some(&path)).expect("reopen");
         assert_eq!(s.exporting_state(), (ExportingPhase::Exporting, None));
@@ -2470,6 +4054,182 @@ mod tests {
         }
     }
 
+    /// #4309: the keyed process-id read and the SQL-aggregated groups agree
+    /// with the full definition listing across a lagging shard (the lagging
+    /// shard is consulted first, so its stale `is_latest` must not win).
+    #[test]
+    fn keyed_definition_reads_match_the_full_listing_across_lagging_shards() {
+        use nanobpmn_engine_core::ProcessBuilder;
+        let pd = |key: u64, id: &str, version: i32| Event::ProcessDeployed {
+            deployment_key: key,
+            process_definition_key: key,
+            version,
+            process: ProcessBuilder::new(id)
+                .start_event("s")
+                .end_event("e")
+                .connect("s", "e")
+                .build()
+                .unwrap(),
+        };
+        let lagging = shard();
+        let current = shard();
+        lagging.export(&[&pd(10, "p", 1), &pd(11, "q", 1)]).unwrap();
+        current
+            .export(&[&pd(10, "p", 1), &pd(11, "q", 1), &pd(20, "p", 2)])
+            .unwrap();
+        let model = ReadModel::from_shards(vec![(0, lagging), (1, current)]);
+        let all = model.process_definitions();
+
+        let mut want: Vec<(u64, String, bool)> = all
+            .iter()
+            .filter(|r| r.process_id == "p")
+            .map(|r| (r.key, r.process_id.clone(), r.is_latest))
+            .collect();
+        want.sort();
+        let mut got: Vec<(u64, String, bool)> = model
+            .process_definitions_by_process_ids(&["p".to_string(), "missing".to_string()])
+            .unwrap()
+            .iter()
+            .map(|r| (r.key, r.process_id.clone(), r.is_latest))
+            .collect();
+        got.sort();
+        assert_eq!(got, want);
+        assert_eq!(got, vec![(10, "p".into(), false), (20, "p".into(), true)]);
+        assert!(
+            model
+                .process_definitions_by_process_ids(&[])
+                .unwrap()
+                .is_empty()
+        );
+
+        let groups: Vec<(String, u64, i32, u64)> = model
+            .process_definition_groups()
+            .unwrap()
+            .into_iter()
+            .map(|g| {
+                (
+                    g.process_id,
+                    g.latest_key,
+                    g.latest_version,
+                    g.version_count,
+                )
+            })
+            .collect();
+        assert_eq!(
+            groups,
+            vec![("p".to_string(), 20, 2, 2), ("q".to_string(), 11, 1, 1)]
+        );
+    }
+
+    /// #4326 review: after v1 is deleted and v3 deployed, a lagging shard can
+    /// hold {v1, v2} while another holds {v2, v3}. The group count must be the
+    /// distinct versions across shards (3), as the versions listing reports.
+    #[test]
+    fn definition_group_count_is_distinct_versions_across_non_nested_shards() {
+        use nanobpmn_engine_core::ProcessBuilder;
+        let pd = |key: u64, version: i32| Event::ProcessDeployed {
+            deployment_key: key,
+            process_definition_key: key,
+            version,
+            process: ProcessBuilder::new("p")
+                .start_event("s")
+                .end_event("e")
+                .connect("s", "e")
+                .build()
+                .unwrap(),
+        };
+        let lagging = shard();
+        let current = shard();
+        lagging.export(&[&pd(10, 1), &pd(12, 2)]).unwrap();
+        current.export(&[&pd(12, 2), &pd(20, 3)]).unwrap();
+        let model = ReadModel::from_shards(vec![(0, lagging), (1, current)]);
+        let versions = model
+            .process_definitions_by_process_ids(&["p".to_string()])
+            .unwrap();
+        let groups = model.process_definition_groups().unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].latest_key, 20);
+        assert_eq!(groups[0].version_count, versions.len() as u64);
+        assert_eq!(groups[0].version_count, 3);
+    }
+
+    /// #4325 review: the bounded definition window is enforced on the
+    /// key-deduplicated union across shards, not per shard. Replicated rows fit
+    /// at the cap after dedup, a union of non-nested shards past the cap is
+    /// rejected even though each shard fits, and `is_latest` is re-derived
+    /// when a lagging shard is read first.
+    #[test]
+    fn definition_window_is_enforced_on_the_deduplicated_union() {
+        use nanobpmn_engine_core::ProcessBuilder;
+        let pd = |key: u64, version: i32| Event::ProcessDeployed {
+            deployment_key: key,
+            process_definition_key: key,
+            version,
+            process: ProcessBuilder::new("p")
+                .start_event("s")
+                .end_event("e")
+                .connect("s", "e")
+                .build()
+                .unwrap(),
+        };
+        // Lagging shard first: {v1, v2} vs {v1, v2, v3}; 3 distinct rows.
+        let lagging = shard();
+        let current = shard();
+        lagging.export(&[&pd(10, 1), &pd(11, 2)]).unwrap();
+        current
+            .export(&[&pd(10, 1), &pd(11, 2), &pd(12, 3)])
+            .unwrap();
+        let model = ReadModel::from_shards(vec![(0, lagging), (1, current)]);
+        let mut got: Vec<(u64, bool)> = model
+            .process_definitions_within(3)
+            .unwrap()
+            .expect("3 distinct rows fit a window of 3 after dedup")
+            .iter()
+            .map(|r| (r.key, r.is_latest))
+            .collect();
+        got.sort();
+        assert_eq!(got, vec![(10, false), (11, false), (12, true)]);
+        assert!(model.process_definitions_within(2).unwrap().is_none());
+
+        // Non-nested shards: each holds 2 (fits a window of 2), the union 3.
+        let a = shard();
+        let b = shard();
+        a.export(&[&pd(10, 1), &pd(11, 2)]).unwrap();
+        b.export(&[&pd(11, 2), &pd(12, 3)]).unwrap();
+        let model = ReadModel::from_shards(vec![(0, a), (1, b)]);
+        assert!(model.process_definitions_within(2).unwrap().is_none());
+        assert_eq!(
+            model.process_definitions_within(3).unwrap().unwrap().len(),
+            3
+        );
+    }
+
+    /// #4325 review: a shard-less observer serves the window from its
+    /// definition mirror, at the cap and rejecting past it.
+    #[test]
+    fn definition_window_reads_the_shardless_mirror() {
+        use nanobpmn_engine_core::ProcessBuilder;
+        let pd = |key: u64, version: i32| Event::ProcessDeployed {
+            deployment_key: key,
+            process_definition_key: key,
+            version,
+            process: ProcessBuilder::new("p")
+                .start_event("s")
+                .end_event("e")
+                .connect("s", "e")
+                .build()
+                .unwrap(),
+        };
+        let model = ReadModel::from_shards(Vec::new());
+        model
+            .replace_definition_mirror(&[pd(10, 1), pd(11, 2)])
+            .unwrap();
+        let rows = model.process_definitions_within(2).unwrap().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.iter().filter(|r| r.is_latest).count(), 1);
+        assert!(model.process_definitions_within(1).unwrap().is_none());
+    }
+
     /// #2284 shard lag: one shard holds p v1, another p v1+v2 (and likewise a
     /// DMN v1 vs v2). The merged listings must mark exactly one process version
     /// latest and return only the newest decision/DRG per id.
@@ -2543,6 +4303,228 @@ mod tests {
         let drgs = model.decision_requirements();
         assert_eq!(drgs.len(), 1);
         assert_eq!(drgs[0].version, 2);
+
+        // #4310: the bounded query-layer reads the search fallbacks use agree
+        // with the loader reconciled THEN filtered — the lagging shard's v1
+        // never surfaces, not even under a filter only it matches.
+        use nanobpmn_read_model::query::{Op, Predicate, Value};
+        let eq = |field: &str, v: Value| vec![Predicate::new(field, Op::Eq, vec![v])];
+        let dec = |p: &[Predicate]| {
+            let (rows, more) = model
+                .decision_definitions_matching(p, 100, &|_| true)
+                .unwrap();
+            assert!(!more);
+            rows.iter()
+                .map(|r| (r.decision_id.clone(), r.version))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(dec(&[]), vec![("d".to_string(), 2)]);
+        assert_eq!(
+            dec(&eq("decisionDefinitionId", Value::Text("d".into()))),
+            vec![("d".to_string(), 2)]
+        );
+        assert!(dec(&eq("version", Value::Int(1))).is_empty());
+        let drg = |p: &[Predicate]| {
+            let (rows, more) = model
+                .decision_requirements_matching(p, 100, &|_| true)
+                .unwrap();
+            assert!(!more);
+            rows.iter()
+                .map(|r| (r.drg_id.clone(), r.version))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(drg(&[]), vec![("drg".to_string(), 2)]);
+        assert!(drg(&eq("version", Value::Int(1))).is_empty());
+        // The cap bounds the read and reports that more rows match.
+        let (rows, more) = model
+            .decision_definitions_matching(&[], 0, &|_| true)
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(more);
+        // #4357 review: the cap counts reconciled rows — the id both shards
+        // hold (and the lagging shard's stale version) is one match, so a
+        // cap of one is not exceeded.
+        let (rows, more) = model
+            .decision_definitions_matching(&[], 1, &|_| true)
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(!more);
+        let (rows, more) = model
+            .decision_requirements_matching(&[], 1, &|_| true)
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(!more);
+        // #4357 review: the caller's residual (scope, advanced matcher)
+        // runs before the cap, so rows it rejects never exhaust it.
+        let (rows, more) = model
+            .decision_definitions_matching(&[], 0, &|_| false)
+            .unwrap();
+        assert!(rows.is_empty());
+        assert!(!more);
+    }
+
+    /// #4357 review: a bounded matching read pages a shard in chunks, and a
+    /// redeploy landing between two chunks moves an already-read id to a
+    /// higher key. Every chunk must read the same snapshot, so the search
+    /// fallbacks never return both versions of an id (a single shard skips
+    /// the cross-shard reconciliation) — for definitions and requirements.
+    #[test]
+    fn matching_reads_one_snapshot_across_chunks() {
+        use std::cell::Cell;
+
+        use nanobpmn_engine_core::dmn::DecisionRequirementsGraph;
+        let dmn = |key: u64, id: &str, version: i32| {
+            vec![
+                Event::DecisionRequirementsDeployed {
+                    deployment_key: key,
+                    decision_requirements_key: key,
+                    version,
+                    drg: DecisionRequirementsGraph {
+                        id: format!("drg-{id}"),
+                        name: id.to_string(),
+                        namespace: String::new(),
+                        decisions: Vec::new(),
+                        xml: String::new(),
+                    },
+                },
+                Event::DecisionDeployed {
+                    deployment_key: key,
+                    decision_requirements_key: key,
+                    decision_key: key + 1,
+                    decision_id: id.to_string(),
+                    decision_name: id.to_string(),
+                    version,
+                },
+            ]
+        };
+        let path = std::env::temp_dir().join(format!(
+            "nano-matching-snapshot-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let store = Arc::new(ReadStore::open(Some(&path)).expect("open file store"));
+        // `d` first, then fillers, so the first chunk (cap 2 -> chunk 3)
+        // holds `d` v1 and the redeploy lands after it.
+        for (key, id) in [(10u64, "d"), (20, "x1"), (30, "x2"), (40, "x3")] {
+            store
+                .export(&dmn(key, id, 1).iter().collect::<Vec<_>>())
+                .unwrap();
+        }
+        let model = ReadModel::from_shards(vec![(0, Arc::clone(&store))]);
+        let redeploy = |done: &Cell<bool>| {
+            if !done.replace(true) {
+                store
+                    .export(&dmn(100, "d", 2).iter().collect::<Vec<_>>())
+                    .unwrap();
+            }
+        };
+        let done = Cell::new(false);
+        let (rows, _) = model
+            .decision_definitions_matching(&[], 2, &|r| {
+                redeploy(&done);
+                r.decision_id == "d"
+            })
+            .unwrap();
+        assert!(done.get());
+        assert_eq!(rows.len(), 1, "one version of `d`, never both");
+
+        let done = Cell::new(false);
+        store
+            .export(&dmn(50, "x4", 1).iter().collect::<Vec<_>>())
+            .unwrap();
+        let redeploy_drg = |done: &Cell<bool>| {
+            if !done.replace(true) {
+                store
+                    .export(&dmn(200, "x1", 2).iter().collect::<Vec<_>>())
+                    .unwrap();
+            }
+        };
+        let (rows, _) = model
+            .decision_requirements_matching(&[], 2, &|r| {
+                redeploy_drg(&done);
+                r.drg_id == "drg-x1"
+            })
+            .unwrap();
+        assert!(done.get());
+        assert_eq!(rows.len(), 1, "one version of `drg-x1`, never both");
+        drop(model);
+        drop(store);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    /// #4357 review: both definition shards supply `d` v1, then one moves to
+    /// v2 before reconciliation probes. The id must not vanish: the newer
+    /// row is collected when it matches, for definitions and requirements.
+    #[test]
+    fn matching_reconciliation_keeps_an_id_redeployed_after_collection() {
+        use std::cell::Cell;
+
+        use nanobpmn_engine_core::dmn::DecisionRequirementsGraph;
+        let dmn = |key: u64, version: i32| {
+            vec![
+                Event::DecisionRequirementsDeployed {
+                    deployment_key: key,
+                    decision_requirements_key: key,
+                    version,
+                    drg: DecisionRequirementsGraph {
+                        id: "drg".to_string(),
+                        name: "drg".to_string(),
+                        namespace: String::new(),
+                        decisions: Vec::new(),
+                        xml: String::new(),
+                    },
+                },
+                Event::DecisionDeployed {
+                    deployment_key: key,
+                    decision_requirements_key: key,
+                    decision_key: key + 1,
+                    decision_id: "d".to_string(),
+                    decision_name: "d".to_string(),
+                    version,
+                },
+            ]
+        };
+        for requirements in [false, true] {
+            let a = shard();
+            let b = shard();
+            for s in [&a, &b] {
+                s.export(&dmn(10, 1).iter().collect::<Vec<_>>()).unwrap();
+            }
+            let model = ReadModel::from_shards(vec![(0, Arc::clone(&a)), (1, b)]);
+            let calls = Cell::new(0usize);
+            // The second `keep` call is the last shard's collected v1 row:
+            // advance the first (already collected) shard to v2 then.
+            let advance = || {
+                calls.set(calls.get() + 1);
+                if calls.get() == 2 {
+                    a.export(&dmn(20, 2).iter().collect::<Vec<_>>()).unwrap();
+                }
+            };
+            let versions: Vec<i32> = if requirements {
+                let (rows, _) = model
+                    .decision_requirements_matching(&[], 100, &|_| {
+                        advance();
+                        true
+                    })
+                    .unwrap();
+                rows.iter().map(|r| r.version).collect()
+            } else {
+                let (rows, _) = model
+                    .decision_definitions_matching(&[], 100, &|_| {
+                        advance();
+                        true
+                    })
+                    .unwrap();
+                rows.iter().map(|r| r.version).collect()
+            };
+            assert!(calls.get() >= 2);
+            assert_eq!(versions, vec![2], "requirements={requirements}");
+        }
     }
 
     /// The bounded newest-first page merges shards exactly like a full

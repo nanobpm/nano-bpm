@@ -91,6 +91,8 @@ pub struct Gen {
     scenario: &'static str,
     /// Per recorded entry (parallel to `entries`): its scenario label.
     labels: Vec<&'static str>,
+    /// The runtime envelope this corpus is generated under.
+    runtime: Runtime,
 }
 
 impl Default for Gen {
@@ -115,6 +117,8 @@ impl Gen {
         engine.set_start_dispatch_ack(runtime.event_gateway_runtime());
         // #3080: and names an identical redeployment's reused definition.
         engine.set_deployment_reused_definition(runtime.event_gateway_runtime());
+        // #4222: and applies an ad-hoc sub-process's own output mappings.
+        engine.set_adhoc_container_outputs(runtime.event_gateway_runtime());
         engine.set_boundary_canceling_listeners(runtime.event_gateway_runtime());
         Self {
             engine,
@@ -126,6 +130,7 @@ impl Gen {
             outcomes: Vec::new(),
             scenario: "setup",
             labels: Vec::new(),
+            runtime,
         }
     }
 
@@ -767,6 +772,9 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
     // continuation finds nothing pending and applies as a no-op (a duplicate
     // proposal after the chain cleared, e.g. across a leader change).
     g.push_ok_json(json!({"ContinueFanout": {"key": 1}}));
+    // #3597: the corpus never enables the enforcement policy, so the leader's
+    // downgrade fence applies as a no-op.
+    g.push_ok_json(json!("FenceEnforcementPolicy"));
     g.push_json(json!({"CorrelateMessage": {
         "message_name": "kickoff", "correlation_key": "", "variables": {}
     }}));
@@ -1359,9 +1367,16 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
     // #3276: the replicated exporting phase (pause, then resume).
     g.push(Command::SetExportingPhase {
         phase: nanobpmn_engine_core::ExportingPhase::Paused,
+        revision: 1,
     });
     g.push(Command::SetExportingPhase {
         phase: nanobpmn_engine_core::ExportingPhase::Exporting,
+        revision: 2,
+    });
+    // #3427: a stale revision is ignored.
+    g.push(Command::SetExportingPhase {
+        phase: nanobpmn_engine_core::ExportingPhase::Paused,
+        revision: 1,
     });
     // #2387: the staged-install upgrade latch (one-way, idempotent).
     g.push(Command::ActivateDeploymentInstallStaging {});
@@ -1720,6 +1735,23 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
             "retries": 1, "afterNonGlobal": true, "priority": 0, "source": "API"}
     }}));
     g.push_json(json!({"DeleteGlobalTaskListener": {"id": "audit", "distributed": false}}));
+    // #3606: the authoritative delete above is revision 3 and pending; a
+    // stale distributed copy (revision 2) is a no-op against the tombstone,
+    // and the acknowledgement clears the pending distribution. The stale
+    // create is post-latch only: the previous release ignores `revision` and
+    // would apply it, an intended divergence the same-release cells check.
+    // The acknowledgement stays in both corpora (variant coverage); the
+    // previous release cannot decode it, so compatibility filtering drops it.
+    if g.runtime == Runtime::PostLatch {
+        g.push_json(json!({"CreateGlobalTaskListener": {
+            "listener": {"id": "audit", "jobType": "audit-job-2", "eventTypes": ["completing"],
+                "retries": 1, "afterNonGlobal": true, "priority": 0, "source": "API"},
+            "distributed": true, "revision": 2
+        }}));
+    }
+    g.push_json(json!({"AcknowledgeDistribution": {
+        "target": {"GlobalTaskListener": {"id": "audit"}}, "revision": 3
+    }}));
 
     // ---- Identical redeployment (#3080) -------------------------------------
     // Redeploying the unchanged `floats` process (never revised) emits no `ProcessDeployed`.
@@ -1780,6 +1812,9 @@ fn routed_protocol_entries() -> Vec<Command> {
         .expect("routed");
     let mut instance_partition = Engine::with_partition(0);
     instance_partition.set_num_partitions(NUM_PARTITIONS);
+    // #3927: the leader's replicated decision that every member records the
+    // subscribing process id, so the routed open carries it.
+    instance_partition.set_subscription_process_id(true);
     let mut message_partition = Engine::with_partition(1);
     message_partition.set_num_partitions(NUM_PARTITIONS);
     instance_partition

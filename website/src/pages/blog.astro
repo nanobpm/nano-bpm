@@ -1,0 +1,6 @@
+---
+import Site from '../layouts/Site.astro';
+import {blogIndexHtml} from '../../presentation.mjs';
+const {title,body} = blogIndexHtml();
+---
+<Site title={title}><Fragment set:html={body} /></Site>

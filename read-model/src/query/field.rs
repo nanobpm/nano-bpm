@@ -74,15 +74,106 @@ pub struct FieldDecl {
 pub struct ResourceDecl {
     pub name: &'static str,
     pub table: &'static str,
-    /// The unique INTEGER key column; the keyset tie-breaker.
+    /// The unique INTEGER key column (or [`ROWID`](super::compiler::ROWID)):
+    /// the row handle phase 2 fetches by and, when [`Self::identity`] is
+    /// empty, the keyset tie-breaker.
     pub key_column: &'static str,
+    /// A text or composite row identity (#3759): declared field names whose
+    /// values together are unique and NOT NULL on every row. When non-empty
+    /// they, not the key, break sort ties (each ascending, appended after the
+    /// requested sort), so a cursor is positioned by the identity's values
+    /// and stays valid even when the row's key (e.g. its `rowid`) changes.
+    pub identity: &'static [&'static str],
     pub fields: &'static [FieldDecl],
+    /// Literal guards that let SQLite use a partial index (see
+    /// [`LiteralGuard`]).
+    pub guards: &'static [LiteralGuard],
+    /// How the cost-scaling guard seeds a field whose declared column is an
+    /// expression over several table columns (see [`FieldSeed`]).
+    pub seeds: &'static [FieldSeed],
+}
+
+/// How the cost-scaling guard (#3982, #4181) writes table columns so that a
+/// field declared as an expression reads `1` or `0` on a row. Declared next
+/// to the field; the guard checks after seeding that the field's declared
+/// expression agrees with every row it wrote, so a seed cannot drift from
+/// its expression.
+#[derive(Clone, Copy, Debug)]
+pub struct FieldSeed {
+    /// The declared field (by name) the seed writes.
+    pub field: &'static str,
+    pub seed: ExprSeed,
+}
+
+/// The shape of a seedable boolean expression field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExprSeed {
+    /// `(column IS NOT NULL)`: `1` iff the nullable `column` holds a value.
+    NotNull { column: &'static str },
+    /// `1` iff the row's `version` is the greatest among the rows sharing
+    /// its `group` (a correlated `MAX(version)` per group).
+    LatestInGroup {
+        group: &'static str,
+        version: &'static str,
+    },
+}
+
+impl ExprSeed {
+    /// Whether the seed writes the table column `name`.
+    pub fn writes(&self, name: &str) -> bool {
+        match *self {
+            Self::NotNull { column } => column == name,
+            Self::LatestInGroup { group, version } => group == name || version == name,
+        }
+    }
+}
+
+/// A redundant literal `WHERE` term the compiler adds when it is implied.
+///
+/// Filter values are bound parameters, and SQLite can only use a partial
+/// index when the query's `WHERE` provably implies the index's predicate,
+/// which it never proves through a `?`. When an `=`/`IN` predicate on
+/// `field` uses only values in `values`, the compiler also emits
+/// [`LiteralGuard::sql`] (`column IN (v, …)`). The bound values already imply
+/// that term, so results are unchanged, and a partial index declared with the
+/// same predicate becomes usable (#3978: open-state job searches read the
+/// open jobs, not every job ever completed).
+#[derive(Clone, Copy, Debug)]
+pub struct LiteralGuard {
+    /// The declared field (by name) the guard applies to.
+    pub field: &'static str,
+    /// The integer values the guard covers.
+    pub values: &'static [i64],
+}
+
+impl LiteralGuard {
+    /// The literal term, `column IN (v1, v2, …)`, for `column` (the field's
+    /// declared column). A partial index serving this guard must use exactly
+    /// this string as its `where_clause`.
+    pub fn sql(&self, column: &str) -> String {
+        let vs: Vec<String> = self.values.iter().map(i64::to_string).collect();
+        format!("{column} IN ({})", vs.join(", "))
+    }
+
+    /// Whether `values` are all integers inside the guard's set (and there
+    /// is at least one), so the literal term is implied by them.
+    pub fn implied_by(&self, values: &[Value]) -> bool {
+        !values.is_empty()
+            && values
+                .iter()
+                .all(|v| matches!(v, Value::Int(i) if self.values.contains(i)))
+    }
 }
 
 impl ResourceDecl {
     /// The declared field called `name`.
     pub fn field(&self, name: &str) -> Option<&'static FieldDecl> {
         self.fields.iter().find(|f| f.name == name)
+    }
+
+    /// The declared [`ExprSeed`] of field `name`, if any.
+    pub fn seed(&self, name: &str) -> Option<ExprSeed> {
+        self.seeds.iter().find(|s| s.field == name).map(|s| s.seed)
     }
 }
 

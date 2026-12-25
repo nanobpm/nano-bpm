@@ -47,19 +47,19 @@ use crate::migration_progress::{MigrationProgress, SnapshotOutcome};
 /// The active segment keeps the historical journal name so an existing
 /// single-file data dir is adopted unchanged.
 pub const ACTIVE_NAME: &str = "journal.jsonl";
-const SEG_PREFIX: &str = "journal.seg.";
-const SEG_SUFFIX: &str = ".jsonl";
-const SNAP_PREFIX: &str = "snapshot.";
-const SNAP_SUFFIX: &str = ".bin";
-const HEAD_NAME: &str = "journal.head";
+pub(crate) const SEG_PREFIX: &str = "journal.seg.";
+pub(crate) const SEG_SUFFIX: &str = ".jsonl";
+pub(crate) const SNAP_PREFIX: &str = "snapshot.";
+pub(crate) const SNAP_SUFFIX: &str = ".bin";
+pub(crate) const HEAD_NAME: &str = "journal.head";
 /// Combined per-partition snapshot for the multi-partition shared-WAL path.
-const MULTI_SNAP_NAME: &str = "msnapshot.bin";
+pub(crate) const MULTI_SNAP_NAME: &str = "msnapshot.bin";
 /// Per-partition head: the active segment's per-partition cumulative start counts
 /// (recovers `per_partition_active_start` when every sealed segment is compacted).
-const PPHEAD_NAME: &str = "journal.pphead";
+pub(crate) const PPHEAD_NAME: &str = "journal.pphead";
 /// Per-sealed-segment sidecar suffix carrying that segment's per-partition
 /// cumulative START counts (its `end` counts are derived by demuxing on recovery).
-const PP_META_SUFFIX: &str = ".ppmeta";
+pub(crate) const PP_META_SUFFIX: &str = ".ppmeta";
 
 /// Default seal threshold for the active segment (128 MiB). Tunable via
 /// `NANOBPMN_JOURNAL_SEGMENT_BYTES`; `0` disables size-based sealing (segments
@@ -391,6 +391,94 @@ fn decode_segment_bytes(path: &Path, tail: TailPolicy) -> io::Result<Vec<u8>> {
         ));
     }
     Ok(records.into_iter().flat_map(|r| r.bytes).collect())
+}
+
+/// Streams the first `want` events of a journal segment from `src` into
+/// `dst` (#4329 base copy), one physical record at a time, so memory stays
+/// bounded by one record whatever the segment size. A record that lies wholly
+/// inside the prefix is copied verbatim (its frame and checksum included);
+/// the record that straddles `want` is cut into its first lines, written as
+/// plaintext journal lines (a format every reader accepts). Returns the events
+/// copied, fewer than `want` only when `src` ends first. A damaged record
+/// before the end of the prefix fails closed.
+pub(crate) fn copy_segment_prefix(
+    src: &mut impl io::BufRead,
+    dst: &mut impl Write,
+    want: u64,
+) -> io::Result<u64> {
+    let mut copied = 0u64;
+    while copied < want {
+        let Some(&first) = src.fill_buf()?.first() else {
+            break;
+        };
+        let mut raw = Vec::new();
+        if first == FRAME_MAGIC {
+            let mut header = [0u8; FRAME_HEADER_LEN + FRAME_CRC_LEN];
+            let header_len = {
+                if src
+                    .by_ref()
+                    .take(FRAME_HEADER_LEN as u64)
+                    .read_to_end(&mut raw)?
+                    < FRAME_HEADER_LEN
+                {
+                    break;
+                }
+                header[..FRAME_HEADER_LEN].copy_from_slice(&raw[..FRAME_HEADER_LEN]);
+                if codec_has_crc(header[1]) {
+                    FRAME_HEADER_LEN + FRAME_CRC_LEN
+                } else {
+                    FRAME_HEADER_LEN
+                }
+            };
+            let rest = (header_len - FRAME_HEADER_LEN) as u64
+                + u64::from(u32::from_le_bytes([
+                    header[6], header[7], header[8], header[9],
+                ]));
+            if src.by_ref().take(rest).read_to_end(&mut raw)? as u64 != rest {
+                break;
+            }
+        } else {
+            src.read_until(b'\n', &mut raw)?;
+            if raw.last() != Some(&b'\n') {
+                break;
+            }
+        }
+        let (records, incomplete) = decode_segment_records(&raw)?;
+        let [record] = records.as_slice() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "journal record could not be decoded during the base copy",
+            ));
+        };
+        if incomplete || !record.intact {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "damaged journal record during the base copy",
+            ));
+        }
+        if !has_content(&record.bytes) {
+            dst.write_all(&raw)?;
+            continue;
+        }
+        let text = std::str::from_utf8(&record.bytes)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let lines: Vec<&str> = text.split('\n').filter(|l| !l.trim().is_empty()).collect();
+        let left = want - copied;
+        if lines.len() as u64 <= left {
+            dst.write_all(&raw)?;
+            copied += lines.len() as u64;
+        } else {
+            for line in lines
+                .iter()
+                .take(usize::try_from(left).unwrap_or(usize::MAX))
+            {
+                dst.write_all(line.as_bytes())?;
+                dst.write_all(b"\n")?;
+            }
+            copied = want;
+        }
+    }
+    Ok(copied)
 }
 
 /// The fail-closed error for an incomplete physical record in a SEALED
@@ -970,7 +1058,7 @@ impl ActiveSegment {
 /// fsync a directory so a contained rename/create is durable. Best-effort:
 /// directory fsync is unsupported on some platforms (e.g. Windows), where the
 /// rename is durable by other means.
-fn fsync_dir(dir: &Path) {
+pub(crate) fn fsync_dir(dir: &Path) {
     if let Ok(f) = File::open(dir) {
         let _ = f.sync_all();
     }
@@ -1081,11 +1169,11 @@ const STREAMING_SNAPSHOT_FORMAT_VERSION: u32 = 3;
 /// Data-dir file holding this durable lifetime's incarnation id (see
 /// [`SnapshotHeader::incarnation`]). Generated once per data dir and stamped
 /// into every snapshot header.
-const INCARNATION_NAME: &str = "journal.incarnation";
+pub(crate) const INCARNATION_NAME: &str = "journal.incarnation";
 
 /// Infix marking a [`unique_tmp_path`] staging file, so recovery can sweep the
 /// leftovers of a crash mid-write.
-const UNIQUE_TMP_INFIX: &str = ".stage-";
+pub(crate) const UNIQUE_TMP_INFIX: &str = ".stage-";
 
 /// A staging path for an atomic `tmp + rename` publish of `path` that is unique
 /// per process AND per call (#1405): two concurrent publishers of the same file
@@ -1537,7 +1625,8 @@ pub fn multi_snapshot_format_version<'a>(
         .map(nanobpmn_engine_core::State::snapshot_format_version)
         .max()
         .unwrap_or(nanobpmn_engine_core::snapshot_format_version(
-            false, false, false, false, false, false, false,
+            false, false, false, false, false, false, false, false, false, false, false, false,
+            false,
         ))
 }
 
@@ -1656,12 +1745,12 @@ pub fn peek_snapshot_format_version(path: &Path) -> io::Result<Option<u32>> {
     Ok(Some(header.format_version))
 }
 
-fn is_seg_file(name: &str) -> Option<u64> {
+pub(crate) fn is_seg_file(name: &str) -> Option<u64> {
     let rest = name.strip_prefix(SEG_PREFIX)?.strip_suffix(SEG_SUFFIX)?;
     rest.parse::<u64>().ok()
 }
 
-fn is_snap_file(name: &str) -> Option<u64> {
+pub(crate) fn is_snap_file(name: &str) -> Option<u64> {
     let rest = name.strip_prefix(SNAP_PREFIX)?.strip_suffix(SNAP_SUFFIX)?;
     rest.parse::<u64>().ok()
 }
@@ -2431,7 +2520,7 @@ fn cold_name(dir: &Path, start: u64, end: u64) -> PathBuf {
 }
 
 /// Parses a cold-archive filename into its `(start, end)` global event range.
-fn is_cold_file(name: &str) -> Option<(u64, u64)> {
+pub(crate) fn is_cold_file(name: &str) -> Option<(u64, u64)> {
     let rest = name.strip_prefix(COLD_PREFIX)?.strip_suffix(COLD_SUFFIX)?;
     let (start, end) = rest.split_once('.')?;
     Some((start.parse::<u64>().ok()?, end.parse::<u64>().ok()?))
@@ -2709,6 +2798,113 @@ fn cold_retained_run<T>(
 /// below the backfill `floor`.
 fn below(floor: u64, start: u64) -> usize {
     usize::try_from(floor.saturating_sub(start)).unwrap_or(usize::MAX)
+}
+
+/// Reads the next chunk of `partition`'s events at positions `[from, to)` of
+/// the live shared multi-partition log (#3624): the events of the first
+/// segment that holds position `from`, starting exactly at `from` and capped
+/// at `to`. A hard-paused exporter re-reads its held suffix this way on resume
+/// instead of keeping it in memory, one segment at a time, so a resume never
+/// needs more memory than one segment's events.
+///
+/// Positions are the partition's cumulative event counts, the same unit as
+/// [`crate::journal::ExportBatch::position`] and the shard's exported
+/// position. Never returns an empty chunk for a non-empty range: an `Err`
+/// means the range is not readable right now (a seal raced the read, the
+/// writer has not appended it yet) or no longer exists (compacted away); the
+/// caller retries.
+pub fn read_partition_chunk(
+    shared: &SegShared,
+    partition: u64,
+    from: u64,
+    to: u64,
+) -> io::Result<Vec<Event>> {
+    if from >= to {
+        return Ok(Vec::new());
+    }
+    let num_partitions = shared.partitions();
+    // The single-partition log is untagged and indexed by absolute position.
+    let single = num_partitions == 0;
+    let Some(slot) = usize::try_from(partition)
+        .ok()
+        .filter(|p| if single { *p == 0 } else { *p < num_partitions })
+    else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("partition {partition} is not tracked by this log"),
+        ));
+    };
+    let read = |path: &Path, tail: TailPolicy| -> io::Result<Vec<Event>> {
+        if single {
+            read_segment_with(path, tail, decode_journal_event).map(|(events, _)| events)
+        } else {
+            read_segment_events_tagged_with(path, num_partitions, tail)
+                .map(|tagged| only_partition(tagged, partition))
+        }
+    };
+    let active_start_now = || {
+        if single {
+            shared.active_start.load(Ordering::Acquire)
+        } else {
+            shared.per_partition_active_start[slot].load(Ordering::Acquire)
+        }
+    };
+    let sealed: Vec<SealedSeg> = shared
+        .sealed
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let active_start = active_start_now();
+    let (seg_start, events) = if from >= active_start {
+        let events = read(&shared.active_path, TailPolicy::DropTorn)?;
+        // A seal between the load and the read swapped the active file.
+        if active_start_now() != active_start {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "the active segment was sealed during the read",
+            ));
+        }
+        (active_start, events)
+    } else {
+        let seg_end = |s: &SealedSeg| {
+            if single {
+                Some(s.end)
+            } else {
+                s.per_partition_end.get(slot).copied()
+            }
+        };
+        let Some((seg, end)) = sealed
+            .iter()
+            .filter_map(|s| seg_end(s).map(|end| (s, end)))
+            .find(|(_, end)| *end > from)
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                format!("no segment holds position {from} of partition {partition} yet"),
+            ));
+        };
+        let events = read(&seg.path, TailPolicy::Strict)?;
+        (end.saturating_sub(events.len() as u64), events)
+    };
+    if from < seg_start {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "position {from} of partition {partition} is below the retained log \
+                 (segment starts at {seg_start})"
+            ),
+        ));
+    }
+    let skip = usize::try_from(from - seg_start).unwrap_or(usize::MAX);
+    let take = usize::try_from(to - from).unwrap_or(usize::MAX);
+    let chunk: Vec<Event> = events.into_iter().skip(skip).take(take).collect();
+    if chunk.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            format!("position {from} of partition {partition} is not in the log yet"),
+        ));
+    }
+    Ok(chunk)
 }
 
 /// Keeps only `partition`'s events of a tagged (shared-writer) read.
@@ -3971,7 +4167,7 @@ pub fn catch_up_shard_legacy(
         redeliver = route_tail(shard, &refs, route)?;
     }
     // #2278: only once the tail `state` reflects has replayed.
-    shard.reconcile_engine_deletions(state)?;
+    reconcile_deletions_after_tail(shard, state, route, &redeliver)?;
     Ok(LegacyCatchUp {
         backfilled,
         redeliver,
@@ -4017,6 +4213,26 @@ fn tail_is_phase_gated(shard: &crate::readstore::ReadStore, tail: &[&Event]) -> 
         || tail
             .iter()
             .any(|e| matches!(e, Event::ExportingPhaseSet { .. }))
+}
+
+/// Reconciles the engine's deletions (#2278) once the tail `state` reflects
+/// has replayed. A local tail [`route_tail`] handed to the exporting-phase
+/// gate has NOT replayed yet (the gate may hold a suffix of it behind a hard
+/// pause), so the reconcile is deferred to the sink's `boot_redelivered`,
+/// which the exporter calls only once the whole boot tail, held suffix
+/// included, was delivered (#3448).
+fn reconcile_deletions_after_tail(
+    shard: &crate::readstore::ReadStore,
+    state: &nanobpmn_engine_core::State,
+    route: TailRoute,
+    routed: &[Event],
+) -> rusqlite::Result<()> {
+    if route == TailRoute::Local && !routed.is_empty() {
+        shard.defer_engine_deletions(state)?;
+    } else {
+        shard.reconcile_engine_deletions(state)?;
+    }
+    Ok(())
 }
 
 /// The single canonical routing of a `Resume` tail: project locally, or return
@@ -4101,7 +4317,7 @@ pub fn catch_up_shard(
             // snapshot reflects has replayed (an earlier removal could drop a
             // row a replayed event still reads, e.g. a migration target).
             if let Some(state) = reseed_state {
-                shard.reconcile_engine_deletions(state)?;
+                reconcile_deletions_after_tail(shard, state, route, &redeliver)?;
             }
         }
         CatchUpPlan::RebuildFromSurviving => {
@@ -4235,7 +4451,7 @@ pub fn reseed_from_adopted_state(
 /// A marker that survives a restart makes boot catch-up reconcile the shard
 /// from the recovered engine state, so a crash between adoption and the
 /// exporter's reconcile never leaves the snapshot-only state unprojected.
-const RESEED_PENDING_PREFIX: &str = "read-model-reseed-pending-p";
+pub(crate) const RESEED_PENDING_PREFIX: &str = "read-model-reseed-pending-p";
 
 /// Durably records that `partition`'s read model must be reconciled with an
 /// adopted snapshot (#2589), together with the adopted `state` itself: the
@@ -4482,6 +4698,44 @@ fn reseed_is_based(marker: &Path) -> bool {
     based_path(marker).exists()
 }
 
+/// Boot step before the tail replays or any pending adoption marker is
+/// restored (#3971): a legacy recorded pause (revision 0, written before
+/// #3971 recorded revisions) adopts the recovered engine `state`'s exporting
+/// revision, so every replayed phase change and restored marker is ordered
+/// against it. A no-op without a recovered state or pending marker.
+///
+/// The recovered engine can predate an adoption that was never checkpointed
+/// as the recovery base (#3971 review r5001294897): its pending marker
+/// (under `pending`, the journal directory and partition) then carries a
+/// newer phase change than the engine. The newest revision among the engine
+/// state and every pending marker's state is the one adopted, so a replayed
+/// pre-fence cycle stays stale against it.
+pub fn adopt_legacy_exporting_revision(
+    shard: &crate::readstore::ReadStore,
+    state: Option<&nanobpmn_engine_core::State>,
+    pending: Option<(&Path, u64)>,
+) -> io::Result<()> {
+    let mut newest = state.map(|s| (s.exporting_phase, s.exporting_revision));
+    if let Some((dir, partition)) = pending {
+        for path in pending_reseeds(dir, partition)? {
+            let marker = read_reseed_pending(&path)?;
+            let candidate = (
+                marker.state.exporting_phase,
+                marker.state.exporting_revision,
+            );
+            if newest.is_none_or(|(_, r)| candidate.1 > r) {
+                newest = Some(candidate);
+            }
+        }
+    }
+    if let Some((phase, revision)) = newest {
+        shard
+            .adopt_engine_exporting_revision(phase, revision)
+            .map_err(io::Error::other)?;
+    }
+    Ok(())
+}
+
 /// Boot step that must run BEFORE [`catch_up_shard`] replays the surviving
 /// tail (#2589 review): finishes every runtime snapshot adoption whose
 /// reconcile never committed before the restart (its marker survived), in
@@ -4505,9 +4759,9 @@ pub fn restore_pending_reseeds_before_tail(
     floor: u64,
     surviving: &[&Event],
     route: TailRoute,
-) -> io::Result<()> {
+) -> io::Result<crate::readstore::BootPhases> {
     if route != TailRoute::Local {
-        return Ok(());
+        return restore_pending_phase_for_redelivery(shard, dir, partition, floor, surviving);
     }
     let end = floor.saturating_add(surviving.len() as u64);
     for path in pending_reseeds(dir, partition)? {
@@ -4548,12 +4802,79 @@ pub fn restore_pending_reseeds_before_tail(
             shard.export(&surviving[lo..hi]).map_err(io::Error::other)?;
         }
         reseed_from_adopted_state(shard, &marker.state).map_err(io::Error::other)?;
+        // #3430 review: the adoption's phase never reaches the exporting gate
+        // when its marker is restored here (no snapshot batch is replayed and
+        // the phase events below the fence are skipped), so record it now,
+        // before the cursor passes the fence: a paused snapshot stays paused,
+        // holding compaction at the pre-fence cursor.
+        // #3971: an older marker than the recorded phase is rejected by its
+        // revision, so it can never lift a newer pause's hold.
+        shard
+            .record_exporting_phase_at_cursor(
+                marker.state.exporting_phase,
+                marker.state.exporting_revision,
+            )
+            .map_err(io::Error::other)?;
         let cursor = shard.exported_position() as u64;
         let skip =
             usize::try_from(marker.fence.saturating_sub(cursor)).map_err(io::Error::other)?;
         shard.advance_exported(skip).map_err(io::Error::other)?;
     }
-    Ok(())
+    Ok(Vec::new())
+}
+
+/// [`TailRoute::Redeliver`] half of [`restore_pending_reseeds_before_tail`]
+/// (#3430 review): the local shard is only the remote watermark store, so no
+/// row is projected and no acknowledgement is advanced, but each pending
+/// adoption's exporting phase must govern the redelivered tail from its fence
+/// on. When the cursor already sits at the fence, below the surviving tail
+/// (the events up to the fence are gone), or the surviving events between the
+/// cursor and the fence hold no phase event, the adopted phase governs the
+/// whole tail ahead of the fence too, so it is recorded at the cursor now.
+/// Otherwise those pre-fence phase events must pass the gate first, so the
+/// adopted phase is returned as a boot-tail phase change at the fence's offset
+/// into the redelivered tail (which starts at the cursor): the gate applies it
+/// after them and before every event past the fence, whichever phase they set.
+fn restore_pending_phase_for_redelivery(
+    shard: &crate::readstore::ReadStore,
+    dir: &Path,
+    partition: u64,
+    floor: u64,
+    surviving: &[&Event],
+) -> io::Result<crate::readstore::BootPhases> {
+    let end = floor.saturating_add(surviving.len() as u64);
+    let mut at_fence = Vec::new();
+    for path in pending_reseeds(dir, partition)? {
+        let marker = read_reseed_pending(&path)?;
+        let cursor = shard.exported_position() as u64;
+        if cursor > marker.fence {
+            continue;
+        }
+        if cursor < marker.fence && cursor >= floor {
+            let lo = span(floor, cursor)?;
+            let hi = span(floor, marker.fence.min(end))?;
+            let carries_phase = surviving
+                .get(lo..hi)
+                .unwrap_or(&[])
+                .iter()
+                .any(|e| matches!(e, Event::ExportingPhaseSet { .. }));
+            if carries_phase {
+                at_fence.push((
+                    hi.saturating_sub(lo),
+                    marker.state.exporting_phase,
+                    marker.state.exporting_revision,
+                ));
+                continue;
+            }
+        }
+        shard
+            .record_exporting_phase_at_cursor(
+                marker.state.exporting_phase,
+                marker.state.exporting_revision,
+            )
+            .map_err(io::Error::other)?;
+    }
+    Ok(at_fence)
 }
 
 /// Offset of absolute position `to` into a surviving tail starting at `floor`.
@@ -4593,46 +4914,100 @@ fn restore_terminal_archive_below_floor(
 /// the recovered boot engine `state` (idempotent) and clears the markers,
 /// only after that commits. With [`TailRoute::Redeliver`] the local shard is
 /// not the projection (the tail is re-shipped to the remote sink, whose
-/// reconcile is a no-op), so the markers are only cleared. Returns whether a
-/// reconcile ran.
+/// reconcile is a no-op), so only the markers whose fence the watermark has
+/// reached are cleared; the rest stay durable until a later boot sees the
+/// watermark past them. Returns whether a reconcile ran.
+///
+/// `tail_gated` is whether boot catch-up handed a local tail to the
+/// exporting-phase gate instead of projecting it (a non-empty
+/// [`catch_up_shard`] result with [`TailRoute::Local`]). That tail is not
+/// projected yet (a hard pause may hold it indefinitely), so reconciling the
+/// full recovered state now would push post-fence changes into the
+/// projection behind the pause's back (#3971): the reconcile and the marker
+/// cleanup are deferred to a later boot whose tail is projected. The
+/// decision is the pure kernel [`nanobpmn_engine_core::finish_reseeds`].
 pub fn finish_pending_reseeds(
     shard: &crate::readstore::ReadStore,
     dir: &Path,
     partition: u64,
     state: Option<&nanobpmn_engine_core::State>,
     route: TailRoute,
+    tail_gated: bool,
 ) -> io::Result<bool> {
+    use nanobpmn_engine_core::{FinishRoute, ReseedFinish};
     let pending = pending_reseeds(dir, partition)?;
-    if pending.is_empty() {
-        return Ok(false);
-    }
     // #2589 review: a crash after the marker was written but before its
     // adoption became the recovery base boots an engine OLDER than the
     // adopted state the marker restored. Reconciling that state would
     // terminate the adoption's active elements, and a later re-adoption
     // cannot reopen terminal rows, so defer: keep the markers (the restored
     // snapshot rows stand) until an authoritative adoption supersedes them.
-    if route == TailRoute::Local
-        && pending
-            .last()
-            .is_some_and(|newest| !reseed_is_based(newest))
-    {
-        tracing::warn!(
-            partition,
-            "read-model reconcile deferred: the newest adopted snapshot was never \
-             checkpointed as the recovery base (#2589)"
-        );
-        return Ok(false);
-    }
-    let mut ran = false;
-    if let (TailRoute::Local, Some(state)) = (route, state) {
-        reseed_from_adopted_state(shard, state).map_err(io::Error::other)?;
-        ran = true;
-    }
+    let newest_based = pending.last().is_some_and(|newest| reseed_is_based(newest));
+    let finish_route = match route {
+        TailRoute::Local => FinishRoute::Local,
+        TailRoute::Redeliver => FinishRoute::Redeliver,
+    };
+    let decision = nanobpmn_engine_core::finish_reseeds(
+        !pending.is_empty(),
+        finish_route,
+        newest_based,
+        tail_gated,
+        state.is_some(),
+    );
+    let (ran, watermark) = match decision {
+        ReseedFinish::Nothing => return Ok(false),
+        ReseedFinish::DeferUnbased => {
+            tracing::warn!(
+                partition,
+                "read-model reconcile deferred: the newest adopted snapshot was never \
+                 checkpointed as the recovery base (#2589)"
+            );
+            return Ok(false);
+        }
+        ReseedFinish::DeferGatedTail => {
+            tracing::info!(
+                partition,
+                "read-model reconcile deferred: the boot tail is held by the exporting-phase \
+                 gate, so the recovered state is ahead of the projection (#3971)"
+            );
+            return Ok(false);
+        }
+        ReseedFinish::ReconcileAndClear => {
+            if let Some(state) = state {
+                reseed_from_adopted_state(shard, state).map_err(io::Error::other)?;
+            }
+            (true, None)
+        }
+        ReseedFinish::Clear => (false, None),
+        // #3430 review: on the redelivery route the adopted phase is held
+        // only in memory (staged boot phases) until the gate applies it, so a
+        // marker whose fence the remote watermark has not reached stays
+        // durable: a crash before the redelivered tail passes the fence
+        // re-applies it on the next boot, instead of letting surviving
+        // pre-fence phase events decide the phase.
+        ReseedFinish::ClearAcked => (false, Some(shard.exported_position() as u64)),
+    };
     for path in &pending {
-        clear_reseed_pending(path)?;
+        clear_reseed_pending_once_acked(path, watermark)?;
     }
     Ok(ran)
+}
+
+/// Clears the adoption marker at `path` only once its fence is acknowledged
+/// (#3430 review): `watermark` is the sink's acknowledged position, `None`
+/// for a sink that projects synchronously (its reconcile already committed).
+/// A marker whose fence is still above the watermark stays durable, so a
+/// crash before the acknowledgement re-applies the adopted phase on the next
+/// boot. The single retention rule for both the boot and the live cleanup.
+/// Returns whether the marker was cleared.
+pub fn clear_reseed_pending_once_acked(path: &Path, watermark: Option<u64>) -> io::Result<bool> {
+    if let Some(watermark) = watermark
+        && read_reseed_pending(path)?.fence > watermark
+    {
+        return Ok(false);
+    }
+    clear_reseed_pending(path)?;
+    Ok(true)
 }
 
 /// Resets a shard and reprojects it from the authoritative boot engine `state`,
@@ -4658,6 +5033,20 @@ fn reseed_from_engine_state(
     // cursor is planted past the surviving tail WITHOUT exporting it, so every
     // surviving deletion is retracted from the live store and the archive.
     restore_terminal_archive_below_floor(shard, surviving)?;
+    // #3430: the reset wiped the recorded exporting phase and hold. Restore
+    // the phase from the authoritative engine state, so the exporter's gate
+    // starts in it (a paused engine stays paused), holding compaction at the
+    // journal floor: nothing above it was acknowledged by this exporter.
+    // Written BEFORE the cursor is planted (#3430 review): an interruption
+    // between the two leaves the cursor below the floor, so the next boot
+    // takes the CompactedGap reseed again instead of resuming unheld.
+    let phase = state.exporting_phase;
+    let floor = total.saturating_sub(surviving.len() as u64);
+    shard.record_exporting_state(
+        phase,
+        nanobpmn_engine_core::next_exporting_hold(phase, None, floor),
+        state.exporting_revision,
+    )?;
     if total > 0 {
         shard.advance_exported(total as usize)?;
     }
@@ -4715,17 +5104,22 @@ fn same_file(_: &fs::Metadata, _: &fs::Metadata) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     use nanobpmn_engine_core::{
-        Command, PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION,
+        Command, PRE_ADHOC_CONTAINER_OUTPUTS_SNAPSHOT_FORMAT_VERSION,
+        PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION,
         PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION,
+        PRE_CAPABILITY_ACTIVATION_SNAPSHOT_FORMAT_VERSION,
+        PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION,
         PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION,
         PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION,
         PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION,
         PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION, PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION,
+        PRE_SCOPE_TEARDOWN_STAGES_SNAPSHOT_FORMAT_VERSION,
+        PRE_SIGNAL_OUTPUT_STAGING_SNAPSHOT_FORMAT_VERSION,
         PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION, ProcessBuilder,
     };
 
@@ -5384,6 +5778,204 @@ mod tests {
             .expect("the write succeeds without the lost row");
         assert!(journal.quarantined_orphans().contains(&keys[0]));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #3624: a single-partition segmented journal stamps the batches
+    /// `persist()` forwards with their absolute log position — seeded from
+    /// the recovered log, so a reopened journal stays aligned — and
+    /// `read_partition_chunk` re-reads them across a seal.
+    #[test]
+    fn single_partition_export_positions_re_read_from_the_log() {
+        let dir = temp_dir("single-chunk-reread");
+        {
+            let (mut journal, _) =
+                crate::journal::Journal::open_segmented(&dir).expect("open segmented");
+            journal
+                .apply_synced(Command::DeployProcess(demo()))
+                .unwrap();
+        }
+        let (mut journal, _) =
+            crate::journal::Journal::open_segmented(&dir).expect("reopen segmented");
+        let shared = journal.seg_shared().expect("segmented");
+        let base = shared.total_events.load(Ordering::Acquire);
+        assert!(base > 0, "the reopened log already holds the deployment");
+        let (tx, rx) = std::sync::mpsc::channel::<crate::journal::ExportBatch>();
+        journal.set_exporter(tx, Arc::new(AtomicU64::new(0)));
+        journal
+            .apply_synced(Command::create_instance("demo"))
+            .unwrap();
+        journal.snapshot_and_rotate().expect("seal");
+        journal
+            .apply_synced(Command::create_instance("demo"))
+            .unwrap();
+
+        let mut forwarded: Vec<Event> = Vec::new();
+        let mut end = base;
+        while let Ok(batch) = rx.try_recv() {
+            let position = batch.position.expect("stamped");
+            assert_eq!(position - batch.events.len() as u64, end);
+            end = position;
+            forwarded.extend(batch.events.iter().cloned());
+        }
+        assert_eq!(end, shared.total_events.load(Ordering::Acquire));
+
+        let mut reread: Vec<Event> = Vec::new();
+        let mut chunks = 0;
+        while base + (reread.len() as u64) < end {
+            let from = base + reread.len() as u64;
+            reread.extend(read_partition_chunk(&shared, 0, from, end).expect("chunk"));
+            chunks += 1;
+        }
+        assert_eq!(reread, forwarded);
+        assert!(chunks >= 2, "the sealed segment and the active one");
+        assert!(read_partition_chunk(&shared, 1, base, end).is_err());
+
+        drop(journal);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #4012: a snapshot adoption on a single-partition segmented journal
+    /// re-seeds the export position at the adoption fence, so batches
+    /// journaled after it stay stamped (re-readable from the log) and a later
+    /// hard pause holds none of them in memory.
+    #[test]
+    fn single_partition_export_positions_resume_after_a_snapshot_adoption() {
+        let dir = temp_dir("single-chunk-adopt");
+        let captured = {
+            let mut src = crate::journal::Journal::in_memory_partition(0);
+            src.apply_synced(Command::DeployProcess(demo())).unwrap();
+            src.apply_synced(Command::create_instance("demo")).unwrap();
+            src.engine_snapshot()
+        };
+        let (mut journal, _) =
+            crate::journal::Journal::open_segmented(&dir).expect("open segmented");
+        let shared = journal.seg_shared().expect("segmented");
+        let (tx, rx) = std::sync::mpsc::channel::<crate::journal::ExportBatch>();
+        journal.set_exporter(tx, Arc::new(AtomicU64::new(0)));
+        journal
+            .apply_synced(Command::DeployProcess(demo()))
+            .unwrap();
+        journal
+            .restore_engine_from_snapshot(captured)
+            .expect("adopt");
+        let fence = shared.total_events.load(Ordering::Acquire);
+        journal
+            .apply_synced(Command::create_instance("demo"))
+            .unwrap();
+        journal
+            .apply_synced(Command::create_instance("demo"))
+            .unwrap();
+
+        let mut after: Vec<crate::journal::ExportBatch> = Vec::new();
+        let mut seen_marker = false;
+        while let Ok(batch) = rx.try_recv() {
+            if batch.adopted_state.is_some() {
+                seen_marker = true;
+            } else if seen_marker {
+                after.push(batch);
+            }
+        }
+        assert!(seen_marker, "the adoption marker reaches the exporter");
+        assert!(!after.is_empty(), "post-adoption batches are forwarded");
+        let mut end = fence;
+        let mut forwarded: Vec<Event> = Vec::new();
+        for batch in &after {
+            let position = batch
+                .position
+                .expect("a post-adoption batch is stamped (journal-backed)");
+            assert_eq!(position - batch.events.len() as u64, end);
+            end = position;
+            forwarded.extend(batch.events.iter().cloned());
+        }
+        assert_eq!(end, shared.total_events.load(Ordering::Acquire));
+        let mut reread: Vec<Event> = Vec::new();
+        while fence + (reread.len() as u64) < end {
+            let from = fence + reread.len() as u64;
+            reread.extend(read_partition_chunk(&shared, 0, from, end).expect("chunk"));
+        }
+        assert_eq!(reread, forwarded);
+
+        drop(journal);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #3624: the shared writer stamps each export batch with its
+    /// partition's journal end position, and `read_partition_chunk` re-reads
+    /// exactly those events — across a seal, one segment per chunk.
+    #[test]
+    fn export_positions_re_read_from_the_shared_log() {
+        let dir = temp_dir("partition-chunk-reread");
+        let (tx, rx) = std::sync::mpsc::channel::<crate::journal::ExportBatch>();
+        let (writer, recovery) =
+            crate::journal::SharedWriter::open_segmented(&dir, &[0, 1], 2, None)
+                .expect("open multi");
+        let shared = writer.seg_shared().expect("segmented");
+        let mut engines: std::collections::BTreeMap<u64, Engine> =
+            recovery.engines.into_iter().collect();
+        let mut j0 = crate::journal::Journal::from_engine_shared(
+            0,
+            engines.remove(&0).unwrap(),
+            true,
+            &writer,
+        );
+        let mut j1 = crate::journal::Journal::from_engine_shared(
+            1,
+            engines.remove(&1).unwrap(),
+            true,
+            &writer,
+        );
+        j0.set_exporter(tx.clone(), Arc::new(AtomicU64::new(0)));
+        let (tx1, _rx1) = std::sync::mpsc::channel::<crate::journal::ExportBatch>();
+        j1.set_exporter(tx1, Arc::new(AtomicU64::new(0)));
+
+        let deploy = j0.apply_synced(Command::DeployProcess(demo())).unwrap();
+        j1.install_deployment(&deploy).unwrap();
+        for _ in 0..2 {
+            j0.apply_synced(Command::create_instance("demo")).unwrap();
+            j1.apply_synced(Command::create_instance("demo")).unwrap();
+        }
+        j0.streaming_snapshot_and_rotate().expect("seal");
+        for _ in 0..2 {
+            j1.apply_synced(Command::create_instance("demo")).unwrap();
+            j0.apply_synced(Command::create_instance("demo")).unwrap();
+        }
+        drop(tx);
+
+        let mut forwarded: Vec<Event> = Vec::new();
+        let mut end = 0u64;
+        while let Ok(batch) = rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            let position = batch.position.expect("stamped");
+            assert_eq!(
+                position - batch.events.len() as u64,
+                end,
+                "batches are contiguous in the partition's log"
+            );
+            end = position;
+            forwarded.extend(batch.events.iter().cloned());
+            if forwarded.len() as u64 == shared.per_partition_total[0].load(Ordering::Acquire) {
+                break;
+            }
+        }
+        assert!(end > 0);
+
+        let mut reread: Vec<Event> = Vec::new();
+        let mut chunks = 0;
+        while (reread.len() as u64) < end {
+            let chunk = read_partition_chunk(&shared, 0, reread.len() as u64, end).expect("chunk");
+            assert!(!chunk.is_empty());
+            reread.extend(chunk);
+            chunks += 1;
+        }
+        assert_eq!(reread, forwarded);
+        assert!(chunks >= 2, "the sealed segment and the active one");
+        // A sub-range starts exactly at `from` and stops at `to`.
+        let mid = read_partition_chunk(&shared, 0, 1, 3).expect("mid");
+        assert_eq!(mid, forwarded[1..3].to_vec());
+        assert!(read_partition_chunk(&shared, 0, end, end + 1).is_err());
+        assert!(read_partition_chunk(&shared, 7, 0, 1).is_err());
+
+        drop((j0, j1, writer));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -7590,6 +8182,109 @@ mod tests {
     /// journal's compaction floor is **refused** (default) rather than silently
     /// resumed into a partial/empty projection; with the opt-in escape hatch it
     /// rebuilds loudly from the surviving tail.
+    /// #3430: reprojecting a wiped shard from the engine snapshot
+    /// (`CompactedGap`) restores the engine's exporting phase, so a paused
+    /// engine's exporter gate starts paused, with compaction held at the
+    /// journal floor; an exporting engine records no hold.
+    #[test]
+    fn compacted_gap_reseed_restores_the_engine_exporting_phase() {
+        use nanobpmn_engine_core::ExportingPhase as P;
+
+        use crate::readstore::ReadStore;
+        for (phase, hold) in [
+            (P::Paused, Some(5)),
+            (P::SoftPaused, Some(5)),
+            (P::Exporting, None),
+        ] {
+            let store = ReadStore::open(None).expect("fresh in-memory read store");
+            let state = nanobpmn_engine_core::State {
+                exporting_phase: phase,
+                ..Default::default()
+            };
+            assert!(matches!(
+                plan_catch_up(0, 5, 0),
+                CatchUpPlan::CompactedGap { .. }
+            ));
+            catch_up_shard(&store, 5, &[], Some(&state), TailRoute::Local).expect("reseed");
+            assert_eq!(store.exported_position(), 5);
+            assert_eq!(
+                store.try_exporting_state().expect("read"),
+                (phase, hold),
+                "{phase:?}"
+            );
+        }
+    }
+
+    /// #3430: entering a pause installs the hold at the cursor in the same
+    /// transaction that reads it; a later pause keeps the earlier hold, and
+    /// resuming lifts it.
+    #[test]
+    fn recording_a_pause_holds_at_the_cursor_and_keeps_an_existing_hold() {
+        use nanobpmn_engine_core::ExportingPhase as P;
+
+        use crate::readstore::{ProjectionSink, ReadStore};
+        let store = ReadStore::open(None).expect("store");
+        store.advance_exported(7).expect("advance");
+        ProjectionSink::record_exporting_phase(&store, P::SoftPaused, 1).expect("soft");
+        assert_eq!(
+            store.try_exporting_state().expect("read"),
+            (P::SoftPaused, Some(7))
+        );
+        store.advance_exported(3).expect("advance");
+        ProjectionSink::record_exporting_phase(&store, P::Paused, 2).expect("hard");
+        assert_eq!(
+            store.try_exporting_state().expect("read"),
+            (P::Paused, Some(7))
+        );
+        ProjectionSink::record_exporting_phase(&store, P::Exporting, 3).expect("resume");
+        assert_eq!(
+            store.try_exporting_state().expect("read"),
+            (P::Exporting, None)
+        );
+    }
+
+    /// Review r5001294897: the recovered engine (`Exporting/2`) predates a
+    /// pending, never-checkpointed adoption (`SoftPaused/3`). A legacy
+    /// `SoftPaused/0` hold at 4 must adopt the marker's newer revision, so the
+    /// replayed pre-fence `SoftPaused/1 -> Exporting/2` stays stale and the
+    /// hold never moves off 4.
+    #[test]
+    fn legacy_pause_orders_against_a_pending_adoption_newer_than_the_engine() {
+        use nanobpmn_engine_core::ExportingPhase as P;
+
+        use crate::readstore::{ProjectionSink, ReadStore};
+        let dir = temp_dir("legacy-pause-pending-3971");
+        fs::create_dir_all(&dir).unwrap();
+        let marker_state = nanobpmn_engine_core::State {
+            exporting_phase: P::SoftPaused,
+            exporting_revision: 3,
+            ..Default::default()
+        };
+        mark_reseed_pending(&dir, 0, 5, &marker_state).unwrap();
+        let engine = nanobpmn_engine_core::State {
+            exporting_phase: P::Exporting,
+            exporting_revision: 2,
+            ..Default::default()
+        };
+        let run = |pending: Option<(&Path, u64)>| {
+            let store = ReadStore::open(None).expect("store");
+            store.advance_exported(4).expect("advance");
+            ProjectionSink::record_exporting_phase(&store, P::SoftPaused, 0).expect("legacy");
+            store.advance_exported(1).expect("advance");
+            adopt_legacy_exporting_revision(&store, Some(&engine), pending).expect("adopt");
+            let mut holds = Vec::new();
+            for (phase, rev) in [(P::SoftPaused, 1), (P::Exporting, 2), (P::SoftPaused, 3)] {
+                ProjectionSink::record_exporting_phase(&store, phase, rev).expect("replay");
+                holds.push(store.try_exporting_state().expect("read").1);
+            }
+            holds
+        };
+        assert_eq!(run(Some((&dir, 0))), vec![Some(4); 3]);
+        // Red without the pending marker: the hold moves 4 -> None -> 5.
+        assert_ne!(run(None), vec![Some(4); 3]);
+        fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn wiped_read_model_over_compacted_journal_is_refused() {
         use nanobpmn_engine_core::Command;
@@ -7875,7 +8570,11 @@ mod tests {
         .expect("catch up");
         assert_eq!(store.exported_position(), events.len());
         assert_eq!(
-            store.sequence_flow_ids_taken(instance),
+            store
+                .sequence_flow_ids_taken(instance)
+                .into_iter()
+                .map(|t| t.flow)
+                .collect::<Vec<_>>(),
             vec!["f1".to_string()]
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -8226,7 +8925,8 @@ mod tests {
         restore_pending_reseeds_before_tail(&store, &dir, 0, 0, &[], TailRoute::Local).unwrap();
         assert_eq!(store.process_instances().len(), 1);
         assert!(
-            !finish_pending_reseeds(&store, &dir, 0, Some(&stale), TailRoute::Local).unwrap(),
+            !finish_pending_reseeds(&store, &dir, 0, Some(&stale), TailRoute::Local, false)
+                .unwrap(),
             "a stale boot state is never reconciled"
         );
         assert_eq!(
@@ -8244,7 +8944,8 @@ mod tests {
                 &dir,
                 0,
                 Some(leader.engine_state()),
-                TailRoute::Local
+                TailRoute::Local,
+                false
             )
             .unwrap()
         );
@@ -8281,7 +8982,8 @@ mod tests {
                 &dir,
                 0,
                 Some(leader.engine_state()),
-                TailRoute::Local
+                TailRoute::Local,
+                false
             )
             .unwrap()
         );
@@ -8298,7 +9000,8 @@ mod tests {
                 &dir,
                 0,
                 Some(leader.engine_state()),
-                TailRoute::Local
+                TailRoute::Local,
+                false
             )
             .unwrap()
         );
@@ -8315,7 +9018,8 @@ mod tests {
                 &dir,
                 0,
                 Some(leader.engine_state()),
-                TailRoute::Redeliver
+                TailRoute::Redeliver,
+                false
             )
             .unwrap()
         );
@@ -8721,11 +9425,288 @@ mod tests {
             .expect("a job was activated")
     }
 
+    /// #3430 review: a pending adoption restored at boot records the adopted
+    /// exporting phase, holding compaction at the pre-fence cursor, so a
+    /// paused snapshot never resumes exporting unheld after a restart.
+    #[test]
+    fn boot_pending_adoption_restores_the_exporting_phase_and_hold() {
+        use nanobpmn_engine_core::{Command, ExportingPhase};
+
+        use crate::readstore::ReadStore;
+
+        for phase in [ExportingPhase::Paused, ExportingPhase::SoftPaused] {
+            let dir = temp_dir("pending-reseed-phase-3430");
+            fs::create_dir_all(&dir).unwrap();
+            let mut leader = crate::journal::Journal::in_memory_partition(0);
+            let tail = journal_events(
+                &mut leader,
+                vec![
+                    Command::DeployProcess(demo()),
+                    Command::create_instance("demo"),
+                ],
+            );
+            let mut adopted = leader.engine_state().clone();
+            adopted.exporting_phase = phase;
+            let fence = tail.len() as u64;
+            let marker = mark_reseed_pending(&dir, 0, fence, &adopted).unwrap();
+            confirm_reseed_based(&marker).unwrap();
+            let store = ReadStore::open(None).expect("read store");
+            let surviving: Vec<&Event> = tail.iter().collect();
+            restore_pending_reseeds_before_tail(&store, &dir, 0, 0, &surviving, TailRoute::Local)
+                .unwrap();
+            assert_eq!(store.exported_position() as u64, fence);
+            let (got, hold) = store.exporting_state();
+            assert_eq!(got, phase);
+            assert!(hold.is_some_and(|h| h <= fence), "{phase:?}: hold {hold:?}");
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// #3430 review: in remote mode ([`TailRoute::Redeliver`]) a restart
+    /// after a durable adoption whose remote watermark already sits at the
+    /// fence has no phase event left to redeliver, so boot restores the
+    /// adopted phase and hold into the watermark store without advancing the
+    /// cursor. A watermark below the fence inside the surviving tail is left
+    /// to the in-order redelivery only when that interval carries a phase
+    /// event; a phase-free interval is governed by the adopted phase.
+    #[test]
+    fn redeliver_boot_restores_the_adopted_phase_at_the_fence() {
+        use nanobpmn_engine_core::{Command, ExportingPhase};
+
+        use crate::readstore::ReadStore;
+
+        for phase in [ExportingPhase::Paused, ExportingPhase::SoftPaused] {
+            let dir = temp_dir("pending-reseed-redeliver-phase-3430");
+            fs::create_dir_all(&dir).unwrap();
+            let mut leader = crate::journal::Journal::in_memory_partition(0);
+            let tail = journal_events(
+                &mut leader,
+                vec![
+                    Command::DeployProcess(demo()),
+                    Command::create_instance("demo"),
+                ],
+            );
+            let mut adopted = leader.engine_state().clone();
+            adopted.exporting_phase = phase;
+            let fence = tail.len() as u64;
+            let marker = mark_reseed_pending(&dir, 0, fence, &adopted).unwrap();
+            confirm_reseed_based(&marker).unwrap();
+            let surviving: Vec<&Event> = tail.iter().collect();
+
+            // Watermark below the fence, inside a phase-free tail: nothing
+            // in the redelivered interval carries the phase, so it is
+            // restored now and survives the marker cleanup.
+            let below = ReadStore::open(None).expect("read store");
+            restore_pending_reseeds_before_tail(
+                &below,
+                &dir,
+                0,
+                0,
+                &surviving,
+                TailRoute::Redeliver,
+            )
+            .unwrap();
+            assert_eq!(below.exported_position(), 0, "no ack advanced");
+            assert_eq!(below.exporting_state().0, phase, "phase-free tail");
+            assert!(
+                !finish_pending_reseeds(&below, &dir, 0, None, TailRoute::Redeliver, false)
+                    .unwrap()
+            );
+            assert_eq!(below.exporting_state().0, phase, "kept after cleanup");
+            assert_eq!(
+                pending_reseeds(&dir, 0).unwrap().len(),
+                1,
+                "below fence: kept"
+            );
+
+            // A tail carrying a phase event below the fence: left to the
+            // in-order redelivery.
+            let mut phased = tail.clone();
+            phased.extend(journal_events(
+                &mut leader,
+                vec![Command::SetExportingPhase { phase, revision: 1 }],
+            ));
+            let phased_fence = phased.len() as u64;
+            let phased_dir = temp_dir("pending-reseed-redeliver-phased-3430");
+            fs::create_dir_all(&phased_dir).unwrap();
+            let pm = mark_reseed_pending(&phased_dir, 0, phased_fence, &adopted).unwrap();
+            confirm_reseed_based(&pm).unwrap();
+            let phased_refs: Vec<&Event> = phased.iter().collect();
+            let inorder = ReadStore::open(None).expect("read store");
+            let at_fence = restore_pending_reseeds_before_tail(
+                &inorder,
+                &phased_dir,
+                0,
+                0,
+                &phased_refs,
+                TailRoute::Redeliver,
+            )
+            .unwrap();
+            assert_eq!(inorder.exporting_state().0, ExportingPhase::Exporting);
+            assert_eq!(
+                at_fence,
+                [(phased.len(), phase, adopted.exporting_revision)],
+                "the adopted phase applies at the fence, after the pre-fence event"
+            );
+            let _ = fs::remove_dir_all(&phased_dir);
+
+            // Watermark at the fence: restored, cursor untouched.
+            let store = ReadStore::open(None).expect("read store");
+            store.advance_exported(tail.len()).unwrap();
+            restore_pending_reseeds_before_tail(
+                &store,
+                &dir,
+                0,
+                0,
+                &surviving,
+                TailRoute::Redeliver,
+            )
+            .unwrap();
+            assert_eq!(store.exported_position() as u64, fence, "no ack advanced");
+            let (got, hold) = store.exporting_state();
+            assert_eq!(got, phase);
+            assert!(hold.is_some_and(|h| h <= fence), "{phase:?}: hold {hold:?}");
+            assert!(
+                !finish_pending_reseeds(&store, &dir, 0, None, TailRoute::Redeliver, false)
+                    .unwrap()
+            );
+            assert_eq!(
+                store.exporting_state().0,
+                phase,
+                "kept after the marker clears"
+            );
+            assert!(
+                pending_reseeds(&dir, 0).unwrap().is_empty(),
+                "at fence: cleared"
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// #3430 review: a pre-fence phase event that DIFFERS from the adopted
+    /// phase (the follower never saw the leader's later change that the
+    /// snapshot carries) must not decide the phase past the fence: boot
+    /// returns the adopted phase at the fence's offset into the redelivered
+    /// tail, in both directions, and the marker cleanup cannot drop it.
+    #[test]
+    fn redeliver_boot_carries_a_differing_adopted_phase_to_the_fence() {
+        use nanobpmn_engine_core::{Command, ExportingPhase};
+
+        use crate::readstore::ReadStore;
+
+        for (logged, adopted_phase) in [
+            (ExportingPhase::Paused, ExportingPhase::Exporting),
+            (ExportingPhase::Exporting, ExportingPhase::Paused),
+        ] {
+            let dir = temp_dir("pending-reseed-redeliver-differing-3430");
+            fs::create_dir_all(&dir).unwrap();
+            let mut leader = crate::journal::Journal::in_memory_partition(0);
+            let mut tail = journal_events(
+                &mut leader,
+                vec![
+                    Command::DeployProcess(demo()),
+                    Command::SetExportingPhase {
+                        phase: ExportingPhase::Paused,
+                        revision: 1,
+                    },
+                ],
+            );
+            if logged == ExportingPhase::Exporting {
+                tail.extend(journal_events(
+                    &mut leader,
+                    vec![Command::SetExportingPhase {
+                        phase: ExportingPhase::Exporting,
+                        revision: 2,
+                    }],
+                ));
+            }
+            assert!(tail.iter().any(|e| matches!(
+                e,
+                Event::ExportingPhaseSet { phase, .. } if *phase == logged
+            )));
+            let mut adopted = leader.engine_state().clone();
+            adopted.exporting_phase = adopted_phase;
+            let fence = tail.len() as u64;
+            let marker = mark_reseed_pending(&dir, 0, fence, &adopted).unwrap();
+            confirm_reseed_based(&marker).unwrap();
+            tail.extend(journal_events(
+                &mut leader,
+                vec![Command::create_instance("demo")],
+            ));
+            let surviving: Vec<&Event> = tail.iter().collect();
+            let store = ReadStore::open(None).expect("read store");
+            let at_fence = restore_pending_reseeds_before_tail(
+                &store,
+                &dir,
+                0,
+                0,
+                &surviving,
+                TailRoute::Redeliver,
+            )
+            .unwrap();
+            assert_eq!(
+                at_fence,
+                [(fence as usize, adopted_phase, adopted.exporting_revision)],
+                "{logged:?} logged, {adopted_phase:?} adopted"
+            );
+            assert!(
+                !finish_pending_reseeds(&store, &dir, 0, None, TailRoute::Redeliver, false)
+                    .unwrap()
+            );
+            // The watermark has not reached the fence: the marker stays
+            // durable, so a crash before the gate applies the phase re-applies
+            // it on the second restart (a fresh, phase-less shard).
+            assert_eq!(
+                pending_reseeds(&dir, 0).unwrap().len(),
+                1,
+                "kept below fence"
+            );
+            let restarted = ReadStore::open(None).expect("read store");
+            let again = restore_pending_reseeds_before_tail(
+                &restarted,
+                &dir,
+                0,
+                0,
+                &surviving,
+                TailRoute::Redeliver,
+            )
+            .unwrap();
+            assert_eq!(again, at_fence, "second restart re-applies the phase");
+            // Once the redelivered tail passes the fence, cleanup clears it.
+            restarted.advance_exported(surviving.len()).unwrap();
+            assert!(
+                !finish_pending_reseeds(&restarted, &dir, 0, None, TailRoute::Redeliver, false)
+                    .unwrap()
+            );
+            assert!(pending_reseeds(&dir, 0).unwrap().is_empty());
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
     /// #2589 review: a restart with a pending adoption whose pre-adoption
     /// journal events were never projected. Boot restores the marker's full
     /// state (instances, element instances, jobs) before the tail and skips
     /// every event below the marker's fence, so no row is duplicated or
     /// regressed by an older event, and the post-adoption tail lands on top.
+    /// #3430 review: the live and boot marker cleanups share one retention
+    /// rule — a marker whose fence the acknowledged watermark has not reached
+    /// stays durable; a synchronous sink (`None`) clears it at once.
+    #[test]
+    fn adoption_marker_survives_until_watermark_reaches_its_fence() {
+        let dir = temp_dir("marker-acked-3430");
+        fs::create_dir_all(&dir).unwrap();
+        let leader = crate::journal::Journal::in_memory_partition(0);
+        let marker = mark_reseed_pending(&dir, 0, 5, leader.engine_state()).unwrap();
+        assert!(!clear_reseed_pending_once_acked(&marker, Some(4)).unwrap());
+        assert!(marker.exists(), "unacknowledged fence must keep the marker");
+        assert!(clear_reseed_pending_once_acked(&marker, Some(5)).unwrap());
+        assert!(!marker.exists());
+        let marker = mark_reseed_pending(&dir, 0, 9, leader.engine_state()).unwrap();
+        assert!(clear_reseed_pending_once_acked(&marker, None).unwrap());
+        assert!(!marker.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn boot_restores_marker_state_and_skips_pre_adoption_events() {
         use nanobpmn_engine_core::{Command, ProcessInstanceState};
@@ -8782,7 +9763,8 @@ mod tests {
         );
         catch_up_shard(&store, 0, &surviving, Some(&recovered), TailRoute::Local).unwrap();
         assert!(
-            finish_pending_reseeds(&store, &dir, 0, Some(&recovered), TailRoute::Local).unwrap()
+            finish_pending_reseeds(&store, &dir, 0, Some(&recovered), TailRoute::Local, false)
+                .unwrap()
         );
         assert_eq!(store.exported_position(), tail.len());
         assert!(pending_reseeds(&dir, 0).unwrap().is_empty());
@@ -8807,6 +9789,135 @@ mod tests {
         keys.dedup();
         assert_eq!(keys.len(), n, "no duplicate element instance rows");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #3971 item 1: after restoring a `Paused` adoption on the local route,
+    /// a phase-free post-fence tail is handed to the exporting-phase gate
+    /// (held by the pause), so the final reconcile against the recovered
+    /// state -- which already holds the post-fence instance -- is deferred
+    /// with the markers, instead of leaking that instance into the
+    /// projection while hard-paused.
+    #[test]
+    fn paused_local_boot_defers_the_final_reconcile_behind_the_gate() {
+        use nanobpmn_engine_core::{Command, ExportingPhase};
+
+        use crate::readstore::ReadStore;
+
+        let dir = temp_dir("pending-reseed-paused-local-3971");
+        fs::create_dir_all(&dir).unwrap();
+        let mut leader = crate::journal::Journal::in_memory_partition(0);
+        let mut tail = journal_events(
+            &mut leader,
+            vec![
+                Command::DeployProcess(demo()),
+                Command::create_instance("demo"),
+            ],
+        );
+        let mut adopted = leader.engine_state().clone();
+        adopted.exporting_phase = ExportingPhase::Paused;
+        adopted.exporting_revision = 1;
+        let fence = tail.len() as u64;
+        let marker = mark_reseed_pending(&dir, 0, fence, &adopted).unwrap();
+        confirm_reseed_based(&marker).unwrap();
+        // Post-fence, phase-free: a second instance the pause must hold.
+        tail.extend(journal_events(
+            &mut leader,
+            vec![Command::create_instance("demo")],
+        ));
+        let recovered = leader.engine_state().clone();
+        assert_eq!(recovered.instances.len(), 2);
+
+        let store = ReadStore::open(None).expect("read store");
+        let surviving: Vec<&Event> = tail.iter().collect();
+        restore_pending_reseeds_before_tail(&store, &dir, 0, 0, &surviving, TailRoute::Local)
+            .unwrap();
+        assert_eq!(
+            store.exporting_state(),
+            (ExportingPhase::Paused, Some(fence))
+        );
+        let routed =
+            catch_up_shard(&store, 0, &surviving, Some(&recovered), TailRoute::Local).unwrap();
+        assert!(!routed.is_empty(), "the paused tail goes to the gate");
+        assert!(
+            !finish_pending_reseeds(
+                &store,
+                &dir,
+                0,
+                Some(&recovered),
+                TailRoute::Local,
+                !routed.is_empty(),
+            )
+            .unwrap(),
+            "no reconcile while the tail is gated"
+        );
+        assert_eq!(
+            store.process_instances().len(),
+            1,
+            "the post-fence instance stays held behind the pause"
+        );
+        assert_eq!(
+            pending_reseeds(&dir, 0).unwrap(),
+            vec![marker],
+            "the marker survives for a later boot"
+        );
+        assert_eq!(store.exported_position() as u64, fence);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #3971 item 2: an older pending `Exporting` adoption marker (fence 5)
+    /// restored after a newer soft pause was recorded (hold 4, ack through
+    /// 5) on a restart with the existing store is rejected by its revision,
+    /// on both routes, so the hold stays at the original pause boundary.
+    /// Likewise, replaying the older resume event before the recorded pause
+    /// keeps the hold.
+    #[test]
+    fn stale_adoption_marker_cannot_move_a_newer_pause_hold() {
+        use nanobpmn_engine_core::{ExportingPhase, exporting_compaction_watermark};
+
+        use crate::readstore::{ProjectionSink, ReadStore};
+
+        for route in [TailRoute::Local, TailRoute::Redeliver] {
+            let dir = temp_dir("stale-marker-ordering-3971");
+            fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("watermark.db");
+            let leader = crate::journal::Journal::in_memory_partition(0);
+            let mut stale = leader.engine_state().clone();
+            stale.exporting_phase = ExportingPhase::Exporting;
+            stale.exporting_revision = 1;
+            {
+                let store = ReadStore::open(Some(&path)).expect("open");
+                store.advance_exported(4).unwrap();
+                ProjectionSink::record_exporting_phase(&store, ExportingPhase::SoftPaused, 2)
+                    .unwrap();
+                mark_reseed_pending(&dir, 0, 5, &stale).unwrap();
+                store.advance_exported(1).unwrap();
+            }
+            // Restart with the existing store.
+            let store = ReadStore::open(Some(&path)).expect("reopen");
+            assert_eq!(store.exported_position(), 5);
+            restore_pending_reseeds_before_tail(&store, &dir, 0, 5, &[], route).unwrap();
+            assert_eq!(
+                store.exporting_state(),
+                (ExportingPhase::SoftPaused, Some(4)),
+                "{route:?}: the stale marker is rejected"
+            );
+            // The remote-restart replay: the older resume, then the pause.
+            ProjectionSink::record_exporting_phase(&store, ExportingPhase::Exporting, 1).unwrap();
+            ProjectionSink::record_exporting_phase(&store, ExportingPhase::SoftPaused, 2).unwrap();
+            assert_eq!(
+                exporting_compaction_watermark(
+                    store.exported_position() as u64,
+                    store.exporting_state().1
+                ),
+                4,
+                "{route:?}: compaction never passes the original pause boundary"
+            );
+            // A newer resume still lifts it.
+            ProjectionSink::record_exporting_phase(&store, ExportingPhase::Exporting, 3).unwrap();
+            assert_eq!(store.exporting_state(), (ExportingPhase::Exporting, None));
+            drop(store);
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     /// #2589 review: the journal interval below a marker's fence is replayed
@@ -9002,7 +10113,15 @@ mod tests {
         restore_pending_reseeds_before_tail(&store, &dir, 0, 0, &surviving, TailRoute::Local)
             .unwrap();
         catch_up_shard(&store, 0, &surviving, Some(&second_state), TailRoute::Local).unwrap();
-        finish_pending_reseeds(&store, &dir, 0, Some(&second_state), TailRoute::Local).unwrap();
+        finish_pending_reseeds(
+            &store,
+            &dir,
+            0,
+            Some(&second_state),
+            TailRoute::Local,
+            false,
+        )
+        .unwrap();
         assert_eq!(store.process_instances().len(), 2);
         assert_eq!(
             store.process_instance(first_key).unwrap().state,
@@ -9552,8 +10671,18 @@ mod tests {
     #[test]
     fn latched_snapshot_is_written_at_the_format_its_latch_requires() {
         const {
+            assert!(SNAPSHOT_FORMAT_VERSION > PRE_SIGNAL_OUTPUT_STAGING_SNAPSHOT_FORMAT_VERSION);
             assert!(
-                SNAPSHOT_FORMAT_VERSION > PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION
+                PRE_SIGNAL_OUTPUT_STAGING_SNAPSHOT_FORMAT_VERSION
+                    > PRE_SCOPE_TEARDOWN_STAGES_SNAPSHOT_FORMAT_VERSION
+            );
+            assert!(
+                PRE_SCOPE_TEARDOWN_STAGES_SNAPSHOT_FORMAT_VERSION
+                    > PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION
+            );
+            assert!(
+                PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION
+                    > PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION
             );
             assert!(
                 PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION
@@ -9585,7 +10714,7 @@ mod tests {
             );
         };
         type Latch = fn(&mut EngineSnapshot);
-        let cases: [(&str, Latch, u32); 11] = [
+        let cases: [(&str, Latch, u32); 23] = [
             (
                 "start-dispatch",
                 |s| s.state.start_dispatch_ack_latched = true,
@@ -9604,19 +10733,37 @@ mod tests {
                 },
                 PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION,
             ),
-            // #2827 / #3455: the enforcement policy (latched, or merely in
-            // force as after a snapshot-only recovery) selects the pre-#3464
-            // format, which every pre-enforcement build (v0.21 through
-            // v0.24.1) refuses instead of applying commands unchecked.
+            // #2827 / #3597: the enforcement policy (latched, or merely in
+            // force as after a snapshot-only recovery) selects the policy
+            // format v0.24.1 (which enforces it) reads, until the downgrade
+            // fence, so an enforcing cluster rolls without losing quorum ...
             (
                 "policy-latch",
                 |s| s.state.enforcement_policy_latched = true,
-                PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION,
+                PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION,
             ),
             (
                 "policy-in-force",
                 |s| s.state.identity.enforcement.multi_tenancy_checks_enabled = true,
+                PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION,
+            ),
+            // ... and the fence (#3455, #3597) selects the pre-#3464 format,
+            // which every pre-#3455 build (v0.21 through v0.24.1) refuses.
+            (
+                "policy-fenced",
+                |s| {
+                    s.state.enforcement_policy_latched = true;
+                    s.state.enforcement_policy_fenced = true;
+                },
                 PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION,
+            ),
+            (
+                "policy-and-teardown-unfenced",
+                |s| {
+                    s.state.fanout_teardown_latched = true;
+                    s.state.enforcement_policy_latched = true;
+                },
+                PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION,
             ),
             // #2803: identity revisions (latched, or merely held as after a
             // snapshot-only recovery once the stamped log was compacted)
@@ -9648,24 +10795,111 @@ mod tests {
                 |s| s.state.fanout_teardown_latched = true,
                 PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION,
             ),
-            // #3455: the policy dominates every older latch.
+            // #3455: the fenced policy dominates every older latch.
             (
                 "policy-and-script-tools",
                 |s| {
                     s.state.adhoc_script_tools_latched = true;
                     s.state.fanout_teardown_latched = true;
                     s.state.enforcement_policy_latched = true;
+                    s.state.enforcement_policy_fenced = true;
                 },
                 PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION,
             ),
             // #3464: the boundary `canceling`-listener latch selects the
-            // current format, which a pre-#3464 build refuses instead of
+            // pre-#3606 format, which a pre-#3464 build refuses instead of
             // dropping the latch and a task's deferred boundary.
             (
                 "boundary-canceling-listeners",
                 |s| {
                     s.state.enforcement_policy_latched = true;
                     s.state.boundary_canceling_listeners_latched = true;
+                },
+                PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION,
+            ),
+            // #3606: a configuration revision ever assigned selects the
+            // pre-#3698 format, which a pre-#3606 build refuses instead of
+            // dropping revisions, tombstones and pending distributions.
+            (
+                "config-distribution",
+                |s| s.state.global_task_listeners.revision = 2,
+                PRE_SCOPE_TEARDOWN_STAGES_SNAPSHOT_FORMAT_VERSION,
+            ),
+            (
+                "config-distribution-and-policy",
+                |s| {
+                    s.state.enforcement_policy_latched = true;
+                    s.state.global_task_listeners.revision = 2;
+                },
+                PRE_SCOPE_TEARDOWN_STAGES_SNAPSHOT_FORMAT_VERSION,
+            ),
+            // #3698: a staged scope teardown ever recorded selects the
+            // pre-#3611 format, which a pre-#3698 build refuses instead of
+            // misreading the announcement-stage records.
+            (
+                "scope-teardown-stages",
+                |s| s.state.scope_teardown_staged = true,
+                PRE_SIGNAL_OUTPUT_STAGING_SNAPSHOT_FORMAT_VERSION,
+            ),
+            (
+                "scope-teardown-stages-and-config",
+                |s| {
+                    s.state.global_task_listeners.revision = 2;
+                    s.state.scope_teardown_staged = true;
+                },
+                PRE_SIGNAL_OUTPUT_STAGING_SNAPSHOT_FORMAT_VERSION,
+            ),
+            // #4052: a signal recipient output ever staged selects the
+            // pre-#4222 format, which a pre-#3611 build refuses instead of
+            // dropping the staging buffer.
+            (
+                "signal-output-staging",
+                |s| s.state.signal_output_staging_latched = true,
+                PRE_ADHOC_CONTAINER_OUTPUTS_SNAPSHOT_FORMAT_VERSION,
+            ),
+            (
+                "signal-output-staging-and-scope",
+                |s| {
+                    s.state.scope_teardown_staged = true;
+                    s.state.signal_output_staging_latched = true;
+                },
+                PRE_ADHOC_CONTAINER_OUTPUTS_SNAPSHOT_FORMAT_VERSION,
+            ),
+            // #4222: the ad-hoc container outputs latch selects the current
+            // format, which a pre-#4222 build refuses instead of dropping
+            // the latch (and with it the container's output mappings).
+            (
+                "adhoc-container-outputs",
+                |s| s.state.adhoc_container_outputs_latched = true,
+                PRE_CAPABILITY_ACTIVATION_SNAPSHOT_FORMAT_VERSION,
+            ),
+            (
+                "adhoc-container-outputs-and-signal",
+                |s| {
+                    s.state.signal_output_staging_latched = true;
+                    s.state.adhoc_container_outputs_latched = true;
+                },
+                PRE_CAPABILITY_ACTIVATION_SNAPSHOT_FORMAT_VERSION,
+            ),
+            // #4237: a capability activated through the generic latch
+            // selects the current format, which a pre-#4237 build refuses
+            // instead of dropping the activated set.
+            (
+                "capability-activation",
+                |s| {
+                    s.state
+                        .activated_capabilities
+                        .insert("terminal-deadlines-v1".to_string());
+                },
+                SNAPSHOT_FORMAT_VERSION,
+            ),
+            (
+                "capability-activation-and-adhoc",
+                |s| {
+                    s.state.adhoc_container_outputs_latched = true;
+                    s.state
+                        .activated_capabilities
+                        .insert("terminal-deadlines-v1".to_string());
                 },
                 SNAPSHOT_FORMAT_VERSION,
             ),
@@ -9874,7 +11108,7 @@ mod tests {
     /// INCOMPATIBLE (future) format version, leaving the payload bytes untouched.
     /// The next boot then sees a typed `FormatMismatch` from the loader — the
     /// #1071 migration trigger — without any real corruption.
-    fn bump_snapshot_header_to_future(path: &Path) {
+    pub(crate) fn bump_snapshot_header_to_future(path: &Path) {
         let bytes = fs::read(path).expect("snapshot exists");
         let nl = bytes.iter().position(|&b| b == b'\n').expect("header line");
         let payload = &bytes[nl + 1..];
@@ -10357,6 +11591,92 @@ mod tests {
         assert_eq!(reopened.state().processes.len(), 1);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #3597 (and single-node #3569): once the enforcement policy is in
+    /// force on a single node, the downgrade fence must survive compaction.
+    /// A v0.24.1 node restarting on the compacted directory refuses the
+    /// snapshot (format 12 is past the pre-#3558 format it reads), falls back
+    /// to the replay migrator, and the replayed journal (cold archive plus
+    /// hot tail) still carries `EnforcementPolicyFenced`, a variant it does
+    /// not know, so it fails closed instead of replaying
+    /// `IdentityChanged{EnforcementPolicySet}` as a policy it never enforced.
+    /// Without the inline fence (red) the replay held only records v0.24.1
+    /// decodes, and the snapshot kept a format it reads.
+    #[test]
+    fn a_previous_release_refuses_to_restart_after_compaction() {
+        for fence_inline in [false, true] {
+            let dir = temp_dir(&format!("policy-fence-compaction-{fence_inline}"));
+            let (mut journal, recovery) =
+                crate::journal::Journal::open_segmented(&dir).expect("open segmented");
+            let shared = Arc::clone(&recovery.shared);
+            journal.set_enforcement_policy_fence_inline(fence_inline);
+            let _ = journal
+                .apply_synced(Command::Identity {
+                    command: nanobpmn_engine_core::identity::IdentityCommand::SetEnforcementPolicy(
+                        nanobpmn_engine_core::identity::authz::AuthorizationPolicy {
+                            authorizations_enabled: true,
+                            multi_tenancy_checks_enabled: false,
+                        },
+                    ),
+                    local_users_enabled: false,
+                    stamp_revisions: false,
+                })
+                .unwrap();
+            let _ = journal
+                .apply_synced(Command::DeployProcess(demo()))
+                .unwrap();
+            assert_eq!(journal.engine().enforcement_policy_fenced(), fence_inline);
+            let (snap, covered) = journal.snapshot_and_rotate().expect("snapshot");
+            write_snapshot(&dir, snap, covered).expect("write snapshot");
+            assert_eq!(compact(&shared, covered), 1, "sealed prefix compacted");
+            assert!(list_sealed(&dir).unwrap().is_empty(), "hot segment removed");
+
+            // The snapshot: a v0.24.1 reader supports at most the pre-#3558
+            // format; past it, its loader reports a format mismatch and
+            // migrates by replay.
+            let format = peek_snapshot_format_version(&snap_path(&dir, covered))
+                .unwrap()
+                .expect("snapshot present");
+            assert_eq!(
+                format > PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION,
+                fence_inline,
+                "format {format}"
+            );
+            // The replay source after compaction: the cold archive.
+            let mut archived = String::new();
+            for (_, _, path) in list_cold(&dir).unwrap() {
+                let plaintext = inflate_all(&fs::read(&path).unwrap()).unwrap();
+                archived.push_str(std::str::from_utf8(&plaintext).unwrap());
+            }
+            assert!(archived.contains("EnforcementPolicySet"), "{archived}");
+            assert_eq!(
+                archived.contains("\"EnforcementPolicyFenced\""),
+                fence_inline,
+                "{archived}"
+            );
+            // A previous release knows no such variant: its decoder rejects
+            // the record as unknown (fail closed), never skips it.
+            if fence_inline {
+                let line = archived
+                    .lines()
+                    .find(|l| l.contains("\"EnforcementPolicyFenced\""))
+                    .unwrap();
+                let previous = line.replace("\"EnforcementPolicyFenced\"", "\"UnknownToV0241\"");
+                let err = decode_journal_event(&previous).expect_err("previous release refuses");
+                assert!(
+                    matches!(err, EventDecodeError::UnknownVariant { .. }),
+                    "{err:?}"
+                );
+            }
+            drop(shared);
+            drop(journal);
+            // This build still restarts on it, with the fence intact.
+            let (reopened, _) = crate::journal::Journal::open_segmented(&dir).expect("reopen");
+            assert_eq!(reopened.engine().enforcement_policy_fenced(), fence_inline);
+            assert!(reopened.engine().enforcement_policy_required());
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     /// #1076 regression: the multi-partition maintenance loop's cold-archive prune
@@ -11432,6 +12752,8 @@ mod tests {
             value: nanobpmn_engine_core::Value::Int(1),
             kind: Default::default(),
             metadata: Default::default(),
+            distributed: false,
+            revision: 0,
         })
         .unwrap()
     }
@@ -12653,6 +13975,68 @@ mod tests {
         let none = catch_up_shard(&local, 0, &surviving, None, TailRoute::Local).expect("catch up");
         assert!(none.is_empty());
         assert_eq!(local.exported_position(), 3);
+    }
+
+    /// #3448: a boot tail handed to the exporting-phase gate (it crosses a
+    /// hard pause) has not replayed when catch-up returns, so the engine
+    /// deletion reconcile (#2278) must wait for the sink's
+    /// `boot_redelivered`, not install final deletions ahead of the held
+    /// deploy/migrate/delete suffix.
+    #[test]
+    fn catch_up_shard_defers_deletion_reconcile_behind_a_phase_gated_tail() {
+        use crate::readstore::{ProjectionSink, ReadStore};
+
+        let dir = temp_dir("deferred-deletions-3448");
+        fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("read-model.sqlite");
+        let def = ProcessBuilder::new("p")
+            .start_event("s")
+            .end_event("e")
+            .connect("s", "e")
+            .build()
+            .unwrap();
+        let deploy = Event::ProcessDeployed {
+            deployment_key: 1,
+            process_definition_key: 42,
+            version: 1,
+            process: def,
+        };
+        {
+            let store = ReadStore::open(Some(&path)).expect("read store");
+            store.export(&[&deploy]).expect("project the deploy");
+        }
+        // A pre-tombstone store (#2278): reopening it flags a pending
+        // deletion reconcile.
+        {
+            let conn = rusqlite::Connection::open(&path).expect("connection");
+            conn.execute("UPDATE meta SET v = 29 WHERE k = 'schema_version'", [])
+                .expect("downgrade the schema version");
+        }
+        let store = ReadStore::open(Some(&path)).expect("reopen");
+        let mut state = nanobpmn_engine_core::State::default();
+        state
+            .deleted_resources
+            .insert(42, nanobpmn_engine_core::DeletedResourceKind::Process);
+        let pause = Event::ExportingPhaseSet {
+            phase: nanobpmn_engine_core::ExportingPhase::Paused,
+            revision: 1,
+        };
+        let tail_event = pi_created(7);
+        let surviving: Vec<&Event> = vec![&deploy, &pause, &tail_event];
+        let tail = catch_up_shard(&store, 0, &surviving, Some(&state), TailRoute::Local)
+            .expect("catch up");
+        assert_eq!(tail.len(), 2, "the gated tail goes to the exporter");
+        assert!(
+            store.process_definition_by_key(42).is_some(),
+            "the deletion reconcile waits for the gated tail"
+        );
+        ProjectionSink::boot_redelivered(&store);
+        assert!(
+            store.process_definition_by_key(42).is_none(),
+            "the deferred reconcile runs once the whole boot tail was delivered"
+        );
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// #2634: the legacy-journal boot path routes the tail identically.

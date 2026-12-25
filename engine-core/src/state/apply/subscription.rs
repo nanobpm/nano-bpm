@@ -73,6 +73,11 @@ pub(super) fn apply_subscription(state: &mut State, event: &Event) {
             start_message_key,
             process_id,
         } => {
+            // #3927: an id-bearing subscription (canonical or opening) makes
+            // the retained state depend on `subscription-process-id-v1`.
+            if process_id.is_some() {
+                state.subscription_process_id_latched = true;
+            }
             state.put_message_subscription(MessageSubscription {
                 key: *subscription_key,
                 instance_key: *instance_key,
@@ -109,6 +114,11 @@ pub(super) fn apply_subscription(state: &mut State, event: &Event) {
             process_id,
             ..
         } => {
+            // #3927: an id-bearing subscription (canonical or opening) makes
+            // the retained state depend on `subscription-process-id-v1`.
+            if process_id.is_some() {
+                state.subscription_process_id_latched = true;
+            }
             state.put_message_subscription(MessageSubscription {
                 key: *subscription_key,
                 instance_key: *instance_key,
@@ -502,6 +512,14 @@ pub(super) fn apply_subscription(state: &mut State, event: &Event) {
         }
         Event::StartDispatchAckActivated { .. } => {
             state.start_dispatch_ack_latched = true;
+        }
+        Event::AdhocContainerOutputsActivated { .. } => {
+            state.adhoc_container_outputs_latched = true;
+        }
+        Event::CapabilitiesActivated { features, .. } => {
+            for feature in features {
+                state.activated_capabilities.insert(feature.clone());
+            }
         }
 
         Event::MessageStartSubscriptionCreated {

@@ -1,0 +1,21 @@
+---
+import Site from '../layouts/Site.astro';
+import { repo, intro, actions, sequence } from '../../factory.mjs';
+import {distributedHtml,installCopyScript} from '../../presentation.mjs';
+---
+<Site title="Nano Workforce — From issue to merge" factory>
+<section><Fragment set:html={intro('Nano Workforce','From issue to merge.',
+    'Choose an issue, a base branch and the conditions for merging. Workforce coordinates coding agents and reviewers. You decide when the process should stop and ask for help.',
+    actions('#distributed','Set up Workforce','/built-with-nano/','Inspect a real delivery'))} /></section>
+  <section><h2>Define what counts as done.</h2><Fragment set:html={sequence([
+    ['Implement','Start with one change or split an initiative into tasks. Independent branches can run in parallel. Each implementation produces a pull request.'],
+    ['Review and repair','A reviewer raises findings. A coding agent addresses them, then the reviewer checks again. Set a round limit so a disagreement comes back to you.'],
+    ['Merge when ready','Enable automatic merging or keep the final decision. A dependency can wait for a package to reach the registry before downstream work starts.'],
+  ])} /><a href="/agent-graph-engine/#tab-ex-ship">Explore a local cross-repository example →</a></section>
+  <section><h2>Find the constraint before adding workers.</h2>
+    <p class="deck">Compare available workers with jobs ready to run. If agents are idle while pull requests wait on CI, look at checks and review queues first. Break down measured test CPU time by repository to see which suites deserve attention. Tool CPU time does not include model inference.</p>
+    <a href="/blog/the-bottleneck-moved-from-code-to-coordination/">Why the bottleneck moved →</a></section>
+  <section><h2>Run it in Nano Studio.</h2><p>Install Nano Workforce from Extensions, create a project and connect your coding agents. You can use nano-coder or bring another supported CLI.</p>
+    <Fragment set:html={actions(`${repo}#install--run-in-nano-studio-recommended`,'Follow the setup guide','/studio/','Explore Studio')} /></section>
+<Fragment slot="extras" set:html={distributedHtml()+installCopyScript()} />
+</Site>

@@ -12,8 +12,26 @@
 
 use nano_server_net::security::loopback::EXEMPT_NAME;
 use nano_server_net::security::{Principal, PrincipalKind};
-pub use nano_server_storage::caller_scope::{current, scope, spawn};
+pub use nano_server_storage::caller_scope::{current, ingress, scope, spawn};
 use nanobpmn_engine_core::CallerClaims;
+
+tokio::task_local! {
+    /// Set while a trusted operator action of this node runs (#4092).
+    static OPERATOR_ORIGIN: ();
+}
+
+/// Runs `f` as a trusted operator action of this node (#4092: a console or
+/// debug-endpoint cancellation), so a frame it forwards to a peer carries
+/// [`nano_falcon_protocol::OPERATOR_MEMBER`] and the owner exempts it from
+/// strict engine enforcement exactly as this node did.
+pub async fn operator_origin<F: std::future::Future>(f: F) -> F::Output {
+    OPERATOR_ORIGIN.scope((), f).await
+}
+
+/// Whether the current task runs inside [`operator_origin`].
+pub fn is_operator_origin() -> bool {
+    OPERATOR_ORIGIN.try_with(|_| ()).is_ok()
+}
 
 /// The token-claim allow-list (`[security.caller-claims] token-claims`).
 /// Token claims are persisted in the replicated log, snapshots and exports,
@@ -24,6 +42,16 @@ pub struct TokenClaimAllowList(Vec<String>);
 impl TokenClaimAllowList {
     pub fn new(names: impl IntoIterator<Item = String>) -> Self {
         Self(names.into_iter().collect())
+    }
+
+    /// The forwarded claim names.
+    pub fn names(&self) -> &[String] {
+        &self.0
+    }
+
+    /// Whether the claim `name` is forwarded to the engine.
+    pub fn forwards(&self, name: &str) -> bool {
+        self.0.iter().any(|n| n == name)
     }
 }
 
@@ -69,6 +97,7 @@ pub fn claims_of(principal: &Principal, allow: &TokenClaimAllowList) -> Option<C
         .is_some_and(|ns| ns.starts_with("oidc"));
     if is_oidc {
         claims.user_groups_claims = principal.groups.clone();
+        claims.user_groups_claim_present = principal.groups_claim_present;
         for name in &allow.0 {
             if let Some(value) = principal.claims.get(name) {
                 claims
@@ -84,14 +113,37 @@ pub fn claims_of(principal: &Principal, allow: &TokenClaimAllowList) -> Option<C
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn operator_origin_is_scoped_to_its_future() {
+        assert!(!is_operator_origin());
+        assert!(operator_origin(async { is_operator_origin() }).await);
+        assert!(!is_operator_origin());
+    }
+
     fn oidc_user() -> Principal {
         let mut p =
             Principal::new("alice", PrincipalKind::User, "oidc").with_namespace("oidc:corp");
         p.groups = vec!["ops".into()];
+        p.groups_claim_present = true;
         p.tenants = vec!["t1".into()];
         p.claims.insert("dept".into(), serde_json::json!("eng"));
         p.claims.insert("secret".into(), serde_json::json!("x"));
         p
+    }
+
+    /// #2829: an explicit empty groups claim stays present, so the
+    /// collector does not fall back to stored memberships; an absent one
+    /// does not.
+    #[test]
+    fn an_explicit_empty_groups_claim_stays_present() {
+        let mut p = oidc_user();
+        p.groups = Vec::new();
+        let c = claims_of(&p, &TokenClaimAllowList::default()).unwrap();
+        assert!(c.user_groups_claims.is_empty());
+        assert!(c.has_groups_claim());
+        p.groups_claim_present = false;
+        let c = claims_of(&p, &TokenClaimAllowList::default()).unwrap();
+        assert!(!c.has_groups_claim());
     }
 
     #[test]

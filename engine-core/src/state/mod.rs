@@ -3,12 +3,14 @@
 //! may depend on [`types`] but never on [`apply`]. Re-exports keep every
 //! existing `crate::state::…` path resolving.
 
+pub(crate) mod announce_count;
 mod apply;
 pub(crate) mod element_index;
 #[cfg(any(test, kani))]
 mod kani_model;
 #[cfg(kani)]
 mod kani_proofs;
+pub use apply::staged_output;
 pub(crate) mod start_dispatch_dedup;
 pub(crate) mod types;
 pub mod usage;

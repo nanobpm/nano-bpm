@@ -15,6 +15,7 @@
 
 use rusqlite::{Connection, OptionalExtension, params_from_iter};
 
+use crate::query::testing::QueryShape;
 use crate::query::{
     ColumnType, FieldDecl, IndexDecl, Op, QuerySpec, ReadModelError, ResourceDecl, Value, compile,
 };
@@ -35,6 +36,7 @@ pub const ELEMENT_INSTANCES: ResourceDecl = ResourceDecl {
     name: "element_instances",
     table: "element_instances",
     key_column: "element_instance_key",
+    identity: &[],
     fields: &[
         FieldDecl {
             name: "elementInstanceKey",
@@ -121,6 +123,8 @@ pub const ELEMENT_INSTANCES: ResourceDecl = ResourceDecl {
             sortable: false,
         },
     ],
+    seeds: &[],
+    guards: &[],
 };
 
 /// The family's searchable resources.
@@ -137,6 +141,9 @@ pub const IDX_TENANT: &str = "qx_ei_tenant";
 pub const IDX_START: &str = "qx_ei_start";
 /// Covering index of [`instance_statistics`]: the `GROUP BY` reads it alone.
 pub const IDX_INSTANCE_STATS: &str = "qx_ei_instance_stats";
+/// Covering index of [`definition_statistics`]'s element side: each running
+/// instance's rows of one definition, read without a table lookup.
+pub const IDX_DEFINITION_STATS: &str = "qx_ei_definition_stats";
 
 const fn by(name: &'static str, columns: &'static [&'static str]) -> IndexDecl {
     IndexDecl {
@@ -147,33 +154,224 @@ const fn by(name: &'static str, columns: &'static [&'static str]) -> IndexDecl {
     }
 }
 
-/// Indexes the family's fields need; applied idempotently at store open.
-/// Each filter index carries the key last, so a filter on it walks rows in
-/// key order (the default sort) without a temp B-tree.
+/// The default (unsorted) order and the `elementInstanceKey` sort in both
+/// directions: the unsigned key, `(key < 0), key` (#4001).
+pub const IDX_UNSIGNED_KEY: &str = "qx_ei_unsigned_key";
+
+/// Indexes the family's fields need; applied idempotently at store open
+/// (a same-named index with an older shape is rebuilt).
+///
+/// The layer orders a page by `<sort> <dir>, (key < 0) ASC, key ASC`
+/// (engine keys are `u64` stored as `i64`; ties by ascending unsigned key),
+/// and a `searchBefore` page walks the same order backwards. So each index
+/// ends in `(element_instance_key < 0), element_instance_key`: an ascending
+/// sort reads `(col, …)`, a descending one its `(col DESC, …)` twin, and an
+/// `$eq` filter leading the index walks its matches in page order, so a
+/// page reads `LIMIT` rows instead of sorting every match. The admitted
+/// shapes these serve are [`ADMITTED_SHAPES`] (#4001).
 pub const INDEXES: &[IndexDecl] = &[
     by(
+        IDX_UNSIGNED_KEY,
+        &["(element_instance_key < 0)", "element_instance_key"],
+    ),
+    by(
         IDX_DEFINITION_KEY,
-        &["process_definition_key", "element_instance_key"],
+        &[
+            "process_definition_key",
+            "(element_instance_key < 0)",
+            "element_instance_key",
+        ],
     ),
     by(
         IDX_DEFINITION_ID,
-        &["process_definition_id", "element_instance_key"],
+        &[
+            "process_definition_id",
+            "(element_instance_key < 0)",
+            "element_instance_key",
+        ],
     ),
-    by(IDX_ELEMENT_ID, &["element_id", "element_instance_key"]),
-    by(IDX_TYPE, &["element_type", "element_instance_key"]),
-    by(IDX_STATE, &["state", "element_instance_key"]),
-    by(IDX_INCIDENT, &["has_incident", "element_instance_key"]),
+    by(
+        "qx_ei_definition_id_desc",
+        &[
+            "process_definition_id DESC",
+            "(element_instance_key < 0)",
+            "element_instance_key",
+        ],
+    ),
+    by(
+        IDX_ELEMENT_ID,
+        &[
+            "element_id",
+            "(element_instance_key < 0)",
+            "element_instance_key",
+        ],
+    ),
+    by(
+        "qx_ei_element_id_desc",
+        &[
+            "element_id DESC",
+            "(element_instance_key < 0)",
+            "element_instance_key",
+        ],
+    ),
+    by(
+        IDX_TYPE,
+        &[
+            "element_type",
+            "(element_instance_key < 0)",
+            "element_instance_key",
+        ],
+    ),
+    by(
+        "qx_ei_type_desc",
+        &[
+            "element_type DESC",
+            "(element_instance_key < 0)",
+            "element_instance_key",
+        ],
+    ),
+    by(
+        IDX_STATE,
+        &[
+            "state",
+            "(element_instance_key < 0)",
+            "element_instance_key",
+        ],
+    ),
+    by(
+        IDX_INCIDENT,
+        &[
+            "has_incident",
+            "(element_instance_key < 0)",
+            "element_instance_key",
+        ],
+    ),
     IndexDecl {
         name: IDX_INCIDENT_KEY,
         table: "element_instances",
         columns: &["incident_key"],
         where_clause: Some("incident_key IS NOT NULL"),
     },
-    by(IDX_TENANT, &["tenant_id", "element_instance_key"]),
-    by(IDX_START, &["start_date_ms", "element_instance_key"]),
+    by(
+        IDX_TENANT,
+        &[
+            "tenant_id",
+            "(element_instance_key < 0)",
+            "element_instance_key",
+        ],
+    ),
+    by(
+        "qx_ei_tenant_desc",
+        &[
+            "tenant_id DESC",
+            "(element_instance_key < 0)",
+            "element_instance_key",
+        ],
+    ),
+    by(
+        IDX_START,
+        &[
+            "start_date_ms",
+            "(element_instance_key < 0)",
+            "element_instance_key",
+        ],
+    ),
+    by(
+        "qx_ei_start_desc",
+        &[
+            "start_date_ms DESC",
+            "(element_instance_key < 0)",
+            "element_instance_key",
+        ],
+    ),
+    // The `processInstanceKey` sort orders by the unsigned instance key.
+    by(
+        "qx_ei_instance_key_unsigned",
+        &[
+            "(instance_key < 0)",
+            "instance_key",
+            "(element_instance_key < 0)",
+            "element_instance_key",
+        ],
+    ),
+    by(
+        "qx_ei_instance_key_unsigned_desc",
+        &[
+            "(instance_key < 0) DESC",
+            "instance_key DESC",
+            "(element_instance_key < 0)",
+            "element_instance_key",
+        ],
+    ),
+    // A low-cardinality `$eq` filter (`state`, `hasIncident`, `type`)
+    // ordered by `startDate`, ascending and descending.
+    by(
+        "qx_ei_state_start",
+        &[
+            "state",
+            "start_date_ms",
+            "(element_instance_key < 0)",
+            "element_instance_key",
+        ],
+    ),
+    by(
+        "qx_ei_state_start_desc",
+        &[
+            "state",
+            "start_date_ms DESC",
+            "(element_instance_key < 0)",
+            "element_instance_key",
+        ],
+    ),
+    by(
+        "qx_ei_has_incident_start",
+        &[
+            "has_incident",
+            "start_date_ms",
+            "(element_instance_key < 0)",
+            "element_instance_key",
+        ],
+    ),
+    by(
+        "qx_ei_has_incident_start_desc",
+        &[
+            "has_incident",
+            "start_date_ms DESC",
+            "(element_instance_key < 0)",
+            "element_instance_key",
+        ],
+    ),
+    by(
+        "qx_ei_type_start",
+        &[
+            "element_type",
+            "start_date_ms",
+            "(element_instance_key < 0)",
+            "element_instance_key",
+        ],
+    ),
+    by(
+        "qx_ei_type_start_desc",
+        &[
+            "element_type",
+            "start_date_ms DESC",
+            "(element_instance_key < 0)",
+            "element_instance_key",
+        ],
+    ),
     by(
         IDX_INSTANCE_STATS,
         &["instance_key", "element_id", "state", "has_incident"],
+    ),
+    by(
+        IDX_DEFINITION_STATS,
+        &[
+            "instance_key",
+            "process_definition_key",
+            "element_id",
+            "state",
+            "has_incident",
+        ],
     ),
 ];
 
@@ -233,7 +431,7 @@ pub fn load(conn: &Connection, key: i64) -> Result<Option<ElementInstanceRow>, R
 pub fn count(conn: &Connection, spec: &QuerySpec) -> Result<u64, ReadModelError> {
     let spec = QuerySpec {
         cursor: None,
-        sort: None,
+        sort: Vec::new(),
         ..spec.clone()
     };
     let q = compile(&ELEMENT_INSTANCES, &spec, None, 0)?;
@@ -271,7 +469,7 @@ pub fn count_capped(
 ) -> Result<(u64, bool), ReadModelError> {
     let spec = QuerySpec {
         cursor: None,
-        sort: None,
+        sort: Vec::new(),
         ..spec.clone()
     };
     let q = compile(&ELEMENT_INSTANCES, &spec, None, 0)?;
@@ -337,6 +535,134 @@ pub fn instance_statistics(
     }
     Ok(out)
 }
+
+/// The SQL of [`definition_statistics`] (#3863): the definition's running
+/// process instances (`state` neither completed `1` nor terminated `2`, so a
+/// terminating or suspended instance still counts) through the
+/// `process_instances(process_definition_key)` index, then each instance's
+/// element rows of the same definition through the covering
+/// [`IDX_DEFINITION_STATS`] index, grouped by element id (BINARY). Rows a
+/// migrated instance keeps under its source definition are not counted, and
+/// neither are the rows of an instance migrated away from the definition.
+/// The `CROSS JOIN` pins the instance side as the outer loop: a definition's
+/// running instances are few, its element history is not.
+pub const DEFINITION_STATISTICS_SQL: &str = "SELECT e.element_id, \
+     SUM(e.state = 0 AND e.has_incident = 0), \
+     SUM(e.state = 2), \
+     SUM(e.state = 0 AND e.has_incident <> 0), \
+     SUM(e.state = 1) \
+     FROM process_instances p CROSS JOIN element_instances e \
+     ON e.instance_key = p.key AND e.process_definition_key = p.process_definition_key \
+     WHERE p.process_definition_key = ?1 AND p.state NOT IN (1, 2) \
+     GROUP BY e.element_id ORDER BY e.element_id";
+
+/// Element statistics of process definition `process_definition_key` over
+/// its running instances, aggregated in SQL: no element-instance row is
+/// materialised.
+pub fn definition_statistics(
+    conn: &Connection,
+    process_definition_key: &str,
+) -> Result<Vec<ElementCounts>, ReadModelError> {
+    let mut stmt = conn.prepare_cached(DEFINITION_STATISTICS_SQL)?;
+    let rows = stmt.query_map([process_definition_key], |r| {
+        Ok(ElementCounts {
+            element_id: r.get(0)?,
+            active: r.get(1)?,
+            canceled: r.get(2)?,
+            incidents: r.get(3)?,
+            completed: r.get(4)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+/// This family's resources with an explicitly declared admitted filter ×
+/// sort shape list (#3887); see [`Family::admitted`](super::Family::admitted).
+pub const ADMITTED: &[(&str, &[crate::query::testing::QueryShape])] =
+    &[("element_instances", ADMITTED_SHAPES)];
+
+/// A shape admitted for element instances (#4001): `filter` `$eq`, sorted
+/// by `sort` (`None`: the default key order).
+const fn shape(
+    filter: Option<&'static str>,
+    sort: Option<&'static str>,
+    descending: bool,
+) -> QueryShape {
+    QueryShape {
+        filter,
+        sort,
+        descending,
+    }
+}
+
+/// The filter × sort shapes element instances admit (#4001): the default
+/// order and every sort in both directions unfiltered, and the default,
+/// `elementInstanceKey` and `startDate` orders under a `$eq` on a
+/// low-cardinality filter (`state`, `hasIncident`, `type`, `tenantId`),
+/// where one value can match most of the table. Each is served by an index
+/// in [`INDEXES`] with no temp sort; the plan guard in `resources/tests.rs`
+/// pins it. The rest — high-cardinality filters (instance, definition,
+/// element, incident keys and ids), which narrow the match set themselves,
+/// and the remaining sorts under a filter — stay in the guard's ratchet.
+pub const ADMITTED_SHAPES: &[QueryShape] = &[
+    shape(None, None, false),
+    shape(None, Some("elementInstanceKey"), false),
+    shape(None, Some("elementInstanceKey"), true),
+    shape(None, Some("processInstanceKey"), false),
+    shape(None, Some("processInstanceKey"), true),
+    shape(None, Some("processDefinitionId"), false),
+    shape(None, Some("processDefinitionId"), true),
+    shape(None, Some("elementId"), false),
+    shape(None, Some("elementId"), true),
+    shape(None, Some("type"), false),
+    shape(None, Some("type"), true),
+    shape(None, Some("tenantId"), false),
+    shape(None, Some("tenantId"), true),
+    shape(None, Some("startDate"), false),
+    shape(None, Some("startDate"), true),
+    shape(Some("state"), None, false),
+    shape(Some("state"), Some("elementInstanceKey"), false),
+    shape(Some("state"), Some("elementInstanceKey"), true),
+    shape(Some("state"), Some("startDate"), false),
+    shape(Some("state"), Some("startDate"), true),
+    shape(Some("hasIncident"), None, false),
+    shape(Some("hasIncident"), Some("elementInstanceKey"), false),
+    shape(Some("hasIncident"), Some("elementInstanceKey"), true),
+    shape(Some("hasIncident"), Some("startDate"), false),
+    shape(Some("hasIncident"), Some("startDate"), true),
+    shape(Some("type"), None, false),
+    shape(Some("type"), Some("elementInstanceKey"), false),
+    shape(Some("type"), Some("elementInstanceKey"), true),
+    shape(Some("type"), Some("startDate"), false),
+    shape(Some("type"), Some("startDate"), true),
+    shape(Some("tenantId"), None, false),
+    shape(Some("tenantId"), Some("elementInstanceKey"), false),
+    shape(Some("tenantId"), Some("elementInstanceKey"), true),
+];
+
+/// This family's entries of the plan-guard ratchet (#3887); see
+/// [`Family::unbounded_ratchet`](super::Family::unbounded_ratchet).
+pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[(
+    "element_instances",
+    110,
+    "https://github.com/nanobpm/nano-bpm/issues/4001",
+)];
+
+/// This family's entries of the cost-scaling allow-list (#3982); see
+/// [`Family::cost_gaps`](super::Family::cost_gaps).
+pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[];
+
+/// This family's entries of the two-field cost ratchet (#3982); see
+/// [`Family::pair_cost_ratchet`](super::Family::pair_cost_ratchet).
+pub const PAIR_COST_RATCHET: &[(&str, usize, &str)] = &[(
+    "element_instances",
+    42,
+    "https://github.com/nanobpm/nano-bpm/issues/4182",
+)];
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "tests")]
@@ -456,7 +782,6 @@ mod tests {
     }
 
     fn walk(c: &Connection, rows: &[ElementInstanceRow], spec: &QuerySpec) {
-        let sort = spec.sort.as_ref().map(|s| s.field.clone());
         let preds = spec.predicates.clone();
         differential_walk(
             c,
@@ -464,7 +789,7 @@ mod tests {
             spec,
             rows,
             |r| r.element_instance_key as i64,
-            |r| field_value(r, sort.as_deref().unwrap_or("elementInstanceKey")),
+            field_value,
             |r| spec_matches(&ELEMENT_INSTANCES, r, &preds, field_value),
             |c, key, residual| {
                 let row = load(c, key)?.unwrap();
@@ -537,7 +862,7 @@ mod tests {
                             rows,
                             &QuerySpec {
                                 predicates: preds.clone(),
-                                sort: sort.clone(),
+                                sort: sort.clone().into_iter().collect(),
                                 limit,
                                 ..QuerySpec::default()
                             },
@@ -579,7 +904,7 @@ mod tests {
                     &spec,
                     rows,
                     |r| r.element_instance_key as i64,
-                    |r| Value::Int(r.element_instance_key as i64),
+                    field_value,
                     |r| r.instance_key == 101 && r.element_id != "el1",
                     |c, key, _| Ok(load(c, key)?.unwrap().element_id != "el1"),
                 )
@@ -625,8 +950,11 @@ mod tests {
                         f.name
                     );
                     match index_of(f.name) {
+                        // A `DESC` twin or a `(filter, sort)` composite of the
+                        // same leading column (#4001) serves the filter too.
                         Some(idx) => assert!(
-                            plan_uses_index(&plan, idx),
+                            plan_uses_index(&plan, idx)
+                                || plan.iter().any(|l| l.contains(&format!("INDEX {idx}_"))),
                             "{} {op:?} must use {idx}: {plan:?}",
                             f.name
                         ),
@@ -732,5 +1060,81 @@ mod tests {
                 assert_eq!(got, want.into_values().collect::<Vec<_>>(), "{instance}");
             }
         });
+    }
+
+    /// #3863: the definition `GROUP BY` counts exactly the reference — the
+    /// rows of the definition's running instances under that same
+    /// definition — and reads only indexes, with no element-table scan.
+    #[test]
+    fn definition_statistics_group_by_matches_the_reference() {
+        // (key, definition key, state code): running, running under the
+        // other definition, completed, terminating (still running), and an
+        // instance migrated away from `7` (its rows under `7` are history).
+        let instances: [(i64, &str, i64); 5] = [
+            (100, "7", 0),
+            (101, "8", 0),
+            (102, "7", 1),
+            (103, "7", 3),
+            (-5, "9", 0),
+        ];
+        with_rows(|c, rows| {
+            for (key, def, state) in instances {
+                c.execute(
+                    "INSERT INTO process_instances (key, process_id, process_definition_id, \
+                     process_definition_key, version, state, start_date_ms, has_incident, \
+                     tags) VALUES (?1, 'p', 'p', ?2, 1, ?3, 0, 0, '[]')",
+                    rusqlite::params![key, def, state],
+                )
+                .unwrap();
+            }
+            let plan = explain(c, DEFINITION_STATISTICS_SQL, &[Value::Text("7".into())]).unwrap();
+            assert!(plan_uses_index(&plan, IDX_DEFINITION_STATS), "{plan:?}");
+            assert!(!plan_scans(&plan, "element_instances"), "{plan:?}");
+            assert!(!plan_scans(&plan, "process_instances"), "{plan:?}");
+            for def in ["7", "8", "9", "absent"] {
+                let running: Vec<u64> = instances
+                    .iter()
+                    .filter(|(_, d, s)| *d == def && *s != 1 && *s != 2)
+                    .map(|(k, _, _)| *k as u64)
+                    .collect();
+                let mut want: std::collections::BTreeMap<String, ElementCounts> =
+                    std::collections::BTreeMap::new();
+                for r in rows.iter().filter(|r| {
+                    running.contains(&r.instance_key) && r.process_definition_key == def
+                }) {
+                    let e = want.entry(r.element_id.clone()).or_insert(ElementCounts {
+                        element_id: r.element_id.clone(),
+                        ..ElementCounts::default()
+                    });
+                    match (r.state, r.has_incident) {
+                        (ElementInstanceState::Active, false) => e.active += 1,
+                        (ElementInstanceState::Active, true) => e.incidents += 1,
+                        (ElementInstanceState::Terminated, _) => e.canceled += 1,
+                        (ElementInstanceState::Completed, _) => e.completed += 1,
+                    }
+                }
+                let got = definition_statistics(c, def).unwrap();
+                assert_eq!(got, want.into_values().collect::<Vec<_>>(), "{def}");
+            }
+            // The reference is not vacuous: definition 7 has running rows.
+            assert!(!definition_statistics(c, "7").unwrap().is_empty());
+        });
+    }
+
+    /// #3863: a store written before [`IDX_DEFINITION_STATS`] gains it on
+    /// open, and the definition statistics plan uses it there.
+    #[test]
+    fn definition_statistics_index_is_added_to_an_older_store() {
+        let (store, dir) =
+            super::super::tests::reopen_without_indexes("3863", &[IDX_DEFINITION_STATS]);
+        store
+            .with_read_conn(|c| {
+                let plan = explain(c, DEFINITION_STATISTICS_SQL, &[Value::Text("7".into())])?;
+                assert!(plan_uses_index(&plan, IDX_DEFINITION_STATS), "{plan:?}");
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

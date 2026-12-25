@@ -83,7 +83,7 @@ file-backed store it is backed by a bounded pool of read-only connections to the
 separate from the writer connection, so a slow search blocks neither the exporter nor other
 searches. Each call runs inside one read transaction (one consistent committed snapshot), rolled
 back on return. The pool opens connections lazily up to `NANOBPMN_READ_POOL_SIZE` (default 4,
-minimum 1) per store; a caller that finds them all busy waits for one rather than falling back to
+minimum 2) per store; a caller that finds them all busy waits for one rather than falling back to
 the writer. A long reader only delays how far a checkpoint can advance; it never blocks the writer.
 In-memory stores (engine-wasm, `:memory:`, `file:` URIs) keep reading through their single
 connection.
@@ -96,7 +96,13 @@ connection.
 - `query::testing::differential_walk` compares the layer with the in-memory reference over every
   page, forwards and backwards (results, order, `has_more`), per operator.
 - `query::testing::{explain_spec, plan_uses_index, plan_scans}` assert that each declared filter
-  is served by its index and never by a table scan.
+  is served by its index and never by a scan (a full walk of an index with no seek counts as one).
+- `query::cost_scaling` is the generic cost-scaling guard (#3982): for every declared filter field ×
+  pushed operator, every sortable field in both directions and every two-field `$eq` combination,
+  it seeds a fixed matching set plus N and 4N non-matching rows and asserts the SQLite VM steps of
+  the phase-1 page (both directions) and the count stay flat. Shapes that grow sit on each
+  family's `COST_GAPS` allow-list (reason + tracking issue) or `PAIR_COST_RATCHET` count; both are
+  ratchets that fail when a shape regresses and when one is fixed but still listed.
 - An nwf-scale CI benchmark pre-registers every search route with a latency budget.
 
 ### 8. engine-wasm parity through `source.rs`

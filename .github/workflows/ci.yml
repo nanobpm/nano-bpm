@@ -429,6 +429,13 @@ jobs:
       # Makefile for unquoted path-derived shell words; with
       # NANOBPMN_SPACED_PROBE=1 it also copies the formatted crates into a
       # directory whose path contains a space and runs `make fmt-check` there.
+      # #3380: server/src/main.rs may not grow. REST handlers move out to
+      # server/src/rest/<area>.rs one area per PR; the ceiling in the script
+      # only goes down (a move lowers it in the same PR).
+      - name: server/src/main.rs line-count ratchet (#3380)
+        run: |
+          node --test scripts/main-rs-line-ratchet.test.mjs
+          node scripts/main-rs-line-ratchet.mjs
       - name: Spaced checkout path guard (#1716)
         run: ./scripts/spaced-path-guard.sh
         env:
@@ -684,10 +691,12 @@ jobs:
         # CANCELLED check. Pins both and their workflow wiring.
         run: node --test scripts/darwin-dry-run-gate.test.mjs
       - name: Operator docs name only env vars the code reads (#2438)
-        # README.md, docs/upgrading.md and docs/releases/*.md document
+        # README.md, docs/upgrading*.md and docs/releases/*.md document
         # settings; a renamed or misspelled variable there is silently ignored
         # by a deployment that follows the docs.
         run: node --test scripts/docs-env-drift.test.mjs
+      - name: Upgrade notes index links every page (#3924)
+        run: node --test scripts/docs-upgrading-index.test.mjs
       - name: Nano response extensions are an explicit, documented allowance (#3212)
         # Derived from spec-patches/patches.yaml; strict schema validators get
         # it from scripts/nano-response-extensions.mjs (--apply-to-spec, #3232).
@@ -1242,17 +1251,11 @@ jobs:
         # Runs in this unconditional job so website-only PRs are checked too.
         run: node --test scripts/dependabot-coverage.test.mjs
       - name: Build publish site and test install copy controls
-        # Near-zero-dep build (only markdown-it, for /nano-coder/docs/): fails if any tracked file still references the legacy
-        # schema domain, or if a published $id/uri no longer resolves to
-        # nanobpm.io. This is the same build pages.yml deploys on merge, so a
-        # green PR here guarantees the site publishes cleanly. The integration
-        # tests each build into a private temp dir (website/test-build.mjs), so
-        # parallel test files never race on the shared, wiped-first _site; the
-        # shared console *.gen.html artifacts are published atomically
-        # (website/atomic-write.mjs) so concurrent builds never expose a partial file.
+        # Astro integration tests share one immutable offline build per input.
+        # Different fixtures use independent staging and output directories.
         run: |
           npm ci --prefix website
-          node --test website/*.test.mjs
+          npm test --prefix website
       - name: Build publish site with live nano-coder docs
         # The tests above build offline (NANO_CODER_DOCS_OFFLINE=1, fixture
         # docs). This is the same live fetch pages.yml deploys with: CI=true

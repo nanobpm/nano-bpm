@@ -1,6 +1,6 @@
 {
   "next_local": 166,
-  "now": 1700000000034,
+  "now": 1700000000000,
   "num_partitions": 1,
   "partition_id": 0,
   "raft_applied": null,
@@ -618,7 +618,9 @@
     "deletion_fenced_resources": [],
     "deletion_release_outbox": {},
     "event_gateway_runtime_latched": true,
+    "exporting_control_latched": true,
     "exporting_phase": "Exporting",
+    "exporting_revision": 0,
     "form_versions": {},
     "forms": {},
     "history_cleanup_intents": [],

@@ -110,7 +110,7 @@ event) — are rejected at deploy.
 | `subProcess triggeredByEvent="true"` (event sub-process) | **executed** | `ElementKind::EventSubProcess { trigger, interrupting }` (`engine/event_subprocess.rs`). Triggers: message, timer, signal, conditional, escalation (interrupting or non-interrupting) and error (interrupting only, as in BPMN). The start must carry exactly one trigger (`build.rs` `resolve_esp_trigger`). A compensation event sub-process is rejected (see above). |
 | `multiInstanceLoopCharacteristics` (sequential + parallel) | **executed** | `engine/multi_instance.rs`, `engine/mi_start.rs`; driven by `zeebe:loopCharacteristics inputCollection` (without one the activity runs once). `completionCondition`, `outputCollection` / `outputElement` honoured. |
 | `callActivity` | **executed (native child instance)** | A token reaching a call activity spawns a distinct **child process instance** of its `calledElement` / `zeebe:calledElement processId`, linked back via `parentProcessInstanceKey` / `parentElementInstanceKey`, and completes when the child finishes (`engine/call_activity.rs`, #808/#868). Variables cross the boundary per Zeebe parity (#1057): `propagateAllParentVariables` / `propagateAllChildVariables` both default to `true` (child wins on collision); `="false"` narrows each direction, and `zeebe:ioMapping` input/output mappings apply on top. A missing/misdeployed callee raises a recoverable `CalledElementError` incident. Legacy inline expansion (`ProcessDefinition::inline_call_activities`) is kept only for external replay tooling. |
-| `adHocSubProcess` | **executed** (see the gaps below) | Container parsed by the `walk.rs` `adHocSubProcess` arm; runtime in `engine/adhoc.rs` ([ADR 0023](adr/0023-adhoc-subprocess-execution-parity.md)). Two modes, as in Camunda: **declarative** — `zeebe:adHoc activeElementsCollection` selects the tools to activate (`eval_adhoc_active_elements`); and **job-worker / AI Agent** — the container carries a `zeebe:taskDefinition`, and its worker completes the container job with `activateElements`, `completionConditionFulfilled` and `cancelRemainingInstances`, so the loop runs turn by turn (`enqueue_adhoc_turn`, `activate_adhoc_tool`, `adhoc_completion_after_tool`). Tools can also be activated over REST with `POST /v2/element-instances/ad-hoc-activities/{adHocSubProcessInstanceKey}/activation` (`activateAdHocSubProcessActivities`). `completionCondition` and `cancelRemainingInstances` (default `true`) are honoured; `outputCollection` / `outputElement` collect each tool's result; tools may be tasks, embedded sub-processes (run by token flow), call activities or **nested ad-hoc sub-processes**. Boundary events on tools (service/user task, call activity and embedded sub-process tools; timer, message, signal, conditional and error, interrupting or not) arm on tool activation; an interrupting boundary releases the tool with no output and continues its execution path through the boundary's inner flows, a non-interrupting one spawns its targets as additional tools (#632; an escalation boundary, or one carrying listeners, on a tool is still rejected at deploy; script, send and business-rule task tools are classified as job-based service-task tools, so their boundaries are armed too; a boundary on any other leaf tool, such as a manual task, is a gap: it is not armed and is dropped at deploy). **Deviation:** a script or business-rule task tool always runs as a job (its job type is the `zeebe:taskDefinition` type, or the element id), so an inline `zeebe:script` or a `zeebe:calledDecision` on a tool is not evaluated in-engine. Pinned by `adhoc_script_send_and_rule_tools_are_job_tools_whose_boundaries_are_kept` (`bpmn/tests.rs`). Deploy rules: at least one activity, no start/end events, `outputCollection` and `outputElement` set together. |
+| `adHocSubProcess` | **executed** (see the gaps below) | Container parsed by the `walk.rs` `adHocSubProcess` arm; runtime in `engine/adhoc.rs` ([ADR 0023](adr/0023-adhoc-subprocess-execution-parity.md)). Two modes, as in Camunda: **declarative** — `zeebe:adHoc activeElementsCollection` selects the tools to activate (`eval_adhoc_active_elements`); and **job-worker / AI Agent** — the container carries a `zeebe:taskDefinition`, and its worker completes the container job with `activateElements`, `completionConditionFulfilled` and `cancelRemainingInstances`, so the loop runs turn by turn (`enqueue_adhoc_turn`, `activate_adhoc_tool`, `adhoc_completion_after_tool`). Tools can also be activated over REST with `POST /v2/element-instances/ad-hoc-activities/{adHocSubProcessInstanceKey}/activation` (`activateAdHocSubProcessActivities`). `completionCondition` and `cancelRemainingInstances` (default `true`) are honoured; `outputCollection` / `outputElement` collect each tool's result; on completion the container propagates its `outputCollection` and then applies its own `zeebe:output` mappings, as Camunda does (#4222; a failing mapping raises `IO_MAPPING_ERROR` on the container); tools may be tasks, embedded sub-processes (run by token flow), call activities or **nested ad-hoc sub-processes**. Boundary events on tools (service/user task, call activity and embedded sub-process tools; timer, message, signal, conditional and error, interrupting or not) arm on tool activation; an interrupting boundary releases the tool with no output and continues its execution path through the boundary's inner flows, a non-interrupting one spawns its targets as additional tools (#632; an escalation boundary, or one carrying listeners, on a tool is still rejected at deploy; script, send and business-rule task tools are classified as job-based service-task tools, so their boundaries are armed too; a boundary on any other leaf tool, such as a manual task, is a gap: it is not armed and is dropped at deploy). **Deviation:** a script or business-rule task tool always runs as a job (its job type is the `zeebe:taskDefinition` type, or the element id), so an inline `zeebe:script` or a `zeebe:calledDecision` on a tool is not evaluated in-engine. Pinned by `adhoc_script_send_and_rule_tools_are_job_tools_whose_boundaries_are_kept` (`bpmn/tests.rs`). Deploy rules: at least one activity, no start/end events, `outputCollection` and `outputElement` set together. |
 
 Ad-hoc sub-process gaps (real, still open):
 
@@ -432,6 +432,18 @@ The search/read endpoints are served from a read model that is **eventually
 consistent** with the write path; a create followed immediately by a search may not
 yet reflect the new instance. See [README "Read model and consistency"](../README.md#read-model-and-consistency).
 
+### Offset paging is capped at a maximum result window
+
+Like Camunda 8 search, offset paging has a maximum result window: on every
+`POST /v2/**/search` route, a request whose `page.from + page.limit` exceeds
+**10000** (`limit` defaults to 100) is refused with `400` and a problem detail
+pointing to cursor paging. Page past the window with `page.after` /
+`page.before` (the `endCursor` / `startCursor` of the previous page), whose
+cost does not grow with depth. The limit is one constant
+(`MAX_RESULT_WINDOW` in `read-model/src/query/mod.rs`), shared by the gateway
+guard (`server/src/search_window.rs`) and the read model's cost-scaling guard,
+which measures a page at the deepest allowed offset (#3984).
+
 ### `operationReference` on cross-partition records — Nano is correct where Zeebe is not
 
 A command's `operationReference` is stamped on **every** record it produces
@@ -507,6 +519,19 @@ cannot be updated or deleted nor their authorizations deleted
   refuses unauthenticated requests first); deletion of a non-process
   resource checks `RESOURCE` `DELETE_RESOURCE` on `*`; and, with no tenancy
   model for process execution, no command carries a tenant check yet.
+- **Read filtering: sequence flows after a migration (#2704).** Searches and
+  gets return only what the caller may read, as Camunda's search client does
+  (see *Read filtering of searches and gets* in
+  `docs/security/authorizations.md`). Each taken sequence flow is authorized
+  by the process it was taken under, as Camunda filters on the flow row's own
+  process id. Nano never re-stamps a flow on migration; Camunda re-stamps the
+  flows still waiting at a parallel or inclusive gateway with the target
+  process, so after a migration from `A` to `B` a reader of `B` only does not
+  see those waiting flows in Nano but does in Camunda
+  (https://github.com/nanobpm/nano-bpm/issues/4207). A flow whose origin is
+  unknown (taken before read-model schema 52, or replayed from a journal tail
+  that cannot name its process) is shown only to a caller who may read every
+  process.
 
 ### The command caller — a lead record, not a record-envelope field
 
@@ -643,13 +668,21 @@ The identity endpoints answer in Camunda's shapes, with these differences:
   principal key on the bare username. Groups, roles and tenants are resolved
   transitively from the engine memberships, the token's groups claim and the
   mapping rules whose claim the token carries.
-- **Spec-only deviation: 409 on identity conflicts.** Camunda returns 409
-  at runtime for every `ALREADY_EXISTS` and `INVALID_STATE` rejection
-  (`GatewayErrorMapper`), but its published spec omits 409 on
-  `createAuthorization`, `updateAuthorization`, `deleteAuthorization`,
-  `updateRole`, `deleteRole`, `updateMappingRule` and the `assign*ToTenant`
-  operations. Nano declares it there (`spec-patches/patches.yaml`) and
-  answers 409, never 500, as Camunda does.
+- **Spec-only deviation: undeclared identity rejection statuses.** Camunda
+  answers every rejection with its `GatewayErrorMapper` status at runtime
+  (`NOT_FOUND` 404, `INVALID_ARGUMENT` 400, `ALREADY_EXISTS` /
+  `INVALID_STATE` 409, `FORBIDDEN` 403), but its published spec omits some
+  of them on identity writes (for example 409 on `createAuthorization`,
+  `updateRole`, the `assign*ToTenant` and `unassign*` operations, 404 on
+  the `create*` operations, 403 on `deleteUser`). Nano declares them
+  (`spec-patches/patches.yaml`) and answers them, never 500, as Camunda
+  does; `identity_rejections_answer_camunda_status` guards every identity
+  write against every kind (#2832), and every identity read against the
+  kinds it can return (#4362). The reads that needed it are the five
+  `search*ForTenant` member searches, which upstream declares with only a
+  200 (Nano adds 400, 401, 403, 404 and 500, as on the group and role
+  member searches), and `getAuthorization`, which lacks the 400 of a
+  malformed key.
 - **Users are not required to exist** (`local_users_enabled` is false, see
   *Identity entities are engine state*): memberships and authorization owners
   may name identity-provider users. A user created through `POST /v2/users`

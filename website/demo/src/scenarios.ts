@@ -299,7 +299,8 @@ const review: Scenario = {
 
 // publish-video (website/snippets/publish-video.ts)
 
-const VIDEO = "/Users/you/Movies/launch-talk.mp4";
+export type VideoDraft = { title: string; description: string; chapters: string[] };
+export const VIDEO = "/Users/you/Movies/launch-talk.mp4";
 
 /** The human's answers at the `review` user task, in order. */
 export const VIDEO_REVIEWS: Answer[] = [
@@ -318,7 +319,7 @@ export const VIDEO_REVIEWS: Answer[] = [
  * fails its check once, so the run shows the agent retry loop as well as the
  * human redo loop.
  */
-export function makeVideoWorkers(log: DriveCtx["log"]): Record<string, JobHandler> {
+export function makeVideoWorkers(log: DriveCtx["log"], onDraft?: (draft: VideoDraft) => void): Record<string, JobHandler> {
   let describeChecks = 0;
   return {
     "publish-video:transcribe": () => {
@@ -333,16 +334,23 @@ export function makeVideoWorkers(log: DriveCtx["log"]): Record<string, JobHandle
       log("review", "Agent drafted the title, description, chapters and tags");
       return {};
     },
-    "publish-video:check-description": () => {
+    "publish-video:check-description": (job) => {
       describeChecks += 1;
       if (describeChecks === 1) {
         log("msg", "Check failed: no CHAPTERS block → back to the agent");
         return { describeState: "retry", errors: "no CHAPTERS block" };
       }
+      const demoFirst = job.variables.feedback === "Lead with the live demo";
+      const draft = {
+        title: demoFirst ? "Live demo: run an agent graph on one laptop" : "Agent graphs on your laptop — launch talk",
+        description: demoFirst ? "Watch an agent hand a draft to a human, then see the graph that coordinates the handoff." : "Learn how a local workflow combines scripts, coding agents and human review, even after you close the chat.",
+        chapters: ["00:00  Why workflows outlive chat", "02:18  Live demo", "09:41  Inside the graph"],
+      };
+      onDraft?.(draft);
       log("task", "Description checked");
       return {
-        ytTitle: "Agent graphs on your laptop — launch talk",
-        ytDescription: "How to run an agent fleet on one laptop…",
+        ytTitle: draft.title,
+        ytDescription: [draft.description, "CHAPTERS", ...draft.chapters].join("\n"),
         describeState: "done",
         errors: "",
       };

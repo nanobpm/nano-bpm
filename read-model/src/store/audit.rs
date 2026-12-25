@@ -244,6 +244,24 @@ fn enrich_from_owner_rows(
     arg: i64,
 ) -> rusqlite::Result<()> {
     let (table, col) = owner.names();
+    enrich_from_owner_table(conn, table, col, schema, selector, arg)?;
+    // A job archived to `jobs_cold` (#3979) is still the entry's owner:
+    // moving it must not change what later entries inherit.
+    if matches!(owner, OwnerTable::Job) && schema == "main" {
+        enrich_from_owner_table(conn, "jobs_cold", col, schema, selector, arg)?;
+    }
+    Ok(())
+}
+
+/// [`enrich_from_owner_rows`] against one owner `table`.
+fn enrich_from_owner_table(
+    conn: &rusqlite::Connection,
+    table: &str,
+    col: &str,
+    schema: &str,
+    selector: &str,
+    arg: i64,
+) -> rusqlite::Result<()> {
     let row = format!("FROM {schema}.{table} o WHERE o.key = main.audit_logs.{col}");
     // Instance and element-instance keys survive a migration unchanged, so
     // they are filled regardless of definition agreement: a rejection
@@ -794,6 +812,35 @@ impl ReadStore {
         self.query_audit("WHERE key = ?1", Some(key as i64))
             .into_iter()
             .next()
+    }
+
+    /// The audit entries of `keys` (shard-local), in no particular order; a
+    /// key without an entry is skipped. The query layer's fetch phase
+    /// (#4138): only the page's rows are read.
+    pub fn audit_logs_by_keys(&self, keys: &[u64]) -> Vec<AuditLogRow> {
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        // The WAL read pool on a file-backed store: the fetch never waits
+        // behind (or blocks) an export holding the writer connection.
+        self.with_read_conn(|conn| {
+            let mut out = Vec::with_capacity(keys.len());
+            // Chunked under SQLite's bound-parameter limit.
+            for chunk in keys.chunks(500) {
+                let marks = vec!["?"; chunk.len()].join(", ");
+                let sql = format!("SELECT {AUDIT_COLS} FROM audit_logs WHERE key IN ({marks})");
+                let mut stmt = conn.prepare(&sql).or_corrupt("prepare audit_logs");
+                let rows = stmt
+                    .query_map(
+                        rusqlite::params_from_iter(chunk.iter().map(|k| *k as i64)),
+                        map_audit,
+                    )
+                    .or_corrupt("query audit_logs");
+                out.extend(rows.map(|r| r.or_corrupt("decode row")));
+            }
+            Ok(out)
+        })
+        .or_corrupt("read audit_logs")
     }
 
     fn query_audit(&self, filter: &str, arg: Option<i64>) -> Vec<AuditLogRow> {

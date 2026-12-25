@@ -63,6 +63,38 @@ pub fn phase_changes(current: ExportingPhase, requested: ExportingPhase) -> bool
     current != requested
 }
 
+/// `true` iff a `SetExportingPhase { phase: requested, revision }` applied over
+/// a partition at `(current, current_revision)` emits
+/// [`crate::Event::ExportingPhaseSet`] (#3427).
+///
+/// Every pause/resume request carries a revision, monotonic across gateways,
+/// and a partition remembers the revision it last applied. A request OLDER
+/// than that is stale: a newer request already reached this partition, so it
+/// is ignored and cannot overwrite the newer phase (two concurrent fan-outs
+/// would otherwise leave the cluster `Mixed`). A NEWER request is always
+/// recorded, even when the phase is unchanged, so its revision fences any
+/// older request still in flight. An EQUAL nonzero revision is immutable: a
+/// stamp names exactly one request, so an opposing phase at the same stamp
+/// (a stamp reused after a gateway restart with clock rollback) is ignored and
+/// the partition reports its floor instead (#3427 review). Only the legacy,
+/// revision-less revision 0 keeps applying when the phase changes.
+pub fn applies(
+    current: ExportingPhase,
+    current_revision: u64,
+    requested: ExportingPhase,
+    revision: u64,
+) -> bool {
+    if revision < current_revision {
+        false
+    } else if revision > current_revision {
+        true
+    } else if revision == 0 {
+        phase_changes(current, requested)
+    } else {
+        false
+    }
+}
+
 /// Aggregate the phases of every partition: a single phase only when every
 /// partition reports it, else `Mixed`.
 pub fn aggregate(phases: &[ExportingPhase]) -> AggregatedExportingPhase {

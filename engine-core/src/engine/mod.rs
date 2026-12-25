@@ -36,12 +36,14 @@ pub(crate) mod completion_step;
 mod debug;
 pub(crate) mod definition_suspension;
 mod deploy;
+pub(crate) mod distribution_guard;
 pub use deploy::InstallReceipt;
 pub(crate) mod drain_watch;
 pub(crate) mod equal_write;
 mod event_gateway_trigger;
 mod event_subprocess;
 pub mod exporting_phase;
+pub mod exporting_record;
 mod expression;
 mod fanout;
 mod fanout_budget;
@@ -66,6 +68,9 @@ mod publication_decision;
 mod resolve;
 pub mod resource_deletion;
 mod setup;
+mod signal_output_chunk;
+mod signal_output_stage;
+pub use setup::{PendingDistribution, Replay};
 pub(crate) mod spill_index;
 pub(crate) mod start_admission;
 pub(crate) mod start_dispatch;
@@ -112,13 +117,18 @@ pub use limits::{
 #[cfg(feature = "serde")]
 pub use memory::EngineSnapshot;
 pub use memory::{
-    snapshot_format_version, PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION,
+    snapshot_format_version, PRE_ADHOC_CONTAINER_OUTPUTS_SNAPSHOT_FORMAT_VERSION,
+    PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION,
     PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION,
+    PRE_CAPABILITY_ACTIVATION_SNAPSHOT_FORMAT_VERSION,
+    PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION,
     PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION,
     PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION,
     PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION, PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION,
-    PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION, PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION,
-    SNAPSHOT_FORMAT_VERSION,
+    PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION,
+    PRE_SCOPE_TEARDOWN_STAGES_SNAPSHOT_FORMAT_VERSION,
+    PRE_SIGNAL_OUTPUT_STAGING_SNAPSHOT_FORMAT_VERSION,
+    PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION, SNAPSHOT_FORMAT_VERSION,
 };
 use resolve::rearm_repetitions;
 pub use step_budget::{BudgetScope, MAX_ACTIVATIONS_PER_COMMAND};
@@ -329,6 +339,21 @@ pub struct Engine {
     /// would hand the whole payload to the first activation and leave the rest
     /// reading a missing (or, for output-mapped boundaries, stale) payload.
     boundary_payloads: BTreeMap<(Key, Key, String), VecDeque<BTreeMap<String, Value>>>,
+    /// Per-command scratch (#3611): the `(instance, element)` completions
+    /// whose output mappings a `SignalOutputCommitted` of this command
+    /// already applied, consumed by the completion so they apply once.
+    preapplied_signal_outputs: std::collections::BTreeSet<(Key, ElementId)>,
+    /// Per-command scratch (#3611): the variable records each
+    /// `SignalOutputCommitted` of this command applied, by subscription, so
+    /// conditional re-evaluation sees them as written.
+    committed_signal_outputs: BTreeMap<Key, Vec<Event>>,
+    /// The staged signal output plans retained across a staging's commands
+    /// (#4064), by recipient subscription. Never persisted: a cold engine
+    /// rebuilds a plan once from the pinned environment.
+    signal_output_plan_cache: BTreeMap<Key, signal_output_stage::CachedStagePlan>,
+    /// Test probe (#4064): how many staged output plans were fully built.
+    #[cfg(test)]
+    pub(crate) signal_output_plan_builds: std::cell::Cell<usize>,
     /// A fired gateway-owned subscription's payload (#2047 review), keyed by
     /// `(instance, gateway element instance)`, staged by `merge_event_payload`
     /// and consumed by `trigger_event_gateway` later in the same drain, which
@@ -502,6 +527,22 @@ pub struct Engine {
     /// enables it per command only once every replica applies it alike.
     /// Host-set, never persisted.
     fanout_teardown_continuations: bool,
+    /// Whether a same-instance scope teardown stages its containers'
+    /// `ElementTerminating` announcements within the fan-out byte budget
+    /// (#3698) instead of journaling them all in the starting command (the
+    /// previous release's emission). On by default; a replicated host sets
+    /// it per command from the entry's leader-decided mark, so an unmarked
+    /// entry keeps the previous emission on every replica. Host-set, never
+    /// persisted.
+    scope_teardown_stages: bool,
+    /// Whether a byte-bounded broadcast may stage an oversized signal
+    /// recipient's output across commands (#3611) instead of delivering it
+    /// whole in one command (the previous release's emission). On by
+    /// default; a replicated host sets it per command from the entry's
+    /// leader-decided mark (#4052), so an unmarked entry never journals a
+    /// `SignalOutputStaged` a pre-#3611 replica cannot decode. Ignored once
+    /// `State::signal_output_staging_latched`. Host-set, never persisted.
+    signal_output_staging: bool,
     /// Whether the next command runs the #632 ad-hoc tool-boundary semantics
     /// (`CLUSTER_VERSION` 8): an interrupting boundary on a tool takes over
     /// the tool's execution path (releasing the tool and re-driving the
@@ -530,6 +571,32 @@ pub struct Engine {
     /// every replica. `true` unless a Raft entry says otherwise; host-set per
     /// command, never persisted.
     deployment_reused_definition: bool,
+    /// Whether an ad-hoc sub-process applies its own `zeebe:output` mappings
+    /// when it completes (#4222, `CLUSTER_VERSION` 22). `false` runs the
+    /// previous release's completion bit-for-bit (only the output collection
+    /// leaves the container), so a replicated entry written before every
+    /// member supports it journals identically on every replica. `true`
+    /// unless a Raft entry says otherwise; host-set per command, never
+    /// persisted.
+    adhoc_container_outputs: bool,
+    /// Whether the CURRENT command was applied under a replicated envelope
+    /// that enables `adhoc-container-outputs-v1` (#4222): the first such
+    /// command records [`Event::AdhocContainerOutputsActivated`], the
+    /// partition's one-way latch. Host-set per command, never persisted.
+    adhoc_container_outputs_envelope: bool,
+    /// The capabilities the CURRENT command's replicated envelope activates
+    /// (#4237): the first command applied under it records
+    /// [`Event::CapabilitiesActivated`] for those not yet activated.
+    /// Host-set per command, never persisted.
+    capability_activation_envelope: Vec<String>,
+    /// Whether configuration commands run the PREVIOUS release's semantics
+    /// instead of the #3606 ordered distribution (#3733): `true` emits the
+    /// previous release's records bit-for-bit (revision `0`, last-writer-wins
+    /// copies), so an entry written before every member supports the
+    /// ordering journals identically on every replica. Inverted so the
+    /// derived `Default` is the current semantics. `false` unless a Raft
+    /// entry says otherwise; host-set per command, never persisted.
+    legacy_config_distribution: bool,
     /// Whether a `UserTaskAssigned` event records its `assigned_at` instant
     /// (#3278, the usage ledger's task-user timestamp). `false` keeps the
     /// previous release's event bytes (`assigned_at` omitted, i.e. `0`), so a
@@ -546,6 +613,14 @@ pub struct Engine {
     /// Drives the one-time [`Event::MessageCorrelationAckV2Activated`]
     /// record; the v2 ack output itself is gated on the durable latch only.
     message_correlation_ack_v2_envelope: bool,
+    /// The CURRENT replicated envelope's `subscription-process-id-v1` bit
+    /// (#3927), as last passed to [`Engine::set_subscription_process_id`].
+    /// A routed opening carries the process id only under this bit or the
+    /// durable [`crate::state::State::subscription_process_id_latched`].
+    subscription_process_id_envelope: bool,
+    /// Whether this engine records the enforcement-policy fence inline
+    /// (#3597), see [`Engine::set_enforcement_policy_fence_inline`].
+    enforcement_policy_fence_inline: bool,
     /// The CURRENT replicated envelope's `start-dispatch-ack-v1` bit (#2404),
     /// as last passed to [`Engine::set_start_dispatch_ack`]. Drives the
     /// one-time [`Event::StartDispatchAckActivated`] record; the

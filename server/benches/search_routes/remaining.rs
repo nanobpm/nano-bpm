@@ -3,7 +3,7 @@
 //! Probes run the read(s) the handler issues today (unbounded loaders for
 //! unmigrated routes).
 
-use super::{PAGE, SEARCH_BUDGET_MS, SearchRoute, fixture_keys, full_load, outcome, unbenchmarked};
+use super::{PAGE, SEARCH_BUDGET_MS, SearchRoute, fixture_keys, outcome, unbenchmarked};
 
 pub const ROUTES: &[SearchRoute] = &[
     SearchRoute {
@@ -40,8 +40,39 @@ pub const ROUTES: &[SearchRoute] = &[
         method: "POST",
         path: "/audit-logs/search",
         budget_ms: SEARCH_BUDGET_MS,
-        expected_over_budget: true,
-        probe: |s| full_load(s.audit_logs().len()),
+        expected_over_budget: false,
+        // The handler's query-layer reads (`search::remaining::audit_logs_layer`):
+        // the capped key-only count, the first page's keys, then that page's
+        // rows only.
+        probe: |s| {
+            use nanobpmn_read_model::query::resources::remaining::AUDIT_LOGS;
+            use nanobpmn_read_model::query::{QuerySpec, ReadOptions, RowBudget};
+            const TOTAL_CAP: usize = 10_000;
+            let read = |limit: usize| {
+                s.select_keys(
+                    &AUDIT_LOGS,
+                    &QuerySpec {
+                        predicates: Vec::new(),
+                        limit,
+                        ..QuerySpec::default()
+                    },
+                    ReadOptions {
+                        budget: RowBudget(limit + 2),
+                        explain: false,
+                    },
+                    &mut |_, _, _| Ok(true),
+                )
+                .expect("audit-log keys over the fixture")
+            };
+            let (_, count) = read(TOTAL_CAP);
+            let (page, stats) = read(PAGE as usize);
+            let keys: Vec<u64> = page.items.iter().map(|k| *k as u64).collect();
+            let rows = s.audit_logs_by_keys(&keys);
+            outcome(
+                (count.rows_scanned + stats.rows_scanned) as usize + rows.len(),
+                rows.len(),
+            )
+        },
     },
     SearchRoute {
         operation_id: "searchBatchOperationItems",
@@ -116,19 +147,82 @@ pub const ROUTES: &[SearchRoute] = &[
         method: "POST",
         path: "/resources/search",
         budget_ms: SEARCH_BUDGET_MS,
-        expected_over_budget: true,
-        probe: |s| full_load(s.resources_meta().len()),
+        expected_over_budget: false,
+        // The handler's query-layer reads (`search::remaining::resources_layer`):
+        // the capped key-only count, the first page's keys, then that page's
+        // rows only.
+        probe: |s| {
+            use nanobpmn_read_model::query::resources::remaining::RESOURCE_META;
+            use nanobpmn_read_model::query::{QuerySpec, ReadOptions, RowBudget};
+            const TOTAL_CAP: usize = 10_000;
+            let read = |limit: usize| {
+                s.select_keys(
+                    &RESOURCE_META,
+                    &QuerySpec {
+                        predicates: Vec::new(),
+                        limit,
+                        ..QuerySpec::default()
+                    },
+                    ReadOptions {
+                        budget: RowBudget(limit + 2),
+                        explain: false,
+                    },
+                    &mut |_, _, _| Ok(true),
+                )
+                .expect("resource keys over the fixture")
+            };
+            let (_, count) = read(TOTAL_CAP);
+            let (page, stats) = read(PAGE as usize);
+            let keys: Vec<u64> = page.items.iter().map(|k| *k as u64).collect();
+            let rows = s.resources_meta_by_keys(&keys);
+            outcome(
+                (count.rows_scanned + stats.rows_scanned) as usize + rows.len(),
+                rows.len(),
+            )
+        },
     },
     SearchRoute {
         operation_id: "searchUserTaskAuditLogs",
         method: "POST",
         path: "/user-tasks/{userTaskKey}/audit-logs/search",
         budget_ms: SEARCH_BUDGET_MS,
-        expected_over_budget: true,
-        // The handler's task-scoped, indexed audit-log read.
+        expected_over_budget: false,
+        // The handler's query-layer reads (`search::remaining::audit_logs_layer`)
+        // for the path's user task: count, page keys, page rows.
         probe: |s| {
-            let rows = s.audit_logs_for_user_task(fixture_keys::USER_TASK).len();
-            outcome(rows, rows)
+            use nanobpmn_read_model::query::resources::remaining::AUDIT_LOGS;
+            use nanobpmn_read_model::query::{QuerySpec, ReadOptions, RowBudget};
+            const TOTAL_CAP: usize = 10_000;
+            let read = |limit: usize| {
+                s.select_keys(
+                    &AUDIT_LOGS,
+                    &QuerySpec {
+                        predicates: vec![nanobpmn_read_model::query::Predicate::new(
+                            "userTaskKey",
+                            nanobpmn_read_model::query::Op::Eq,
+                            vec![nanobpmn_read_model::query::Value::Int(
+                                fixture_keys::USER_TASK as i64,
+                            )],
+                        )],
+                        limit,
+                        ..QuerySpec::default()
+                    },
+                    ReadOptions {
+                        budget: RowBudget(limit + 2),
+                        explain: false,
+                    },
+                    &mut |_, _, _| Ok(true),
+                )
+                .expect("audit-log keys over the fixture")
+            };
+            let (_, count) = read(TOTAL_CAP);
+            let (page, stats) = read(PAGE as usize);
+            let keys: Vec<u64> = page.items.iter().map(|k| *k as u64).collect();
+            let rows = s.audit_logs_by_keys(&keys);
+            outcome(
+                (count.rows_scanned + stats.rows_scanned) as usize + rows.len(),
+                rows.len(),
+            )
         },
     },
     SearchRoute {
@@ -136,15 +230,81 @@ pub const ROUTES: &[SearchRoute] = &[
         method: "POST",
         path: "/user-tasks/search",
         budget_ms: SEARCH_BUDGET_MS,
-        expected_over_budget: true,
-        probe: |s| full_load(s.user_tasks().len()),
+        expected_over_budget: false,
+        // The handler's query-layer reads (`search::remaining::user_tasks_layer`):
+        // the capped key-only count, the first page's keys, then that page's
+        // rows only.
+        probe: |s| {
+            use nanobpmn_read_model::RowPushdown;
+            use nanobpmn_read_model::query::resources::remaining::USER_TASKS;
+            use nanobpmn_read_model::query::{QuerySpec, ReadOptions, RowBudget};
+            const TOTAL_CAP: usize = 10_000;
+            let read = |limit: usize| {
+                s.select_keys(
+                    &USER_TASKS,
+                    &QuerySpec {
+                        limit,
+                        ..QuerySpec::default()
+                    },
+                    ReadOptions {
+                        budget: RowBudget(limit + 2),
+                        explain: false,
+                    },
+                    &mut |_, _, _| Ok(true),
+                )
+                .expect("user task keys over the fixture")
+            };
+            let (_, count) = read(TOTAL_CAP);
+            let (page, stats) = read(PAGE as usize);
+            let rows = s.user_tasks_matching(&RowPushdown {
+                keys: Some(page.items.iter().map(|k| *k as u64).collect()),
+                ..RowPushdown::default()
+            });
+            outcome(
+                (count.rows_scanned + stats.rows_scanned) as usize + rows.len(),
+                rows.len(),
+            )
+        },
     },
     SearchRoute {
         operation_id: "searchVariables",
         method: "POST",
         path: "/variables/search",
         budget_ms: SEARCH_BUDGET_MS,
-        expected_over_budget: true,
-        probe: |s| full_load(s.variables().len()),
+        expected_over_budget: false,
+        // The handler's query-layer reads (`search::remaining::variables_layer`):
+        // the capped key-only count, the first page's keys, then that page's
+        // rows only.
+        probe: |s| {
+            use nanobpmn_read_model::VariablePushdown;
+            use nanobpmn_read_model::query::resources::remaining::VARIABLES;
+            use nanobpmn_read_model::query::{QuerySpec, ReadOptions, RowBudget};
+            const TOTAL_CAP: usize = 10_000;
+            let read = |limit: usize| {
+                s.select_keys(
+                    &VARIABLES,
+                    &QuerySpec {
+                        limit,
+                        ..QuerySpec::default()
+                    },
+                    ReadOptions {
+                        budget: RowBudget(limit + 2),
+                        explain: false,
+                    },
+                    &mut |_, _, _| Ok(true),
+                )
+                .expect("variable keys over the fixture")
+            };
+            let (_, count) = read(TOTAL_CAP);
+            let (page, stats) = read(PAGE as usize);
+            let rows = s.variables_matching(&VariablePushdown {
+                keys: Some(page.items.iter().map(|k| *k as u64).collect()),
+                ..VariablePushdown::default()
+            });
+            outcome(
+                (count.rows_scanned + stats.rows_scanned) as usize + rows.len(),
+                rows.len(),
+            )
+        },
     },
 ];

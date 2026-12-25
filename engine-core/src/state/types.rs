@@ -2584,6 +2584,29 @@ pub struct AwaitingAck {
     pub delivery_key: Key,
 }
 
+/// A signal recipient's output-mapping variable writes staged across
+/// commands (#3611, [`State::staged_signal_outputs`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct StagedSignalOutput {
+    /// The halted recipient instance.
+    pub instance_key: Key,
+    /// The broadcast delivering it: the staging's generation. A commit or
+    /// clear of another broadcast never touches this buffer.
+    pub signal_key: Key,
+    /// Chunks staged so far (the next chunk's `seq`).
+    pub chunks: u64,
+    /// The pinned FEEL clock every continuation evaluates the recipient's
+    /// output mappings under, so `now()`/`today()` give the staged result
+    /// again (the first chunk's command's).
+    pub now_ms: u64,
+    /// The pinned FEEL random stream (`random number()`, `uuid()`), as at
+    /// the first chunk's evaluation.
+    pub rng_state: u64,
+    /// The staged token stream ([`crate::state::staged_output`]), in order.
+    pub tokens: Vec<StagedToken>,
+}
+
 /// A fan-out command that has processed a chunk and has more to do (#2578):
 /// durable engine state, written by [`crate::Event::FanoutContinuationRecorded`]
 /// and removed by [`crate::Event::FanoutContinuationCleared`], so it survives
@@ -2680,6 +2703,14 @@ pub enum FanoutContinuation {
         /// command that clears it) every termination site skips the
         /// duplicate TERMINATING of these keys. Empty for a record written
         /// before the field existed.
+        ///
+        /// Staged within the byte budget (#3698): a record whose
+        /// `subscription_key` differs from its own key is an announcement
+        /// stage of the teardown keyed by that subscription. It carries only
+        /// the containers one later command announced (or the calls one
+        /// registration announced), runs no chunk and is cleared with its
+        /// teardown, so no single record or command grows with the number
+        /// of containers.
         #[cfg_attr(feature = "serde", serde(default))]
         announced: Vec<Key>,
     },
@@ -3882,6 +3913,18 @@ pub struct State {
     /// [`State::rebuild_message_expiry_indexes`] on snapshot restore.
     #[cfg_attr(feature = "serde", serde(skip))]
     pub deferred_start_drains: SharedMap<(String, String), Key>,
+    /// Keyed membership index over the `announced` vectors of every pending
+    /// [`FanoutContinuation::ScopeTeardown`] (#3699): `(instance_key,
+    /// element_instance_key)` → how many pending entries name it. Makes the
+    /// per-`ElementTerminating` "already announced" check `O(log n)` instead
+    /// of a linear scan of every continuation's vector (`O(N²)` over a
+    /// teardown of N nested containers). The ordered vectors stay the
+    /// persisted source of truth. Maintained only by the
+    /// `FanoutContinuationRecorded` / `FanoutContinuationCleared` appliers;
+    /// in-memory only, rebuilt by
+    /// [`State::rebuild_scope_teardown_announced`] on snapshot restore.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub scope_teardown_announced: SharedMap<(Key, Key), u32>,
     /// Instances on this partition holding a message-start lock (#2137),
     /// keyed by instance key: released when the instance ends. Derived from
     /// [`crate::Event::MessageStartEventCorrelated`] (with a lock partition)
@@ -3994,6 +4037,17 @@ pub struct State {
         serde(default, skip_serializing_if = "std::ops::Not::not")
     )]
     pub message_correlation_ack_v2_latched: bool,
+    /// Whether this partition's retained state has EVER depended on
+    /// `subscription-process-id-v1` (#3927): set by any applied subscription
+    /// record (canonical or opening) carrying a `process_id`. One-way and snapshotted,
+    /// so the requirement survives the subscription's close, compaction,
+    /// restart and snapshot install (see
+    /// [`Self::subscription_process_id_required`]). Additive.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub subscription_process_id_latched: bool,
     /// Whether a replicated envelope has EVER enabled `start-dispatch-ack-v1`
     /// on this partition (#2404): from then on a keyed start dispatch is
     /// retained until acknowledged and every delivery is answered. One-way
@@ -4029,6 +4083,18 @@ pub struct State {
         serde(default, skip_serializing_if = "SharedMap::is_empty")
     )]
     pub pending_fanouts: SharedMap<Key, FanoutContinuation>,
+    /// Signal recipient outputs staged across commands (#3611), keyed by
+    /// the recipient's subscription key: written by
+    /// [`crate::Event::SignalOutputStaged`], applied and removed by
+    /// [`crate::Event::SignalOutputCommitted`], discarded by
+    /// [`crate::Event::SignalOutputStagingCleared`]. An instance with an
+    /// entry here is halted. Additive (`serde(default)`): older snapshots
+    /// have none.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "SharedMap::is_empty")
+    )]
+    pub staged_signal_outputs: SharedMap<Key, StagedSignalOutput>,
     /// Whether this partition has EVER recorded a chunked fan-out
     /// continuation (#2660): set by applying
     /// [`crate::Event::FanoutContinuationRecorded`], never cleared (sticky
@@ -4111,6 +4177,80 @@ pub struct State {
         serde(default, skip_serializing_if = "std::ops::Not::not")
     )]
     pub fanout_teardown_fenced: bool,
+    /// Whether this partition's journal carries an
+    /// [`crate::Event::ScopeTeardownStaged`] replay fence (#3698): a scope
+    /// teardown was recorded under the staged announcement semantics, so
+    /// pending continuations may hold a partial `announced` prefix or
+    /// announcement-stage records a pre-#3698 reader would misread. Never
+    /// cleared. A snapshot of a latched state is written at
+    /// [`crate::SNAPSHOT_FORMAT_VERSION`] 15, which such a reader refuses,
+    /// and the host re-derives the `scope-teardown-stages-v1` peer
+    /// requirement from it. Additive.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub scope_teardown_staged: bool,
+    /// Whether this partition has EVER journaled a
+    /// [`crate::Event::SignalOutputStaged`] (#3611, #4052): a signal
+    /// recipient's output was staged across commands here, so the retained
+    /// log and snapshots carry staging records a pre-#3611 reader cannot
+    /// decode. Never cleared (sticky across the commit or clear of the
+    /// staging, compaction and restart), so journal replay restores it too.
+    /// Once set, staging stays enabled whatever the host's envelope bit says,
+    /// a snapshot is written at [`crate::SNAPSHOT_FORMAT_VERSION`] 16, which
+    /// such a reader refuses, and the host re-derives the
+    /// `signal-output-staging-v1` peer requirement from it. Additive.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub signal_output_staging_latched: bool,
+    /// Whether a replicated envelope has EVER enabled
+    /// `adhoc-container-outputs-v1` on this partition (#4222): from then on
+    /// a completing ad-hoc sub-process applies its own `zeebe:output`
+    /// mappings whatever a later entry's envelope says. One-way and
+    /// snapshotted; set only by applying
+    /// [`crate::Event::AdhocContainerOutputsActivated`], so journal replay
+    /// restores it too. Once set, a snapshot is written at
+    /// [`crate::SNAPSHOT_FORMAT_VERSION`] 17, which a pre-#4222 reader
+    /// refuses (falling back to replay, which rejects the latch record), and
+    /// the host requires the capability of every peer. Additive.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub adhoc_container_outputs_latched: bool,
+    /// The capabilities a replicated envelope has EVER activated on this
+    /// partition through the generic one-way activation latch (#4237), by
+    /// stable capability name. From then on the host applies every entry
+    /// under each of them whatever a later entry's envelope says. One-way
+    /// and snapshotted; grown only by applying
+    /// [`crate::Event::CapabilitiesActivated`], so journal replay restores it
+    /// too. Once non-empty, a snapshot is written at
+    /// [`crate::SNAPSHOT_FORMAT_VERSION`] 18, which a pre-#4237 reader
+    /// refuses (falling back to replay, which rejects the latch record), and
+    /// the host requires every named capability of every peer. Additive.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "SharedSet::is_empty")
+    )]
+    pub activated_capabilities: SharedSet<String>,
+    /// Whether this partition's journal carries an
+    /// [`crate::Event::EnforcementPolicyFenced`] downgrade fence (#3597):
+    /// the one-way switch from the pre-#3455 policy stamp and snapshot
+    /// format (still readable by v0.24.1, written during a rolling upgrade)
+    /// to the #3455 ones. Set only by applying the fence itself. A snapshot
+    /// of a fenced state is written at
+    /// [`crate::PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION`]
+    /// (or newer), which every pre-#3455 reader refuses; the host requires
+    /// `authz-enforcement-policy-v3` (not `-v2`) of its peers once set.
+    /// Additive.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub enforcement_policy_fenced: bool,
     /// Whether this partition has EVER applied or staged a process definition
     /// holding an [`crate::model::ElementKind::ReceiveTask`] (#2751). Never
     /// cleared (a deleted definition still sits in a retained snapshot or log
@@ -4377,6 +4517,34 @@ pub struct State {
     /// snapshots load `Exporting`.
     #[cfg_attr(feature = "serde", serde(default))]
     pub exporting_phase: crate::ExportingPhase,
+    /// The revision of the last applied exporting-phase request (#3427),
+    /// derived only from [`crate::Event::ExportingPhaseSet`]; an older
+    /// request is ignored. `serde(default)`: older snapshots load 0.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub exporting_revision: u64,
+    /// Whether this partition has EVER applied an
+    /// [`crate::Event::ExportingPhaseSet`] (#3429). Never cleared (sticky
+    /// across a resume, log purge, compaction and restart), so the host
+    /// re-derives the `exporting-control-v1` peer requirement from it after a
+    /// restart or snapshot install: an older peer would install a paused
+    /// snapshot and ignore its phase. Read through
+    /// [`Self::exporting_control_required`]. Additive.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub exporting_control_latched: bool,
+    /// Whether this partition has EVER applied a soft pause (#3430). Never
+    /// cleared, so the host re-derives the `exporting-soft-pause-v1` peer
+    /// requirement after a restart or snapshot-only recovery: an older peer
+    /// would install a soft-paused snapshot without the hold and phase-restore
+    /// guarantees. Read through [`Self::exporting_soft_pause_required`].
+    /// Additive.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub exporting_soft_pause_latched: bool,
     /// Retained child outputs of call-activity releases not yet consumed
     /// (#2118), keyed by the parent's call-activity element-instance key.
     /// A **replicated** record derived only from
@@ -5314,6 +5482,42 @@ impl State {
             }
         }
         out
+    }
+
+    /// Derives [`State::scope_teardown_announced`] from
+    /// [`State::pending_fanouts`] (the single source of truth).
+    pub fn derive_scope_teardown_announced(&self) -> SharedMap<(Key, Key), u32> {
+        let mut out = SharedMap::new();
+        for continuation in self.pending_fanouts.values() {
+            index_scope_teardown(&mut out, continuation, true);
+        }
+        out
+    }
+
+    /// Re-derives the serde-skipped [`State::scope_teardown_announced`].
+    pub fn rebuild_scope_teardown_announced(&mut self) {
+        self.scope_teardown_announced = self.derive_scope_teardown_announced();
+    }
+
+    /// Whether a pending scope teardown has announced the
+    /// `ElementTerminating` of `element_instance_key` (#3699).
+    pub fn scope_teardown_has_announced(
+        &self,
+        instance_key: Key,
+        element_instance_key: Key,
+    ) -> bool {
+        self.scope_teardown_announced
+            .contains_key(&(instance_key, element_instance_key))
+    }
+
+    /// Test-build drift assertion (#3699).
+    #[cfg(test)]
+    pub(crate) fn assert_scope_teardown_announced_consistent(&self) {
+        assert_eq!(
+            self.scope_teardown_announced,
+            self.derive_scope_teardown_announced(),
+            "scope-teardown announcement index (#3699) drifted from pending_fanouts"
+        );
     }
 
     /// Whether a [`FanoutContinuation::DeferredStartDrain`] is pending for
@@ -7079,4 +7283,61 @@ mod pending_call_release_index_tests {
 #[cfg(feature = "serde")]
 pub(crate) fn is_zero_u64(value: &u64) -> bool {
     *value == 0
+}
+
+/// Adds (`add`) or removes one count per `announced` entry of a
+/// [`FanoutContinuation::ScopeTeardown`] in the announcement index (#3699);
+/// other continuations are ignored. The count step is the pure
+/// [`crate::state::announce_count::next_count`] kernel.
+pub(crate) fn index_scope_teardown(
+    index: &mut SharedMap<(Key, Key), u32>,
+    continuation: &FanoutContinuation,
+    add: bool,
+) {
+    let FanoutContinuation::ScopeTeardown {
+        instance_key,
+        announced,
+        ..
+    } = continuation
+    else {
+        return;
+    };
+    for eik in announced {
+        let key = (*instance_key, *eik);
+        let current = index.get(&key).copied().unwrap_or(0);
+        match crate::state::announce_count::next_count(current, add) {
+            Some(n) => {
+                index.insert(key, n);
+            }
+            None => {
+                index.remove(&key);
+            }
+        }
+    }
+}
+
+/// One token of a staged output stream (see [`crate::state::staged_output`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum StagedToken {
+    /// Starts one variable record: a `VariablesUpdated` of `instance_key`
+    /// when `scope_key` is `None`, else a `ScopedVariablesUpdated`. The
+    /// variable name (a string) and its value follow.
+    Record {
+        instance_key: Key,
+        scope_key: Option<Key>,
+    },
+    /// Starts a string: a variable name, a context key or a string value.
+    Str(String),
+    /// Continues the string the previous token started.
+    StrMore(String),
+    /// A value that is neither a string, a list nor a context.
+    Scalar(Value),
+    /// Starts a list; its items follow until [`StagedToken::End`].
+    ListStart,
+    /// Starts a context; its `(key, value)` entries follow until
+    /// [`StagedToken::End`].
+    MapStart,
+    /// Ends the innermost open list or context.
+    End,
 }

@@ -58,6 +58,23 @@ impl Engine {
         if !snapshot.state.pending_fanouts.is_empty() {
             snapshot.state.fanout_continuations_latched = true;
         }
+        // #4052 review: a snapshot written by #3611 before the sticky latch
+        // existed can hold staged signal outputs without it; latch it from
+        // that evidence before a commit or clear can erase it.
+        if !snapshot.state.staged_signal_outputs.is_empty() {
+            snapshot.state.signal_output_staging_latched = true;
+        }
+        // #3927 review: a snapshot written before the sticky latch existed
+        // can hold id-bearing subscriptions without it; latch it from that
+        // evidence before evicting the last one can erase it.
+        if snapshot
+            .state
+            .message_subscriptions
+            .values()
+            .any(|s| s.process_id.is_some())
+        {
+            snapshot.state.subscription_process_id_latched = true;
+        }
         // #3558 review: likewise a v10 snapshot can carry a pending
         // teardown-capable continuation (forced `CancelInstance`,
         // `DeferredStartDrain`) without `fanout_teardown_latched`; latch
@@ -131,6 +148,8 @@ impl Engine {
         snapshot.state.rebuild_message_expiry_indexes();
         // And the armed-timer due index (#3215).
         snapshot.state.rebuild_armed_timer_index();
+        // And the scope-teardown announcement index (#3699).
+        snapshot.state.rebuild_scope_teardown_announced();
         // And the element-instance resource index (#3349).
         snapshot.state.rebuild_element_resource_index();
         Self {
@@ -167,6 +186,11 @@ impl Engine {
             torn_down_scopes: std::collections::BTreeSet::new(),
             esp_start_payloads: std::collections::BTreeMap::new(),
             boundary_payloads: std::collections::BTreeMap::new(),
+            preapplied_signal_outputs: std::collections::BTreeSet::new(),
+            committed_signal_outputs: std::collections::BTreeMap::new(),
+            signal_output_plan_cache: std::collections::BTreeMap::new(),
+            #[cfg(test)]
+            signal_output_plan_builds: std::cell::Cell::new(0),
             gateway_trigger_payloads: std::collections::BTreeMap::new(),
             pending_timer_fires: std::collections::VecDeque::new(),
             pending_signal_delivery: None,
@@ -196,12 +220,20 @@ impl Engine {
             fanout_byte_budget_ceiling: u64::MAX,
             fanout_byte_budget: super::fanout::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND,
             fanout_teardown_continuations: false,
+            scope_teardown_stages: true,
+            signal_output_staging: true,
             adhoc_tool_boundaries: true,
             adhoc_script_tools: true,
             deployment_reused_definition: true,
+            adhoc_container_outputs: true,
+            adhoc_container_outputs_envelope: false,
+            capability_activation_envelope: Vec::new(),
+            legacy_config_distribution: false,
             usage_assigned_at: true,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
+            subscription_process_id_envelope: false,
+            enforcement_policy_fence_inline: false,
             start_dispatch_ack_envelope: false,
             start_admission_shed: false,
             buffer_candidates: std::collections::BTreeMap::new(),
@@ -1637,9 +1669,9 @@ impl Engine {
 /// neither later latch: see
 /// [`PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION`].
 ///
-/// Version `12` is written once the partition has applied or staged the
-/// enforcement policy (`State::enforcement_policy_required`, #3455), whatever
-/// older latch is set, but not the boundary latch: see
+/// Version `12` is written once the partition has recorded the
+/// enforcement-policy downgrade fence (`State::enforcement_policy_fenced`,
+/// #3597), whatever older latch is set, but not the boundary latch: see
 /// [`PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION`].
 ///
 /// Version `13` is written once the partition has recorded the
@@ -1652,24 +1684,111 @@ impl Engine {
 /// boundary's flow. Writing v13 makes such a build refuse the snapshot as
 /// `FormatMismatch` and fall back to replay, which rejects the unknown
 /// `BoundaryCancelingListenersActivated` variant (fail closed). Before the
-/// latch the snapshot keeps the version the earlier latches pick.
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 13;
+/// latch the snapshot keeps the version the earlier latches pick. A
+/// partition holding the latch but no revisioned configuration write
+/// writes it: see [`PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION`].
+///
+/// Version `14` is written once the state depends on revisioned
+/// configuration distribution (`State::config_distribution_required`,
+/// #3606), whatever other latch is set. A pre-#3606 build would silently drop
+/// the cluster-variable and global-listener `revision` / `revisions` /
+/// `pending` fields (unknown fields) and so lose tombstones and pending
+/// distributions; this matters most after the version-fenced log entries were
+/// compacted away, when only the snapshot remains. Writing v14 makes such a
+/// build refuse the snapshot as `FormatMismatch` and fall back to replay,
+/// which fails closed. A partition that also staged a scope teardown writes
+/// version `15`: see [`PRE_SCOPE_TEARDOWN_STAGES_SNAPSHOT_FORMAT_VERSION`].
+///
+/// Version `15` is written once the partition recorded a scope teardown under
+/// the staged announcement semantics (`State::scope_teardown_staged`, #3698),
+/// whatever other latch is set. Its pending continuations may then hold a
+/// partial `announced` prefix and announcement-stage records, which a
+/// pre-#3698 build would misread (running a stage as a teardown chunk and
+/// never announcing the outstanding containers). Writing v15 makes such a
+/// build refuse the snapshot as `FormatMismatch` and fall back to replay,
+/// which rejects the journaled [`crate::Event::ScopeTeardownStaged`] as
+/// `UnknownVariant` (fail closed). A partition that also staged a signal
+/// recipient output writes version `16`: see
+/// [`PRE_SIGNAL_OUTPUT_STAGING_SNAPSHOT_FORMAT_VERSION`].
+///
+/// Version `16` is written once the partition journaled a staged signal
+/// recipient output (`State::signal_output_staging_latched`, #3611, #4052),
+/// whatever other latch is set. Its `staged_signal_outputs` buffer (and the
+/// instance halt it implies) is an unknown field a pre-#3611 build would
+/// silently drop. Writing v16 makes such a build refuse the snapshot as
+/// `FormatMismatch` and fall back to replay, which rejects the journaled
+/// [`crate::Event::SignalOutputStaged`] as `UnknownVariant` (fail closed).
+/// A partition that also recorded the ad-hoc container outputs latch writes
+/// version `17`: see [`PRE_ADHOC_CONTAINER_OUTPUTS_SNAPSHOT_FORMAT_VERSION`].
+///
+/// Version `17` is written once the partition recorded the one-way
+/// `adhoc-container-outputs-v1` activation latch
+/// (`State::adhoc_container_outputs_latched`, #4222), whatever other latch is
+/// set. A pre-#4222 build would silently drop the latch and complete a later
+/// ad-hoc sub-process without its output mappings. Writing v17 makes such a
+/// build refuse the snapshot as `FormatMismatch` and fall back to replay,
+/// which rejects the journaled
+/// [`crate::Event::AdhocContainerOutputsActivated`] as `UnknownVariant`
+/// (fail closed). A partition that also activated a capability through the
+/// generic latch writes version `18`: see
+/// [`PRE_CAPABILITY_ACTIVATION_SNAPSHOT_FORMAT_VERSION`].
+///
+/// Version `18` is written once the partition activated any capability
+/// through the generic one-way latch (`State::activated_capabilities`,
+/// #4237), whatever other latch is set. A pre-#4237 build would silently
+/// drop the set and switch the activated features back off while a member is
+/// down. Writing v18 makes such a build refuse the snapshot as
+/// `FormatMismatch` and fall back to replay, which rejects the journaled
+/// [`crate::Event::CapabilitiesActivated`] as `UnknownVariant` (fail closed).
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 18;
 
-/// The snapshot format version written once the partition has applied or
-/// staged the enforcement policy (`State::enforcement_policy_required`,
-/// #3455), whatever older latch is set, but never recorded the boundary
+/// The snapshot format version written once the ad-hoc container outputs
+/// latch was recorded (#4222), whatever older latch is set, but no
+/// capability was activated through the generic latch (#4237): the newest
+/// format a pre-#4237 build reads. See [`SNAPSHOT_FORMAT_VERSION`].
+pub const PRE_CAPABILITY_ACTIVATION_SNAPSHOT_FORMAT_VERSION: u32 = 17;
+
+/// The snapshot format version written once a signal recipient output was
+/// staged (#3611, #4052), whatever older latch is set, but the ad-hoc
+/// container outputs latch was never recorded (#4222): the newest format a
+/// pre-#4222 build reads. See [`SNAPSHOT_FORMAT_VERSION`].
+pub const PRE_ADHOC_CONTAINER_OUTPUTS_SNAPSHOT_FORMAT_VERSION: u32 = 16;
+
+/// The snapshot format version written once a scope teardown was staged
+/// (#3698), whatever older latch is set, but no signal recipient output was
+/// ever staged (#3611, #4052): the newest format a pre-#3611 build reads. See
+/// [`SNAPSHOT_FORMAT_VERSION`].
+pub const PRE_SIGNAL_OUTPUT_STAGING_SNAPSHOT_FORMAT_VERSION: u32 = 15;
+
+/// The snapshot format version written once the state depends on revisioned
+/// configuration distribution (#3606), whatever older latch is set, but no
+/// scope teardown was ever staged (#3698): the newest format a pre-#3698
+/// build reads. See [`SNAPSHOT_FORMAT_VERSION`].
+pub const PRE_SCOPE_TEARDOWN_STAGES_SNAPSHOT_FORMAT_VERSION: u32 = 14;
+
+/// The snapshot format version written once the partition has recorded the
+/// `boundary-canceling-listeners-v1` latch (#3464), whatever older latch is
+/// set, but no revisioned configuration write ever applied (#3606): the
+/// newest format a pre-#3606 build reads. See [`SNAPSHOT_FORMAT_VERSION`].
+pub const PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION: u32 = 13;
+
+/// The snapshot format version written once the partition has recorded the
+/// enforcement-policy downgrade fence (`State::enforcement_policy_fenced`,
+/// #3597), whatever older latch is set, but never recorded the boundary
 /// `canceling`-listener latch (#3464): the newest format a pre-#3464 build
 /// reads. v0.21 through v0.24.1 read up to version `10` (and the releases
 /// before #3455 up to `11`); those before v0.24.1 decode the policy but run
 /// no per-command check: a node downgraded onto such a snapshot would apply
 /// attributed commands unchecked. Writing v12 makes every one of them refuse
-/// the snapshot as `FormatMismatch`. That rejection alone does not refuse the
-/// downgrade: the fallback is journal replay, and the engine events it
-/// replays carry no Raft cluster-version stamp. The downgrade is refused
-/// separately by the retained Raft log, whose policy-bearing entries carry a
-/// cluster version those releases refuse on log reload (fail closed).
-/// Version `8` is therefore no longer written; this build still reads it.
-/// See [`SNAPSHOT_FORMAT_VERSION`].
+/// the snapshot as `FormatMismatch`, and their replay-migrator fallback
+/// rejects the journaled [`crate::Event::EnforcementPolicyFenced`] as
+/// `UnknownVariant` (fail closed), so the fence survives compaction of the
+/// stamped Raft entries.
+///
+/// Until the fence (a rolling upgrade from v0.24.1, whose voters cannot read
+/// v12), a policy-bearing state keeps the pre-#3455 ordering: version `8`
+/// ([`PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION`]) unless a newer latch
+/// picks a higher one. See [`SNAPSHOT_FORMAT_VERSION`].
 pub const PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION: u32 = 12;
 
 /// The snapshot format version written once the partition has recorded a
@@ -1696,10 +1815,10 @@ pub const PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION: u32 = 10;
 /// format a pre-#2906 build reads. See [`SNAPSHOT_FORMAT_VERSION`].
 pub const PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION: u32 = 9;
 
-/// The snapshot format version written by #2827 through #2906 once the
-/// enforcement policy was applied or staged but identity revisions never
-/// were: the newest format a pre-#2803 build reads. No longer written (the
-/// policy now writes [`SNAPSHOT_FORMAT_VERSION`], #3455) but still read. See
+/// The snapshot format version written once the enforcement policy was
+/// applied or staged but neither the #3597 downgrade fence nor identity
+/// revisions ever were: the newest format a pre-#2803 build reads, and the
+/// format a v0.24.1 voter reads during the rolling transition (#3597). See
 /// [`SNAPSHOT_FORMAT_VERSION`].
 pub const PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION: u32 = 8;
 
@@ -1719,10 +1838,20 @@ pub const PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION: u32 = 5;
 pub const PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION: u32 = 6;
 
 /// The snapshot format version to WRITE for a snapshot whose state has the
-/// given one-way latches: [`SNAPSHOT_FORMAT_VERSION`] once the
+/// given one-way latches: [`SNAPSHOT_FORMAT_VERSION`] once any capability is
+/// activated through the generic latch (#4237), else
+/// [`PRE_CAPABILITY_ACTIVATION_SNAPSHOT_FORMAT_VERSION`] once the ad-hoc
+/// container outputs latch is recorded (#4222), else
+/// [`PRE_ADHOC_CONTAINER_OUTPUTS_SNAPSHOT_FORMAT_VERSION`] once a signal
+/// recipient output was ever staged (#3611, #4052), else
+/// [`PRE_SIGNAL_OUTPUT_STAGING_SNAPSHOT_FORMAT_VERSION`] once a scope teardown
+/// was ever staged (#3698), else
+/// [`PRE_SCOPE_TEARDOWN_STAGES_SNAPSHOT_FORMAT_VERSION`] once a revisioned
+/// configuration write was ever applied (#3606), else
+/// [`PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION`] once the
 /// `boundary-canceling-listeners-v1` latch is recorded (#3464), else
 /// [`PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION`] once the
-/// enforcement policy was ever applied or staged (#3455), else
+/// enforcement-policy downgrade fence was recorded (#3597), else
 /// [`PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION`] once a forced
 /// teardown continuation was ever recorded (#3558), else
 /// [`PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION`] once a script-task
@@ -1738,6 +1867,10 @@ pub const PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION: u32 = 6;
 /// and a rolled-back binary refuses post-latch data. Prefer
 /// [`State::snapshot_format_version`](crate::state::State::snapshot_format_version),
 /// which reads the latches from the state itself.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one flag per one-way latch; the exhaustive ordering test enumerates them positionally"
+)]
 pub const fn snapshot_format_version(
     start_dispatch_ack_latched: bool,
     fanout_continuations_latched: bool,
@@ -1746,10 +1879,26 @@ pub const fn snapshot_format_version(
     adhoc_script_tools_latched: bool,
     fanout_teardown_latched: bool,
     boundary_canceling_listeners_latched: bool,
+    enforcement_policy_fenced: bool,
+    config_distribution_latched: bool,
+    scope_teardown_staged: bool,
+    signal_output_staging_latched: bool,
+    adhoc_container_outputs_latched: bool,
+    capabilities_activated: bool,
 ) -> u32 {
-    if boundary_canceling_listeners_latched {
+    if capabilities_activated {
         SNAPSHOT_FORMAT_VERSION
-    } else if enforcement_policy_latched {
+    } else if adhoc_container_outputs_latched {
+        PRE_CAPABILITY_ACTIVATION_SNAPSHOT_FORMAT_VERSION
+    } else if signal_output_staging_latched {
+        PRE_ADHOC_CONTAINER_OUTPUTS_SNAPSHOT_FORMAT_VERSION
+    } else if scope_teardown_staged {
+        PRE_SIGNAL_OUTPUT_STAGING_SNAPSHOT_FORMAT_VERSION
+    } else if config_distribution_latched {
+        PRE_SCOPE_TEARDOWN_STAGES_SNAPSHOT_FORMAT_VERSION
+    } else if boundary_canceling_listeners_latched {
+        PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION
+    } else if enforcement_policy_fenced {
         PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION
     } else if fanout_teardown_latched {
         PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION
@@ -1757,6 +1906,8 @@ pub const fn snapshot_format_version(
         PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION
     } else if identity_revision_latched {
         PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION
+    } else if enforcement_policy_latched {
+        PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION
     } else if fanout_continuations_latched {
         PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION
     } else if start_dispatch_ack_latched {
@@ -1779,7 +1930,30 @@ impl State {
             self.adhoc_script_tools_latched,
             self.fanout_teardown_latched,
             self.boundary_canceling_listeners_latched,
+            self.enforcement_policy_fenced,
+            self.config_distribution_required(),
+            self.scope_teardown_staged,
+            self.signal_output_staging_required(),
+            self.adhoc_container_outputs_latched,
+            !self.activated_capabilities.is_empty(),
         )
+    }
+
+    /// Whether this state depends on `signal-output-staging-v1` (#4052):
+    /// the sticky latch, or staged outputs a pre-latch (#3611) snapshot
+    /// carried without it. A reader without the capability drops them.
+    pub fn signal_output_staging_required(&self) -> bool {
+        self.signal_output_staging_latched || !self.staged_signal_outputs.is_empty()
+    }
+
+    /// Whether this state depends on revisioned configuration distribution
+    /// (#3606): a cluster-variable or global-listener revision was ever
+    /// assigned. One-way: the revision counters never decrease, so this
+    /// survives delete, acknowledgement and snapshot recovery. A peer or
+    /// snapshot reader without `config-distribution-v1` would drop the
+    /// revisions, tombstones and pending distributions.
+    pub fn config_distribution_required(&self) -> bool {
+        self.cluster_variables.revision != 0 || self.global_task_listeners.revision != 0
     }
 
     /// Whether this state depends on the replicated enforcement policy
@@ -1798,6 +1972,44 @@ impl State {
         self.identity_revision_latched
             || self.identity.revision != 0
             || !self.identity.entity_revisions.is_empty()
+    }
+
+    /// Whether this state depends on `subscription-process-id-v1` (#3927):
+    /// the sticky latch, or a held subscription carrying a process id (covers
+    /// a snapshot written by a #3595 binary before the latch existed). A peer
+    /// without it would drop the canonical subscription's process id from a
+    /// replicated entry or an installed snapshot.
+    pub fn subscription_process_id_required(&self) -> bool {
+        self.subscription_process_id_latched
+            || self
+                .message_subscriptions
+                .values()
+                .any(|s| s.process_id.is_some())
+    }
+
+    /// Whether this state depends on `exporting-control-v1` (#3429): the
+    /// sticky latch, or a non-default phase/revision (covers a state restored
+    /// from a snapshot written before the latch existed). One-way: kept after
+    /// a resume, so a peer that ignores the phase is never admitted again.
+    pub fn exporting_control_required(&self) -> bool {
+        self.exporting_control_latched
+            || self.exporting_phase != crate::ExportingPhase::Exporting
+            || self.exporting_revision != 0
+    }
+
+    /// Whether this state depends on `exporting-revision-v1` (#3427): a
+    /// non-zero revision. One-way, because the revision never decreases.
+    pub fn exporting_revision_required(&self) -> bool {
+        self.exporting_revision != 0
+    }
+
+    /// Whether this state depends on `exporting-soft-pause-v1` (#3430): the
+    /// sticky latch, or a soft-paused phase (covers a state restored from a
+    /// snapshot written before the latch existed). One-way: kept after a
+    /// resume.
+    pub fn exporting_soft_pause_required(&self) -> bool {
+        self.exporting_soft_pause_latched
+            || self.exporting_phase == crate::ExportingPhase::SoftPaused
     }
 
     /// Whether this state depends on `receive-task-v1` (#2751): the sticky

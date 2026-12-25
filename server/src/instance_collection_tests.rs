@@ -673,3 +673,53 @@ async fn fence_using_collections_do_not_block_the_peer_reader() {
         p.abort();
     }
 }
+
+/// #4308: the keyed definition-instance listing (definition + state index)
+/// returns exactly every owner's instances of the definition in the asked
+/// state, and nothing for another state or an unknown definition.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn definition_instance_keys_are_keyed_by_definition_and_state() {
+    let (n0, n1) = two_node_cluster().await;
+    let keys = parked_instances(&n0, &n1, 6).await;
+    let def_key: u64 = n0
+        .store
+        .process_instances_matching(&readstore::RowPushdown {
+            keys: Some(keys.iter().copied().collect()),
+            ..readstore::RowPushdown::default()
+        })
+        .into_iter()
+        .chain(
+            n1.store
+                .process_instances_matching(&readstore::RowPushdown {
+                    keys: Some(keys.iter().copied().collect()),
+                    ..readstore::RowPushdown::default()
+                }),
+        )
+        .next()
+        .expect("an instance row")
+        .process_definition_key
+        .parse()
+        .expect("numeric definition key");
+    let mut listed = std::collections::BTreeSet::new();
+    for node in [&n0, &n1] {
+        listed.extend(
+            node.local_definition_instance_keys_blocking(
+                vec![def_key, def_key],
+                ProcessInstanceState::Active,
+            )
+            .await
+            .expect("listing"),
+        );
+        assert!(
+            node.local_definition_instance_keys(&[def_key], ProcessInstanceState::Suspended)
+                .is_empty(),
+            "no suspended instance"
+        );
+        assert!(
+            node.local_definition_instance_keys(&[def_key + 1], ProcessInstanceState::Active)
+                .is_empty(),
+            "another definition lists nothing"
+        );
+    }
+    assert_eq!(listed, keys);
+}

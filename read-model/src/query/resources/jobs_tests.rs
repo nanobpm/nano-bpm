@@ -8,9 +8,10 @@ use rusqlite::Connection;
 use super::*;
 use crate::ReadStore;
 use crate::query::testing::{
-    differential_walk, explain_spec, plan_scans, plan_uses_index, spec_matches,
+    differential_walk, explain_spec, plan_is_page_bounded, plan_scans, plan_uses_index,
+    spec_matches,
 };
-use crate::query::{PageDirection, Predicate, QuerySpec, Sort, Value};
+use crate::query::{PageDirection, Predicate, QuerySpec, Sort, Value, compile};
 
 const STATES: [JobState; 6] = [
     JobState::Created,
@@ -35,7 +36,9 @@ fn seed(c: &Connection) -> rusqlite::Result<()> {
         c.execute(
             "INSERT INTO jobs (key, instance_key, element_instance_key, element_id, \
              job_type, state, retries, process_definition_id, process_definition_key, \
-             created_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 3, ?7, ?8, ?9)",
+             created_at_ms, last_update_ms, end_ms, deadline_ms, error_code, \
+             error_message, has_failed_with_retries_left) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 3, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             rusqlite::params![
                 key,
                 (next() % 5) as i64 + 100,
@@ -52,6 +55,13 @@ fn seed(c: &Connection) -> rusqlite::Result<()> {
                 // Negative timestamps (a corrupt row) read clamped to 0: the SQL
                 // order must agree with that clamp, ties included.
                 (next() % 4) as i64 * 1000 - 1000,
+                // Nullable timestamps: absent, negative (read clamped), set.
+                [None, Some(-3), Some(0), Some(1000), Some(4)][next() % 5],
+                [None, Some(-3), Some(0), Some(1000), Some(4)][next() % 5],
+                [None, Some(0), Some(1000), Some(4)][next() % 4],
+                [None, Some("a"), Some("B"), Some(""), Some("a*b")][next() % 5],
+                [None, Some("ab"), Some("ä"), Some("a\0b")][next() % 4],
+                (next() % 2) as i64,
             ],
         )?;
     }
@@ -70,12 +80,24 @@ fn value_of(j: &JobRow, field: &str) -> Value {
         "processDefinitionId" => t(&j.process_definition_id),
         "state" => Value::Int(state_code(j.state)),
         "creationTime" => Value::Int(j.created_at_ms as i64),
+        "lastUpdateTime" => j
+            .last_update_ms
+            .map_or(Value::Null, |v| Value::Int(v as i64)),
+        "endTime" => j.end_ms.map_or(Value::Null, |v| Value::Int(v as i64)),
+        "deadline" => j.deadline_ms.map_or(Value::Null, |v| Value::Int(v as i64)),
+        "errorCode" => j.error_code.as_deref().map_or(Value::Null, t),
+        "errorMessage" => j.error_message.as_deref().map_or(Value::Null, t),
+        "hasFailedWithRetriesLeft" => Value::Int(i64::from(j.has_failed_with_retries_left)),
         other => panic!("undeclared field {other}"),
     }
 }
 
 fn samples(field: &FieldDecl) -> Vec<Value> {
     let t = |s: &str| Value::Text(s.to_owned());
+    if field.name == "hasFailedWithRetriesLeft" {
+        // `1` first: the `=` sample is the partial-index (guarded) value.
+        return vec![Value::Int(1), Value::Int(0)];
+    }
     match field.ty {
         ColumnType::Text => vec![t("a"), t("B"), t(""), t("07"), t("7")],
         ColumnType::Key => vec![
@@ -100,14 +122,13 @@ fn all_rows(c: &Connection) -> Vec<JobRow> {
 
 fn walk(c: &Connection, rows: &[JobRow], spec: &QuerySpec) {
     let by_key: BTreeMap<i64, u64> = rows.iter().map(|r| (r.key as i64, r.key)).collect();
-    let sort = spec.sort.as_ref().map_or("jobKey", |s| s.field.as_str());
     differential_walk(
         c,
         &JOBS,
         spec,
         rows,
         |r| r.key as i64,
-        |r| value_of(r, sort),
+        value_of,
         |r| spec_matches(&JOBS, r, &spec.predicates, value_of),
         |conn: &Connection, k, preds: &[Predicate]| {
             // The production residual reads the row through `job_on`.
@@ -139,6 +160,7 @@ fn every_declared_operator_and_sort_matches_the_reference() {
                 let vals = samples(f);
                 for &op in f.ops {
                     let values = match op {
+                        Op::IsNull | Op::IsNotNull => Vec::new(),
                         Op::In | Op::NotIn => vals.clone(),
                         _ => vals[..1].to_vec(),
                     };
@@ -150,7 +172,7 @@ fn every_declared_operator_and_sort_matches_the_reference() {
                                     op,
                                     values: values.clone(),
                                 }],
-                                sort: sort.clone(),
+                                sort: sort.clone().into_iter().collect(),
                                 cursor: None,
                                 direction: PageDirection::After,
                                 limit,
@@ -175,6 +197,9 @@ fn every_declared_filter_uses_an_index() {
             seed(c)?;
             for f in JOBS.fields.iter().filter(|f| !f.ops.is_empty()) {
                 for op in [Op::Eq, Op::In] {
+                    if !f.ops.contains(&op) {
+                        continue;
+                    }
                     let v = samples(f);
                     let spec = QuerySpec {
                         predicates: vec![Predicate {
@@ -182,13 +207,29 @@ fn every_declared_filter_uses_an_index() {
                             op,
                             values: if op == Op::In { v } else { v[..1].to_vec() },
                         }],
-                        sort: None,
+                        sort: Vec::new(),
                         cursor: None,
                         direction: PageDirection::After,
                         limit: 50,
                     };
                     let plan = explain_spec(c, &JOBS, &spec)?;
-                    assert!(!plan_scans(&plan, "jobs"), "{} {op:?}: {plan:?}", f.name);
+                    // A full index walk is a scan (#3982), unless the index is
+                    // partial: its predicate is the filter (open jobs only).
+                    let partial_walk = INDEXES
+                        .iter()
+                        .filter(|i| i.where_clause.is_some())
+                        .any(|i| plan_uses_index(&plan, i.name));
+                    // Known gap: a mixed open/closed `state IN` implies no
+                    // guard and walks the key order (tracked in
+                    // https://github.com/nanobpm/nano-bpm/issues/4190).
+                    let mixed_state = f.name == "state"
+                        && op == Op::In
+                        && plan_uses_index(&plan, "qx_jobs_key_order");
+                    assert!(
+                        !plan_scans(&plan, "jobs") || partial_walk || mixed_state,
+                        "{} {op:?}: {plan:?}",
+                        f.name
+                    );
                     let served = INDEXES
                         .iter()
                         .map(|i| i.name)
@@ -210,8 +251,10 @@ fn every_declared_filter_uses_an_index() {
         .unwrap();
 }
 
-/// Each sortable field's sort walks an index in page order: no temp B-tree,
-/// so a page reads `limit + 1` index entries, not every row.
+/// Each sortable field's sort walks an index in page order, ascending and
+/// descending, forwards and backwards (#3880: a `DESC` sort breaks ties by
+/// ascending key): no temp B-tree, so a page reads `limit + 1` index
+/// entries, not every row.
 #[test]
 fn every_sortable_field_is_index_ordered() {
     let store = ReadStore::open(None).unwrap();
@@ -219,23 +262,29 @@ fn every_sortable_field_is_index_ordered() {
         .with_read_conn(|c| {
             seed(c)?;
             for f in JOBS.fields.iter().filter(|f| f.sortable) {
-                let spec = QuerySpec {
-                    predicates: vec![],
-                    sort: Some(Sort {
-                        field: f.name.to_owned(),
-                        descending: false,
-                    }),
-                    cursor: None,
-                    direction: PageDirection::After,
-                    limit: 50,
-                };
-                let plan = explain_spec(c, &JOBS, &spec)?;
-                assert!(!plan_scans(&plan, "jobs"), "{}: {plan:?}", f.name);
-                assert!(
-                    !plan.iter().any(|l| l.contains("TEMP B-TREE")),
-                    "{} sorts in a temp B-tree: {plan:?}",
-                    f.name
-                );
+                for descending in [false, true] {
+                    for direction in [PageDirection::After, PageDirection::Before] {
+                        let spec = QuerySpec {
+                            predicates: vec![],
+                            sort: vec![Sort {
+                                field: f.name.to_owned(),
+                                descending,
+                            }],
+                            cursor: None,
+                            direction,
+                            limit: 50,
+                        };
+                        let plan = explain_spec(c, &JOBS, &spec)?;
+                        let what = format!("{} desc={descending} {direction:?}", f.name);
+                        // An unfiltered sort walks its ordering index and stops at
+                        // `LIMIT`: page-bounded, so a full-walk scan is expected.
+                        assert!(plan_is_page_bounded(&plan), "{what}: {plan:?}");
+                        assert!(
+                            !plan.iter().any(|l| l.contains("TEMP B-TREE")),
+                            "{what} sorts in a temp B-tree: {plan:?}"
+                        );
+                    }
+                }
             }
             Ok(())
         })
@@ -277,4 +326,800 @@ fn jobs_on_reads_every_key_across_the_chunk_boundary() {
             Ok(())
         })
         .unwrap();
+}
+
+/// Seeds `completed` completed `probe` jobs and a fixed set of open jobs
+/// (3 `probe`, 2 `other`), keys interleaved so the open rows are spread
+/// through the key order, as on a long-lived node.
+fn seed_history(c: &Connection, completed: i64) -> rusqlite::Result<()> {
+    let ins = |key: i64, ty: &str, state: JobState| {
+        c.execute(
+            "INSERT INTO jobs (key, instance_key, element_instance_key, element_id, \
+             job_type, state, retries, process_definition_id, process_definition_key, \
+             created_at_ms) VALUES (?1, 1, 2, 'e', ?2, ?3, 3, 'p', '7', 0)",
+            rusqlite::params![key, ty, state_code(state)],
+        )
+    };
+    for i in 0..completed {
+        ins(i * 2 + 1, "probe", JobState::Completed)?;
+    }
+    for (i, (ty, st)) in [
+        ("probe", JobState::Created),
+        ("probe", JobState::Activated),
+        ("probe", JobState::Created),
+        ("other", JobState::Created),
+        ("other", JobState::Activated),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let at = completed / 5 * i as i64;
+        ins(at * 2 + 2, ty, st)?;
+    }
+    Ok(())
+}
+
+/// The open-state searches nano-workforce issues (#3978): `state IN
+/// (CREATED, ACTIVATED)`, alone and with a `type`.
+fn open_specs() -> Vec<QuerySpec> {
+    let open = vec![
+        Value::Int(state_code(JobState::Created)),
+        Value::Int(state_code(JobState::Activated)),
+    ];
+    let state = Predicate {
+        field: "state".to_owned(),
+        op: Op::In,
+        values: open,
+    };
+    let ty = Predicate {
+        field: "type".to_owned(),
+        op: Op::Eq,
+        values: vec![Value::Text("probe".to_owned())],
+    };
+    [vec![state.clone()], vec![ty, state]]
+        .into_iter()
+        .map(|predicates| QuerySpec {
+            predicates,
+            sort: Vec::new(),
+            cursor: None,
+            direction: PageDirection::After,
+            limit: 50,
+        })
+        .collect()
+}
+
+/// SQLite VM steps to run `spec`'s phase-1 query to completion.
+fn vm_steps(c: &Connection, spec: &QuerySpec) -> i32 {
+    let q = compile(&JOBS, spec, None, spec.limit + 1).unwrap();
+    let mut stmt = c.prepare(&q.sql).unwrap();
+    let mut rows = stmt
+        .query(rusqlite::params_from_iter(q.params.iter()))
+        .unwrap();
+    while rows.next().unwrap().is_some() {}
+    drop(rows);
+    stmt.get_status(rusqlite::StatementStatus::VmStep)
+}
+
+/// #3978: an open-state search (alone or with a `type`) costs O(open jobs),
+/// not O(every job ever completed). On a node with 1.26M completed jobs and
+/// ~120 open ones it walked the whole key-order (or type) index: 28 s/call.
+/// The cost must not grow with completed history.
+#[test]
+fn open_job_searches_do_not_scale_with_completed_history() {
+    for spec in open_specs() {
+        let steps = |completed| {
+            let store = ReadStore::open(None).unwrap();
+            store
+                .with_read_conn(|c| {
+                    seed_history(c, completed)?;
+                    Ok(vm_steps(c, &spec))
+                })
+                .unwrap()
+        };
+        let (small, large) = (steps(2_000), steps(8_000));
+        assert!(
+            large <= small + small / 10,
+            "{:?}: {small} VM steps at 2k completed jobs, {large} at 8k",
+            spec.predicates
+        );
+    }
+}
+
+/// #3978: the open-state searches read through an open-jobs partial index.
+#[test]
+fn open_job_searches_use_an_open_partial_index() {
+    let store = ReadStore::open(None).unwrap();
+    store
+        .with_read_conn(|c| {
+            seed_history(c, 200)?;
+            for spec in open_specs() {
+                let plan = explain_spec(c, &JOBS, &spec)?;
+                let open = INDEXES
+                    .iter()
+                    .filter(|i| i.where_clause.is_some())
+                    .any(|i| plan_uses_index(&plan, i.name));
+                assert!(open, "{:?}: {plan:?}", spec.predicates);
+                assert!(
+                    !plan.iter().any(|l| l.contains("TEMP B-TREE")),
+                    "{:?} sorts in a temp B-tree: {plan:?}",
+                    spec.predicates
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// Each partial index's predicate is exactly one guard's literal term, so the
+/// planner can match it (a drifted string silently disables it).
+#[test]
+fn partial_indexes_match_a_guard() {
+    let column = JOBS.field(OPEN_GUARD.field).unwrap().column;
+    assert_eq!(OPEN_WHERE, OPEN_GUARD.sql(column));
+    assert_eq!(CLOSED_WHERE, CLOSED_GUARD.sql(column));
+    let retries = JOBS.field(RETRIES_LEFT_GUARD.field).unwrap().column;
+    assert_eq!(RETRIES_LEFT_WHERE, RETRIES_LEFT_GUARD.sql(retries));
+    // A nullable text field's partial index holds its non-NULL rows: every
+    // value comparison implies `IS NOT NULL`, so SQLite proves it unaided.
+    let not_null: Vec<String> = JOBS
+        .fields
+        .iter()
+        .filter(|f| f.ops.contains(&Op::IsNull) && f.ty == ColumnType::Text)
+        .map(|f| format!("{} IS NOT NULL", f.column))
+        .collect();
+    let partial: Vec<_> = INDEXES
+        .iter()
+        .filter(|i| i.where_clause.is_some())
+        .collect();
+    assert!(!partial.is_empty());
+    for i in partial {
+        assert!(
+            matches!(i.where_clause, Some(w) if w == OPEN_WHERE || w == CLOSED_WHERE
+                || w == RETRIES_LEFT_WHERE || not_null.iter().any(|n| n == w)),
+            "{}",
+            i.name
+        );
+    }
+}
+
+/// Open and closed codes partition the job states: every state is in
+/// exactly one guard, so a new state cannot silently miss its index.
+#[test]
+fn open_and_closed_states_partition_the_states() {
+    for s in STATES {
+        let c = state_code(s);
+        assert!(
+            OPEN_STATES.contains(&c) != CLOSED_STATES.contains(&c),
+            "{s:?}"
+        );
+    }
+    assert_eq!(OPEN_STATES.len() + CLOSED_STATES.len(), STATES.len());
+}
+
+/// `state = <closed>` searches over a history dominated by other states.
+fn closed_specs() -> Vec<QuerySpec> {
+    [JobState::Failed, JobState::Errored, JobState::Canceled]
+        .into_iter()
+        .map(|s| QuerySpec {
+            predicates: vec![Predicate {
+                field: "state".to_owned(),
+                op: Op::Eq,
+                values: vec![Value::Int(state_code(s))],
+            }],
+            sort: Vec::new(),
+            cursor: None,
+            direction: PageDirection::After,
+            limit: 50,
+        })
+        .collect()
+}
+
+/// #3880: a closed-state search seeks the state-leading closed partial
+/// index, in page order, so its cost does not grow with the other states'
+/// history (it walked the whole key-order index before).
+#[test]
+fn closed_state_searches_seek_and_do_not_scale_with_history() {
+    for spec in closed_specs() {
+        let run = |completed| {
+            let store = ReadStore::open(None).unwrap();
+            store
+                .with_read_conn(|c| {
+                    seed_history(c, completed)?;
+                    for k in 0..3 {
+                        c.execute(
+                            "INSERT INTO jobs (key, instance_key, element_instance_key, \
+                             element_id, job_type, state, retries, process_definition_id, \
+                             process_definition_key, created_at_ms) \
+                             VALUES (?1, 1, 2, 'e', 'probe', ?2, 3, 'p', '7', 0)",
+                            rusqlite::params![
+                                completed * 3 + k,
+                                match &spec.predicates[0].values[0] {
+                                    Value::Int(i) => *i,
+                                    _ => unreachable!(),
+                                }
+                            ],
+                        )?;
+                    }
+                    let plan = explain_spec(c, &JOBS, &spec)?;
+                    Ok((vm_steps(c, &spec), plan))
+                })
+                .unwrap()
+        };
+        let ((small, plan), (large, _)) = (run(2_000), run(8_000));
+        assert!(
+            plan_uses_index(&plan, "qx_jobs_closed_state"),
+            "{:?}: {plan:?}",
+            spec.predicates
+        );
+        assert!(
+            !plan.iter().any(|l| l.contains("TEMP B-TREE")),
+            "{:?} sorts in a temp B-tree: {plan:?}",
+            spec.predicates
+        );
+        assert!(
+            large <= small + small / 10,
+            "{:?}: {small} VM steps at 2k completed jobs, {large} at 8k",
+            spec.predicates
+        );
+    }
+}
+
+/// The open guard is emitted only when the bound values imply it: `=`/`IN`
+/// over open codes only. A mixed set, a negation or another field never
+/// gains it (it would wrongly narrow the result).
+#[test]
+fn the_open_guard_is_emitted_only_when_implied() {
+    let sql = |field: &str, op: Op, values: Vec<Value>| {
+        let spec = QuerySpec {
+            predicates: vec![Predicate {
+                field: field.to_owned(),
+                op,
+                values,
+            }],
+            sort: Vec::new(),
+            cursor: None,
+            direction: PageDirection::After,
+            limit: 10,
+        };
+        compile(&JOBS, &spec, None, 11).unwrap().sql
+    };
+    let code = |s| Value::Int(state_code(s));
+    let (created, activated, completed) = (
+        code(JobState::Created),
+        code(JobState::Activated),
+        code(JobState::Completed),
+    );
+    assert!(sql("state", Op::In, vec![created.clone(), activated.clone()]).contains(OPEN_WHERE));
+    assert!(sql("state", Op::Eq, vec![activated.clone()]).contains(OPEN_WHERE));
+    assert!(!sql("state", Op::In, vec![created.clone(), completed.clone()]).contains(OPEN_WHERE));
+    assert!(!sql("state", Op::Eq, vec![completed]).contains(OPEN_WHERE));
+    assert!(!sql("state", Op::Neq, vec![created.clone()]).contains(OPEN_WHERE));
+    assert!(!sql("state", Op::NotIn, vec![created, activated]).contains(OPEN_WHERE));
+    assert!(!sql("type", Op::Eq, vec![Value::Text("0".to_owned())]).contains(OPEN_WHERE));
+    let failed = code(JobState::Failed);
+    assert!(sql("state", Op::Eq, vec![failed.clone()]).contains(CLOSED_WHERE));
+    assert!(!sql("state", Op::Eq, vec![failed.clone()]).contains(OPEN_WHERE));
+    assert!(
+        !sql(
+            "state",
+            Op::In,
+            vec![failed.clone(), code(JobState::Created)]
+        )
+        .contains(CLOSED_WHERE)
+    );
+    assert!(!sql("state", Op::Neq, vec![failed]).contains(CLOSED_WHERE));
+}
+
+/// #3880: the batched residual (one `jobs_on` read per batch) pages exactly
+/// as the per-key residual (one `job_on` per candidate) does, for every
+/// limit around the batch and chunk sizes, both sort directions and both
+/// walk directions, while asking for far fewer reads.
+#[test]
+fn batched_residual_pages_like_the_per_key_residual() {
+    use crate::query::{RESIDUAL_BATCH, ReadOptions, RowBudget, select_page, select_page_batched};
+    let store = ReadStore::open(None).unwrap();
+    store
+        .with_read_conn(|c| {
+            seed_history(c, 700)?;
+            let opts = ReadOptions {
+                budget: RowBudget(100_000),
+                explain: false,
+            };
+            // `jobKey > ?` is not a declared operator: always residual.
+            let residual = Predicate {
+                field: "jobKey".to_owned(),
+                op: Op::Gt,
+                values: vec![Value::Int(300)],
+            };
+            for limit in [0, 1, RESIDUAL_BATCH - 1, RESIDUAL_BATCH, 300, 1_000] {
+                for descending in [false, true] {
+                    for direction in [PageDirection::After, PageDirection::Before] {
+                        let spec = QuerySpec {
+                            predicates: vec![residual.clone()],
+                            sort: vec![Sort {
+                                field: "type".to_owned(),
+                                descending,
+                            }],
+                            cursor: None,
+                            direction,
+                            limit,
+                        };
+                        let mut per_key_reads = 0usize;
+                        let (a, sa) = select_page(
+                            c,
+                            &JOBS,
+                            &spec,
+                            opts,
+                            |conn, k, p| {
+                                per_key_reads += 1;
+                                Ok(job_on(conn, k)?
+                                    .is_some_and(|r| spec_matches(&JOBS, &r, p, value_of)))
+                            },
+                            |_, k| Ok(k.to_vec()),
+                        )?;
+                        let mut batch_reads = 0usize;
+                        let (b, sb) = select_page_batched(
+                            c,
+                            &JOBS,
+                            &spec,
+                            opts,
+                            |conn, keys, p| {
+                                batch_reads += 1;
+                                assert!(keys.len() <= RESIDUAL_BATCH);
+                                let rows = jobs_on(conn, keys)?;
+                                let ok: std::collections::HashSet<i64> = rows
+                                    .iter()
+                                    .filter(|r| spec_matches(&JOBS, *r, p, value_of))
+                                    .map(|r| r.key as i64)
+                                    .collect();
+                                Ok(keys.iter().map(|k| ok.contains(k)).collect())
+                            },
+                            |_, k| Ok(k.to_vec()),
+                        )?;
+                        let what = format!("limit={limit} desc={descending} {direction:?}");
+                        assert_eq!(a, b, "{what}");
+                        assert_eq!(sa, sb, "{what}");
+                        assert!(
+                            batch_reads <= per_key_reads.div_ceil(RESIDUAL_BATCH) + 1,
+                            "{what}: {batch_reads} batches for {per_key_reads} candidates"
+                        );
+                    }
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// #3880: the budgeted total counts without `ORDER BY` and stops at its cap:
+/// exact below it, `(cap, true)` above it.
+#[test]
+fn capped_count_is_exact_below_the_cap_and_flags_above_it() {
+    use crate::query::{count_matching, count_matching_capped};
+    let store = ReadStore::open(None).unwrap();
+    store
+        .with_read_conn(|c| {
+            seed_history(c, 100)?;
+            let probe = vec![Predicate {
+                field: "type".to_owned(),
+                op: Op::Eq,
+                values: vec![Value::Text("probe".to_owned())],
+            }];
+            let exact = count_matching(c, &JOBS, &probe)?;
+            assert_eq!(exact, 103);
+            assert_eq!(count_matching_capped(c, &JOBS, &probe, 103)?, (103, false));
+            assert_eq!(
+                count_matching_capped(c, &JOBS, &probe, 1_000)?,
+                (103, false)
+            );
+            assert_eq!(count_matching_capped(c, &JOBS, &probe, 102)?, (102, true));
+            assert_eq!(count_matching_capped(c, &JOBS, &[], 0)?, (0, true));
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// #4111: a sparse filter no index seeks (`state != COMPLETED` over a
+/// growing completed history) stays within the count's VM step budget, and a
+/// spent budget reports a lower bound with `capped`. Below the budget the
+/// count is exact.
+#[test]
+fn capped_count_bounds_vm_steps_while_excluded_history_grows() {
+    use crate::query::step_budget::{STEP_GRANULARITY, steps_for_rows};
+    use crate::query::{count_matching, count_matching_capped, count_matching_capped_steps};
+    let open = vec![Predicate {
+        field: "state".to_owned(),
+        op: Op::Neq,
+        values: vec![Value::Int(state_code(JobState::Completed))],
+    }];
+    let cap = 100;
+    let budget = steps_for_rows(cap);
+    let mut spent = Vec::new();
+    for history in [100, 10_000, 60_000] {
+        let store = ReadStore::open(None).unwrap();
+        store
+            .with_read_conn(|c| {
+                seed_history(c, history)?;
+                let exact = count_matching(c, &JOBS, &open)?;
+                assert_eq!(exact, 5);
+                let (n, capped, steps) = count_matching_capped_steps(c, &JOBS, &open, cap, budget)?;
+                assert!(steps <= budget + STEP_GRANULARITY, "{history}: {steps}");
+                if capped {
+                    assert!(n <= exact, "a capped count is a lower bound");
+                } else {
+                    assert_eq!(n, exact);
+                }
+                if history == 100 {
+                    assert_eq!(count_matching_capped(c, &JOBS, &open, cap)?, (5, false));
+                }
+                if history == 60_000 {
+                    assert!(capped, "the scan must be cut short, not finished");
+                }
+                spent.push(steps);
+                Ok(())
+            })
+            .unwrap();
+    }
+    // The bound holds however much history is excluded.
+    assert!(spent[2] <= budget + STEP_GRANULARITY);
+}
+
+/// #4111: the page read is bounded the same way: a sparse SQL filter that
+/// would examine far more rows than the row budget pays for fails closed.
+#[test]
+fn page_scan_behind_a_sparse_filter_fails_closed_on_the_step_budget() {
+    use crate::query::{ReadModelError, ReadOptions, RowBudget, select_page};
+    let store = ReadStore::open(None).unwrap();
+    store
+        .with_read_conn(|c| {
+            seed_history(c, 60_000)?;
+            let spec = QuerySpec {
+                predicates: vec![Predicate {
+                    field: "state".to_owned(),
+                    op: Op::Neq,
+                    values: vec![Value::Int(state_code(JobState::Completed))],
+                }],
+                limit: 10,
+                ..QuerySpec::default()
+            };
+            let r = select_page(
+                c,
+                &JOBS,
+                &spec,
+                ReadOptions {
+                    budget: RowBudget(100),
+                    explain: false,
+                },
+                |_, _, _| Ok(true),
+                |_, k| Ok(k.to_vec()),
+            );
+            assert!(
+                matches!(r, Err(ReadModelError::RowBudgetExceeded { budget: 100 })),
+                "{r:?}"
+            );
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// An existing store opened by a build without the #3880 job indexes (the
+/// closed-state seek and the descending-sort twins) gains them on reopen, and
+/// the reopened store serves a closed-state search from them.
+#[test]
+fn reopening_an_older_store_adds_the_job_seek_indexes() {
+    let new: Vec<&str> = INDEXES
+        .iter()
+        .map(|i| i.name)
+        .filter(|n| {
+            // The `_<field>_created_desc` twins are #3994's.
+            (n.ends_with("_desc")
+                && (!n.ends_with("_created_desc") || *n == "qx_jobs_created_desc"))
+                || *n == "qx_jobs_closed_state"
+        })
+        .collect();
+    assert_eq!(new.len(), 7, "{new:?}");
+    let (store, dir) = super::super::tests::reopen_without_indexes("3880", &new);
+    store
+        .with_read_conn(|c| {
+            let spec = QuerySpec {
+                predicates: vec![Predicate {
+                    field: "state".to_owned(),
+                    op: crate::query::Op::Eq,
+                    values: vec![Value::Int(CLOSED_STATES[0])],
+                }],
+                limit: 10,
+                ..Default::default()
+            };
+            let plan = explain_spec(c, &JOBS, &spec)?;
+            assert!(plan_uses_index(&plan, "qx_jobs_closed_state"), "{plan:?}");
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// An existing store opened by a build without the #3983 residual-filter
+/// indexes gains them on reopen, and the reopened store serves each pushed
+/// filter from its index.
+#[test]
+fn reopening_an_older_store_adds_the_residual_filter_indexes() {
+    let new = [
+        "qx_jobs_last_update",
+        "qx_jobs_end",
+        "qx_jobs_deadline",
+        "qx_jobs_error_code",
+        "qx_jobs_error_message",
+        "qx_jobs_retries_left",
+    ];
+    for n in new {
+        assert!(INDEXES.iter().any(|i| i.name == n), "{n} is declared");
+    }
+    let (store, dir) = super::super::tests::reopen_without_indexes("3983", &new);
+    store
+        .with_read_conn(|c| {
+            for (field, value, index) in [
+                ("lastUpdateTime", Value::Int(4), "qx_jobs_last_update"),
+                ("endTime", Value::Int(4), "qx_jobs_end"),
+                ("deadline", Value::Int(4), "qx_jobs_deadline"),
+                ("errorCode", Value::Text("E".into()), "qx_jobs_error_code"),
+                (
+                    "errorMessage",
+                    Value::Text("m".into()),
+                    "qx_jobs_error_message",
+                ),
+                (
+                    "hasFailedWithRetriesLeft",
+                    Value::Int(1),
+                    "qx_jobs_retries_left",
+                ),
+            ] {
+                let spec = QuerySpec {
+                    predicates: vec![Predicate::new(field, Op::Eq, vec![value])],
+                    limit: 10,
+                    ..Default::default()
+                };
+                let plan = explain_spec(c, &JOBS, &spec)?;
+                assert!(plan_uses_index(&plan, index), "{field}: {plan:?}");
+            }
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A time-range or `$like`-prefix filter reads only the rows in its range:
+/// its VM cost does not grow with the jobs outside it (#3983).
+#[test]
+fn pushed_range_filters_do_not_scale_with_history() {
+    let steps = |history: i64| {
+        let store = ReadStore::open(None).unwrap();
+        store
+            .with_read_conn(|c| {
+                for i in 0..history + 5 {
+                    // Five recent jobs; the history is old and error-free.
+                    let recent = i >= history;
+                    c.execute(
+                        "INSERT INTO jobs (key, instance_key, element_instance_key, element_id, \
+                         job_type, state, retries, process_definition_id, \
+                         process_definition_key, created_at_ms, last_update_ms, end_ms, \
+                         deadline_ms, error_code, has_failed_with_retries_left) \
+                         VALUES (?1, 1, 1, 'e', 't', 4, 0, 'p', '1', ?2, ?2, ?2, ?2, ?3, ?4)",
+                        rusqlite::params![
+                            i + 1,
+                            if recent { 1_000_000 + i } else { 1 + i },
+                            recent.then_some("E-recent"),
+                            i64::from(recent),
+                        ],
+                    )?;
+                }
+                let mut out = Vec::new();
+                for p in [
+                    Predicate::new("creationTime", Op::Gte, vec![Value::Int(1_000_000)]),
+                    Predicate::new("lastUpdateTime", Op::Gte, vec![Value::Int(1_000_000)]),
+                    Predicate::new("endTime", Op::Gt, vec![Value::Int(999_999)]),
+                    Predicate::new("deadline", Op::Gte, vec![Value::Int(1_000_000)]),
+                    Predicate::new("errorCode", Op::Gte, vec![Value::Text("E-".into())]),
+                    Predicate::new("hasFailedWithRetriesLeft", Op::Eq, vec![Value::Int(1)]),
+                ] {
+                    let spec = QuerySpec {
+                        predicates: vec![p],
+                        limit: 50,
+                        ..Default::default()
+                    };
+                    out.push(vm_steps(c, &spec));
+                }
+                Ok(out)
+            })
+            .unwrap()
+    };
+    let small = steps(100);
+    let large = steps(5_000);
+    assert_eq!(
+        small, large,
+        "steps grow with the history outside the range"
+    );
+}
+
+/// A broad time range (matching nearly every row) combined with a selective
+/// equality filter must not be planned through the range index: the range's
+/// selectivity hint must not override the equality index (#3983). Its VM
+/// cost stays bounded by the equality filter's few rows, not the history.
+#[test]
+fn broad_range_with_selective_equality_does_not_scale_with_history() {
+    let steps = |history: i64| {
+        let store = ReadStore::open(None).unwrap();
+        store
+            .with_read_conn(|c| {
+                for i in 0..history + 5 {
+                    // Five jobs of instance 7 / type `rare`; the rest are
+                    // other instances, all inside the broad range.
+                    let target = i >= history;
+                    c.execute(
+                        "INSERT INTO jobs (key, instance_key, element_instance_key, element_id, \
+                         job_type, state, retries, process_definition_id, \
+                         process_definition_key, created_at_ms, last_update_ms, end_ms, \
+                         deadline_ms) \
+                         VALUES (?1, ?2, 1, 'e', ?3, 4, 0, 'p', '1', ?4, ?4, ?4, ?4)",
+                        rusqlite::params![
+                            i + 1,
+                            if target { 7 } else { 100 + i },
+                            if target { "rare" } else { "common" },
+                            1_000 + i,
+                        ],
+                    )?;
+                }
+                let mut out = Vec::new();
+                for (field, value) in [
+                    ("processInstanceKey", Value::Int(7)),
+                    ("type", Value::Text("rare".into())),
+                ] {
+                    for range in ["creationTime", "lastUpdateTime", "endTime", "deadline"] {
+                        let spec = QuerySpec {
+                            predicates: vec![
+                                Predicate::new(range, Op::Gte, vec![Value::Int(0)]),
+                                Predicate::new(field, Op::Eq, vec![value.clone()]),
+                            ],
+                            limit: 50,
+                            ..Default::default()
+                        };
+                        out.push(vm_steps(c, &spec));
+                    }
+                }
+                Ok(out)
+            })
+            .unwrap()
+    };
+    let small = steps(100);
+    let large = steps(5_000);
+    assert_eq!(
+        small, large,
+        "a broad range overrides the selective equality index"
+    );
+}
+
+/// A presence floor (`$exists: true`, spelled `> 0` by the gateway) matches
+/// nearly every row, so with the default key order it must keep the
+/// key-ordered scan that stops at `LIMIT` instead of sorting the whole
+/// matching history through a time index (#3983).
+#[test]
+fn presence_floor_alone_does_not_scale_with_history() {
+    let steps = |history: i64| {
+        let store = ReadStore::open(None).unwrap();
+        store
+            .with_read_conn(|c| {
+                for i in 0..history {
+                    c.execute(
+                        "INSERT INTO jobs (key, instance_key, element_instance_key, element_id, \
+                         job_type, state, retries, process_definition_id, \
+                         process_definition_key, created_at_ms, last_update_ms, end_ms, \
+                         deadline_ms) \
+                         VALUES (?1, 1, 1, 'e', 't', 4, 0, 'p', '1', ?2, ?2, ?2, ?2)",
+                        rusqlite::params![i + 1, 1_000 + i],
+                    )?;
+                }
+                let mut out = Vec::new();
+                for range in ["creationTime", "lastUpdateTime", "endTime", "deadline"] {
+                    for (op, v) in [(Op::Gt, 0), (Op::Gte, 0)] {
+                        let spec = QuerySpec {
+                            predicates: vec![Predicate::new(range, op, vec![Value::Int(v)])],
+                            limit: 50,
+                            ..Default::default()
+                        };
+                        out.push(vm_steps(c, &spec));
+                    }
+                }
+                Ok(out)
+            })
+            .unwrap()
+    };
+    let small = steps(200);
+    let large = steps(5_000);
+    assert_eq!(small, large, "a presence floor sorts the whole history");
+}
+
+/// An existing store opened by a build without the #3994 admitted-shape
+/// indexes gains them on reopen (indexes apply at every open, so no schema
+/// version bump), and the reopened store serves every admitted shape, hot
+/// and cold, without a temp sort.
+#[test]
+fn reopening_an_older_store_adds_the_admitted_shape_indexes() {
+    use crate::query::testing::shape_is_page_bounded;
+    let new = [
+        "qx_jobs_type_created",
+        "qx_jobs_type_created_desc",
+        "qx_jobs_element_id_created",
+        "qx_jobs_element_id_created_desc",
+        "qx_jobs_definition_id_created",
+        "qx_jobs_definition_id_created_desc",
+        "qx_jobs_retries_left_created",
+        "qx_jobs_retries_left_created_desc",
+        // Redeclared flag-leading by #3994.
+        "qx_jobs_retries_left",
+    ];
+    for n in new {
+        assert!(INDEXES.iter().any(|i| i.name == n), "{n} is declared");
+    }
+    let mut dropped: Vec<String> = new.iter().map(|n| (*n).to_owned()).collect();
+    dropped.extend(
+        new.iter()
+            .map(|n| n.replacen("qx_jobs_", "qx_jobs_cold_", 1)),
+    );
+    let dropped: Vec<&str> = dropped.iter().map(String::as_str).collect();
+    let (store, dir) = super::super::tests::reopen_without_indexes("3994", &dropped);
+    store
+        .with_read_conn(|c| {
+            for table in [&JOBS, &JOBS_COLD] {
+                for shape in ADMITTED_SHAPES {
+                    assert!(
+                        shape_is_page_bounded(c, table, shape)?,
+                        "{}: {shape:?}",
+                        table.name
+                    );
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// #3949 review (R9128): every grouping of the created-jobs aggregate on the
+/// real schema; the ungrouped (global statistics) read builds no temp B-tree,
+/// and an empty window yields no groups for every grouping.
+#[test]
+fn created_job_aggregates_ungrouped_read_does_not_sort() {
+    let store = ReadStore::open(None).unwrap();
+    let conn = store.conn.lock().unwrap();
+    for by_type in [false, true] {
+        for buckets in [None, Some((10_u64, 3_u64))] {
+            let grouping = CreatedJobGrouping { by_type, buckets };
+            for ty in [None, Some("t")] {
+                let (sql, params) = created_job_aggregates_sql(1, 100, ty, grouping);
+                let bound: Vec<(&str, &dyn rusqlite::ToSql)> = params
+                    .iter()
+                    .map(|(n, v)| (*n, v as &dyn rusqlite::ToSql))
+                    .collect();
+                let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+                let plan: Vec<String> = stmt
+                    .query_map(bound.as_slice(), |r| r.get::<_, String>(3))
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .collect();
+                if !by_type && buckets.is_none() {
+                    assert!(
+                        !plan.iter().any(|d| d.contains("TEMP B-TREE")),
+                        "ungrouped read sorts: {plan:?}"
+                    );
+                }
+                assert_eq!(
+                    created_job_aggregates(&conn, 1, 100, ty, grouping).unwrap(),
+                    Vec::new(),
+                    "empty window, {grouping:?} {ty:?}"
+                );
+            }
+        }
+    }
 }

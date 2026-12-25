@@ -342,6 +342,8 @@ fn cross_partition_catch_opens_remote_then_correlates_back() {
 
     let mut instance_engine = Engine::with_partition(0);
     instance_engine.set_num_partitions(N);
+    // #3927: every member records the process id (the leader's decision).
+    instance_engine.set_subscription_process_id(true);
     instance_engine
         .apply_command(Command::DeployProcess(process_with_message_catch()))
         .unwrap();

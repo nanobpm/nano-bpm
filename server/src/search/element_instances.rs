@@ -4,6 +4,8 @@
 //! impl in `stub_impls.rs`) only dispatch here. A family migration onto the
 //! read-model query layer edits this file, never `main.rs`.
 
+use nanobpmn_engine_core::identity::read_scope::ReadScope;
+
 #[allow(
     unused_imports,
     reason = "handlers moved verbatim from main.rs share its imports"
@@ -53,6 +55,17 @@ impl ServerImpl {
             );
         };
 
+        // #2704: incidents of a process the caller cannot read are `403`,
+        // as the top-level incident search hides them.
+        let visible = self
+            .read_scope(crate::read_authz::ReadFamily::ProcessInstance)
+            .await;
+        if !visible.admits(&root.process_definition_id) {
+            return Ok(Resp::Status403_Forbidden(
+                crate::read_authz::ReadFamily::ProcessInstance.forbidden(),
+            ));
+        }
+
         // Transitive scope-subtree closure rooted at `root_key`: an element
         // instance is contained if it *is* the root or its enclosing scope is
         // already contained. All descendants share the root's process instance,
@@ -87,7 +100,12 @@ impl ServerImpl {
                         ..readstore::RowPushdown::default()
                     }),
                     Some(body),
-                    |inc| contained.contains(&inc.element_instance_key),
+                    // A migrated subtree can hold incidents of another
+                    // process: hide those as the top-level search does.
+                    |inc| {
+                        contained.contains(&inc.element_instance_key)
+                            && visible.admits(&inc.process_definition_id)
+                    },
                 ),
                 Resp
             ),
@@ -113,8 +131,17 @@ impl ServerImpl {
             |r: &models::ElementInstanceSearchQuerySortRequest| (r.field.clone(), r.order),
         );
         let page_req = body.as_ref().and_then(|q| q.page.as_ref());
+        // #2704: a caller restricted to some processes is answered by the
+        // reference pipeline with the restriction inside the match.
+        let visible = self
+            .read_scope(crate::read_authz::ReadFamily::ProcessInstance)
+            .await;
+        if !visible.is_all() {
+            return self.search_element_instances_fallback(body, &visible);
+        }
+        let all = ReadScope::All;
         let Some(plan) = layer_plan(filter, &sort, page_req) else {
-            return self.search_element_instances_fallback(body);
+            return self.search_element_instances_fallback(body, &all);
         };
         let plan = match plan {
             Ok(plan) => plan,
@@ -133,7 +160,7 @@ impl ServerImpl {
             }
             Err(e) => {
                 tracing::debug!(error = %e, "element-instance search: query layer fallback");
-                return self.search_element_instances_fallback(body);
+                return self.search_element_instances_fallback(body, &all);
             }
         };
         let roots = readstore::RootResolver::new(|k| self.store.process_instance(k));
@@ -171,10 +198,10 @@ impl ServerImpl {
             };
             let sort_field = spec
                 .sort
-                .as_ref()
+                .first()
                 .map_or("elementInstanceKey", |s| s.field.as_str());
             spec.cursor = Some(rq::Cursor {
-                sort_value: ei_q::field_value(&row, sort_field),
+                sort_values: vec![ei_q::field_value(&row, sort_field)],
                 key: key as i64,
             });
             spec.direction = direction;
@@ -239,7 +266,7 @@ impl ServerImpl {
                 .cloned()
                 .collect(),
             cursor: None,
-            sort: None,
+            sort: Vec::new(),
             direction: rq::PageDirection::After,
             limit: COUNT_SCAN_CAP + 1,
         };
@@ -278,29 +305,27 @@ impl ServerImpl {
         &self,
         key: u64,
     ) -> Result<Vec<models::ProcessElementStatisticsResult>, rq::ReadModelError> {
-        let mut by_element: std::collections::BTreeMap<String, [i64; 4]> =
-            std::collections::BTreeMap::new();
+        let mut counts = Vec::new();
         for (_, shard) in self.store.shards() {
-            for c in shard.with_read_conn(|conn| ei_q::instance_statistics(conn, key as i64))? {
-                let e = by_element.entry(c.element_id).or_default();
-                e[0] += c.active;
-                e[1] += c.canceled;
-                e[2] += c.incidents;
-                e[3] += c.completed;
-            }
+            counts
+                .extend(shard.with_read_conn(|conn| ei_q::instance_statistics(conn, key as i64))?);
         }
-        Ok(by_element
-            .into_iter()
-            .map(|(element_id, [active, canceled, incidents, completed])| {
-                models::ProcessElementStatisticsResult {
-                    element_id,
-                    active,
-                    canceled,
-                    incidents,
-                    completed,
-                }
-            })
-            .collect())
+        Ok(sum_element_counts(counts))
+    }
+
+    /// Definition element statistics of this node's shards, each aggregated
+    /// by [`ei_q::definition_statistics`] and summed per element (#3863).
+    fn local_definition_statistics(
+        &self,
+        process_definition_key: &str,
+    ) -> Result<Vec<models::ProcessElementStatisticsResult>, rq::ReadModelError> {
+        let mut counts = Vec::new();
+        for (_, shard) in self.store.shards() {
+            counts.extend(shard.with_read_conn(|conn| {
+                ei_q::definition_statistics(conn, process_definition_key)
+            })?);
+        }
+        Ok(sum_element_counts(counts))
     }
 
     /// The in-memory path for requests the layer does not serve: the shared
@@ -309,6 +334,7 @@ impl ServerImpl {
     fn search_element_instances_fallback(
         &self,
         body: &Option<models::ElementInstanceSearchQuery>,
+        visible: &ReadScope,
     ) -> Result<apis::element_instance::SearchElementInstancesResponse, ()> {
         use apis::element_instance::SearchElementInstancesResponse as Resp;
 
@@ -319,6 +345,7 @@ impl ServerImpl {
 
         let mut matched: Vec<&readstore::ElementInstanceRow> = rows
             .iter()
+            .filter(|ei| visible.admits(&ei.process_definition_id))
             .filter(|ei| match filter {
                 None => true,
                 Some(f) => match_element_instance_filter(ei, f),
@@ -388,11 +415,27 @@ impl ServerImpl {
     ) -> Result<apis::process_definition::GetProcessDefinitionStatisticsResponse, ()> {
         use apis::process_definition::GetProcessDefinitionStatisticsResponse as Resp;
         let raw = &path_params.process_definition_key;
-        if raw.parse::<u64>().is_err() {
+        let Ok(def_key) = raw.parse::<u64>() else {
             return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
                 ProblemKind::InvalidArgument,
                 format!("Process definition key '{raw}' is not a valid key."),
             )));
+        };
+        // #2704: element statistics count a definition's instances, so they
+        // need `READ_PROCESS_INSTANCE` on its process (fail closed for a key
+        // that does not resolve).
+        let visible = self
+            .read_scope(crate::read_authz::ReadFamily::ProcessInstance)
+            .await;
+        if !visible.is_all()
+            && !self
+                .store
+                .process_definition_by_key(def_key)
+                .is_some_and(|d| visible.admits(&d.process_id))
+        {
+            return Ok(Resp::Status403_Forbidden(
+                crate::read_authz::ReadFamily::ProcessInstance.forbidden(),
+            ));
         }
         let filter =
             match statistics_instance_filter(body.as_ref().and_then(|q| q.filter.as_ref()), raw) {
@@ -404,8 +447,26 @@ impl ServerImpl {
                     )));
                 }
             };
-        // Every owner's element instances (#3282), never the receiving
+        // #3863: a single-node cluster with no facet beyond the definition
+        // aggregates in SQL over the definition's running instances, so no
+        // element-instance row is materialised. Any other request collects
+        // every owner's element instances (#3282), never the receiving
         // gateway's shards only.
+        if self.engine.peer_nodes().is_empty()
+            && body
+                .as_ref()
+                .and_then(|q| q.filter.as_ref())
+                .is_none_or(statistics_filter_is_empty)
+        {
+            return Ok(match self.local_definition_statistics(raw) {
+                Ok(stats) => Resp::Status200_TheProcessDefinitionStatisticsResult(
+                    models::ProcessDefinitionElementStatisticsQueryResult::new(stats),
+                ),
+                Err(e) => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                    statistics_unavailable(e.to_string()),
+                ),
+            });
+        }
         let facts = match serde_json::to_value(&filter)
             .map_err(|e| (500, format!("process instance filter: {e}")))
         {
@@ -446,7 +507,31 @@ impl ServerImpl {
                 format!("Process instance key '{raw}' is not a valid key."),
             )));
         };
+        // #2704: an instance the caller cannot read is `403`.
+        match self.instance_read_denied(key).await {
+            Some(crate::read_authz::InstanceReadRefusal::Forbidden(p)) => {
+                return Ok(Resp::Status403_Forbidden(p));
+            }
+            Some(crate::read_authz::InstanceReadRefusal::Unavailable(p)) => {
+                return Ok(Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p));
+            }
+            None => {}
+        }
+        let visible = self
+            .read_scope(crate::read_authz::ReadFamily::ProcessInstance)
+            .await;
         let Some(owner) = self.read_route(key) else {
+            // #2704: a restricted caller is answered from the element rows
+            // themselves, each counted only when its own process is
+            // readable (a migrated instance keeps its source rows).
+            if !visible.is_all() {
+                let rows = self.store.element_instances_of_instance(key);
+                return Ok(Resp::Status200_TheProcessInstanceStatisticsResult(
+                    models::ProcessInstanceElementStatisticsQueryResult::new(
+                        crate::scoped_element_statistics(&rows, &visible),
+                    ),
+                ));
+            }
             return Ok(match self.local_instance_statistics(key) {
                 Ok(stats) => Resp::Status200_TheProcessInstanceStatisticsResult(
                     models::ProcessInstanceElementStatisticsQueryResult::new(stats),
@@ -490,10 +575,12 @@ impl ServerImpl {
             Ok(r) => (r.status, r.body),
             Err(e) => return Ok(fail(format!("owner node {owner} read failed: {e}"))),
         };
-        Ok(match instance_statistics_from_owner(owner, status, body) {
-            Ok(result) => Resp::Status200_TheProcessInstanceStatisticsResult(result),
-            Err(detail) => fail(detail),
-        })
+        Ok(
+            match instance_statistics_from_owner(owner, status, body, &visible) {
+                Ok(result) => Resp::Status200_TheProcessInstanceStatisticsResult(result),
+                Err(detail) => fail(detail),
+            },
+        )
     }
 }
 
@@ -583,7 +670,7 @@ fn layer_plan(
     Some(Ok(LayerPlan {
         spec: rq::QuerySpec {
             predicates,
-            sort,
+            sort: sort.into_iter().collect(),
             cursor: None,
             direction: rq::PageDirection::After,
             limit,
@@ -718,3 +805,44 @@ fn fallback_pushdown(filter: Option<&models::ElementInstanceFilter>) -> readstor
 #[cfg(test)]
 #[path = "element_instances/tests.rs"]
 mod tests;
+
+/// Sums per-shard element counts per element id, ordered by element id: the
+/// one merge behind both SQL element statistics paths.
+fn sum_element_counts(
+    counts: Vec<ei_q::ElementCounts>,
+) -> Vec<models::ProcessElementStatisticsResult> {
+    let mut by_element: std::collections::BTreeMap<String, [i64; 4]> =
+        std::collections::BTreeMap::new();
+    for c in counts {
+        let e = by_element.entry(c.element_id).or_default();
+        e[0] += c.active;
+        e[1] += c.canceled;
+        e[2] += c.incidents;
+        e[3] += c.completed;
+    }
+    by_element
+        .into_iter()
+        .map(|(element_id, [active, canceled, incidents, completed])| {
+            models::ProcessElementStatisticsResult {
+                element_id,
+                active,
+                canceled,
+                incidents,
+                completed,
+            }
+        })
+        .collect()
+}
+
+/// Whether a definition statistics filter sets no facet (#3863): every field
+/// serializes to null or to an object of only such fields.
+fn statistics_filter_is_empty(f: &models::ProcessDefinitionStatisticsFilter) -> bool {
+    fn empty(v: &serde_json::Value) -> bool {
+        match v {
+            serde_json::Value::Null => true,
+            serde_json::Value::Object(o) => o.values().all(empty),
+            _ => false,
+        }
+    }
+    serde_json::to_value(f).is_ok_and(|v| empty(&v))
+}

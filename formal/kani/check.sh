@@ -48,6 +48,10 @@ ALL_HARNESSES=(
   definition_suspension_seed_never_drops_state
   exporting_phase_watermark_respects_hold
   exporting_phase_aggregate_is_unanimous
+  exporting_phase_revision_is_monotonic
+  exporting_record_is_ordered
+  reseed_finish_never_reconciles_ahead_of_the_gate
+  exporting_record_adopts_only_legacy_pauses
   install_stage_step_total_and_exact
   install_stage_staged_total_fits_exact
   install_stage_fragment_step_never_publishes_partial
@@ -74,9 +78,12 @@ ALL_HARNESSES=(
   step_budget_bounds_activations
   fanout_chunk_is_bounded_and_progresses
   fanout_byte_cap_fits_the_budget
+  signal_output_chunk_fits_and_progresses
   recipient_teardown_never_exceeds_the_budget
   teardown_admission_is_bounded_and_progresses
   scope_teardown_chunk_fits_the_budget
+  announcement_stage_fits_the_budget
+  teardown_start_metadata_fits_the_budget
   fanout_capped_charge_matches_full_count
   tick_budget_is_shared_and_bounded
   message_start_instances_share_one_root
@@ -88,12 +95,15 @@ ALL_HARNESSES=(
   compensation_trigger_order_total_and_sound
   stranded_completion_total_and_sound
   message_start_next_startable_deferred_is_first_startable
+  next_count_is_total_and_inverse
   compensation_target_total_and_exact
   interrupted_tool_picks_newest_dead_member
   dead_tool_release_is_consistent
   script_result_route_follows_scope_captures
   seeded_result_scope_follows_scope_captures
   handoff_has_outputs_is_exact
+  accept_copy_converges_to_newest
+  journal_fence_only_before_first_revisioned_record
   message_start_publish_decision_total_and_sound
   deferred_drop_admission_is_bounded
   live_start_admission_is_bounded
@@ -110,6 +120,7 @@ ALL_HARNESSES=(
   authorizer_decide_sound_and_complete
   engine_authz_decide_sound_and_complete
   policy_transition_rolls_forward_only
+  policy_guard_refuses_only_lockout
   identity_revision_admission_never_rewinds
   cluster_tls_select_mode_is_fail_closed
   cluster_tls_scalar_check_is_sound
@@ -120,6 +131,8 @@ ALL_HARNESSES=(
   cluster_tls_handshake_bucket_is_bounded
   cluster_tls_pq_node_trusts_no_classical_ca_by_default
   offheap_recheck_decision_fails_closed
+  takeover_never_two_leaders
+  decide_takeover_planned_needs_fence_proof
 )
 # Harnesses outside engine-core, mapped to their crate dir (relative to the
 # repo root). Every other harness runs in engine-core. A `server/` workspace
@@ -135,6 +148,7 @@ harness_crate() {
       cluster_tls_handshake_bucket_is_bounded | \
       cluster_tls_pq_node_trusts_no_classical_ca_by_default | cluster_channel_never_public) echo server/crates/nano-server-net ;;
     offheap_recheck_decision_fails_closed) echo server/crates/nano-server-storage ;;
+    takeover_never_two_leaders | decide_takeover_planned_needs_fence_proof) echo server/crates/nano-server-runtime ;;
     *) echo engine-core ;;
   esac
 }

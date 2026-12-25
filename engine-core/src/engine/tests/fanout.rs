@@ -1634,26 +1634,37 @@ fn snapshot_without_latch_field_relatches_from_pending_fanouts() {
 }
 
 /// #2660: the format selection is total over the latches and monotonic in
-/// them; the boundary `canceling`-listener latch (#3464) alone reaches the
-/// current format whatever else is set, the enforcement-policy latch (#3455)
-/// alone the one before it, the forced-teardown latch (#3558) alone the one
+/// them; the configuration-distribution latch (#3606) alone reaches the
+/// current format whatever else is set, the boundary `canceling`-listener
+/// latch (#3464) alone the one before it, the enforcement-policy latch (#3455)
+/// alone the one before that, the forced-teardown latch (#3558) alone the one
 /// before that, the script-tool latch (#2906) alone the one before that, the
-/// fan-out latch alone the one before the identity revisions. Version 8 (the
-/// #2827 policy format) is no longer written.
+/// fan-out latch alone the one before the identity revisions. #3597: the
+/// policy alone (unfenced, as during a rolling upgrade from v0.24.1) keeps
+/// the pre-#3455 v8 slot; only the downgrade fence selects v12.
 #[test]
 fn snapshot_format_version_orders_the_latches() {
+    use crate::PRE_CAPABILITY_ACTIVATION_SNAPSHOT_FORMAT_VERSION as V17;
     use crate::{
-        snapshot_format_version as v, PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION as V9,
+        snapshot_format_version as v, PRE_ADHOC_CONTAINER_OUTPUTS_SNAPSHOT_FORMAT_VERSION as V16,
+        PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION as V9,
         PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION as V12,
+        PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION as V13,
         PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION as V7,
         PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION as V11,
         PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION as V6,
         PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION as V10,
         PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION as V8,
-        PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION as V5, SNAPSHOT_FORMAT_VERSION as V13,
+        PRE_SCOPE_TEARDOWN_STAGES_SNAPSHOT_FORMAT_VERSION as V14,
+        PRE_SIGNAL_OUTPUT_STAGING_SNAPSHOT_FORMAT_VERSION as V15,
+        PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION as V5, SNAPSHOT_FORMAT_VERSION as V18,
     };
-    for mask in 0u8..128 {
-        let (sda, fanout, policy, revision, script, teardown, boundary) = (
+    for mask in 0u16..8192 {
+        let activated = mask & 4096 != 0;
+        let staged = mask & 512 != 0;
+        let output = mask & 1024 != 0;
+        let adhoc = mask & 2048 != 0;
+        let (sda, fanout, policy, revision, script, teardown, boundary, fenced, config) = (
             mask & 1 != 0,
             mask & 2 != 0,
             mask & 4 != 0,
@@ -1661,10 +1672,22 @@ fn snapshot_format_version_orders_the_latches() {
             mask & 16 != 0,
             mask & 32 != 0,
             mask & 64 != 0,
+            mask & 128 != 0,
+            mask & 256 != 0,
         );
-        let expected = if boundary {
+        let expected = if activated {
+            V18
+        } else if adhoc {
+            V17
+        } else if output {
+            V16
+        } else if staged {
+            V15
+        } else if config {
+            V14
+        } else if boundary {
             V13
-        } else if policy {
+        } else if fenced {
             V12
         } else if teardown {
             V11
@@ -1672,6 +1695,8 @@ fn snapshot_format_version_orders_the_latches() {
             V10
         } else if revision {
             V9
+        } else if policy {
+            V8
         } else if fanout {
             V7
         } else if sda {
@@ -1679,9 +1704,11 @@ fn snapshot_format_version_orders_the_latches() {
         } else {
             V5
         };
-        let got = v(sda, fanout, policy, revision, script, teardown, boundary);
-        assert_eq!(got, expected, "{mask:07b}");
-        assert_ne!(got, V8, "{mask:07b}: v8 is read, never written");
+        let got = v(
+            sda, fanout, policy, revision, script, teardown, boundary, fenced, config, staged,
+            output, adhoc, activated,
+        );
+        assert_eq!(got, expected, "{mask:013b}");
     }
     const {
         assert!(
@@ -1693,6 +1720,11 @@ fn snapshot_format_version_orders_the_latches() {
                 && V10 < V11
                 && V11 < V12
                 && V12 < V13
+                && V13 < V14
+                && V14 < V15
+                && V15 < V16
+                && V16 < V17
+                && V17 < V18
         )
     };
 }
@@ -2841,4 +2873,57 @@ fn restore_backfills_teardown_latch_from_pending_scope_teardown() {
         .remove("fanout_teardown_latched");
     let restored = Engine::from_snapshot(serde_json::from_value(value).unwrap());
     assert!(restored.state().fanout_teardown_latched);
+}
+
+/// #3699: the keyed announcement index follows the pending scope teardowns
+/// through record, re-record (overwrite) and clear, including two pending
+/// teardowns of one instance announcing the same container.
+#[test]
+fn scope_teardown_announcement_index_tracks_pending_continuations() {
+    use crate::state::{apply, FanoutContinuation, State};
+    let teardown = |sub: Key, announced: Vec<Key>| FanoutContinuation::ScopeTeardown {
+        instance_key: 1,
+        scope_element_instance_key: 0,
+        subscription_key: sub,
+        signal_key: 0,
+        operation_reference: None,
+        announced,
+    };
+    let record = |state: &mut State, key: Key, c: FanoutContinuation| {
+        apply(
+            state,
+            &Event::FanoutContinuationRecorded {
+                partition: 0,
+                key,
+                continuation: c,
+            },
+        );
+        assert_eq!(
+            state.scope_teardown_announced,
+            state.derive_scope_teardown_announced()
+        );
+    };
+    let mut state = State::default();
+    record(&mut state, 80, teardown(80, vec![10, 11]));
+    record(&mut state, 81, teardown(81, vec![11, 12]));
+    assert!(state.scope_teardown_has_announced(1, 11));
+    assert!(!state.scope_teardown_has_announced(2, 11));
+    // A re-record replaces the old vector's members.
+    record(&mut state, 80, teardown(80, vec![10, 13]));
+    assert!(state.scope_teardown_has_announced(1, 13));
+    assert!(state.scope_teardown_has_announced(1, 11));
+    apply(
+        &mut state,
+        &Event::FanoutContinuationCleared {
+            partition: 0,
+            key: 81,
+        },
+    );
+    assert_eq!(
+        state.scope_teardown_announced,
+        state.derive_scope_teardown_announced()
+    );
+    assert!(!state.scope_teardown_has_announced(1, 11));
+    assert!(!state.scope_teardown_has_announced(1, 12));
+    assert!(state.scope_teardown_has_announced(1, 10));
 }

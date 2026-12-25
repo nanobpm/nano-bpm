@@ -32,11 +32,22 @@ async fn eventually(mut cond: impl FnMut() -> bool) -> bool {
     false
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn observer_learns_every_partition_and_never_votes_owns_or_leads() {
+/// Starts three voters (RF=3, `quorum`) plus one observer, in process.
+async fn start_observer_cluster() -> [ServerImpl; 4] {
+    let nodes = start_cluster_with_observers(&[OBSERVER]).await;
+    match <[ServerImpl; 4]>::try_from(nodes) {
+        Ok(nodes) => nodes,
+        Err(_) => panic!("four nodes"),
+    }
+}
+
+/// Starts three voters (RF=3, `quorum`) plus the `observers` (node ids
+/// `3..`), in process.
+async fn start_cluster_with_observers(observers: &[u32]) -> Vec<ServerImpl> {
+    let count = 3 + observers.len() as u32;
     let mut listeners = Vec::new();
     let mut ports = Vec::new();
-    for i in 0..4u32 {
+    for i in 0..count {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .unwrap_or_else(|_| panic!("bind node {i}"));
@@ -53,7 +64,7 @@ async fn observer_learns_every_partition_and_never_votes_owns_or_leads() {
             peers: peers.clone(),
             num_partitions: 3,
             replication_factor: 3,
-            observers: vec![OBSERVER],
+            observers: observers.to_vec(),
         };
         let journals: Vec<Journal> = topology
             .local_partitions()
@@ -62,12 +73,7 @@ async fn observer_learns_every_partition_and_never_votes_owns_or_leads() {
             .collect();
         build_server_in_memory(journals, topology)
     };
-    let nodes = [build_node(0), build_node(1), build_node(2), build_node(3)];
-    let observer = &nodes[OBSERVER as usize];
-    assert!(
-        observer.engine.topology().local_partitions().is_empty(),
-        "the observer owns nothing"
-    );
+    let nodes: Vec<ServerImpl> = (0..count).map(build_node).collect();
     for server in &nodes {
         let listener = listeners.remove(0);
         let registry = falcon::Registry::new();
@@ -77,11 +83,18 @@ async fn observer_learns_every_partition_and_never_votes_owns_or_leads() {
             axum::serve(listener, app).await.ok();
         });
     }
-    tokio::join!(
-        nodes[0].raft_bootstrap(),
-        nodes[1].raft_bootstrap(),
-        nodes[2].raft_bootstrap(),
-        nodes[3].raft_bootstrap()
+    futures_util::future::join_all(nodes.iter().map(|n| n.raft_bootstrap())).await;
+
+    nodes
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn observer_learns_every_partition_and_never_votes_owns_or_leads() {
+    let nodes = start_observer_cluster().await;
+    let observer = &nodes[OBSERVER as usize];
+    assert!(
+        observer.engine.topology().local_partitions().is_empty(),
+        "the observer owns nothing"
     );
 
     // Every partition elects a voter as leader, and the observer hosts a
@@ -647,6 +660,35 @@ async fn observer_catches_up(nodes: &[ServerImpl], leader: &ServerImpl, p: u64) 
         .applied_index_at_least(idx, "the observer applies the leader's log")
         .await
         .unwrap_or_else(|e| panic!("observer p{p} up to {idx:?}: {e}"));
+    assert_replica_state_matches(leader, &nodes[OBSERVER as usize], p).await;
+}
+
+/// The replica-state fingerprint compared by [`assert_replica_state_matches`]:
+/// the keys of every live instance and job of partition `p`.
+async fn replica_state_fingerprint(node: &ServerImpl, p: u64) -> (Vec<u64>, Vec<u64>) {
+    node.engine_handle_for(p)
+        .expect("replica engine for p")
+        .with(|j| {
+            let s = j.state();
+            (
+                s.instances.keys().copied().collect(),
+                s.jobs.keys().copied().collect(),
+            )
+        })
+        .await
+}
+
+/// Defect-class guard (#3689): a replica that has applied the leader's log up
+/// to the leader's last index must hold the leader's state. An equal applied
+/// `LogId` over a different state is a silent divergence (a member that
+/// missed an intermediate lineage and replayed only the new one).
+async fn assert_replica_state_matches(leader: &ServerImpl, replica: &ServerImpl, p: u64) {
+    let want = replica_state_fingerprint(leader, p).await;
+    let got = replica_state_fingerprint(replica, p).await;
+    assert_eq!(
+        got, want,
+        "p{p}: the replica applied the leader's log but its state differs from the leader's"
+    );
 }
 
 /// Mixed-version rolling upgrade (ADR 0072): a pre-#3577 peer sends no
@@ -971,13 +1013,13 @@ async fn leader_durable_reclaim_while_observer_disconnected_readds_it() {
     );
     assert!(!observer_is_voter(&nodes[0], 0));
     observer_catches_up(&nodes, &nodes[0], 0).await;
-    // The observer is on the reclaimed lineage and holds the write committed
-    // after the reclaim. Its replica does NOT yet hold the failover-lineage
-    // write it missed while disconnected: #3689 tracks that divergence
-    // (leader-durable, not observer-specific). Its fix tightens this to 3.
-    assert!(
-        obs_jobs(observer, 0).await >= 2,
-        "the observer applies the reclaimed lineage"
+    // The observer is on the reclaimed lineage and holds every write: the
+    // pre-outage one, the failover-lineage one it missed while disconnected
+    // (installed from the promoter's snapshot, #3689) and the post-reclaim one.
+    assert_eq!(
+        obs_jobs(observer, 0).await,
+        3,
+        "the observer holds the full state, including the missed failover lineage"
     );
     shutdown_cluster(&nodes, handles).await;
 }
@@ -1158,23 +1200,39 @@ fn voters_without_observers_demotes_only_observers() {
     assert_eq!(v(&[3], &[(1, 0)], 0, &[3]), None);
 }
 
+#[test]
+fn only_a_live_observer_leader_blocks_automatic_leadership_moves() {
+    // #3590: the peer-side kernel of the manual-promotion guard. A dead
+    // promoted observer falls back to leader-durable recovery; a voter
+    // leader never blocks it.
+    assert!(crate::live_promoted_observer_leads(true, true));
+    assert!(!crate::live_promoted_observer_leads(true, false));
+    assert!(!crate::live_promoted_observer_leads(false, true));
+    assert!(!crate::live_promoted_observer_leads(false, false));
+}
+
 /// #3620 review: a configured observer never serves its led partitions, so a
 /// stale sole-voter observer that cannot yet hand off voting is fenced from
 /// proposing mutations (clock tick, activation). Red before the fix:
 /// `led_partitions` had no observer gate.
 #[test]
 fn observer_never_serves_led_partitions() {
-    let topo = |node_id: u32| cluster::Topology {
-        node_id,
-        peers: (0..4)
-            .map(|i| format!("http://localhost:{}", 9000 + i))
-            .collect(),
-        num_partitions: 3,
-        replication_factor: 3,
-        observers: vec![3],
-    };
-    assert!(!crate::node_may_serve_led_partitions(&topo(3)));
-    assert!(crate::node_may_serve_led_partitions(&topo(0)));
+    // (is_observer, my_epoch, staged) -> may serve.
+    // A voter always serves what it leads.
+    assert!(crate::node_may_serve_led_partition(false, 0, false));
+    assert!(crate::node_may_serve_led_partition(false, 7, true));
+    // A stale voting observer membership (no register naming it) never does.
+    assert!(!crate::node_may_serve_led_partition(true, 0, false));
+    assert!(!crate::node_may_serve_led_partition(true, 0, true));
+    // #3590: a STAGED manual promotion does not serve yet ...
+    assert!(!crate::node_may_serve_led_partition(true, 7, true));
+    // ... a PUBLISHED one does: it is the partition's sole voter.
+    assert!(crate::node_may_serve_led_partition(true, 7, false));
+    // The shared predicate the reconciliation loop also keys on.
+    assert!(crate::published_manual_promotion(true, 7, false));
+    assert!(!crate::published_manual_promotion(false, 7, false));
+    assert!(!crate::published_manual_promotion(true, 0, false));
+    assert!(!crate::published_manual_promotion(true, 7, true));
 }
 
 /// #3620 review: the observer reconciliation (whose first step demotes
@@ -1604,4 +1662,2544 @@ async fn stale_observer_never_leads_in_quorum_mode() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stale_observer_never_leads_in_leader_durable_mode() {
     stale_observer_never_leads(ReplicationMode::LeaderDurable).await;
+}
+
+/// Proposes a create of `obs` on partition `p` through `part`, retrying until
+/// the deployment has reached `p`'s log.
+async fn create_obs_instance(part: &crate::raft::RaftPartition, p: u64) {
+    for _ in 0..500 {
+        let item = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            part.propose_result(
+                Command::create_instance_full(
+                    "obs",
+                    std::collections::BTreeMap::new(),
+                    Vec::new(),
+                    None,
+                ),
+                now_millis(),
+            ),
+        )
+        .await
+        .expect("the create does not hang")
+        .expect("the create commits");
+        if item.error.is_none() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("create on p{p} never resolved the deployment");
+}
+/// #3590 / ADR 0072: 3 voters + 1 observer; every voter dies; the operator
+/// promotes the observer, and every partition recovers up to the observer's
+/// last applied entry and takes writes again. Promotion is refused while a
+/// voter is reachable, and on a voter.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn manual_observer_promotion_recovers_every_partition_after_losing_all_voters() {
+    use nano_server_runtime::observer_promotion::PromotionRefusal;
+    let nodes = start_observer_cluster().await;
+    let observer = &nodes[OBSERVER as usize];
+    assert!(
+        eventually(|| (0..3).all(|p| leader_view(&nodes[0], p).is_some())).await,
+        "every partition elects a leader"
+    );
+    let proc = ProcessBuilder::new("obs")
+        .start_event("s")
+        .service_task("t", "obs-job")
+        .end_event("e")
+        .connect("s", "t")
+        .connect("t", "e")
+        .build()
+        .expect("valid process");
+    // #3590 review: a timer process, so the promoted lineage's timer serving
+    // is exercised through the production clock tick.
+    let timed = ProcessBuilder::new("obs-timed")
+        .start_event("s")
+        .timer_intermediate_catch_event("wait", 1)
+        .end_event("e")
+        .connect("s", "wait")
+        .connect("wait", "e")
+        .build()
+        .expect("valid timer process");
+    let mut names = std::collections::HashMap::new();
+    names.insert("obs".to_string(), "obs.bpmn".to_string());
+    names.insert("obs-timed".to_string(), "obs-timed.bpmn".to_string());
+    nodes[leader_view(&nodes[0], 0).expect("p0 leader") as usize]
+        .deploy_resources_locally(
+            vec![proc, timed],
+            &names,
+            Vec::new(),
+            &std::collections::HashMap::new(),
+            "<default>",
+        )
+        .await
+        .expect("deploy through partition 0's leader");
+    let mut applied_before = Vec::new();
+    for p in 0..3u64 {
+        let leader = &nodes[leader_view(&nodes[0], p).expect("leader") as usize];
+        // In-process nodes run no observer reconcile loop: drive the
+        // learner add instead of relying on bootstrap's best-effort one.
+        assert!(
+            await_observer_learner(leader, p).await,
+            "the observer is a learner of p{p}"
+        );
+        let part = leader.raft_registry().get(p).expect("leader hosts p");
+        create_obs_instance(&part, p).await;
+        let idx = part.raft.metrics().borrow().last_log_index;
+        observer
+            .raft_registry()
+            .get(p)
+            .expect("observer hosts p")
+            .raft
+            .wait(Some(std::time::Duration::from_secs(30)))
+            .applied_index_at_least(idx, "the observer applies the leader's log")
+            .await
+            .unwrap_or_else(|e| panic!("observer p{p} up to {idx:?}: {e}"));
+        applied_before.push(idx.unwrap_or(0));
+    }
+
+    // Refused on a voter, and while the voters are reachable.
+    assert_eq!(
+        nodes[0].promote_observer(1).await.err(),
+        Some(crate::ObserverPromotionError::Refused(
+            PromotionRefusal::NotAnObserver
+        ))
+    );
+    assert!(matches!(
+        observer.promote_observer(1).await.err(),
+        Some(crate::ObserverPromotionError::Refused(
+            PromotionRefusal::VoterReachable(_)
+        ))
+    ));
+    // Never automatic: the observer still leads nothing.
+    for p in 0..3u64 {
+        assert_ne!(leader_view(&nodes[0], p), Some(u64::from(OBSERVER)));
+    }
+
+    // Kill every voter.
+    for i in 0..3u32 {
+        observer.peers.fail_node(i).await;
+        for j in 0..3u32 {
+            if i != j {
+                nodes[j as usize].peers.fail_node(i).await;
+            }
+        }
+        nodes[i as usize].peers.fail_node(OBSERVER).await;
+        for p in 0..3u64 {
+            if let Some(part) = nodes[i as usize].raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+
+    // #3590 review: a generation whose epoch does not supersede a register
+    // this observer already saw is refused before any lineage changes, and
+    // the refusal names the minimum generation to choose.
+    let seen = 5 * crate::fence::RECOVERY_EPOCH_STRIDE;
+    observer
+        .promotion_epoch
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(1, (seen, 1));
+    assert_eq!(
+        observer.promote_observer(5).await.err(),
+        Some(crate::ObserverPromotionError::Generation(
+            crate::fence::RecoveryGenerationError::NotAbove {
+                seen_epoch: seen,
+                min: 6
+            }
+        ))
+    );
+    for p in 0..3u64 {
+        assert!(
+            !observer.i_lead_raft(p),
+            "a refused generation changes nothing"
+        );
+    }
+    observer
+        .promotion_epoch
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&1);
+
+    // #3590 review: a local promotion whose reservation a newer lineage
+    // superseded before it took the installation lock leaves the installed
+    // member alone and reports failure, never an obsolete lineage.
+    let installed = observer.raft_registry().get(1).expect("observer hosts p1");
+    observer
+        .promotion_epoch
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(1, (seen, 1));
+    assert!(
+        observer
+            .promote_partition_local(1, crate::fence::RECOVERY_EPOCH_STRIDE, true)
+            .await
+            .is_none(),
+        "a superseded reservation is refused under the installation lock"
+    );
+    assert!(
+        Arc::ptr_eq(
+            &installed,
+            &observer.raft_registry().get(1).expect("observer hosts p1")
+        ),
+        "the newer lineage's member is preserved"
+    );
+    observer
+        .promotion_epoch
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&1);
+
+    // All-or-nothing: a failure on the last partition rolls back the ones
+    // already promoted, so none is left promoted and writable.
+    *observer
+        .rebuild_depth_probe
+        .fail_observer_promotion_at
+        .lock()
+        .expect("probe lock") = Some(2);
+    assert_eq!(
+        observer.promote_observer(1).await.err(),
+        Some(crate::ObserverPromotionError::Failed {
+            partition: 2,
+            rolled_back: vec![0, 1, 2],
+        })
+    );
+    // #3590 review: the partitions promoted before the failure were held
+    // (no proposal, no background serving) while staged.
+    assert_eq!(
+        *observer
+            .rebuild_depth_probe
+            .staged_held_at_failure
+            .lock()
+            .expect("probe lock"),
+        vec![true, true],
+        "a staged lineage accepts no write before every partition is published"
+    );
+    for p in 0..3u64 {
+        assert!(
+            !observer.i_lead_raft(p),
+            "p{p} is not left promoted after a failed promotion"
+        );
+    }
+    *observer
+        .rebuild_depth_probe
+        .fail_observer_promotion_at
+        .lock()
+        .expect("probe lock") = None;
+
+    // A replica rebuilt EMPTY (its engine died or was fenced, so the rollback
+    // or the liveness supervisor reconstructed a fresh replica) is never
+    // promoted: a retry would otherwise lead an empty partition and lose its
+    // applied data. The rebuild marks it; the preflight refuses it until a
+    // leader reseeds it.
+    observer
+        .unseeded_replicas
+        .lock()
+        .expect("unseeded lock")
+        .insert(1, None);
+    assert_eq!(
+        observer.promote_observer(1).await.err(),
+        Some(crate::ObserverPromotionError::Refused(
+            PromotionRefusal::PartitionUnseeded(1)
+        ))
+    );
+    for p in 0..3u64 {
+        assert!(
+            !observer.i_lead_raft(p),
+            "a refused promotion changes nothing"
+        );
+    }
+    observer
+        .unseeded_replicas
+        .lock()
+        .expect("unseeded lock")
+        .remove(&1);
+
+    // A request overlapping one in flight is refused, never interleaved.
+    {
+        let _in_flight = observer.observer_promotion.lock().await;
+        assert_eq!(
+            observer.promote_observer(1).await.err(),
+            Some(crate::ObserverPromotionError::InProgress)
+        );
+    }
+
+    // The retry promotes every partition, even when the HTTP request is
+    // cancelled right away: the promotion runs in its own task.
+    let _cancelled = tokio::time::timeout(
+        std::time::Duration::from_millis(1),
+        crate::promote_observer_handler(observer.clone(), Some("1")),
+    )
+    .await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    let report = loop {
+        match observer.promote_observer(1).await {
+            Err(crate::ObserverPromotionError::InProgress)
+                if tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            other => break other.expect("promotion allowed once every voter is lost"),
+        }
+    };
+    // A repeated request returns the completed promotion, rebuilding nothing.
+    let again = observer.promote_observer(1).await.expect("idempotent");
+    assert_eq!(
+        again
+            .iter()
+            .map(|r| (r.partition, r.epoch))
+            .collect::<Vec<_>>(),
+        report
+            .iter()
+            .map(|r| (r.partition, r.epoch))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(report.len(), 3);
+    for (p, r) in report.iter().enumerate() {
+        assert_eq!(r.partition, p as u64);
+        assert!(r.promoted, "the observer leads p{p}: {r:?}");
+        // A recovery epoch supersedes promotions a stale observer missed.
+        assert!(r.epoch >= crate::fence::RECOVERY_EPOCH_STRIDE, "{r:?}");
+        assert_eq!(leader_view(observer, p as u64), Some(u64::from(OBSERVER)));
+        let m = observer
+            .raft_registry()
+            .get(p as u64)
+            .expect("promoted group")
+            .raft
+            .metrics()
+            .borrow()
+            .membership_config
+            .clone();
+        assert_eq!(
+            m.membership().voter_ids().collect::<Vec<_>>(),
+            vec![u64::from(OBSERVER)],
+            "the observer is the sole voter of p{p}"
+        );
+        // Recovered up to the observer's last applied entry.
+        assert_eq!(obs_jobs(observer, p as u64).await, 1, "p{p} state kept");
+        // A rolled-back partition is a fresh receiver, so the retry no
+        // longer knows the lost lineage's applied index; the state is kept.
+        assert!(
+            r.applied_index.is_none_or(|i| i >= applied_before[p]),
+            "p{p} recovered up to the observer's applied entry: {r:?}"
+        );
+    }
+
+    // The promoted lineage takes writes.
+    for p in 0..3u64 {
+        let part = observer.raft_registry().get(p).expect("promoted group");
+        create_obs_instance(&part, p).await;
+        assert_eq!(obs_jobs(observer, p).await, 2, "p{p} takes writes");
+    }
+
+    // A different generation is refused while the promotion is live.
+    assert_eq!(
+        observer.promote_observer(2).await.err(),
+        Some(crate::ObserverPromotionError::AlreadyPromoted { generation: 1 })
+    );
+
+    // #3590 review: a promoted lineage's core that shuts down is NOT rebuilt
+    // as an uninitialized receiver (it would sit leaderless while reporting
+    // recovered), and the stale report is no longer returned as success.
+    observer
+        .raft_registry()
+        .get(0)
+        .expect("promoted group")
+        .raft
+        .shutdown()
+        .await
+        .ok();
+    let recovered = observer.recover_shutdown_partitions_once().await;
+    assert!(
+        !recovered.contains(&0),
+        "a promoted lineage is never demoted to a receiver: {recovered:?}"
+    );
+    assert!(
+        observer
+            .raft_registry()
+            .get(0)
+            .is_some_and(|p| p.is_shutdown()),
+        "the dead core is left for the operator"
+    );
+    assert_eq!(
+        observer.promote_observer(1).await.err(),
+        Some(crate::ObserverPromotionError::Generation(
+            crate::fence::RecoveryGenerationError::NotAbove {
+                seen_epoch: crate::fence::RECOVERY_EPOCH_STRIDE,
+                min: 2
+            }
+        )),
+        "the stale report is not returned as success"
+    );
+    let repaired = observer
+        .promote_observer(2)
+        .await
+        .expect("re-promotion at a higher generation repairs the lineage");
+    assert!(repaired.iter().all(|r| r.promoted), "{repaired:?}");
+    for p in 0..3u64 {
+        assert!(observer.i_lead_raft(p), "the observer leads p{p} again");
+        assert_eq!(obs_jobs(observer, p).await, 2, "p{p} state kept");
+    }
+
+    // #3590 review: the PUBLISHED promotion is served through the normal
+    // server paths. Red before the fix: the observer serving fence emptied
+    // `led_partitions`, so a create was forwarded to a dead voter, activation
+    // returned nothing and the clock tick fired no timer.
+    let mut created = 0;
+    for _ in 0..3 {
+        observer
+            .create_via_raft(Some("obs".into()), None, std::collections::BTreeMap::new())
+            .await
+            .expect("a create is served by the promoted observer");
+        created += 1;
+    }
+    let mut total = 0;
+    for p in 0..3u64 {
+        total += obs_jobs(observer, p).await;
+    }
+    assert_eq!(
+        total,
+        6 + created,
+        "every create landed on a promoted lineage"
+    );
+    let activated = observer
+        .try_activate("obs-job", "w", 100, 60_000, None, false)
+        .await;
+    assert!(
+        !activated.is_empty(),
+        "job activation is served by the promoted observer"
+    );
+    observer
+        .create_via_raft(
+            Some("obs-timed".into()),
+            None,
+            std::collections::BTreeMap::new(),
+        )
+        .await
+        .expect("a timer create is served by the promoted observer");
+    let outcomes = observer
+        .clock_tick(crate::TickPath::Raft, now_millis() + 60_000, true)
+        .await;
+    assert!(
+        outcomes.iter().any(|(produced, _)| *produced),
+        "the clock tick fires the promoted lineage's timer: {outcomes:?}"
+    );
+
+    // #3590 review: with the production reconciliation loop running, a
+    // returning voter rejoins as a learner and is NOT handed voting back:
+    // that hand-back stays an operator action. Red before the fix: the loop
+    // demoted the promoted observer to the caught-up learner.
+    let loops = spawn_scheduled_reconcile(std::slice::from_ref(observer), ReplicationMode::Quorum);
+    nodes[0].peers.heal_node(OBSERVER).await;
+    observer.peers.heal_node(0).await;
+    let learner_of = |p: u64| {
+        observer.raft_registry().get(p).is_some_and(|part| {
+            part.raft
+                .metrics()
+                .borrow()
+                .membership_config
+                .membership()
+                .learner_ids()
+                .any(|n| n == 0)
+        })
+    };
+    assert!(
+        eventually(|| (0..3).all(learner_of)).await,
+        "the returning voter rejoins every promoted lineage as a learner"
+    );
+    for p in 0..3u64 {
+        let idx = observer
+            .raft_registry()
+            .get(p)
+            .expect("promoted group")
+            .raft
+            .metrics()
+            .borrow()
+            .last_log_index;
+        nodes[0]
+            .raft_registry()
+            .get(p)
+            .expect("the returning voter hosts p")
+            .raft
+            .wait(Some(std::time::Duration::from_secs(30)))
+            .applied_index_at_least(idx, "the returning voter catches up")
+            .await
+            .unwrap_or_else(|e| panic!("returning voter p{p} up to {idx:?}: {e}"));
+    }
+    // Several reconcile periods with an eligible caught-up learner.
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    for p in 0..3u64 {
+        assert_eq!(
+            voters_of(observer, p),
+            vec![u64::from(OBSERVER)],
+            "the promoted observer stays the sole voter of p{p}"
+        );
+        assert!(observer.i_lead_raft(p), "the observer still leads p{p}");
+    }
+
+    // #3590 review (r5019881064): the returning owner's leader-durable
+    // recovery supervisor must not take a partition back from the live
+    // promoted observer, neither by reclaim (self-promote at the adopted
+    // epoch + 1) nor by hand-off. Red before the guard: node 0 owns p0 and
+    // treated "a peer leads a partition I own" as not live, so it reclaimed.
+    let mut state = RecoveryState::default();
+    for _ in 0..20 {
+        nodes[0].leader_durable_recovery_tick(1, &mut state).await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    // The acceptance side refuses an automatic hand-off request too, so an
+    // older or unaware node cannot take the partition either.
+    for p in 0..3u64 {
+        observer
+            .handle_handoff_request(p, 0, "localhost:1".to_string())
+            .await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    for p in 0..3u64 {
+        assert_eq!(
+            voters_of(observer, p),
+            vec![u64::from(OBSERVER)],
+            "no automatic path takes p{p} back from the promoted observer"
+        );
+        assert!(observer.i_lead_raft(p), "the observer still leads p{p}");
+        assert!(
+            !nodes[0].i_lead_raft(p),
+            "the returning owner does not reclaim p{p}"
+        );
+    }
+    for h in loops {
+        h.abort();
+    }
+
+    for node in &nodes {
+        for p in 0..3u64 {
+            if let Some(part) = node.raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+}
+
+/// #3590: with TWO observers, once observer A is promoted and observer B
+/// follows A's lineage, A is the sole voter even though it is no configured
+/// voter. While the original voters stay down, promoting B must be refused
+/// (A is reachable): it would replace a healthy lineage and discard writes B
+/// has not applied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_observer_is_not_promoted_over_a_reachable_promoted_observer() {
+    use nano_server_runtime::observer_promotion::PromotionRefusal;
+    let nodes = start_cluster_with_observers(&[3, 4]).await;
+    assert!(
+        eventually(|| (0..3).all(|p| leader_view(&nodes[0], p).is_some())).await,
+        "every partition elects a leader"
+    );
+    // Kill every voter; the two observers keep talking to each other.
+    for i in 0..3u32 {
+        for (j, node) in nodes.iter().enumerate() {
+            if j as u32 != i {
+                node.peers.fail_node(i).await;
+            }
+        }
+        for o in [3u32, 4] {
+            nodes[i as usize].peers.fail_node(o).await;
+        }
+        for p in 0..3u64 {
+            if let Some(part) = nodes[i as usize].raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+    let (a, b) = (&nodes[3], &nodes[4]);
+    let report = a
+        .promote_observer(1)
+        .await
+        .expect("observer A is promoted once every voter is lost");
+    assert!(report.iter().all(|r| r.promoted), "{report:?}");
+    // B learns A's promotion of every partition.
+    assert!(
+        eventually(|| {
+            let map = b.promotion_epoch.lock().unwrap_or_else(|e| e.into_inner());
+            (0..3u64).all(|p| map.get(&p).is_some_and(|&(_, l)| l == 3))
+        })
+        .await,
+        "observer B adopts A's lineage"
+    );
+    assert_eq!(
+        b.promote_observer(2).await.err(),
+        Some(crate::ObserverPromotionError::Refused(
+            PromotionRefusal::VoterReachable(3)
+        )),
+        "B must not replace A's reachable lineage"
+    );
+    for p in 0..3u64 {
+        assert!(a.i_lead_raft(p), "A still leads p{p}");
+        assert!(!b.i_lead_raft(p), "B leads nothing");
+    }
+
+    // #3590 review: a lineage a promotion only STAGED (promoted locally, not
+    // yet published) is never advertised to a soliciting peer, so a later
+    // partition's failure can roll it back without any peer holding it.
+    {
+        let staged = crate::StagedObserverLineages::new(a.staged_observer_lineages.clone());
+        assert!(staged.stage_unless_handing_off(&a.handoff_gated, 0));
+        {
+            let mut map = b.promotion_epoch.lock().unwrap_or_else(|e| e.into_inner());
+            map.remove(&0);
+            map.remove(&1);
+        }
+        a.answer_promotion_solicit(4).await;
+        assert!(
+            eventually(|| b
+                .promotion_epoch
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&1)
+                .is_some_and(|&(_, l)| l == 3))
+            .await,
+            "a published lineage is advertised"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(
+            b.promotion_epoch
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&0),
+            None,
+            "a staged lineage is not advertised"
+        );
+    }
+    // Published (the guard dropped): advertised again.
+    a.answer_promotion_solicit(4).await;
+    assert!(
+        eventually(|| b
+            .promotion_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&0)
+            .is_some_and(|&(_, l)| l == 3))
+        .await,
+        "the lineage is advertised once published"
+    );
+    for node in &nodes {
+        for p in 0..3u64 {
+            if let Some(part) = node.raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+}
+
+#[test]
+fn cluster_admin_cli_parses_promote_observer() {
+    let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let path = "/debug/cluster/promote-observer";
+    assert_eq!(
+        crate::parse_cluster_admin_args(&args(&[]), "8080"),
+        Ok(None)
+    );
+    assert_eq!(
+        crate::parse_cluster_admin_args(
+            &args(&["cluster", "promote-observer", "--generation", "3"]),
+            "9"
+        ),
+        Ok(Some(format!("http://127.0.0.1:9{path}?generation=3")))
+    );
+    assert_eq!(
+        crate::parse_cluster_admin_args(
+            &args(&[
+                "cluster",
+                "promote-observer",
+                "--url",
+                "https://dr.example.com/",
+                "--generation",
+                "1",
+            ]),
+            "9"
+        ),
+        Ok(Some(format!("https://dr.example.com{path}?generation=1")))
+    );
+    assert!(crate::parse_cluster_admin_args(&args(&["cluster", "nope"]), "9").is_err());
+    assert!(
+        crate::parse_cluster_admin_args(
+            &args(&["cluster", "promote-observer", "--generation", "1", "--url"]),
+            "9"
+        )
+        .is_err()
+    );
+}
+
+/// #3590 review: the recovery generation is never guessed. Without one (or
+/// with 0, a non-number, or a repeated flag) the CLI refuses and says how to
+/// choose it.
+#[test]
+fn cluster_admin_cli_requires_an_explicit_generation() {
+    let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    for bad in [
+        &["cluster", "promote-observer"][..],
+        &["cluster", "promote-observer", "--url", "http://localhost:9"],
+        &["cluster", "promote-observer", "--generation", "0"],
+        &["cluster", "promote-observer", "--generation", "-1"],
+        &["cluster", "promote-observer", "--generation", "two"],
+        &["cluster", "promote-observer", "--generation"],
+        &[
+            "cluster",
+            "promote-observer",
+            "--generation",
+            "1",
+            "--generation",
+            "2",
+        ],
+    ] {
+        let err = crate::parse_cluster_admin_args(&args(bad), "9")
+            .expect_err("a missing or invalid generation is refused");
+        assert!(err.contains("--generation"), "{bad:?}: {err}");
+    }
+    let missing = crate::parse_cluster_admin_args(&args(&["cluster", "promote-observer"]), "9")
+        .expect_err("refused");
+    assert!(
+        missing.contains("higher than every generation used in an earlier"),
+        "the error says how to choose a generation: {missing}"
+    );
+}
+
+/// #3590 review: the endpoint refuses (400) a request without a valid
+/// generation before touching anything, with the same guidance.
+#[tokio::test]
+async fn promote_observer_endpoint_requires_an_explicit_generation() {
+    let server = build_server_in_memory(vec![Journal::in_memory()], cluster::Topology::single(1));
+    for raw in [None, Some("0"), Some("x"), Some("")] {
+        let resp = crate::promote_observer_handler(server.clone(), raw).await;
+        assert_eq!(resp.status(), http::StatusCode::BAD_REQUEST, "{raw:?}");
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 16)
+            .await
+            .expect("body");
+        let body = String::from_utf8_lossy(&body);
+        assert!(body.contains("recovery generation"), "{raw:?}: {body}");
+    }
+}
+
+/// #3590 review: the promotion preflight counts a voter that ANSWERED and
+/// refused this observer's handshake (version, observer-set, feature
+/// mismatch, an HTTP rejection) as reachable, so the promotion fails closed
+/// beside a running voting cluster. Only a definite non-answer is unreachable.
+#[test]
+fn a_voter_refusing_the_handshake_counts_as_reachable() {
+    use nano_server_raft::peer::PeerError;
+    assert!(crate::promotion_witness_answered(&Ok(())));
+    assert!(crate::promotion_witness_answered(&Err(PeerError::Refused(
+        "observer set mismatch".into()
+    ))));
+    // A local setup failure (bad header, underivable URL) never dialled the
+    // voter: the probe must not count it as lost (#3590 review).
+    assert!(crate::promotion_witness_answered(&Err(PeerError::Local(
+        "invalid cluster secret".into()
+    ))));
+    for e in [
+        PeerError::Connect("connection refused".into()),
+        PeerError::Closed,
+        PeerError::Timeout,
+        PeerError::NotSent,
+    ] {
+        assert!(!crate::promotion_witness_answered(&Err(e)));
+    }
+}
+
+/// #3590 closer look: a fresh probe whose handshake completed proves the voter
+/// answered, even if its lane closed before the verdict was read. Counting it
+/// as lost would let the promotion proceed beside a live voter (fail open).
+#[test]
+fn a_completed_handshake_whose_lane_has_since_closed_counts_as_answered() {
+    let probe: Result<(), nano_server_raft::peer::PeerError> = Ok(());
+    assert!(crate::promotion_witness_answered(&probe));
+}
+
+/// Kills every voter of the observer cluster: cuts every link to and from
+/// them and shuts their Raft cores down.
+async fn kill_every_voter(nodes: &[ServerImpl]) {
+    let observer = &nodes[OBSERVER as usize];
+    for i in 0..3u32 {
+        observer.peers.fail_node(i).await;
+        for j in 0..3u32 {
+            if i != j {
+                nodes[j as usize].peers.fail_node(i).await;
+            }
+        }
+        nodes[i as usize].peers.fail_node(OBSERVER).await;
+        for p in 0..3u64 {
+            if let Some(part) = nodes[i as usize].raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+}
+
+fn set_promotion_root(node: &ServerImpl, root: &std::path::Path) {
+    *node
+        .rebuild_depth_probe
+        .promotion_data_root
+        .lock()
+        .expect("probe lock") = Some(root.to_path_buf());
+}
+
+/// #3703: a manually promoted observer persists its lineage. Its writes and
+/// its sole-voter role survive a restart of the node, and a promotion that
+/// failed part-way leaves no committed marker, so the node stays an
+/// observer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn promoted_observer_lineage_survives_a_restart() {
+    let nodes = start_observer_cluster().await;
+    let observer = &nodes[OBSERVER as usize];
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(observer, root.path());
+    assert!(
+        eventually(|| (0..3).all(|p| leader_view(&nodes[0], p).is_some())).await,
+        "every partition elects a leader"
+    );
+    deploy_obs(&nodes[leader_view(&nodes[0], 0).expect("p0 leader") as usize]).await;
+    for p in 0..3u64 {
+        let leader = &nodes[leader_view(&nodes[0], p).expect("leader") as usize];
+        assert!(
+            await_observer_learner(leader, p).await,
+            "observer learns p{p}"
+        );
+        create_obs_on(leader, p).await;
+        let idx = leader
+            .raft_registry()
+            .get(p)
+            .expect("leader hosts p")
+            .raft
+            .metrics()
+            .borrow()
+            .last_log_index;
+        observer
+            .raft_registry()
+            .get(p)
+            .expect("observer hosts p")
+            .raft
+            .wait(Some(std::time::Duration::from_secs(30)))
+            .applied_index_at_least(idx, "the observer applies the leader's log")
+            .await
+            .unwrap_or_else(|e| panic!("observer p{p} up to {idx:?}: {e}"));
+    }
+    kill_every_voter(&nodes).await;
+    // #4280 review: the observer already adopted an earlier lineage of p0.
+    // A staged promotion must keep that adoption (record and sender pin)
+    // until its marker commits. Red before the fix: staging retired both.
+    let observer_id = u64::from(OBSERVER);
+    crate::adopted_lineage::record_adoption(root.path(), observer_id, 0, 1, 0)
+        .expect("earlier adoption");
+    observer
+        .receiver_adopted
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(0, (1, 0));
+
+    // A promotion that fails part-way commits no marker and discards its
+    // staged directories: the node stays an observer.
+    *observer
+        .rebuild_depth_probe
+        .fail_observer_promotion_at
+        .lock()
+        .expect("probe lock") = Some(2);
+    assert!(matches!(
+        observer.promote_observer(1).await.err(),
+        Some(crate::ObserverPromotionError::Failed { partition: 2, .. })
+    ));
+    *observer
+        .rebuild_depth_probe
+        .fail_observer_promotion_at
+        .lock()
+        .expect("probe lock") = None;
+    assert_eq!(crate::promoted_lineage::read_marker(root.path()), Ok(None));
+    for p in 0..3u64 {
+        assert!(
+            !crate::promoted_lineage::member_dir(root.path(), p).exists(),
+            "p{p}'s staged lineage is discarded"
+        );
+    }
+    assert!(
+        crate::adopted_lineage::is_recorded(root.path(), 0),
+        "a failed staging keeps the earlier adoption record"
+    );
+    assert_eq!(
+        observer.receiver_adopted_for(0),
+        Some((1, 0)),
+        "and its pin"
+    );
+
+    let report = observer
+        .promote_observer(1)
+        .await
+        .expect("promotion allowed once every voter is lost");
+    assert!(report.iter().all(|r| r.promoted && r.durable), "{report:?}");
+    let marker = crate::promoted_lineage::read_marker(root.path())
+        .expect("readable marker")
+        .expect("committed marker");
+    assert_eq!(marker.node, u64::from(OBSERVER));
+    assert_eq!(marker.generation, 1);
+    assert!(
+        !crate::adopted_lineage::is_recorded(root.path(), 0),
+        "the committed promotion retires the earlier adoption"
+    );
+    assert_eq!(observer.receiver_adopted_for(0), None);
+    for p in 0..3u64 {
+        let part = observer.raft_registry().get(p).expect("promoted group");
+        create_obs_instance(&part, p).await;
+        assert_eq!(obs_jobs(observer, p).await, 2, "p{p} takes writes");
+    }
+
+    // A higher-generation request while one promoted core is shut down
+    // (the others still lead) is refused before anything changes: the
+    // committed marker and every member directory are untouched.
+    observer
+        .raft_registry()
+        .get(0)
+        .expect("promoted group")
+        .raft
+        .shutdown()
+        .await
+        .ok();
+    for p in 1..3u64 {
+        assert!(
+            eventually(|| leader_view(observer, p) == Some(u64::from(OBSERVER))).await,
+            "p{p} still leads"
+        );
+    }
+    let refused = observer.promote_observer(2).await.err();
+    assert!(
+        matches!(
+            refused,
+            Some(crate::ObserverPromotionError::DurableLineageHeld { generation: 1 })
+        ),
+        "{refused:?}"
+    );
+    assert!(
+        refused
+            .as_ref()
+            .is_some_and(|e| e.to_string().contains("Restart the node")),
+        "{refused:?}"
+    );
+    assert_eq!(
+        crate::promoted_lineage::read_marker(root.path()),
+        Ok(Some(marker.clone())),
+        "the committed marker is untouched"
+    );
+    for p in 0..3u64 {
+        assert!(
+            crate::promoted_lineage::member_dir(root.path(), p).is_dir(),
+            "p{p}'s durable lineage is untouched"
+        );
+    }
+
+    // Restart the promoted observer: a fresh process with empty in-memory
+    // engines, over the same data root.
+    for p in 0..3u64 {
+        if let Some(part) = observer.raft_registry().get(p) {
+            part.raft.shutdown().await.ok();
+        }
+    }
+    let restarted = build_server_in_memory(Vec::new(), observer.engine.topology().clone());
+    set_promotion_root(&restarted, root.path());
+    for i in 0..3u32 {
+        restarted.peers.fail_node(i).await;
+    }
+    tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        restarted.raft_bootstrap(),
+    )
+    .await
+    .expect("the restarted node boots");
+    for p in 0..3u64 {
+        assert!(
+            eventually(|| leader_view(&restarted, p) == Some(u64::from(OBSERVER))).await,
+            "the restarted node leads p{p} again"
+        );
+        assert_eq!(
+            voters_of(&restarted, p),
+            vec![u64::from(OBSERVER)],
+            "the restarted node is p{p}'s sole voter"
+        );
+        let part = restarted.raft_registry().get(p).expect("resumed group");
+        part.raft
+            .wait(Some(std::time::Duration::from_secs(30)))
+            .applied_index_at_least(
+                part.raft.metrics().borrow().last_log_index,
+                "the resumed lineage re-applies its log",
+            )
+            .await
+            .unwrap_or_else(|e| panic!("p{p} re-applies its log: {e}"));
+        assert_eq!(
+            obs_jobs(&restarted, p).await,
+            2,
+            "p{p}'s acknowledged writes survive the restart"
+        );
+        assert_eq!(
+            restarted.current_app_epoch(p),
+            marker.epoch_of(p).expect("marked partition"),
+            "p{p}'s promotion register is restored"
+        );
+        create_obs_instance(&part, p).await;
+        assert_eq!(obs_jobs(&restarted, p).await, 3, "p{p} takes writes again");
+    }
+    let again = restarted
+        .promote_observer(1)
+        .await
+        .expect("the resumed promotion is idempotent");
+    assert_eq!(again.len(), 3);
+
+    // A marker that disagrees with the recovered log (here: its epoch)
+    // refuses to resume the lineage.
+    restarted
+        .raft_registry()
+        .get(0)
+        .expect("resumed group")
+        .raft
+        .shutdown()
+        .await
+        .ok();
+    let refused = restarted
+        .host_promoted_lineage(
+            0,
+            marker.epoch_of(0).expect("marked") + 1,
+            DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
+            restarted.raft_transport(),
+        )
+        .await
+        .err();
+    assert!(
+        refused.as_deref().is_some_and(|e| e.contains("epoch")),
+        "{refused:?}"
+    );
+    for p in 0..3u64 {
+        if let Some(part) = restarted.raft_registry().get(p) {
+            part.raft.shutdown().await.ok();
+        }
+    }
+}
+
+/// #3703 review: a marker retirement whose persistence is uncertain (here the
+/// marker cannot even be read) must refuse the adoption AND fence the
+/// standing member, so it acknowledges no write a restart would ignore; the
+/// register is untouched so a retried announcement still wins the fence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_marker_retirement_fences_the_member() {
+    let nodes = start_observer_cluster().await;
+    let observer = &nodes[OBSERVER as usize];
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(observer, root.path());
+    // A directory where the marker file belongs: reading it fails.
+    std::fs::create_dir_all(crate::promoted_lineage::marker_path(root.path()))
+        .expect("unreadable marker");
+    assert!(!observer.promotion_adoption_pending(0));
+    assert!(
+        !observer.handle_promotion(0, 99, 0).await,
+        "a failed retirement refuses the adoption"
+    );
+    assert!(
+        observer.promotion_adoption_pending(0),
+        "the member is fenced while the retirement is uncertain"
+    );
+    assert!(
+        !observer.promotion_epoch_is(0, 99, 0),
+        "the register does not move, so a retry still wins the fence"
+    );
+}
+
+/// Builds a fresh process for `node` over the same topology: empty in-memory
+/// engines, no Raft member hosted yet.
+fn restart_process(node: &ServerImpl) -> ServerImpl {
+    let topology = node.engine.topology().clone();
+    let journals: Vec<Journal> = topology
+        .local_partitions()
+        .iter()
+        .map(|p| Journal::in_memory_partition(*p))
+        .collect();
+    build_server_in_memory(journals, topology)
+}
+
+/// #3704: a returning voter that stepped down to a promoted observer's
+/// lineage records the adoption durably and discards its old voting log
+/// before it acknowledges. Restarted, the returned voters boot every
+/// partition as a receiver of the promoted lineage: they never resume or
+/// form the old group, so they cannot re-form the old quorum while the
+/// promoted observer still accepts writes. Red before the fix: the
+/// restarted owner formed its partition's old voting group again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn returned_voters_restart_as_receivers_and_never_reform_the_old_quorum() {
+    let nodes = start_observer_cluster().await;
+    let observer = &nodes[OBSERVER as usize];
+    let roots: Vec<tempfile::TempDir> = (0..2)
+        .map(|_| tempfile::tempdir().expect("tempdir"))
+        .collect();
+    for (i, root) in roots.iter().enumerate() {
+        set_promotion_root(&nodes[i], root.path());
+        // The in-process voters replicate onto volatile logs: a stand-in
+        // for each one's durable voting log of the old lineage.
+        for p in 0..3u64 {
+            let dir = crate::promoted_lineage::member_dir(root.path(), p);
+            std::fs::create_dir_all(&dir).expect("old voting log");
+            std::fs::write(dir.join("old-lineage"), b"voting log").expect("old entry");
+        }
+    }
+    assert!(
+        eventually(|| (0..3).all(|p| leader_view(&nodes[0], p).is_some())).await,
+        "every partition elects a leader"
+    );
+    deploy_obs(&nodes[leader_view(&nodes[0], 0).expect("p0 leader") as usize]).await;
+    for p in 0..3u64 {
+        let leader = &nodes[leader_view(&nodes[0], p).expect("leader") as usize];
+        assert!(
+            await_observer_learner(leader, p).await,
+            "observer learns p{p}"
+        );
+        create_obs_on(leader, p).await;
+        let idx = leader
+            .raft_registry()
+            .get(p)
+            .expect("leader hosts p")
+            .raft
+            .metrics()
+            .borrow()
+            .last_log_index;
+        observer
+            .raft_registry()
+            .get(p)
+            .expect("observer hosts p")
+            .raft
+            .wait(Some(std::time::Duration::from_secs(30)))
+            .applied_index_at_least(idx, "the observer applies the leader's log")
+            .await
+            .unwrap_or_else(|e| panic!("observer p{p} up to {idx:?}: {e}"));
+    }
+    kill_every_voter(&nodes).await;
+    let report = observer
+        .promote_observer(1)
+        .await
+        .expect("promotion allowed once every voter is lost");
+    let epochs: Vec<u64> = report.iter().map(|r| r.epoch).collect();
+
+    // Voters 0 and 1 return (a quorum of the old group); voter 2 stays lost.
+    for i in 0..2u32 {
+        observer.peers.heal_node(i).await;
+        nodes[i as usize].peers.heal_node(OBSERVER).await;
+    }
+    nodes[0].peers.heal_node(1).await;
+    nodes[1].peers.heal_node(0).await;
+    let me = u64::from(OBSERVER);
+    assert!(
+        eventually(|| (0..2).all(|i| (0..3u64).all(
+            |p| nodes[i].receiver_adopted_for(p) == Some((epochs[p as usize], me))
+                // The pin is published before the old log is discarded, so
+                // wait for the discard too before asserting it below.
+                && !crate::promoted_lineage::member_dir(roots[i].path(), p).exists()
+        )))
+        .await,
+        "the fence loop makes both returning voters step down on every partition"
+    );
+    for (i, root) in roots.iter().enumerate() {
+        let record = crate::adopted_lineage::read_record(root.path())
+            .expect("readable record")
+            .expect("the step-down is recorded durably");
+        assert_eq!(record.node, i as u64);
+        for p in 0..3u64 {
+            assert_eq!(
+                record.of(p),
+                Some(crate::adopted_lineage::AdoptedPartition {
+                    partition: p,
+                    epoch: epochs[p as usize],
+                    leader: me,
+                    handoff_reserved: false,
+                }),
+                "node {i} recorded p{p}'s adopted lineage"
+            );
+            assert!(
+                !crate::promoted_lineage::member_dir(root.path(), p).exists(),
+                "node {i} discarded its old voting log of p{p}"
+            );
+        }
+    }
+
+    // Restart both returned voters as fresh processes over the same data
+    // roots. Each must come back without any voting membership of the old
+    // group: hosting one (resumed or freshly formed) is what lets the old
+    // quorum elect a leader beside the promoted observer.
+    for node in &nodes[..2] {
+        for p in 0..3u64 {
+            if let Some(part) = node.raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+    let restarted: Vec<ServerImpl> = (0..2).map(|i| restart_process(&nodes[i])).collect();
+    for (node, root) in restarted.iter().zip(&roots) {
+        set_promotion_root(node, root.path());
+        for n in 0..4u32 {
+            node.peers.fail_node(n).await;
+        }
+    }
+    tokio::time::timeout(
+        std::time::Duration::from_secs(90),
+        futures_util::future::join_all(restarted.iter().map(|n| n.raft_bootstrap())),
+    )
+    .await
+    .expect("the returned voters boot");
+    // Several election timeouts.
+    tokio::time::sleep(std::time::Duration::from_millis(2000)).await;
+    for (i, node) in restarted.iter().enumerate() {
+        for p in 0..3u64 {
+            assert!(node.raft_registry().get(p).is_some(), "node {i} hosts p{p}");
+            assert_eq!(
+                voters_of(node, p),
+                Vec::<u64>::new(),
+                "node {i} hosts p{p} as a receiver, not a member of the old voting group"
+            );
+            assert!(!node.i_lead_raft(p), "node {i} never leads p{p}");
+            assert!(
+                node.promotion_epoch_is(p, epochs[p as usize], me),
+                "node {i} still follows the promoted lineage of p{p}"
+            );
+            assert_eq!(node.receiver_adopted_for(p), Some((epochs[p as usize], me)));
+        }
+    }
+    for p in 0..3u64 {
+        assert!(observer.i_lead_raft(p), "the observer still leads p{p}");
+    }
+    for node in nodes.iter().chain(&restarted) {
+        for p in 0..3u64 {
+            if let Some(part) = node.raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+}
+
+/// #3705: a returning voter whose engine state runs PAST the observer's
+/// recovery point converges to the promoted observer's state. The voter
+/// commits an instance the isolated observer never sees, every voter is lost,
+/// the observer is promoted and acknowledges a new command on its lineage.
+/// When the voter comes back it must install the promoted lineage's seed
+/// snapshot before it applies any new command (#3689): it ends with the
+/// observer's state, and its stale instance is gone. Red when the
+/// seed-snapshot gate is bypassed: the voter replays the promoted lineage
+/// from its fresh start over its stale state and keeps the stale instance.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_returning_voter_past_the_recovery_point_converges_to_the_promoted_observer() {
+    let p = 0u64;
+    let nodes = start_observer_cluster().await;
+    let observer = &nodes[OBSERVER as usize];
+    assert!(
+        eventually(|| leader_view(&nodes[0], p).is_some()).await,
+        "p{p} elects a leader"
+    );
+    let v = leader_view(&nodes[0], p).expect("p0 leader") as usize;
+    let voter = &nodes[v];
+    deploy_obs(voter).await;
+    assert!(
+        await_observer_learner(voter, p).await,
+        "observer learns p{p}"
+    );
+    create_obs_on(voter, p).await;
+    observer_catches_up(&nodes, voter, p).await;
+    let recovery_point = replica_state_fingerprint(observer, p).await;
+
+    // The voter's state moves past the observer's recovery point, by more
+    // instances than the promoted lineage creates below: keys are allocated
+    // per partition, so the lineage reuses the first stale key, never the
+    // last.
+    isolate_observer(&nodes).await;
+    create_obs_on(voter, p).await;
+    create_obs_on(voter, p).await;
+    let past = replica_state_fingerprint(voter, p).await;
+    let stale: Vec<u64> = past
+        .0
+        .iter()
+        .copied()
+        .filter(|k| !recovery_point.0.contains(k))
+        .collect();
+    assert!(
+        !stale.is_empty(),
+        "the voter holds an instance the observer never saw"
+    );
+
+    kill_every_voter(&nodes).await;
+    let report = observer
+        .promote_observer(1)
+        .await
+        .expect("promotion allowed once every voter is lost");
+    let epoch = report
+        .iter()
+        .find(|r| r.partition == p)
+        .expect("p0 promoted")
+        .epoch;
+    // A new command acknowledged on the promoted lineage.
+    create_obs_on(observer, p).await;
+
+    // The voter returns.
+    observer.peers.heal_node(v as u32).await;
+    voter.peers.heal_node(OBSERVER).await;
+    let me = u64::from(OBSERVER);
+    assert!(
+        eventually(|| voter.receiver_adopted_for(p) == Some((epoch, me))).await,
+        "the returning voter steps down to the promoted lineage"
+    );
+    let topology = observer.engine.topology().clone();
+    let mut admitted = false;
+    for _ in 0..200 {
+        observer
+            .reconcile_failover_learners(p, epoch, &topology)
+            .await;
+        let part = observer.raft_registry().get(p).expect("promoted group");
+        if part
+            .raft
+            .metrics()
+            .borrow()
+            .membership_config
+            .membership()
+            .learner_ids()
+            .any(|l| l == v as u64)
+        {
+            admitted = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(
+        admitted,
+        "the observer admits the returning voter as a learner"
+    );
+    let part = observer.raft_registry().get(p).expect("promoted group");
+    assert!(
+        part.raft.metrics().borrow().purged.is_some(),
+        "the promoted lineage published its seed snapshot before admitting a learner"
+    );
+    let idx = part.raft.metrics().borrow().last_log_index;
+    voter
+        .raft_registry()
+        .get(p)
+        .expect("the voter hosts p0's receiver")
+        .raft
+        .wait(Some(std::time::Duration::from_secs(30)))
+        .applied_index_at_least(idx, "the voter applies the promoted lineage")
+        .await
+        .unwrap_or_else(|e| panic!("voter p{p} up to {idx:?}: {e}"));
+    assert_replica_state_matches(observer, voter, p).await;
+    let promoted = replica_state_fingerprint(observer, p).await;
+    let stale: Vec<u64> = stale
+        .into_iter()
+        .filter(|k| !promoted.0.contains(k))
+        .collect();
+    assert!(
+        !stale.is_empty(),
+        "a stale instance key the promoted lineage never allocated"
+    );
+    let converged = replica_state_fingerprint(voter, p).await;
+    for k in &stale {
+        assert!(
+            !converged.0.contains(k),
+            "the voter's stale instance {k} survived: new commands were applied over its stale state"
+        );
+    }
+    for node in &nodes {
+        for q in 0..3u64 {
+            if let Some(part) = node.raft_registry().get(q) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+}
+
+/// A partition node `node` follows but does not statically own.
+fn followed_partition(node: &ServerImpl) -> u64 {
+    let topology = node.engine.topology();
+    (0..3u64)
+        .find(|p| topology.leader_of(*p) != topology.node_id)
+        .expect("a followed partition")
+}
+
+/// #3704 review: a leader-durable shutdown recovery that installs a fresh
+/// receiver while an observer-led adoption is pending must not complete the
+/// adoption unless its record is saved. Red before the fix: the recovery
+/// cleared the mark, and the duplicate announcement then acknowledged the
+/// adoption with no record on disk and the old voting log kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_recovery_never_completes_an_unrecorded_adoption() {
+    let (nodes, _peers, handles) = boot_observer_cluster(ReplicationMode::LeaderDurable).await;
+    let node = &nodes[1];
+    let p = followed_partition(node);
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(node, root.path());
+    // A directory where the record belongs: every record write fails.
+    let record = crate::adopted_lineage::record_path(root.path());
+    std::fs::create_dir_all(&record).expect("unwritable record");
+    let leader = u64::from(OBSERVER);
+    assert!(
+        !node.handle_promotion(p, 99, leader).await,
+        "an unrecorded adoption is not acknowledged"
+    );
+    assert!(node.promotion_adoption_pending(p));
+
+    node.raft_registry()
+        .get(p)
+        .expect("hosted")
+        .raft
+        .shutdown()
+        .await
+        .ok();
+    assert!(
+        node.recover_shutdown_partition(p).await,
+        "the recovery installs a fresh receiver"
+    );
+    assert!(
+        node.promotion_adoption_pending(p),
+        "the recovery completes no adoption whose record is unsaved"
+    );
+    assert!(
+        !node.handle_promotion(p, 99, leader).await,
+        "a duplicate announcement must not acknowledge the unrecorded adoption"
+    );
+    assert!(node.promotion_adoption_pending(p));
+
+    std::fs::remove_dir(&record).expect("writable again");
+    assert!(
+        node.handle_promotion(p, 99, leader).await,
+        "the retried write lets the adoption be acknowledged"
+    );
+    assert!(!node.promotion_adoption_pending(p));
+    let saved = crate::adopted_lineage::read_record(root.path())
+        .expect("readable")
+        .expect("recorded");
+    assert_eq!(
+        saved.of(p),
+        Some(crate::adopted_lineage::AdoptedPartition {
+            partition: p,
+            epoch: 99,
+            leader,
+            handoff_reserved: false,
+        })
+    );
+    shutdown_cluster(&nodes, handles).await;
+}
+
+/// #3704 review: once lineage A is adopted, a failed record of a newer
+/// adoption B followed by shutdown recovery must keep A pinned, so a
+/// re-announcement of B persists it before acknowledging. Red before the
+/// fix: the recovery pinned the unrecorded B and the re-announcement took
+/// the completed-adoption fast path, acknowledging B with only A on disk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recovery_keeps_the_completed_pin_over_an_unrecorded_newer_adoption() {
+    let (nodes, _peers, handles) = boot_observer_cluster(ReplicationMode::LeaderDurable).await;
+    let node = &nodes[1];
+    let p = followed_partition(node);
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(node, root.path());
+    let leader = u64::from(OBSERVER);
+    assert!(node.handle_promotion(p, 99, leader).await, "A is adopted");
+    assert_eq!(node.receiver_adopted_for(p), Some((99, leader)));
+
+    // Make the record unwritable: swap the file for a directory.
+    let record = crate::adopted_lineage::record_path(root.path());
+    std::fs::remove_file(&record).expect("remove record");
+    std::fs::create_dir_all(&record).expect("unwritable record");
+    assert!(
+        !node.handle_promotion(p, 100, leader).await,
+        "an unrecorded adoption of B is not acknowledged"
+    );
+    assert!(node.promotion_adoption_pending(p));
+
+    node.raft_registry()
+        .get(p)
+        .expect("hosted")
+        .raft
+        .shutdown()
+        .await
+        .ok();
+    assert!(node.recover_shutdown_partition(p).await);
+    assert_eq!(
+        node.receiver_adopted_for(p),
+        Some((99, leader)),
+        "the recovery keeps the last completed adoption pinned"
+    );
+    assert!(
+        !node.handle_promotion(p, 100, leader).await,
+        "a re-announcement of B must not acknowledge it unrecorded"
+    );
+    assert!(node.promotion_adoption_pending(p));
+
+    std::fs::remove_dir(&record).expect("writable again");
+    assert!(node.handle_promotion(p, 100, leader).await);
+    assert!(!node.promotion_adoption_pending(p));
+    let saved = crate::adopted_lineage::read_record(root.path())
+        .expect("readable")
+        .expect("recorded");
+    assert_eq!(saved.of(p).map(|r| r.epoch), Some(100));
+    shutdown_cluster(&nodes, handles).await;
+}
+
+fn vote_from(sender: u64, term: u64) -> crate::raft_net::RaftRpcRequest {
+    crate::raft_net::RaftRpcRequest::Vote(openraft::raft::VoteRequest::new(
+        openraft::Vote::new(term, sender),
+        None,
+    ))
+}
+
+fn append_from(sender: u64, term: u64) -> crate::raft_net::RaftRpcRequest {
+    crate::raft_net::RaftRpcRequest::AppendEntries(openraft::raft::AppendEntriesRequest {
+        vote: openraft::Vote::new_committed(term, sender),
+        prev_log_id: None,
+        entries: Vec::new(),
+        leader_commit: None,
+    })
+}
+
+async fn dispatch_to(
+    node: &ServerImpl,
+    p: u64,
+    req: crate::raft_net::RaftRpcRequest,
+) -> Result<serde_json::Value, (u16, String)> {
+    let (rpc, zip) = crate::raft_net::encode_request_offloaded(req)
+        .await
+        .expect("encode");
+    node.dispatch_raft_rpc(p, &rpc, zip).await
+}
+
+/// #3704 review: a receiver restored from its adoption record refuses Raft
+/// RPCs from an original leader that never adopted the promotion, even while
+/// its membership is still empty, so the old quorum cannot re-form through
+/// it. A later promotion it adopts at a higher epoch is not refused. Red
+/// before the fix: the empty-membership receiver accepted the old leader's
+/// vote and AppendEntries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restored_receiver_refuses_the_unadopted_original_leader() {
+    let (nodes, _peers, handles) = boot_observer_cluster(ReplicationMode::LeaderDurable).await;
+    let node = &nodes[1];
+    let p = followed_partition(node);
+    let original = leader_view(&nodes[0], p).expect("original leader");
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(node, root.path());
+    let promoted = u64::from(OBSERVER);
+    assert!(node.handle_promotion(p, 99, promoted).await, "adopted");
+    for q in 0..3u64 {
+        if let Some(part) = node.raft_registry().get(q) {
+            part.raft.shutdown().await.ok();
+        }
+    }
+
+    let mut restarted = restart_process(node);
+    restarted.replication_mode = ReplicationMode::LeaderDurable;
+    set_promotion_root(&restarted, root.path());
+    for n in 0..4u32 {
+        restarted.peers.fail_node(n).await;
+    }
+    tokio::time::timeout(
+        std::time::Duration::from_secs(90),
+        restarted.raft_bootstrap(),
+    )
+    .await
+    .expect("the restarted receiver boots");
+    assert_eq!(voters_of(&restarted, p), Vec::<u64>::new());
+    let term = 1_000;
+    for req in [vote_from(original, term), append_from(original, term)] {
+        let refused = dispatch_to(&restarted, p, req).await.err();
+        assert!(
+            refused.as_ref().is_some_and(|(_, e)| e.contains("#3704")),
+            "the original leader is refused: {refused:?}"
+        );
+    }
+    let part = restarted.raft_registry().get(p).expect("receiver");
+    assert!(
+        part.raft.metrics().borrow().vote.leader_id().term < term,
+        "the receiver never took the original leader's term (no vote, no follow)"
+    );
+    assert_eq!(
+        voters_of(&restarted, p),
+        Vec::<u64>::new(),
+        "no old membership reached the receiver"
+    );
+    assert!(
+        restarted
+            .refuse_unadopted_raft_sender(p, &part, &vote_from(promoted, term))
+            .await
+            .is_ok(),
+        "the adopted leader is accepted"
+    );
+
+    // A later, higher-epoch promotion led by another node is adopted, and
+    // its leader is then accepted.
+    let successor = (0..3u64)
+        .find(|n| *n != 1 && *n != original)
+        .expect("another voter");
+    assert!(restarted.handle_promotion(p, 120, successor).await);
+    let part = restarted.raft_registry().get(p).expect("receiver");
+    assert!(
+        restarted
+            .refuse_unadopted_raft_sender(p, &part, &vote_from(successor, term))
+            .await
+            .is_ok(),
+        "a later valid promotion is not refused"
+    );
+    for q in 0..3u64 {
+        if let Some(part) = restarted.raft_registry().get(q) {
+            part.raft.shutdown().await.ok();
+        }
+    }
+    shutdown_cluster(&nodes, handles).await;
+}
+
+/// #3704 review: a quorum-mode voter that adopted a promoted observer's
+/// lineage is a receiver of it. A shutdown before it caught up must rebuild
+/// it as a FRESH receiver, pinned to the adopted lineage before it is
+/// published, never resume its old voting membership. Red before the fix:
+/// the recovery classified it as a quorum voter (resume the voting log, or
+/// refuse without one) and the rebuilt member was not pinned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn quorum_shutdown_recovery_keeps_an_adopted_receiver_on_its_lineage() {
+    let (nodes, _peers, handles) = boot_observer_cluster(ReplicationMode::Quorum).await;
+    let node = &nodes[1];
+    let p = followed_partition(node);
+    let original = leader_view(&nodes[0], p).expect("original leader");
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(node, root.path());
+    let promoted = u64::from(OBSERVER);
+    assert!(node.handle_promotion(p, 99, promoted).await, "adopted");
+    // Simulate a restart-free loss of the in-memory pin: the durable record
+    // alone must classify the node as an adopted receiver.
+    node.receiver_adopted
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&p);
+    for n in 0..4u32 {
+        node.peers.fail_node(n).await;
+    }
+    node.raft_registry()
+        .get(p)
+        .expect("hosted")
+        .raft
+        .shutdown()
+        .await
+        .ok();
+    assert!(
+        node.recover_shutdown_partition(p).await,
+        "the adopted receiver is rebuilt fresh"
+    );
+    assert_eq!(
+        voters_of(node, p),
+        Vec::<u64>::new(),
+        "the old voting membership is not restored"
+    );
+    let part = node.raft_registry().get(p).expect("receiver");
+    let term = 1_000;
+    assert!(
+        node.refuse_unadopted_raft_sender(p, &part, &vote_from(original, term))
+            .await
+            .is_err(),
+        "the original leader is refused"
+    );
+    assert!(
+        node.refuse_unadopted_raft_sender(p, &part, &vote_from(promoted, term))
+            .await
+            .is_ok(),
+        "the adopted leader is accepted"
+    );
+    for q in 0..3u64 {
+        if let Some(part) = node.raft_registry().get(q) {
+            part.raft.shutdown().await.ok();
+        }
+    }
+    shutdown_cluster(&nodes, handles).await;
+}
+
+/// #4280: a returning voter that adopted a promoted observer's lineage and
+/// later takes the partition over (the observer is lost, and the
+/// leader-durable failover self-promotes it) supersedes its adoption record
+/// durably before the new lineage exists, and clears the pin. A restart then
+/// boots it without the adoption: it never hosts the partition as a receiver
+/// of the dead lineage and never discards the new lineage's log. Red before
+/// the fix: the record survived the takeover, so boot discarded the log the
+/// node was leading from and re-hosted it as a receiver of the lost observer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_takeover_supersedes_the_adoption_and_survives_a_restart() {
+    let (nodes, _peers, handles) = boot_observer_cluster(ReplicationMode::LeaderDurable).await;
+    let node = &nodes[1];
+    let p = followed_partition(node);
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(node, root.path());
+    let observer = u64::from(OBSERVER);
+    assert!(node.handle_promotion(p, 99, observer).await, "adopted");
+    assert!(crate::adopted_lineage::is_recorded(root.path(), p));
+    assert_eq!(node.receiver_adopted_for(p), Some((99, observer)));
+
+    // The promoted observer is lost; this node is the failover successor.
+    node.peers.fail_node(OBSERVER).await;
+    node.promote_partition(p, 100).await;
+    assert!(
+        eventually(|| node.i_lead_raft(p)).await,
+        "the node takes the partition over"
+    );
+    assert!(
+        !crate::adopted_lineage::is_recorded(root.path(), p),
+        "the takeover supersedes the adoption durably"
+    );
+    assert_eq!(node.receiver_adopted_for(p), None, "and clears the pin");
+    assert!(!node.is_adopted_receiver(p));
+    // The new lineage's durable state lives in the member directory.
+    let new_log = crate::promoted_lineage::member_dir(root.path(), p);
+    std::fs::create_dir_all(&new_log).expect("new lineage log");
+    std::fs::write(new_log.join("segment"), b"new lineage").expect("entry");
+
+    for q in 0..3u64 {
+        if let Some(part) = node.raft_registry().get(q) {
+            part.raft.shutdown().await.ok();
+        }
+    }
+    let mut restarted = restart_process(node);
+    restarted.replication_mode = ReplicationMode::LeaderDurable;
+    set_promotion_root(&restarted, root.path());
+    for n in 0..4u32 {
+        restarted.peers.fail_node(n).await;
+    }
+    tokio::time::timeout(
+        std::time::Duration::from_secs(90),
+        restarted.raft_bootstrap(),
+    )
+    .await
+    .expect("the restarted node boots");
+    assert!(
+        new_log.join("segment").exists(),
+        "boot never deletes the log of the lineage the node led"
+    );
+    assert_eq!(restarted.receiver_adopted_for(p), None);
+    assert!(
+        !restarted.promotion_epoch_is(p, 99, observer),
+        "the node does not follow the lost observer's lineage again"
+    );
+    for q in 0..3u64 {
+        if let Some(part) = restarted.raft_registry().get(q) {
+            part.raft.shutdown().await.ok();
+        }
+    }
+    shutdown_cluster(&nodes, handles).await;
+}
+
+/// #4280: a record that cannot be updated refuses the takeover: the node
+/// stays a pinned receiver of the adopted lineage and never leads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unsupersedable_adoption_refuses_the_takeover() {
+    let (nodes, _peers, handles) = boot_observer_cluster(ReplicationMode::LeaderDurable).await;
+    let node = &nodes[1];
+    let p = followed_partition(node);
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(node, root.path());
+    let observer = u64::from(OBSERVER);
+    assert!(node.handle_promotion(p, 99, observer).await, "adopted");
+    let record = crate::adopted_lineage::record_path(root.path());
+    std::fs::write(&record, b"{torn").expect("unreadable record");
+
+    node.peers.fail_node(OBSERVER).await;
+    node.promote_partition(p, 100).await;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(!node.i_lead_raft(p), "no leadership without the supersede");
+    assert_eq!(node.receiver_adopted_for(p), Some((99, observer)));
+    assert!(node.reserve_handoff_epoch(p, 100, Some(0)).is_err());
+    assert_eq!(node.receiver_adopted_for(p), Some((99, observer)));
+    shutdown_cluster(&nodes, handles).await;
+}
+
+/// #4280: a reclaim hand-off reservation supersedes the adoption record
+/// before the vote can move, but KEEPS the sender pin while the receiver's
+/// membership is still empty, so the original leader cannot populate it
+/// before the transfer (#4280 review; red before: the reservation cleared
+/// the pin and the original leader was admitted). Once the transfer names
+/// this node a voter the pin is released, and a later Raft core shutdown
+/// resumes the node as a voter of its own lineage instead of installing an
+/// empty receiver of the adopted one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reclaim_supersedes_the_adoption_before_a_core_shutdown() {
+    let (nodes, _peers, handles) = boot_observer_cluster(ReplicationMode::LeaderDurable).await;
+    let node = &nodes[1];
+    let p = followed_partition(node);
+    let original = leader_view(&nodes[0], p).expect("original leader");
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(node, root.path());
+    let observer = u64::from(OBSERVER);
+    assert!(node.handle_promotion(p, 99, observer).await, "adopted");
+    assert!(node.is_adopted_receiver(p));
+
+    node.reserve_handoff_epoch(p, 100, Some(observer))
+        .expect("the reservation fences the adoption");
+    let reserved = crate::adopted_lineage::read_record(root.path())
+        .expect("readable")
+        .and_then(|r| r.of(p))
+        .expect("the reserved adoption is still recorded durably");
+    assert!(reserved.handoff_reserved, "durable hand-off fence");
+    assert!(
+        node.is_adopted_receiver(p),
+        "a crash now restarts a receiver"
+    );
+    assert_eq!(
+        node.receiver_adopted_for(p),
+        Some((99, observer)),
+        "the pin stays until this node is a voter"
+    );
+    let receiver = node.raft_registry().get(p).expect("receiver");
+    assert!(
+        node.refuse_unadopted_raft_sender(p, &receiver, &vote_from(original, 1_000))
+            .await
+            .is_err(),
+        "the original leader cannot populate the empty receiver"
+    );
+
+    // The incumbent's vote transfer names this node a voter.
+    let me = 1u64;
+    let mut members = std::collections::BTreeMap::new();
+    members.insert(me, openraft::BasicNode::new(String::new()));
+    receiver.initialize(members).await.expect("voting role");
+    assert!(
+        eventually(|| node.raft_registry().get(p).is_some_and(|r| {
+            r.raft
+                .metrics()
+                .borrow()
+                .membership_config
+                .membership()
+                .voter_ids()
+                .any(|v| v == me)
+        }))
+        .await
+    );
+    assert!(
+        node.refuse_unadopted_raft_sender(p, &receiver, &vote_from(observer, 1_000))
+            .await
+            .is_ok()
+    );
+    assert_eq!(
+        node.receiver_adopted_for(p),
+        None,
+        "the voting role releases the pin"
+    );
+    assert!(!node.is_adopted_receiver(p), "the voter is not a receiver");
+    assert!(
+        !crate::adopted_lineage::is_recorded(root.path(), p),
+        "the voting role retires the reserved entry"
+    );
+
+    receiver.raft.shutdown().await.ok();
+    // #4280 review: this node is the sole voter of a partition it does not
+    // own, on a volatile receiver log. Recovery must neither rebuild it as
+    // an empty receiver (dropping the group's voter) nor resume an empty
+    // durable log: it leaves the partition down.
+    assert!(!node.recover_shutdown_partition(p).await);
+    assert!(
+        node.raft_registry().get(p).is_some_and(|c| c.is_shutdown()),
+        "the voter is not replaced by an empty receiver"
+    );
+    assert!(!node.is_adopted_receiver(p));
+    assert_eq!(node.receiver_adopted_for(p), None, "no adopted pin returns");
+    shutdown_cluster(&nodes, handles).await;
+}
+
+/// #4280 review: the leader-durable sole-voter election runs under the
+/// rebuild lock and revalidates the installed core. A newer adoption
+/// installed after the sole-voter check replaces the core, so the stale
+/// check retires neither the new adoption record nor its sender pin. Red
+/// before the fix: the shortcut superseded the newer adoption and cleared
+/// its pin while electing on the retired core.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stale_sole_voter_check_never_retires_a_newer_adoption() {
+    let (nodes, _peers, handles) = boot_observer_cluster(ReplicationMode::LeaderDurable).await;
+    let node = &nodes[1];
+    let p = followed_partition(node);
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(node, root.path());
+    let observer = u64::from(OBSERVER);
+    node.peers.fail_node(OBSERVER).await;
+    node.promote_partition(p, 100).await;
+    assert!(eventually(|| node.i_lead_raft(p)).await, "sole voter");
+    let stale = node.raft_registry().get(p).expect("sole-voter core");
+    assert!(crate::promoted_lineage_server::is_live_sole_voter(
+        &stale, 1
+    ));
+
+    // A newer promotion is adopted between the check and the election.
+    assert!(node.handle_promotion(p, 200, observer).await, "adopted");
+    assert!(crate::adopted_lineage::is_recorded(root.path(), p));
+    assert_eq!(node.elect_sole_voter_core(p, &stale).await, Some(false));
+    assert!(
+        crate::adopted_lineage::is_recorded(root.path(), p),
+        "the newer adoption record stands"
+    );
+    assert_eq!(node.receiver_adopted_for(p), Some((200, observer)));
+    shutdown_cluster(&nodes, handles).await;
+}
+
+/// #4280 review: a delayed accepted hand-off ack from an earlier incumbent
+/// (another node, or an epoch older than the adoption) never retires the
+/// newer adoption: the record and the sender-fencing pin stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stale_handoff_ack_keeps_the_newer_adoption() {
+    let (nodes, _peers, handles) = boot_observer_cluster(ReplicationMode::LeaderDurable).await;
+    let node = &nodes[1];
+    let p = followed_partition(node);
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(node, root.path());
+    let observer = u64::from(OBSERVER);
+    assert!(node.handle_promotion(p, 99, observer).await, "adopted");
+
+    let other = (0..4u64).find(|n| *n != observer && *n != 1).expect("peer");
+    assert!(node.reserve_handoff_epoch(p, 100, Some(other)).is_err());
+    assert!(node.reserve_handoff_epoch(p, 50, Some(observer)).is_err());
+    assert!(node.reserve_handoff_epoch(p, 100, None).is_err());
+    assert!(crate::adopted_lineage::is_recorded(root.path(), p));
+    assert_eq!(node.receiver_adopted_for(p), Some((99, observer)));
+    shutdown_cluster(&nodes, handles).await;
+}
+
+/// #4280 review: a reservation that cannot be made durable (an unreadable
+/// formed-epoch marker) fails before the adoption is retired, so the node
+/// keeps its durable receiver role and its inbound lineage fence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_reservation_keeps_the_adoption() {
+    let (nodes, _peers, handles) = boot_observer_cluster(ReplicationMode::LeaderDurable).await;
+    let node = &nodes[1];
+    let p = followed_partition(node);
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(node, root.path());
+    let observer = u64::from(OBSERVER);
+    assert!(node.handle_promotion(p, 99, observer).await, "adopted");
+    let marker = node.formed_epoch_marker(p).expect("marker path");
+    std::fs::create_dir_all(marker.parent().expect("parent")).expect("member dir");
+    std::fs::write(&marker, b"not an epoch").expect("unreadable marker");
+
+    assert!(node.reserve_handoff_epoch(p, 100, Some(observer)).is_err());
+    assert!(crate::adopted_lineage::is_recorded(root.path(), p));
+    assert_eq!(node.receiver_adopted_for(p), Some((99, observer)));
+    assert!(node.is_adopted_receiver(p));
+    shutdown_cluster(&nodes, handles).await;
+}
+
+/// #4280 review: a hand-off completion whose adoption retirement fails (an
+/// unreadable record) never lets the transferred voter accept a write:
+/// proposals are held from the reservation on, the completion reports
+/// failure, and the core is shut down so the recovery supervisor retries
+/// the retirement. Recovery leaves the partition down while the record is
+/// unreadable, and never discards anything. Red before the fix: an
+/// unreadable record counted as a successful retirement and the core kept
+/// running, free to be elected automatically.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_retirement_after_the_transfer_never_serves() {
+    let (nodes, _peers, handles) = boot_observer_cluster(ReplicationMode::LeaderDurable).await;
+    let node = &nodes[1];
+    let p = followed_partition(node);
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(node, root.path());
+    let observer = u64::from(OBSERVER);
+    assert!(node.handle_promotion(p, 99, observer).await, "adopted");
+    node.reserve_handoff_epoch(p, 100, Some(observer))
+        .expect("reserved");
+    let receiver = node.raft_registry().get(p).expect("receiver");
+    assert!(receiver.proposals_held(), "held before the vote moves");
+    let me = 1u64;
+    let mut members = std::collections::BTreeMap::new();
+    members.insert(me, openraft::BasicNode::new(String::new()));
+    receiver.initialize(members).await.expect("voting role");
+    assert!(
+        eventually(|| node.raft_registry().get(p).is_some_and(|r| {
+            r.raft
+                .metrics()
+                .borrow()
+                .membership_config
+                .membership()
+                .voter_ids()
+                .any(|v| v == me)
+        }))
+        .await
+    );
+    std::fs::write(
+        crate::adopted_lineage::record_path(root.path()),
+        b"{not json",
+    )
+    .expect("unreadable record");
+    assert!(!node.release_adoption_after_handoff(p).await);
+    assert!(receiver.proposals_held(), "still held");
+    assert!(receiver.is_shutdown(), "the supervisor retries it");
+    assert_eq!(node.receiver_adopted_for(p), Some((99, observer)));
+    assert!(!node.recover_shutdown_partition(p).await, "left down");
+    let kept = node.raft_registry().get(p).expect("core");
+    assert!(Arc::ptr_eq(&kept, &receiver), "not rebuilt");
+    shutdown_cluster(&nodes, handles).await;
+}
+
+/// #4280 review: a reserved hand-off may complete on a REPLACEMENT receiver
+/// (a pre-transfer core shutdown rebuilds it), so the replacement holds
+/// proposals too until the durable retirement. Red before the fix: the
+/// rebuilt receiver accepted proposals while the record still named this
+/// node a receiver, so an automatic election could admit a write that a
+/// failed retirement would then let boot discard.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reserved_handoff_replacement_receiver_holds_proposals() {
+    let (nodes, _peers, handles) = boot_observer_cluster(ReplicationMode::LeaderDurable).await;
+    let node = &nodes[1];
+    let p = followed_partition(node);
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(node, root.path());
+    let observer = u64::from(OBSERVER);
+    assert!(node.handle_promotion(p, 99, observer).await, "adopted");
+    node.reserve_handoff_epoch(p, 100, Some(observer))
+        .expect("reserved");
+    let receiver = node.raft_registry().get(p).expect("receiver");
+    receiver.raft.shutdown().await.expect("shutdown");
+    assert!(node.recover_shutdown_partition(p).await, "rebuilt");
+    let replacement = node.raft_registry().get(p).expect("replacement");
+    assert!(!Arc::ptr_eq(&replacement, &receiver), "rebuilt");
+    assert!(replacement.proposals_held(), "held until the retirement");
+    shutdown_cluster(&nodes, handles).await;
+}
+
+/// #4246 review: a hand-off acknowledgement that arrives while the adopted
+/// partition is unhosted (no core for the reservation to hold) rebuilds the
+/// receiver through the hand-off path; that receiver holds proposals too,
+/// because every receiver install passes the single reserved-adoption gate.
+/// Red before the fix: the hand-off rebuild published an unheld receiver.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_handoff_ack_for_an_unhosted_adoption_holds_proposals() {
+    let (nodes, _peers, handles) = boot_observer_cluster(ReplicationMode::LeaderDurable).await;
+    let node = &nodes[1];
+    let p = followed_partition(node);
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(node, root.path());
+    let observer = u64::from(OBSERVER);
+    assert!(node.handle_promotion(p, 99, observer).await, "adopted");
+    let old = node.raft_registry().remove_for_test(p).expect("receiver");
+    old.raft.shutdown().await.expect("shutdown");
+    assert!(node.raft_registry().get(p).is_none(), "unhosted");
+    node.handle_handoff_ack(p, 99, true, Some(observer)).await;
+    let rebuilt = node.raft_registry().get(p).expect("rebuilt receiver");
+    assert!(rebuilt.proposals_held(), "held until the retirement");
+    shutdown_cluster(&nodes, handles).await;
+}
+
+/// #4280 review: a shut-down core only publishes its effective membership,
+/// which may be an uncommitted joint configuration; it is evidence of a
+/// committed voting role only once applied.
+#[test]
+fn only_an_applied_membership_is_committed_evidence() {
+    use crate::promoted_lineage_server::membership_provably_committed as c;
+    assert!(c(Some(5), Some(5)));
+    assert!(c(Some(4), Some(5)));
+    assert!(!c(Some(6), Some(5)));
+    assert!(!c(Some(1), None));
+    assert!(c(None, Some(5)), "the initial membership is empty");
+    assert!(c(None, None));
+}
+
+/// #4280 review: when the hand-off's last inbound RPC already established
+/// the voting role, no further sender-guard call is guaranteed. A core
+/// shutdown right after the reclaim hand-off must neither rebuild the voter
+/// as an empty adopted receiver (the pin is reconciled first; red before
+/// that fix) nor as an empty receiver or empty durable member of any kind:
+/// the transferred lineage lives on the volatile receiver log, so there is
+/// no log to resume and recovery leaves the partition down (the voter's
+/// core is never replaced). The record is retired and the pin released.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transfer_then_core_shutdown_never_drops_the_voter() {
+    let (nodes, _peers, handles) = boot_observer_cluster(ReplicationMode::LeaderDurable).await;
+    let node = &nodes[1];
+    // A reclaim hand-off goes to the partition's owner.
+    let topology = node.engine.topology();
+    let p = (0..3u64)
+        .find(|p| topology.leader_of(*p) == topology.node_id)
+        .expect("an owned partition");
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(node, root.path());
+    let observer = u64::from(OBSERVER);
+    assert!(node.handle_promotion(p, 99, observer).await, "adopted");
+    node.reserve_handoff_epoch(p, 100, Some(observer))
+        .expect("reserved");
+    let receiver = node.raft_registry().get(p).expect("receiver");
+    let me = 1u64;
+    let mut members = std::collections::BTreeMap::new();
+    members.insert(me, openraft::BasicNode::new(String::new()));
+    receiver.initialize(members).await.expect("voting role");
+    assert!(
+        eventually(|| node.raft_registry().get(p).is_some_and(|r| {
+            r.raft
+                .metrics()
+                .borrow()
+                .membership_config
+                .membership()
+                .voter_ids()
+                .any(|v| v == me)
+                && crate::promoted_lineage_server::membership_provably_committed(
+                    r.raft
+                        .metrics()
+                        .borrow()
+                        .membership_config
+                        .log_id()
+                        .as_ref()
+                        .map(|l| l.index),
+                    r.raft
+                        .metrics()
+                        .borrow()
+                        .last_applied
+                        .as_ref()
+                        .map(|l| l.index),
+                )
+        }))
+        .await
+    );
+    // No inbound RPC: the shutdown recovery alone must reconcile the pin.
+    receiver.raft.shutdown().await.ok();
+    assert!(
+        !receiver.has_durable_log(),
+        "the voter runs on the receiver log"
+    );
+    assert!(
+        !node.recover_shutdown_partition(p).await,
+        "no log to resume"
+    );
+    assert_eq!(node.receiver_adopted_for(p), None, "the pin is released");
+    assert!(!node.is_adopted_receiver(p), "not rebuilt as a receiver");
+    assert!(!crate::adopted_lineage::is_recorded(root.path(), p));
+    let kept = node.raft_registry().get(p).expect("core");
+    assert!(
+        Arc::ptr_eq(&kept, &receiver),
+        "the voter's core is not replaced"
+    );
+    assert!(
+        crate::promoted_lineage_server::holds_voting_role(&kept, me).await,
+        "the voter set still names this node"
+    );
+    shutdown_cluster(&nodes, handles).await;
+}
+
+/// #4280 review: a pin release that read a core a concurrent adoption has
+/// since replaced never clears the newer receiver's sender fence: the
+/// release revalidates the installed core under the rebuild lock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stale_core_never_releases_a_newer_pin() {
+    let (nodes, _peers, handles) = boot_observer_cluster(ReplicationMode::LeaderDurable).await;
+    let node = &nodes[1];
+    let p = followed_partition(node);
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(node, root.path());
+    let observer = u64::from(OBSERVER);
+    let stale = node.raft_registry().get(p).expect("voting core");
+    assert!(node.handle_promotion(p, 99, observer).await, "adopted");
+    // Pretend the record no longer covers `p` (the stale read).
+    crate::adopted_lineage::supersede_adoption(root.path(), 1, p, None).expect("retired");
+    assert!(!Arc::ptr_eq(
+        &stale,
+        &node.raft_registry().get(p).expect("receiver")
+    ));
+    node.release_adoption_pin_once_voter(p, &stale).await;
+    assert_eq!(
+        node.receiver_adopted_for(p),
+        Some((99, observer)),
+        "the replaced core cannot release the new pin"
+    );
+    shutdown_cluster(&nodes, handles).await;
+}
+
+/// #4280 review: retiring pins after a committed promotion clears only a
+/// pin that promotion supersedes; a newer adoption installed meanwhile
+/// keeps its sender fence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_committed_promotion_keeps_a_newer_adoption_pin() {
+    let (nodes, _peers, handles) = boot_observer_cluster(ReplicationMode::LeaderDurable).await;
+    let node = &nodes[1];
+    let p = followed_partition(node);
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(node, root.path());
+    let observer = u64::from(OBSERVER);
+    assert!(node.handle_promotion(p, 200, observer).await, "adopted");
+    node.clear_superseded_adoption_pin(p, 150);
+    assert_eq!(node.receiver_adopted_for(p), Some((200, observer)));
+    node.clear_superseded_adoption_pin(p, 300);
+    assert_eq!(node.receiver_adopted_for(p), None, "superseded pin cleared");
+    shutdown_cluster(&nodes, handles).await;
+}
+
+/// Every process instance this node's local read model holds, read through
+/// the public REST search handler.
+async fn searched_instance_keys(node: &ServerImpl) -> Vec<String> {
+    use apis::process_instance::SearchProcessInstancesResponse as Resp;
+    let body = Some(models::ProcessInstanceSearchQuery {
+        page: None,
+        sort: None,
+        filter: None,
+    });
+    let Resp::Status200_TheProcessInstanceSearchResult(result) = node
+        .search_process_instances_impl(&body)
+        .await
+        .expect("search returns")
+    else {
+        panic!("expected a 200 search result");
+    };
+    result
+        .items
+        .into_iter()
+        .map(|i| i.process_instance_key.0)
+        .collect()
+}
+
+/// Polls the REST search on `node` until it lists `want` instances.
+async fn await_searched_instances(node: &ServerImpl, want: usize) -> Vec<String> {
+    let mut keys = Vec::new();
+    for _ in 0..500 {
+        keys = searched_instance_keys(node).await;
+        if keys.len() >= want {
+            return keys;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("the promoted observer projects {want} instances, got {keys:?}");
+}
+
+/// #3732 / ADR 0072: after a manual promotion the observer projects every
+/// partition it leads. The instances it recovered and the ones created on
+/// the promoted lineage are listed by the public REST search and returned
+/// by the by-key REST read, which is served locally instead of being
+/// forwarded to the lost static owners. Red before the fix: the observer
+/// held no shard, so the search was empty and by-key reads routed to a dead
+/// voter.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn promoted_observer_projects_and_serves_reads_of_every_partition() {
+    let nodes = start_observer_cluster().await;
+    let observer = &nodes[OBSERVER as usize];
+    assert!(
+        eventually(|| (0..3).all(|p| leader_view(&nodes[0], p).is_some())).await,
+        "every partition elects a leader"
+    );
+    deploy_obs(&nodes[leader_view(&nodes[0], 0).expect("p0 leader") as usize]).await;
+    for p in 0..3u64 {
+        let leader = &nodes[leader_view(&nodes[0], p).expect("leader") as usize];
+        assert!(
+            await_observer_learner(leader, p).await,
+            "the observer is a learner of p{p}"
+        );
+        let part = leader.raft_registry().get(p).expect("leader hosts p");
+        create_obs_instance(&part, p).await;
+        let idx = part.raft.metrics().borrow().last_log_index;
+        observer
+            .raft_registry()
+            .get(p)
+            .expect("observer hosts p")
+            .raft
+            .wait(Some(std::time::Duration::from_secs(30)))
+            .applied_index_at_least(idx, "the observer applies the leader's log")
+            .await
+            .unwrap_or_else(|e| panic!("observer p{p} up to {idx:?}: {e}"));
+    }
+    assert!(
+        searched_instance_keys(observer).await.is_empty(),
+        "an unpromoted observer projects nothing"
+    );
+
+    // Lose every voter, then promote the observer.
+    for i in 0..3u32 {
+        observer.peers.fail_node(i).await;
+        nodes[i as usize].peers.fail_node(OBSERVER).await;
+        for p in 0..3u64 {
+            if let Some(part) = nodes[i as usize].raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+    let report = observer
+        .promote_observer(1)
+        .await
+        .expect("promotion allowed once every voter is lost");
+    assert!(report.iter().all(|r| r.promoted), "{report:?}");
+
+    // The recovered instances are projected (backfilled from engine state).
+    let recovered = await_searched_instances(observer, 3).await;
+    assert_eq!(recovered.len(), 3, "{recovered:?}");
+    for p in 0..3u64 {
+        assert!(observer.projects_promoted_partition(p), "p{p} is projected");
+        assert!(observer.store.owns_partition(p), "p{p} has a local shard");
+    }
+
+    // New writes on the promoted lineage are projected too.
+    for _ in 0..3 {
+        observer
+            .create_via_raft(Some("obs".into()), None, std::collections::BTreeMap::new())
+            .await
+            .expect("a create is served by the promoted observer");
+    }
+    let all = await_searched_instances(observer, 6).await;
+    assert_eq!(all.len(), 6, "{all:?}");
+
+    // Every by-key read is served from the local projection.
+    use apis::process_instance::GetProcessInstanceResponse as Get;
+    for key in &all {
+        let k: u64 = key.parse().expect("numeric key");
+        assert_eq!(observer.read_route(k), None, "{key} is read locally");
+        let got = observer
+            .get_process_instance_impl(&models::GetProcessInstancePathParams {
+                process_instance_key: key.clone(),
+            })
+            .await
+            .expect("get returns");
+        assert!(
+            matches!(got, Get::Status200_TheProcessInstanceIsSuccessfullyReturned(ref r)
+                if &r.process_instance_key.0 == key),
+            "{key}: {got:?}"
+        );
+    }
+}
+
+/// Polls `f` exactly once and asserts it is still pending: it is queued on
+/// whatever it waits for, in FIFO order for a Tokio mutex.
+async fn assert_queued<F: std::future::Future>(f: std::pin::Pin<&mut F>, what: &str) {
+    let mut f = Some(f);
+    let pending = std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(
+            f.take()
+                .is_some_and(|f| std::future::Future::poll(f, cx).is_pending()),
+        )
+    })
+    .await;
+    assert!(pending, "{what} waits for the rebuild lock");
+}
+
+/// #3772 gap 1: a rollback decides under the partition's rebuild lock. A
+/// superseding announcement that was already queued on that lock when the
+/// rollback started installs its receiver first; the rollback must then leave
+/// it alone. Red before the fix: the rollback checked its reservation before
+/// it took the lock, so it destroyed the newer receiver.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rollback_never_destroys_a_receiver_installed_while_it_waited() {
+    let nodes = start_observer_cluster().await;
+    let observer = &nodes[OBSERVER as usize];
+    let ours = crate::fence::RECOVERY_EPOCH_STRIDE;
+    let prev = observer
+        .reserve_recovery_epoch(0, ours)
+        .expect("the reservation wins");
+    let before = observer.raft_registry().get(0).expect("observer hosts p0");
+
+    let held = observer.partition_rebuild_lock(0).lock_owned().await;
+    let mut newer = Box::pin(observer.handle_promotion(0, 2 * ours, 1));
+    assert_queued(newer.as_mut(), "the superseding announcement").await;
+    let epochs = [ours];
+    let reserved = [(0, ours, prev)];
+    let mut rollback = Box::pin(observer.roll_back_observer_promotion(0, &epochs, &reserved, None));
+    assert_queued(rollback.as_mut(), "the rollback").await;
+    drop(held);
+
+    let (adopted, rolled_back) = tokio::join!(
+        async {
+            let adopted = newer.await;
+            (adopted, observer.raft_registry().get(0).expect("receiver"))
+        },
+        rollback
+    );
+    let (adopted, receiver) = adopted;
+    assert!(adopted, "the newer lineage is adopted");
+    assert!(!Arc::ptr_eq(&before, &receiver), "on a fresh receiver");
+    assert_eq!(rolled_back, Vec::<u64>::new(), "nothing of ours is left");
+    assert!(
+        Arc::ptr_eq(
+            &receiver,
+            &observer.raft_registry().get(0).expect("observer hosts p0")
+        ),
+        "the newer lineage's receiver survives the rollback"
+    );
+    assert!(observer.promotion_epoch_is(0, 2 * ours, 1));
+}
+
+/// What happens to partition 0, already staged, while partition 2 builds.
+#[derive(Clone, Copy, PartialEq)]
+enum StagedInterference {
+    /// A higher-epoch announcement adopts another node's lineage.
+    Superseded,
+    /// The staged core terminates.
+    ShutDown,
+}
+
+/// Runs a promotion of the observer that is stopped at partition 2 while
+/// `interference` hits the already staged partition 0, then checks that
+/// publish refuses and rolls back only the lineages it still reserves.
+async fn publish_revalidates_staged_partitions(interference: StagedInterference, durable: bool) {
+    let nodes = start_observer_cluster().await;
+    let observer = &nodes[OBSERVER as usize];
+    let root = tempfile::tempdir().expect("tempdir");
+    if durable {
+        set_promotion_root(observer, root.path());
+    }
+    assert!(
+        eventually(|| (0..3).all(|p| leader_view(&nodes[0], p).is_some())).await,
+        "every partition elects a leader"
+    );
+    kill_every_voter(&nodes).await;
+
+    let held = observer.partition_rebuild_lock(2).lock_owned().await;
+    let promoting = {
+        let observer = observer.clone();
+        tokio::spawn(async move { observer.promote_observer(1).await })
+    };
+    assert!(
+        eventually(|| observer.observer_lineage_staged(2)).await,
+        "partitions 0 and 1 are staged, partition 2 is building"
+    );
+    let staged = observer.raft_registry().get(0).expect("staged p0");
+    assert!(staged.proposals_held(), "p0 is staged, not published");
+    let newer_epoch = 2 * crate::fence::RECOVERY_EPOCH_STRIDE;
+    match interference {
+        StagedInterference::Superseded => {
+            assert!(observer.handle_promotion(0, newer_epoch, 1).await);
+        }
+        StagedInterference::ShutDown => {
+            staged.raft.shutdown().await.expect("clean shutdown");
+        }
+    }
+    let after = observer.raft_registry().get(0).expect("p0 member");
+    drop(held);
+
+    let superseded = interference == StagedInterference::Superseded;
+    let result = tokio::time::timeout(std::time::Duration::from_secs(60), promoting)
+        .await
+        .expect("the promotion ends")
+        .expect("the promotion task does not panic");
+    assert_eq!(
+        result.err(),
+        Some(crate::ObserverPromotionError::Failed {
+            partition: 0,
+            rolled_back: if superseded {
+                vec![1, 2]
+            } else {
+                vec![0, 1, 2]
+            },
+        }),
+        "a promotion whose staged member is gone is refused as a whole"
+    );
+    let current = observer.raft_registry().get(0).expect("p0 member");
+    assert_eq!(
+        Arc::ptr_eq(&after, &current),
+        superseded,
+        "only a newer lineage's receiver is preserved"
+    );
+    assert_eq!(observer.promotion_epoch_is(0, newer_epoch, 1), superseded);
+    for p in 0..3u64 {
+        assert!(!observer.i_lead_raft(p), "p{p} is not left promoted");
+        assert!(!observer.observer_lineage_staged(p), "p{p} is unstaged");
+        assert!(
+            !observer.projects_promoted_partition(p),
+            "p{p} is not projected"
+        );
+    }
+    if durable {
+        assert_eq!(crate::promoted_lineage::read_marker(root.path()), Ok(None));
+        for p in 0..3u64 {
+            assert!(
+                !crate::promoted_lineage::member_dir(root.path(), p).exists(),
+                "p{p}'s staged lineage is discarded"
+            );
+        }
+    }
+}
+
+/// #3772 gap 2: an earlier staged partition superseded while a later one
+/// builds. Red before the fix: an in-memory promotion published anyway and
+/// reported success.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn publish_refuses_when_a_staged_partition_was_superseded() {
+    publish_revalidates_staged_partitions(StagedInterference::Superseded, false).await;
+}
+
+/// The same over a data root: the marker is never committed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn durable_publish_refuses_when_a_staged_partition_was_superseded() {
+    publish_revalidates_staged_partitions(StagedInterference::Superseded, true).await;
+}
+
+/// #3772: publish revalidates the installed member too, not only the
+/// reservation: a staged core that terminated is never reported as promoted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn publish_refuses_when_a_staged_core_terminated() {
+    publish_revalidates_staged_partitions(StagedInterference::ShutDown, false).await;
+}
+
+/// #3772: the publish decision and the publication are one step under every
+/// partition's rebuild lock. While any of them is held nothing is published,
+/// and an announcement that takes its lock first is always seen.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn publish_waits_for_every_partition_rebuild_lock() {
+    let nodes = start_observer_cluster().await;
+    let observer = &nodes[OBSERVER as usize];
+    let ours = crate::fence::RECOVERY_EPOCH_STRIDE;
+    let mut parts = Vec::new();
+    let mut reserved = Vec::new();
+    for p in 0..3u64 {
+        let prev = observer.reserve_recovery_epoch(p, ours).expect("reserved");
+        reserved.push((p, ours, prev));
+        let (part, epoch) = observer
+            .promote_partition_local(p, ours, true)
+            .await
+            .expect("staged");
+        parts.push((p, epoch, part));
+    }
+    let staged = crate::StagedObserverLineages::new(observer.staged_observer_lineages.clone());
+    let held = observer.partition_rebuild_lock(1).lock_owned().await;
+    let mut newer = Box::pin(observer.handle_promotion(1, 2 * ours, 1));
+    assert_queued(newer.as_mut(), "the superseding announcement").await;
+    let epochs = [ours; 3];
+    let mut publish = Box::pin(observer.publish_promoted_lineage(
+        None,
+        (u64::from(OBSERVER), 1, 3),
+        &parts,
+        &epochs,
+        &reserved,
+        staged,
+    ));
+    assert_queued(publish.as_mut(), "publish").await;
+    assert!(
+        parts.iter().all(|(_, _, part)| part.proposals_held()),
+        "nothing is published while a rebuild lock is held elsewhere"
+    );
+    drop(held);
+    let (adopted, published) = tokio::join!(newer, publish);
+    assert!(adopted);
+    assert_eq!(
+        published.err(),
+        Some(crate::ObserverPromotionError::Failed {
+            partition: 1,
+            rolled_back: vec![0, 2],
+        })
+    );
+    assert!(observer.promotion_epoch_is(1, 2 * ours, 1));
+}
+
+/// #3772: a hand-off moves the register and the vote without the rebuild
+/// lock, so a staged lineage must decline it, like a published one does:
+/// otherwise it could leave between publish's validation and the publication.
+/// Red before the fix: the staged member accepted the request and transferred
+/// its vote.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_staged_partition_declines_an_automatic_handoff() {
+    let nodes = start_observer_cluster().await;
+    let observer = &nodes[OBSERVER as usize];
+    let ours = crate::fence::RECOVERY_EPOCH_STRIDE;
+    let staged = crate::StagedObserverLineages::new(observer.staged_observer_lineages.clone());
+    assert!(staged.stage_unless_handing_off(&observer.handoff_gated, 0));
+    observer.reserve_recovery_epoch(0, ours).expect("reserved");
+    let (part, _) = observer
+        .promote_partition_local(0, ours, true)
+        .await
+        .expect("staged");
+    assert!(
+        eventually(|| observer.i_lead_raft(0)).await,
+        "the staged member leads its own group"
+    );
+    let addr = observer
+        .engine
+        .topology()
+        .peer_addr(1)
+        .expect("node 1 is configured")
+        .to_string();
+    observer.handle_handoff_request(0, 1, addr).await;
+    assert!(observer.i_lead_raft(0), "the staged member keeps its vote");
+    assert!(
+        observer.promotion_epoch_is(0, ours, u64::from(OBSERVER)),
+        "the reservation is untouched"
+    );
+    assert!(part.proposals_held());
 }

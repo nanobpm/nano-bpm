@@ -11,6 +11,7 @@
 //! page walks O(page) index entries. The partial-index predicates are spelled
 //! exactly as the reader's open-row predicates (pinned by a test).
 
+use crate::query::testing::QueryShape;
 use crate::query::{ColumnType, FieldDecl, IndexDecl, Op, ResourceDecl};
 
 /// Operators every agent-instance filter field pushes into SQL: the REST
@@ -25,6 +26,7 @@ pub const AGENT_INSTANCES: ResourceDecl = ResourceDecl {
     name: "agent_instances",
     table: "agent_instances",
     key_column: "agent_instance_key",
+    identity: &[],
     fields: &[
         FieldDecl {
             name: "agentInstanceKey",
@@ -97,6 +99,8 @@ pub const AGENT_INSTANCES: ResourceDecl = ResourceDecl {
             sortable: true,
         },
     ],
+    seeds: &[],
+    guards: &[],
 };
 
 /// The family's searchable resources.
@@ -112,6 +116,86 @@ macro_rules! agent_index {
             table: "agent_instances",
             columns: &[$($lead,)* "(agent_instance_key < 0)", "agent_instance_key"],
             where_clause: None,
+        }
+    };
+}
+
+/// An agent-instance date-sort index for a descending sort: the date
+/// descending, then the ascending unsigned key the compiler breaks ties by
+/// (the `row_order` contract), so a DESC page walks this index forwards and
+/// a DESC `searchBefore` walks it backwards, both without a temp sort (#3887).
+macro_rules! agent_desc_index {
+    ($name:literal, $($lead:literal),*; $date:literal) => {
+        IndexDecl {
+            name: $name,
+            table: "agent_instances",
+            columns: &[$($lead,)* concat!($date, " DESC"), "(agent_instance_key < 0)", "agent_instance_key"],
+            where_clause: None,
+        }
+    };
+}
+
+/// A shape admitted for agent instances (#3887): `filter` `$eq`, sorted by
+/// `sort` in both directions.
+const fn admit(filter: Option<&'static str>, sort: &'static str, descending: bool) -> QueryShape {
+    QueryShape {
+        filter,
+        sort: Some(sort),
+        descending,
+    }
+}
+
+/// The filter × sort shapes agent instances admit beyond the single-field
+/// ones every `INDEXES` entry already serves: both date sorts descending,
+/// and each date sort in both directions under a `$eq` on a low-cardinality
+/// filter (`status`, `agentDefinitionKey`, `tenantId`), where one filter
+/// value can match most rows, and on the process instance, root instance and
+/// process definition filters (#3993), where one long-running agent loop or
+/// one definition can still own an unbounded share of the rows. Each is
+/// served by an index below with no temp sort; the plan guard in
+/// `resources/mod.rs` pins it, and no agent-instance shape is ratcheted.
+pub const ADMITTED_SHAPES: &[QueryShape] = &[
+    admit(None, "creationDate", true),
+    admit(None, "lastUpdatedDate", true),
+    admit(Some("status"), "creationDate", false),
+    admit(Some("status"), "creationDate", true),
+    admit(Some("status"), "lastUpdatedDate", false),
+    admit(Some("status"), "lastUpdatedDate", true),
+    admit(Some("agentDefinitionKey"), "creationDate", false),
+    admit(Some("agentDefinitionKey"), "creationDate", true),
+    admit(Some("agentDefinitionKey"), "lastUpdatedDate", false),
+    admit(Some("agentDefinitionKey"), "lastUpdatedDate", true),
+    admit(Some("tenantId"), "creationDate", false),
+    admit(Some("tenantId"), "creationDate", true),
+    admit(Some("tenantId"), "lastUpdatedDate", false),
+    admit(Some("tenantId"), "lastUpdatedDate", true),
+    admit(Some("processInstanceKey"), "creationDate", false),
+    admit(Some("processInstanceKey"), "creationDate", true),
+    admit(Some("processInstanceKey"), "lastUpdatedDate", false),
+    admit(Some("processInstanceKey"), "lastUpdatedDate", true),
+    admit(Some("rootProcessInstanceKey"), "creationDate", false),
+    admit(Some("rootProcessInstanceKey"), "creationDate", true),
+    admit(Some("rootProcessInstanceKey"), "lastUpdatedDate", false),
+    admit(Some("rootProcessInstanceKey"), "lastUpdatedDate", true),
+    admit(Some("processDefinitionKey"), "creationDate", false),
+    admit(Some("processDefinitionKey"), "creationDate", true),
+    admit(Some("processDefinitionKey"), "lastUpdatedDate", false),
+    admit(Some("processDefinitionKey"), "lastUpdatedDate", true),
+    admit(Some("processDefinitionId"), "creationDate", false),
+    admit(Some("processDefinitionId"), "creationDate", true),
+    admit(Some("processDefinitionId"), "lastUpdatedDate", false),
+    admit(Some("processDefinitionId"), "lastUpdatedDate", true),
+];
+
+/// A wait-states source index (#3835): the `lead` columns, then the page
+/// order `(element_instance_key, (key < 0), key)` of `ReadStore::open_waits_page`.
+macro_rules! wait_index {
+    ($name:literal, $table:literal, $key:literal, $where:expr; $($lead:literal),*) => {
+        IndexDecl {
+            name: $name,
+            table: $table,
+            columns: &[$($lead,)* "element_instance_key", concat!("(", $key, " < 0)"), $key],
+            where_clause: $where,
         }
     };
 }
@@ -137,31 +221,130 @@ pub const INDEXES: &[IndexDecl] = &[
     agent_index!("qx_agent_instances_tenant", "tenant_id"),
     agent_index!("qx_agent_instances_created", "creation_date_ms"),
     agent_index!("qx_agent_instances_updated", "last_updated_date_ms"),
-    IndexDecl {
-        name: "qx_jobs_open_wait_order",
-        table: "jobs",
-        columns: &["element_instance_key", "key"],
-        where_clause: Some("state IN (0, 1)"),
-    },
-    IndexDecl {
-        name: "qx_user_tasks_open_wait_order",
-        table: "user_tasks",
-        columns: &["element_instance_key", "key"],
-        where_clause: Some("state = 0"),
-    },
-    IndexDecl {
-        name: "qx_message_subscriptions_wait_order",
-        table: "message_subscriptions",
-        columns: &["element_instance_key", "subscription_key"],
-        where_clause: None,
-    },
-    IndexDecl {
-        name: "qx_event_waits_wait_order",
-        table: "event_waits",
-        columns: &["element_instance_key", "wait_key"],
-        where_clause: None,
-    },
+    // `ADMITTED_SHAPES` (#3887).
+    agent_desc_index!("qx_agent_instances_created_desc", ; "creation_date_ms"),
+    agent_desc_index!("qx_agent_instances_updated_desc", ; "last_updated_date_ms"),
+    agent_index!(
+        "qx_agent_instances_status_created",
+        "status",
+        "creation_date_ms"
+    ),
+    agent_desc_index!("qx_agent_instances_status_created_desc", "status"; "creation_date_ms"),
+    agent_index!(
+        "qx_agent_instances_status_updated",
+        "status",
+        "last_updated_date_ms"
+    ),
+    agent_desc_index!("qx_agent_instances_status_updated_desc", "status"; "last_updated_date_ms"),
+    agent_index!(
+        "qx_agent_instances_definition_created",
+        "agent_definition_key",
+        "creation_date_ms"
+    ),
+    agent_desc_index!("qx_agent_instances_definition_created_desc", "agent_definition_key"; "creation_date_ms"),
+    agent_index!(
+        "qx_agent_instances_definition_updated",
+        "agent_definition_key",
+        "last_updated_date_ms"
+    ),
+    agent_desc_index!("qx_agent_instances_definition_updated_desc", "agent_definition_key"; "last_updated_date_ms"),
+    agent_index!(
+        "qx_agent_instances_tenant_created",
+        "tenant_id",
+        "creation_date_ms"
+    ),
+    agent_desc_index!("qx_agent_instances_tenant_created_desc", "tenant_id"; "creation_date_ms"),
+    agent_index!(
+        "qx_agent_instances_tenant_updated",
+        "tenant_id",
+        "last_updated_date_ms"
+    ),
+    agent_desc_index!("qx_agent_instances_tenant_updated_desc", "tenant_id"; "last_updated_date_ms"),
+    // The instance and definition filters × date sorts (#3993).
+    agent_index!(
+        "qx_agent_instances_process_instance_created",
+        "process_instance_key",
+        "creation_date_ms"
+    ),
+    agent_desc_index!("qx_agent_instances_process_instance_created_desc", "process_instance_key"; "creation_date_ms"),
+    agent_index!(
+        "qx_agent_instances_process_instance_updated",
+        "process_instance_key",
+        "last_updated_date_ms"
+    ),
+    agent_desc_index!("qx_agent_instances_process_instance_updated_desc", "process_instance_key"; "last_updated_date_ms"),
+    agent_index!(
+        "qx_agent_instances_root_created",
+        "root_process_instance_key",
+        "creation_date_ms"
+    ),
+    agent_desc_index!("qx_agent_instances_root_created_desc", "root_process_instance_key"; "creation_date_ms"),
+    agent_index!(
+        "qx_agent_instances_root_updated",
+        "root_process_instance_key",
+        "last_updated_date_ms"
+    ),
+    agent_desc_index!("qx_agent_instances_root_updated_desc", "root_process_instance_key"; "last_updated_date_ms"),
+    agent_index!(
+        "qx_agent_instances_process_definition_created",
+        "process_definition_key",
+        "creation_date_ms"
+    ),
+    agent_desc_index!("qx_agent_instances_process_definition_created_desc", "process_definition_key"; "creation_date_ms"),
+    agent_index!(
+        "qx_agent_instances_process_definition_updated",
+        "process_definition_key",
+        "last_updated_date_ms"
+    ),
+    agent_desc_index!("qx_agent_instances_process_definition_updated_desc", "process_definition_key"; "last_updated_date_ms"),
+    agent_index!(
+        "qx_agent_instances_process_definition_id_created",
+        "process_definition_id",
+        "creation_date_ms"
+    ),
+    agent_desc_index!("qx_agent_instances_process_definition_id_created_desc", "process_definition_id"; "creation_date_ms"),
+    agent_index!(
+        "qx_agent_instances_process_definition_id_updated",
+        "process_definition_id",
+        "last_updated_date_ms"
+    ),
+    agent_desc_index!("qx_agent_instances_process_definition_id_updated_desc", "process_definition_id"; "last_updated_date_ms"),
+    // The wait-states keyset reader (#3756, #3835): each source's OPEN
+    // rows in the full page order `(element_instance_key, (key < 0), key)`
+    // (the unsigned key order, so no part of the order is a temp sort),
+    // unscoped and `instance_key`-prefixed for instance-scoped pages, and
+    // `wait_type`-prefixed for the timer / signal / conditional waits so a
+    // one-type search seeks its own rows instead of skipping the others.
+    wait_index!("qx_jobs_open_wait_order", "jobs", "key", Some("state IN (0, 1)"); ),
+    wait_index!("qx_jobs_open_instance_wait_order", "jobs", "key", Some("state IN (0, 1)"); "instance_key"),
+    wait_index!("qx_user_tasks_open_wait_order", "user_tasks", "key", Some("state = 0"); ),
+    wait_index!("qx_user_tasks_open_instance_wait_order", "user_tasks", "key", Some("state = 0"); "instance_key"),
+    wait_index!("qx_message_subscriptions_wait_order", "message_subscriptions", "subscription_key", None; ),
+    wait_index!("qx_message_subscriptions_instance_wait_order", "message_subscriptions", "subscription_key", None; "instance_key"),
+    wait_index!("qx_event_waits_wait_order", "event_waits", "wait_key", None; "wait_type"),
+    wait_index!("qx_event_waits_instance_wait_order", "event_waits", "wait_key", None; "instance_key", "wait_type"),
 ];
+
+/// This family's resources with an explicitly declared admitted filter ×
+/// sort shape list (#3887); see [`Family::admitted`](super::Family::admitted).
+pub const ADMITTED: &[(&str, &[crate::query::testing::QueryShape])] =
+    &[("agent_instances", ADMITTED_SHAPES)];
+
+/// This family's entries of the plan-guard ratchet (#3887); see
+/// [`Family::unbounded_ratchet`](super::Family::unbounded_ratchet).
+pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[];
+
+/// This family's entries of the cost-scaling allow-list (#3982); see
+/// [`Family::cost_gaps`](super::Family::cost_gaps).
+pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[];
+
+/// This family's entries of the two-field cost ratchet (#3982); see
+/// [`Family::pair_cost_ratchet`](super::Family::pair_cost_ratchet).
+pub const PAIR_COST_RATCHET: &[(&str, usize, &str)] = &[(
+    "agent_instances",
+    21,
+    "https://github.com/nanobpm/nano-bpm/issues/4182",
+)];
 
 #[cfg(test)]
 mod tests {
@@ -172,9 +355,11 @@ mod tests {
 
     use rusqlite::Connection;
 
-    use super::AGENT_INSTANCES;
+    use super::{AGENT_INSTANCES, INDEXES};
     use crate::ReadStore;
-    use crate::query::testing::{differential_walk, explain_spec, plan_scans, spec_matches};
+    use crate::query::testing::{
+        differential_walk, explain_spec, plan_is_page_bounded, plan_scans, spec_matches,
+    };
     use crate::query::{Op, Predicate, QuerySpec, Sort, Value};
 
     #[derive(Clone, Debug)]
@@ -307,7 +492,6 @@ mod tests {
     }
 
     fn walk(store: &ReadStore, rows: &[Row], spec: &QuerySpec) {
-        let sort_field = spec.sort.as_ref().map(|s| s.field.clone());
         let preds = spec.predicates.clone();
         let res = store
             .with_read_conn(|c| {
@@ -317,11 +501,7 @@ mod tests {
                     spec,
                     rows,
                     |r| r.key,
-                    |r| {
-                        sort_field
-                            .as_deref()
-                            .map_or(Value::Int(r.key), |f| value_of(r, f))
-                    },
+                    value_of,
                     |r| spec_matches(&AGENT_INSTANCES, r, &preds, value_of),
                     |_: &Connection, _, _| Ok(true),
                 ))
@@ -340,7 +520,7 @@ mod tests {
                     &store,
                     &rows,
                     &QuerySpec {
-                        sort: sort.clone(),
+                        sort: sort.clone().into_iter().collect(),
                         limit,
                         ..QuerySpec::default()
                     },
@@ -351,7 +531,7 @@ mod tests {
                         &rows,
                         &QuerySpec {
                             predicates: vec![p],
-                            sort: sort.clone(),
+                            sort: sort.clone().into_iter().collect(),
                             limit,
                             ..QuerySpec::default()
                         },
@@ -389,7 +569,7 @@ mod tests {
             })
             .collect();
         specs.extend(sorts().into_iter().map(|sort| QuerySpec {
-            sort,
+            sort: sort.into_iter().collect(),
             limit: 10,
             ..QuerySpec::default()
         }));
@@ -397,14 +577,87 @@ mod tests {
             let plan = store
                 .with_read_conn(|c| explain_spec(c, &AGENT_INSTANCES, &spec))
                 .unwrap();
-            assert!(
-                !plan_scans(&plan, "agent_instances"),
-                "{spec:?} scans agent_instances: {plan:?}"
-            );
+            // A filter must seek (#3982: a full index walk is a scan); an
+            // unfiltered sort walks its ordering index up to `LIMIT`.
+            if spec.predicates.is_empty() {
+                assert!(plan_is_page_bounded(&plan), "{spec:?}: {plan:?}");
+            } else {
+                assert!(
+                    !plan_scans(&plan, "agent_instances"),
+                    "{spec:?} scans agent_instances: {plan:?}"
+                );
+            }
             assert!(
                 plan.iter().any(|l| l.contains("agent_instances USING ")),
                 "{spec:?} reads no declared index: {plan:?}"
             );
         }
+    }
+
+    /// An existing store opened by a build without the #3887 agent-instance
+    /// indexes gains them on reopen (indexes apply at every open; no schema
+    /// version bump).
+    #[test]
+    fn reopening_an_older_store_adds_the_admitted_shape_indexes() {
+        let new: Vec<&str> = INDEXES
+            .iter()
+            .map(|i| i.name)
+            .filter(|n| {
+                n.starts_with("qx_agent_instances_")
+                    && (n.ends_with("_desc") || n.ends_with("_created") || n.ends_with("_updated"))
+                    && !matches!(
+                        *n,
+                        "qx_agent_instances_created" | "qx_agent_instances_updated"
+                    )
+            })
+            .collect();
+        assert_eq!(new.len(), 30, "{new:?}");
+        let (store, dir) = super::super::tests::reopen_without_indexes("3887", &new);
+        drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A store built before #3835 (wait-order indexes without the
+    /// `(key < 0)` component, no instance- or type-prefixed ones) gains the
+    /// declared shapes on reopen: missing indexes are created, and a
+    /// same-named index of the old shape is rebuilt (indexes apply at every
+    /// open; no schema version bump).
+    #[test]
+    fn reopening_a_pre_3835_store_rebuilds_the_wait_order_indexes() {
+        let new = [
+            "qx_jobs_open_instance_wait_order",
+            "qx_user_tasks_open_instance_wait_order",
+            "qx_message_subscriptions_instance_wait_order",
+            "qx_event_waits_instance_wait_order",
+        ];
+        let (store, dir) = super::super::tests::reopen_without_indexes("3835", &new);
+        drop(store);
+        let path = dir.join("rm.sqlite");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "DROP INDEX qx_event_waits_wait_order; \
+                 CREATE INDEX qx_event_waits_wait_order ON event_waits(element_instance_key, wait_key); \
+                 DROP INDEX qx_jobs_open_wait_order; \
+                 CREATE INDEX qx_jobs_open_wait_order ON jobs(element_instance_key, key) WHERE state IN (0, 1);",
+            )
+            .unwrap();
+        }
+        let store = ReadStore::open(Some(&path)).unwrap();
+        store
+            .with_read_conn(|c| {
+                for decl in INDEXES.iter().filter(|i| i.name.contains("wait_order")) {
+                    let sql: String = c.query_row(
+                        "SELECT sql FROM sqlite_master WHERE type='index' AND name=?1",
+                        [decl.name],
+                        |r| r.get(0),
+                    )?;
+                    assert_eq!(sql, decl.stored_sql(), "{}", decl.name);
+                }
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

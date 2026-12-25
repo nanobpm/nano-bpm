@@ -528,7 +528,7 @@ async fn signal_fanout_reports_a_definite_rejection_not_unknown() {
         "a definite refusal is not ambiguous"
     );
     match outcome.reply() {
-        crate::SignalBroadcastReply::Rejected(detail) => assert!(!detail.is_empty()),
+        crate::SignalBroadcastReply::Rejected(_, detail) => assert!(!detail.is_empty()),
         other => panic!("expected Rejected, got {other:?}"),
     }
 }

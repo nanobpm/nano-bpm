@@ -1,6 +1,7 @@
 //! `searchVariables`: the single spec-derived implementation both the gateway
 //! and `engine-wasm` call.
 
+use nanobpmn_engine_core::identity::read_scope::ReadScope;
 use nanobpmn_read_model::{self as readstore, VARIABLE_VALUE_PREVIEW_LEN};
 
 use crate::{models, query, source::ReadSource, types};
@@ -12,6 +13,19 @@ pub fn search_variables<S: ReadSource + ?Sized>(
     truncate: bool,
     body: Option<&models::VariableSearchQuery>,
 ) -> Result<models::VariableSearchQueryResult, query::InvalidCursor> {
+    search_variables_visible(store, truncate, body, &ReadScope::All)
+}
+
+/// [`search_variables`] restricted to variables of instances whose process
+/// id `visible` admits (#2704: `PROCESS_DEFINITION` `READ_PROCESS_INSTANCE`),
+/// inside the match so totals and pages count only visible variables. The
+/// row's own `process_definition_id` decides, with no per-instance lookup.
+pub fn search_variables_visible<S: ReadSource + ?Sized>(
+    store: &S,
+    truncate: bool,
+    body: Option<&models::VariableSearchQuery>,
+    visible: &ReadScope,
+) -> Result<models::VariableSearchQueryResult, query::InvalidCursor> {
     let filter = body.and_then(|q| q.filter.as_ref());
     // Push the indexed equality / `$in` predicates down into the read store
     // (#1886) so a selective search reads only candidate rows instead of
@@ -20,23 +34,8 @@ pub fn search_variables<S: ReadSource + ?Sized>(
 
     let mut matched: Vec<&readstore::VariableRow> = vars
         .iter()
-        .filter(|v| match filter {
-            None => true,
-            Some(f) => {
-                let tenant_ok = f.tenant_id.as_ref().is_none_or(|t| t == "<default>");
-                let truncated = value_is_truncated(&v.value, truncate);
-                tenant_ok
-                    && query::match_string(&f.name, &v.name)
-                    && query::match_string(&f.value, &v.value)
-                    && query::match_variable_key(&f.variable_key, &v.key.to_string())
-                    && query::match_scope_key(&f.scope_key, &v.scope_key.to_string())
-                    && query::match_process_instance_key(
-                        &f.process_instance_key,
-                        &v.instance_key.to_string(),
-                    )
-                    && f.is_truncated.is_none_or(|want| want == truncated)
-            }
-        })
+        .filter(|v| visible.admits(&v.process_definition_id))
+        .filter(|v| filter.is_none_or(|f| match_variable_filter(v, f, truncate)))
         .collect();
 
     let sort = query::sort_keys(
@@ -59,6 +58,25 @@ pub fn search_variables<S: ReadSource + ?Sized>(
         .map(|v| variable_search_result(v, truncate))
         .collect();
     Ok(models::VariableSearchQueryResult::new(page.response, items))
+}
+
+/// Whether `v` matches the `searchVariables` filter `f` under the request's
+/// `truncateValues` setting (the single matcher both the in-memory pipeline
+/// and the query layer's revalidation use).
+pub fn match_variable_filter(
+    v: &readstore::VariableRow,
+    f: &models::VariableFilter,
+    truncate: bool,
+) -> bool {
+    let tenant_ok = f.tenant_id.as_ref().is_none_or(|t| t == "<default>");
+    let truncated = value_is_truncated(&v.value, truncate);
+    tenant_ok
+        && query::match_string(&f.name, &v.name)
+        && query::match_string(&f.value, &v.value)
+        && query::match_variable_key(&f.variable_key, &v.key.to_string())
+        && query::match_scope_key(&f.scope_key, &v.scope_key.to_string())
+        && query::match_process_instance_key(&f.process_instance_key, &v.instance_key.to_string())
+        && f.is_truncated.is_none_or(|want| want == truncated)
 }
 
 /// The `searchVariables` sort projection.

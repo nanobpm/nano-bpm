@@ -185,6 +185,9 @@ pub(crate) fn classify(cmd: &Command) -> Surface {
         | Command::DeleteGlobalTaskListener { .. } => Surface::NotSurfaced {
             reason: "operator-managed global user-task listeners (REST global-task-listeners surface); not exposed by the in-browser test engine",
         },
+        Command::AcknowledgeDistribution { .. } => Surface::NotSurfaced {
+            reason: "host-internal: partition 0 acknowledges a completed cross-partition configuration distribution (#3606); the single-partition in-browser engine never distributes",
+        },
         Command::EvaluateDecision { .. } => Surface::Surfaced {
             js_method: "evaluateDecision",
         },
@@ -327,6 +330,12 @@ pub(crate) fn classify(cmd: &Command) -> Surface {
         // (`simulator_engine`), so it never has one pending.
         Command::ContinueFanout { .. } => Surface::NotSurfaced {
             reason: "host-internal continuation command proposed by the partition leader's tick, not a public worker/JS API",
+        },
+        // Proposed by a clustered host's leader tick once every voter reads
+        // the #3455 policy format (#3597); a single in-browser engine has no
+        // older replica to fence off.
+        Command::FenceEnforcementPolicy => Surface::NotSurfaced {
+            reason: "host-internal downgrade fence proposed by the partition leader's tick, not a public worker/JS API",
         },
         Command::RecoverStrandedCompletions { .. } => Surface::NotSurfaced {
             reason: "host-internal recovery command proposed by the storage layer's stranded-completion safety net, not a public worker/JS API",

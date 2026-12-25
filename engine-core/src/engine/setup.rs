@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::{Engine, MAX_CALL_ACTIVITY_DEPTH};
 use crate::command::Command;
-use crate::event::Event;
+use crate::event::{DistributionTarget, Event};
 use crate::state::{self, Key, State};
 
 impl Engine {
@@ -92,6 +92,11 @@ impl Engine {
             torn_down_scopes: BTreeSet::new(),
             esp_start_payloads: BTreeMap::new(),
             boundary_payloads: BTreeMap::new(),
+            preapplied_signal_outputs: std::collections::BTreeSet::new(),
+            committed_signal_outputs: BTreeMap::new(),
+            signal_output_plan_cache: std::collections::BTreeMap::new(),
+            #[cfg(test)]
+            signal_output_plan_builds: std::cell::Cell::new(0),
             gateway_trigger_payloads: BTreeMap::new(),
             pending_timer_fires: VecDeque::new(),
             pending_signal_delivery: None,
@@ -121,12 +126,20 @@ impl Engine {
             fanout_byte_budget_ceiling: u64::MAX,
             fanout_byte_budget: super::fanout::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND,
             fanout_teardown_continuations: false,
+            scope_teardown_stages: true,
+            signal_output_staging: true,
             adhoc_tool_boundaries: true,
             adhoc_script_tools: true,
             deployment_reused_definition: true,
+            adhoc_container_outputs: true,
+            adhoc_container_outputs_envelope: false,
+            capability_activation_envelope: Vec::new(),
+            legacy_config_distribution: false,
             usage_assigned_at: true,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
+            subscription_process_id_envelope: false,
+            enforcement_policy_fence_inline: false,
             start_dispatch_ack_envelope: false,
             start_admission_shed: false,
             buffer_candidates: BTreeMap::new(),
@@ -385,6 +398,55 @@ impl Engine {
         self.fanout_teardown_continuations = enabled;
     }
 
+    /// Sets whether a same-instance scope teardown stages its containers'
+    /// announcements within the byte budget (#3698). On by default; a
+    /// replicated host sets it per command from the entry's mark, decided
+    /// once by the leader, so every replica emits alike. Off, the starting
+    /// command journals every container's `ElementTerminating` at once and
+    /// call registrations re-record the teardown, as the previous release.
+    pub fn set_scope_teardown_stages(&mut self, enabled: bool) {
+        self.scope_teardown_stages = enabled;
+    }
+
+    /// Sets whether a byte-bounded broadcast may stage an oversized signal
+    /// recipient's output across commands (#3611, #4052). On by default; a
+    /// replicated host sets it per command from the entry's mark, decided
+    /// once by the leader (`true` only while every member advertises
+    /// `signal-output-staging-v1`), so every replica emits alike. Off, and
+    /// unless the partition already staged an output
+    /// ([`Self::signal_output_staging_required`]), the recipient is
+    /// delivered whole in one command, as the previous release.
+    pub fn set_signal_output_staging(&mut self, enabled: bool) {
+        self.signal_output_staging = enabled;
+    }
+
+    /// Whether the next command may stage signal recipient output (see
+    /// [`Self::set_signal_output_staging`]).
+    pub fn signal_output_staging(&self) -> bool {
+        self.signal_output_staging
+    }
+
+    /// Whether this partition's retained log/snapshot depends on
+    /// `signal-output-staging-v1` (#4052): a `SignalOutputStaged` was ever
+    /// journaled here, which a pre-#3611 peer cannot decode. One-way.
+    pub fn signal_output_staging_required(&self) -> bool {
+        self.state.signal_output_staging_required()
+    }
+
+    /// Whether the next command stages scope-teardown announcements (see
+    /// [`Self::set_scope_teardown_stages`]).
+    pub fn scope_teardown_stages(&self) -> bool {
+        self.scope_teardown_stages
+    }
+
+    /// Whether this partition's retained log/snapshot depends on
+    /// `scope-teardown-stages-v1` (#3698): a scope teardown was recorded
+    /// under the staged semantics here, so pending continuations may hold
+    /// announcement stages a pre-#3698 peer would misread. One-way.
+    pub fn scope_teardown_stages_required(&self) -> bool {
+        self.state.scope_teardown_staged
+    }
+
     /// Whether the next command runs the #3049 fan-out teardown
     /// continuations (see [`Self::set_fanout_teardown_continuations`]).
     pub fn fanout_teardown_continuations(&self) -> bool {
@@ -466,6 +528,131 @@ impl Engine {
     /// [`Self::set_deployment_reused_definition`]).
     pub fn deployment_reused_definition(&self) -> bool {
         self.deployment_reused_definition
+    }
+
+    /// Sets whether the NEXT commands apply an ad-hoc sub-process's own
+    /// `zeebe:output` mappings when it completes (#4222, `CLUSTER_VERSION`
+    /// 22). The Raft apply loop sets it from each replicated entry's mark, so
+    /// an entry written before every member supports it journals exactly as
+    /// the previous release did on every replica. Defaults to `true` (the
+    /// current semantics).
+    ///
+    /// A local (non-replicated) setting: it never records the partition's
+    /// activation latch. The Raft apply loop uses
+    /// [`Self::set_adhoc_container_outputs_envelope`] instead.
+    pub fn set_adhoc_container_outputs(&mut self, enabled: bool) {
+        self.adhoc_container_outputs = enabled;
+        self.adhoc_container_outputs_envelope = false;
+    }
+
+    /// Sets, for the NEXT applied command, the replicated envelope's
+    /// `adhoc_container_outputs` mark (#4222, `CLUSTER_VERSION` 22): `true`
+    /// only once the leader confirmed that EVERY member applies ad-hoc
+    /// container output mappings. One-way latch, committed through the Raft
+    /// log: the first command applied under a marked envelope records
+    /// [`Event::AdhocContainerOutputsActivated`], and from then on every
+    /// completing ad-hoc sub-process applies its mappings even when a later
+    /// entry is unmarked (the leader saw a member restart or go unreachable,
+    /// or a new leader has not yet learnt its peers' capabilities). Before
+    /// the latch an unmarked entry completes the container exactly as the
+    /// previous release did, so a mixed-version cluster agrees.
+    pub fn set_adhoc_container_outputs_envelope(&mut self, marked: bool) {
+        self.adhoc_container_outputs = marked;
+        self.adhoc_container_outputs_envelope = marked;
+    }
+
+    /// Whether commands currently apply ad-hoc container output mappings:
+    /// the per-command setting ([`Self::set_adhoc_container_outputs`],
+    /// [`Self::set_adhoc_container_outputs_envelope`]) or the partition's
+    /// durable activation latch (#4222).
+    pub fn adhoc_container_outputs(&self) -> bool {
+        self.adhoc_container_outputs || self.state.adhoc_container_outputs_latched
+    }
+
+    /// Whether this partition recorded the one-way
+    /// `adhoc-container-outputs-v1` activation latch (#4222): its log and
+    /// snapshots then depend on the capability, so every peer must have it.
+    pub fn adhoc_container_outputs_latched(&self) -> bool {
+        self.state.adhoc_container_outputs_latched
+    }
+
+    /// Records the one-time `adhoc-container-outputs-v1` activation latch
+    /// (#4222) on the first command applied under a marked envelope.
+    pub(super) fn emit_adhoc_container_outputs_activation(&mut self, log: &mut Vec<Event>) {
+        if self.adhoc_container_outputs_envelope && !self.state.adhoc_container_outputs_latched {
+            let partition = self.partition_id;
+            self.emit(log, Event::AdhocContainerOutputsActivated { partition });
+        }
+    }
+
+    /// Sets, for the NEXT applied command, the capabilities its replicated
+    /// envelope activates (#4237, `CLUSTER_VERSION` 23): non-empty only once
+    /// the leader confirmed that EVERY member advertises each of them and
+    /// the generic activation latch. The first command applied under it
+    /// records [`Event::CapabilitiesActivated`] for the names not yet
+    /// activated; from then on [`Self::capability_activated`] answers `true`
+    /// for them whatever a later envelope says. The engine treats the names
+    /// as opaque: the host validates them.
+    pub fn set_capability_activation_envelope(&mut self, features: Vec<String>) {
+        self.capability_activation_envelope = features;
+    }
+
+    /// Whether this partition durably activated `feature` through the
+    /// generic one-way latch (#4237).
+    pub fn capability_activated(&self, feature: &str) -> bool {
+        self.state.activated_capabilities.contains(feature)
+    }
+
+    /// Every capability this partition durably activated (#4237): its log
+    /// and snapshots then depend on them, so every peer must have them.
+    pub fn activated_capabilities(&self) -> &crate::shared_map::SharedSet<String> {
+        &self.state.activated_capabilities
+    }
+
+    /// Records the generic activation latch (#4237) for the envelope's
+    /// capabilities that are not yet activated, once, on the first command
+    /// applied under it. Sorted and deduplicated, so every replica journals
+    /// the same record.
+    pub(super) fn emit_capability_activation(&mut self, log: &mut Vec<Event>) {
+        let mut features: Vec<String> = Vec::new();
+        for feature in &self.capability_activation_envelope {
+            if !self.state.activated_capabilities.contains(feature) && !features.contains(feature) {
+                features.push(feature.clone());
+            }
+        }
+        self.capability_activation_envelope.clear();
+        if features.is_empty() {
+            return;
+        }
+        features.sort();
+        let partition = self.partition_id;
+        self.emit(
+            log,
+            Event::CapabilitiesActivated {
+                partition,
+                features,
+            },
+        );
+    }
+
+    /// Sets whether the NEXT cluster-variable / global-task-listener
+    /// commands run the ordered configuration-distribution semantics (#3606,
+    /// #3733): an authoritative write is stamped with a revision and records
+    /// a pending distribution, and a distributed copy is applied only when
+    /// newer. `false` runs the previous release's semantics bit-for-bit
+    /// (revision `0`, no pending distribution, last-writer-wins copies), so
+    /// an entry an older leader wrote — or a retained legacy entry replayed
+    /// from the Raft log — journals identically on every replica. The Raft
+    /// apply loop sets it from each replicated entry's mark. Defaults to
+    /// `true` (the current semantics).
+    pub fn set_config_distribution(&mut self, enabled: bool) {
+        self.legacy_config_distribution = !enabled;
+    }
+
+    /// Whether configuration commands currently run the ordered
+    /// distribution semantics (see [`Self::set_config_distribution`]).
+    pub fn config_distribution(&self) -> bool {
+        !self.legacy_config_distribution
     }
 
     /// Sets whether the NEXT commands stamp `UserTaskAssigned::assigned_at`
@@ -613,6 +800,43 @@ impl Engine {
         self.message_correlation_ack_v2_envelope = enabled;
     }
 
+    /// Sets whether routed openings may carry the subscribing process id
+    /// (#3927). A replicated host MUST set it from the replicated command
+    /// envelope before every apply (the leader's `subscription_process_id`
+    /// bit, which it writes only once every member advertises
+    /// `subscription-process-id-envelope-v1`), never from local knowledge, so
+    /// every replica journals the same [`Event::MessageSubscriptionOpening`]
+    /// bytes.
+    ///
+    /// One-way: the first id-bearing subscription applied records the durable
+    /// latch itself (its `process_id`), and from then on every routed opening
+    /// carries the subscribing process id; a later `false` is ignored. Before
+    /// that a disabled opening omits it (the message partition then fails
+    /// closed to a wildcard grant), exactly as a pre-#3595 replica journals it.
+    pub fn set_subscription_process_id(&mut self, enabled: bool) {
+        self.subscription_process_id_envelope = enabled;
+    }
+
+    /// Whether this engine fences the enforcement policy inline (#3597):
+    /// records [`Event::EnforcementPolicyFenced`] at the end of any command
+    /// once the partition depends on the policy. Only a host whose every
+    /// replica is this binary may set it (a single node): a Raft group
+    /// fences through a replicated [`crate::Command::FenceEnforcementPolicy`]
+    /// instead, once every voter reads the #3455 format. Not replicated
+    /// state; defaults to `false`.
+    pub fn set_enforcement_policy_fence_inline(&mut self, enabled: bool) {
+        self.enforcement_policy_fence_inline = enabled;
+    }
+
+    /// Records the one-time enforcement-policy downgrade fence (#3597) when
+    /// the partition depends on the policy and is not fenced yet.
+    pub(super) fn emit_enforcement_policy_fence(&mut self, log: &mut Vec<Event>) {
+        if !self.state.enforcement_policy_fenced && self.state.enforcement_policy_required() {
+            let partition = self.partition_id;
+            self.emit(log, Event::EnforcementPolicyFenced { partition });
+        }
+    }
+
     /// Records the one-time v2 activation latch (#2037).
     pub(super) fn emit_message_correlation_ack_v2_activation(&mut self, log: &mut Vec<Event>) {
         if self.message_correlation_ack_v2_envelope
@@ -700,6 +924,13 @@ impl Engine {
         self.state.enforcement_policy_required()
     }
 
+    /// `authz-enforcement-policy-v3` (#3597): the enforcement-policy
+    /// downgrade fence was recorded here, so a snapshot is written at format
+    /// 12 and the journal holds a record only a #3455 peer reads. One-way.
+    pub fn enforcement_policy_fenced(&self) -> bool {
+        self.state.enforcement_policy_fenced
+    }
+
     /// `identity-revision-v1` (#2803): identity revisions were ever applied
     /// or staged here, so a snapshot carries them and a pre-#2803 peer
     /// would drop them. One-way.
@@ -713,6 +944,37 @@ impl Engine {
     /// element kind a pre-#2751 peer cannot decode. One-way.
     pub fn receive_task_required(&self) -> bool {
         self.state.receive_task_required()
+    }
+
+    /// Whether this partition's retained log/snapshot depends on
+    /// `exporting-control-v1` (#3429): an exporting-phase change was ever
+    /// applied here, so a peer without the feature would install a paused
+    /// snapshot and ignore its phase. One-way (kept after a resume).
+    pub fn exporting_control_required(&self) -> bool {
+        self.state.exporting_control_required()
+    }
+
+    /// Whether this partition's retained log/snapshot depends on
+    /// `exporting-revision-v1` (#3427): a revisioned phase request was
+    /// applied. One-way (the revision never decreases).
+    pub fn exporting_revision_required(&self) -> bool {
+        self.state.exporting_revision_required()
+    }
+
+    /// Whether this partition's retained log/snapshot depends on
+    /// `exporting-soft-pause-v1` (#3430): a soft pause was ever applied, so
+    /// an older peer would install a soft-paused snapshot without its hold
+    /// and phase-restore guarantees. One-way (kept after a resume).
+    pub fn exporting_soft_pause_required(&self) -> bool {
+        self.state.exporting_soft_pause_required()
+    }
+
+    /// Whether this partition's retained log/snapshot depends on
+    /// `subscription-process-id-v1` (#3927): the latch is recorded, or a held
+    /// subscription carries a process id. One-way (kept after the
+    /// subscription closes), so a snapshot-only recovery still requires it.
+    pub fn subscription_process_id_required(&self) -> bool {
+        self.state.subscription_process_id_required()
     }
 
     /// Whether this partition's retained log/snapshot depends on
@@ -732,6 +994,11 @@ impl Engine {
     /// The partition's replicated exporting phase (#3276).
     pub fn exporting_phase(&self) -> crate::ExportingPhase {
         self.state.exporting_phase
+    }
+
+    /// The revision of the last applied exporting-phase change (#3427).
+    pub fn exporting_revision(&self) -> u64 {
+        self.state.exporting_revision
     }
 
     /// Whether the REPLICATED lenient-completion flag has been committed (#1661).
@@ -773,6 +1040,104 @@ impl Engine {
     /// log/snapshot keeps requiring `global-task-listeners-v1`.
     pub fn global_task_listeners_ever_used(&self) -> bool {
         !self.state.global_task_listeners.is_unused()
+    }
+
+    /// Whether this partition has EVER applied a revisioned configuration
+    /// write or copy (#3606). One-way: the revision counters never decrease,
+    /// so this stays `true` across delete, acknowledgement and snapshot
+    /// recovery — the retained log/snapshot keeps requiring
+    /// `config-distribution-v1` from a peer.
+    pub fn config_distribution_ever_used(&self) -> bool {
+        self.state.config_distribution_required()
+    }
+
+    /// Partition 0's pending distributions (#3606), each as the copy to fan
+    /// out to every other partition and the acknowledgement to commit back
+    /// on partition 0 once they all hold it. The copy is built from the
+    /// record's CURRENT state and revision (a tombstone becomes a delete
+    /// copy), so redelivering it is idempotent and a resumed distribution
+    /// never sends an older value than the one partition 0 holds. Empty on
+    /// every partition but 0 (only authoritative writes record pending
+    /// distributions).
+    pub fn pending_distributions(&self) -> Vec<PendingDistribution> {
+        self.pending_distributions_page(usize::MAX)
+    }
+
+    /// At most `limit` of [`Self::pending_distributions`], in the same
+    /// canonical order (cluster variables first, then listeners). The
+    /// distributor runs this inside the partition-0 actor, so it reads a
+    /// bounded page: a backlog that piled up behind an unavailable recipient
+    /// is never copied whole in one synchronous actor turn (PR #3702
+    /// review). Records stop being collected — and their payloads cloned —
+    /// once the page is full.
+    pub fn pending_distributions_page(&self, limit: usize) -> Vec<PendingDistribution> {
+        let mut out = Vec::new();
+        if limit == 0 {
+            return out;
+        }
+        let vars = &self.state.cluster_variables;
+        let scoped = vars.pending.global.keys().map(|name| (None, name)).chain(
+            vars.pending.tenants.iter().flat_map(|(tenant, names)| {
+                names.keys().map(move |name| (Some(tenant.as_str()), name))
+            }),
+        );
+        for (tenant, name) in scoped {
+            if out.len() >= limit {
+                return out;
+            }
+            let revision = vars.revisions.get(tenant, name);
+            let tenant_id = tenant.map(str::to_string);
+            let copy = match vars.get(tenant, name) {
+                Some(v) => Command::CreateClusterVariable {
+                    tenant_id: tenant_id.clone(),
+                    name: name.clone(),
+                    value: v.value.clone(),
+                    kind: v.kind,
+                    metadata: v.metadata.clone(),
+                    distributed: true,
+                    revision,
+                },
+                None => Command::DeleteClusterVariable {
+                    tenant_id: tenant_id.clone(),
+                    name: name.clone(),
+                    distributed: true,
+                    revision,
+                },
+            };
+            out.push(PendingDistribution {
+                target: DistributionTarget::ClusterVariable {
+                    tenant_id,
+                    name: name.clone(),
+                },
+                revision,
+                copy,
+            });
+        }
+        let listeners = &self.state.global_task_listeners;
+        for id in listeners.pending.keys() {
+            if out.len() >= limit {
+                return out;
+            }
+            let revision = listeners.revision_of(id);
+            let copy = match listeners.get(id) {
+                Some(l) => Command::CreateGlobalTaskListener {
+                    listener: l.clone(),
+                    distributed: true,
+                    revision,
+                },
+                None => Command::DeleteGlobalTaskListener {
+                    id: id.clone(),
+                    distributed: true,
+                    revision,
+                },
+            };
+            out.push(PendingDistribution {
+                target: DistributionTarget::GlobalTaskListener { id: id.clone() },
+                revision,
+                copy,
+            });
+        }
+        out
     }
 
     /// Whether this partition holds a staged, not-yet-committed deployment
@@ -937,26 +1302,21 @@ impl Engine {
             "partition id {partition_id} exceeds MAX_PARTITION_ID {}",
             state::MAX_PARTITION_ID
         );
-        let mut state = State::new();
-        let mut next_local: u64 = 0;
-        let mut raft_applied: Option<(u64, String)> = None;
-        let mut start_dispatch_rr: u64 = 0;
+        let mut acc = Replay::new(partition_id);
         for event in events {
-            // A Raft applied-entry record (#1405) carries no keys and mutates no
-            // state; it only reseeds `raft_applied`.
-            if let Event::RaftEntryApplied {
-                index,
-                raft_state,
-                start_dispatch_rr: rr,
-            } = event
-            {
-                raft_applied = Some((index, raft_state));
-                start_dispatch_rr = rr;
-                continue;
-            }
-            event.advance_allocator(partition_id, &mut next_local);
-            state::apply(&mut state, &event);
+            acc.push(&event);
         }
+        acc.into_engine()
+    }
+
+    /// Builds the engine a replay produced (see [`Replay`]).
+    fn from_replay(
+        partition_id: u64,
+        state: State,
+        next_local: u64,
+        raft_applied: Option<(u64, String)>,
+        start_dispatch_rr: u64,
+    ) -> Self {
         Self {
             state,
             spill_index: Default::default(),
@@ -991,6 +1351,11 @@ impl Engine {
             torn_down_scopes: BTreeSet::new(),
             esp_start_payloads: BTreeMap::new(),
             boundary_payloads: BTreeMap::new(),
+            preapplied_signal_outputs: std::collections::BTreeSet::new(),
+            committed_signal_outputs: BTreeMap::new(),
+            signal_output_plan_cache: std::collections::BTreeMap::new(),
+            #[cfg(test)]
+            signal_output_plan_builds: std::cell::Cell::new(0),
             gateway_trigger_payloads: BTreeMap::new(),
             pending_timer_fires: VecDeque::new(),
             pending_signal_delivery: None,
@@ -1020,12 +1385,20 @@ impl Engine {
             fanout_byte_budget_ceiling: u64::MAX,
             fanout_byte_budget: super::fanout::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND,
             fanout_teardown_continuations: false,
+            scope_teardown_stages: true,
+            signal_output_staging: true,
             adhoc_tool_boundaries: true,
             adhoc_script_tools: true,
             deployment_reused_definition: true,
+            adhoc_container_outputs: true,
+            adhoc_container_outputs_envelope: false,
+            capability_activation_envelope: Vec::new(),
+            legacy_config_distribution: false,
             usage_assigned_at: true,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
+            subscription_process_id_envelope: false,
+            enforcement_policy_fence_inline: false,
             start_dispatch_ack_envelope: false,
             start_admission_shed: false,
             buffer_candidates: BTreeMap::new(),
@@ -1098,5 +1471,93 @@ impl Engine {
             }
         }
         current
+    }
+}
+
+/// One pending cross-partition distribution (#3606), from
+/// [`Engine::pending_distributions`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingDistribution {
+    /// The record being distributed.
+    pub target: DistributionTarget,
+    /// The revision the copy carries; acknowledge with it.
+    pub revision: u64,
+    /// The distributed copy to apply on every other partition.
+    pub copy: Command,
+}
+
+impl PendingDistribution {
+    /// The command that clears this distribution on partition 0 once every
+    /// other partition holds the copy.
+    pub fn acknowledgement(&self) -> Command {
+        Command::AcknowledgeDistribution {
+            target: self.target.clone(),
+            revision: self.revision,
+        }
+    }
+}
+
+/// An incremental [`Engine::replay`]: applies events one at a time, so a
+/// caller can inspect the rebuilt engine after any prefix without
+/// re-applying the prefix. [`Engine::replay_partition`] is this accumulator
+/// run over the whole log, so the two cannot drift.
+#[derive(Clone, Debug)]
+pub struct Replay {
+    partition_id: u64,
+    state: State,
+    next_local: u64,
+    raft_applied: Option<(u64, String)>,
+    start_dispatch_rr: u64,
+}
+
+impl Replay {
+    /// An empty replay of partition `partition_id`.
+    pub fn new(partition_id: u64) -> Self {
+        assert!(
+            partition_id <= state::MAX_PARTITION_ID,
+            "partition id {partition_id} exceeds MAX_PARTITION_ID {}",
+            state::MAX_PARTITION_ID
+        );
+        Self {
+            partition_id,
+            state: State::new(),
+            next_local: 0,
+            raft_applied: None,
+            start_dispatch_rr: 0,
+        }
+    }
+
+    /// Applies one recorded event.
+    pub fn push(&mut self, event: &Event) {
+        // A Raft applied-entry record (#1405) carries no keys and mutates no
+        // state; it only reseeds `raft_applied`.
+        if let Event::RaftEntryApplied {
+            index,
+            raft_state,
+            start_dispatch_rr,
+        } = event
+        {
+            self.raft_applied = Some((*index, raft_state.clone()));
+            self.start_dispatch_rr = *start_dispatch_rr;
+            return;
+        }
+        event.advance_allocator(self.partition_id, &mut self.next_local);
+        state::apply(&mut self.state, event);
+    }
+
+    /// The engine the events pushed so far rebuild (clones the state).
+    pub fn engine(&self) -> Engine {
+        self.clone().into_engine()
+    }
+
+    /// The engine the events pushed so far rebuild.
+    pub fn into_engine(self) -> Engine {
+        Engine::from_replay(
+            self.partition_id,
+            self.state,
+            self.next_local,
+            self.raft_applied,
+            self.start_dispatch_rr,
+        )
     }
 }
