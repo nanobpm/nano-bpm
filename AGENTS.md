@@ -273,6 +273,18 @@ or a full `cargo nextest run` can each exceed the command limit. Therefore:
 
 ### Workspace crates: exact package and bin names
 
+`nanobpm-gateway-rest-server` is **binary-only** (no `[lib]` target): files under
+`server/tests/` and `server/benches/` cannot import `main.rs`, its handlers or
+`server/src/search/*`. Reach the server from integration tests over HTTP by spawning
+the binary (as `server/tests/*_e2e.rs` do), and take the canonical REST route set
+from the generated crate / OpenAPI spec, not from the router. Plan tests and
+registries that need server internals as unit tests inside `server/src/` instead.
+Server source-scanning guards scan more than `server/src/main.rs`. The bare-spawn
+and direct-engine-apply guards also scan the files listed in
+`search::FAMILY_SOURCES` and `rest::AREA_SOURCES`: add a new `server/src/search/*.rs`
+or `server/src/rest/*.rs` handler file to its list (a test fails if you forget). The
+sort-dispatcher guard lists `server/src/search/` from disk.
+
 There is no root workspace; run cargo from the directory listed.
 
 | Directory (run cargo here) | Package (`-p`) | Bin targets |
