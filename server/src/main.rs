@@ -44177,10 +44177,19 @@ async fn main() {
                     axum::routing::get(move || {
                         let srv = srv.clone();
                         async move {
-                            axum::Json(mcp::processes_tools::console_catalog(
+                            // Scan admission on a blocking worker, never a
+                            // Tokio worker (#4392).
+                            match mcp::processes_tools::console_catalog_admitted(
                                 &srv,
                                 mcp::mcp_enabled(),
-                            ))
+                            )
+                            .await
+                            {
+                                Ok(v) => axum::response::IntoResponse::into_response(axum::Json(v)),
+                                Err(()) => axum::response::IntoResponse::into_response(
+                                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                                ),
+                            }
                         }
                     }),
                 );
