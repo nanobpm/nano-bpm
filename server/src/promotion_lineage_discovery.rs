@@ -108,10 +108,11 @@ impl ServerImpl {
                 serde_json::json!({ "detail": "lineage state incomplete" }),
             );
         }
-        let mut incumbents = self.current_lineage_incumbents(num_partitions);
-        if self.promotion_reserved() {
-            incumbents.push(topology.node_id);
-        }
+        let incumbents = reported_incumbents(
+            topology.node_id,
+            || self.promotion_reserved(),
+            || self.current_lineage_incumbents(num_partitions),
+        );
         (200, serde_json::json!({ "incumbents": incumbents }))
     }
 
@@ -129,6 +130,51 @@ impl ServerImpl {
             out.push(u32::try_from(v.as_u64()?).ok()?);
         }
         Some(out)
+    }
+}
+
+/// The incumbents a discovery report lists. The reservation is read BEFORE
+/// the incumbents are collected: a local promotion that completes in between
+/// clears its reservation only after it is visible as an incumbent, so one of
+/// the two reads always sees this node. The reverse order could miss both.
+pub(crate) fn reported_incumbents(
+    node_id: u32,
+    reserved: impl FnOnce() -> bool,
+    collect: impl FnOnce() -> Vec<u32>,
+) -> Vec<u32> {
+    let reserved = reserved();
+    let mut incumbents = collect();
+    if reserved && !incumbents.contains(&node_id) {
+        incumbents.push(node_id);
+    }
+    incumbents
+}
+
+#[cfg(test)]
+mod report_order_tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::reported_incumbents;
+
+    /// #4447: a promotion that completes (clearing its reservation) between
+    /// the two reads must not drop this node from the report.
+    #[test]
+    fn reservation_cleared_during_collection_still_reports_self() {
+        let flag = AtomicBool::new(true);
+        let got = reported_incumbents(
+            7,
+            || flag.load(Ordering::SeqCst),
+            || {
+                flag.store(false, Ordering::SeqCst);
+                vec![1]
+            },
+        );
+        assert!(got.contains(&7), "{got:?}");
+    }
+
+    #[test]
+    fn no_duplicate_when_already_incumbent() {
+        assert_eq!(reported_incumbents(7, || true, || vec![7]), vec![7]);
     }
 }
 
