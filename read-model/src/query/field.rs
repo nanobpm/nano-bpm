@@ -91,6 +91,9 @@ pub struct ResourceDecl {
     /// How the cost-scaling guard seeds a field whose declared column is an
     /// expression over several table columns (see [`FieldSeed`]).
     pub seeds: &'static [FieldSeed],
+    /// Redundant prefix terms that let an expression index serve `=`/`IN`
+    /// on a long text field (see [`PrefixGuard`]).
+    pub prefix_guards: &'static [PrefixGuard],
 }
 
 /// How the cost-scaling guard (#3982, #4181) writes table columns so that a
@@ -162,6 +165,75 @@ impl LiteralGuard {
             && values
                 .iter()
                 .all(|v| matches!(v, Value::Int(i) if self.values.contains(i)))
+    }
+}
+
+/// A redundant prefix `WHERE` term the compiler adds to `=`/`IN` on a text
+/// field (#4363).
+///
+/// Values can be long, so a full-value index is large. Instead a family
+/// declares an expression index on [`PrefixGuard::expr`] of the column, and
+/// the compiler emits, next to the full equality, the same expression of the
+/// column compared to the same expression of each bound value. A full match
+/// implies a prefix match, so results are unchanged; SQLite seeks the prefix
+/// index and checks the full equality on the (few) rows it returns.
+#[derive(Clone, Copy, Debug)]
+pub struct PrefixGuard {
+    /// The declared text field (by name) the guard applies to.
+    pub field: &'static str,
+    /// Prefix length in characters (SQLite `substr`).
+    pub len: u32,
+    /// Declared fields (by name) whose pushed `$eq`/`$in` is more selective
+    /// than the prefix: when any is present the prefix term is omitted, so
+    /// that field's own index serves the search (#4363). With no `ANALYZE`
+    /// statistics SQLite otherwise prefers the prefix index and tests every
+    /// row sharing the prefix, a cost growing with unrelated rows.
+    pub unless_eq: &'static [&'static str],
+}
+
+impl PrefixGuard {
+    /// Whether the prefix term is emitted for `predicates` that the compiler
+    /// pushes on `resource`: not when one of [`Self::unless_eq`] is pushed
+    /// as a non-empty `$eq`/`$in`.
+    pub fn applies(&self, resource: &ResourceDecl, predicates: &[crate::query::Predicate]) -> bool {
+        !predicates.iter().any(|p| {
+            matches!(p.op, Op::Eq | Op::In)
+                && !p.values.is_empty()
+                && self.unless_eq.contains(&p.field.as_str())
+                && resource
+                    .field(&p.field)
+                    .is_some_and(|f| f.ops.contains(&p.op))
+        })
+    }
+
+    /// `substr(operand, 1, len)`. An index serving this guard must declare
+    /// exactly `expr(column)` as its column.
+    pub fn expr(&self, operand: &str) -> String {
+        format!("substr({operand}, 1, {})", self.len)
+    }
+
+    /// The prefix term for the bound `values` of an `$eq`/`$in` on `column`
+    /// (non-empty), and its one parameter. A list is bound once more as a
+    /// single JSON array, never once per value, so the term adds one
+    /// parameter whatever the list length and a large `$in` stays under
+    /// SQLite's variable limit (#4400 review).
+    pub fn term(&self, column: &str, values: &[Value]) -> (String, Value) {
+        let lhs = self.expr(column);
+        if let [v] = values {
+            return (format!("{lhs} = {}", self.expr("?")), v.clone());
+        }
+        let list: Vec<serde_json::Value> = values
+            .iter()
+            .map(|v| match v {
+                Value::Null => serde_json::Value::Null,
+                Value::Int(i) => serde_json::Value::from(*i),
+                Value::Text(t) => serde_json::Value::from(t.as_str()),
+            })
+            .collect();
+        (
+            format!("{lhs} IN (SELECT {} FROM json_each(?))", self.expr("value")),
+            Value::Text(serde_json::Value::Array(list).to_string()),
+        )
     }
 }
 

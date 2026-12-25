@@ -83,6 +83,7 @@ pub const PROCESS_INSTANCES: ResourceDecl = ResourceDecl {
             true,
         ),
     ],
+    prefix_guards: &[],
     seeds: &[FieldSeed {
         field: "suspended",
         seed: ExprSeed::NotNull {
@@ -123,6 +124,7 @@ pub const PROCESS_DEFINITIONS: ResourceDecl = ResourceDecl {
             false,
         ),
     ],
+    prefix_guards: &[],
     seeds: &[],
     guards: &[],
 };
