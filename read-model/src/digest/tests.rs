@@ -1,0 +1,461 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test code; the production deny-unwrap gate applies to the library"
+)]
+
+use std::path::{Path, PathBuf};
+
+use rusqlite::{Connection, params};
+
+use super::*;
+use crate::ReadStore;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "nano-rm-digest-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+    fn file(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A current-schema store at `path` holding `n` terminal instances, each with
+/// one completed job, written as the projection would.
+fn seeded_store(path: &Path, n: i64) {
+    drop(ReadStore::open(Some(path)).unwrap());
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch("PRAGMA synchronous = OFF; PRAGMA cache_size = -1000000")
+        .unwrap();
+    let tx = conn.unchecked_transaction().unwrap();
+    for i in 0..n {
+        tx.prepare_cached(
+            "INSERT INTO process_instances (key, process_id, process_definition_id, \
+             process_definition_key, version, state, start_date_ms, has_incident, tags, \
+             end_date_ms) VALUES (?1, 'p', 'p', '9000', 1, 1, ?2, 0, '[]', ?3)",
+        )
+        .unwrap()
+        .execute(params![i + 1, 1_000 + i, 2_000 + i])
+        .unwrap();
+        tx.prepare_cached(
+            "INSERT INTO jobs (key, instance_key, element_instance_key, element_id, job_type, \
+             state, retries, process_definition_id, process_definition_key, created_at_ms, \
+             end_ms) VALUES (?1, ?2, ?3, 't', 'work', 2, 3, 'p', '9000', ?4, ?5)",
+        )
+        .unwrap()
+        .execute(params![
+            1_000_000 + i,
+            i + 1,
+            2_000_000 + i,
+            1_000 + i,
+            1_500 + i
+        ])
+        .unwrap();
+    }
+    tx.execute(
+        "INSERT INTO meta (k, v) VALUES ('exported_position', 42) \
+         ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+        [],
+    )
+    .unwrap();
+    tx.commit().unwrap();
+}
+
+/// An identical copy through SQLite itself (a consistent file image).
+fn copy_store(from: &Path, to: &Path) {
+    let conn = open_for_digest(from).unwrap();
+    conn.execute("VACUUM INTO ?1", [to.to_str().unwrap()])
+        .unwrap();
+}
+
+fn digest_pair(a: &Path, b: &Path) -> (HistoryDigest, HistoryDigest) {
+    let (ca, cb) = (open_for_digest(a).unwrap(), open_for_digest(b).unwrap());
+    let plan = DigestPlan::between(&schema_info(&ca).unwrap(), &schema_info(&cb).unwrap()).unwrap();
+    (digest(&ca, &plan).unwrap(), digest(&cb, &plan).unwrap())
+}
+
+fn exec(path: &Path, sql: &str) {
+    Connection::open(path).unwrap().execute_batch(sql).unwrap();
+}
+
+#[test]
+fn an_identical_copy_digests_equal() {
+    let dir = TempDir::new("copy");
+    let (src, dst) = (dir.file("src.sqlite"), dir.file("dst.sqlite"));
+    seeded_store(&src, 50);
+    copy_store(&src, &dst);
+    let (a, b) = digest_pair(&src, &dst);
+    assert_eq!(a, b);
+    assert_eq!(a.exported_position, 42);
+    let pi = a
+        .tables
+        .iter()
+        .find(|t| t.table == "process_instances")
+        .unwrap();
+    assert_eq!(pi.rows, 50);
+    assert!(
+        a.tables.iter().all(|t| t.table != "meta"),
+        "bookkeeping is excluded"
+    );
+}
+
+#[test]
+fn storage_bookkeeping_does_not_change_the_digest() {
+    let dir = TempDir::new("meta");
+    let (src, dst) = (dir.file("src.sqlite"), dir.file("dst.sqlite"));
+    seeded_store(&src, 5);
+    copy_store(&src, &dst);
+    exec(
+        &dst,
+        "INSERT OR REPLACE INTO meta (k, v) VALUES ('event_waits_backfill_pending', 1); \
+         UPDATE meta SET v = v + 1 WHERE k = 'schema_fingerprint';",
+    );
+    let (a, b) = digest_pair(&src, &dst);
+    assert!(a.mismatches(&b).is_empty());
+}
+
+#[test]
+fn a_missing_row_fails_the_check() {
+    let dir = TempDir::new("missing");
+    let (src, dst) = (dir.file("src.sqlite"), dir.file("dst.sqlite"));
+    seeded_store(&src, 20);
+    copy_store(&src, &dst);
+    exec(&dst, "DELETE FROM jobs WHERE key = 1000007");
+    let (a, b) = digest_pair(&src, &dst);
+    assert_eq!(a.mismatches(&b), vec!["jobs".to_string()]);
+}
+
+#[test]
+fn a_changed_value_fails_the_check() {
+    let dir = TempDir::new("value");
+    let (src, dst) = (dir.file("src.sqlite"), dir.file("dst.sqlite"));
+    seeded_store(&src, 20);
+    copy_store(&src, &dst);
+    exec(&dst, "UPDATE jobs SET retries = 2 WHERE key = 1000003");
+    let (a, b) = digest_pair(&src, &dst);
+    assert_eq!(a.mismatches(&b), vec!["jobs".to_string()]);
+}
+
+#[test]
+fn a_shifted_end_date_fails_the_check() {
+    let dir = TempDir::new("enddate");
+    let (src, dst) = (dir.file("src.sqlite"), dir.file("dst.sqlite"));
+    seeded_store(&src, 20);
+    copy_store(&src, &dst);
+    exec(
+        &dst,
+        "UPDATE process_instances SET end_date_ms = end_date_ms + 1 WHERE key = 4",
+    );
+    let (a, b) = digest_pair(&src, &dst);
+    assert_eq!(a.mismatches(&b), vec!["process_instances".to_string()]);
+}
+
+#[test]
+fn swapped_values_across_rows_fail_the_check() {
+    // The order-independent sum must still bind each value to its row.
+    let dir = TempDir::new("swap");
+    let (src, dst) = (dir.file("src.sqlite"), dir.file("dst.sqlite"));
+    seeded_store(&src, 3);
+    copy_store(&src, &dst);
+    exec(
+        &dst,
+        "UPDATE process_instances SET end_date_ms = 2001 WHERE key = 1; \
+         UPDATE process_instances SET end_date_ms = 2000 WHERE key = 2;",
+    );
+    let (a, b) = digest_pair(&src, &dst);
+    assert_eq!(a.mismatches(&b), vec!["process_instances".to_string()]);
+}
+
+/// Turns a current store into the previous schema version's shape: the
+/// column the latest migration added is dropped and the version rewound.
+fn downgrade_to_previous_version(path: &Path) {
+    let conn = Connection::open(path).unwrap();
+    let current: i64 = conn
+        .query_row("SELECT v FROM meta WHERE k = 'schema_version'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let indexes: Vec<String> = conn
+        .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'index' \
+             AND tbl_name = 'process_definitions' AND sql LIKE '%is_latest%'",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    for ix in indexes {
+        conn.execute_batch(&format!("DROP INDEX \"{ix}\"")).unwrap();
+    }
+    conn.execute_batch(
+        "ALTER TABLE process_definitions DROP COLUMN is_latest; \
+         UPDATE meta SET v = v - 1 WHERE k = 'schema_version';",
+    )
+    .unwrap();
+    // The drift guard ties this helper to the migration it undoes.
+    assert!(MIGRATION_CHANGES.contains(&MigrationChange {
+        version: current,
+        scope: ChangeScope::Column("process_definitions", "is_latest"),
+    }));
+}
+
+fn seed_definitions(path: &Path) {
+    exec(
+        path,
+        "INSERT INTO process_definitions (key, process_id, version, name, xml) \
+         VALUES (9000, 'p', 1, 'P', '<xml/>'), (9001, 'p', 2, 'P', '<xml/>');",
+    );
+}
+
+#[test]
+fn digests_match_across_a_read_model_migration() {
+    let dir = TempDir::new("migrate");
+    let (old, copy) = (dir.file("old.sqlite"), dir.file("copy.sqlite"));
+    seeded_store(&old, 30);
+    seed_definitions(&old);
+    downgrade_to_previous_version(&old);
+    // The standby runs the newer release: its copy of the older store is
+    // migrated (and `is_latest` backfilled) when it opens.
+    copy_store(&old, &copy);
+    drop(ReadStore::open(Some(&copy)).unwrap());
+    let (co, cc) = (
+        open_for_digest(&old).unwrap(),
+        open_for_digest(&copy).unwrap(),
+    );
+    let (so, sc) = (schema_info(&co).unwrap(), schema_info(&cc).unwrap());
+    assert_eq!(sc.version, so.version + 1, "the copy was migrated");
+    let plan = DigestPlan::between(&so, &sc).unwrap();
+    assert_eq!(
+        plan,
+        DigestPlan::between(&sc, &so).unwrap(),
+        "the plan is symmetric"
+    );
+    assert!(!plan.tables["process_definitions"].contains("is_latest"));
+    assert!(plan.tables["process_definitions"].contains("version"));
+    let (a, b) = (digest(&co, &plan).unwrap(), digest(&cc, &plan).unwrap());
+    assert!(
+        a.mismatches(&b).is_empty(),
+        "mismatches: {:?}",
+        a.mismatches(&b)
+    );
+
+    // ...and the normalized check still catches a divergence.
+    drop(cc);
+    exec(
+        &copy,
+        "UPDATE process_instances SET end_date_ms = end_date_ms + 1 WHERE key = 7",
+    );
+    let b = digest_file(&copy, &plan).unwrap();
+    assert_eq!(a.mismatches(&b), vec!["process_instances".to_string()]);
+}
+
+#[test]
+fn the_full_digest_covers_a_backfilled_column_within_one_version() {
+    let dir = TempDir::new("full");
+    let (src, dst) = (dir.file("src.sqlite"), dir.file("dst.sqlite"));
+    seeded_store(&src, 2);
+    seed_definitions(&src);
+    copy_store(&src, &dst);
+    exec(
+        &dst,
+        "UPDATE process_definitions SET is_latest = 1 - is_latest WHERE key = 9000",
+    );
+    let (a, b) = digest_pair(&src, &dst);
+    assert_eq!(a.mismatches(&b), vec!["process_definitions".to_string()]);
+}
+
+#[test]
+fn a_digest_does_not_block_the_writer() {
+    let dir = TempDir::new("nostall");
+    let src = dir.file("src.sqlite");
+    seeded_store(&src, 10);
+    let reader = open_for_digest(&src).unwrap();
+    let plan = DigestPlan::full(&schema_info(&reader).unwrap());
+    // Hold the digest's read snapshot open while a writer commits.
+    reader.execute_batch("BEGIN DEFERRED").unwrap();
+    let before = digest_in_txn(&reader, &plan).unwrap();
+    let writer = Connection::open(&src).unwrap();
+    writer
+        .execute("UPDATE jobs SET retries = 0 WHERE key = 1000001", [])
+        .unwrap();
+    let during = digest_in_txn(&reader, &plan).unwrap();
+    reader.execute_batch("COMMIT").unwrap();
+    assert_eq!(before, during, "the digest reads one consistent snapshot");
+    let after = digest(&reader, &plan).unwrap();
+    assert_eq!(after.mismatches(&before), vec!["jobs".to_string()]);
+}
+
+// ---- the migration-declaration drift guard ----
+
+/// `(constant name, value)` of every `const X_SCHEMA_VERSION: i64 = N;`.
+fn version_constants(src: &str) -> BTreeMap<String, i64> {
+    src.lines()
+        .filter_map(|l| {
+            let rest = l.trim().strip_prefix("const ")?;
+            let (name, value) = rest.split_once(": i64 = ")?;
+            let value = value.strip_suffix(';')?.trim().parse().ok()?;
+            name.ends_with("SCHEMA_VERSION")
+                .then(|| (name.to_string(), value))
+        })
+        .collect()
+}
+
+/// The constants named by version gates `stored_version.is_none_or(|v| v < X)`.
+fn gated_constants(src: &str) -> BTreeSet<String> {
+    const GATE: &str = "stored_version.is_none_or(|v| v < ";
+    src.match_indices(GATE)
+        .filter_map(|(i, _)| {
+            let tail = &src[i + GATE.len()..];
+            let end = tail.find(')')?;
+            Some(tail[..end].trim().to_string())
+        })
+        .collect()
+}
+
+#[test]
+fn every_gated_migration_declares_its_changes() {
+    let src = include_str!("../store.rs");
+    let consts = version_constants(src);
+    let gates = gated_constants(src);
+    assert!(
+        gates.len() >= 15,
+        "the gate scan found too few gates: {gates:?}"
+    );
+    for gate in &gates {
+        let version = consts
+            .get(gate)
+            .unwrap_or_else(|| panic!("gate constant {gate} has no `const {gate}: i64 = N;`"));
+        assert!(
+            MIGRATION_CHANGES.iter().any(|c| c.version == *version),
+            "the migration gated on {gate} (v{version}) declares no change in \
+             MIGRATION_CHANGES (read-model/src/digest.rs): list the columns it rewrites or \
+             backfills, or the table whose rows it adds or removes"
+        );
+    }
+    // No stale declaration: every declared version is a real gate.
+    let gated_versions: BTreeSet<i64> = gates
+        .iter()
+        .filter_map(|g| consts.get(g))
+        .copied()
+        .collect();
+    for change in MIGRATION_CHANGES {
+        assert!(
+            gated_versions.contains(&change.version),
+            "{change:?} names a version no migration gates on"
+        );
+    }
+}
+
+#[test]
+fn every_declared_table_and_column_exists_in_the_schema() {
+    let dir = TempDir::new("declared");
+    let path = dir.file("s.sqlite");
+    drop(ReadStore::open(Some(&path)).unwrap());
+    let info = schema_info(&open_for_digest(&path).unwrap()).unwrap();
+    for change in MIGRATION_CHANGES {
+        match change.scope {
+            ChangeScope::Column(t, c) => assert!(
+                info.tables.get(t).is_some_and(|cols| cols.contains(c)),
+                "{change:?}: {t}.{c} is not in the schema"
+            ),
+            ChangeScope::Table(t) => {
+                assert!(info.tables.contains_key(t), "{change:?}: no table {t}")
+            }
+            ChangeScope::AllTables => {}
+        }
+    }
+}
+
+#[test]
+fn no_plan_spans_the_deletion_reconcile() {
+    let a = SchemaInfo {
+        version: 29,
+        tables: BTreeMap::from([("jobs".to_string(), BTreeSet::from(["key".to_string()]))]),
+    };
+    let b = SchemaInfo {
+        version: 31,
+        ..a.clone()
+    };
+    assert_eq!(DigestPlan::between(&a, &b), None);
+}
+
+// ---- measurement (run by hand: `cargo test --release --lib digest_cost -- --ignored --nocapture`) ----
+
+#[cfg(target_os = "linux")]
+fn proc_status_kb(field: &str) -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .unwrap()
+        .lines()
+        .find_map(|l| {
+            l.strip_prefix(field)?
+                .trim()
+                .strip_suffix("kB")?
+                .trim()
+                .parse()
+                .ok()
+        })
+        .unwrap()
+}
+
+/// Time and peak memory of a full digest over a store with one million jobs
+/// (and one million instances), reported in the PR for #4332.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "measurement: seeds a million-job store"]
+fn digest_cost_on_a_million_jobs() {
+    let dir = TempDir::new("million");
+    let path = dir.file("big.sqlite");
+    let seed = std::time::Instant::now();
+    seeded_store(&path, 1_000_000);
+    let bytes = std::fs::metadata(&path).unwrap().len();
+    eprintln!(
+        "seeded 1,000,000 instances + jobs in {:?} ({} MiB)",
+        seed.elapsed(),
+        bytes >> 20
+    );
+    // Sample RSS while the digest runs: its peak above the starting RSS is
+    // what the digest itself holds (the seed's watermark would hide it).
+    let rss_before = proc_status_kb("VmRSS:");
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sampler = {
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            let mut peak = 0;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                peak = peak.max(proc_status_kb("VmRSS:"));
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            peak
+        })
+    };
+    let start = std::time::Instant::now();
+    let conn = open_for_digest(&path).unwrap();
+    let plan = DigestPlan::full(&schema_info(&conn).unwrap());
+    let d = digest(&conn, &plan).unwrap();
+    let elapsed = start.elapsed();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let peak = sampler.join().unwrap();
+    let jobs = d.tables.iter().find(|t| t.table == "jobs").unwrap();
+    assert_eq!(jobs.rows, 1_000_000);
+    eprintln!(
+        "read-model digest: {elapsed:?}, RSS before {rss_before} kB, peak {peak} kB \
+         (+{} kB)",
+        peak.saturating_sub(rss_before)
+    );
+}

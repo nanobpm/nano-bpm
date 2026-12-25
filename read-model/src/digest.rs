@@ -1,0 +1,377 @@
+//! Read-model consistency digests (ADR 0074 section 4, #4332).
+//!
+//! A standby is `ready` only when its history equals the source's at one
+//! journal position both sides name. Per table, the digest is the row count
+//! plus a hash of every row's values, timestamps included, so a history with
+//! the right rows but a shifted `end_date_ms` fails the check.
+//!
+//! Two plans decide what is hashed ([`DigestPlan`]):
+//!
+//! * **Full** (same schema version on both sides): every column of every
+//!   history table.
+//! * **Normalized** (different schema versions): only the tables and columns
+//!   both schemas define, minus the columns a migration between the two
+//!   versions rewrites or backfills ([`MIGRATION_CHANGES`]). The newer side ran
+//!   that migration and the older side did not, so those values cannot be
+//!   compared; every other value is still compared exactly.
+//!
+//! Storage bookkeeping is never hashed: the `meta` table (schema version,
+//! fingerprint, backfill flags, cursors), SQLite's own tables and migration
+//! scratch tables ([`is_bookkeeping_table`]).
+//!
+//! **Bounded memory, no stall.** Rows stream through one prepared statement
+//! and fold into an order-independent sum of row hashes, so nothing is sorted
+//! or buffered whatever the table size. [`digest_file`] reads through its own
+//! read-only connection inside one read transaction: in WAL mode that is a
+//! consistent snapshot which never blocks the writer or other readers.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use nanobpmn_engine_core::digest::{ConsistencyHasher, DIGEST_FORMAT};
+use rusqlite::types::ValueRef;
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
+
+/// Where a migration's change lands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChangeScope {
+    /// One column's values are rewritten or backfilled.
+    Column(&'static str, &'static str),
+    /// Rows of the table are added or removed (a backfill from the engine
+    /// snapshot or the journal): the whole table is incomparable.
+    Table(&'static str),
+    /// Rows may change in any table (a reconcile that deletes across tables).
+    AllTables,
+}
+
+/// A data migration's declared effect: running the read-model migration
+/// gated on `stored_version < version` changes `scope`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MigrationChange {
+    pub version: i64,
+    pub scope: ChangeScope,
+}
+
+const fn col(version: i64, table: &'static str, column: &'static str) -> MigrationChange {
+    MigrationChange {
+        version,
+        scope: ChangeScope::Column(table, column),
+    }
+}
+
+const fn table(version: i64, table: &'static str) -> MigrationChange {
+    MigrationChange {
+        version,
+        scope: ChangeScope::Table(table),
+    }
+}
+
+/// Every data change the read-model migration makes, by the schema version
+/// that gates it. A purely additive column (added by the reconcile with its
+/// schema default and not rewritten) needs no entry: the normalized plan only
+/// compares columns both sides define.
+///
+/// **Keep in sync with `ensure_schema`'s version-gated blocks**: the test
+/// `every_gated_migration_declares_its_changes` fails when a gate has no
+/// entry here, or an entry names a table or column the schema lacks.
+pub const MIGRATION_CHANGES: &[MigrationChange] = &[
+    // Flags an engine-state backfill of the waits armed before the upgrade.
+    table(9, "event_waits"),
+    col(12, "jobs", "last_event_identity_ms"),
+    col(13, "jobs", "last_event_position"),
+    col(14, "jobs", "created_at_ms"),
+    // Flags an engine-state backfill and re-keys legacy start correlations.
+    table(15, "message_start_subscriptions"),
+    col(15, "correlated_message_subscriptions", "subscription_key"),
+    col(16, "message_start_subscriptions", "last_event_position"),
+    col(21, "message_subscriptions", "last_event_position"),
+    col(22, "variables", "key"),
+    // Backfills decision versions and flags the retained-definition backfill.
+    table(29, "decision_requirements_versions"),
+    table(29, "decision_definition_versions"),
+    table(29, "process_definitions"),
+    table(29, "retained_definition_xml"),
+    // Reconciles the engine's deletions across every history table.
+    MigrationChange {
+        version: 30,
+        scope: ChangeScope::AllTables,
+    },
+    col(34, "user_tasks", "completion_date_ms"),
+    col(37, "definition_elements", "element_type"),
+    col(37, "element_instances", "element_type"),
+    col(38, "paced_message_correlations", "business_id"),
+    col(38, "paced_message_correlations", "business_id_captured"),
+    col(40, "decision_instances", "event_position"),
+    // Flags a taken-flow backfill from the surviving journal.
+    table(41, "sequence_flows_taken"),
+    table(41, "sequence_flow_ids_taken"),
+    // Enriches FAIL entries and flags the archived-owner backfill.
+    table(42, "audit_logs"),
+    col(45, "process_instances", "end_date_ms"),
+    col(53, "decision_instances", "decision_instance_key"),
+    col(54, "process_definitions", "is_latest"),
+];
+
+/// Storage bookkeeping a digest never covers: the `meta` table, SQLite's own
+/// tables and migration scratch tables.
+pub fn is_bookkeeping_table(name: &str) -> bool {
+    name == "meta"
+        || name == "reseed_business_ids"
+        || name.starts_with("sqlite_")
+        || name.starts_with("__")
+}
+
+/// One side's schema: its version and the columns of each history table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SchemaInfo {
+    pub version: i64,
+    pub tables: BTreeMap<String, BTreeSet<String>>,
+}
+
+/// Reads the schema version and the history tables' columns.
+pub fn schema_info(conn: &Connection) -> rusqlite::Result<SchemaInfo> {
+    let version = meta_value(conn, "schema_version")?.unwrap_or(0);
+    let mut tables = BTreeMap::new();
+    let names: Vec<String> = {
+        let mut stmt =
+            conn.prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    for name in names {
+        if is_bookkeeping_table(&name) {
+            continue;
+        }
+        let mut stmt = conn.prepare("SELECT name FROM pragma_table_info(?1)")?;
+        let cols = stmt
+            .query_map([&name], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<BTreeSet<String>>>()?;
+        tables.insert(name, cols);
+    }
+    Ok(SchemaInfo { version, tables })
+}
+
+fn meta_value(conn: &Connection, key: &str) -> rusqlite::Result<Option<i64>> {
+    let has_meta: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_meta {
+        return Ok(None);
+    }
+    conn.query_row("SELECT v FROM meta WHERE k = ?1", [key], |r| r.get(0))
+        .optional()
+}
+
+/// The tables and columns a digest hashes. Both peers derive the same plan
+/// from the two [`SchemaInfo`]s, so their digests are comparable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DigestPlan {
+    pub tables: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl DigestPlan {
+    /// Every column of every history table (same schema version).
+    pub fn full(schema: &SchemaInfo) -> Self {
+        Self {
+            tables: schema.tables.clone(),
+        }
+    }
+
+    /// The plan two peers compare: full when their versions match, otherwise
+    /// the normalized projection. Symmetric in its arguments.
+    ///
+    /// `None` when a migration between the two versions may change rows in
+    /// any table ([`ChangeScope::AllTables`]): no projection is comparable,
+    /// and a check must fail rather than pass on an empty plan.
+    pub fn between(a: &SchemaInfo, b: &SchemaInfo) -> Option<Self> {
+        if a.version == b.version && a.tables == b.tables {
+            return Some(Self::full(a));
+        }
+        let (low, high) = (a.version.min(b.version), a.version.max(b.version));
+        let changes: Vec<&ChangeScope> = MIGRATION_CHANGES
+            .iter()
+            .filter(|c| c.version > low && c.version <= high)
+            .map(|c| &c.scope)
+            .collect();
+        if changes.contains(&&ChangeScope::AllTables) {
+            return None;
+        }
+        let mut tables = BTreeMap::new();
+        for (name, cols_a) in &a.tables {
+            let Some(cols_b) = b.tables.get(name) else {
+                continue;
+            };
+            if changes
+                .iter()
+                .any(|s| matches!(s, ChangeScope::Table(t) if *t == name))
+            {
+                continue;
+            }
+            let cols: BTreeSet<String> = cols_a
+                .intersection(cols_b)
+                .filter(|c| {
+                    !changes.iter().any(|s| {
+                        matches!(s, ChangeScope::Column(t, cc) if *t == name && *cc == c.as_str())
+                    })
+                })
+                .cloned()
+                .collect();
+            if !cols.is_empty() {
+                tables.insert(name.clone(), cols);
+            }
+        }
+        Some(Self { tables })
+    }
+}
+
+/// One table's digest: its row count and the hash of its rows' values.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableDigest {
+    pub table: String,
+    pub rows: u64,
+    pub digest: u128,
+}
+
+/// A read model's digest at one journal position.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistoryDigest {
+    /// `meta.exported_position` in the snapshot the digest read: the journal
+    /// position the history reflects. Compare digests only at equal positions.
+    pub exported_position: i64,
+    pub tables: Vec<TableDigest>,
+}
+
+impl HistoryDigest {
+    /// The tables whose count or values differ from `other` (or exist on one
+    /// side only). Empty when the histories match.
+    pub fn mismatches(&self, other: &HistoryDigest) -> Vec<String> {
+        let ours: BTreeMap<&str, &TableDigest> =
+            self.tables.iter().map(|t| (t.table.as_str(), t)).collect();
+        let theirs: BTreeMap<&str, &TableDigest> =
+            other.tables.iter().map(|t| (t.table.as_str(), t)).collect();
+        let names: BTreeSet<&str> = ours.keys().chain(theirs.keys()).copied().collect();
+        names
+            .into_iter()
+            .filter(|n| ours.get(n) != theirs.get(n))
+            .map(str::to_string)
+            .collect()
+    }
+}
+
+fn quote(ident: &str) -> String {
+    format!("\"{}\"", ident.replace('"', "\"\""))
+}
+
+fn hash_value(h: &mut ConsistencyHasher, v: ValueRef<'_>) {
+    match v {
+        ValueRef::Null => h.update(&[0]),
+        ValueRef::Integer(i) => {
+            h.update(&[1]);
+            h.update(&i.to_le_bytes());
+        }
+        ValueRef::Real(f) => {
+            h.update(&[2]);
+            h.update(&f.to_bits().to_le_bytes());
+        }
+        ValueRef::Text(t) => {
+            h.update(&[3]);
+            h.update_field(t);
+        }
+        ValueRef::Blob(b) => {
+            h.update(&[4]);
+            h.update_field(b);
+        }
+    }
+}
+
+/// Digests one table over `columns`, streaming its rows.
+fn digest_table(
+    conn: &Connection,
+    name: &str,
+    columns: &BTreeSet<String>,
+) -> rusqlite::Result<TableDigest> {
+    let select = columns
+        .iter()
+        .map(|c| quote(c))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut stmt = conn.prepare(&format!("SELECT {select} FROM {}", quote(name)))?;
+    let width = columns.len();
+    let mut rows = stmt.query([])?;
+    let mut count: u64 = 0;
+    let mut sum: u128 = 0;
+    while let Some(row) = rows.next()? {
+        let mut h = ConsistencyHasher::new();
+        for i in 0..width {
+            hash_value(&mut h, row.get_ref(i)?);
+        }
+        // Re-hash the row hash so the order-independent sum mixes well.
+        let mut mixed = ConsistencyHasher::new();
+        mixed.update(&h.finish().to_le_bytes());
+        sum = sum.wrapping_add(mixed.finish());
+        count = count.saturating_add(1);
+    }
+    let mut table_hash = ConsistencyHasher::new();
+    table_hash.update(&u64::from(DIGEST_FORMAT).to_le_bytes());
+    table_hash.update_field(name.as_bytes());
+    for c in columns {
+        table_hash.update_field(c.as_bytes());
+    }
+    table_hash.update(&count.to_le_bytes());
+    table_hash.update(&sum.to_le_bytes());
+    Ok(TableDigest {
+        table: name.to_string(),
+        rows: count,
+        digest: table_hash.finish(),
+    })
+}
+
+/// Digests the history on `conn` under `plan`, inside one read transaction
+/// so every table and the position come from the same snapshot.
+///
+/// `conn` should be a connection of its own (see [`digest_file`]): the
+/// transaction holds a read snapshot for the digest's duration, which in WAL
+/// mode never blocks writers, but a shared connection would serialise its
+/// other users behind the scan.
+pub fn digest(conn: &Connection, plan: &DigestPlan) -> rusqlite::Result<HistoryDigest> {
+    conn.execute_batch("BEGIN DEFERRED")?;
+    let result = digest_in_txn(conn, plan);
+    let end = conn.execute_batch("COMMIT");
+    let out = result?;
+    end?;
+    Ok(out)
+}
+
+fn digest_in_txn(conn: &Connection, plan: &DigestPlan) -> rusqlite::Result<HistoryDigest> {
+    let exported_position = meta_value(conn, "exported_position")?.unwrap_or(0);
+    let mut tables = Vec::with_capacity(plan.tables.len());
+    for (name, cols) in &plan.tables {
+        tables.push(digest_table(conn, name, cols)?);
+    }
+    Ok(HistoryDigest {
+        exported_position,
+        tables,
+    })
+}
+
+/// Opens `path` read-only on a connection of its own.
+pub fn open_for_digest(path: &Path) -> rusqlite::Result<Connection> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    Ok(conn)
+}
+
+/// Digests the read-model file at `path` under `plan` through a read-only
+/// connection of its own, without stalling the store's readers or writer.
+pub fn digest_file(path: &Path, plan: &DigestPlan) -> rusqlite::Result<HistoryDigest> {
+    digest(&open_for_digest(path)?, plan)
+}
+
+#[cfg(test)]
+#[path = "digest/tests.rs"]
+mod tests;

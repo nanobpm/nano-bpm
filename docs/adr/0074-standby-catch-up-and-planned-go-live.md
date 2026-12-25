@@ -226,8 +226,13 @@ The standby reports lag in events and bytes, and `ready` only when:
   history projection: the `meta` table and other storage bookkeeping are excluded, and each table
   contributes only the columns both release schemas define, with columns a migration backfills
   compared after the same backfill runs on both sides. Same-release checks use the full digest.
-  **(open)** Defining both projections (engine and read-model), and how a migration declares which
-  columns it changes, is issue I3.
+  **(settled by I3, #4332)** The engine projections are `engine-core/src/digest.rs`
+  (`full_engine_digest`, `neutral_engine_digest`). The read-model projection is
+  `read-model/src/digest.rs`: each version-gated migration declares the columns it rewrites, or the
+  table whose rows it adds or removes, in `MIGRATION_CHANGES` (a test fails on an undeclared
+  gate). Across versions a declared column is left out, because only the newer side ran its
+  backfill. A migration that may delete rows in any table (v30) makes the two versions
+  incomparable, and the check fails instead of comparing an empty projection.
 
 ### 5. Go-live state machine and the durable fence
 
