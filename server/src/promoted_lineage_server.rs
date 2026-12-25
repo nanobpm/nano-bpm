@@ -648,17 +648,26 @@ impl ServerImpl {
         req: &crate::raft_net::RaftRpcRequest,
     ) -> Result<(), String> {
         self.release_adoption_pin_once_voter(p, part).await;
-        let pinned = self.receiver_adopted_for(p).is_some();
+        let pin = self.receiver_adopted_for(p);
+        let pinned = pin.is_some();
         if !pinned {
             return Ok(());
         }
         let sender = crate::raft_net::sender_of(req);
-        let register_leader = self
+        let register = self
             .promotion_epoch
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&p)
-            .map(|(_, leader)| *leader);
+            .copied();
+        let register_leader = register.map(|(_, leader)| leader);
+        // #4303 review: a hand-off pin names its incumbent even when the
+        // register does not (no prior promotion announcement).
+        let pin_leader = crate::adopted_lineage_guard::pin_leader_admitted(
+            register,
+            pin,
+            crate::fence::NO_LEADER,
+        );
         let members: Vec<u64> = part
             .raft
             .with_raft_state(|s| {
@@ -669,7 +678,9 @@ impl ServerImpl {
             })
             .await
             .map_err(|e| format!("cannot read the membership of partition {p}: {e}"))?;
-        if crate::adopted_lineage_guard::refuses(pinned, register_leader, &members, sender) {
+        if crate::adopted_lineage_guard::refuses(pinned, register_leader, &members, sender)
+            && crate::adopted_lineage_guard::refuses(pinned, pin_leader, &members, sender)
+        {
             return Err(format!(
                 "raft rpc from node {sender:?} refused: partition {p} follows the adopted \
                  lineage of node {register_leader:?}, and the sender is outside it (#3704)"
@@ -970,6 +981,22 @@ impl ServerImpl {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(p, Arc::downgrade(part));
+    }
+
+    /// Ends this node's hand-off attempt of `p` (#3479 / #4303 review): the
+    /// single place that forgets both its in-memory reservation and its
+    /// durable-receiver registration, so neither outlives the attempt. A
+    /// later hand-off (possibly from a different incumbent) then never
+    /// confirms on a receiver built for this one, and rebuilds its own.
+    pub(crate) fn end_handoff_attempt(&self, p: u64) {
+        self.handoff_reservation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&p);
+        self.durable_handoff_receiver
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&p);
     }
 
     /// Whether `core` is the durable receiver built for a hand-off of `p`

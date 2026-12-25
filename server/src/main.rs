@@ -28056,10 +28056,7 @@ impl ServerImpl {
         // The hand-off finished: retire its reservation, so a LATER hand-off
         // (possibly from a different incumbent offering the same epoch) never
         // reuses this one's `(epoch, requester)` identity (#3479 review).
-        self.handoff_reservation
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&partition);
+        self.end_handoff_attempt(partition);
         self.handoff_pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -28110,10 +28107,7 @@ impl ServerImpl {
             pending.remove(&partition);
             // A clean failure ends this hand-off: a later attempt is a new
             // hand-off and must not reuse its reservation (#3479 review).
-            self.handoff_reservation
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&partition);
+            self.end_handoff_attempt(partition);
         }
     }
 

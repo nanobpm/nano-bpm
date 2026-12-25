@@ -85,6 +85,28 @@ pub(crate) fn pin_before_publish(
     }
 }
 
+/// The leader of the receiver's own adoption pin that the sender guard also
+/// admits (#4303 review). Pure. A hand-off reserved with no prior promotion
+/// announcement pins the incumbent while the promotion register is absent or
+/// names another leader; without this the guard would refuse the
+/// incumbent's snapshot and append RPCs to the empty receiver, so it could
+/// never catch up. Only a pin at least as new as the register counts: a
+/// newer adoption the register already records keeps fencing an older pin.
+pub(crate) fn pin_leader_admitted(
+    register: Option<(u64, u64)>,
+    pin: Option<(u64, u64)>,
+    no_leader: u64,
+) -> Option<u64> {
+    let (pin_epoch, pin_leader) = pin?;
+    if pin_leader == no_leader {
+        return None;
+    }
+    match register {
+        Some((reg_epoch, _)) if reg_epoch > pin_epoch => None,
+        _ => Some(pin_leader),
+    }
+}
+
 /// Whether a fresh receiver rebuilt for a reserved hand-off target goes onto
 /// an EMPTY durable log (#4303 review). Pure. Always, unless the node is a
 /// durable voter (whose log is resumed, never discarded): a volatile
@@ -235,9 +257,9 @@ pub(crate) fn recovered_core_is_handoff_receiver(
 mod tests {
     use super::{
         PinRelease, RecordState, discard_old_log_after_publish, fresh_receiver_goes_durable,
-        is_durable_handoff_target, pin_advances, pin_before_publish, pin_release,
-        recovered_core_is_handoff_receiver, recovery_rebuild, refuses, sole_voter_election_blocked,
-        volatile_voter_refuses_recovery,
+        is_durable_handoff_target, pin_advances, pin_before_publish, pin_leader_admitted,
+        pin_release, recovered_core_is_handoff_receiver, recovery_rebuild, refuses,
+        sole_voter_election_blocked, volatile_voter_refuses_recovery,
     };
 
     /// #4280 review: only a non-adopted disposable-mode voter whose core ran
@@ -425,6 +447,19 @@ mod tests {
     fn a_member_of_the_adopted_lineage_is_accepted() {
         assert!(!refuses(true, Some(3), &[3, 1], Some(1)));
         assert!(refuses(true, Some(3), &[3, 1], Some(2)));
+    }
+
+    /// #4303 review: a hand-off pin with no (or an older) register admits
+    /// the incumbent it names; a newer register keeps fencing it.
+    #[test]
+    fn a_handoff_pin_admits_its_incumbent_unless_a_newer_register_fences_it() {
+        const NL: u64 = u64::MAX;
+        assert_eq!(pin_leader_admitted(None, Some((6, 3)), NL), Some(3));
+        assert_eq!(pin_leader_admitted(Some((4, 1)), Some((6, 3)), NL), Some(3));
+        assert_eq!(pin_leader_admitted(Some((6, 1)), Some((6, 3)), NL), Some(3));
+        assert_eq!(pin_leader_admitted(Some((7, 1)), Some((6, 3)), NL), None);
+        assert_eq!(pin_leader_admitted(None, Some((6, NL)), NL), None);
+        assert_eq!(pin_leader_admitted(Some((1, 1)), None, NL), None);
     }
 
     /// Exhaustive up to 4 nodes: refusal happens exactly when pinned and the

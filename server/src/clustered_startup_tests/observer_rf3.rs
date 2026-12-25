@@ -3957,3 +3957,36 @@ async fn a_committed_promotion_keeps_a_newer_adoption_pin() {
     assert_eq!(node.receiver_adopted_for(p), None, "superseded pin cleared");
     shutdown_cluster(&nodes, handles).await;
 }
+
+/// #4303 review: the durable-receiver registration ends with the hand-off
+/// attempt (a completion or a clean failure), so a later hand-off from a
+/// different incumbent can never confirm on a receiver built for this one.
+/// Red before the fix: the Weak registration survived the completion.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_handoff_receiver_registration_ends_with_the_attempt() {
+    let (nodes, _peers, handles) = boot_observer_cluster(ReplicationMode::LeaderDurable).await;
+    let node = &nodes[1];
+    let topology = node.engine.topology();
+    let p = (0..3u64)
+        .find(|p| topology.leader_of(*p) == topology.node_id)
+        .expect("an owned partition");
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(node, root.path());
+    let observer = u64::from(OBSERVER);
+    assert!(node.handle_promotion(p, 99, observer).await, "adopted");
+    node.handle_handoff_ack(p, 99, true, Some(observer)).await;
+    let receiver = node.raft_registry().get(p).expect("hand-off receiver");
+    assert!(node.is_durable_handoff_receiver(p, &receiver), "registered");
+    node.handle_handoff_failed(p, false, "test".into()).await;
+    assert!(
+        !node.is_durable_handoff_receiver(p, &receiver),
+        "a clean failure ends the registration"
+    );
+    node.note_durable_handoff_receiver(p, &receiver);
+    node.handle_handoff_complete(p, 100, 1).await;
+    assert!(
+        !node.is_durable_handoff_receiver(p, &receiver),
+        "a completion ends the registration"
+    );
+    shutdown_cluster(&nodes, handles).await;
+}
