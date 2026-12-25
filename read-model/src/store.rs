@@ -4257,6 +4257,15 @@ fn copy_terminal_rows(conn: &Connection, keys: &[Key]) -> rusqlite::Result<()> {
                 [],
             )?;
         }
+        if !capture_incomplete_filter(conn, "terminal_archive", "key")?.is_empty() {
+            conn.execute(
+                &format!(
+                    "DELETE FROM terminal_archive.{CAPTURE_INCOMPLETE} \
+                     WHERE key IN (SELECT key FROM _terminal_copy)"
+                ),
+                [],
+            )?;
+        }
         conn.execute_batch("DELETE FROM _terminal_copy")?;
         Ok(())
     }
@@ -4608,6 +4617,10 @@ fn capture_terminal_hold(
         }
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let body = (|| -> rusqlite::Result<i64> {
+            conn.execute_batch(&format!(
+                "CREATE TABLE IF NOT EXISTS terminal_archive.{CAPTURE_INCOMPLETE} \
+                 (key INTEGER PRIMARY KEY)"
+            ))?;
             for &(key, mut stage, mut cursor) in &pending {
                 if rows >= max_rows {
                     break;
@@ -4618,6 +4631,16 @@ fn capture_terminal_hold(
                     // capture now; a later (settled) completion queues it.
                     progress.push((key, None, None));
                     continue;
+                }
+                if stage < TERMINAL_CAPTURE_PARENT_STAGE && rows < max_rows {
+                    // A first capture: mark it in the archive transaction
+                    // that writes its first dependent rows.
+                    conn.prepare_cached(&format!(
+                        "INSERT OR IGNORE INTO terminal_archive.{CAPTURE_INCOMPLETE} (key) \
+                         SELECT ?1 WHERE NOT EXISTS (SELECT 1 FROM \
+                         terminal_archive.process_instances WHERE key = ?1)"
+                    ))?
+                    .execute(params![key])?;
                 }
                 while stage < TERMINAL_CAPTURE_DONE && rows < max_rows {
                     if stage == TERMINAL_CAPTURE_PARENT_STAGE {
@@ -4635,6 +4658,10 @@ fn capture_terminal_hold(
                             ),
                             params![key],
                         )?;
+                        conn.prepare_cached(&format!(
+                            "DELETE FROM terminal_archive.{CAPTURE_INCOMPLETE} WHERE key = ?1"
+                        ))?
+                        .execute(params![key])?;
                         stage = TERMINAL_CAPTURE_DONE;
                         cursor = None;
                         break;
@@ -4745,6 +4772,48 @@ fn pending_capture_sqls() -> [String; 3] {
         format!("{cols} WHERE stage = {done} AND epoch < ?1 LIMIT ?2"),
         format!("{cols} WHERE stage = {done} AND epoch > ?1 LIMIT ?2"),
     ]
+}
+
+/// The archive table marking an instance whose FIRST capture is in progress
+/// (#4467 review): a chunked capture writes the dependent rows in earlier
+/// transactions than the instance row, so until the instance row lands these
+/// rows have no parent in the archive. The mark is written in the same
+/// archive transaction as the first chunk and removed in the one that writes
+/// the instance row; every archive reader skips the marked key's dependent
+/// rows ([`capture_incomplete_filter`]), except the ones archived
+/// independently of the instance ([`archived_independently`]). A re-capture
+/// (the instance row is already archived) is never marked: hiding it would
+/// lose the older complete version on a rebuild.
+const CAPTURE_INCOMPLETE: &str = "capture_incomplete";
+
+/// Whether `table`'s archived rows are written independently of the
+/// instance's capture (the cross-shard correlation write-through,
+/// [`archive_pending_correlations`]) and so stay visible while it is marked.
+fn archived_independently(table: &str) -> bool {
+    table == "correlated_message_subscriptions"
+}
+
+/// The SQL condition (` AND …`, or empty when `schema` has no marks table)
+/// that hides the dependent rows of an instance whose first capture is
+/// incomplete ([`CAPTURE_INCOMPLETE`]). `column` is the row's instance key.
+fn capture_incomplete_filter(
+    conn: &Connection,
+    schema: &str,
+    column: &str,
+) -> rusqlite::Result<String> {
+    let exists = conn
+        .query_row(
+            &format!("SELECT 1 FROM {schema}.sqlite_master WHERE type = 'table' AND name = ?1"),
+            params![CAPTURE_INCOMPLETE],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    Ok(if exists {
+        format!(" AND {column} NOT IN (SELECT key FROM {schema}.{CAPTURE_INCOMPLETE})")
+    } else {
+        String::new()
+    })
 }
 
 /// Whether any capture has work left. Without a live epoch (invalidated, or
@@ -8588,10 +8657,18 @@ impl ReadStore {
                     // row: restore without it and mint fresh ones (#3871).
                     cols = without_column(&cols, "decision_instance_key");
                 }
+                // #4467 review: never restore the parentless rows of an
+                // incomplete first capture.
+                let hide = if archived_independently(table) {
+                    String::new()
+                } else {
+                    capture_incomplete_filter(&conn, "terminal_archive", "instance_key")?
+                };
                 conn.execute(
                     &format!(
                         "INSERT OR IGNORE INTO main.{table} ({cols}) \
-                         SELECT {cols} FROM terminal_archive.{table} ORDER BY rowid"
+                         SELECT {cols} FROM terminal_archive.{table} WHERE 1{hide} \
+                         ORDER BY rowid"
                     ),
                     [],
                 )?;
@@ -10995,9 +11072,10 @@ impl ReadStore {
             live.iter().map(|r| r.instance_key).collect();
         let conn =
             Connection::open_with_flags(archive, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let hide = capture_incomplete_filter(&conn, "main", "instance_key")?;
         let sql = format!(
             "SELECT {DECISION_INSTANCE_COLS} FROM decision_instances \
-             WHERE decision_evaluation_key = ?1 ORDER BY idx"
+             WHERE decision_evaluation_key = ?1{hide} ORDER BY idx"
         );
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt
@@ -11069,7 +11147,8 @@ impl ReadStore {
         };
         let conn =
             Connection::open_with_flags(archive, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let sql = format!("SELECT {DECISION_INSTANCE_COLS} FROM decision_instances");
+        let hide = capture_incomplete_filter(&conn, "main", "instance_key")?;
+        let sql = format!("SELECT {DECISION_INSTANCE_COLS} FROM decision_instances WHERE 1{hide}");
         let mut stmt = conn.prepare(&sql)?;
         for row in stmt.query_map([], map_decision_instance)? {
             let r = row?;
@@ -11119,11 +11198,12 @@ impl ReadStore {
             // to keys (#2478 review): legacy evaluations of several instances
             // can share one key, and a pending retraction of one instance's
             // rows must not hide another instance's undeleted rows.
-            let mut stmt = conn.prepare(
+            let hide = capture_incomplete_filter(&conn, "main", "instance_key")?;
+            let mut stmt = conn.prepare(&format!(
                 "SELECT DISTINCT instance_key, decision_evaluation_key, element_instance_key, \
                  root_decision_key FROM decision_instances \
-                 WHERE decision_requirements_key = ?1",
-            )?;
+                 WHERE decision_requirements_key = ?1{hide}"
+            ))?;
             for row in stmt.query_map(params![decision_requirements_key as i64], |r| {
                 Ok((
                     r.get::<_, i64>(0)? as Key,
@@ -44417,6 +44497,87 @@ mod terminal_capture_tests {
         );
         finish(&store);
         assert_eq!(archived_vars(&store), VARS);
+    }
+
+    /// A rebuild from the archive in the middle of a FIRST capture restores
+    /// no dependent row without its instance row, yet still restores the
+    /// rows archived independently of the instance (cross-shard
+    /// correlations); finishing the capture makes the whole instance visible.
+    #[test]
+    fn a_rebuild_mid_first_capture_restores_no_parentless_rows() {
+        let d = dir("mid-first-capture");
+        let path = d.0.join("read-model.sqlite");
+        let _no_auto = NoAutoHolds::new();
+        let archive = {
+            let store = completed_large(&path);
+            hold(&store);
+            assert!(archived_vars(&store) > 0, "the first chunk is archived");
+            assert_eq!(archived_parent(&store), 0, "the instance row is not");
+            let a = rusqlite::Connection::open(store.archive_path.as_ref().unwrap()).unwrap();
+            a.execute(
+                "INSERT INTO correlated_message_subscriptions (message_key, subscription_key, \
+                 instance_key, element_instance_key, element_id, message_name, \
+                 correlation_key, correlation_time_ms, partition_id) \
+                 VALUES (7, 8, 10, 11, 'catch', 'm', 'k', 1, 1)",
+                [],
+            )
+            .unwrap();
+            store.archive_path.clone().unwrap()
+        };
+        let rebuild = || {
+            for ext in ["sqlite", "sqlite-wal", "sqlite-shm"] {
+                std::fs::remove_file(path.with_extension(ext)).ok();
+            }
+            let store = ReadStore::open(Some(&path)).unwrap();
+            assert_eq!(store.archive_path.as_ref(), Some(&archive));
+            store.replay_terminal_archive().unwrap();
+            store
+        };
+        let live = |store: &ReadStore, sql: &str| -> i64 {
+            let conn = store.conn.lock().unwrap();
+            conn.query_row(sql, [], |r| r.get(0)).unwrap()
+        };
+        let store = rebuild();
+        assert_eq!(
+            live(
+                &store,
+                "SELECT COUNT(*) FROM variables WHERE instance_key NOT IN \
+                 (SELECT key FROM process_instances)"
+            ),
+            0,
+            "a parentless variable row was restored"
+        );
+        assert_eq!(
+            live(
+                &store,
+                "SELECT COUNT(*) FROM correlated_message_subscriptions WHERE instance_key = 10"
+            ),
+            1,
+            "the independently archived correlation was hidden"
+        );
+        drop(store);
+
+        // Finishing the capture (on the original store) publishes it whole.
+        for ext in ["sqlite", "sqlite-wal", "sqlite-shm"] {
+            std::fs::remove_file(path.with_extension(ext)).ok();
+        }
+        let store = completed_large(&path);
+        finish(&store);
+        assert_eq!(archived_parent(&store), 1);
+        assert_eq!(
+            archived(&store, "SELECT COUNT(*) FROM capture_incomplete"),
+            0,
+            "the mark outlived the instance row"
+        );
+        drop(store);
+        let store = rebuild();
+        assert_eq!(
+            live(
+                &store,
+                "SELECT COUNT(*) FROM variables WHERE instance_key = 10"
+            ),
+            VARS
+        );
     }
 
     /// A provisional (unsettled orphan-sweep) completion is never queued
