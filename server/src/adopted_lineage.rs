@@ -369,6 +369,15 @@ pub(crate) fn reserve_adoption_for_handoff(
             return Err(std::io::Error::other("injected crash after the discard"));
         }
         entry.handoff_reserved = true;
+    } else if entry.offered_handoff_epoch() != epoch.saturating_add(1) {
+        // #4303 review: a changed offer on an already-reserved entry. The
+        // member directory may still hold the PREVIOUS offer's seeded
+        // receiver; persisting the new binding alone would let boot register
+        // that stale receiver under the new offer. Mark it preparing in the
+        // same write, so a crash before the receiver is replaced makes boot
+        // discard the directory, and only the replacement clears it
+        // ([`complete_handoff_preparation`]).
+        entry.handoff_preparing = true;
     }
     entry.handoff_offered = Some(epoch.saturating_add(1));
     let bytes = serde_json::to_vec_pretty(&record).map_err(std::io::Error::other)?;
@@ -1021,6 +1030,33 @@ mod tests {
         assert!(!is_recorded(root.path(), 1));
     }
 
+    /// #4303 review: a seeded receiver of offer 11 survives; offer 13 is
+    /// reserved and the node crashes before the receiver is replaced. Boot
+    /// must discard the stale seeded directory rather than host it as offer
+    /// 13's receiver. Red before: the changed offer was not preparing, so
+    /// boot kept the old snapshot.
+    #[test]
+    fn a_restart_between_a_changed_offer_and_the_rebuild_discards_the_old_receiver() {
+        let root = tempfile::tempdir().expect("tempdir");
+        record_adoption(root.path(), 0, 1, 10, 2).expect("record");
+        assert!(reserve_adoption_for_handoff(root.path(), 0, 1, (2, 10), None).expect("reserve"));
+        let dir = member_dir(root.path(), 1);
+        std::fs::create_dir_all(&dir).expect("seeded");
+        std::fs::write(dir.join("old-seed"), b"term-10").expect("seeded");
+        assert!(reserve_adoption_for_handoff(root.path(), 0, 1, (2, 12), None).expect("again"));
+        // crash here, before the receiver is rebuilt
+        let rec = recover_at_boot(root.path(), 0, 2)
+            .expect("boot")
+            .expect("record");
+        let e = rec.of(1).expect("entry");
+        assert!(e.handoff_reserved && !e.handoff_preparing);
+        assert_eq!(e.offered_handoff_epoch(), 13);
+        assert!(
+            !dir.join("old-seed").exists(),
+            "the stale seed is discarded"
+        );
+    }
+
     /// #4303 review: a reserved entry records the OFFERED lineage epoch, so
     /// the receiver boot rebuilds stays bound to it; a later, higher-epoch
     /// offer from the same incumbent re-binds it (a restart then never reuses
@@ -1039,9 +1075,17 @@ mod tests {
                 .expect("entry")
         };
         assert_eq!(read(root.path()).offered_handoff_epoch(), 11);
+        assert!(!read(root.path()).handoff_preparing);
+        // A same-offer retry does not reopen the preparation.
+        assert!(reserve_adoption_for_handoff(root.path(), 0, 1, (2, 10), None).expect("same"));
+        assert!(!read(root.path()).handoff_preparing);
         assert!(reserve_adoption_for_handoff(root.path(), 0, 1, (2, 12), None).expect("again"));
         let e = read(root.path());
         assert_eq!(e.handoff_offered, Some(13));
+        assert!(
+            e.handoff_preparing,
+            "a changed offer is preparing until replaced"
+        );
         assert!(!crate::adopted_lineage_guard::receiver_bound_to(
             Some(11),
             e.offered_handoff_epoch()
