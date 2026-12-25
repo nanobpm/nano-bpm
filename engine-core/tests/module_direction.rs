@@ -20,6 +20,7 @@
 //! L4  command · agent · lease → L0..L3
 //! L5  validate → model      bpmn → model, xml, validate
 //! L6  engine → L0..L5       ffi → engine, bpmn, json   problem → engine
+//! L7  digest → engine, state
 //! ```
 //!
 //! A `use crate::<module>` import from a module at level *Ls* to one at level
@@ -88,6 +89,7 @@ const MODULES: &[&str] = &[
     "engine",
     "ffi",
     "problem",
+    "digest",
 ];
 
 /// The layer of each module (the allowed-edges table's spine). `None` is
@@ -106,6 +108,9 @@ fn module_level(module: &str) -> Option<u32> {
         // commands and retained state (#2750).
         "validate" | "bpmn" | "model_capability" => 5,
         "engine" | "ffi" | "problem" => 6,
+        // Consistency digests read the engine's snapshot from outside
+        // (#4332); nothing in the crate may depend on them.
+        "digest" => 7,
         _ => return None,
     })
 }
@@ -1345,6 +1350,7 @@ fn guard_rejects_backward_and_forbidden_edges() {
         ("agent", None, "lease", None),   // L4 -> L4
         ("command", None, "agent", None), // L4 -> L4
         ("validate", None, "bpmn", None), // L5 -> L5
+        ("engine", None, "digest", None), // L6 -> L7
         // the cycle we broke must stay broken:
         ("state", Some("types"), "event", None), // only apply may import event
         ("state", None, "event", None),          // bare state may not import event
@@ -1368,7 +1374,8 @@ fn guard_accepts_known_good_edges() {
     let cases: &[(&str, Option<&str>, &str, Option<&str>)] = &[
         ("engine", None, "model", None),
         ("engine", None, "state", None),
-        ("bpmn", None, "agent", None), // L5 -> L4
+        ("bpmn", None, "agent", None),    // L5 -> L4
+        ("digest", None, "engine", None), // L7 -> L6
         ("feel", None, "model", None),
         ("dmn", None, "feel", None),             // permitted intra-level
         ("bpmn", None, "validate", None),        // permitted intra-level
