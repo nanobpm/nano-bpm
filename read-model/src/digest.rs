@@ -22,8 +22,8 @@
 //!   standby migrates it (#4397), so the left-out values are verified there.
 //!
 //! Storage bookkeeping is never hashed: the `meta` table (schema version,
-//! fingerprint, backfill flags, cursors), SQLite's own tables and migration
-//! scratch tables ([`is_bookkeeping_table`]).
+//! fingerprint, backfill flags, cursors), SQLite's own tables, migration
+//! scratch tables and derived lookup tables ([`is_bookkeeping_table`]).
 //!
 //! **Bounded memory, no stall.** Rows stream through one prepared statement
 //! and fold into an order-independent sum of row hashes, so nothing is sorted
@@ -207,16 +207,23 @@ pub const UNGATED_REPAIRS: &[UngatedRepair] = &[
     },
 ];
 
+/// The name prefix of derived query-layer objects (declared indexes and
+/// lookup tables). They are applied at every open, outside `SCHEMA` and its
+/// version, and rebuilt from the history tables, which the digest covers.
+pub const DERIVED_PREFIX: &str = "qx_";
+
 /// Storage bookkeeping a digest never covers: the `meta` table, the
 /// per-batch projection clock (`export_clock`, #4331, a bounded record of
-/// when the node projected, not history), SQLite's own tables and migration
-/// scratch tables.
+/// when the node projected, not history), SQLite's own tables,
+/// migration scratch tables and derived lookup tables ([`DERIVED_PREFIX`]): two releases at one schema version may differ in
+/// those (#4422).
 pub fn is_bookkeeping_table(name: &str) -> bool {
     name == "meta"
         || name == "export_clock"
         || name == "reseed_business_ids"
         || name.starts_with("sqlite_")
         || name.starts_with("__")
+        || name.starts_with(DERIVED_PREFIX)
 }
 
 /// One side's schema: its version and the columns of each history table.
