@@ -598,6 +598,7 @@ impl ServerImpl {
 /// request's filter. One implementation, so the race handling (refills,
 /// the request-wide selection budget) cannot drift between routes.
 pub(crate) mod layer {
+    use nanobpmn_read_model::query::step_budget;
     use nanobpmn_read_model::query::{
         Cursor, Op, PageDirection, Predicate, QuerySpec, QueryStats, ReadModelError, ReadOptions,
         ResourceDecl, RowBudget, Sort, Value,
@@ -863,9 +864,21 @@ pub(crate) mod layer {
             // The allowance's floor is the page's own (as for the page's
             // selection below), never the offset.
             let mut allowance = scan_budget.map(|b| b.max(limit.saturating_add(2)));
+            // Each selection arms its own SQLite execution allowance, so the
+            // chunks also share one cumulative VM-step allowance: an
+            // unindexed sort re-sorting the table per chunk cannot spend more
+            // than one selection of the scan budget would (overshooting by at
+            // most one chunk's minimum).
+            let mut steps_allowance = allowance
+                .map(|a| step_budget::steps_for_rows(u64::try_from(a).unwrap_or(u64::MAX)));
             while left_to_skip > 0 {
                 let chunk = left_to_skip.min(SKIP_CHUNK);
                 let chunk_budget = match allowance {
+                    Some(_) if steps_allowance == Some(0) => {
+                        return Err(LayerError::Read(ReadModelError::RowBudgetExceeded {
+                            budget: scan_budget.unwrap_or(0),
+                        }));
+                    }
                     Some(0) => {
                         return Err(LayerError::Read(ReadModelError::RowBudgetExceeded {
                             budget: scan_budget.unwrap_or(0),
@@ -904,6 +917,9 @@ pub(crate) mod layer {
                     *a = a.saturating_sub(
                         usize::try_from(page_stats.rows_scanned).unwrap_or(usize::MAX),
                     );
+                }
+                if let Some(s) = steps_allowance.as_mut() {
+                    *s = s.saturating_sub(page_stats.vm_steps);
                 }
                 left_to_skip = left_to_skip.saturating_sub(page.items.len());
                 match page.last {
@@ -1893,7 +1909,9 @@ pub(crate) mod variables_layer {
         // Every explicit sort is such a shape (the in-memory pipeline sorted
         // them all), whether or not an index serves its order: an indexed
         // sort can still exhaust the budget scanning past non-matches.
-        let shape_fallback = !sort.is_empty()
+        // Judged on the request, not the normalized sort: an explicit sort
+        // that normalizes away (e.g. `tenantId`) was still such a shape.
+        let shape_fallback = body.is_some_and(|q| q.sort.as_ref().is_some_and(|s| !s.is_empty()))
             || matches!(window, Window::Before(_) | Window::Offset(1..))
             || !visible.is_all();
         let served = match layer::serve_window(
@@ -3799,6 +3817,76 @@ mod variables_layer_tests {
             !matches!(r, Err(layer::LayerError::Read(_))),
             "an indexed sort must fall back, not fail: {:?}",
             r.as_ref().err().map(|_| ())
+        );
+    }
+
+    /// An explicit sort that normalizes away (`tenantId`) is still a shape
+    /// the in-memory pipeline answered: past the budget it falls back.
+    #[test]
+    fn a_sort_normalized_away_past_its_budget_falls_back() {
+        use nanobpmn_engine_core::identity::read_scope::ReadScope;
+        let s = ReadStore::open(None).unwrap();
+        let n = layer::SKIP_CHUNK * 30;
+        let mut vars: BTreeMap<String, FeelValue> = (0..n)
+            .map(|i| (format!("v{i:05}"), FeelValue::Int(i as i64)))
+            .collect();
+        vars.insert("zz".into(), FeelValue::Str("hit".into()));
+        s.export(&[&Event::ScopedVariablesUpdated {
+            instance_key: 100,
+            scope_key: 1000,
+            variables: vars,
+        }])
+        .unwrap();
+        let q = body(
+            &json!({ "value": "hit" }),
+            &json!([{ "field": "tenantId" }]),
+            json!({ "limit": 1 }),
+        );
+        let r = variables_layer::search_with_budget(&s, true, Some(&q), &ReadScope::All, 0);
+        assert!(
+            !matches!(r, Err(layer::LayerError::Read(_))),
+            "a normalized-away sort must fall back, not fail"
+        );
+    }
+
+    /// Offset skip selections share one cumulative SQLite execution
+    /// allowance: an unindexed sort re-sorted per chunk cannot outspend the
+    /// scan budget just because each selection arms a fresh one (#4387).
+    #[test]
+    fn offset_skips_share_one_execution_allowance() {
+        let s = ReadStore::open(None).unwrap();
+        let n = layer::SKIP_CHUNK * 30;
+        let vars: BTreeMap<String, FeelValue> = (0..n)
+            .map(|i| (format!("v{i:05}"), FeelValue::Int(((i * 7919) % n) as i64)))
+            .collect();
+        s.export(&[&Event::ScopedVariablesUpdated {
+            instance_key: 100,
+            scope_key: 1000,
+            variables: vars,
+        }])
+        .unwrap();
+        let from = n - 2;
+        let q = body(
+            &json!({}),
+            &json!([{ "field": "value" }]),
+            json!({ "limit": 1, "from": from }),
+        );
+        let r = variables_layer::search_with_budget(
+            &s,
+            true,
+            Some(&q),
+            &nanobpmn_engine_core::identity::read_scope::ReadScope::All,
+            n * 2,
+        );
+        assert!(
+            matches!(
+                r,
+                Ok(None)
+                    | Err(layer::LayerError::Read(
+                        ReadModelError::RowBudgetExceeded { .. }
+                    ))
+            ),
+            "cumulative skip work must hit the budget"
         );
     }
 
