@@ -81,6 +81,52 @@ pub(crate) fn handoff_ack_admissible(
     crate::handoff_teardown_guard::register_admits(register, offered, incumbent_node)
 }
 
+/// The pure classification behind [`committed_durable_role`]: `logged`
+/// whether a committed membership exists, `voters` its voters, `members` its
+/// voter and learner count.
+fn committed_role(
+    logged: bool,
+    voters: &[u64],
+    members: usize,
+    me: u64,
+) -> crate::handoff_teardown_guard::DurableRole {
+    use crate::handoff_teardown_guard::DurableRole;
+    if !logged || members == 0 {
+        DurableRole::Unknown
+    } else if voters.contains(&me) {
+        DurableRole::CommittedVoter
+    } else {
+        DurableRole::CommittedNonVoter
+    }
+}
+
+/// This node's role in `part`'s COMMITTED membership (#4303, R9238), read
+/// only through `with_raft_state` (never the effective membership in the
+/// metrics). No committed membership yet, an empty one, a failed or timed-out
+/// read and a shut-down core are all [`DurableRole::Unknown`].
+///
+/// [`DurableRole::Unknown`]: crate::handoff_teardown_guard::DurableRole::Unknown
+async fn committed_durable_role(
+    part: &crate::raft::RaftPartition,
+    me: u64,
+) -> crate::handoff_teardown_guard::DurableRole {
+    use crate::handoff_teardown_guard::DurableRole;
+    if part.is_shutdown() {
+        return DurableRole::Unknown;
+    }
+    let read = part.raft.with_raft_state(move |s| {
+        let committed = s.membership_state.committed();
+        let m = committed.membership();
+        let voters: Vec<u64> = m.voter_ids().collect();
+        let members = voters.len() + m.learner_ids().count();
+        committed_role(committed.log_id().is_some(), &voters, members, me)
+    });
+    match tokio::time::timeout(std::time::Duration::from_secs(2), read).await {
+        Ok(Ok(role)) => role,
+        _ => DurableRole::Unknown,
+    }
+}
+
 impl ServerImpl {
     /// `partition`'s authoritative promotion register `(epoch, leader)`.
     pub(crate) fn promotion_register(&self, partition: u64) -> Option<(u64, u64)> {
@@ -99,7 +145,7 @@ impl ServerImpl {
     /// member directory or confirm. Call under the partition's rebuild lock,
     /// immediately before the destructive step. `seen` is the register the
     /// ACK observed when it reserved.
-    pub(crate) fn handoff_teardown_decision(
+    pub(crate) async fn handoff_teardown_decision(
         &self,
         step: crate::handoff_teardown_guard::Step,
         partition: u64,
@@ -108,6 +154,15 @@ impl ServerImpl {
         seen: Option<(u64, u64)>,
     ) -> Result<(), crate::handoff_teardown_guard::Refusal> {
         use crate::handoff_teardown_guard::{InstalledCore, RecordView, TeardownView};
+        // #4303 (R9238): the committed role is read FIRST, before any std
+        // mutex is taken; the caller holds the rebuild lock across it.
+        let installed_core = self.raft.get(partition);
+        let role = match installed_core.as_ref() {
+            Some(c) if c.has_durable_log() => {
+                Some(committed_durable_role(c, u64::from(self.engine.topology().node_id)).await)
+            }
+            _ => None,
+        };
         let reserved = self
             .handoff_reservation
             .lock()
@@ -128,28 +183,16 @@ impl ServerImpl {
                 Some(_) => RecordView::Adopted,
             },
         };
-        let installed = match self.raft.get(partition) {
+        let installed = match installed_core {
             None => InstalledCore::Absent,
             Some(c) if self.is_durable_handoff_receiver(partition, &c) => {
                 let (incumbent, offered) = self.durable_handoff_receiver_binding(partition);
                 InstalledCore::Receiver { incumbent, offered }
             }
-            Some(c) if c.has_durable_log() => {
-                // #4303 (R9236): the core's own committed membership, which
-                // a restart reloads from its durable log; unreadable (shut
-                // down) counts as a voter.
-                let me = u64::from(self.engine.topology().node_id);
-                let voter = c.is_shutdown()
-                    || c.raft
-                        .metrics()
-                        .borrow()
-                        .membership_config
-                        .membership()
-                        .voter_ids()
-                        .any(|v| v == me);
-                InstalledCore::Durable { voter }
-            }
-            Some(_) => InstalledCore::Volatile,
+            Some(_) => match role {
+                Some(role) => InstalledCore::Durable { role },
+                None => InstalledCore::Volatile,
+            },
         };
         let view = TeardownView {
             reserved,
@@ -214,6 +257,18 @@ impl ServerImpl {
 #[cfg(test)]
 mod offer_currency_tests {
     use super::*;
+
+    /// R9238: only a logged, non-empty COMMITTED membership classifies; a
+    /// missing or empty one is Unknown (decided like a voter).
+    #[test]
+    fn committed_role_is_unknown_until_a_committed_membership_exists() {
+        use crate::handoff_teardown_guard::DurableRole::*;
+        assert_eq!(committed_role(false, &[], 0, 1), Unknown);
+        assert_eq!(committed_role(false, &[1], 1, 1), Unknown);
+        assert_eq!(committed_role(true, &[], 0, 1), Unknown);
+        assert_eq!(committed_role(true, &[1], 1, 1), CommittedVoter);
+        assert_eq!(committed_role(true, &[2], 2, 1), CommittedNonVoter);
+    }
 
     /// #4303 review: the newer hand-off at (13, me) finished before the former incumbent's epoch-10 ACK (offer 11)
     /// arrives; it must be refused before anything is reserved.

@@ -43,16 +43,33 @@ pub(crate) enum InstalledCore {
     /// A durable core that is not this lifetime's registered receiver: the
     /// competing core of the OLD lineage, or (after a restart cleared every
     /// in-memory registration) the resumed core of a completed hand-off.
-    /// `voter`: its committed membership names this node a voter.
+    /// `role`: this node's role in the core's COMMITTED membership.
     /// Replacing it needs positive, persisted evidence that it is disposable
-    /// (#4303, R9236).
-    Durable { voter: bool },
+    /// (#4303, R9236); [`DurableRole::Unknown`] decides like a voter (R9238).
+    Durable { role: DurableRole },
     /// The registered durable hand-off receiver, built for `incumbent`'s
     /// offer `offered` (`None`: unknown binding).
     Receiver {
         incumbent: Option<u64>,
         offered: Option<u64>,
     },
+}
+
+/// This node's role in an installed durable core's COMMITTED membership
+/// (#4303, R9238), read only through `with_raft_state`, never from the
+/// effective membership in the metrics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DurableRole {
+    /// The committed membership names this node a voter.
+    CommittedVoter,
+    /// The committed membership is non-empty and does not name this node a
+    /// voter.
+    CommittedNonVoter,
+    /// No committed membership yet, an empty one, a failed or timed-out
+    /// read, or a shut-down core. Decided exactly like
+    /// [`DurableRole::CommittedVoter`]: a value not yet loaded never reads
+    /// as "safe to delete".
+    Unknown,
 }
 
 /// Which destructive hand-off step is being decided.
@@ -155,9 +172,10 @@ fn durable_core_disposable(
     step: Step,
     incumbent: Option<u64>,
     offered: u64,
-    voter: bool,
+    role: DurableRole,
     record: RecordView,
 ) -> bool {
+    let voter = role != DurableRole::CommittedNonVoter;
     match record {
         RecordView::Reserved {
             incumbent: node,
@@ -233,8 +251,8 @@ pub(crate) fn handoff_teardown_decision(
             same.then_some(epoch)
         }
     };
-    if let InstalledCore::Durable { voter } = v.installed
-        && !durable_core_disposable(step, incumbent, offered, voter, v.record)
+    if let InstalledCore::Durable { role } = v.installed
+        && !durable_core_disposable(step, incumbent, offered, role, v.record)
     {
         return Err(Refusal::DurableCoreNotDisposable);
     }
@@ -285,7 +303,9 @@ mod tests {
                 offered: OFFER,
                 preparing: true,
             },
-            installed: InstalledCore::Durable { voter: true },
+            installed: InstalledCore::Durable {
+                role: DurableRole::CommittedVoter,
+            },
         }
     }
 
@@ -641,25 +661,45 @@ mod tests {
             (
                 "restart: completed voter, record retired, duplicate ACK reserves",
                 Step::Reserve,
-                restarted(RecordView::NoEntry, InstalledCore::Durable { voter: true }),
+                restarted(
+                    RecordView::NoEntry,
+                    InstalledCore::Durable {
+                        role: DurableRole::CommittedVoter,
+                    },
+                ),
                 Err(Refusal::DurableCoreNotDisposable),
             ),
             (
                 "restart: voter after confirmation (record not preparing), duplicate ACK",
                 Step::Reserve,
-                restarted(reserved(false), InstalledCore::Durable { voter: true }),
+                restarted(
+                    reserved(false),
+                    InstalledCore::Durable {
+                        role: DurableRole::CommittedVoter,
+                    },
+                ),
                 Err(Refusal::DurableCoreNotDisposable),
             ),
             (
                 "restart: receiver after confirmation, vote may be moving to it",
                 Step::Reserve,
-                restarted(reserved(false), InstalledCore::Durable { voter: false }),
+                restarted(
+                    reserved(false),
+                    InstalledCore::Durable {
+                        role: DurableRole::CommittedNonVoter,
+                    },
+                ),
                 Err(Refusal::DurableCoreNotDisposable),
             ),
             (
                 "restart: a preparing intent for this offer, old-lineage voter",
                 Step::Reserve,
-                restarted(reserved(true), InstalledCore::Durable { voter: true }),
+                restarted(
+                    reserved(true),
+                    InstalledCore::Durable {
+                        role: DurableRole::CommittedVoter,
+                    },
+                ),
                 Ok(()),
             ),
             (
@@ -671,20 +711,32 @@ mod tests {
                         offered: OFFER,
                         preparing: true,
                     },
-                    InstalledCore::Durable { voter: true },
+                    InstalledCore::Durable {
+                        role: DurableRole::CommittedVoter,
+                    },
                 ),
                 Err(Refusal::DurableCoreNotDisposable),
             ),
             (
                 "restart: a durable non-voter with no record (an old observer)",
                 Step::Reserve,
-                restarted(RecordView::NoEntry, InstalledCore::Durable { voter: false }),
+                restarted(
+                    RecordView::NoEntry,
+                    InstalledCore::Durable {
+                        role: DurableRole::CommittedNonVoter,
+                    },
+                ),
                 Ok(()),
             ),
             (
                 "restart: adopted peer lineage supersedes the old core (#4280)",
                 Step::Reserve,
-                restarted(RecordView::Adopted, InstalledCore::Durable { voter: true }),
+                restarted(
+                    RecordView::Adopted,
+                    InstalledCore::Durable {
+                        role: DurableRole::CommittedVoter,
+                    },
+                ),
                 Ok(()),
             ),
             (
@@ -698,20 +750,32 @@ mod tests {
                 Step::Reserve,
                 restarted(
                     RecordView::Unreadable,
-                    InstalledCore::Durable { voter: false },
+                    InstalledCore::Durable {
+                        role: DurableRole::CommittedNonVoter,
+                    },
                 ),
                 Err(Refusal::RecordUnreadable),
             ),
             (
                 "restart: teardown without the in-memory reservation",
                 Teardown,
-                restarted(reserved(true), InstalledCore::Durable { voter: true }),
+                restarted(
+                    reserved(true),
+                    InstalledCore::Durable {
+                        role: DurableRole::CommittedVoter,
+                    },
+                ),
                 Err(Refusal::OfferNotReserved),
             ),
             (
                 "restart: confirm without the in-memory reservation",
                 Confirm,
-                restarted(reserved(true), InstalledCore::Durable { voter: true }),
+                restarted(
+                    reserved(true),
+                    InstalledCore::Durable {
+                        role: DurableRole::CommittedVoter,
+                    },
+                ),
                 Err(Refusal::OfferNotReserved),
             ),
             (
@@ -739,6 +803,79 @@ mod tests {
                 want,
                 "{name} ({step:?})"
             );
+        }
+    }
+
+    /// R9238: `Unknown` (no committed membership yet, an empty one, a failed
+    /// read, a shut-down core) is decided exactly like `CommittedVoter`, for
+    /// every step and every record state, live or after a restart.
+    #[test]
+    fn unknown_role_decides_like_a_committed_voter() {
+        let records = [
+            RecordView::NoEntry,
+            RecordView::Adopted,
+            RecordView::Unreadable,
+            RecordView::Reserved {
+                incumbent: 2,
+                offered: OFFER,
+                preparing: true,
+            },
+            RecordView::Reserved {
+                incumbent: 2,
+                offered: OFFER,
+                preparing: false,
+            },
+            RecordView::Reserved {
+                incumbent: 3,
+                offered: OFFER,
+                preparing: true,
+            },
+            RecordView::Reserved {
+                incumbent: 2,
+                offered: 13,
+                preparing: true,
+            },
+        ];
+        let memories = [
+            (Some((INC, OFFER)), Some((10, 2)), Some((10, 2))),
+            (None, None, None),
+        ];
+        for step in [Step::Reserve, Step::Teardown, Step::Confirm] {
+            for record in records {
+                for (reserved, seen_register, register) in memories {
+                    let view = |role| TeardownView {
+                        reserved,
+                        seen_register,
+                        register,
+                        record_required: true,
+                        record,
+                        installed: InstalledCore::Durable { role },
+                    };
+                    let unknown =
+                        handoff_teardown_decision(step, INC, OFFER, &view(DurableRole::Unknown));
+                    let voter = handoff_teardown_decision(
+                        step,
+                        INC,
+                        OFFER,
+                        &view(DurableRole::CommittedVoter),
+                    );
+                    assert_eq!(unknown, voter, "{step:?} {record:?} {reserved:?}");
+                }
+            }
+        }
+        // And the restart rows the finding names: retired record, Unknown.
+        let restarted = TeardownView {
+            reserved: None,
+            seen_register: None,
+            register: None,
+            record_required: true,
+            record: RecordView::NoEntry,
+            installed: InstalledCore::Durable {
+                role: DurableRole::Unknown,
+            },
+        };
+        for step in [Step::Reserve, Step::Teardown, Step::Confirm] {
+            assert!(handoff_teardown_decision(step, INC, OFFER, &restarted).is_err());
         }
     }
 }

@@ -45,6 +45,7 @@ impl ServerImpl {
                     incumbent_node,
                     seen,
                 )
+                .await
             } else {
                 Err(crate::handoff_teardown_guard::Refusal::RegisterAtOrPastOffer)
             };
@@ -152,13 +153,16 @@ impl ServerImpl {
         // the vote, so boot then resumes the directory as the new lineage.
         {
             let _rebuild_guard = self.partition_rebuild_lock(partition).lock_owned().await;
-            if let Err(refusal) = self.handoff_teardown_decision(
-                crate::handoff_teardown_guard::Step::Confirm,
-                partition,
-                offer.offered,
-                offer.incumbent_node,
-                offer.seen_register,
-            ) {
+            if let Err(refusal) = self
+                .handoff_teardown_decision(
+                    crate::handoff_teardown_guard::Step::Confirm,
+                    partition,
+                    offer.offered,
+                    offer.incumbent_node,
+                    offer.seen_register,
+                )
+                .await
+            {
                 tracing::warn!(
                     partition,
                     ?refusal,
@@ -256,13 +260,15 @@ impl ServerImpl {
         // before the destructive step, re-read every authoritative source;
         // anything stale or unreadable refuses without changing anything.
         if let Some(offer) = handoff
-            && let Err(refusal) = self.handoff_teardown_decision(
-                crate::handoff_teardown_guard::Step::Teardown,
-                p,
-                offer.offered,
-                offer.incumbent_node,
-                offer.seen_register,
-            )
+            && let Err(refusal) = self
+                .handoff_teardown_decision(
+                    crate::handoff_teardown_guard::Step::Teardown,
+                    p,
+                    offer.offered,
+                    offer.incumbent_node,
+                    offer.seen_register,
+                )
+                .await
         {
             tracing::warn!(
                 partition = p,

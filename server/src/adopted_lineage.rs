@@ -363,10 +363,19 @@ pub(crate) fn reserve_adoption_for_handoff(
         )));
     }
     if !entry.handoff_reserved {
-        discard_voting_log(root, p)?;
-        #[cfg(test)]
-        if SUPERSEDE_CRASH_AFTER_DISCARD.with(|c| c.replace(false)) {
-            return Err(std::io::Error::other("injected crash after the discard"));
+        // #4303 (R9238): honour `intent.discard_old` here too. A live durable
+        // core (e.g. a predecessor whose retirement timed out) keeps its
+        // directory; reserved and preparing are persisted in ONE write, so a
+        // crash before the replacement makes boot discard it, and the normal
+        // teardown decision replaces the core.
+        if intent.is_some_and(|i| !i.discard_old) {
+            entry.handoff_preparing = true;
+        } else {
+            discard_voting_log(root, p)?;
+            #[cfg(test)]
+            if SUPERSEDE_CRASH_AFTER_DISCARD.with(|c| c.replace(false)) {
+                return Err(std::io::Error::other("injected crash after the discard"));
+            }
         }
         entry.handoff_reserved = true;
     } else if entry.offered_handoff_epoch() > epoch.saturating_add(1) {
@@ -1039,6 +1048,44 @@ mod tests {
             before + 1,
             "the idempotent path re-syncs the directory"
         );
+    }
+
+    /// #4303 (R9238): a hand-off on an EXISTING adoption entry whose durable
+    /// core is still live (its retirement timed out) honours
+    /// `discard_old: false`: the directory is kept, and reserved and
+    /// preparing are persisted in one write, so the teardown decision can
+    /// replace the core and the retry can complete. `discard_old: true` (or
+    /// no intent) still discards first.
+    #[test]
+    fn an_existing_adoption_with_a_live_core_keeps_its_directory_and_prepares() {
+        let keep = Some(HandoffIntent { discard_old: false });
+        let root = tempfile::tempdir().expect("tempdir");
+        let log = member_dir(root.path(), 1);
+        std::fs::create_dir_all(&log).expect("live core log");
+        record_adoption(root.path(), 0, 1, 10, 2).expect("adopted");
+        assert!(reserve_adoption_for_handoff(root.path(), 0, 1, (2, 10), keep).expect("reserve"));
+        assert!(log.exists(), "the live core's directory is kept");
+        let e = read_record(root.path())
+            .expect("read")
+            .and_then(|r| r.of(1));
+        assert!(e.is_some_and(|e| e.handoff_reserved && e.handoff_preparing));
+        complete_handoff_preparation(root.path(), 0, 1, (2, 11)).expect("confirm");
+        let e = read_record(root.path())
+            .expect("read")
+            .and_then(|r| r.of(1));
+        assert!(e.is_some_and(|e| e.handoff_reserved && !e.handoff_preparing));
+
+        let discard = Some(HandoffIntent { discard_old: true });
+        let root = tempfile::tempdir().expect("tempdir");
+        let log = member_dir(root.path(), 1);
+        std::fs::create_dir_all(&log).expect("old log");
+        record_adoption(root.path(), 0, 1, 10, 2).expect("adopted");
+        assert!(reserve_adoption_for_handoff(root.path(), 0, 1, (2, 10), discard).expect("ok"));
+        assert!(!log.exists(), "discarded first");
+        let e = read_record(root.path())
+            .expect("read")
+            .and_then(|r| r.of(1));
+        assert!(e.is_some_and(|e| e.handoff_reserved && !e.handoff_preparing));
     }
 
     /// #4303 review: a delayed offer below the reserved one is refused and

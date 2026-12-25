@@ -4774,3 +4774,127 @@ async fn a_staged_partition_declines_an_automatic_handoff() {
     );
     assert!(part.proposals_held());
 }
+
+/// #4303 (R9238): after a restart, a delayed ACK reaches a durable core
+/// whose COMMITTED membership is not available yet (here: none was ever
+/// committed, the state a reopened voter is in until its core task loads
+/// the log). The effective membership in the metrics is empty, which used
+/// to classify the core as a non-voter and so as disposable. The role is
+/// now read only from the committed membership, and a missing one is
+/// Unknown, decided like a voter: the member directory and the core stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delayed_ack_before_committed_membership_keeps_the_durable_log() {
+    let (nodes, _peers, handles) = boot_observer_cluster(ReplicationMode::LeaderDurable).await;
+    let node = &nodes[1];
+    let topology = node.engine.topology();
+    let p = (0..3u64)
+        .find(|p| topology.leader_of(*p) == topology.node_id)
+        .expect("an owned partition");
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(node, root.path());
+    let observer = u64::from(OBSERVER);
+    let me = 1u64;
+    if let Some(old) = node.raft_registry().get(p) {
+        old.raft.shutdown().await.ok();
+    }
+    let engine = node
+        .engine
+        .local_for_partition(p)
+        .expect("owned engine")
+        .clone();
+    let transport = node.raft_transport_for_start().await;
+    let member_dir = crate::promoted_lineage::member_dir(root.path(), p);
+    let core = Arc::new(
+        crate::raft::RaftPartition::bootstrap_member(
+            me,
+            p,
+            engine,
+            transport,
+            Some(member_dir.clone()),
+            false,
+        )
+        .await
+        .expect("a durable core on the member directory"),
+    );
+    node.raft_registry().insert(core.clone());
+    assert!(core.has_durable_log());
+    assert!(!crate::adopted_lineage::is_recorded(root.path(), p));
+
+    node.handle_handoff_ack(p, 99, true, Some(observer)).await;
+
+    assert!(
+        !crate::adopted_lineage::is_recorded(root.path(), p),
+        "no intent marks the directory for discard at boot"
+    );
+    let kept = node.raft_registry().get(p).expect("core");
+    assert!(Arc::ptr_eq(&kept, &core), "the core is not retired");
+    assert!(member_dir.is_dir(), "the member directory is intact");
+    core.raft.shutdown().await.ok();
+    shutdown_cluster(&nodes, handles).await;
+}
+
+/// #4303 (R9238): a promotion is adopted but its durable predecessor is
+/// still installed (its retirement timed out). The hand-off reservation on
+/// the existing adoption entry now honours `HandoffIntent.discard_old`: it
+/// keeps the directory and persists reserved and preparing in one write, so
+/// once the predecessor is gone the normal teardown decision replaces it
+/// and the retry completes and confirms (it used to stay refused forever).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_handoff_after_a_timed_out_retirement_completes_on_retry() {
+    let (nodes, _peers, handles) = boot_observer_cluster(ReplicationMode::LeaderDurable).await;
+    let node = &nodes[1];
+    let topology = node.engine.topology();
+    let p = (0..3u64)
+        .find(|p| topology.leader_of(*p) == topology.node_id)
+        .expect("an owned partition");
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(node, root.path());
+    let observer = u64::from(OBSERVER);
+    assert!(node.handle_promotion(p, 99, observer).await, "adopted");
+    // The predecessor did not retire: a durable core is still installed.
+    if let Some(old) = node.raft_registry().get(p) {
+        old.raft.shutdown().await.ok();
+    }
+    let engine = node
+        .engine
+        .local_for_partition(p)
+        .expect("owned engine")
+        .clone();
+    let transport = node.raft_transport_for_start().await;
+    let member_dir = crate::promoted_lineage::member_dir(root.path(), p);
+    let predecessor = Arc::new(
+        crate::raft::RaftPartition::bootstrap_member(
+            1,
+            p,
+            engine,
+            transport,
+            Some(member_dir.clone()),
+            false,
+        )
+        .await
+        .expect("a durable predecessor"),
+    );
+    node.raft_registry().insert(predecessor.clone());
+
+    node.handle_handoff_ack(p, 99, true, Some(observer)).await;
+
+    let read = || {
+        crate::adopted_lineage::read_record(root.path())
+            .expect("readable")
+            .and_then(|r| r.of(p))
+    };
+    let entry = read().expect("reserved entry");
+    assert!(entry.handoff_reserved, "reserved");
+    assert!(
+        !entry.handoff_preparing,
+        "the teardown replaced the predecessor and the hand-off confirmed"
+    );
+    let receiver = node.raft_registry().get(p).expect("receiver");
+    assert!(
+        !Arc::ptr_eq(&receiver, &predecessor),
+        "predecessor replaced"
+    );
+    assert!(receiver.has_durable_log(), "the receiver is durable");
+    receiver.raft.shutdown().await.ok();
+    shutdown_cluster(&nodes, handles).await;
+}
