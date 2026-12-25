@@ -30,7 +30,7 @@ use super::*;
 
 /// The nwf-scale fixture, shared by path with the `search_route_bench` target.
 #[path = "../../read-model/benches/fixture/mod.rs"]
-mod fixture;
+pub(crate) mod fixture;
 
 /// Budget of one shape (all of its page requests) at nwf scale; the same
 /// per-route budget the query-layer benchmark uses.

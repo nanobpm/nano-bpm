@@ -34,9 +34,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value as J, json};
 
 use super::*;
-
-#[path = "../../read-model/benches/fixture/mod.rs"]
-mod fixture;
+use crate::search_handler_bench::fixture;
 
 /// Default variable count: the issue's "at least one million".
 const VARIABLES: u64 = 1_000_000;
@@ -147,7 +145,10 @@ async fn variable_search_latency() {
     let shapes = shapes(variables);
     for (name, body) in &shapes {
         let (med, rows) = median(&server, body).await.expect(name);
-        println!("{name:<30} {:>8.1}ms  ({rows} rows)", med.as_secs_f64() * 1e3);
+        println!(
+            "{name:<30} {:>8.1}ms  ({rows} rows)",
+            med.as_secs_f64() * 1e3
+        );
     }
 
     // The unfiltered page while value searches loop concurrently.
