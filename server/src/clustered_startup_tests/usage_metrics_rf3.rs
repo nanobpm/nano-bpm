@@ -198,6 +198,10 @@ async fn usage_metrics_aggregate_across_owners_and_dedupe_assignees() {
                 assert_eq!(r.decision_instances, 0);
                 assert_eq!(r.tenants["<default>"].process_instances, 5);
                 assert_eq!(r.tenants["<default>"].assignees, 3);
+                // #4426: a genuinely new cluster's ledgers saw every usage,
+                // so the window is exact and unflagged.
+                assert_eq!(r.incomplete, None, "a new cluster is complete: {r:?}");
+                assert_eq!(r.coverage_start_time, None);
             }
             other => panic!("expected 200, got {other:?}"),
         }
@@ -243,6 +247,111 @@ async fn usage_metrics_fail_closed_while_a_member_lacks_the_capability() {
                 assert!(detail.contains("peer 2"), "names the legacy peer: {detail}");
             }
             other => panic!("expected 500, got {other:?}"),
+        }
+    }
+
+    shutdown(nodes, handles).await;
+}
+
+/// #4426: models a member whose partitions were written by a release
+/// without the usage ledger (v0.25): every replica of every partition is
+/// re-installed from its own snapshot with the `usage` field removed from
+/// the serialized state, exactly as a pre-ledger release writes it.
+async fn reinstall_as_pre_ledger(nodes: &[&ServerImpl]) {
+    for node in nodes {
+        for p in 0..3u64 {
+            node.engine_handle_for(p)
+                .expect("replica engine for p")
+                .with(|j| {
+                    let mut snapshot = j.engine_snapshot();
+                    let mut state = serde_json::to_value(&snapshot.state).expect("state encodes");
+                    state
+                        .as_object_mut()
+                        .expect("state is an object")
+                        .remove("usage")
+                        .expect("the current release serializes a ledger");
+                    snapshot.state = serde_json::from_value(state).expect("state decodes");
+                    j.restore_engine_from_snapshot(snapshot)
+                        .expect("pre-ledger snapshot installs");
+                })
+                .await;
+        }
+    }
+}
+
+async fn usage_since(
+    node: &ServerImpl,
+    start: chrono::DateTime<chrono::Utc>,
+) -> apis::system::GetUsageMetricsResponse {
+    node.get_usage_metrics_impl(&models::GetUsageMetricsQueryParams {
+        start_time: start,
+        end_time: "2999-01-01T00:00:00Z".parse().expect("end"),
+        tenant_id: None,
+        with_tenants: Some(true),
+    })
+    .await
+    .expect("handler returns a response")
+}
+
+/// #4426: after a rolling upgrade from a pre-ledger release, usage made
+/// before activation is gone from every replica's ledger. Once the capability
+/// is active, every node answers a window covering that time with the
+/// post-activation counts flagged `incomplete` (coverage unknown, so no
+/// `coverageStartTime`), never a 200 that under-counts while claiming to be
+/// complete. Coverage of a pre-ledger ledger stays unknown for good, so a
+/// later window is flagged too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn usage_metrics_flag_pre_ledger_history_on_every_node_after_activation() {
+    use apis::system::GetUsageMetricsResponse as Resp;
+    let (n0, n1, n2, handles) = boot(Node2Binary::Current).await;
+    let nodes = [&n0, &n1, &n2];
+    // Pre-activation usage on every owner: creations and an assignment.
+    for (p, leader) in nodes.iter().enumerate() {
+        start_on(leader, p as u64, "usage-ann").await;
+    }
+    assign_on(&n1, 1, "erin").await;
+    applied_barrier(&nodes).await;
+    reinstall_as_pre_ledger(&nodes).await;
+    for n in nodes {
+        for p in 0..3u64 {
+            assert_eq!(
+                replica_ledger(n, p, "erin").await,
+                (false, true),
+                "p{p}: a pre-ledger replica counts nothing and is incomplete"
+            );
+        }
+    }
+    // The activation instant, rounded down to its usage interval (a window
+    // selects the intervals that START within it).
+    let activated: chrono::DateTime<chrono::Utc> = chrono::DateTime::from_timestamp_millis(
+        nanobpmn_engine_core::UsageLedger::bucket_of(now_millis()) as i64,
+    )
+    .expect("now");
+
+    // Post-activation usage: a timed assignment and two starts.
+    start_on(&n0, 0, "usage-bob").await;
+    assert_ne!(
+        assign_on(&n2, 2, "frank").await,
+        0,
+        "assigned_at is stamped"
+    );
+    applied_barrier(&nodes).await;
+
+    for gateway in nodes {
+        for start in ["2000-01-01T00:00:00Z".parse().expect("start"), activated] {
+            match usage_since(gateway, start).await {
+                Resp::Status200_TheUsageMetricsSearchResult(r) => {
+                    assert_eq!(r.process_instances, 2, "post-activation starts: {r:?}");
+                    assert_eq!(r.assignees, 2, "bob and frank: {r:?}");
+                    assert_eq!(
+                        r.incomplete,
+                        Some(true),
+                        "never a silent under-count: {r:?}"
+                    );
+                    assert_eq!(r.coverage_start_time, None, "coverage unknown: {r:?}");
+                }
+                other => panic!("expected 200, got {other:?}"),
+            }
         }
     }
 
