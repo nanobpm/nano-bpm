@@ -1384,29 +1384,26 @@ fn restarted_matches_prefix(
                             .collect()
                     })
                     .collect();
-                for (other, theirs) in logs.iter().enumerate() {
-                    if other == id {
-                        continue;
+                // Require a NON-EMPTY shared committed interval with every
+                // peer (see `catch_up_step`); a differing one fails at once.
+                match catch_up_step(&logs, id, drive.is_some()) {
+                    CatchUp::Done => {}
+                    CatchUp::Wait(other) => {
+                        last = format!("no shared committed interval with node {other}");
+                        return None;
                     }
-                    // Require a NON-EMPTY shared committed interval: from the
-                    // later of the two retained-log starts (purge boundary) up
-                    // to the floor, both logs must cover the SAME indices with
-                    // equal payloads. Disjoint or empty logs keep polling.
-                    match shared_interval(&logs[id], theirs) {
-                        SharedInterval::Starved => {
-                            last = format!("no shared committed interval with node {other}");
-                            starved = true;
-                            return None;
-                        }
-                        SharedInterval::Matches => {}
-                        SharedInterval::Differs(lo) => panic!(
-                            "partition {p}: restarted node {id} disagrees with node {other} over \
-                             committed interval [{lo}, {floor}]: {:?} vs {:?}\n{}",
-                            logs[id].range(lo..).collect::<Vec<_>>(),
-                            theirs.range(lo..).collect::<Vec<_>>(),
-                            tail(&c.all_logs())
-                        ),
+                    CatchUp::Drive(other) => {
+                        last = format!("no shared committed interval with node {other}");
+                        starved = true;
+                        return None;
                     }
+                    CatchUp::Diverged(other, lo) => panic!(
+                        "partition {p}: restarted node {id} disagrees with node {other} over \
+                         committed interval [{lo}, {floor}]: {:?} vs {:?}\n{}",
+                        logs[id].range(lo..).collect::<Vec<_>>(),
+                        logs[other].range(lo..).collect::<Vec<_>>(),
+                        tail(&c.all_logs())
+                    ),
                 }
                 Some(())
             })();
@@ -1462,6 +1459,69 @@ fn shared_interval(
     } else {
         SharedInterval::Matches
     }
+}
+
+/// One step of the restarted member's catch-up check over the logs of every
+/// member (cut at the committed floor): `Done` when it shares a non-empty,
+/// matching committed interval with every peer. When it shares none with a
+/// peer it is starved (the snapshot-install case, #4445): a passive check
+/// can only `Wait`, which never passes, so the check must `Drive` fresh
+/// committed entries through the member when it may (#4452).
+#[derive(Debug, PartialEq, Eq)]
+enum CatchUp {
+    Done,
+    Wait(usize),
+    Drive(usize),
+    Diverged(usize, u64),
+}
+
+fn catch_up_step(
+    logs: &[std::collections::BTreeMap<u64, serde_json::Value>],
+    id: usize,
+    may_drive: bool,
+) -> CatchUp {
+    for (other, theirs) in logs.iter().enumerate() {
+        if other == id {
+            continue;
+        }
+        match shared_interval(&logs[id], theirs) {
+            SharedInterval::Starved if may_drive => return CatchUp::Drive(other),
+            SharedInterval::Starved => return CatchUp::Wait(other),
+            SharedInterval::Differs(lo) => return CatchUp::Diverged(other, lo),
+            SharedInterval::Matches => {}
+        }
+    }
+    CatchUp::Done
+}
+
+/// #4452 red/green on a deterministic log fixture (the live cluster keeps
+/// committing after an install, so it cannot hold a member starved): a member
+/// whose log was purged through an installed snapshot, while a peer retains a
+/// committed entry past it, never passes a passive check, and the driving
+/// check asks for fresh entries; once one is committed through it, it passes.
+#[test]
+fn catch_up_step_drives_a_member_starved_by_snapshot_install() {
+    use std::collections::BTreeMap;
+    let log = |es: &[(u64, i64)]| -> BTreeMap<u64, serde_json::Value> {
+        es.iter().map(|(i, v)| (*i, serde_json::json!(v))).collect()
+    };
+    // Node 2 installed through 10 (log empty); the peers retain 11.
+    let starved = vec![log(&[(11, 11)]), log(&[(11, 11)]), log(&[])];
+    // Red: the passive check (the old behaviour) cannot pass.
+    assert_eq!(catch_up_step(&starved, 2, false), CatchUp::Wait(0));
+    // The fix: the driving check asks for fresh committed entries.
+    assert_eq!(catch_up_step(&starved, 2, true), CatchUp::Drive(0));
+    // Green: an entry committed through node 2 gives a matching interval.
+    let driven = vec![
+        log(&[(11, 11), (12, 12)]),
+        log(&[(11, 11), (12, 12)]),
+        log(&[(12, 12)]),
+    ];
+    assert_eq!(catch_up_step(&driven, 2, true), CatchUp::Done);
+    assert_eq!(catch_up_step(&driven, 2, false), CatchUp::Done);
+    // A differing committed entry still fails at once.
+    let split = vec![log(&[(12, 12)]), log(&[(12, 12)]), log(&[(12, 13)])];
+    assert_eq!(catch_up_step(&split, 2, true), CatchUp::Diverged(0, 12));
 }
 
 #[test]
@@ -1531,24 +1591,16 @@ fn restarted_member_behind_purge_point_needs_fresh_entries_to_match_prefix() {
     wait_ready(&c, lagging);
     wait_caught_up(&c, lagging);
 
-    // Red, judged on ONE read of every member's on-disk log per partition,
-    // cut at the index node 2 installed (its `last_purged`, read in the same
-    // pass): that is node 2's log while it was empty, right after the
-    // install purged it through the snapshot. The peers keep committing
-    // entries after the install (#4465, named below), and some reach node 2
-    // before any read, so neither a polling window nor "node 2's log is empty
-    // now" is stable; the cut is. As of the install node 2 holds no committed
-    // entry, so it shares no committed interval with any peer (the old
-    // check's `node 2 or node 0 holds no committed batch`, #4445).
+    // Precondition, judged on one read per partition: node 2 caught up by
+    // snapshot install past its pre-kill applied index (its `last_purged`).
+    // Whether its log is still empty when read depends on what the peers
+    // commit after the install (#4465), so the starvation itself (a passive
+    // check never passes) is proven on a fixture:
+    // `catch_up_step_drives_a_member_starved_by_snapshot_install`.
     for p in 0..PARTITIONS {
-        let logs: Vec<std::collections::BTreeMap<u64, serde_json::Value>> = c
-            .members
-            .iter()
-            .map(|m| raft_batches(&m.data, p).into_iter().collect())
-            .collect();
         let installed = raft_last_purged(&c.members[lagging].data, p)
             .expect("node 2 purged its log through an installed snapshot");
-        let arrived: Vec<(u64, Vec<String>)> = logs[lagging]
+        let arrived: Vec<(u64, Vec<String>)> = raft_batches(&c.members[lagging].data, p)
             .iter()
             .map(|(i, normal)| (*i, batch_item_kinds(normal)))
             .collect();
@@ -1562,21 +1614,6 @@ fn restarted_member_behind_purge_point_needs_fresh_entries_to_match_prefix() {
              applied {}: it did not catch up by snapshot install",
             behind[p as usize]
         );
-        let at_install: std::collections::BTreeMap<u64, serde_json::Value> = logs[lagging]
-            .range(..=installed)
-            .map(|(i, v)| (*i, v.clone()))
-            .collect();
-        for (other, theirs) in logs.iter().enumerate() {
-            if other != lagging {
-                assert_eq!(
-                    shared_interval(&at_install, theirs),
-                    SharedInterval::Starved,
-                    "partition {p}: node {lagging}'s log as of its install shared a committed \
-                     interval with node {other}: the #4445 cause did not reproduce \
-                     (arrived after the install: {arrived:?})"
-                );
-            }
-        }
     }
 
     // Green: committing fresh entries through the member gives every pair a
