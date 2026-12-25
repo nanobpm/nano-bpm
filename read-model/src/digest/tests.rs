@@ -557,3 +557,23 @@ fn archived_jobs_count_against_a_source_without_cold_storage() {
     let b = digest_file(&dst, &plan).unwrap();
     assert_eq!(a.mismatches(&b), vec!["jobs".to_string()]);
 }
+
+#[test]
+fn an_existing_cold_table_missing_planned_columns_is_rejected() {
+    let dir = TempDir::new("cold-shape");
+    let src = dir.file("src.sqlite");
+    seeded_store(&src, 10);
+    let conn = open_for_digest(&src).unwrap();
+    let info = schema_info(&conn).unwrap();
+    let mut plan = DigestPlan::between(&info, &info).unwrap();
+    // A planned `jobs` column the cold part lacks: the archived rows would
+    // otherwise be silently skipped on this peer.
+    plan.tables
+        .get_mut("jobs")
+        .unwrap()
+        .insert("no_such_cold_column".to_string());
+    drop(conn);
+    exec(&src, "ALTER TABLE jobs ADD COLUMN no_such_cold_column TEXT");
+    let err = digest_file(&src, &plan).unwrap_err();
+    assert!(err.to_string().contains("jobs_cold"), "{err}");
+}

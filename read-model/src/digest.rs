@@ -407,7 +407,10 @@ fn digest_in_txn(conn: &Connection, plan: &DigestPlan) -> rusqlite::Result<Histo
     })
 }
 
-/// Whether `table` exists on `conn` and has every column in `cols`.
+/// Whether `table` exists on `conn`, and has every column in `cols` if it
+/// does. Absent is `false` (a peer that predates the part); present but
+/// missing a planned column is an error, because silently skipping the part
+/// would drop its rows from the logical table on this peer only.
 fn table_has_columns(
     conn: &Connection,
     table: &str,
@@ -417,7 +420,22 @@ fn table_has_columns(
     let present = stmt
         .query_map([table], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<BTreeSet<String>>>()?;
-    Ok(!present.is_empty() && cols.is_subset(&present))
+    if present.is_empty() {
+        return Ok(false);
+    }
+    let missing: Vec<&str> = cols
+        .iter()
+        .filter(|c| !present.contains(*c))
+        .map(String::as_str)
+        .collect();
+    if missing.is_empty() {
+        Ok(true)
+    } else {
+        Err(rusqlite::Error::InvalidParameterName(format!(
+            "{table} exists but lacks planned columns {missing:?}; \
+             its rows cannot be merged into the logical table"
+        )))
+    }
 }
 
 /// Opens `path` read-only on a connection of its own.
