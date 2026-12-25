@@ -264,6 +264,12 @@ pub struct Manifest {
     /// was copied.
     #[serde(default)]
     pub source_history_archive_id: Option<u64>,
+    /// The full read-model digest at `B`, taken by the source on the pinned
+    /// snapshot it copied (#4397). [`verify_base_copy`] recomputes it over
+    /// the copied file before anything migrates it, and refuses a copy
+    /// without one.
+    #[serde(default)]
+    pub read_model_digest: Option<history_digest::CopyDigest>,
     pub files: Vec<ManifestFile>,
 }
 
@@ -862,6 +868,9 @@ fn write(
     // The read model first; every store stays pinned until its own backup is
     // done, and the budget is checked on every still-pinned WAL throughout
     // (an early error drops, and so releases, every remaining pin).
+    // The full history digest of the pinned snapshot the backup writes.
+    let read_model_digest = history_digest::digest_pinned(&read_model.conn)
+        .map_err(|e| io::Error::other(format!("digesting the read model: {e}")))?;
     let mut dbs = vec![("read-model.sqlite".to_string(), read_model)];
     dbs.extend(sqlite);
     let wals: Vec<PathBuf> = dbs.iter().map(|(_, db)| wal_path(&db.src)).collect();
@@ -916,6 +925,7 @@ fn write(
         first_retained_event: first_retained,
         read_model_position: base,
         source_history_archive_id: sources.history_archive_id,
+        read_model_digest: Some(read_model_digest),
         files,
     };
     write_manifest(dest, &manifest)?;
@@ -1291,7 +1301,8 @@ impl From<BaseCopyError> for io::Error {
 }
 
 /// Checks a base copy against its manifest: every listed file present with
-/// the recorded size and SHA-256, and the read model at the base position.
+/// the recorded size and SHA-256, the read model at the base position, and
+/// its full history digest equal to the one the source recorded (#4397).
 pub fn verify_base_copy(dir: &Path) -> Result<Manifest, BaseCopyError> {
     if dir.join(IN_PROGRESS_NAME).exists() {
         return Err(BaseCopyError::Incomplete);
@@ -1340,6 +1351,15 @@ pub fn verify_base_copy(dir: &Path) -> Result<Manifest, BaseCopyError> {
             manifest.first_retained_event
         )));
     }
+    let Some(digest) = manifest.read_model_digest.as_ref() else {
+        return Err(BaseCopyError::Corrupt(
+            "the manifest records no read-model digest (a copy taken by an older release); \
+             take a new base copy"
+                .into(),
+        ));
+    };
+    history_digest::check_copy(&dir.join("read-model.sqlite"), digest)
+        .map_err(|e| BaseCopyError::Corrupt(format!("read-model digest: {e}")))?;
     Ok(manifest)
 }
 
@@ -1622,6 +1642,8 @@ fn retire_startup_check(dir: &Path) -> io::Result<()> {
         Err(e) => Err(e),
     }
 }
+
+pub mod history_digest;
 
 #[cfg(test)]
 pub(crate) mod tests;

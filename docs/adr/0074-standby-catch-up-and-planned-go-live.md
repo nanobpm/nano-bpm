@@ -237,9 +237,14 @@ The standby reports lag in events and bytes, and `ready` only when:
   declared columns and tables out of a cross-version comparison. The result names everything it did
   not compare and is a partial match, never a full one. The maintainer has not yet decided whether
   that is enough. A migration that may delete rows in any table (v30) makes the two versions
-  incomparable, and the check fails instead of comparing an empty projection. Checking the base
-  copy with the full digest before it is migrated is
-  https://github.com/nanobpm/nano-bpm/issues/4397.
+  incomparable, and the check fails instead of comparing an empty projection. The base copy itself
+  is checked with the full digest (https://github.com/nanobpm/nano-bpm/issues/4397): the source
+  digests the read model on the pinned snapshot it copies, at `B`, and records the digest and the
+  schema in the manifest; the standby recomputes it over the copied file before anything migrates
+  it, so both sides hash the same schema and a shifted `end_date_ms` or a missing row fails there.
+  The standby's readiness status (`STANDBY_READINESS=`) names what a cross-version comparison after
+  the copy leaves out. **(open)** Values in those left-out columns for events applied after the
+  copy are still not compared.
 
 ### 5. Go-live state machine and the durable fence
 

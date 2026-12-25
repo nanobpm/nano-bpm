@@ -24,7 +24,11 @@
 //! ([`basecopy_transfer`]), then recovers it once with the normal recovery
 //! (snapshot format migration by replay included) and opens its read model
 //! (read-model migrations included), while the source keeps serving. Run
-//! again after an interruption, it resumes the pull.
+//! again after an interruption, it resumes the pull. Before anything migrates
+//! the copy, its read model must match the full history digest the source
+//! recorded at the copy position (#4397); the readiness status
+//! (`STANDBY_READINESS=`) names what a later cross-version history
+//! comparison does not compare.
 
 use std::io::{self, Read};
 use std::net::SocketAddr;
@@ -33,6 +37,7 @@ use std::sync::{Arc, OnceLock};
 
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
+use nano_server_storage::basecopy::history_digest::{self, HistoryCoverage};
 use nano_server_storage::basecopy::{self, Manifest};
 use nano_server_storage::basecopy_transfer::{self, CopySource, DirSource, PullError, PullOptions};
 use nano_server_storage::standby_attach::{
@@ -580,8 +585,19 @@ pub(crate) async fn run_cli(args: &[String]) -> Option<i32> {
         return Some(2);
     }
     match attach_and_pull(parsed).await {
-        Ok(b) => {
+        Ok((b, coverage)) => {
             println!("STANDBY_BASE_POSITION={b}");
+            if !coverage.not_compared.is_empty() {
+                eprintln!(
+                    "nanobpm: the base copy was fully verified at {}; a history comparison \
+                     with the source (schema {} -> {}) does not compare: {}",
+                    coverage.base_copy_verified_at,
+                    coverage.source_schema_version,
+                    coverage.standby_schema_version,
+                    coverage.not_compared.join(", ")
+                );
+            }
+            println!("{}", readiness_line(b, &coverage));
             Some(0)
         }
         Err(e) => {
@@ -642,7 +658,7 @@ impl Remote {
     }
 }
 
-async fn attach_and_pull(args: AttachArgs) -> Result<u64, String> {
+async fn attach_and_pull(args: AttachArgs) -> Result<(u64, HistoryCoverage), String> {
     let remote = std::sync::Arc::new(Remote::new(args.source.clone())?);
     let local = local_info();
     let body = serde_json::to_vec(&local).map_err(|e| e.to_string())?;
@@ -712,12 +728,43 @@ async fn attach_and_pull(args: AttachArgs) -> Result<u64, String> {
         store
             .backfill_pending_event_waits(engine.state())
             .map_err(backfill)?;
+        // The base copy passed its full digest before the store migrated it
+        // (`verify_base_copy`, #4397); name what a cross-version history
+        // comparison from here on leaves out.
+        let coverage = history_coverage_of(&manifest, &dest.join("read-model.sqlite"))
+            .map_err(PullError::Io)?;
         basecopy_transfer::finish_recovery(&dest).map_err(PullError::Io)?;
-        Ok::<u64, PullError>(recovery.total_events.min(manifest.base_position))
+        Ok::<_, PullError>((recovery.total_events.min(manifest.base_position), coverage))
     })
     .await
     .map_err(|e| e.to_string())?;
     pulled.map_err(|e| e.to_string())
+}
+
+/// The standby's readiness status for history (#4397): the position its
+/// base copy was fully verified at, and what a comparison between the
+/// source's schema and the migrated read model at `db` does not compare.
+fn history_coverage_of(manifest: &Manifest, db: &Path) -> io::Result<HistoryCoverage> {
+    let digest = manifest
+        .read_model_digest
+        .as_ref()
+        .ok_or_else(|| io::Error::other("the base-copy manifest records no read-model digest"))?;
+    let conn = nanobpmn_read_model::digest::open_for_digest(db)
+        .map_err(|e| io::Error::other(format!("reading the migrated read model: {e}")))?;
+    let schema = nanobpmn_read_model::digest::schema_info(&conn)
+        .map_err(|e| io::Error::other(format!("reading the migrated read model: {e}")))?;
+    Ok(history_digest::history_coverage(digest, &schema))
+}
+
+/// The `STANDBY_READINESS=` status line: the readiness facts this standby
+/// establishes, as JSON, so an operator or a script can read what was not
+/// compared.
+fn readiness_line(base: u64, coverage: &HistoryCoverage) -> String {
+    let status = serde_json::json!({
+        "base_position": base,
+        "history": coverage,
+    });
+    format!("STANDBY_READINESS={status}")
 }
 
 /// The source's outbox over HTTP, fetched in [`CHUNK_MAX`] ranges.
