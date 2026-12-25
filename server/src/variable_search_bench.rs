@@ -70,7 +70,7 @@ fn scale(variables: u64) -> fixture::Scale {
 fn shapes(variables: u64) -> Vec<(&'static str, J)> {
     vec![
         ("unfiltered", json!({})),
-        ("name", json!({ "filter": { "name": "var-5" } })),
+        ("name", json!({ "filter": { "name": "var-4" } })),
         (
             "scoped",
             json!({ "filter": { "processInstanceKey": (fixture::PI_BASE + 7).to_string() } }),
