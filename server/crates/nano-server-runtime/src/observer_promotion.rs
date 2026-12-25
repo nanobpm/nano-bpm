@@ -164,9 +164,33 @@ pub fn preflight_partitions(
     Ok(())
 }
 
+/// Whether an empty-rebuilt replica of a partition has been reseeded, so its
+/// unseeded mark may clear (#3774). `bound_is_current` is whether the raft
+/// member registered now is the one the empty rebuild installed;
+/// `awaiting_leader_state` is whether that member has not yet applied
+/// through a leader-confirmed commit position. Having applied *something*
+/// is deliberately not an input: Blank and Membership entries advance
+/// `last_applied` without restoring workflow state, so only an
+/// authoritative baseline (a confirmed catch-up boundary) reseeds.
+pub fn replica_reseeded(bound_is_current: bool, awaiting_leader_state: bool) -> bool {
+    bound_is_current && !awaiting_leader_state
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reseed_requires_the_bound_member_past_a_confirmed_catch_up() {
+        // Membership-only (or Blank) catch-up: the member applied entries
+        // but has not reached a leader-confirmed commit; stays unseeded.
+        assert!(!replica_reseeded(true, true));
+        // A predecessor or other member never carries reseeding evidence.
+        assert!(!replica_reseeded(false, false));
+        assert!(!replica_reseeded(false, true));
+        // Caught up with the leader: authoritative baseline installed.
+        assert!(replica_reseeded(true, false));
+    }
 
     #[test]
     fn preflight_refuses_an_unhosted_or_diverged_partition() {
