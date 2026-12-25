@@ -261,13 +261,16 @@ fn wait_caught_up(c: &Cluster, leader: usize, step: &str) {
     );
 }
 
+/// Each `(node, view)` seen leading, and the nodes whose view could not be read.
+type LeaderObservations = (Vec<(usize, RaftView)>, Vec<usize>);
+
 /// Records every member other than [`OWNER`] seen in the `Leader` state of
 /// [`P`] while it runs, so no transient leader slips between two checks.
 /// The watched survivors stay up throughout, so an unreadable view is a
 /// monitoring gap (a leader could hide in it) and is recorded too.
 struct LeaderWatch {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    handle: std::thread::JoinHandle<(Vec<(usize, RaftView)>, Vec<usize>)>,
+    handle: std::thread::JoinHandle<LeaderObservations>,
 }
 
 impl LeaderWatch {
@@ -292,7 +295,7 @@ impl LeaderWatch {
         Self { stop, handle }
     }
 
-    fn finish(self) -> (Vec<(usize, RaftView)>, Vec<usize>) {
+    fn finish(self) -> LeaderObservations {
         self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
         self.handle.join().unwrap()
     }
