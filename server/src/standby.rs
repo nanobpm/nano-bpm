@@ -367,16 +367,73 @@ pub(crate) fn outbox_clearable(outbox: &Path) -> Result<(), String> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(format!("cannot read {}: {e}\n", outbox.display())),
     };
-    if entries.next().is_none()
-        || outbox.join(basecopy::MANIFEST_NAME).is_file()
-        || outbox.join(basecopy::IN_PROGRESS_NAME).is_file()
-    {
+    if entries.next().is_none() {
         return Ok(());
     }
-    Err(format!(
-        "{} is not empty and holds no base copy; refusing to clear it\n",
-        outbox.display()
-    ))
+    if !outbox.join(basecopy::MANIFEST_NAME).is_file()
+        && !outbox.join(basecopy::IN_PROGRESS_NAME).is_file()
+    {
+        return Err(format!(
+            "{} is not empty and holds no base copy; refusing to clear it\n",
+            outbox.display()
+        ));
+    }
+    outbox_holds_only_copy_output(outbox)
+}
+
+/// Refuses unless every entry in `outbox` is one a base copy writes: a
+/// regular file the data-directory inventory ([`basecopy::classify`])
+/// knows, or the `external/` tree of real directories and files. A base
+/// copy never writes a symlink or any other name, so anything else (a live
+/// workspace, extensions, logs, an imported checkout, or a symlink to a
+/// live root) is foreign data and the outbox is not cleared. This closes
+/// the class by allow-list rather than by naming every live root
+/// (#4330 review).
+fn outbox_holds_only_copy_output(outbox: &Path) -> Result<(), String> {
+    let foreign = |path: &Path, why: &str| {
+        format!(
+            "{} holds {} ({why}), which no base copy writes; refusing to clear it\n",
+            outbox.display(),
+            path.display()
+        )
+    };
+    let read = |dir: &Path| {
+        std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}\n", dir.display()))
+    };
+    for entry in read(outbox)? {
+        let entry = entry.map_err(|e| format!("cannot read {}: {e}\n", outbox.display()))?;
+        let path = entry.path();
+        let kind = std::fs::symlink_metadata(&path)
+            .map_err(|e| format!("cannot stat {}: {e}\n", path.display()))?
+            .file_type();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if kind.is_symlink() {
+            return Err(foreign(&path, "a symlink"));
+        }
+        if name == "external" && kind.is_dir() {
+            let mut dirs = vec![path];
+            while let Some(dir) = dirs.pop() {
+                for sub in read(&dir)? {
+                    let sub = sub.map_err(|e| format!("cannot read {}: {e}\n", dir.display()))?;
+                    let p = sub.path();
+                    let t = std::fs::symlink_metadata(&p)
+                        .map_err(|e| format!("cannot stat {}: {e}\n", p.display()))?
+                        .file_type();
+                    if t.is_dir() {
+                        dirs.push(p);
+                    } else if !t.is_file() {
+                        return Err(foreign(&p, "not a regular file"));
+                    }
+                }
+            }
+            continue;
+        }
+        if !kind.is_file() || basecopy::classify(&name).is_none() {
+            return Err(foreign(&path, "not a base-copy file"));
+        }
+    }
+    Ok(())
 }
 
 #[derive(serde::Deserialize)]
@@ -714,9 +771,61 @@ mod tests {
             assert_eq!(r.unwrap_err().0, refusal);
             assert!(live.exists());
         }
-        // An inventory naming the live path refuses too; an empty one clears.
+        // An inventory naming the live path refuses too; so does an empty
+        // one, because `documents/` is not base-copy output.
         assert!(super::outbox_clear_preflight(&outbox, Ok(vec![live.clone()])).is_err());
+        assert!(super::outbox_clear_preflight(&outbox, Ok(vec![])).is_err());
+        std::fs::remove_dir(&live).unwrap();
         assert!(super::outbox_clear_preflight(&outbox, Ok(vec![])).is_ok());
+    }
+
+    /// Live data the inventory does not name (extensions, logs, an imported
+    /// checkout) under a stale outbox is refused, whatever its name; a
+    /// genuine cut-off copy is still clearable (#4330 review).
+    #[test]
+    fn foreign_entries_in_a_stale_outbox_are_refused() {
+        for foreign in ["extensions", "logs", "checkout", "workspace"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let outbox = tmp.path().join("copy");
+            std::fs::create_dir_all(outbox.join(foreign)).unwrap();
+            std::fs::write(outbox.join(super::basecopy::IN_PROGRESS_NAME), b"").unwrap();
+            assert!(super::outbox_clearable(&outbox).is_err(), "{foreign}");
+            // Also as a file (an unknown name).
+            std::fs::remove_dir(outbox.join(foreign)).unwrap();
+            std::fs::write(outbox.join(foreign), b"x").unwrap();
+            assert!(super::outbox_clearable(&outbox).is_err(), "{foreign}");
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let outbox = tmp.path().join("copy");
+        std::fs::create_dir_all(outbox.join("external/history-archive/a")).unwrap();
+        std::fs::write(outbox.join("external/history-archive/a/f"), b"x").unwrap();
+        std::fs::write(outbox.join("read-model.sqlite"), b"x").unwrap();
+        std::fs::write(outbox.join(super::basecopy::IN_PROGRESS_NAME), b"").unwrap();
+        assert!(super::outbox_clearable(&outbox).is_ok());
+    }
+
+    /// A symlink in a stale outbox (e.g. a workspace link to a live root
+    /// elsewhere) is refused, at the top level and under `external/`, so
+    /// canonicalization can never hide a live path (#4330 review).
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_in_a_stale_outbox_are_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let live = tmp.path().join("live-workspace");
+        std::fs::create_dir_all(&live).unwrap();
+        for link in ["workspace", "external/history-archive/ws"] {
+            let outbox = tmp.path().join(format!("copy-{}", link.len()));
+            let at = outbox.join(link);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&live, &at).unwrap();
+            std::fs::write(outbox.join(super::basecopy::IN_PROGRESS_NAME), b"").unwrap();
+            assert!(super::outbox_disjoint(&outbox, std::slice::from_ref(&live)).is_ok());
+            assert!(
+                super::outbox_clear_preflight(&outbox, Ok(vec![live.clone()])).is_err(),
+                "{link}"
+            );
+        }
+        assert!(live.exists());
     }
 
     #[test]
