@@ -2133,29 +2133,18 @@ pub(crate) mod audit_logs_layer {
         .collect()
     }
 
-    /// The global `auditLogKey` `f` pins (a bare value, or `$eq` alone): the
+    /// The global `auditLogKey` `f` pins (a bare value, or `$eq` with any siblings): the
     /// fallback then reads that one entry by key rather than scanning (#4311).
     /// The matcher stays authoritative over the fetched row, so a
     /// non-canonical spelling still selects exactly what the filter admits.
     fn exact_key(f: &models::AuditLogFilter) -> Option<u64> {
         match f.audit_log_key.as_ref()? {
             models::AuditLogKeyFilterProperty::AuditLogKey(k) => k.0.parse().ok(),
+            // `$eq` pins one key whatever sibling operators accompany it:
+            // they are conjunctive, so the matcher over the fetched row
+            // applies them (#4311).
             models::AuditLogKeyFilterProperty::AdvancedAuditLogKeyFilter(a) => {
-                let models::AdvancedAuditLogKeyFilter {
-                    dollar_eq,
-                    dollar_neq,
-                    dollar_exists,
-                    dollar_in,
-                    dollar_not_in,
-                } = a;
-                if dollar_neq.is_some()
-                    || dollar_exists.is_some()
-                    || dollar_in.is_some()
-                    || dollar_not_in.is_some()
-                {
-                    return None;
-                }
-                dollar_eq.as_ref()?.0.parse().ok()
+                a.dollar_eq.as_ref()?.0.parse().ok()
             }
         }
     }
@@ -4030,6 +4019,9 @@ mod audit_logs_layer_tests {
             json!({ "auditLogKey": global }),
             json!({ "auditLogKey": { "$eq": global } }),
             json!({ "auditLogKey": global, "processInstanceKey": { "$neq": "1" } }),
+            json!({ "auditLogKey": { "$eq": global, "$exists": true } }),
+            json!({ "auditLogKey": { "$eq": global, "$neq": "1" } }),
+            json!({ "auditLogKey": { "$eq": global, "$in": [global] } }),
         ] {
             let f: models::AuditLogFilter = serde_json::from_value(filter.clone()).unwrap();
             let (rows, more) = audit_logs_layer::fallback_rows(&model, Some(&f), 0).unwrap();
@@ -4040,6 +4032,12 @@ mod audit_logs_layer_tests {
                 "{filter}"
             );
         }
+        // A pinned key its own sibling operator excludes selects nothing.
+        let f: models::AuditLogFilter =
+            serde_json::from_value(json!({ "auditLogKey": { "$eq": global, "$neq": global } }))
+                .unwrap();
+        let (rows, more) = audit_logs_layer::fallback_rows(&model, Some(&f), 0).unwrap();
+        assert!(rows.is_empty() && !more);
         // A pinned key the sibling excludes selects nothing.
         let f: models::AuditLogFilter =
             serde_json::from_value(json!({ "auditLogKey": global, "userTaskKey": "999999" }))
