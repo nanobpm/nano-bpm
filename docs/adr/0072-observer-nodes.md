@@ -98,6 +98,21 @@ never promotes itself.
   operator re-runs the command with a higher generation, but only on a node without a durable
   promoted lineage: a node with a committed promotion marker (#3703, below) refuses any new
   promotion (409) and the operator restarts it to recover that lineage.
+- **Promotion reservation and its precondition (#4447).** Before an observer asks its peers for
+  their lineages, it reserves the promotion in its own register, and an observer holding a live
+  reservation reports itself to a peer that asks. Two observers promoted at overlapping times
+  that **can reach each other** therefore see each other, and at most one succeeds; a refused
+  promotion releases its reservation, so a retry works. The reservation does **not** cover
+  observers that cannot reach each other: a peer observer that does not answer counts as lost,
+  exactly like a voter (*Liveness probe*). Two observers cut off from each other while every
+  voter is down can both be promoted; preventing that would need a quorum that does not exist in
+  this situation. It is the operator's responsibility: before promoting, confirm that every other
+  observer is reachable or really stopped, and promote **only one**. If two are promoted anyway,
+  both serve writes until they can reach each other. Then, per partition, the ordinary promotion
+  fence decides (`fence::wins` in `handle_promotion`): the higher epoch wins (higher generation;
+  on an equal epoch the lower node id). The losing observer adopts the winning lineage, retires
+  that partition from its promotion marker and rebuilds as a receiver, discarding its own log, so
+  every write it accepted since its promotion is lost.
 - **Liveness probe.** A voter that answers the observer's handshake and refuses the link
   (version, observer-set or required-feature mismatch, an HTTP rejection) is alive, so it counts
   as reachable and refuses the promotion. Only a voter that does not answer counts as lost.
@@ -219,13 +234,31 @@ never promotes itself.
     names it a receiver; a failed removal (including an unreadable record, which never counts as
     removed, and a missing entry, which repeats the directory barrier) shuts the core down, and
     the shutdown recovery retries the removal and leaves the partition down, rebuilding and
-    discarding nothing, while it fails. A shutdown recovery never rebuilds a `leader-durable`
-    voter whose core ran on a volatile receiver log (a transferred or failover sole voter): as an
-    empty receiver it would drop the group's voter, and the durable member directory holds no
-    copy of its lineage, so the partition stays down for an operator restart. A process crash
-    after the vote transfer loses that volatile lineage whatever the record says; boot then
-    hosts the reserved entry as a receiver of the adopted lineage without deleting the member
-    directory.
+    discarding nothing, while it fails. **The vote moves only to a durable receiver**
+    (https://github.com/nanobpm/nano-bpm/issues/4303). In `leader-durable` mode, after its
+    reservation (which deletes an adopted node's old voting log) and before it confirms that
+    reservation (the confirmation is what lets the incumbent transfer the vote), the requester
+    hosts its receiver on an EMPTY durable log in its member directory
+    (`RaftPartition::bootstrap_fresh_durable_receiver`, after deleting that directory durably).
+    A receiver that cannot be moved onto a durable log never confirms, so the incumbent keeps the
+    vote and keeps leading. Once the vote moves, the sole voter's log, vote and snapshot of the
+    lineage are on disk: a shutdown recovery resumes a voter on a durable log from that log (it
+    is the lineage's durability point, never a disposable learner), and boot hosts a reserved
+    entry by classifying the member directory fallibly (`probe_handoff_target_dir`): a
+    published, readable seed snapshot is resumed from that snapshot, never from an engine
+    journal that may still name the superseded lineage (a crash between the pointer's
+    publication and the engine's adoption), and the durable log after it is replayed; a
+    positively unseeded directory (no published snapshot, no replicated entry, no commit)
+    becomes a fresh durable receiver (the incumbent still holds the vote); anything unreadable,
+    corrupt or ambiguous is left untouched and the node refuses to start. While a reservation
+    is recorded, every rebuilt receiver of the partition (an accepted hand-off, a promotion
+    announcement, a shutdown recovery) is built on an empty durable log, never a volatile one,
+    because the incumbent may still hold this node's confirmation. So a crash at any point of the
+    hand-off leaves exactly one member able to resume the lineage: the incumbent until the vote
+    moves, the durable requester after. Only an in-memory deployment (no member directory) still
+    transfers to a volatile receiver; a shutdown recovery never rebuilds such a voter (as an
+    empty receiver it would drop the group's voter, and there is no durable copy to resume), so
+    the partition stays down for an operator restart.
     The sole-voter election of a live core supersedes under the partition's rebuild lock after revalidating that the core is still installed, so a concurrent newer
     adoption is never retired. A staged manual observer promotion retires an earlier adoption
     (record entry and pin) only after its promotion marker commits; a failed or crashed staging

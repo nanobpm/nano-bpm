@@ -292,6 +292,19 @@ fn a_standby_attaches_to_a_loaded_source_and_holds_its_state_at_b() {
     assert_eq!(code, 0, "standby attach: {stderr}");
     let b = base_position(&stdout);
     assert!(b > 0);
+    // The readiness status (#4397): the base copy was fully verified at B,
+    // and a same-release pair leaves nothing of the history uncompared.
+    let readiness: serde_json::Value = serde_json::from_str(
+        stdout
+            .lines()
+            .find_map(|l| l.strip_prefix("STANDBY_READINESS="))
+            .expect("readiness reported"),
+    )
+    .unwrap();
+    assert_eq!(readiness["base_position"], b);
+    assert_eq!(readiness["history"]["base_copy_verified_at"], b);
+    assert_eq!(readiness["history"]["comparable"], true);
+    assert_eq!(readiness["history"]["not_compared"], serde_json::json!([]));
 
     // The source kept serving.
     load(source.port, 5, 2);

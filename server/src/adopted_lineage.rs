@@ -55,6 +55,32 @@ pub(crate) struct AdoptedPartition {
     /// holds the transferred voting role ([`supersede_adoption`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) handoff_reserved: bool,
+    /// The reserved hand-off is still being PREPARED (#4303 review): the
+    /// member directory may still hold the competing durable core of the
+    /// OLD lineage, and the confirmation that moves the vote has not been
+    /// sent. Boot must never resume that directory as the transferred
+    /// lineage: it discards it and hosts a fresh durable receiver (the vote
+    /// cannot have moved). Cleared durably right before the confirmation
+    /// ([`complete_handoff_preparation`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) handoff_preparing: bool,
+    /// The lineage epoch the reserved hand-off OFFERED (#4303 review): the
+    /// durable receiver boot rebuilds is bound to it, so a restart followed
+    /// by a higher-epoch offer from the same incumbent rebuilds the receiver
+    /// instead of reusing the previous lineage's snapshot. `None` in records
+    /// written before this field (see [`Self::offered_handoff_epoch`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) handoff_offered: Option<u64>,
+}
+
+impl AdoptedPartition {
+    /// The offered lineage epoch a reserved hand-off receiver is bound to:
+    /// the recorded offer, else the epoch after the adopted one (a legacy
+    /// record). Never unbound, so a mismatching offer rebuilds the receiver.
+    pub(crate) fn offered_handoff_epoch(&self) -> u64 {
+        self.handoff_offered
+            .unwrap_or_else(|| self.epoch.saturating_add(1))
+    }
 }
 
 /// The adoption record of `node`.
@@ -141,6 +167,8 @@ pub(crate) fn record_adoption(
         epoch,
         leader,
         handoff_reserved: false,
+        handoff_preparing: false,
+        handoff_offered: None,
     };
     match record.partitions.iter_mut().find(|e| e.partition == p) {
         // An exact duplicate is readable, but not necessarily durable: a prior
@@ -153,6 +181,8 @@ pub(crate) fn record_adoption(
         Some(e) if (e.epoch, e.leader) == (epoch, leader) => {
             *e = AdoptedPartition {
                 handoff_reserved: e.handoff_reserved,
+                handoff_preparing: e.handoff_preparing,
+                handoff_offered: e.handoff_offered,
                 ..entry
             }
         }
@@ -276,16 +306,36 @@ pub(crate) fn supersede_adoption(
 /// discarded durably FIRST (a crash there leaves an unreserved entry, whose
 /// boot finishes the discard), THEN the entry is marked reserved atomically.
 /// Returns whether an entry is reserved (no entry: nothing to fence).
+///
+/// `intent`: a leader-durable hand-off target with NO adoption entry
+/// (#4303 review). The confirmation that moves the vote must survive a
+/// restart, so a reserved entry naming the incumbent is created durably;
+/// boot then hosts the partition through the reserved-hand-off path (a
+/// durable receiver, the member directory classified fail-closed) instead
+/// of a volatile one. When `intent.discard_old` the member directory holds
+/// no live durable core and is discarded FIRST, exactly as for an adopted
+/// entry, so a reserved directory only ever holds the transferred lineage.
+/// An unknown incumbent (`u64::MAX`) is refused: the entry could not name
+/// the lineage boot must follow.
 pub(crate) fn reserve_adoption_for_handoff(
     root: &Path,
     me: u64,
     p: u64,
     handoff_from: (u64, u64),
+    intent: Option<HandoffIntent>,
 ) -> std::io::Result<bool> {
     let _guard = RECORD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (leader, epoch) = handoff_from;
     let Some(mut record) = read_record(root).map_err(std::io::Error::other)? else {
-        retire_barrier(root)?;
-        return Ok(false);
+        let Some(intent) = intent else {
+            retire_barrier(root)?;
+            return Ok(false);
+        };
+        let record = AdoptionRecord {
+            node: me,
+            partitions: Vec::new(),
+        };
+        return record_handoff_intent(root, record, p, leader, epoch, intent);
     };
     if record.node != me {
         return Err(std::io::Error::other(format!(
@@ -294,7 +344,13 @@ pub(crate) fn reserve_adoption_for_handoff(
             record.node
         )));
     }
-    let (leader, epoch) = handoff_from;
+    if !record.partitions.iter().any(|e| e.partition == p) {
+        let Some(intent) = intent else {
+            retire_barrier(root)?;
+            return Ok(false);
+        };
+        return record_handoff_intent(root, record, p, leader, epoch, intent);
+    }
     let Some(entry) = record.partitions.iter_mut().find(|e| e.partition == p) else {
         retire_barrier(root)?;
         return Ok(false);
@@ -307,21 +363,146 @@ pub(crate) fn reserve_adoption_for_handoff(
         )));
     }
     if !entry.handoff_reserved {
-        discard_voting_log(root, p)?;
-        #[cfg(test)]
-        if SUPERSEDE_CRASH_AFTER_DISCARD.with(|c| c.replace(false)) {
-            return Err(std::io::Error::other("injected crash after the discard"));
+        // #4303 (R9238): honour `intent.discard_old` here too. A live durable
+        // core (e.g. a predecessor whose retirement timed out) keeps its
+        // directory; reserved and preparing are persisted in ONE write, so a
+        // crash before the replacement makes boot discard it, and the normal
+        // teardown decision replaces the core.
+        if intent.is_some_and(|i| !i.discard_old) {
+            entry.handoff_preparing = true;
+        } else {
+            discard_voting_log(root, p)?;
+            #[cfg(test)]
+            if SUPERSEDE_CRASH_AFTER_DISCARD.with(|c| c.replace(false)) {
+                return Err(std::io::Error::other("injected crash after the discard"));
+            }
         }
         entry.handoff_reserved = true;
+    } else if entry.offered_handoff_epoch() > epoch.saturating_add(1) {
+        // #4303 review: a delayed offer older than the one already reserved.
+        // Accepting it would downgrade the binding and make boot discard the
+        // newer offer's directory (whose vote may already have moved).
+        return Err(std::io::Error::other(format!(
+            "partition {p}: the hand-off offer {} from node {leader} is older than the reserved \
+             offer {}",
+            epoch.saturating_add(1),
+            entry.offered_handoff_epoch()
+        )));
+    } else if entry.offered_handoff_epoch() != epoch.saturating_add(1) {
+        // #4303 review: a changed offer on an already-reserved entry. The
+        // member directory may still hold the PREVIOUS offer's seeded
+        // receiver; persisting the new binding alone would let boot register
+        // that stale receiver under the new offer. Mark it preparing in the
+        // same write, so a crash before the receiver is replaced makes boot
+        // discard the directory, and only the replacement clears it
+        // ([`complete_handoff_preparation`]).
+        entry.handoff_preparing = true;
     }
+    entry.handoff_offered = Some(epoch.saturating_add(1));
     let bytes = serde_json::to_vec_pretty(&record).map_err(std::io::Error::other)?;
     write_atomic(&record_path(root), &bytes)?;
     Ok(true)
 }
 
+/// How a leader-durable hand-off target with no adoption entry records its
+/// confirmation intent ([`reserve_adoption_for_handoff`], #4303 review).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HandoffIntent {
+    /// The member directory holds no live durable core, so its old voting
+    /// log is discarded before the reserved entry is written.
+    pub(crate) discard_old: bool,
+}
+
+/// Appends a reserved entry for `p` (incumbent `leader` at `epoch`) to
+/// `record` and writes it atomically, after discarding the old voting log
+/// when `intent.discard_old`. Caller holds [`RECORD_LOCK`].
+fn record_handoff_intent(
+    root: &Path,
+    mut record: AdoptionRecord,
+    p: u64,
+    leader: u64,
+    epoch: u64,
+    intent: HandoffIntent,
+) -> std::io::Result<bool> {
+    if leader == u64::MAX {
+        return Err(std::io::Error::other(format!(
+            "partition {p}: the hand-off incumbent is unknown, so its confirmation cannot be \
+             recorded durably"
+        )));
+    }
+    if intent.discard_old {
+        discard_voting_log(root, p)?;
+    }
+    record.partitions.push(AdoptedPartition {
+        partition: p,
+        epoch,
+        leader,
+        handoff_reserved: true,
+        handoff_preparing: !intent.discard_old,
+        handoff_offered: Some(epoch.saturating_add(1)),
+    });
+    let bytes = serde_json::to_vec_pretty(&record).map_err(std::io::Error::other)?;
+    std::fs::create_dir_all(raft_dir(root))?;
+    // Sync the root unconditionally: another writer (the formed-epoch marker)
+    // may have created `raft/` without making its entry durable.
+    sync_dir(root)?;
+    write_atomic(&record_path(root), &bytes)?;
+    Ok(true)
+}
+
+/// Ends the preparation of node `me`'s reserved hand-off of `p` (#4303
+/// review): called right before the confirmation that moves the vote, once
+/// the competing core is retired and the target runs on the durable member
+/// directory. From here on boot resumes the directory as the transferred
+/// lineage. `offer` is the `(incumbent, offered epoch)` the caller rebuilt
+/// its receiver for: an entry bound to any other offer (a concurrent
+/// reservation replaced it) is refused and keeps its preparation, so one
+/// offer's handler never clears another's (#4303 review). `Err`: the
+/// confirmation must not be sent. A no-op when there is no entry.
+pub(crate) fn complete_handoff_preparation(
+    root: &Path,
+    me: u64,
+    p: u64,
+    offer: (u64, u64),
+) -> std::io::Result<()> {
+    let _guard = RECORD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut record) = read_record(root).map_err(std::io::Error::other)? else {
+        return Ok(());
+    };
+    if record.node != me {
+        return Err(std::io::Error::other(format!(
+            "the adopted receiver lineage record {} names node {} but this is node {me}",
+            record_path(root).display(),
+            record.node
+        )));
+    }
+    let Some(entry) = record.partitions.iter_mut().find(|e| e.partition == p) else {
+        return Ok(());
+    };
+    let (leader, offered) = offer;
+    if entry.leader != leader || entry.offered_handoff_epoch() != offered {
+        return Err(std::io::Error::other(format!(
+            "partition {p}: the reserved hand-off is bound to node {}'s offer {}, not node \
+             {leader}'s offer {offered}",
+            entry.leader,
+            entry.offered_handoff_epoch()
+        )));
+    }
+    if !entry.handoff_preparing {
+        // A concurrent handler may have renamed the record but failed its
+        // directory sync: repeat the barrier so no confirmation is sent
+        // before the cleared preparation is durable (#4303 review).
+        return retire_barrier(root);
+    }
+    entry.handoff_preparing = false;
+    let bytes = serde_json::to_vec_pretty(&record).map_err(std::io::Error::other)?;
+    write_atomic(&record_path(root), &bytes)
+}
+
 /// The directory barrier every no-op [`supersede_adoption`] return runs, so
 /// a retry after a failed fsync never reports success before the earlier
-/// unlink or rename is durable.
+/// unlink or rename is durable. The idempotent
+/// [`complete_handoff_preparation`] return runs it too.
 fn retire_barrier(root: &Path) -> std::io::Result<()> {
     #[cfg(test)]
     NOOP_BARRIERS.with(|c| c.set(c.get() + 1));
@@ -376,12 +557,26 @@ pub(crate) fn recover_at_boot(
     // lineage lives in the member directory, so it must never be discarded
     // (#4246 review). Drop the superseded entries durably first.
     let marker = crate::promoted_lineage::read_marker(root)?;
-    let record = reconcile_with_promotion(record, marker.as_ref(), me);
+    let mut record = reconcile_with_promotion(record, marker.as_ref(), me);
     if record.partitions.is_empty() {
         crate::promoted_lineage::remove_file_if_present(&record_path(root))
             .and_then(|()| sync_dir(&raft_dir(root)))
             .map_err(|e| format!("cannot retire the superseded adoption record: {e}"))?;
         return Ok(None);
+    }
+    // #4303 review: a hand-off still being prepared never sent the
+    // confirmation, so the vote did not move and its member directory may
+    // hold the competing core of the OLD lineage. Finish the preparation
+    // durably (discard first, then clear the flag below): boot then hosts a
+    // fresh durable receiver, never the old voting membership.
+    for e in record.partitions.iter_mut().filter(|e| e.handoff_preparing) {
+        discard_voting_log(root, e.partition).map_err(|err| {
+            format!(
+                "cannot discard the prepared hand-off log of partition {}: {err}",
+                e.partition
+            )
+        })?;
+        e.handoff_preparing = false;
     }
     let bytes = serde_json::to_vec_pretty(&record).map_err(|e| e.to_string())?;
     write_atomic(&record_path(root), &bytes)
@@ -505,12 +700,16 @@ mod tests {
                     epoch: 9,
                     leader: 3,
                     handoff_reserved: false,
+                    handoff_preparing: false,
+                    handoff_offered: None,
                 },
                 AdoptedPartition {
                     partition: 1,
                     epoch: 12,
                     leader: 2,
                     handoff_reserved: false,
+                    handoff_preparing: false,
+                    handoff_offered: None,
                 },
             ]
         );
@@ -735,6 +934,188 @@ mod tests {
         assert_eq!(barriers(), before + 1);
     }
 
+    /// #4303 review: a leader-durable hand-off target with no adoption entry
+    /// records its confirmation intent durably (a reserved entry naming the
+    /// incumbent), with or without an existing record; without intent nothing
+    /// is written; an unknown incumbent is refused.
+    #[test]
+    fn a_handoff_without_an_adoption_records_its_intent_durably() {
+        let discard = Some(HandoffIntent { discard_old: true });
+        // No record at all.
+        let root = tempfile::tempdir().expect("tempdir");
+        assert!(!reserve_adoption_for_handoff(root.path(), 0, 1, (2, 10), None).expect("noop"));
+        assert_eq!(read_record(root.path()).expect("read"), None);
+        assert!(reserve_adoption_for_handoff(root.path(), 0, 1, (u64::MAX, 10), discard).is_err());
+        assert_eq!(read_record(root.path()).expect("read"), None);
+        let dir = member_dir(root.path(), 1);
+        std::fs::create_dir_all(&dir).expect("old log");
+        std::fs::write(dir.join("old"), b"x").expect("old log");
+        assert!(reserve_adoption_for_handoff(root.path(), 0, 1, (2, 10), discard).expect("intent"));
+        assert!(!dir.exists(), "the old voting log is discarded first");
+        let e = read_record(root.path())
+            .expect("read")
+            .expect("record")
+            .of(1)
+            .expect("entry");
+        assert_eq!((e.epoch, e.leader, e.handoff_reserved), (10, 2, true));
+        // A record for another partition gains the entry; a live durable
+        // core's directory is kept.
+        let root = tempfile::tempdir().expect("tempdir");
+        record_adoption(root.path(), 0, 0, 9, 3).expect("record p0");
+        let dir = member_dir(root.path(), 1);
+        std::fs::create_dir_all(&dir).expect("live log");
+        let keep = Some(HandoffIntent { discard_old: false });
+        assert!(reserve_adoption_for_handoff(root.path(), 0, 1, (2, 10), keep).expect("intent"));
+        assert!(
+            dir.exists(),
+            "a live durable core's directory is never discarded"
+        );
+        let r = read_record(root.path()).expect("read").expect("record");
+        assert!(r.of(0).is_some_and(|e| !e.handoff_reserved));
+        assert!(r.of(1).is_some_and(|e| e.handoff_reserved));
+    }
+
+    /// #4303 review: a hand-off prepared next to a competing durable core
+    /// (no discard) is recorded as PREPARING. A crash before the competing
+    /// core is retired restarts on a discarded directory (the vote never
+    /// moved), never on the old voting membership; once the preparation is
+    /// completed (right before the confirmation) boot keeps the directory.
+    #[test]
+    fn a_preparing_handoff_never_resumes_the_old_membership_at_boot() {
+        let keep = Some(HandoffIntent { discard_old: false });
+        let root = tempfile::tempdir().expect("tempdir");
+        let dir = member_dir(root.path(), 1);
+        std::fs::create_dir_all(&dir).expect("old core");
+        std::fs::write(dir.join("old-snapshot"), b"x").expect("old core");
+        assert!(reserve_adoption_for_handoff(root.path(), 0, 1, (2, 10), keep).expect("intent"));
+        let e = read_record(root.path())
+            .expect("read")
+            .and_then(|r| r.of(1));
+        assert!(e.is_some_and(|e| e.handoff_reserved && e.handoff_preparing));
+        // Crash before the rebuild: boot discards the old lineage durably and
+        // clears the preparation, keeping the reserved fence.
+        let boot = recover_at_boot(root.path(), 0, 2)
+            .expect("boot")
+            .expect("record");
+        assert!(!dir.exists(), "the old voting membership is never resumed");
+        assert!(
+            boot.of(1)
+                .is_some_and(|e| e.handoff_reserved && !e.handoff_preparing)
+        );
+        let e = read_record(root.path())
+            .expect("read")
+            .and_then(|r| r.of(1));
+        assert!(e.is_some_and(|e| !e.handoff_preparing), "cleared durably");
+
+        // Completed preparation: the directory (now the transferred lineage)
+        // survives boot.
+        let root = tempfile::tempdir().expect("tempdir");
+        let dir = member_dir(root.path(), 1);
+        std::fs::create_dir_all(&dir).expect("old core");
+        assert!(reserve_adoption_for_handoff(root.path(), 0, 1, (2, 10), keep).expect("intent"));
+        complete_handoff_preparation(root.path(), 0, 1, (2, 11)).expect("complete");
+        assert!(complete_handoff_preparation(root.path(), 1, 1, (2, 11)).is_err());
+        let e = read_record(root.path())
+            .expect("read")
+            .and_then(|r| r.of(1));
+        assert!(e.is_some_and(|e| e.handoff_reserved && !e.handoff_preparing));
+        std::fs::write(dir.join("new-lineage"), b"x").expect("new lineage");
+        recover_at_boot(root.path(), 0, 2).expect("boot");
+        assert!(
+            dir.join("new-lineage").exists(),
+            "the transferred lineage is kept"
+        );
+        // No record: completing is a no-op.
+        let root = tempfile::tempdir().expect("tempdir");
+        complete_handoff_preparation(root.path(), 0, 1, (2, 11)).expect("noop");
+    }
+
+    /// #4303 review: a second ACK handler that finds the preparation already
+    /// cleared must repeat the directory barrier before it may confirm, so a
+    /// first completion whose rename landed but whose directory sync failed
+    /// never lets a confirmation through on an undurable record.
+    #[test]
+    fn an_already_completed_preparation_repeats_the_directory_barrier() {
+        let keep = Some(HandoffIntent { discard_old: false });
+        let root = tempfile::tempdir().expect("tempdir");
+        assert!(reserve_adoption_for_handoff(root.path(), 0, 1, (2, 10), keep).expect("intent"));
+        complete_handoff_preparation(root.path(), 0, 1, (2, 11)).expect("first");
+        let barriers = || NOOP_BARRIERS.with(std::cell::Cell::get);
+        let before = barriers();
+        complete_handoff_preparation(root.path(), 0, 1, (2, 11)).expect("idempotent");
+        assert_eq!(
+            barriers(),
+            before + 1,
+            "the idempotent path re-syncs the directory"
+        );
+    }
+
+    /// #4303 (R9238): a hand-off on an EXISTING adoption entry whose durable
+    /// core is still live (its retirement timed out) honours
+    /// `discard_old: false`: the directory is kept, and reserved and
+    /// preparing are persisted in one write, so the teardown decision can
+    /// replace the core and the retry can complete. `discard_old: true` (or
+    /// no intent) still discards first.
+    #[test]
+    fn an_existing_adoption_with_a_live_core_keeps_its_directory_and_prepares() {
+        let keep = Some(HandoffIntent { discard_old: false });
+        let root = tempfile::tempdir().expect("tempdir");
+        let log = member_dir(root.path(), 1);
+        std::fs::create_dir_all(&log).expect("live core log");
+        record_adoption(root.path(), 0, 1, 10, 2).expect("adopted");
+        assert!(reserve_adoption_for_handoff(root.path(), 0, 1, (2, 10), keep).expect("reserve"));
+        assert!(log.exists(), "the live core's directory is kept");
+        let e = read_record(root.path())
+            .expect("read")
+            .and_then(|r| r.of(1));
+        assert!(e.is_some_and(|e| e.handoff_reserved && e.handoff_preparing));
+        complete_handoff_preparation(root.path(), 0, 1, (2, 11)).expect("confirm");
+        let e = read_record(root.path())
+            .expect("read")
+            .and_then(|r| r.of(1));
+        assert!(e.is_some_and(|e| e.handoff_reserved && !e.handoff_preparing));
+
+        let discard = Some(HandoffIntent { discard_old: true });
+        let root = tempfile::tempdir().expect("tempdir");
+        let log = member_dir(root.path(), 1);
+        std::fs::create_dir_all(&log).expect("old log");
+        record_adoption(root.path(), 0, 1, 10, 2).expect("adopted");
+        assert!(reserve_adoption_for_handoff(root.path(), 0, 1, (2, 10), discard).expect("ok"));
+        assert!(!log.exists(), "discarded first");
+        let e = read_record(root.path())
+            .expect("read")
+            .and_then(|r| r.of(1));
+        assert!(e.is_some_and(|e| e.handoff_reserved && !e.handoff_preparing));
+    }
+
+    /// #4303 review: a delayed offer below the reserved one is refused and
+    /// leaves the newer binding intact (13 -> 11 downgrade), and completing
+    /// the preparation for a stale offer neither succeeds nor clears the
+    /// newer offer's preparation.
+    #[test]
+    fn a_stale_offer_never_downgrades_or_completes_a_newer_reservation() {
+        let keep = Some(HandoffIntent { discard_old: false });
+        let root = tempfile::tempdir().expect("tempdir");
+        assert!(reserve_adoption_for_handoff(root.path(), 0, 1, (2, 10), keep).expect("11"));
+        assert!(reserve_adoption_for_handoff(root.path(), 0, 1, (2, 12), keep).expect("13"));
+        assert!(reserve_adoption_for_handoff(root.path(), 0, 1, (2, 10), keep).is_err());
+        let e = read_record(root.path())
+            .expect("read")
+            .and_then(|r| r.of(1));
+        assert!(e.is_some_and(|e| e.offered_handoff_epoch() == 13 && e.handoff_preparing));
+        assert!(complete_handoff_preparation(root.path(), 0, 1, (2, 11)).is_err());
+        assert!(complete_handoff_preparation(root.path(), 0, 1, (3, 13)).is_err());
+        let e = read_record(root.path())
+            .expect("read")
+            .and_then(|r| r.of(1));
+        assert!(e.is_some_and(|e| e.handoff_preparing), "13 still preparing");
+        complete_handoff_preparation(root.path(), 0, 1, (2, 13)).expect("13");
+        let e = read_record(root.path())
+            .expect("read")
+            .and_then(|r| r.of(1));
+        assert!(e.is_some_and(|e| !e.handoff_preparing));
+    }
+
     /// #4280 review: a hand-off reservation keeps a durable fence (the
     /// entry, marked reserved) so a crash before the vote transfer restarts
     /// a pinned receiver; boot never discards the member directory of a
@@ -748,9 +1129,9 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("old log");
         std::fs::write(dir.join("old"), b"x").expect("old log");
         // A stale incumbent is refused and nothing changes.
-        assert!(reserve_adoption_for_handoff(root.path(), 0, 1, (3, 10)).is_err());
+        assert!(reserve_adoption_for_handoff(root.path(), 0, 1, (3, 10), None).is_err());
         assert!(dir.exists());
-        assert!(reserve_adoption_for_handoff(root.path(), 0, 1, (2, 10)).expect("reserve"));
+        assert!(reserve_adoption_for_handoff(root.path(), 0, 1, (2, 10), None).expect("reserve"));
         assert!(!dir.exists(), "the old voting log is discarded first");
         let e = read_record(root.path())
             .expect("read")
@@ -774,13 +1155,97 @@ mod tests {
         assert!(!is_recorded(root.path(), 1));
     }
 
+    /// #4303 review: a seeded receiver of offer 11 survives; offer 13 is
+    /// reserved and the node crashes before the receiver is replaced. Boot
+    /// must discard the stale seeded directory rather than host it as offer
+    /// 13's receiver. Red before: the changed offer was not preparing, so
+    /// boot kept the old snapshot.
+    #[test]
+    fn a_restart_between_a_changed_offer_and_the_rebuild_discards_the_old_receiver() {
+        let root = tempfile::tempdir().expect("tempdir");
+        record_adoption(root.path(), 0, 1, 10, 2).expect("record");
+        assert!(reserve_adoption_for_handoff(root.path(), 0, 1, (2, 10), None).expect("reserve"));
+        let dir = member_dir(root.path(), 1);
+        std::fs::create_dir_all(&dir).expect("seeded");
+        std::fs::write(dir.join("old-seed"), b"term-10").expect("seeded");
+        assert!(reserve_adoption_for_handoff(root.path(), 0, 1, (2, 12), None).expect("again"));
+        // crash here, before the receiver is rebuilt
+        let rec = recover_at_boot(root.path(), 0, 2)
+            .expect("boot")
+            .expect("record");
+        let e = rec.of(1).expect("entry");
+        assert!(e.handoff_reserved && !e.handoff_preparing);
+        assert_eq!(e.offered_handoff_epoch(), 13);
+        assert!(
+            !dir.join("old-seed").exists(),
+            "the stale seed is discarded"
+        );
+    }
+
+    /// #4303 review: a reserved entry records the OFFERED lineage epoch, so
+    /// the receiver boot rebuilds stays bound to it; a later, higher-epoch
+    /// offer from the same incumbent re-binds it (a restart then never reuses
+    /// the previous lineage's seeded receiver). Red before: no offer was
+    /// persisted and boot registered the receiver unbound.
+    #[test]
+    fn a_reserved_handoff_records_and_rebinds_its_offered_epoch() {
+        let root = tempfile::tempdir().expect("tempdir");
+        record_adoption(root.path(), 0, 1, 10, 2).expect("record");
+        assert!(reserve_adoption_for_handoff(root.path(), 0, 1, (2, 10), None).expect("reserve"));
+        let read = |root: &Path| {
+            read_record(root)
+                .expect("read")
+                .expect("record")
+                .of(1)
+                .expect("entry")
+        };
+        assert_eq!(read(root.path()).offered_handoff_epoch(), 11);
+        assert!(!read(root.path()).handoff_preparing);
+        // A same-offer retry does not reopen the preparation.
+        assert!(reserve_adoption_for_handoff(root.path(), 0, 1, (2, 10), None).expect("same"));
+        assert!(!read(root.path()).handoff_preparing);
+        assert!(reserve_adoption_for_handoff(root.path(), 0, 1, (2, 12), None).expect("again"));
+        let e = read(root.path());
+        assert_eq!(e.handoff_offered, Some(13));
+        assert!(
+            e.handoff_preparing,
+            "a changed offer is preparing until replaced"
+        );
+        assert!(!crate::adopted_lineage_guard::receiver_bound_to(
+            Some(11),
+            e.offered_handoff_epoch()
+        ));
+        // A same-lineage adoption retry keeps the binding.
+        record_adoption(root.path(), 0, 1, 10, 2).expect("retry");
+        assert_eq!(read(root.path()).handoff_offered, Some(13));
+        // The intent path (no adoption entry) binds too.
+        let fresh = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(member_dir(fresh.path(), 1)).expect("old log");
+        assert!(
+            reserve_adoption_for_handoff(
+                fresh.path(),
+                0,
+                1,
+                (2, 4),
+                Some(HandoffIntent { discard_old: true })
+            )
+            .expect("intent")
+        );
+        assert_eq!(read(fresh.path()).handoff_offered, Some(5));
+        // A legacy record (no field) is never unbound.
+        let legacy: AdoptedPartition =
+            serde_json::from_str(r#"{"partition":1,"epoch":7,"leader":2,"handoff_reserved":true}"#)
+                .expect("legacy");
+        assert_eq!(legacy.offered_handoff_epoch(), 8);
+    }
+
     /// A same-lineage retry of `record_adoption` (e.g. shutdown recovery
     /// repeating a persist) never drops a hand-off reservation (#4246 review).
     #[test]
     fn a_same_lineage_retry_keeps_the_handoff_reservation() {
         let root = tempfile::tempdir().expect("tempdir");
         record_adoption(root.path(), 0, 1, 10, 2).expect("record");
-        assert!(reserve_adoption_for_handoff(root.path(), 0, 1, (2, 10)).expect("reserve"));
+        assert!(reserve_adoption_for_handoff(root.path(), 0, 1, (2, 10), None).expect("reserve"));
         let dir = member_dir(root.path(), 1);
         std::fs::create_dir_all(&dir).expect("new log");
         std::fs::write(dir.join("new"), b"y").expect("new log");

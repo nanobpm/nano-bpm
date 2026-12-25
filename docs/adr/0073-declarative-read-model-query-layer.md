@@ -91,11 +91,26 @@ the writer. A long reader only delays how far a checkpoint can advance; it never
 In-memory stores (engine-wasm, `:memory:`, `file:` URIs) keep reading through their single
 connection.
 
+The row loaders outside the layer follow the same rule (#4392). They used to lock the writer
+connection, so one whole-table read, or a prune, stalled every other search until it ended. Now:
+
+- a read bounded by a key or served by an index takes a connection from the read pool
+  (`ReadStore::read_conn`);
+- a read that may walk a whole table takes one from a separate pool of two
+  (`ReadStore::scan_conn`), so scans wait for each other and never use up the read pool;
+- the unfiltered process-instance total falls back to the count published by the last export
+  commit when the writer is busy (`instance_count_nonblocking`).
+
 ### 7. Observability, harnesses and benchmark
 
 - Every search returns `QueryStats` (rows scanned, rows returned, statements, residual predicates
   and, on request, the `EXPLAIN QUERY PLAN`). The `metrics-bench` task wires them into per-route
   rows-scanned/returned metrics and a slow-query WARN carrying the route and plan.
+- The WARN is logged once per request by `search::observe_route`, which the generated stubs wrap
+  around every search route (#4392). It splits `elapsed_ms` into `wait_ms` (queued for a permit, a
+  blocking worker, a connection or a lock) and `query_ms`, and `longest_wait` names what the
+  longest wait was for. Independently, a shared read-model connection or lock held for more than
+  1 s logs a WARN with the holder's source location and route (`read-model/src/hold.rs`).
 - `query::testing::differential_walk` compares the layer with the in-memory reference over every
   page, forwards and backwards (results, order, `has_more`), per operator.
 - `query::testing::{explain_spec, plan_uses_index, plan_scans}` assert that each declared filter

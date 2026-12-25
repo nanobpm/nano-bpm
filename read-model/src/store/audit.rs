@@ -863,7 +863,7 @@ impl ReadStore {
     }
 
     fn query_audit(&self, filter: &str, arg: Option<i64>) -> Vec<AuditLogRow> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.read_or_scan_conn(arg.is_some());
         let sql = format!("SELECT {AUDIT_COLS} FROM audit_logs {filter}");
         let mut stmt = conn.prepare(&sql).or_corrupt("prepare audit_logs");
         let rows = match arg {

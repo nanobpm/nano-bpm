@@ -85,21 +85,94 @@ pub(crate) fn pin_before_publish(
     }
 }
 
+/// The single leader the sender guard admits besides the receiver's
+/// members (#4303 review). Pure. The promotion register and the receiver's
+/// own adoption pin each name a `(epoch, leader)`; a hand-off reserved with
+/// no prior promotion announcement pins the incumbent while the register is
+/// absent or names another leader. Exactly one is authoritative: the winner
+/// under [`crate::fence::wins`] (higher epoch, then the lower node id), so a
+/// defeated leader can never seed the receiver with the wrong lineage.
+pub(crate) fn admitted_leader(
+    register: Option<(u64, u64)>,
+    pin: Option<(u64, u64)>,
+    no_leader: u64,
+) -> Option<u64> {
+    let register = register.filter(|(_, l)| *l != no_leader);
+    let pin = pin.filter(|(_, l)| *l != no_leader);
+    match (register, pin) {
+        (Some((re, rl)), Some((pe, pl))) => {
+            if crate::fence::wins(pe, pl, re, rl) {
+                Some(rl)
+            } else {
+                Some(pl)
+            }
+        }
+        (Some((_, rl)), None) => Some(rl),
+        (None, Some((_, pl))) => Some(pl),
+        (None, None) => None,
+    }
+}
+
+/// Whether a durable hand-off receiver registered for `registered` (`None`:
+/// unknown) may serve a hand-off from `incumbent` (#4303 review). Pure. An
+/// unbound registration is accepted (it is dropped on a clean failure).
+/// Applied to both the incumbent node and the offered lineage epoch.
+pub(crate) fn receiver_bound_to(registered: Option<u64>, incumbent: u64) -> bool {
+    registered.is_none_or(|r| r == incumbent)
+}
+
+/// Whether a fresh receiver rebuilt for a reserved hand-off target goes onto
+/// an EMPTY durable log (#4303 review). Pure. Always, unless the node is a
+/// durable voter (whose log is resumed, never discarded): a volatile
+/// replacement could receive the vote the incumbent still has confirmed.
+pub(crate) fn fresh_receiver_goes_durable(fresh: bool, durable_voter: bool) -> bool {
+    fresh && !durable_voter
+}
+
+/// Whether this node is a leader-durable hand-off target whose replacement
+/// receivers must be durable (#4303 review). Pure. A target is one with a
+/// reserved adoption (or an unreadable record, fail closed) OR one that
+/// confirmed a hand-off this process lifetime (`handoff_confirmed`): a
+/// confirmation without an adoption record leaves no reservation on disk,
+/// yet the incumbent may still move the vote using it.
+pub(crate) fn is_durable_handoff_target(
+    leader_durable: bool,
+    reservation_recorded: bool,
+    handoff_confirmed: bool,
+) -> bool {
+    leader_durable && (reservation_recorded || handoff_confirmed)
+}
+
+/// Whether a publisher may discard the adopted member's old voting log after
+/// publishing a replacement (#4303 review). Pure. Only when the adoption
+/// retired that log AND the replacement is volatile: a durable replacement
+/// LIVES in the member directory (its old contents were discarded before it
+/// was built), so a post-publish discard would delete the successor's log.
+pub(crate) fn discard_old_log_after_publish(adopted: bool, replacement_durable: bool) -> bool {
+    adopted && !replacement_durable
+}
+
 /// How a shutdown recovery rebuilds a partition (#3704 review):
 /// `(fresh_receiver, voter_must_resume)`. A node that adopted another
 /// lineage (`adopted_receiver`) is a receiver of it in every mode: it is
 /// always rebuilt fresh and never resumes its old voting log, which would
 /// restore the original voting membership. Otherwise a quorum voter resumes
 /// its durable log and a disposable learner (`disposable`) rebuilds fresh
-/// when another node leads.
+/// when another node leads. A node holding a voting role on a DURABLE log
+/// (`durable_voter`: a hand-off target, #4303) is never disposable: it is
+/// the lineage's durability point, so it resumes its log.
 pub(crate) fn recovery_rebuild(
     adopted_receiver: bool,
     disposable: bool,
     i_own: bool,
     peer_leads: bool,
+    durable_voter: bool,
 ) -> (bool, bool) {
     if adopted_receiver {
         return (true, false);
+    }
+    if durable_voter {
+        return (false, true);
     }
     (!i_own || peer_leads, !disposable)
 }
@@ -130,6 +203,10 @@ pub(crate) enum RecordState {
     Adopted,
     /// A hand-off reservation from the adopted incumbent is in flight.
     HandoffReserved,
+    /// A hand-off reservation whose receiver is still being prepared (#4303
+    /// review): the competing core may not be replaced yet, so its voting
+    /// membership is no evidence and the fence always stays.
+    HandoffPreparing,
     /// The record cannot be read: fail closed, as if adopted.
     Unreadable,
 }
@@ -157,7 +234,7 @@ pub(crate) enum PinRelease {
 /// is released: the hold stays until the commit retires the adoption, so a
 /// failed staging never discards a lineage that acknowledged writes.
 pub(crate) fn pin_release(record: RecordState, voter: bool, staged: bool) -> PinRelease {
-    if staged {
+    if staged || record == RecordState::HandoffPreparing {
         return PinRelease::Keep;
     }
     match (record, voter) {
@@ -167,11 +244,36 @@ pub(crate) fn pin_release(record: RecordState, voter: bool, staged: bool) -> Pin
     }
 }
 
+/// Whether a leader-durable sole-voter election of a partition must wait
+/// (#4303 review): a hand-off still being prepared (or an unreadable record,
+/// fail closed) may leave the competing OLD-lineage core installed, so no
+/// election may supersede the reservation. Pure.
+pub(crate) fn sole_voter_election_blocked(record: RecordState) -> bool {
+    matches!(
+        record,
+        RecordState::HandoffPreparing | RecordState::Unreadable
+    )
+}
+
+/// Whether a core rebuilt by shutdown recovery is the durable hand-off
+/// receiver of its partition (#4303 review): a fresh durable receiver built
+/// for a reserved target, or the resumed log of a core that already was the
+/// registered receiver. Pure.
+pub(crate) fn recovered_core_is_handoff_receiver(
+    fresh_durable: bool,
+    resumed_log: bool,
+    predecessor_was_receiver: bool,
+) -> bool {
+    fresh_durable || (resumed_log && predecessor_was_receiver)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        PinRelease, RecordState, pin_advances, pin_before_publish, pin_release, recovery_rebuild,
-        refuses, volatile_voter_refuses_recovery,
+        PinRelease, RecordState, admitted_leader, discard_old_log_after_publish,
+        fresh_receiver_goes_durable, is_durable_handoff_target, pin_advances, pin_before_publish,
+        pin_release, receiver_bound_to, recovered_core_is_handoff_receiver, recovery_rebuild,
+        refuses, sole_voter_election_blocked, volatile_voter_refuses_recovery,
     };
 
     /// #4280 review: only a non-adopted disposable-mode voter whose core ran
@@ -212,6 +314,13 @@ mod tests {
         // Fail closed on an unreadable record.
         assert_eq!(pin_release(Unreadable, true, false), Refuse);
         assert_eq!(pin_release(Unreadable, false, false), Keep);
+        // #4303 review: a hand-off still being prepared never releases,
+        // whatever the (possibly competing) core's membership says.
+        for v in [false, true] {
+            for st in [false, true] {
+                assert_eq!(pin_release(RecordState::HandoffPreparing, v, st), Keep);
+            }
+        }
     }
 
     /// #4246 review: an inbound RPC during a manual observer promotion's
@@ -260,13 +369,62 @@ mod tests {
         for disposable in [false, true] {
             for i_own in [false, true] {
                 for peer in [false, true] {
+                    for durable_voter in [false, true] {
+                        assert_eq!(
+                            recovery_rebuild(true, disposable, i_own, peer, durable_voter),
+                            (true, false)
+                        );
+                    }
                     assert_eq!(
-                        recovery_rebuild(true, disposable, i_own, peer),
-                        (true, false)
-                    );
-                    assert_eq!(
-                        recovery_rebuild(false, disposable, i_own, peer),
+                        recovery_rebuild(false, disposable, i_own, peer, false),
                         (!i_own || peer, !disposable)
+                    );
+                }
+            }
+        }
+    }
+
+    /// #4303 review: a reserved hand-off target's fresh receiver is durable,
+    /// and a durable voter's log is never discarded for one.
+    #[test]
+    fn a_reserved_targets_fresh_receiver_is_durable() {
+        assert!(fresh_receiver_goes_durable(true, false));
+        assert!(!fresh_receiver_goes_durable(true, true));
+        assert!(!fresh_receiver_goes_durable(false, false));
+        assert!(!fresh_receiver_goes_durable(false, true));
+    }
+
+    /// #4303 review: a confirmed hand-off with no adoption record is still a
+    /// durable target; only leader-durable mode has targets.
+    #[test]
+    fn durable_handoff_target_covers_confirmation_without_record() {
+        assert!(is_durable_handoff_target(true, false, true));
+        assert!(is_durable_handoff_target(true, true, false));
+        assert!(is_durable_handoff_target(true, true, true));
+        assert!(!is_durable_handoff_target(true, false, false));
+        assert!(!is_durable_handoff_target(false, true, true));
+    }
+
+    /// #4303 review: a durable replacement's directory is never discarded
+    /// after it is published.
+    #[test]
+    fn durable_replacement_is_never_discarded_after_publish() {
+        assert!(discard_old_log_after_publish(true, false));
+        assert!(!discard_old_log_after_publish(true, true));
+        assert!(!discard_old_log_after_publish(false, false));
+        assert!(!discard_old_log_after_publish(false, true));
+    }
+
+    /// #4303: a voter on a durable log (a hand-off target) resumes it in
+    /// every mode, never rebuilt as an empty receiver that drops the voter.
+    #[test]
+    fn a_durable_voter_always_resumes_its_log() {
+        for disposable in [false, true] {
+            for i_own in [false, true] {
+                for peer in [false, true] {
+                    assert_eq!(
+                        recovery_rebuild(false, disposable, i_own, peer, true),
+                        (false, true)
                     );
                 }
             }
@@ -305,6 +463,26 @@ mod tests {
         assert!(refuses(true, Some(3), &[3, 1], Some(2)));
     }
 
+    /// #4303 review: a hand-off pin with no (or an older) register admits
+    /// the incumbent it names; a newer register keeps fencing it.
+    #[test]
+    fn a_handoff_pin_admits_its_incumbent_unless_a_newer_register_fences_it() {
+        const NL: u64 = u64::MAX;
+        assert_eq!(admitted_leader(None, Some((6, 3)), NL), Some(3));
+        // #4303 review: exactly one leader, the `fence::wins` winner.
+        assert_eq!(admitted_leader(Some((4, 1)), Some((6, 3)), NL), Some(3));
+        assert_eq!(admitted_leader(Some((6, 1)), Some((6, 3)), NL), Some(1));
+        assert_eq!(admitted_leader(Some((6, 3)), Some((6, 1)), NL), Some(1));
+        assert_eq!(admitted_leader(Some((7, 1)), Some((6, 3)), NL), Some(1));
+        assert_eq!(admitted_leader(Some((6, 3)), Some((6, 3)), NL), Some(3));
+        assert_eq!(admitted_leader(None, Some((6, NL)), NL), None);
+        assert_eq!(admitted_leader(Some((1, 1)), None, NL), Some(1));
+        assert_eq!(admitted_leader(Some((1, NL)), Some((0, 2)), NL), Some(2));
+        assert!(receiver_bound_to(Some(3), 3));
+        assert!(!receiver_bound_to(Some(3), 1));
+        assert!(receiver_bound_to(None, 1));
+    }
+
     /// Exhaustive up to 4 nodes: refusal happens exactly when pinned and the
     /// sender is neither the register leader nor a member.
     #[test]
@@ -321,6 +499,31 @@ mod tests {
                             "{pinned} {reg:?} {m:?} {s:?}"
                         );
                     }
+                }
+            }
+        }
+    }
+
+    /// #4303 review: no sole-voter election supersedes a hand-off still
+    /// being prepared (or an unreadable record).
+    #[test]
+    fn sole_voter_election_waits_for_handoff_preparation() {
+        use RecordState::*;
+        assert!(sole_voter_election_blocked(HandoffPreparing));
+        assert!(sole_voter_election_blocked(Unreadable));
+        assert!(!sole_voter_election_blocked(Absent));
+        assert!(!sole_voter_election_blocked(Adopted));
+        assert!(!sole_voter_election_blocked(HandoffReserved));
+    }
+
+    /// #4303 review: shutdown recovery registers a fresh durable receiver
+    /// and a resumed registered receiver, never a resumed old-lineage core.
+    #[test]
+    fn recovered_receivers_keep_their_handoff_registration() {
+        for f in [false, true] {
+            for r in [false, true] {
+                for w in [false, true] {
+                    assert_eq!(recovered_core_is_handoff_receiver(f, r, w), f || (r && w));
                 }
             }
         }
