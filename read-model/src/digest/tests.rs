@@ -182,16 +182,35 @@ fn swapped_values_across_rows_fail_the_check() {
     assert_eq!(a.mismatches(&b), vec!["process_instances".to_string()]);
 }
 
-/// Turns a current store into the shape of the release before `is_latest`
-/// (v54): that column is dropped, as is the later purely additive
-/// `export_clock` table (v56, #4331), and the version rewound to before both.
-fn downgrade_to_previous_version(path: &Path) {
+/// The newest migration that changes data, by [`MIGRATION_CHANGES`]. Later
+/// versions are purely additive (indexes, defaulted columns) and need no
+/// undoing to rebuild an older store's data shape.
+fn latest_data_migration() -> MigrationChange {
+    *MIGRATION_CHANGES
+        .iter()
+        .max_by_key(|c| c.version)
+        .expect("MIGRATION_CHANGES is not empty")
+}
+
+/// Turns a current store into the shape of the version before the newest
+/// data-changing migration: the column that migration added is dropped and
+/// the version rewound to just below it (the later additive `export_clock`
+/// table, #4331, is dropped too). Independent of how many additive
+/// versions follow it; returns the rewound version.
+fn downgrade_to_previous_version(path: &Path) -> i64 {
+    // The drift guard ties this helper to the migration it undoes: a newer
+    // data-changing migration needs this helper (and the test) extended.
+    let latest = latest_data_migration();
+    assert_eq!(
+        latest.scope,
+        ChangeScope::Column("process_definitions", "is_latest"),
+        "the newest data-changing migration (v{}) is no longer \
+         process_definitions.is_latest: extend downgrade_to_previous_version \
+         (read-model/src/digest/tests.rs) to undo {:?}",
+        latest.version,
+        latest.scope
+    );
     let conn = Connection::open(path).unwrap();
-    let current: i64 = conn
-        .query_row("SELECT v FROM meta WHERE k = 'schema_version'", [], |r| {
-            r.get(0)
-        })
-        .unwrap();
     let indexes: Vec<String> = conn
         .prepare(
             "SELECT name FROM sqlite_master WHERE type = 'index' \
@@ -205,21 +224,14 @@ fn downgrade_to_previous_version(path: &Path) {
     for ix in indexes {
         conn.execute_batch(&format!("DROP INDEX \"{ix}\"")).unwrap();
     }
-    conn.execute_batch(
+    let rewound = latest.version - 1;
+    conn.execute_batch(&format!(
         "ALTER TABLE process_definitions DROP COLUMN is_latest; \
-         DROP TABLE export_clock; \
-         UPDATE meta SET v = v - 3 WHERE k = 'schema_version';",
-    )
+         DROP TABLE IF EXISTS export_clock; \
+         UPDATE meta SET v = {rewound} WHERE k = 'schema_version';"
+    ))
     .unwrap();
-    // The drift guard ties this helper to the migration it undoes.
-    assert_eq!(
-        current, 56,
-        "revisit this helper for the new schema version"
-    );
-    assert!(MIGRATION_CHANGES.contains(&MigrationChange {
-        version: current - 2,
-        scope: ChangeScope::Column("process_definitions", "is_latest"),
-    }));
+    rewound
 }
 
 fn seed_definitions(path: &Path) {
@@ -236,7 +248,7 @@ fn digests_match_across_a_read_model_migration() {
     let (old, copy) = (dir.file("old.sqlite"), dir.file("copy.sqlite"));
     seeded_store(&old, 30);
     seed_definitions(&old);
-    downgrade_to_previous_version(&old);
+    let rewound = downgrade_to_previous_version(&old);
     // The standby runs the newer release: its copy of the older store is
     // migrated (and `is_latest` backfilled) when it opens.
     copy_store(&old, &copy);
@@ -246,7 +258,8 @@ fn digests_match_across_a_read_model_migration() {
         open_for_digest(&copy).unwrap(),
     );
     let (so, sc) = (schema_info(&co).unwrap(), schema_info(&cc).unwrap());
-    assert_eq!(sc.version, so.version + 3, "the copy was migrated");
+    assert_eq!(so.version, rewound, "the original keeps the older schema");
+    assert!(sc.version > so.version, "the copy was migrated");
     let plan = DigestPlan::between(&so, &sc).unwrap();
     assert_eq!(
         plan,

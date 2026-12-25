@@ -4978,3 +4978,6 @@ async fn a_handoff_after_a_timed_out_retirement_completes_on_retry() {
     receiver.raft.shutdown().await.ok();
     shutdown_cluster(&nodes, handles).await;
 }
+
+#[path = "observer_rf3_handoff_crash_matrix.rs"]
+mod handoff_crash_matrix;
