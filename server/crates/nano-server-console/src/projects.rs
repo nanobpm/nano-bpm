@@ -2367,7 +2367,7 @@ fn node_modules_needing_install(dir: &Path) -> Vec<String> {
             // `join` treats a scoped name's single `/` as a path separator, so
             // `@nanobpm/urban` resolves to `node_modules/@nanobpm/urban`.
             let pkg_dir = node_modules.join(name);
-            let needs = if !pkg_dir.is_dir() {
+            let needs = if !dep_dir_installed(&pkg_dir) {
                 true
             } else {
                 // Present: reinstall only when we can prove the installed
@@ -2380,6 +2380,16 @@ fn node_modules_needing_install(dir: &Path) -> Vec<String> {
             needs.then(|| name.clone())
         })
         .collect()
+}
+
+/// Whether `pkg_dir` (`node_modules/<name>`) holds an installed package, not
+/// just a directory. An interrupted install can leave an empty or partially
+/// extracted directory behind; Node cannot resolve a package without its
+/// `package.json`, so a directory without one counts as missing (#4427). This
+/// is the single presence test for both the install decision and the run
+/// pre-flight.
+fn dep_dir_installed(pkg_dir: &Path) -> bool {
+    pkg_dir.join("package.json").is_file()
 }
 
 /// Whether the package installed at `pkg_dir` provably violates the declared
@@ -2582,8 +2592,23 @@ fn missing_runtime_deps(dir: &Path) -> Vec<String> {
     let node_modules = dir.join("node_modules");
     node_modules_needing_install(dir)
         .into_iter()
-        .filter(|name| !node_modules.join(name).is_dir())
+        .filter(|name| !dep_dir_installed(&node_modules.join(name)))
         .collect()
+}
+
+/// Whether a toolchain launch runs a Node app, so it needs the npm dependency
+/// pre-flight (#4427): an Urban-shaped project, or a run command whose program
+/// is a Node launcher. Decided from the program's file stem, so a path such as
+/// `/usr/bin/node` or `npx.cmd` is recognised too.
+fn toolchain_runs_node(program: &str, is_urban: bool) -> bool {
+    if is_urban {
+        return true;
+    }
+    let stem = Path::new(program)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    matches!(stem, "node" | "npm" | "npx" | "tsx" | "urban")
 }
 
 /// Run pre-flight for a Node app (issue #4427): make sure every declared
@@ -6546,7 +6571,8 @@ pub struct UpdatePlan {
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
     pub lockfile_from_pack: bool,
     /// True when the pack ships no lockfile but changed `package.json`, so the
-    /// project's old `package-lock.json` is stale and is discarded (removed on
+    /// project's old `package-lock.json` (and any project-level
+    /// `npm-shrinkwrap.json`, which npm would prefer) is stale and is discarded (removed on
     /// apply; the pre-update checkpoint keeps a copy). The refresh then
     /// re-resolves it with `npm install`.
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
@@ -7415,7 +7441,8 @@ fn overlay_plan(
         }
     }
 
-    overlay_lockfile(dir, new_src, ships_shrinkwrap, apply, resolution, &mut plan)?;
+    let shrinkwrap_retired =
+        overlay_lockfile(dir, new_src, ships_shrinkwrap, apply, resolution, &mut plan)?;
 
     // Orphans: files present locally but absent from the new pack (kept).
     // Preserved subtrees are pruned during traversal; report any that exist
@@ -7445,6 +7472,10 @@ fn overlay_plan(
         if plan.lockfile_discarded && rel_str == PROJECT_LOCKFILE {
             continue;
         }
+        // A retired project shrinkwrap is likewise gone on apply.
+        if shrinkwrap_retired && rel_str == PACK_SHRINKWRAP {
+            continue;
+        }
         if !new_set.contains(&rel) {
             plan.orphans.push(rel_str);
         }
@@ -7467,13 +7498,23 @@ fn overlay_plan(
 ///   `package-lock.json`, treated like `package.json` — created when absent,
 ///   overwritten when the project adopted the pack's `package.json` (the user
 ///   has not changed deps). When the user's deps diverge (a merged, kept or
-///   conflicting `package.json`) a generated lockfile cannot be merged, so it is
+///   conflicting `package.json`) the pack's lock does not describe the
+///   project's manifest — whether the project's lock is absent, different or
+///   already byte-identical — and `npm ci` would reject the mismatch, so it is
 ///   a conflict unless the user takes upstream. Sets `lockfile_from_pack`, so
 ///   the refresh runs `npm ci`.
 /// * **No shrinkwrap, but `package.json` changed:** the old lock pins the old
 ///   tree and would make npm re-resolve against stale pins (ERESOLVE), so it
 ///   is discarded (`lockfile_discarded`, removed on apply) and the refresh
 ///   runs `npm install`.
+///
+/// Either way, a project-level `npm-shrinkwrap.json` (copied in when the
+/// project was scaffolded from a shrinkwrapped pack) is retired alongside: npm
+/// prefers it over `package-lock.json`, so leaving it would make the refresh
+/// install the stale tree. It is removed only when the lockfile itself is
+/// replaced or discarded (never on a lock conflict), under the same symlink
+/// guard; the pre-update checkpoint keeps a copy. Returns whether it was
+/// retired, so the caller does not report it as an orphan.
 fn overlay_lockfile(
     dir: &Path,
     new_src: &Path,
@@ -7481,68 +7522,86 @@ fn overlay_lockfile(
     apply: bool,
     resolution: &ConflictResolution,
     plan: &mut UpdatePlan,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let pkg = "package.json".to_string();
     let lock_rel = Path::new(PROJECT_LOCKFILE);
+    let shrink_rel = Path::new(PACK_SHRINKWRAP);
     let dst = dir.join(PROJECT_LOCKFILE);
+    let local_shrink = dir.join(PACK_SHRINKWRAP);
+    let retire_shrinkwrap = || -> Result<bool, String> {
+        if !local_shrink.is_file() {
+            return Ok(false);
+        }
+        if apply {
+            std::fs::remove_file(&local_shrink)
+                .map_err(|e| format!("remove stale {PACK_SHRINKWRAP}: {e}"))?;
+        }
+        Ok(true)
+    };
     if !ships_shrinkwrap {
         let pkg_changed = plan.create.contains(&pkg)
             || plan.overwrite.contains(&pkg)
             || plan.merged.contains(&pkg);
-        if pkg_changed && is_symlink_safe(dir, lock_rel) && dst.is_file() {
+        if !pkg_changed {
+            return Ok(false);
+        }
+        if is_symlink_safe(dir, lock_rel) && dst.is_file() {
             plan.lockfile_discarded = true;
             if apply {
                 std::fs::remove_file(&dst)
                     .map_err(|e| format!("remove stale {PROJECT_LOCKFILE}: {e}"))?;
             }
         }
-        return Ok(());
+        if is_symlink_safe(dir, shrink_rel) && local_shrink.is_file() {
+            plan.lockfile_discarded = true;
+            return retire_shrinkwrap();
+        }
+        return Ok(false);
     }
     plan.lockfile_from_pack = true;
     let lock = PROJECT_LOCKFILE.to_string();
-    if !is_symlink_safe(new_src, Path::new(PACK_SHRINKWRAP)) || !is_symlink_safe(dir, lock_rel) {
+    if !is_symlink_safe(new_src, shrink_rel)
+        || !is_symlink_safe(dir, lock_rel)
+        || !is_symlink_safe(dir, shrink_rel)
+    {
         plan.conflicts.push(lock);
-        return Ok(());
+        return Ok(false);
     }
     let Ok(new_bytes) = std::fs::read(new_src.join(PACK_SHRINKWRAP)) else {
         plan.conflicts.push(lock);
-        return Ok(());
+        return Ok(false);
     };
-    let write = |plan_bucket: &mut Vec<String>| -> Result<(), String> {
-        plan_bucket.push(PROJECT_LOCKFILE.to_string());
-        if apply {
-            std::fs::write(&dst, &new_bytes)
-                .map_err(|e| format!("write {PROJECT_LOCKFILE}: {e}"))?;
-        }
-        Ok(())
-    };
+    // The project adopted the pack's `package.json` when it was
+    // created/overwritten, or already matches it byte for byte. Checked before
+    // every destination branch: the pack's lock only fits the pack's manifest.
+    let pkg_adopted = plan.create.contains(&pkg)
+        || plan.overwrite.contains(&pkg)
+        || match (
+            std::fs::read(new_src.join(&pkg)),
+            std::fs::read(dir.join(&pkg)),
+        ) {
+            (Ok(a), Ok(b)) => a == b && !plan.merged.contains(&pkg),
+            _ => false,
+        };
+    if !pkg_adopted && !resolution.take_upstream(&lock) {
+        plan.conflicts.push(lock);
+        return Ok(false);
+    }
     match std::fs::read(&dst) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => write(&mut plan.create),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            plan.create.push(lock);
+        }
         Err(_) => {
             plan.conflicts.push(lock);
-            Ok(())
+            return Ok(false);
         }
-        Ok(cur) if cur == new_bytes => Ok(()),
-        Ok(_) => {
-            // The project adopted the pack's `package.json` when it was
-            // created/overwritten, or already matches it byte for byte.
-            let pkg_adopted = plan.create.contains(&pkg)
-                || plan.overwrite.contains(&pkg)
-                || match (
-                    std::fs::read(new_src.join(&pkg)),
-                    std::fs::read(dir.join(&pkg)),
-                ) {
-                    (Ok(a), Ok(b)) => a == b && !plan.merged.contains(&pkg),
-                    _ => false,
-                };
-            if pkg_adopted || resolution.take_upstream(&lock) {
-                write(&mut plan.overwrite)
-            } else {
-                plan.conflicts.push(lock);
-                Ok(())
-            }
-        }
+        Ok(cur) if cur == new_bytes => return retire_shrinkwrap(),
+        Ok(_) => plan.overwrite.push(lock),
     }
+    if apply {
+        std::fs::write(&dst, &new_bytes).map_err(|e| format!("write {PROJECT_LOCKFILE}: {e}"))?;
+    }
+    retire_shrinkwrap()
 }
 
 /// A node in the project file tree.
@@ -9657,24 +9716,9 @@ impl ProjectSupervisor {
         // must resolve before the spawn. A missing one is installed; if that
         // fails the start is refused naming the dependency, never a
         // crash-looping ERR_MODULE_NOT_FOUND.
-        let preflight_dir = dir.clone();
-        let preflight = tokio::task::spawn_blocking(move || {
-            let npm = super::extensions::find_program("npm");
-            preflight_runtime_deps(&preflight_dir, npm.as_deref())
-        })
-        .await
-        .unwrap_or_else(|e| Err(format!("dependency pre-flight task: {e}")));
-        match preflight {
-            Ok(logs) => {
-                for (stream, text) in logs {
-                    inner.push_log(stream, text).await;
-                }
-            }
-            Err(e) => {
-                inner.push_log("err", e.clone()).await;
-                *inner.phase.lock().await = Phase::Stopped;
-                return Err(e);
-            }
+        if let Err(e) = Self::run_dep_preflight(&dir, &inner).await {
+            *inner.phase.lock().await = Phase::Stopped;
+            return Err(e);
         }
         if is_urban_app(name) {
             for (stream, text) in ensure_urban_boot_ready(name).await {
@@ -9794,6 +9838,33 @@ impl ProjectSupervisor {
         Ok(())
     }
 
+    /// Run the dependency pre-flight (#4427, [`preflight_runtime_deps`]) off
+    /// the async runtime and stream its log lines into the run log. The one
+    /// pre-flight entry for every Node launch path — the built-in runner and a
+    /// Node/Urban toolchain alike — so no launch path can skip it. On `Err`
+    /// the error is already logged; the caller stops the run.
+    async fn run_dep_preflight(dir: &Path, inner: &Arc<ProjectInner>) -> Result<(), String> {
+        let preflight_dir = dir.to_path_buf();
+        let preflight = tokio::task::spawn_blocking(move || {
+            let npm = super::extensions::find_program("npm");
+            preflight_runtime_deps(&preflight_dir, npm.as_deref())
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("dependency pre-flight task: {e}")));
+        match preflight {
+            Ok(logs) => {
+                for (stream, text) in logs {
+                    inner.push_log(stream, text).await;
+                }
+                Ok(())
+            }
+            Err(e) => {
+                inner.push_log("err", e.clone()).await;
+                Err(e)
+            }
+        }
+    }
+
     /// Runs a project via its resolved toolchain argv (from `cfg.toolchain`
     /// or the lang pack). Gated by the extension trust store (approving the
     /// pack that contributed the argv); the toolchain binary must be on PATH.
@@ -9819,6 +9890,16 @@ impl ProjectSupervisor {
             return Ok(());
         };
         let dir = dunce::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        // A Node/Urban toolchain resolves npm `dependencies` from
+        // `node_modules` just like the built-in runner, so it gets the same
+        // pre-flight (#4427). Other toolchains (cargo, uv, …) never install npm
+        // packages.
+        if toolchain_runs_node(&argv[0], is_urban_app(name))
+            && let Err(e) = Self::run_dep_preflight(&dir, &inner).await
+        {
+            *inner.phase.lock().await = Phase::Stopped;
+            return Err(e);
+        }
         let base_url = Self::base_url(cfg);
         Self::auto_deploy_resources(cfg, &dir, &base_url, &inner).await;
         let mut cmd = Command::new(&bin);
@@ -17094,9 +17175,16 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
         got.sort();
         assert_eq!(got, vec!["@nanobpm/urban".to_string(), "left-pad".into()]);
 
-        // Materialise one (scoped) → only the other remains. No inner
-        // package.json version, so it is treated as satisfied, not stale.
+        // An empty package directory (an interrupted install, #4427) is not an
+        // installed package: still reported.
         std::fs::create_dir_all(dir.join("node_modules/@nanobpm/urban")).unwrap();
+        let mut got = node_modules_needing_install(&dir);
+        got.sort();
+        assert_eq!(got, vec!["@nanobpm/urban".to_string(), "left-pad".into()]);
+
+        // Materialise one (scoped) → only the other remains. Its package.json
+        // has no version, so it is treated as satisfied, not stale.
+        std::fs::write(dir.join("node_modules/@nanobpm/urban/package.json"), "{}").unwrap();
         assert_eq!(
             node_modules_needing_install(&dir),
             vec!["left-pad".to_string()]
@@ -17104,6 +17192,7 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
 
         // Materialise the rest → no-op.
         std::fs::create_dir_all(dir.join("node_modules/left-pad")).unwrap();
+        std::fs::write(dir.join("node_modules/left-pad/package.json"), "{}").unwrap();
         assert!(node_modules_needing_install(&dir).is_empty());
 
         // A manifest without `dependencies` is a no-op.
@@ -18301,6 +18390,124 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
         assert_eq!(read(&proj, "package-lock.json"), "pack lock\n");
     }
 
+    /// #4427 review: a user-modified manifest with an unchanged upstream one
+    /// must not receive the pack's lock when the project's lock is absent or
+    /// already byte-identical either — `npm ci` would reject the mismatch.
+    #[test]
+    fn overlay_plan_pack_lockfile_conflicts_for_diverged_manifest_on_every_destination() {
+        let _g = lock();
+        let user = r#"{"name":"app","dependencies":{"left-pad":"1.0.0"}}"#;
+        for existing in [None, Some("pack lock\n")] {
+            let base = tree(&[("package.json", PKG_NEW)]);
+            let mut files = vec![("package.json", user)];
+            if let Some(l) = existing {
+                files.push(("package-lock.json", l));
+            }
+            let proj = tree(&files);
+            let new = tree(&[
+                ("package.json", PKG_NEW),
+                ("npm-shrinkwrap.json", "pack lock\n"),
+            ]);
+            let plan = overlay_plan(
+                &proj,
+                &new,
+                Some(base.as_path()),
+                true,
+                "p",
+                None,
+                None,
+                &ConflictResolution::default(),
+            )
+            .unwrap();
+            assert!(
+                plan.conflicts.contains(&"package-lock.json".to_string()),
+                "{existing:?}: {plan:?}"
+            );
+            assert!(!plan.create.contains(&"package-lock.json".to_string()));
+            assert_eq!(read(&proj, "package.json"), user);
+            assert_eq!(proj.join("package-lock.json").is_file(), existing.is_some());
+        }
+    }
+
+    /// #4427 review: a project scaffolded from a shrinkwrapped pack still holds
+    /// `npm-shrinkwrap.json`, which npm prefers over `package-lock.json`. When
+    /// the lock is refreshed (or discarded) it is retired too, and not
+    /// reported as an orphan; on a lock conflict it is left alone.
+    #[test]
+    fn overlay_plan_retires_stale_project_shrinkwrap() {
+        let _g = lock();
+        // Pack ships a shrinkwrap: replaced lock + retired project shrinkwrap.
+        let base = tree(&[("package.json", PKG_OLD)]);
+        let proj = tree(&[
+            ("package.json", PKG_OLD),
+            ("npm-shrinkwrap.json", "stale shrinkwrap\n"),
+        ]);
+        let new = tree(&[
+            ("package.json", PKG_NEW),
+            ("npm-shrinkwrap.json", "pack lock\n"),
+        ]);
+        let plan = overlay_plan(
+            &proj,
+            &new,
+            Some(base.as_path()),
+            true,
+            "p",
+            None,
+            None,
+            &ConflictResolution::default(),
+        )
+        .unwrap();
+        assert!(plan.conflicts.is_empty(), "{plan:?}");
+        assert!(plan.orphans.is_empty(), "{plan:?}");
+        assert_eq!(read(&proj, "package-lock.json"), "pack lock\n");
+        assert!(!proj.join("npm-shrinkwrap.json").exists());
+
+        // Pack ships none but changed package.json: the shrinkwrap is discarded.
+        let proj = tree(&[
+            ("package.json", PKG_OLD),
+            ("npm-shrinkwrap.json", "stale shrinkwrap\n"),
+        ]);
+        let new = tree(&[("package.json", PKG_NEW)]);
+        let plan = overlay_plan(
+            &proj,
+            &new,
+            Some(base.as_path()),
+            true,
+            "p",
+            None,
+            None,
+            &ConflictResolution::default(),
+        )
+        .unwrap();
+        assert!(plan.lockfile_discarded, "{plan:?}");
+        assert!(plan.orphans.is_empty(), "{plan:?}");
+        assert!(!proj.join("npm-shrinkwrap.json").exists());
+
+        // Lock conflict (user changed deps): the shrinkwrap stays.
+        let user = r#"{"name":"app","dependencies":{"left-pad":"1.0.0"}}"#;
+        let proj = tree(&[
+            ("package.json", user),
+            ("npm-shrinkwrap.json", "user shrinkwrap\n"),
+        ]);
+        let new = tree(&[
+            ("package.json", PKG_NEW),
+            ("npm-shrinkwrap.json", "pack lock\n"),
+        ]);
+        let plan = overlay_plan(
+            &proj,
+            &new,
+            Some(base.as_path()),
+            true,
+            "p",
+            None,
+            None,
+            &ConflictResolution::default(),
+        )
+        .unwrap();
+        assert!(plan.conflicts.contains(&"package-lock.json".to_string()));
+        assert_eq!(read(&proj, "npm-shrinkwrap.json"), "user shrinkwrap\n");
+    }
+
     /// Without a shrinkwrap, a changed `package.json` makes the old lock stale:
     /// it is discarded so the refresh re-resolves it with `npm install`, never
     /// npm re-resolving new ranges against stale pins (the ERESOLVE of #4427).
@@ -18468,7 +18675,23 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
             "{err}"
         );
 
+        // An install that leaves only an empty package directory (interrupted
+        // extraction) does not make the dependency resolvable.
         write_npm_stub(&npm, "mkdir -p node_modules/marked");
+        let err = preflight_runtime_deps(&proj, Some(&npm)).unwrap_err();
+        assert!(
+            err.contains("dependency marked missing") && err.contains("did not provide it"),
+            "{err}"
+        );
+        assert!(
+            preflight_runtime_deps(&proj, None).is_err(),
+            "empty dir is not installed"
+        );
+
+        write_npm_stub(
+            &npm,
+            "mkdir -p node_modules/marked && echo '{\"version\":\"15.0.1\"}' > node_modules/marked/package.json",
+        );
         let logs = preflight_runtime_deps(&proj, Some(&npm)).unwrap();
         assert!(
             logs.iter().any(|(_, t)| t == "npm install complete"),
@@ -18477,6 +18700,22 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
 
         // Everything present ⇒ no install, no logs.
         assert!(preflight_runtime_deps(&proj, None).unwrap().is_empty());
+    }
+
+    /// #4427 review: Node/Urban toolchain launches get the dependency
+    /// pre-flight; non-Node toolchains do not.
+    #[test]
+    fn toolchain_preflight_applies_to_node_launchers_only() {
+        for p in ["node", "/usr/bin/node", "npm", "npx.cmd", "tsx", "urban"] {
+            assert!(toolchain_runs_node(p, false), "{p}");
+        }
+        for p in ["cargo", "uv", "python3", "java", "mvn", "nodemon-not"] {
+            assert!(!toolchain_runs_node(p, false), "{p}");
+        }
+        assert!(
+            toolchain_runs_node("cargo", true),
+            "an Urban app always runs Node"
+        );
     }
 
     #[test]

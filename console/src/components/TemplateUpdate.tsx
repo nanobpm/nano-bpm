@@ -13,6 +13,7 @@ import {
   planChangeCount,
   planIsClean,
   planNothingToDo,
+  postUpdateFailure,
   targetTitle,
   type BatchItemResult,
   type UpdateTarget,
@@ -173,6 +174,12 @@ export function useTemplateUpdate(opts?: {
             await onApplied?.(target.name);
             if (plan.conflicts.length > 0) {
               setReviewPlan({ target, plan, takeTheirs: [] });
+              break;
+            }
+            // A blocking refresh failure (#4427) stops the batch like an error.
+            const refreshError = postUpdateFailure(plan);
+            if (refreshError !== null) {
+              setError(`${target.name}: ${refreshError}`);
               break;
             }
           } catch (e) {
