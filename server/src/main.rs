@@ -29069,6 +29069,7 @@ impl ServerImpl {
     /// so on adopting a new leader (a promotion or a leadership hand-off) we tear
     /// our member down and rebuild it clean so replication resumes. Returns whether
     /// the rebuild succeeded.
+    #[cfg(test)]
     async fn rebuild_as_receiver(&self, p: u64, leader_node: u64) -> bool {
         let guard = self.partition_rebuild_lock(p).lock_owned().await;
         self.rebuild_as_receiver_locked(p, leader_node, None, &guard)

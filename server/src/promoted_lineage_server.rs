@@ -1462,7 +1462,12 @@ impl ServerImpl {
                 // the reserved member directory IS the hand-off receiver:
                 // register it before publication, so a retry never rebuilds it.
                 if handoff_receiver {
-                    self.note_durable_handoff_receiver(p, &part, Some(adopted.leader), None);
+                    self.note_durable_handoff_receiver(
+                        p,
+                        &part,
+                        Some(adopted.leader),
+                        Some(adopted.offered_handoff_epoch()),
+                    );
                 }
                 // #4280 review: a reserved hand-off may complete on this
                 // replacement; it accepts no proposal until the durable

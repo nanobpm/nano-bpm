@@ -64,6 +64,23 @@ pub(crate) struct AdoptedPartition {
     /// ([`complete_handoff_preparation`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) handoff_preparing: bool,
+    /// The lineage epoch the reserved hand-off OFFERED (#4303 review): the
+    /// durable receiver boot rebuilds is bound to it, so a restart followed
+    /// by a higher-epoch offer from the same incumbent rebuilds the receiver
+    /// instead of reusing the previous lineage's snapshot. `None` in records
+    /// written before this field (see [`Self::offered_handoff_epoch`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) handoff_offered: Option<u64>,
+}
+
+impl AdoptedPartition {
+    /// The offered lineage epoch a reserved hand-off receiver is bound to:
+    /// the recorded offer, else the epoch after the adopted one (a legacy
+    /// record). Never unbound, so a mismatching offer rebuilds the receiver.
+    pub(crate) fn offered_handoff_epoch(&self) -> u64 {
+        self.handoff_offered
+            .unwrap_or_else(|| self.epoch.saturating_add(1))
+    }
 }
 
 /// The adoption record of `node`.
@@ -151,6 +168,7 @@ pub(crate) fn record_adoption(
         leader,
         handoff_reserved: false,
         handoff_preparing: false,
+        handoff_offered: None,
     };
     match record.partitions.iter_mut().find(|e| e.partition == p) {
         // An exact duplicate is readable, but not necessarily durable: a prior
@@ -164,6 +182,7 @@ pub(crate) fn record_adoption(
             *e = AdoptedPartition {
                 handoff_reserved: e.handoff_reserved,
                 handoff_preparing: e.handoff_preparing,
+                handoff_offered: e.handoff_offered,
                 ..entry
             }
         }
@@ -351,6 +370,7 @@ pub(crate) fn reserve_adoption_for_handoff(
         }
         entry.handoff_reserved = true;
     }
+    entry.handoff_offered = Some(epoch.saturating_add(1));
     let bytes = serde_json::to_vec_pretty(&record).map_err(std::io::Error::other)?;
     write_atomic(&record_path(root), &bytes)?;
     Ok(true)
@@ -391,6 +411,7 @@ fn record_handoff_intent(
         leader,
         handoff_reserved: true,
         handoff_preparing: !intent.discard_old,
+        handoff_offered: Some(epoch.saturating_add(1)),
     });
     let bytes = serde_json::to_vec_pretty(&record).map_err(std::io::Error::other)?;
     std::fs::create_dir_all(raft_dir(root))?;
@@ -632,6 +653,7 @@ mod tests {
                     leader: 3,
                     handoff_reserved: false,
                     handoff_preparing: false,
+                    handoff_offered: None,
                 },
                 AdoptedPartition {
                     partition: 1,
@@ -639,6 +661,7 @@ mod tests {
                     leader: 2,
                     handoff_reserved: false,
                     handoff_preparing: false,
+                    handoff_offered: None,
                 },
             ]
         );
@@ -996,6 +1019,55 @@ mod tests {
         assert!(supersede_adoption(root.path(), 0, 1, None).expect("retire"));
         assert!(dir.join("new").exists(), "retirement never discards it");
         assert!(!is_recorded(root.path(), 1));
+    }
+
+    /// #4303 review: a reserved entry records the OFFERED lineage epoch, so
+    /// the receiver boot rebuilds stays bound to it; a later, higher-epoch
+    /// offer from the same incumbent re-binds it (a restart then never reuses
+    /// the previous lineage's seeded receiver). Red before: no offer was
+    /// persisted and boot registered the receiver unbound.
+    #[test]
+    fn a_reserved_handoff_records_and_rebinds_its_offered_epoch() {
+        let root = tempfile::tempdir().expect("tempdir");
+        record_adoption(root.path(), 0, 1, 10, 2).expect("record");
+        assert!(reserve_adoption_for_handoff(root.path(), 0, 1, (2, 10), None).expect("reserve"));
+        let read = |root: &Path| {
+            read_record(root)
+                .expect("read")
+                .expect("record")
+                .of(1)
+                .expect("entry")
+        };
+        assert_eq!(read(root.path()).offered_handoff_epoch(), 11);
+        assert!(reserve_adoption_for_handoff(root.path(), 0, 1, (2, 12), None).expect("again"));
+        let e = read(root.path());
+        assert_eq!(e.handoff_offered, Some(13));
+        assert!(!crate::adopted_lineage_guard::receiver_bound_to(
+            Some(11),
+            e.offered_handoff_epoch()
+        ));
+        // A same-lineage adoption retry keeps the binding.
+        record_adoption(root.path(), 0, 1, 10, 2).expect("retry");
+        assert_eq!(read(root.path()).handoff_offered, Some(13));
+        // The intent path (no adoption entry) binds too.
+        let fresh = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(member_dir(fresh.path(), 1)).expect("old log");
+        assert!(
+            reserve_adoption_for_handoff(
+                fresh.path(),
+                0,
+                1,
+                (2, 4),
+                Some(HandoffIntent { discard_old: true })
+            )
+            .expect("intent")
+        );
+        assert_eq!(read(fresh.path()).handoff_offered, Some(5));
+        // A legacy record (no field) is never unbound.
+        let legacy: AdoptedPartition =
+            serde_json::from_str(r#"{"partition":1,"epoch":7,"leader":2,"handoff_reserved":true}"#)
+                .expect("legacy");
+        assert_eq!(legacy.offered_handoff_epoch(), 8);
     }
 
     /// A same-lineage retry of `record_adoption` (e.g. shutdown recovery

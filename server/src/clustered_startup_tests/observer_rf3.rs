@@ -2811,6 +2811,7 @@ async fn returned_voters_restart_as_receivers_and_never_reform_the_old_quorum() 
                     leader: me,
                     handoff_reserved: false,
                     handoff_preparing: false,
+                    handoff_offered: None,
                 }),
                 "node {i} recorded p{p}'s adopted lineage"
             );
@@ -3078,6 +3079,7 @@ async fn shutdown_recovery_never_completes_an_unrecorded_adoption() {
             leader,
             handoff_reserved: false,
             handoff_preparing: false,
+            handoff_offered: None,
         })
     );
     shutdown_cluster(&nodes, handles).await;
