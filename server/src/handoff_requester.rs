@@ -31,13 +31,28 @@ impl ServerImpl {
             // #4280 review: serialize with an adoption of `partition`.
             let _rebuild_guard = self.partition_rebuild_lock(partition).lock_owned().await;
             let seen = self.promotion_register(partition);
-            if !crate::handoff_reservation::handoff_ack_admissible(
+            // Fast path, then the shared gate (R9232): reserving marks the
+            // member directory for discard, so it is a destructive step.
+            let admission = if crate::handoff_reservation::handoff_ack_admissible(
                 seen,
                 incumbent_epoch.saturating_add(1),
+                incumbent_node,
             ) {
+                self.handoff_teardown_decision(
+                    crate::handoff_teardown_guard::Step::Reserve,
+                    partition,
+                    incumbent_epoch.saturating_add(1),
+                    incumbent_node,
+                    seen,
+                )
+            } else {
+                Err(crate::handoff_teardown_guard::Refusal::RegisterAtOrPastOffer)
+            };
+            if let Err(refusal) = admission {
                 tracing::warn!(
                     partition,
                     incumbent_epoch,
+                    ?refusal,
                     "hand-off: a stale ACK (the lineage already moved past its offer); not \
                      reserving (#4303)"
                 );

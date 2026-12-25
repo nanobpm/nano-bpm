@@ -3940,15 +3940,72 @@ async fn a_refused_stale_handoff_ack_keeps_the_voter_log() {
     assert!(node.recover_shutdown_partition(p).await, "resumed");
     let resumed = node.raft_registry().get(p).expect("core");
     assert!(resumed.has_durable_log(), "on the same durable log");
+    // The resumed core publishes its loaded log once its core task runs.
     assert!(
-        resumed
+        eventually(|| resumed
             .raft
             .metrics()
             .borrow()
             .last_log_index
-            .is_some_and(|i| i >= committed),
+            .is_some_and(|i| i >= committed))
+        .await,
         "the committed lineage survived on disk"
     );
+    shutdown_cluster(&nodes, handles).await;
+}
+
+/// #4303 review: the committed voting role retired the reservation record,
+/// but `HandoffComplete` has not advanced the register yet. A duplicate of
+/// the ACK must not reserve again: a fresh intent would mark the voter's
+/// member directory preparing, and the next boot would discard its log. The
+/// reservation goes through the same gate as the teardown (R9232).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_duplicate_ack_after_the_record_retired_reserves_nothing() {
+    let (nodes, _peers, handles) = boot_observer_cluster(ReplicationMode::LeaderDurable).await;
+    let node = &nodes[1];
+    let topology = node.engine.topology();
+    let p = (0..3u64)
+        .find(|p| topology.leader_of(*p) == topology.node_id)
+        .expect("an owned partition");
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(node, root.path());
+    let observer = u64::from(OBSERVER);
+    assert!(node.handle_promotion(p, 99, observer).await, "adopted");
+    node.handle_handoff_ack(p, 99, true, Some(observer)).await;
+    let receiver = node.raft_registry().get(p).expect("hand-off receiver");
+    assert!(receiver.has_durable_log());
+    let me = 1u64;
+    let mut members = std::collections::BTreeMap::new();
+    members.insert(me, openraft::BasicNode::new(String::new()));
+    receiver.initialize(members).await.expect("voting role");
+    assert!(
+        eventually(|| node.raft_registry().get(p).is_some_and(|r| {
+            let m = r.raft.metrics().borrow().clone();
+            m.membership_config
+                .membership()
+                .voter_ids()
+                .any(|v| v == me)
+                && crate::promoted_lineage_server::membership_provably_committed(
+                    m.membership_config.log_id().as_ref().map(|l| l.index),
+                    m.last_applied.as_ref().map(|l| l.index),
+                )
+        }))
+        .await
+    );
+    assert!(node.release_adoption_after_handoff(p).await, "retired");
+    assert!(!crate::adopted_lineage::is_recorded(root.path(), p));
+    let member_dir = node.raft_member_dir(p).expect("member directory");
+
+    // The delayed duplicate of the same ACK.
+    node.handle_handoff_ack(p, 99, true, Some(observer)).await;
+
+    assert!(
+        !crate::adopted_lineage::is_recorded(root.path(), p),
+        "no fresh intent marks the voter's directory for discard at boot"
+    );
+    let kept = node.raft_registry().get(p).expect("core");
+    assert!(Arc::ptr_eq(&kept, &receiver), "the voter is not retired");
+    assert!(member_dir.is_dir(), "the member directory is intact");
     shutdown_cluster(&nodes, handles).await;
 }
 

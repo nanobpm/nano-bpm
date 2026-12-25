@@ -51,6 +51,14 @@ pub(crate) enum Step {
     /// Clear the preparation and confirm, which moves the vote to the
     /// installed receiver.
     Confirm,
+    /// Reserve the offer: persist a hand-off intent, which marks the member
+    /// directory preparing (a restart then discards it) or discards it now.
+    /// No reservation exists yet, so the in-memory and seen-register checks
+    /// do not apply; the register must not beat the incumbent's own
+    /// promotion, and the installed core must not be a durable voter of a
+    /// lineage at or past the offer unless the record still reserves this
+    /// same offer (an idempotent retry before confirmation).
+    Reserve,
 }
 
 /// Everything the decision reads, gathered under the rebuild lock.
@@ -84,6 +92,9 @@ pub(crate) enum Refusal {
     RecordRetired,
     /// The persisted record cannot be read.
     RecordUnreadable,
+    /// The register holds another promotion at the incumbent's own epoch,
+    /// so the incumbent's offer lost the fence ordering.
+    RegisterBeatsIncumbent,
     /// The installed core is a durable receiver of a lineage at or past the
     /// offer (or of an unknown one).
     InstalledVoterAtOrPastOffer,
@@ -104,23 +115,34 @@ pub(crate) fn handoff_teardown_decision(
     offered: u64,
     v: &TeardownView,
 ) -> Result<(), Refusal> {
-    match v.reserved {
-        Some((node, epoch)) if epoch == offered && node == incumbent => {}
-        _ => return Err(Refusal::OfferNotReserved),
+    if step != Step::Reserve {
+        match v.reserved {
+            Some((node, epoch)) if epoch == offered && node == incumbent => {}
+            _ => return Err(Refusal::OfferNotReserved),
+        }
+        if v.register != v.seen_register {
+            return Err(Refusal::RegisterMoved);
+        }
     }
-    if v.register != v.seen_register {
-        return Err(Refusal::RegisterMoved);
-    }
-    if let Some((epoch, _)) = v.register
-        && epoch >= offered
-    {
-        return Err(Refusal::RegisterAtOrPastOffer);
+    if let Some((epoch, leader)) = v.register {
+        if epoch >= offered {
+            return Err(Refusal::RegisterAtOrPastOffer);
+        }
+        // The full fence ordering: another promotion at the incumbent's own
+        // epoch (e.g. this node's completed hand-off at (10, me)) beats an
+        // epoch-10 offer from a different incumbent.
+        if epoch == offered.saturating_sub(1) && incumbent.is_some_and(|n| n != leader) {
+            return Err(Refusal::RegisterBeatsIncumbent);
+        }
     }
     let record_offer = match v.record {
         RecordView::Unreadable => return Err(Refusal::RecordUnreadable),
+        // Reserve supersedes a completed adoption (#4280); the other steps
+        // refuse one, as it was written after their reservation.
+        RecordView::Adopted if step == Step::Reserve => None,
         RecordView::Adopted => return Err(Refusal::RecordMismatch),
         RecordView::NoEntry => {
-            if v.record_required {
+            if v.record_required && step != Step::Reserve {
                 return Err(Refusal::RecordRetired);
             }
             None
@@ -129,10 +151,13 @@ pub(crate) fn handoff_teardown_decision(
             incumbent: node,
             offered: epoch,
         } => {
-            if epoch != offered || Some(node) != incumbent {
+            let same = epoch == offered && Some(node) == incumbent;
+            if !same && step != Step::Reserve {
                 return Err(Refusal::RecordMismatch);
             }
-            Some(epoch)
+            // Reserve may re-bind an older offer's entry; only this same
+            // offer's entry vouches for an installed receiver below.
+            same.then_some(epoch)
         }
     };
     if let InstalledCore::Receiver {
@@ -144,8 +169,17 @@ pub(crate) fn handoff_teardown_decision(
         let Some(epoch) = epoch.or(record_offer) else {
             return Err(Refusal::InstalledVoterAtOrPastOffer);
         };
-        let same_offer =
-            step == Step::Confirm && epoch == offered && node.is_none_or(|n| Some(n) == incumbent);
+        let same_node = node.is_none_or(|n| Some(n) == incumbent);
+        // Reserve: an idempotent retry may keep its own receiver only while
+        // the record still reserves this offer; once the record is retired
+        // the receiver is the committed voter (#4303 review).
+        let same_offer = epoch == offered
+            && same_node
+            && match step {
+                Step::Confirm => true,
+                Step::Reserve => record_offer == Some(offered),
+                Step::Teardown => false,
+            };
         if epoch >= offered && !same_offer {
             return Err(Refusal::InstalledVoterAtOrPastOffer);
         }
@@ -185,6 +219,19 @@ mod tests {
             offered: Some(13),
         };
         use Step::{Confirm, Teardown};
+        let own_receiver = InstalledCore::Receiver {
+            incumbent: INC,
+            offered: Some(OFFER),
+        };
+        // Before reservation: nothing reserved, record without an entry.
+        let fresh = || TeardownView {
+            reserved: None,
+            seen_register: Some((10, 2)),
+            register: Some((10, 2)),
+            record_required: true,
+            record: RecordView::NoEntry,
+            installed: InstalledCore::Other,
+        };
         let rows: Vec<(&str, Step, TeardownView, Result<(), Refusal>)> = vec![
             (
                 "current offer, old-lineage core",
@@ -373,6 +420,81 @@ mod tests {
                     ..current()
                 },
                 Ok(()),
+            ),
+            (
+                "reserve: a first ACK, nothing reserved yet",
+                Step::Reserve,
+                fresh(),
+                Ok(()),
+            ),
+            (
+                "reserve: supersedes a completed adoption (#4280)",
+                Step::Reserve,
+                TeardownView {
+                    record: RecordView::Adopted,
+                    ..fresh()
+                },
+                Ok(()),
+            ),
+            (
+                "reserve: idempotent retry before confirmation keeps its receiver",
+                Step::Reserve,
+                TeardownView {
+                    reserved: Some((INC, OFFER)),
+                    record: RecordView::Reserved {
+                        incumbent: 2,
+                        offered: OFFER,
+                    },
+                    installed: own_receiver,
+                    ..fresh()
+                },
+                Ok(()),
+            ),
+            (
+                "reserve: duplicate ACK after the record retired (the receiver is the voter)",
+                Step::Reserve,
+                TeardownView {
+                    installed: own_receiver,
+                    ..fresh()
+                },
+                Err(Refusal::InstalledVoterAtOrPastOffer),
+            ),
+            (
+                "reserve: a newer offer's receiver is installed",
+                Step::Reserve,
+                TeardownView {
+                    installed: newer_receiver,
+                    ..fresh()
+                },
+                Err(Refusal::InstalledVoterAtOrPastOffer),
+            ),
+            (
+                "reserve: this node completed a hand-off at the incumbent's epoch",
+                Step::Reserve,
+                TeardownView {
+                    register: Some((OFFER - 1, ME)),
+                    seen_register: Some((OFFER - 1, ME)),
+                    ..fresh()
+                },
+                Err(Refusal::RegisterBeatsIncumbent),
+            ),
+            (
+                "reserve: register at the offer",
+                Step::Reserve,
+                TeardownView {
+                    register: Some((OFFER, ME)),
+                    ..fresh()
+                },
+                Err(Refusal::RegisterAtOrPastOffer),
+            ),
+            (
+                "reserve: unreadable record",
+                Step::Reserve,
+                TeardownView {
+                    record: RecordView::Unreadable,
+                    ..fresh()
+                },
+                Err(Refusal::RecordUnreadable),
             ),
         ];
         for (name, step, view, want) in rows {

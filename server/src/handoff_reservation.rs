@@ -70,8 +70,17 @@ pub(crate) struct HandoffOffer {
 /// already holds an epoch at or past the offer: a delayed ACK from
 /// a former incumbent arriving after a newer hand-off finished would otherwise
 /// create a fresh intent whose rebuild deletes the current voter's log.
-pub(crate) fn handoff_ack_admissible(register: Option<(u64, u64)>, offered: u64) -> bool {
-    register.is_none_or(|(epoch, _)| epoch < offered)
+/// Also refused when the register holds another node's promotion at the
+/// incumbent's own epoch: that promotion wins the fence ordering.
+pub(crate) fn handoff_ack_admissible(
+    register: Option<(u64, u64)>,
+    offered: u64,
+    incumbent_node: Option<u64>,
+) -> bool {
+    register.is_none_or(|(epoch, leader)| {
+        epoch < offered
+            && !(epoch == offered.saturating_sub(1) && incumbent_node.is_some_and(|n| n != leader))
+    })
 }
 
 impl ServerImpl {
@@ -196,9 +205,12 @@ mod offer_currency_tests {
     /// arrives; it must be refused before anything is reserved.
     #[test]
     fn a_stale_ack_after_a_newer_handoff_finished_is_not_admissible() {
-        assert!(!handoff_ack_admissible(Some((13, 1)), 11));
-        assert!(!handoff_ack_admissible(Some((11, 1)), 11));
-        assert!(handoff_ack_admissible(Some((10, 2)), 11));
-        assert!(handoff_ack_admissible(None, 11));
+        assert!(!handoff_ack_admissible(Some((13, 1)), 11, Some(2)));
+        assert!(!handoff_ack_admissible(Some((11, 1)), 11, Some(2)));
+        assert!(handoff_ack_admissible(Some((10, 2)), 11, Some(2)));
+        assert!(handoff_ack_admissible(None, 11, Some(2)));
+        // #4303 review: this node completed a hand-off at (10, 1); a delayed
+        // epoch-10 ACK from node 3 loses the fence ordering.
+        assert!(!handoff_ack_admissible(Some((10, 1)), 11, Some(3)));
     }
 }
