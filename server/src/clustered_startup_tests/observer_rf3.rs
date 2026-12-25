@@ -3811,12 +3811,9 @@ async fn a_committed_promotion_keeps_a_newer_adoption_pin() {
     set_promotion_root(node, root.path());
     let observer = u64::from(OBSERVER);
     assert!(node.handle_promotion(p, 200, observer).await, "adopted");
-    let core = node.raft_registry().get(p).expect("core");
-    node.retire_adoptions_after_promotion_commit(&[(p, 150, core.clone())])
-        .await;
+    node.clear_superseded_adoption_pin(p, 150);
     assert_eq!(node.receiver_adopted_for(p), Some((200, observer)));
-    node.retire_adoptions_after_promotion_commit(&[(p, 300, core)])
-        .await;
+    node.clear_superseded_adoption_pin(p, 300);
     assert_eq!(node.receiver_adopted_for(p), None, "superseded pin cleared");
     shutdown_cluster(&nodes, handles).await;
 }
@@ -3948,4 +3945,261 @@ async fn promoted_observer_projects_and_serves_reads_of_every_partition() {
             "{key}: {got:?}"
         );
     }
+}
+
+/// Polls `f` exactly once and asserts it is still pending: it is queued on
+/// whatever it waits for, in FIFO order for a Tokio mutex.
+async fn assert_queued<F: std::future::Future>(f: std::pin::Pin<&mut F>, what: &str) {
+    let mut f = Some(f);
+    let pending = std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(
+            f.take()
+                .is_some_and(|f| std::future::Future::poll(f, cx).is_pending()),
+        )
+    })
+    .await;
+    assert!(pending, "{what} waits for the rebuild lock");
+}
+
+/// #3772 gap 1: a rollback decides under the partition's rebuild lock. A
+/// superseding announcement that was already queued on that lock when the
+/// rollback started installs its receiver first; the rollback must then leave
+/// it alone. Red before the fix: the rollback checked its reservation before
+/// it took the lock, so it destroyed the newer receiver.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rollback_never_destroys_a_receiver_installed_while_it_waited() {
+    let nodes = start_observer_cluster().await;
+    let observer = &nodes[OBSERVER as usize];
+    let ours = crate::fence::RECOVERY_EPOCH_STRIDE;
+    let prev = observer
+        .reserve_recovery_epoch(0, ours)
+        .expect("the reservation wins");
+    let before = observer.raft_registry().get(0).expect("observer hosts p0");
+
+    let held = observer.partition_rebuild_lock(0).lock_owned().await;
+    let mut newer = Box::pin(observer.handle_promotion(0, 2 * ours, 1));
+    assert_queued(newer.as_mut(), "the superseding announcement").await;
+    let epochs = [ours];
+    let reserved = [(0, ours, prev)];
+    let mut rollback = Box::pin(observer.roll_back_observer_promotion(0, &epochs, &reserved, None));
+    assert_queued(rollback.as_mut(), "the rollback").await;
+    drop(held);
+
+    let (adopted, rolled_back) = tokio::join!(
+        async {
+            let adopted = newer.await;
+            (adopted, observer.raft_registry().get(0).expect("receiver"))
+        },
+        rollback
+    );
+    let (adopted, receiver) = adopted;
+    assert!(adopted, "the newer lineage is adopted");
+    assert!(!Arc::ptr_eq(&before, &receiver), "on a fresh receiver");
+    assert_eq!(rolled_back, Vec::<u64>::new(), "nothing of ours is left");
+    assert!(
+        Arc::ptr_eq(
+            &receiver,
+            &observer.raft_registry().get(0).expect("observer hosts p0")
+        ),
+        "the newer lineage's receiver survives the rollback"
+    );
+    assert!(observer.promotion_epoch_is(0, 2 * ours, 1));
+}
+
+/// What happens to partition 0, already staged, while partition 2 builds.
+#[derive(Clone, Copy, PartialEq)]
+enum StagedInterference {
+    /// A higher-epoch announcement adopts another node's lineage.
+    Superseded,
+    /// The staged core terminates.
+    ShutDown,
+}
+
+/// Runs a promotion of the observer that is stopped at partition 2 while
+/// `interference` hits the already staged partition 0, then checks that
+/// publish refuses and rolls back only the lineages it still reserves.
+async fn publish_revalidates_staged_partitions(interference: StagedInterference, durable: bool) {
+    let nodes = start_observer_cluster().await;
+    let observer = &nodes[OBSERVER as usize];
+    let root = tempfile::tempdir().expect("tempdir");
+    if durable {
+        set_promotion_root(observer, root.path());
+    }
+    assert!(
+        eventually(|| (0..3).all(|p| leader_view(&nodes[0], p).is_some())).await,
+        "every partition elects a leader"
+    );
+    kill_every_voter(&nodes).await;
+
+    let held = observer.partition_rebuild_lock(2).lock_owned().await;
+    let promoting = {
+        let observer = observer.clone();
+        tokio::spawn(async move { observer.promote_observer(1).await })
+    };
+    assert!(
+        eventually(|| observer.observer_lineage_staged(2)).await,
+        "partitions 0 and 1 are staged, partition 2 is building"
+    );
+    let staged = observer.raft_registry().get(0).expect("staged p0");
+    assert!(staged.proposals_held(), "p0 is staged, not published");
+    let newer_epoch = 2 * crate::fence::RECOVERY_EPOCH_STRIDE;
+    match interference {
+        StagedInterference::Superseded => {
+            assert!(observer.handle_promotion(0, newer_epoch, 1).await);
+        }
+        StagedInterference::ShutDown => {
+            staged.raft.shutdown().await.expect("clean shutdown");
+        }
+    }
+    let after = observer.raft_registry().get(0).expect("p0 member");
+    drop(held);
+
+    let superseded = interference == StagedInterference::Superseded;
+    let result = tokio::time::timeout(std::time::Duration::from_secs(60), promoting)
+        .await
+        .expect("the promotion ends")
+        .expect("the promotion task does not panic");
+    assert_eq!(
+        result.err(),
+        Some(crate::ObserverPromotionError::Failed {
+            partition: 0,
+            rolled_back: if superseded {
+                vec![1, 2]
+            } else {
+                vec![0, 1, 2]
+            },
+        }),
+        "a promotion whose staged member is gone is refused as a whole"
+    );
+    let current = observer.raft_registry().get(0).expect("p0 member");
+    assert_eq!(
+        Arc::ptr_eq(&after, &current),
+        superseded,
+        "only a newer lineage's receiver is preserved"
+    );
+    assert_eq!(observer.promotion_epoch_is(0, newer_epoch, 1), superseded);
+    for p in 0..3u64 {
+        assert!(!observer.i_lead_raft(p), "p{p} is not left promoted");
+        assert!(!observer.observer_lineage_staged(p), "p{p} is unstaged");
+        assert!(
+            !observer.projects_promoted_partition(p),
+            "p{p} is not projected"
+        );
+    }
+    if durable {
+        assert_eq!(crate::promoted_lineage::read_marker(root.path()), Ok(None));
+        for p in 0..3u64 {
+            assert!(
+                !crate::promoted_lineage::member_dir(root.path(), p).exists(),
+                "p{p}'s staged lineage is discarded"
+            );
+        }
+    }
+}
+
+/// #3772 gap 2: an earlier staged partition superseded while a later one
+/// builds. Red before the fix: an in-memory promotion published anyway and
+/// reported success.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn publish_refuses_when_a_staged_partition_was_superseded() {
+    publish_revalidates_staged_partitions(StagedInterference::Superseded, false).await;
+}
+
+/// The same over a data root: the marker is never committed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn durable_publish_refuses_when_a_staged_partition_was_superseded() {
+    publish_revalidates_staged_partitions(StagedInterference::Superseded, true).await;
+}
+
+/// #3772: publish revalidates the installed member too, not only the
+/// reservation: a staged core that terminated is never reported as promoted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn publish_refuses_when_a_staged_core_terminated() {
+    publish_revalidates_staged_partitions(StagedInterference::ShutDown, false).await;
+}
+
+/// #3772: the publish decision and the publication are one step under every
+/// partition's rebuild lock. While any of them is held nothing is published,
+/// and an announcement that takes its lock first is always seen.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn publish_waits_for_every_partition_rebuild_lock() {
+    let nodes = start_observer_cluster().await;
+    let observer = &nodes[OBSERVER as usize];
+    let ours = crate::fence::RECOVERY_EPOCH_STRIDE;
+    let mut parts = Vec::new();
+    let mut reserved = Vec::new();
+    for p in 0..3u64 {
+        let prev = observer.reserve_recovery_epoch(p, ours).expect("reserved");
+        reserved.push((p, ours, prev));
+        let (part, epoch) = observer
+            .promote_partition_local(p, ours, true)
+            .await
+            .expect("staged");
+        parts.push((p, epoch, part));
+    }
+    let staged = crate::StagedObserverLineages::new(observer.staged_observer_lineages.clone());
+    let held = observer.partition_rebuild_lock(1).lock_owned().await;
+    let mut newer = Box::pin(observer.handle_promotion(1, 2 * ours, 1));
+    assert_queued(newer.as_mut(), "the superseding announcement").await;
+    let epochs = [ours; 3];
+    let mut publish = Box::pin(observer.publish_promoted_lineage(
+        None,
+        (u64::from(OBSERVER), 1, 3),
+        &parts,
+        &epochs,
+        &reserved,
+        staged,
+    ));
+    assert_queued(publish.as_mut(), "publish").await;
+    assert!(
+        parts.iter().all(|(_, _, part)| part.proposals_held()),
+        "nothing is published while a rebuild lock is held elsewhere"
+    );
+    drop(held);
+    let (adopted, published) = tokio::join!(newer, publish);
+    assert!(adopted);
+    assert_eq!(
+        published.err(),
+        Some(crate::ObserverPromotionError::Failed {
+            partition: 1,
+            rolled_back: vec![0, 2],
+        })
+    );
+    assert!(observer.promotion_epoch_is(1, 2 * ours, 1));
+}
+
+/// #3772: a hand-off moves the register and the vote without the rebuild
+/// lock, so a staged lineage must decline it, like a published one does:
+/// otherwise it could leave between publish's validation and the publication.
+/// Red before the fix: the staged member accepted the request and transferred
+/// its vote.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_staged_partition_declines_an_automatic_handoff() {
+    let nodes = start_observer_cluster().await;
+    let observer = &nodes[OBSERVER as usize];
+    let ours = crate::fence::RECOVERY_EPOCH_STRIDE;
+    let staged = crate::StagedObserverLineages::new(observer.staged_observer_lineages.clone());
+    staged.stage(0);
+    observer.reserve_recovery_epoch(0, ours).expect("reserved");
+    let (part, _) = observer
+        .promote_partition_local(0, ours, true)
+        .await
+        .expect("staged");
+    assert!(
+        eventually(|| observer.i_lead_raft(0)).await,
+        "the staged member leads its own group"
+    );
+    let addr = observer
+        .engine
+        .topology()
+        .peer_addr(1)
+        .expect("node 1 is configured")
+        .to_string();
+    observer.handle_handoff_request(0, 1, addr).await;
+    assert!(observer.i_lead_raft(0), "the staged member keeps its vote");
+    assert!(
+        observer.promotion_epoch_is(0, ours, u64::from(OBSERVER)),
+        "the reservation is untouched"
+    );
+    assert!(part.proposals_held());
 }

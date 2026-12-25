@@ -13597,6 +13597,110 @@ async fn held_proposals_are_refused_until_released() {
         .expect("released member accepts proposals");
 }
 
+/// #3772: the hold covers INTERNAL proposers too. A held leader's orphan
+/// drainer submits to the batcher directly, so it must be refused at the
+/// shared submission boundary; its report survives the hold and is
+/// quarantined after the release. Red before the fix: the quarantine
+/// committed while the member was held.
+#[tokio::test]
+async fn held_member_never_commits_an_orphan_quarantine_until_released() {
+    let store_dir = unique_log_dir("3772-spill");
+    std::fs::create_dir_all(&store_dir).expect("store dir");
+    let store_path = store_dir.join("var-spill.sqlite");
+    let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+    let path = store_path.clone();
+    engine
+        .with(move |j| {
+            let store = nano_server_storage::varspill::VarSpillStore::open(Some(&path))
+                .expect("open spill store");
+            j.set_spill(Arc::new(store), 0);
+            j.set_replicated_apply(true);
+        })
+        .await;
+    let part = RaftPartition::bootstrap_single(0, 0, "http://self".into(), engine.clone())
+        .await
+        .expect("bootstrap single-voter raft");
+    part.propose(wait_process_command(), 1)
+        .await
+        .expect("deploy");
+    let variables = std::iter::once((
+        "data".to_string(),
+        nanobpmn_engine_core::Value::Str("payload".to_string()),
+    ))
+    .collect();
+    let key = part
+        .propose(
+            Command::CreateInstance {
+                process_id: "w".into(),
+                variables,
+                tags: Vec::new(),
+                business_id: None,
+                process_definition_key: None,
+                version: None,
+            },
+            2,
+        )
+        .await
+        .expect("create")
+        .iter()
+        .find_map(|e| e.instance_key())
+        .expect("instance key");
+    // Lose the instance's spill row: a definitive off-heap orphan.
+    engine
+        .with(move |j| {
+            j.force_spill_scan();
+            assert!(j.engine().is_variables_spilled(key), "spilled");
+        })
+        .await;
+    nano_server_storage::varspill::VarSpillStore::open(Some(&store_path))
+        .expect("reopen store")
+        .forget(&[key])
+        .expect("drop the row");
+
+    part.hold_proposals();
+    let before = part.raft.metrics().borrow().last_log_index;
+    let kind = nanobpmn_engine_core::OrphanKind::Resident;
+    // The report reaches the leader's drainer through the journal's sink.
+    engine
+        .with(move |j| {
+            j.orphan_inbox().record(key, kind);
+            assert_eq!(j.drain_orphan_backlog(), 1, "handed to the drainer");
+        })
+        .await;
+    // And the proposer itself, run to completion while held, is refused.
+    let epoch = engine.lifecycle_epoch();
+    assert!(super::orphan::propose_orphan(part.batcher(), &engine, epoch, key, kind).await);
+    let losses = || async {
+        engine
+            .with(|j| {
+                j.incidents()
+                    .into_iter()
+                    .filter(|i| i.kind == nanobpmn_engine_core::IncidentKind::VariablesLost)
+                    .count()
+            })
+            .await
+    };
+    assert_eq!(losses().await, 0, "no quarantine applied while held");
+    assert_eq!(
+        part.raft.metrics().borrow().last_log_index,
+        before,
+        "nothing entered a held member's log"
+    );
+
+    part.release_proposals();
+    let mut landed = 0;
+    for _ in 0..500 {
+        landed = losses().await;
+        if landed > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(landed, 1, "the report is quarantined after the release");
+    part.raft.shutdown().await.expect("clean shutdown");
+    let _ = std::fs::remove_dir_all(&store_dir);
+}
+
 /// #3519 review: an unreachable (unlinked) voter must never turn an
 /// attributed command into an unchecked one. With the enforcement policy in
 /// force and one voter that does not answer `caller-attribution-v1`, the

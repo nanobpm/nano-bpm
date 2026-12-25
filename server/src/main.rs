@@ -27216,29 +27216,18 @@ impl ServerImpl {
                 }
             }
         }
-        // #3703: make every promoted lineage durable before it accepts a write.
-        self.persist_promoted_lineage(
+        // Phase 2: every partition is promoted. Publish them as one step
+        // (#3772), then announce each and re-add the members as learners,
+        // then fence returning voters.
+        self.publish_promoted_lineage(
             root.as_deref(),
             (me, generation, n),
             &promoted_parts,
             &epochs,
             &reserved,
+            staged,
         )
         .await?;
-        // #4280 review: the marker committed; only now retire the adoptions.
-        self.retire_adoptions_after_promotion_commit(&promoted_parts)
-            .await;
-        // #3732: project every promoted partition locally before it accepts
-        // a write, so recovered and new instances are readable here.
-        let promoted: Vec<u64> = promoted_parts.iter().map(|(p, _, _)| *p).collect();
-        self.project_promoted_partitions(&promoted).await;
-        // Phase 2: every partition is promoted. Publish them (unstage), then
-        // announce each and re-add the members as learners, then fence
-        // returning voters.
-        for (_, _, part) in &promoted_parts {
-            part.release_proposals();
-        }
-        drop(staged);
         let mut fenced = Vec::with_capacity(promoted_parts.len());
         for (p, epoch, part) in &promoted_parts {
             self.announce_promoted_partition(part, *p, *epoch).await;
@@ -27529,10 +27518,13 @@ impl ServerImpl {
         }
         // #3590: a manually promoted observer never hands its partition to
         // an automatic request, even from an older or unaware node; only the
-        // operator hand-back command moves it.
-        if self
-            .partition_led_by_live_promoted_observer(partition)
-            .await
+        // operator hand-back command moves it. Nor does one that is only
+        // staged (#3772): publish decides on its register and its vote.
+        // Staged first: a promotion published in between is caught second.
+        if self.observer_lineage_staged(partition)
+            || self
+                .partition_led_by_live_promoted_observer(partition)
+                .await
         {
             let epoch = self.current_app_epoch(partition);
             tracing::warn!(
@@ -28368,7 +28360,7 @@ impl ServerImpl {
                 return false;
             }
             let rejoined = self
-                .rebuild_as_receiver_locked(p, leader_node, Some((epoch, expected)), rebuild_guard)
+                .rebuild_as_receiver_locked(p, leader_node, Some((epoch, expected)), &rebuild_guard)
                 .await;
             if rejoined {
                 tracing::info!(
@@ -28434,7 +28426,7 @@ impl ServerImpl {
                 p,
                 leader_node,
                 Some((epoch, adopted_generation)),
-                rebuild_guard,
+                &rebuild_guard,
             )
             .await
         {
@@ -28978,7 +28970,7 @@ impl ServerImpl {
     /// the rebuild succeeded.
     async fn rebuild_as_receiver(&self, p: u64, leader_node: u64) -> bool {
         let guard = self.partition_rebuild_lock(p).lock_owned().await;
-        self.rebuild_as_receiver_locked(p, leader_node, None, guard)
+        self.rebuild_as_receiver_locked(p, leader_node, None, &guard)
             .await
     }
 
@@ -28998,7 +28990,7 @@ impl ServerImpl {
         p: u64,
         leader_node: u64,
         expected: Option<(u64, u64)>,
-        _rebuild_guard: tokio::sync::OwnedMutexGuard<()>,
+        _rebuild_guard: &tokio::sync::OwnedMutexGuard<()>,
     ) -> bool {
         use crate::raft::RaftPartition;
         // #3704 review: the fast path is only for a COMPLETED adoption; while
