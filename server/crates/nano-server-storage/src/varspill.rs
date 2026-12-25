@@ -3918,6 +3918,18 @@ mod tests {
         }
         // No write-driven checkpoints in the drain: only forgets append.
         store.ckpt_write_bytes = u64::MAX;
+        // Empty the WAL before the drain, with no reader running yet, so the
+        // vacuity check below compares against zero. Measured after the
+        // fill, the starting size is wherever the fill's last reset left it,
+        // up to the limit, and a drain whose resets keep the WAL below that
+        // (the behaviour under test) read as vacuous.
+        {
+            let checkpointer = store.checkpointer.as_ref().unwrap().lock().unwrap();
+            let busy =
+                VarSpillStore::reset_wal(&checkpointer, &store.conn, store.reader.as_deref())
+                    .unwrap();
+            assert_eq!(busy, 0, "the pre-drain WAL reset was busy");
+        }
         let store = Arc::new(store);
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let reader = {
@@ -3949,6 +3961,7 @@ mod tests {
             })
         };
         let start = std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
+        assert_eq!(start, 0, "the WAL was not emptied before the drain");
         let mut peak = 0u64;
         let mut key = 0u64;
         while key < rows {
