@@ -154,6 +154,7 @@ pub const JOBS: ResourceDecl = ResourceDecl {
             sortable: false,
         },
     ],
+    prefix_guards: &[],
     seeds: &[],
     guards: &[OPEN_GUARD, CLOSED_GUARD, RETRIES_LEFT_GUARD],
 };

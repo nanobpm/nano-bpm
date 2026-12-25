@@ -261,6 +261,14 @@ pub fn predicate_clauses(
             }
             _ => params.extend(p.values.iter().cloned()),
         }
+        // A redundant prefix term so an expression index on the prefix
+        // serves the equality (#4363; see `PrefixGuard`).
+        if matches!(p.op, Op::Eq | Op::In) && n > 0 {
+            for g in resource.prefix_guards.iter().filter(|g| g.field == f.name) {
+                clauses.push(g.sql(c, n));
+                params.extend(p.values.iter().cloned());
+            }
+        }
     }
     Ok(WhereClauses {
         clauses,

@@ -67,6 +67,7 @@ pub const INCIDENTS: ResourceDecl = ResourceDecl {
             sortable: true,
         },
     ],
+    prefix_guards: &[],
     seeds: &[],
     guards: &[],
 };
@@ -140,6 +141,7 @@ pub const USER_TASKS: ResourceDecl = ResourceDecl {
             sortable: true,
         },
     ],
+    prefix_guards: &[],
     seeds: &[],
     guards: &[],
 };
@@ -153,9 +155,11 @@ pub const USER_TASKS: ResourceDecl = ResourceDecl {
 /// an `$in` stays on the in-memory pipeline (its per-value seeks would need a
 /// temporary sort to merge into key order).
 ///
-/// `value` (#4342) is unindexed: its equality and `$in` are pushed as SQL
-/// terms that SQLite tests while walking key order, under the caller's row
-/// budget. Every other `value` operator is a residual the gateway decides.
+/// `value` (#4342) equality and `$in` are pushed as SQL with a redundant
+/// prefix term (#4363, [`VARIABLE_VALUE_PREFIX`]) that the expression index
+/// `qx_variables_value_prefix` serves; values can be large, so only their
+/// first 64 characters are indexed. Every other `value` operator is a
+/// residual the gateway decides.
 pub const VARIABLES: ResourceDecl = ResourceDecl {
     name: "variables",
     table: "variables",
@@ -198,8 +202,15 @@ pub const VARIABLES: ResourceDecl = ResourceDecl {
             sortable: false,
         },
     ],
+    prefix_guards: &[VARIABLE_VALUE_PREFIX],
     seeds: &[],
     guards: &[],
+};
+
+/// The `value` prefix the `qx_variables_value_prefix` index keys on (#4363).
+pub const VARIABLE_VALUE_PREFIX: crate::query::PrefixGuard = crate::query::PrefixGuard {
+    field: "value",
+    len: 64,
 };
 
 /// `POST /v2/audit-logs/search` and
@@ -252,6 +263,7 @@ pub const AUDIT_LOGS: ResourceDecl = ResourceDecl {
             sortable: true,
         },
     ],
+    prefix_guards: &[],
     seeds: &[],
     guards: &[],
 };
@@ -316,6 +328,7 @@ pub const RESOURCE_META: ResourceDecl = ResourceDecl {
             sortable: true,
         },
     ],
+    prefix_guards: &[],
     seeds: &[],
     guards: &[],
 };
@@ -758,6 +771,14 @@ pub const INDEXES: &[IndexDecl] = &[
         name: "qx_variables_instance_name_key",
         table: "variables",
         columns: &["instance_key", "name", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    // `value` equality / `$in` on variables (#4363): keyed on the prefix
+    // only (`VARIABLE_VALUE_PREFIX`), since values can be large.
+    IndexDecl {
+        name: "qx_variables_value_prefix",
+        table: "variables",
+        columns: &["substr(value, 1, 64)", "(key < 0)", "key"],
         where_clause: None,
     },
     // `searchResources` (#4139): unsigned key order, unscoped and under each
@@ -1236,31 +1257,11 @@ pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[
         30,
         "https://github.com/nanobpm/nano-bpm/issues/4290",
     ),
-    // `value` is unindexed (#4342): its equality walks key order under the
-    // search's row budget until an index is approved.
-    (
-        "variables",
-        1,
-        "https://github.com/nanobpm/nano-bpm/issues/4363",
-    ),
 ];
 
 /// This family's entries of the cost-scaling allow-list (#3982); see
 /// [`Family::cost_gaps`](super::Family::cost_gaps).
-pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[
-    crate::query::cost_scaling::CostGap {
-        resource: "variables",
-        shape: "filter value Eq",
-        reason: "`value` is unindexed: the equality is tested walking key order, under the search's row budget",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4363",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "variables",
-        shape: "filter value In",
-        reason: "`value` is unindexed: the `$in` is tested walking key order, under the search's row budget",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4363",
-    },
-];
+pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[];
 
 /// This family's entries of the two-field cost ratchet (#3982); see
 /// [`Family::pair_cost_ratchet`](super::Family::pair_cost_ratchet).
@@ -1274,11 +1275,6 @@ pub const PAIR_COST_RATCHET: &[(&str, usize, &str)] = &[
         "user_tasks",
         4,
         "https://github.com/nanobpm/nano-bpm/issues/4182",
-    ),
-    (
-        "variables",
-        3,
-        "https://github.com/nanobpm/nano-bpm/issues/4363",
     ),
     (
         "resources",
@@ -2337,6 +2333,7 @@ mod tests {
     fn variable_filters() -> Vec<Vec<Predicate>> {
         let key = |f: &str, v: i64| Predicate::new(f, Op::Eq, vec![Value::Int(v)]);
         let name = || Predicate::new("name", Op::Eq, vec![Value::Text("x".into())]);
+        let value = || Predicate::new("value", Op::Eq, vec![Value::Text("\"y\"".into())]);
         vec![
             vec![],
             vec![key("variableKey", 3)],
@@ -2346,6 +2343,9 @@ mod tests {
             vec![key("processInstanceKey", 101), key("scopeKey", 1001)],
             vec![key("processInstanceKey", 101), name()],
             vec![key("scopeKey", 1001), name()],
+            vec![value()],
+            vec![key("processInstanceKey", 101), value()],
+            vec![name(), value()],
         ]
     }
 
@@ -2425,6 +2425,87 @@ mod tests {
         }
     }
 
+    /// The prefix guard's expression is exactly the index's leading column,
+    /// so the compiled term can never drift from the index it targets.
+    #[test]
+    fn value_prefix_guard_matches_its_index() {
+        let index = INDEXES
+            .iter()
+            .find(|i| i.name == "qx_variables_value_prefix")
+            .unwrap();
+        let column = VARIABLES.field(VARIABLE_VALUE_PREFIX.field).unwrap().column;
+        assert_eq!(index.columns[0], VARIABLE_VALUE_PREFIX.expr(column));
+        assert_eq!(index.table, VARIABLES.table);
+    }
+
+    /// `value` `$eq` / `$in` seek the prefix index (#4363) and return
+    /// exactly the full-value matches, including values longer than the
+    /// prefix that differ only after it.
+    #[test]
+    fn value_equality_seeks_the_prefix_index_and_matches_full_values() {
+        let s = ReadStore::open(None).unwrap();
+        let common = "p".repeat(80);
+        let values = [
+            format!("{common}a"),
+            format!("{common}b"),
+            "short".to_string(),
+            format!("{common}a"),
+        ];
+        for (i, v) in values.iter().enumerate() {
+            let vars: std::collections::BTreeMap<String, nanobpmn_engine_core::Value> =
+                [("v".to_string(), nanobpmn_engine_core::Value::Str(v.clone()))]
+                    .into_iter()
+                    .collect();
+            s.export(&[&Event::ScopedVariablesUpdated {
+                instance_key: 100 + i as u64,
+                scope_key: 1000 + i as u64,
+                variables: vars,
+            }])
+            .unwrap();
+        }
+        let json = |v: &str| Value::Text(format!("\"{v}\""));
+        let run = |p: Predicate| -> Vec<i64> {
+            let spec = QuerySpec {
+                predicates: vec![p],
+                limit: 10,
+                ..QuerySpec::default()
+            };
+            let plan = s
+                .with_read_conn(|c| explain_spec(c, &VARIABLES, &spec))
+                .unwrap();
+            assert!(
+                plan_uses_index(&plan, "qx_variables_value_prefix"),
+                "{plan:?}"
+            );
+            let q = crate::query::compiler::compile(&VARIABLES, &spec, None, spec.limit).unwrap();
+            assert!(q.residual.is_empty());
+            s.with_read_conn(|c| {
+                let mut stmt = c.prepare(&q.sql)?;
+                let rows = stmt
+                    .query_map(rusqlite::params_from_iter(q.params.iter()), |r| {
+                        r.get::<_, i64>(0)
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .unwrap()
+        };
+        let a = format!("{common}a");
+        let b = format!("{common}b");
+        let eq = run(Predicate::new("value", Op::Eq, vec![json(&a)]));
+        assert_eq!(eq.len(), 2, "{eq:?}");
+        let one = run(Predicate::new("value", Op::Eq, vec![json(&b)]));
+        assert_eq!(one.len(), 1, "{one:?}");
+        let any = run(Predicate::new(
+            "value",
+            Op::In,
+            vec![json(&b), json("short")],
+        ));
+        assert_eq!(any.len(), 2, "{any:?}");
+        let none = run(Predicate::new("value", Op::Eq, vec![json(&common)]));
+        assert!(none.is_empty(), "{none:?}");
+    }
+
     /// An existing store (opened before #4137) gains the variable indexes on
     /// its next open: they are applied at every open, so no schema bump.
     #[test]
@@ -2438,7 +2519,7 @@ mod tests {
             .filter(|i| i.table == "variables")
             .map(|i| i.name)
             .collect();
-        assert_eq!(new.len(), 5, "{new:?}");
+        assert_eq!(new.len(), 6, "{new:?}");
         drop(ReadStore::open(Some(&path)).unwrap());
         {
             let c = Connection::open(&path).unwrap();

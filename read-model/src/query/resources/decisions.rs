@@ -91,6 +91,7 @@ pub const DECISION_DEFINITIONS: ResourceDecl = ResourceDecl {
             ORD_OPS,
         ),
     ],
+    prefix_guards: &[],
     seeds: &[],
     guards: &[],
 };
@@ -124,6 +125,7 @@ pub const DECISION_REQUIREMENTS: ResourceDecl = ResourceDecl {
         field("version", "version", ColumnType::Integer, ORD_OPS),
         field("resourceName", "resource_name", ColumnType::Text, TEXT_OPS),
     ],
+    prefix_guards: &[],
     seeds: &[],
     guards: &[],
 };
@@ -251,6 +253,7 @@ pub const DECISION_INSTANCES: ResourceDecl = ResourceDecl {
         ),
         di_field("businessId", "business_id", ColumnType::Text, TEXT_OPS),
     ],
+    prefix_guards: &[],
     seeds: &[],
     guards: &[],
 };

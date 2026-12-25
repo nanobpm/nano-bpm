@@ -123,6 +123,7 @@ pub const ELEMENT_INSTANCES: ResourceDecl = ResourceDecl {
             sortable: false,
         },
     ],
+    prefix_guards: &[],
     seeds: &[],
     guards: &[],
 };

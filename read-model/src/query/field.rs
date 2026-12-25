@@ -91,6 +91,9 @@ pub struct ResourceDecl {
     /// How the cost-scaling guard seeds a field whose declared column is an
     /// expression over several table columns (see [`FieldSeed`]).
     pub seeds: &'static [FieldSeed],
+    /// Redundant prefix terms that let an expression index serve `=`/`IN`
+    /// on a long text field (see [`PrefixGuard`]).
+    pub prefix_guards: &'static [PrefixGuard],
 }
 
 /// How the cost-scaling guard (#3982, #4181) writes table columns so that a
@@ -162,6 +165,42 @@ impl LiteralGuard {
             && values
                 .iter()
                 .all(|v| matches!(v, Value::Int(i) if self.values.contains(i)))
+    }
+}
+
+/// A redundant prefix `WHERE` term the compiler adds to `=`/`IN` on a text
+/// field (#4363).
+///
+/// Values can be long, so a full-value index is large. Instead a family
+/// declares an expression index on [`PrefixGuard::expr`] of the column, and
+/// the compiler emits, next to the full equality, the same expression of the
+/// column compared to the same expression of each bound value. A full match
+/// implies a prefix match, so results are unchanged; SQLite seeks the prefix
+/// index and checks the full equality on the (few) rows it returns.
+#[derive(Clone, Copy, Debug)]
+pub struct PrefixGuard {
+    /// The declared text field (by name) the guard applies to.
+    pub field: &'static str,
+    /// Prefix length in characters (SQLite `substr`).
+    pub len: u32,
+}
+
+impl PrefixGuard {
+    /// `substr(operand, 1, len)`. An index serving this guard must declare
+    /// exactly `expr(column)` as its column.
+    pub fn expr(&self, operand: &str) -> String {
+        format!("substr({operand}, 1, {})", self.len)
+    }
+
+    /// The prefix term for `n` bound values on `column` (`n > 0`).
+    pub fn sql(&self, column: &str, n: usize) -> String {
+        let lhs = self.expr(column);
+        let rhs = self.expr("?");
+        if n == 1 {
+            format!("{lhs} = {rhs}")
+        } else {
+            format!("{lhs} IN ({})", vec![rhs; n].join(", "))
+        }
     }
 }
 

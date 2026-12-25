@@ -1252,6 +1252,7 @@ mod tests {
     fn a_seed_drifting_from_its_expression_fails() {
         use crate::query::resources::process::PROCESS_INSTANCES;
         let drifted = ResourceDecl {
+            prefix_guards: &[],
             seeds: &[super::super::field::FieldSeed {
                 field: "suspended",
                 seed: ExprSeed::NotNull {
@@ -1322,6 +1323,7 @@ mod tests {
         // `isLatestVersion` is a projected column since #4236; re-declare it
         // as the latest-in-group expression, drifted to MIN, with its seed.
         let drifted = ResourceDecl {
+            prefix_guards: &[],
             seeds: &[super::super::field::FieldSeed {
                 field: "isLatestVersion",
                 seed: ExprSeed::LatestInGroup {

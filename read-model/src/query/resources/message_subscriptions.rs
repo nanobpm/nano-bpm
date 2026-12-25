@@ -72,6 +72,7 @@ pub const MESSAGE_SUBSCRIPTIONS: ResourceDecl = ResourceDecl {
         field("messageName", "message_name", ColumnType::Text),
         field("correlationKey", "correlation_key", ColumnType::Text),
     ],
+    prefix_guards: &[],
     seeds: &[],
     guards: &[],
 };
@@ -95,6 +96,7 @@ pub const CORRELATED_MESSAGE_SUBSCRIPTIONS: ResourceDecl = ResourceDecl {
         field("messageName", "message_name", ColumnType::Text),
         field("correlationKey", "correlation_key", ColumnType::Text),
     ],
+    prefix_guards: &[],
     seeds: &[],
     guards: &[],
 };
