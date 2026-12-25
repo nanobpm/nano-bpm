@@ -2771,6 +2771,11 @@ pub struct ServerImpl {
     /// of rebuilding live lineages at a reused epoch.
     observer_promotion: Arc<tokio::sync::Mutex<Option<CompletedObserverPromotion>>>,
     pub(crate) lineage_discovery_authoritative: Arc<AtomicBool>,
+    /// A manual observer promotion in flight on this node (#4447): set
+    /// BEFORE peer lineage discovery and cleared when the promotion returns,
+    /// so a peer's discovery sees this node as an incumbent while it may
+    /// still become one.
+    pub(crate) promotion_reservation: Arc<AtomicBool>,
     /// The read-model projections of partitions this node leads through a
     /// manual promotion (#3732).
     promoted: Arc<PromotedProjections>,
@@ -3741,6 +3746,7 @@ impl ServerImpl {
             promotion_epoch: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             observer_promotion: Arc::new(tokio::sync::Mutex::new(None)),
             lineage_discovery_authoritative: Arc::new(AtomicBool::new(!raft_enabled())),
+            promotion_reservation: Arc::new(AtomicBool::new(false)),
             promoted: Arc::new(PromotedProjections::default()),
             staged_observer_lineages: Arc::new(std::sync::Mutex::new(
                 std::collections::BTreeSet::new(),
@@ -27144,6 +27150,9 @@ impl ServerImpl {
     ) -> Result<Vec<ObserverPromotion>, ObserverPromotionError> {
         use nano_server_runtime::observer_promotion::{decide_promotion, preflight_partitions};
         let topology = self.engine.topology().clone();
+        // #4447: reserve BEFORE asking the peers, so two concurrent promotions
+        // each see the other (released on every exit path).
+        let _reservation = self.reserve_promotion();
         let voters = self.promotion_voters(&topology).await?;
         let mut reachable = Vec::with_capacity(voters.len());
         for &v in &voters {
@@ -41049,8 +41058,9 @@ fn promoted_observer_lineage(is_observer: bool, my_epoch: u64) -> bool {
 const RECOVERY_GENERATION_HELP: &str = "a recovery generation is required: pass \
 --generation <N> (the endpoint's ?generation=<N>), a positive integer higher than every \
 generation used in an earlier observer promotion of this cluster (use 1 for the first \
-recovery). Every observer promoted in one disaster must get a different generation; the \
-highest wins.";
+recovery). Promote only one observer, after confirming every other observer is reachable or \
+really stopped: observers that cannot reach each other can both be promoted and both serve \
+writes; once they reconnect the highest generation wins and the other's writes are discarded.";
 
 /// Parses the operator's recovery generation (#3590): required, a positive
 /// integer. Never defaulted or derived: a manual recovery tool must not guess.
@@ -42451,6 +42461,9 @@ is reachable. Entries the voters committed that the observer had not applied are
 --generation is required: a positive integer higher than every generation used in an earlier\n\
 observer promotion of this cluster (1 for the first recovery). Give every observer promoted in\n\
 one disaster a different generation; the highest wins.\n\
+Promote only ONE observer: first confirm every other observer is reachable or really stopped.\n\
+Observers that cannot reach each other can both be promoted and both serve writes; once they\n\
+reconnect the highest generation wins and the other one's writes since promotion are discarded.\n\
 A node that already holds a durable promoted lineage refuses a new promotion: restart it to\n\
 recover that lineage.\n\
 Sends NANOBPM_API_TOKEN as a bearer token when set.";
