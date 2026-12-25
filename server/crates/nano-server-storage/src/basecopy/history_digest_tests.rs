@@ -30,9 +30,9 @@ fn source_store(path: &Path, n: i64, version: i64) {
 
 /// The source's digest, taken as the base copy takes it: on a pinned snapshot.
 fn pinned_digest(path: &Path) -> CopyDigest {
-    let conn = open_for_digest(path).unwrap();
+    let mut conn = open_for_digest(path).unwrap();
     conn.execute_batch("BEGIN DEFERRED").unwrap();
-    let d = digest_pinned(&conn).unwrap();
+    let d = digest_pinned(&mut conn, || None).unwrap();
     conn.execute_batch("COMMIT").unwrap();
     d
 }
@@ -167,4 +167,27 @@ fn readiness_across_the_deletion_reconcile_is_incomparable() {
     let cov = history_coverage(&old, &current_schema("hd-incomparable-cur"));
     assert!(!cov.comparable);
     assert!(cov.not_compared.contains(&"process_instances".to_string()));
+}
+
+/// ADR 0074 (a): the digest scan holds every store pinned, so the WAL budget
+/// is enforced during the scan, not only once the backup starts (#4448).
+#[test]
+fn a_wal_past_the_budget_interrupts_the_digest_scan() {
+    let dir = crate::basecopy::tests::temp_dir("digest-wal-budget");
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("source.sqlite");
+    source_store(&source, 5_000, 44);
+    let checks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = std::sync::Arc::clone(&checks);
+    let mut conn = open_for_digest(&source).unwrap();
+    conn.execute_batch("BEGIN DEFERRED").unwrap();
+    let err = digest_pinned(&mut conn, move || {
+        seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Some("base copy aborted: WAL past the budget".to_string())
+    })
+    .unwrap_err();
+    assert!(err.contains("budget"), "{err}");
+    assert_eq!(checks.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // The handler is removed: a later scan on the same connection runs clean.
+    assert!(digest_pinned(&mut conn, || None).is_ok());
 }

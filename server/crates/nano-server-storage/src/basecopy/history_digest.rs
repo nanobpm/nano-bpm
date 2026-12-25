@@ -94,11 +94,44 @@ impl CopyDigest {
 
 /// The full digest of the read model on `conn`, inside the read transaction
 /// the caller holds (the base copy's pinned snapshot).
-pub(crate) fn digest_pinned(conn: &Connection) -> rusqlite::Result<CopyDigest> {
-    let schema = rm_digest::schema_info(conn)?;
-    let d = rm_digest::digest_in_snapshot(conn, &DigestPlan::full(&schema))?;
-    Ok(CopyDigest::from_parts(&schema, &d))
+///
+/// The scan holds every source store pinned, so `over_budget` is polled every
+/// [`BUDGET_CHECK_STEPS`] SQLite VM steps of each scanning statement: once it reports
+/// an error (a pinned WAL past the budget), the scan is interrupted and that
+/// error returned, so the pins are released before the WALs grow further.
+pub(crate) fn digest_pinned(
+    conn: &mut Connection,
+    over_budget: impl Fn() -> Option<String> + Send + 'static,
+) -> Result<CopyDigest, String> {
+    let tripped = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+    let flag = std::sync::Arc::clone(&tripped);
+    conn.progress_handler(
+        BUDGET_CHECK_STEPS,
+        Some(move || match over_budget() {
+            Some(e) => {
+                *flag.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
+                true
+            }
+            None => false,
+        }),
+    )
+    .map_err(|e| e.to_string())?;
+    let result = (|| {
+        let schema = rm_digest::schema_info(conn)?;
+        let d = rm_digest::digest_in_snapshot(conn, &DigestPlan::full(&schema))?;
+        Ok::<_, rusqlite::Error>(CopyDigest::from_parts(&schema, &d))
+    })();
+    let cleared = conn.progress_handler(0, None::<fn() -> bool>);
+    let budget_error = tripped.lock().unwrap_or_else(|p| p.into_inner()).take();
+    if let Some(e) = budget_error {
+        return Err(e);
+    }
+    cleared.map_err(|e| e.to_string())?;
+    result.map_err(|e| e.to_string())
 }
+
+/// How many SQLite VM steps [`digest_pinned`] runs between WAL-budget checks.
+pub(crate) const BUDGET_CHECK_STEPS: std::os::raw::c_int = 1_000;
 
 /// Recomputes the full digest of the copied read model at `db` and compares
 /// it with `recorded`: the schema, the position and every table must match.

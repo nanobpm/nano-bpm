@@ -868,12 +868,24 @@ fn write(
     // The read model first; every store stays pinned until its own backup is
     // done, and the budget is checked on every still-pinned WAL throughout
     // (an early error drops, and so releases, every remaining pin).
-    // The full history digest of the pinned snapshot the backup writes.
-    let read_model_digest = history_digest::digest_pinned(&read_model.conn)
-        .map_err(|e| io::Error::other(format!("digesting the read model: {e}")))?;
+    // The full history digest of the pinned snapshot the backup writes. The
+    // scan keeps every store pinned, so it checks every WAL as it goes.
+    let mut read_model = read_model;
+    let mut wals: Vec<PathBuf> = vec![wal_path(&read_model.src)];
+    wals.extend(sqlite.iter().map(|(_, db)| wal_path(&db.src)));
+    let scan_wals = wals.clone();
+    let read_model_digest = history_digest::digest_pinned(&mut read_model.conn, move || {
+        check_wals(&scan_wals, budget).err().map(|e| e.to_string())
+    })
+    .map_err(|e| {
+        if e.starts_with("base copy aborted") {
+            io::Error::other(e)
+        } else {
+            io::Error::other(format!("digesting the read model: {e}"))
+        }
+    })?;
     let mut dbs = vec![("read-model.sqlite".to_string(), read_model)];
     dbs.extend(sqlite);
-    let wals: Vec<PathBuf> = dbs.iter().map(|(_, db)| wal_path(&db.src)).collect();
     for (i, (name, db)) in dbs.into_iter().enumerate() {
         let pinned_wals = wals.get(i..).unwrap_or(&[]);
         db.backup_to(&dest.join(&name), budget, pinned_wals)?;
