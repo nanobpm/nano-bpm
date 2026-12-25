@@ -2367,7 +2367,7 @@ fn node_modules_needing_install(dir: &Path) -> Vec<String> {
             // `join` treats a scoped name's single `/` as a path separator, so
             // `@nanobpm/urban` resolves to `node_modules/@nanobpm/urban`.
             let pkg_dir = node_modules.join(name);
-            let needs = if !pkg_dir.is_dir() {
+            let needs = if !dep_dir_installed(&pkg_dir) {
                 true
             } else {
                 // Present: reinstall only when we can prove the installed
@@ -2380,6 +2380,16 @@ fn node_modules_needing_install(dir: &Path) -> Vec<String> {
             needs.then(|| name.clone())
         })
         .collect()
+}
+
+/// Whether `pkg_dir` (`node_modules/<name>`) holds an installed package, not
+/// just a directory. An interrupted install can leave an empty or partially
+/// extracted directory behind; Node cannot resolve a package without its
+/// `package.json`, so a directory without one counts as missing (#4427). This
+/// is the single presence test for both the install decision and the run
+/// pre-flight.
+fn dep_dir_installed(pkg_dir: &Path) -> bool {
+    pkg_dir.join("package.json").is_file()
 }
 
 /// Whether the package installed at `pkg_dir` provably violates the declared
@@ -2496,16 +2506,39 @@ fn is_safe_dependency_name(name: &str) -> bool {
     })
 }
 
-/// Best-effort guarded `npm install` to materialise a project's declared npm
-/// `dependencies` into `node_modules` before a Node-first run. Third-party
-/// package installation only: dev dependencies and lifecycle scripts are omitted,
-/// so a pack's runtime deps (e.g. `@nanobpm/urban`) resolve without paying a
-/// build-script surface. Requires `npm` on PATH; returns an error when npm is
-/// unavailable or the install fails.
-fn install_project_node_modules(dir: &Path) -> Result<(), String> {
-    let npm = super::extensions::find_program("npm").ok_or("npm not found on PATH")?;
-    let out = std::process::Command::new(&npm)
-        .arg("install")
+/// The lockfile name npm publishes inside a package tarball. npm never packs a
+/// `package-lock.json`, but it does pack `npm-shrinkwrap.json`, so a pack ships
+/// its exact dependency tree under this name (issue #4427).
+pub(crate) const PACK_SHRINKWRAP: &str = "npm-shrinkwrap.json";
+
+/// The project's own lockfile, which `npm ci` installs from verbatim.
+pub(crate) const PROJECT_LOCKFILE: &str = "package-lock.json";
+
+/// How the project's `node_modules` is (re)materialised.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DepsRefresh {
+    /// Install only when a declared runtime dependency is missing or out of
+    /// range (`npm install`), else do nothing.
+    Auto,
+    /// Always run `npm install` (the lockfile was discarded as stale, so npm
+    /// must re-resolve it from `package.json`).
+    Install,
+    /// Always run `npm ci`: the lockfile came from the pack and is installed
+    /// exactly, with no re-resolution.
+    CleanInstall,
+}
+
+/// Guarded install of a project's npm `dependencies` into `node_modules`.
+/// Third-party package installation only: dev dependencies and lifecycle
+/// scripts are omitted, so a pack's runtime deps (e.g. `@nanobpm/urban`)
+/// resolve without paying a build-script surface. `ci` selects `npm ci` (exact
+/// install from the lockfile) over `npm install`. `npm` is passed explicitly
+/// (callers resolve it with `find_program`) so tests drive a stub instead of
+/// mutating the process-wide PATH.
+fn run_npm_install(npm: &Path, dir: &Path, ci: bool) -> Result<(), String> {
+    let verb = if ci { "ci" } else { "install" };
+    let out = std::process::Command::new(npm)
+        .arg(verb)
         .arg("--omit=dev")
         .arg("--ignore-scripts")
         .arg("--no-audit")
@@ -2527,9 +2560,107 @@ fn install_project_node_modules(dir: &Path) -> Result<(), String> {
                 detail = format!("{detail}\n{stdout}");
             }
         }
-        return Err(format!("npm install exited {}: {}", out.status, detail));
+        return Err(format!("npm {verb} exited {}: {}", out.status, detail));
     }
     Ok(())
+}
+
+/// Materialise a project's dependencies per `refresh`. Returns whether an
+/// install ran (`Ok(false)` for an `Auto` refresh with nothing to install).
+/// `npm` is the resolved binary (`None` when npm is not on PATH, which fails
+/// only when an install is actually needed).
+fn refresh_project_deps(
+    dir: &Path,
+    refresh: DepsRefresh,
+    npm: Option<&Path>,
+) -> Result<bool, String> {
+    let ci = match refresh {
+        DepsRefresh::Auto if node_modules_needing_install(dir).is_empty() => return Ok(false),
+        DepsRefresh::Auto | DepsRefresh::Install => false,
+        // `npm ci` needs the lockfile; without one, fall back to `npm install`.
+        DepsRefresh::CleanInstall => dir.join(PROJECT_LOCKFILE).is_file(),
+    };
+    let npm = npm.ok_or("npm not found on PATH")?;
+    run_npm_install(npm, dir, ci).map(|()| true)
+}
+
+/// Declared runtime `dependencies` with no package directory under
+/// `node_modules` — the ones a Node run would crash on with
+/// ERR_MODULE_NOT_FOUND. A subset of [`node_modules_needing_install`]
+/// (out-of-range packages still resolve, so they do not block a start).
+fn missing_runtime_deps(dir: &Path) -> Vec<String> {
+    let node_modules = dir.join("node_modules");
+    node_modules_needing_install(dir)
+        .into_iter()
+        .filter(|name| !dep_dir_installed(&node_modules.join(name)))
+        .collect()
+}
+
+/// Whether a toolchain launch runs a Node app, so it needs the npm dependency
+/// pre-flight (#4427): an Urban-shaped project, or a run command whose program
+/// is a Node launcher. Decided from the program's file stem, so a path such as
+/// `/usr/bin/node` or `npx.cmd` is recognised too.
+fn toolchain_runs_node(program: &str, is_urban: bool) -> bool {
+    if is_urban {
+        return true;
+    }
+    let stem = Path::new(program)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    matches!(stem, "node" | "npm" | "npx" | "tsx" | "urban")
+}
+
+/// Run pre-flight for a Node app (issue #4427): make sure every declared
+/// runtime dependency resolves in `node_modules` before the spawn. When some
+/// need installing, try the guarded install; if a dependency is still missing
+/// afterwards, refuse to start with an error naming it (and the install
+/// failure) rather than let the app crash-loop on ERR_MODULE_NOT_FOUND. An
+/// out-of-range dependency whose reinstall failed is only logged: the old
+/// version still resolves. Returns the `(stream, text)` log lines on success.
+fn preflight_runtime_deps(
+    dir: &Path,
+    npm: Option<&Path>,
+) -> Result<Vec<(&'static str, String)>, String> {
+    let mut logs: Vec<(&'static str, String)> = Vec::new();
+    let needing = node_modules_needing_install(dir);
+    if needing.is_empty() {
+        return Ok(logs);
+    }
+    logs.push((
+        "info",
+        format!(
+            "installing {} npm dependenc{} ({})…",
+            needing.len(),
+            if needing.len() == 1 { "y" } else { "ies" },
+            needing.join(", "),
+        ),
+    ));
+    let install = match npm {
+        Some(npm) => run_npm_install(npm, dir, false),
+        None => Err("npm not found on PATH".to_string()),
+    };
+    match &install {
+        Ok(()) => logs.push(("info", "npm install complete".into())),
+        Err(e) => logs.push(("err", format!("npm install: {e}"))),
+    }
+    let missing = missing_runtime_deps(dir);
+    if missing.is_empty() {
+        return Ok(logs);
+    }
+    let noun = if missing.len() == 1 {
+        "dependency"
+    } else {
+        "dependencies"
+    };
+    let reason = match install {
+        Err(e) => format!("npm install failed: {e}"),
+        Ok(()) => "npm install did not provide it".to_string(),
+    };
+    Err(format!(
+        "{noun} {} missing — {reason}. Run `npm install` (or `npm ci`) in the project and start it again.",
+        missing.join(", ")
+    ))
 }
 /// and workers on disk, so dropping a file into the project is all it takes.
 const MAIN_TS: &str = r#"// Generated entrypoint for your Nano application. Edit freely. The deploy +
@@ -4447,15 +4578,12 @@ async fn urban_gen_is_fresh(urban: &Path, dir: &Path) -> bool {
 }
 
 /// Best-effort boot-readiness for an Urban-shaped app, run just before its Run
-/// spawn (#1036). Two halves, both best-effort — a flaky npm/network or an
-/// unreachable toolkit must never block Run:
+/// spawn (#1036) — an unreachable toolkit must never block Run:
 ///
-/// 1. **Deps** — materialise any declared dependency missing from `node_modules`
-///    (or out of its declared range), *regardless of the eventual spawn runtime*.
-///    Unlike the legacy non-Urban lazy install, this fires for an Urban app too,
-///    because `urban` itself resolves from the app's own
-///    `node_modules/.bin/urban` (#776) — without deps there is no toolkit to gen
-///    with.
+/// 1. **Deps** — handled before this by the caller's run pre-flight
+///    ([`preflight_runtime_deps`], #4427), which installs missing deps and
+///    refuses to start when one stays missing. `urban` itself resolves from the
+///    app's own `node_modules/.bin/urban` (#776), so the gen step relies on it.
 /// 2. **Gen** — probe the derived facade with `urban gen --check` and, when it is
 ///    missing/stale, delegate to [`gen_via_urban`] (the one deriver, ADR 0053).
 ///    An unresolvable toolkit warns and proceeds; a fresh facade is skipped so a
@@ -4474,26 +4602,8 @@ async fn ensure_urban_boot_ready(name: &str) -> Vec<(&'static str, String)> {
         return logs;
     };
 
-    // 1. Deps — for either runtime (see the doc comment).
-    let needing = node_modules_needing_install(&dir);
-    if !needing.is_empty() {
-        logs.push((
-            "info",
-            format!(
-                "installing {} npm dependenc{} ({})…",
-                needing.len(),
-                if needing.len() == 1 { "y" } else { "ies" },
-                needing.join(", "),
-            ),
-        ));
-        let install_dir = dir.clone();
-        match tokio::task::spawn_blocking(move || install_project_node_modules(&install_dir)).await
-        {
-            Ok(Ok(())) => logs.push(("info", "npm install complete".into())),
-            Ok(Err(e)) => logs.push(("err", format!("npm install: {e}"))),
-            Err(e) => logs.push(("err", format!("npm install task: {e}"))),
-        }
-    }
+    // 1. Deps are materialised by the caller's run pre-flight
+    //    (`preflight_runtime_deps`), which refuses to start when one is missing.
 
     // 2. Gen freshness. Resolve the toolkit project-scoped (#776) so the app's
     //    own `node_modules/.bin/urban` — just materialised above — is honoured.
@@ -6455,25 +6565,84 @@ pub struct UpdatePlan {
     /// conflicts remain (nothing was refreshed).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub post_update: Option<PostUpdateOutcome>,
+    /// True when the pack ships an `npm-shrinkwrap.json` that the overlay
+    /// installs as the project's `package-lock.json` (#4427); the post-update
+    /// refresh then runs `npm ci` against it.
+    #[serde(skip_serializing_if = "std::ops::Not::not", default)]
+    pub lockfile_from_pack: bool,
+    /// True when the pack ships no lockfile but changed `package.json`, so the
+    /// project's old `package-lock.json` (and any project-level
+    /// `npm-shrinkwrap.json`, which npm would prefer) is stale and is discarded (removed on
+    /// apply; the pre-update checkpoint keeps a copy). The refresh then
+    /// re-resolves it with `npm install`.
+    #[serde(skip_serializing_if = "std::ops::Not::not", default)]
+    pub lockfile_discarded: bool,
 }
 
-/// Result of the best-effort refresh run after a clean template apply, so an
-/// updated project is immediately runnable without a manual `npm install` /
-/// `urban gen`. All steps are best-effort: a failure is reported as a `warning`
-/// rather than failing the (already-written) overlay.
-#[derive(Serialize, Default, Debug, PartialEq)]
+impl UpdatePlan {
+    /// How the post-update refresh must materialise dependencies for this plan.
+    pub fn deps_refresh(&self) -> DepsRefresh {
+        if self.lockfile_from_pack {
+            DepsRefresh::CleanInstall
+        } else if self.lockfile_discarded {
+            DepsRefresh::Install
+        } else {
+            DepsRefresh::Auto
+        }
+    }
+}
+
+/// Result of the refresh run after a clean template apply, so an updated
+/// project is immediately runnable without a manual `npm install` / `urban gen`.
+/// A failed dependency install is **blocking** (`ok: false`, `error`): the
+/// overlay files are written, but the app cannot boot until the install is
+/// re-run (#4427). A failed `urban gen` is a non-fatal `warning`.
+#[derive(Serialize, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct PostUpdateOutcome {
-    /// True when `npm install` ran to materialise missing/out-of-range deps that
+    /// False when the refresh left the project unable to run (a failed
+    /// dependency install); `error` then says what to run.
+    pub ok: bool,
+    /// The blocking failure when `ok` is false.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// True when `npm install` / `npm ci` ran to materialise the dependencies
     /// the update introduced (e.g. a bumped `@nanobpm/urban` range).
     pub installed_deps: bool,
+    /// True when the install was an exact `npm ci` from the pack's lockfile.
+    #[serde(skip_serializing_if = "std::ops::Not::not", default)]
+    pub clean_install: bool,
     /// True when `urban gen` regenerated the project's `nano-generated/`
     /// artifacts from the updated manifest/models.
     pub generated: bool,
-    /// Non-fatal problems (npm/urban unavailable, an install or gen failure).
-    /// The overlay itself still succeeded; these tell the maker what to re-run.
+    /// Non-fatal problems (urban unavailable, a gen failure). These tell the
+    /// maker what to re-run.
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub warnings: Vec<String>,
+}
+
+impl Default for PostUpdateOutcome {
+    fn default() -> Self {
+        Self {
+            ok: true,
+            error: None,
+            installed_deps: false,
+            clean_install: false,
+            generated: false,
+            warnings: Vec::new(),
+        }
+    }
+}
+
+impl PostUpdateOutcome {
+    /// Record the blocking dependency-install failure `e`.
+    fn fail_install(&mut self, e: &str) {
+        self.ok = false;
+        self.error = Some(format!(
+            "dependency install failed — the updated files are written, but the app \
+             cannot start until you run `npm ci` (or `npm install`) in the project: {e}"
+        ));
+    }
 }
 
 /// Directory names (any depth) whose entire subtree is preserved across an
@@ -6986,16 +7155,15 @@ pub fn update_from_template(
     Ok(plan)
 }
 
-/// Refresh a project after a clean template apply so it is immediately runnable
-/// without the maker having to run `npm install` + `urban gen` by hand (the
-/// exact two steps a Windows user hit after a marketplace pack update). Both
-/// steps are best-effort: a newer pack may bump the `@nanobpm/urban` range or
-/// add deps, and it (re)writes the manifest/models the generated `nano-generated/`
-/// artifacts derive from — so we materialise missing/out-of-range deps and, for
-/// an Urban-shaped app, re-run `urban gen`. Failures are collected as warnings
-/// rather than surfaced as errors: the overlay already succeeded, so a flaky
-/// install or a missing toolchain must not present the update as failed.
-pub async fn finalize_after_update(name: &str) -> PostUpdateOutcome {
+/// Refresh a project after a clean template apply (or a create) so it is
+/// immediately runnable without the maker having to run `npm install` +
+/// `urban gen` by hand. Materialises the dependencies per `refresh` (see
+/// [`UpdatePlan::deps_refresh`]) and, for an Urban-shaped app, re-runs
+/// `urban gen`. A failed install makes the outcome non-successful (`ok:
+/// false`): the overlay is written but the app would crash on a missing
+/// module, so it must not read as a successful update (#4427). A failed gen
+/// stays a warning.
+pub async fn finalize_after_update(name: &str, refresh: DepsRefresh) -> PostUpdateOutcome {
     let mut outcome = PostUpdateOutcome::default();
     let Some(dir) = project_dir(name) else {
         outcome
@@ -7004,22 +7172,17 @@ pub async fn finalize_after_update(name: &str) -> PostUpdateOutcome {
         return outcome;
     };
 
-    // 1. Materialise any dependency the update left missing or out of its
-    //    declared range (mirrors the lazy install the run flow does), so a
-    //    bumped `@nanobpm/urban` resolves before the next run/gen.
-    if !node_modules_needing_install(&dir).is_empty() {
-        let install_dir = dir.clone();
-        match tokio::task::spawn_blocking(move || install_project_node_modules(&install_dir)).await
-        {
-            Ok(Ok(())) => outcome.installed_deps = true,
-            Ok(Err(e)) => outcome
-                .warnings
-                .push(format!("npm install failed — run it manually: {e}")),
-            Err(e) => outcome
-                .warnings
-                .push(format!("npm install task did not complete: {e}")),
-        }
-    }
+    // 1. Materialise the dependencies (an exact `npm ci` when the pack shipped
+    //    the lockfile), so a bumped `@nanobpm/urban` resolves before the next
+    //    run/gen.
+    let install_dir = dir.clone();
+    let installed = tokio::task::spawn_blocking(move || {
+        let npm = super::extensions::find_program("npm");
+        refresh_project_deps(&install_dir, refresh, npm.as_deref())
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("npm install task did not complete: {e}")));
+    apply_install_result(&mut outcome, refresh, &dir, installed);
 
     // 2. Regenerate the derived artifacts for an Urban-shaped app. `urban gen`
     //    resolves `@nanobpm/urban` from `node_modules`, so it runs after the
@@ -7039,6 +7202,23 @@ pub async fn finalize_after_update(name: &str) -> PostUpdateOutcome {
     }
 
     outcome
+}
+
+/// Fold a [`refresh_project_deps`] result into the outcome.
+fn apply_install_result(
+    outcome: &mut PostUpdateOutcome,
+    refresh: DepsRefresh,
+    dir: &Path,
+    installed: Result<bool, String>,
+) {
+    match installed {
+        Ok(ran) => {
+            outcome.installed_deps = ran;
+            outcome.clean_install =
+                ran && refresh == DepsRefresh::CleanInstall && dir.join(PROJECT_LOCKFILE).is_file();
+        }
+        Err(e) => outcome.fail_install(&e),
+    }
 }
 
 /// Write `to_version` into the project's `scaffolded_from.version` breadcrumb.
@@ -7112,7 +7292,18 @@ fn overlay_plan(
         }
     }
     new_files.sort();
-    let new_set: BTreeSet<PathBuf> = new_files.iter().cloned().collect();
+    // The lockfile travels with the pack as `npm-shrinkwrap.json` (npm never
+    // packs a `package-lock.json`). It is handled after `package.json` below,
+    // installed as the project's `package-lock.json`, so take both out of the
+    // generic per-file walk.
+    let ships_shrinkwrap = new_files.iter().any(|r| r == Path::new(PACK_SHRINKWRAP));
+    if ships_shrinkwrap {
+        new_files.retain(|r| r != Path::new(PACK_SHRINKWRAP) && r != Path::new(PROJECT_LOCKFILE));
+    }
+    let mut new_set: BTreeSet<PathBuf> = new_files.iter().cloned().collect();
+    if ships_shrinkwrap {
+        new_set.insert(PathBuf::from(PROJECT_LOCKFILE));
+    }
 
     for rel in &new_files {
         let rel_str = rel.to_string_lossy().replace('\\', "/");
@@ -7250,6 +7441,9 @@ fn overlay_plan(
         }
     }
 
+    let shrinkwrap_retired =
+        overlay_lockfile(dir, new_src, ships_shrinkwrap, apply, resolution, &mut plan)?;
+
     // Orphans: files present locally but absent from the new pack (kept).
     // Preserved subtrees are pruned during traversal; report any that exist
     // locally (e.g. `.git/`, `node_modules/`) so the plan's "Preserved" list
@@ -7274,6 +7468,14 @@ fn overlay_plan(
         if rel_str == CONFIG_FILE {
             continue;
         }
+        // A discarded stale lockfile is reported as such (and is gone on apply).
+        if plan.lockfile_discarded && rel_str == PROJECT_LOCKFILE {
+            continue;
+        }
+        // A retired project shrinkwrap is likewise gone on apply.
+        if shrinkwrap_retired && rel_str == PACK_SHRINKWRAP {
+            continue;
+        }
         if !new_set.contains(&rel) {
             plan.orphans.push(rel_str);
         }
@@ -7286,6 +7488,124 @@ fn overlay_plan(
     plan.conflicts.sort();
     plan.orphans.sort();
     Ok(plan)
+}
+
+/// Keep the project's lockfile in step with the overlaid `package.json`
+/// (issue #4427). Runs after the per-file walk, so `plan` already classifies
+/// `package.json`.
+///
+/// * **The pack ships `npm-shrinkwrap.json`:** it becomes the project's
+///   `package-lock.json`, treated like `package.json` — created when absent,
+///   overwritten when the project adopted the pack's `package.json` (the user
+///   has not changed deps). When the user's deps diverge (a merged, kept or
+///   conflicting `package.json`) the pack's lock does not describe the
+///   project's manifest — whether the project's lock is absent, different or
+///   already byte-identical — and `npm ci` would reject the mismatch, so it is
+///   a conflict unless the user takes upstream. Sets `lockfile_from_pack`, so
+///   the refresh runs `npm ci`.
+/// * **No shrinkwrap, but `package.json` changed:** the old lock pins the old
+///   tree and would make npm re-resolve against stale pins (ERESOLVE), so it
+///   is discarded (`lockfile_discarded`, removed on apply) and the refresh
+///   runs `npm install`.
+///
+/// Either way, a project-level `npm-shrinkwrap.json` (copied in when the
+/// project was scaffolded from a shrinkwrapped pack) is retired alongside: npm
+/// prefers it over `package-lock.json`, so leaving it would make the refresh
+/// install the stale tree. It is removed only when the lockfile itself is
+/// replaced or discarded (never on a lock conflict), under the same symlink
+/// guard; the pre-update checkpoint keeps a copy. Returns whether it was
+/// retired, so the caller does not report it as an orphan.
+fn overlay_lockfile(
+    dir: &Path,
+    new_src: &Path,
+    ships_shrinkwrap: bool,
+    apply: bool,
+    resolution: &ConflictResolution,
+    plan: &mut UpdatePlan,
+) -> Result<bool, String> {
+    let pkg = "package.json".to_string();
+    let lock_rel = Path::new(PROJECT_LOCKFILE);
+    let shrink_rel = Path::new(PACK_SHRINKWRAP);
+    let dst = dir.join(PROJECT_LOCKFILE);
+    let local_shrink = dir.join(PACK_SHRINKWRAP);
+    let retire_shrinkwrap = || -> Result<bool, String> {
+        if !local_shrink.is_file() {
+            return Ok(false);
+        }
+        if apply {
+            std::fs::remove_file(&local_shrink)
+                .map_err(|e| format!("remove stale {PACK_SHRINKWRAP}: {e}"))?;
+        }
+        Ok(true)
+    };
+    if !ships_shrinkwrap {
+        let pkg_changed = plan.create.contains(&pkg)
+            || plan.overwrite.contains(&pkg)
+            || plan.merged.contains(&pkg);
+        if !pkg_changed {
+            return Ok(false);
+        }
+        if is_symlink_safe(dir, lock_rel) && dst.is_file() {
+            plan.lockfile_discarded = true;
+            if apply {
+                std::fs::remove_file(&dst)
+                    .map_err(|e| format!("remove stale {PROJECT_LOCKFILE}: {e}"))?;
+            }
+        }
+        if is_symlink_safe(dir, shrink_rel) && local_shrink.is_file() {
+            plan.lockfile_discarded = true;
+            return retire_shrinkwrap();
+        }
+        return Ok(false);
+    }
+    plan.lockfile_from_pack = true;
+    let lock = PROJECT_LOCKFILE.to_string();
+    if !is_symlink_safe(new_src, shrink_rel)
+        || !is_symlink_safe(dir, lock_rel)
+        || !is_symlink_safe(dir, shrink_rel)
+    {
+        plan.conflicts.push(lock);
+        return Ok(false);
+    }
+    let Ok(new_bytes) = std::fs::read(new_src.join(PACK_SHRINKWRAP)) else {
+        plan.conflicts.push(lock);
+        return Ok(false);
+    };
+    // The project adopted the pack's `package.json` when it was
+    // created/overwritten, or already matches it byte for byte. Checked before
+    // every destination branch: the pack's lock only fits the pack's manifest.
+    let pkg_adopted = plan.create.contains(&pkg)
+        || plan.overwrite.contains(&pkg)
+        || match (
+            std::fs::read(new_src.join(&pkg)),
+            std::fs::read(dir.join(&pkg)),
+        ) {
+            (Ok(a), Ok(b)) => a == b && !plan.merged.contains(&pkg),
+            _ => false,
+        };
+    if !pkg_adopted && !resolution.take_upstream(&lock) {
+        plan.conflicts.push(lock);
+        return Ok(false);
+    }
+    match std::fs::read(&dst) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            plan.create.push(lock);
+        }
+        Err(_) => {
+            plan.conflicts.push(lock);
+            return Ok(false);
+        }
+        // Lock already current: nothing to write unless a stale project
+        // shrinkwrap still shadows it. Then schedule the (idempotent) lock
+        // rewrite so the plan carries a writable change and Apply is enabled.
+        Ok(cur) if cur == new_bytes && !local_shrink.is_file() => return Ok(false),
+        Ok(cur) if cur == new_bytes => plan.overwrite.push(lock),
+        Ok(_) => plan.overwrite.push(lock),
+    }
+    if apply {
+        std::fs::write(&dst, &new_bytes).map_err(|e| format!("write {PROJECT_LOCKFILE}: {e}"))?;
+    }
+    retire_shrinkwrap()
 }
 
 /// A node in the project file tree.
@@ -9390,45 +9710,23 @@ impl ProjectSupervisor {
         //   `npm i && urban gen` run by hand. `ensure_urban_boot_ready` heals the
         //   whole class here — deps (since `urban` itself resolves from
         //   `node_modules/.bin/urban`) plus a `urban gen --check`
-        //   guarded regen — so the first endpoint hit works. Best-effort: every
-        //   step warns rather than blocks Run.
+        //   guarded regen — so the first endpoint hit works. The gen step warns
+        //   rather than blocks Run.
         // * **Legacy Node project**: Node resolves npm `dependencies` as bare
         //   specifiers from `node_modules`, and the host never populates it, so a
-        //   missing/out-of-range dep fails with ERR_MODULE_NOT_FOUND. Lazily
-        //   materialise them before the Node spawn. A failure is logged, not
-        //   fatal: the spawn then surfaces the underlying error.
+        //   missing/out-of-range dep fails with ERR_MODULE_NOT_FOUND.
+        //
+        // Run pre-flight (#4427), for both shapes: every runtime dependency
+        // must resolve before the spawn. A missing one is installed; if that
+        // fails the start is refused naming the dependency, never a
+        // crash-looping ERR_MODULE_NOT_FOUND.
+        if let Err(e) = Self::run_dep_preflight(&dir, &inner).await {
+            *inner.phase.lock().await = Phase::Stopped;
+            return Err(e);
+        }
         if is_urban_app(name) {
             for (stream, text) in ensure_urban_boot_ready(name).await {
                 inner.push_log(stream, text).await;
-            }
-        } else {
-            let needing = node_modules_needing_install(&dir);
-            if !needing.is_empty() {
-                inner
-                    .push_log(
-                        "info",
-                        format!(
-                            "installing {} npm dependenc{} ({})…",
-                            needing.len(),
-                            if needing.len() == 1 { "y" } else { "ies" },
-                            needing.join(", "),
-                        ),
-                    )
-                    .await;
-                let install_dir = dir.clone();
-                match tokio::task::spawn_blocking(move || {
-                    install_project_node_modules(&install_dir)
-                })
-                .await
-                {
-                    Ok(Ok(())) => inner.push_log("info", "npm install complete".into()).await,
-                    Ok(Err(e)) => inner.push_log("err", format!("npm install: {e}")).await,
-                    Err(e) => {
-                        inner
-                            .push_log("err", format!("npm install task: {e}"))
-                            .await
-                    }
-                }
             }
         }
 
@@ -9544,6 +9842,33 @@ impl ProjectSupervisor {
         Ok(())
     }
 
+    /// Run the dependency pre-flight (#4427, [`preflight_runtime_deps`]) off
+    /// the async runtime and stream its log lines into the run log. The one
+    /// pre-flight entry for every Node launch path — the built-in runner and a
+    /// Node/Urban toolchain alike — so no launch path can skip it. On `Err`
+    /// the error is already logged; the caller stops the run.
+    async fn run_dep_preflight(dir: &Path, inner: &Arc<ProjectInner>) -> Result<(), String> {
+        let preflight_dir = dir.to_path_buf();
+        let preflight = tokio::task::spawn_blocking(move || {
+            let npm = super::extensions::find_program("npm");
+            preflight_runtime_deps(&preflight_dir, npm.as_deref())
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("dependency pre-flight task: {e}")));
+        match preflight {
+            Ok(logs) => {
+                for (stream, text) in logs {
+                    inner.push_log(stream, text).await;
+                }
+                Ok(())
+            }
+            Err(e) => {
+                inner.push_log("err", e.clone()).await;
+                Err(e)
+            }
+        }
+    }
+
     /// Runs a project via its resolved toolchain argv (from `cfg.toolchain`
     /// or the lang pack). Gated by the extension trust store (approving the
     /// pack that contributed the argv); the toolchain binary must be on PATH.
@@ -9569,6 +9894,16 @@ impl ProjectSupervisor {
             return Ok(());
         };
         let dir = dunce::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        // A Node/Urban toolchain resolves npm `dependencies` from
+        // `node_modules` just like the built-in runner, so it gets the same
+        // pre-flight (#4427). Other toolchains (cargo, uv, …) never install npm
+        // packages.
+        if toolchain_runs_node(&argv[0], is_urban_app(name))
+            && let Err(e) = Self::run_dep_preflight(&dir, &inner).await
+        {
+            *inner.phase.lock().await = Phase::Stopped;
+            return Err(e);
+        }
         let base_url = Self::base_url(cfg);
         Self::auto_deploy_resources(cfg, &dir, &base_url, &inner).await;
         let mut cmd = Command::new(&bin);
@@ -13968,7 +14303,7 @@ mod tests {
         write_urban_stub(&stub, "");
         unsafe { std::env::set_var("NANOBPMN_URBAN_BIN", &stub) };
 
-        let outcome = finalize_after_update(name).await;
+        let outcome = finalize_after_update(name, DepsRefresh::Auto).await;
 
         unsafe { std::env::remove_var("NANOBPMN_URBAN_BIN") };
 
@@ -13995,7 +14330,7 @@ mod tests {
         std::fs::write(dir.join("nanobpm.project.json"), "{}").unwrap();
         std::fs::write(dir.join("package.json"), r#"{"name":"finalize-legacy"}"#).unwrap();
 
-        let outcome = finalize_after_update(name).await;
+        let outcome = finalize_after_update(name, DepsRefresh::Auto).await;
 
         assert!(!outcome.installed_deps);
         assert!(!outcome.generated, "legacy app is not Urban-shaped");
@@ -16844,9 +17179,16 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
         got.sort();
         assert_eq!(got, vec!["@nanobpm/urban".to_string(), "left-pad".into()]);
 
-        // Materialise one (scoped) → only the other remains. No inner
-        // package.json version, so it is treated as satisfied, not stale.
+        // An empty package directory (an interrupted install, #4427) is not an
+        // installed package: still reported.
         std::fs::create_dir_all(dir.join("node_modules/@nanobpm/urban")).unwrap();
+        let mut got = node_modules_needing_install(&dir);
+        got.sort();
+        assert_eq!(got, vec!["@nanobpm/urban".to_string(), "left-pad".into()]);
+
+        // Materialise one (scoped) → only the other remains. Its package.json
+        // has no version, so it is treated as satisfied, not stale.
+        std::fs::write(dir.join("node_modules/@nanobpm/urban/package.json"), "{}").unwrap();
         assert_eq!(
             node_modules_needing_install(&dir),
             vec!["left-pad".to_string()]
@@ -16854,6 +17196,7 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
 
         // Materialise the rest → no-op.
         std::fs::create_dir_all(dir.join("node_modules/left-pad")).unwrap();
+        std::fs::write(dir.join("node_modules/left-pad/package.json"), "{}").unwrap();
         assert!(node_modules_needing_install(&dir).is_empty());
 
         // A manifest without `dependencies` is a no-op.
@@ -17931,6 +18274,508 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
         assert_eq!(plan.create, vec!["sub/b.txt"]);
         assert_eq!(read(&proj, "a.txt"), "2\n");
         assert_eq!(read(&proj, "sub/b.txt"), "hi\n");
+    }
+
+    const PKG_OLD: &str = r#"{"name":"app","dependencies":{"@nanobpm/urban":"^0.112.0"}}"#;
+    const PKG_NEW: &str =
+        r#"{"name":"app","dependencies":{"@nanobpm/urban":"^1.1.0","marked":"^15.0.0"}}"#;
+
+    /// #4427: a pack that adds a dependency and ships `npm-shrinkwrap.json`
+    /// installs it as the project's `package-lock.json` (replacing the stale
+    /// scaffold-era lock) and asks the refresh for an exact `npm ci`.
+    #[test]
+    fn overlay_plan_installs_pack_shrinkwrap_as_project_lockfile() {
+        let _g = lock();
+        let base = tree(&[("package.json", PKG_OLD)]);
+        let proj = tree(&[
+            ("package.json", PKG_OLD),
+            ("package-lock.json", "stale lock\n"),
+        ]);
+        let new = tree(&[
+            ("package.json", PKG_NEW),
+            ("npm-shrinkwrap.json", "pack lock\n"),
+        ]);
+        let plan = overlay_plan(
+            &proj,
+            &new,
+            Some(base.as_path()),
+            true,
+            "p",
+            None,
+            None,
+            &ConflictResolution::default(),
+        )
+        .unwrap();
+        assert_eq!(plan.overwrite, vec!["package-lock.json", "package.json"]);
+        assert!(plan.conflicts.is_empty(), "{plan:?}");
+        assert!(plan.orphans.is_empty(), "{plan:?}");
+        assert!(
+            plan.create.is_empty(),
+            "shrinkwrap is not copied verbatim: {plan:?}"
+        );
+        assert!(plan.lockfile_from_pack);
+        assert_eq!(plan.deps_refresh(), DepsRefresh::CleanInstall);
+        assert_eq!(read(&proj, "package-lock.json"), "pack lock\n");
+        assert!(!proj.join("npm-shrinkwrap.json").exists());
+    }
+
+    /// A project without a lockfile gets the pack's shrinkwrap created as one.
+    #[test]
+    fn overlay_plan_creates_lockfile_from_pack_shrinkwrap() {
+        let _g = lock();
+        let proj = tree(&[("package.json", PKG_NEW)]);
+        let new = tree(&[
+            ("package.json", PKG_NEW),
+            ("npm-shrinkwrap.json", "pack lock\n"),
+        ]);
+        let plan = overlay_plan(
+            &proj,
+            &new,
+            None,
+            true,
+            "p",
+            None,
+            None,
+            &ConflictResolution::default(),
+        )
+        .unwrap();
+        assert_eq!(plan.create, vec!["package-lock.json"]);
+        assert_eq!(read(&proj, "package-lock.json"), "pack lock\n");
+    }
+
+    /// When the user changed their deps (a kept local `package.json`), a
+    /// generated lockfile cannot be merged: it is a conflict and not written,
+    /// unless the user takes upstream.
+    #[test]
+    fn overlay_plan_pack_lockfile_conflicts_when_user_changed_deps() {
+        let _g = lock();
+        let user = r#"{"name":"app","dependencies":{"left-pad":"1.0.0"}}"#;
+        let base = tree(&[("package.json", PKG_OLD)]);
+        let proj = tree(&[("package.json", user), ("package-lock.json", "user lock\n")]);
+        let new = tree(&[
+            ("package.json", PKG_NEW),
+            ("npm-shrinkwrap.json", "pack lock\n"),
+        ]);
+        let plan = overlay_plan(
+            &proj,
+            &new,
+            Some(base.as_path()),
+            true,
+            "p",
+            None,
+            None,
+            &ConflictResolution::default(),
+        )
+        .unwrap();
+        assert!(
+            plan.conflicts.contains(&"package-lock.json".to_string()),
+            "{plan:?}"
+        );
+        assert_eq!(read(&proj, "package-lock.json"), "user lock\n");
+
+        let take = ConflictResolution {
+            take_theirs: ["package.json".to_string(), "package-lock.json".to_string()]
+                .into_iter()
+                .collect(),
+            all_theirs: false,
+        };
+        let plan = overlay_plan(
+            &proj,
+            &new,
+            Some(base.as_path()),
+            true,
+            "p",
+            None,
+            None,
+            &take,
+        )
+        .unwrap();
+        assert!(plan.conflicts.is_empty(), "{plan:?}");
+        assert_eq!(read(&proj, "package-lock.json"), "pack lock\n");
+    }
+
+    /// #4427 review: a user-modified manifest with an unchanged upstream one
+    /// must not receive the pack's lock when the project's lock is absent or
+    /// already byte-identical either — `npm ci` would reject the mismatch.
+    #[test]
+    fn overlay_plan_pack_lockfile_conflicts_for_diverged_manifest_on_every_destination() {
+        let _g = lock();
+        let user = r#"{"name":"app","dependencies":{"left-pad":"1.0.0"}}"#;
+        for existing in [None, Some("pack lock\n")] {
+            let base = tree(&[("package.json", PKG_NEW)]);
+            let mut files = vec![("package.json", user)];
+            if let Some(l) = existing {
+                files.push(("package-lock.json", l));
+            }
+            let proj = tree(&files);
+            let new = tree(&[
+                ("package.json", PKG_NEW),
+                ("npm-shrinkwrap.json", "pack lock\n"),
+            ]);
+            let plan = overlay_plan(
+                &proj,
+                &new,
+                Some(base.as_path()),
+                true,
+                "p",
+                None,
+                None,
+                &ConflictResolution::default(),
+            )
+            .unwrap();
+            assert!(
+                plan.conflicts.contains(&"package-lock.json".to_string()),
+                "{existing:?}: {plan:?}"
+            );
+            assert!(!plan.create.contains(&"package-lock.json".to_string()));
+            assert_eq!(read(&proj, "package.json"), user);
+            assert_eq!(proj.join("package-lock.json").is_file(), existing.is_some());
+        }
+    }
+
+    /// #4427 review: a project scaffolded from a shrinkwrapped pack still holds
+    /// `npm-shrinkwrap.json`, which npm prefers over `package-lock.json`. When
+    /// the lock is refreshed (or discarded) it is retired too, and not
+    /// reported as an orphan; on a lock conflict it is left alone.
+    #[test]
+    fn overlay_plan_retires_stale_project_shrinkwrap() {
+        let _g = lock();
+        // Pack ships a shrinkwrap: replaced lock + retired project shrinkwrap.
+        let base = tree(&[("package.json", PKG_OLD)]);
+        let proj = tree(&[
+            ("package.json", PKG_OLD),
+            ("npm-shrinkwrap.json", "stale shrinkwrap\n"),
+        ]);
+        let new = tree(&[
+            ("package.json", PKG_NEW),
+            ("npm-shrinkwrap.json", "pack lock\n"),
+        ]);
+        let plan = overlay_plan(
+            &proj,
+            &new,
+            Some(base.as_path()),
+            true,
+            "p",
+            None,
+            None,
+            &ConflictResolution::default(),
+        )
+        .unwrap();
+        assert!(plan.conflicts.is_empty(), "{plan:?}");
+        assert!(plan.orphans.is_empty(), "{plan:?}");
+        assert_eq!(read(&proj, "package-lock.json"), "pack lock\n");
+        assert!(!proj.join("npm-shrinkwrap.json").exists());
+
+        // Pack ships none but changed package.json: the shrinkwrap is discarded.
+        let proj = tree(&[
+            ("package.json", PKG_OLD),
+            ("npm-shrinkwrap.json", "stale shrinkwrap\n"),
+        ]);
+        let new = tree(&[("package.json", PKG_NEW)]);
+        let plan = overlay_plan(
+            &proj,
+            &new,
+            Some(base.as_path()),
+            true,
+            "p",
+            None,
+            None,
+            &ConflictResolution::default(),
+        )
+        .unwrap();
+        assert!(plan.lockfile_discarded, "{plan:?}");
+        assert!(plan.orphans.is_empty(), "{plan:?}");
+        assert!(!proj.join("npm-shrinkwrap.json").exists());
+
+        // Lock conflict (user changed deps): the shrinkwrap stays.
+        let user = r#"{"name":"app","dependencies":{"left-pad":"1.0.0"}}"#;
+        let proj = tree(&[
+            ("package.json", user),
+            ("npm-shrinkwrap.json", "user shrinkwrap\n"),
+        ]);
+        let new = tree(&[
+            ("package.json", PKG_NEW),
+            ("npm-shrinkwrap.json", "pack lock\n"),
+        ]);
+        let plan = overlay_plan(
+            &proj,
+            &new,
+            Some(base.as_path()),
+            true,
+            "p",
+            None,
+            None,
+            &ConflictResolution::default(),
+        )
+        .unwrap();
+        assert!(plan.conflicts.contains(&"package-lock.json".to_string()));
+        assert_eq!(read(&proj, "npm-shrinkwrap.json"), "user shrinkwrap\n");
+    }
+
+    /// #4427 review: manifest and lock already match the pack, but a stale
+    /// project shrinkwrap remains. The dry run must still carry a writable
+    /// change (else it reports zero changes and Apply is disabled), and apply
+    /// retires the shrinkwrap.
+    #[test]
+    fn overlay_plan_retires_shrinkwrap_when_lock_already_current() {
+        let _g = lock();
+        let base = tree(&[("package.json", PKG_NEW)]);
+        let proj = tree(&[
+            ("package.json", PKG_NEW),
+            ("package-lock.json", "pack lock\n"),
+            ("npm-shrinkwrap.json", "stale shrinkwrap\n"),
+        ]);
+        let new = tree(&[
+            ("package.json", PKG_NEW),
+            ("npm-shrinkwrap.json", "pack lock\n"),
+        ]);
+        for apply in [false, true] {
+            let plan = overlay_plan(
+                &proj,
+                &new,
+                Some(base.as_path()),
+                apply,
+                "p",
+                None,
+                None,
+                &ConflictResolution::default(),
+            )
+            .unwrap();
+            assert!(
+                plan.overwrite.contains(&"package-lock.json".to_string()),
+                "{plan:?}"
+            );
+            assert!(plan.orphans.is_empty(), "{plan:?}");
+        }
+        assert_eq!(read(&proj, "package-lock.json"), "pack lock\n");
+        assert!(!proj.join("npm-shrinkwrap.json").exists());
+
+        // Without a project shrinkwrap a current lock is no change at all.
+        let plan = overlay_plan(
+            &proj,
+            &new,
+            Some(base.as_path()),
+            false,
+            "p",
+            None,
+            None,
+            &ConflictResolution::default(),
+        )
+        .unwrap();
+        assert!(
+            !plan.overwrite.contains(&"package-lock.json".to_string()),
+            "{plan:?}"
+        );
+    }
+
+    /// Without a shrinkwrap, a changed `package.json` makes the old lock stale:
+    /// it is discarded so the refresh re-resolves it with `npm install`, never
+    /// npm re-resolving new ranges against stale pins (the ERESOLVE of #4427).
+    #[test]
+    fn overlay_plan_discards_stale_lockfile_when_pack_has_no_shrinkwrap() {
+        let _g = lock();
+        let base = tree(&[("package.json", PKG_OLD)]);
+        let proj = tree(&[
+            ("package.json", PKG_OLD),
+            ("package-lock.json", "stale lock\n"),
+        ]);
+        let new = tree(&[("package.json", PKG_NEW)]);
+        let dry = overlay_plan(
+            &proj,
+            &new,
+            Some(base.as_path()),
+            false,
+            "p",
+            None,
+            None,
+            &ConflictResolution::default(),
+        )
+        .unwrap();
+        assert!(dry.lockfile_discarded);
+        assert!(dry.orphans.is_empty(), "{dry:?}");
+        assert!(
+            proj.join("package-lock.json").exists(),
+            "dry run writes nothing"
+        );
+
+        let plan = overlay_plan(
+            &proj,
+            &new,
+            Some(base.as_path()),
+            true,
+            "p",
+            None,
+            None,
+            &ConflictResolution::default(),
+        )
+        .unwrap();
+        assert!(plan.lockfile_discarded);
+        assert!(!plan.lockfile_from_pack);
+        assert_eq!(plan.deps_refresh(), DepsRefresh::Install);
+        assert!(!proj.join("package-lock.json").exists());
+
+        // An unchanged `package.json` keeps the lock (nothing went stale).
+        let proj = tree(&[("package.json", PKG_NEW), ("package-lock.json", "lock\n")]);
+        let plan = overlay_plan(
+            &proj,
+            &new,
+            None,
+            true,
+            "p",
+            None,
+            None,
+            &ConflictResolution::default(),
+        )
+        .unwrap();
+        assert!(!plan.lockfile_discarded);
+        assert_eq!(plan.deps_refresh(), DepsRefresh::Auto);
+        assert_eq!(read(&proj, "package-lock.json"), "lock\n");
+    }
+
+    /// A stub `npm` that records its argv to `npm-args.txt` in its CWD, then
+    /// runs `extra` (e.g. create a package or fail).
+    #[cfg(unix)]
+    fn write_npm_stub(path: &std::path::Path, extra: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(
+            path,
+            format!("#!/bin/sh\nprintf '%s\\n' \"$*\" > npm-args.txt\n{extra}\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// #4427: the refresh after a shrinkwrap overlay runs `npm ci` (exact, no
+    /// re-resolution) and reports a clean install.
+    #[cfg(unix)]
+    #[test]
+    fn refresh_after_pack_lockfile_runs_npm_ci() {
+        let _g = lock();
+        let proj = tree(&[
+            ("package.json", PKG_NEW),
+            ("package-lock.json", "pack lock\n"),
+        ]);
+        let npm = proj.join("npm-stub.sh");
+        write_npm_stub(&npm, "");
+        let res = refresh_project_deps(&proj, DepsRefresh::CleanInstall, Some(&npm));
+        assert_eq!(res, Ok(true));
+        assert!(read(&proj, "npm-args.txt").starts_with("ci --omit=dev"));
+        let mut outcome = PostUpdateOutcome::default();
+        apply_install_result(&mut outcome, DepsRefresh::CleanInstall, &proj, res);
+        assert!(
+            outcome.ok && outcome.installed_deps && outcome.clean_install,
+            "{outcome:?}"
+        );
+
+        // A discarded lock re-resolves with `npm install`.
+        let res = refresh_project_deps(&proj, DepsRefresh::Install, Some(&npm));
+        assert_eq!(res, Ok(true));
+        assert!(read(&proj, "npm-args.txt").starts_with("install --omit=dev"));
+    }
+
+    /// #4427: a failed post-update install is not a successful update — the
+    /// outcome is `ok: false` with a blocking error saying what to run.
+    #[cfg(unix)]
+    #[test]
+    fn failed_post_update_install_is_not_success() {
+        let _g = lock();
+        let proj = tree(&[
+            ("package.json", PKG_NEW),
+            ("package-lock.json", "pack lock\n"),
+        ]);
+        let npm = proj.join("npm-stub.sh");
+        write_npm_stub(&npm, "echo 'npm error code ERESOLVE' >&2; exit 1");
+        let res = refresh_project_deps(&proj, DepsRefresh::CleanInstall, Some(&npm));
+        let mut outcome = PostUpdateOutcome::default();
+        apply_install_result(&mut outcome, DepsRefresh::CleanInstall, &proj, res);
+        assert!(!outcome.ok, "{outcome:?}");
+        assert!(!outcome.installed_deps);
+        let err = outcome.error.as_deref().unwrap_or_default();
+        assert!(err.contains("ERESOLVE") && err.contains("npm ci"), "{err}");
+        let v = serde_json::to_value(&outcome).unwrap();
+        assert_eq!(v["ok"], false);
+        assert!(v["error"].is_string());
+
+        // npm missing entirely is the same blocking failure.
+        let mut outcome = PostUpdateOutcome::default();
+        apply_install_result(
+            &mut outcome,
+            DepsRefresh::Install,
+            &proj,
+            refresh_project_deps(&proj, DepsRefresh::Install, None),
+        );
+        assert!(!outcome.ok);
+    }
+
+    /// #4427 run pre-flight: a missing runtime dependency whose install fails
+    /// refuses the start with a message naming it, instead of a crash-looping
+    /// ERR_MODULE_NOT_FOUND; a successful install lets the start proceed.
+    #[cfg(unix)]
+    #[test]
+    fn preflight_refuses_start_when_runtime_dependency_stays_missing() {
+        let _g = lock();
+        let pkg = r#"{"name":"app","dependencies":{"marked":"^15.0.0"},"devDependencies":{"vitest":"^3.0.0"}}"#;
+        let proj = tree(&[("package.json", pkg)]);
+        let npm = proj.join("npm-stub.sh");
+        write_npm_stub(&npm, "echo 'npm error code ERESOLVE' >&2; exit 1");
+        let err = preflight_runtime_deps(&proj, Some(&npm)).unwrap_err();
+        assert!(err.contains("dependency marked missing"), "{err}");
+        assert!(
+            err.contains("npm install failed") && err.contains("ERESOLVE"),
+            "{err}"
+        );
+        assert!(
+            !err.contains("vitest"),
+            "dev deps are not runtime deps: {err}"
+        );
+
+        let err = preflight_runtime_deps(&proj, None).unwrap_err();
+        assert!(
+            err.contains("marked") && err.contains("npm not found"),
+            "{err}"
+        );
+
+        // An install that leaves only an empty package directory (interrupted
+        // extraction) does not make the dependency resolvable.
+        write_npm_stub(&npm, "mkdir -p node_modules/marked");
+        let err = preflight_runtime_deps(&proj, Some(&npm)).unwrap_err();
+        assert!(
+            err.contains("dependency marked missing") && err.contains("did not provide it"),
+            "{err}"
+        );
+        assert!(
+            preflight_runtime_deps(&proj, None).is_err(),
+            "empty dir is not installed"
+        );
+
+        write_npm_stub(
+            &npm,
+            "mkdir -p node_modules/marked && echo '{\"version\":\"15.0.1\"}' > node_modules/marked/package.json",
+        );
+        let logs = preflight_runtime_deps(&proj, Some(&npm)).unwrap();
+        assert!(
+            logs.iter().any(|(_, t)| t == "npm install complete"),
+            "{logs:?}"
+        );
+
+        // Everything present ⇒ no install, no logs.
+        assert!(preflight_runtime_deps(&proj, None).unwrap().is_empty());
+    }
+
+    /// #4427 review: Node/Urban toolchain launches get the dependency
+    /// pre-flight; non-Node toolchains do not.
+    #[test]
+    fn toolchain_preflight_applies_to_node_launchers_only() {
+        for p in ["node", "/usr/bin/node", "npm", "npx.cmd", "tsx", "urban"] {
+            assert!(toolchain_runs_node(p, false), "{p}");
+        }
+        for p in ["cargo", "uv", "python3", "java", "mvn", "nodemon-not"] {
+            assert!(!toolchain_runs_node(p, false), "{p}");
+        }
+        assert!(
+            toolchain_runs_node("cargo", true),
+            "an Urban app always runs Node"
+        );
     }
 
     #[test]
