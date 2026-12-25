@@ -20,7 +20,13 @@ pub(crate) enum RecordView {
     /// No entry for the partition.
     NoEntry,
     /// A hand-off reservation bound to `incumbent`'s offer `offered`.
-    Reserved { incumbent: u64, offered: u64 },
+    /// `preparing`: the confirmation was not sent yet, so the vote cannot
+    /// have moved to this node (boot discards the member directory).
+    Reserved {
+        incumbent: u64,
+        offered: u64,
+        preparing: bool,
+    },
     /// A completed (unreserved) adoption: a peer promotion was adopted.
     Adopted,
     /// The record could not be read.
@@ -32,9 +38,15 @@ pub(crate) enum RecordView {
 pub(crate) enum InstalledCore {
     /// No core is installed.
     Absent,
-    /// A core that is not a registered durable hand-off receiver (a volatile
-    /// receiver, or a durable core of the OLD lineage being replaced).
-    Other,
+    /// A core without a durable log: nothing committed can be lost.
+    Volatile,
+    /// A durable core that is not this lifetime's registered receiver: the
+    /// competing core of the OLD lineage, or (after a restart cleared every
+    /// in-memory registration) the resumed core of a completed hand-off.
+    /// `voter`: its committed membership names this node a voter.
+    /// Replacing it needs positive, persisted evidence that it is disposable
+    /// (#4303, R9236).
+    Durable { voter: bool },
     /// The registered durable hand-off receiver, built for `incumbent`'s
     /// offer `offered` (`None`: unknown binding).
     Receiver {
@@ -98,6 +110,64 @@ pub(crate) enum Refusal {
     /// The installed core is a durable receiver of a lineage at or past the
     /// offer (or of an unknown one).
     InstalledVoterAtOrPastOffer,
+    /// The installed durable core has no persisted evidence that it is
+    /// disposable (#4303, R9236): it may be a current voter whose
+    /// in-memory registration a restart cleared.
+    DurableCoreNotDisposable,
+}
+
+/// The full fence ordering ([`crate::fence::wins`]): whether another
+/// promotion `(epoch, leader)` at the incumbent's own epoch beats the
+/// incumbent `node`'s promotion there. The incumbent's own promotion never
+/// beats itself.
+fn incumbent_loses(epoch: u64, leader: u64, node: u64) -> bool {
+    node != leader && !crate::fence::wins(epoch, leader, epoch, node)
+}
+
+/// Whether the registered offer `(incumbent, offered)` may reserve against
+/// register `register` at all: the early admission fast path, the same
+/// register rules as [`handoff_teardown_decision`].
+pub(crate) fn register_admits(
+    register: Option<(u64, u64)>,
+    offered: u64,
+    incumbent: Option<u64>,
+) -> bool {
+    register.is_none_or(|(epoch, leader)| {
+        epoch < offered
+            && !(epoch == offered.saturating_sub(1)
+                && incumbent.is_some_and(|n| incumbent_loses(epoch, leader, n)))
+    })
+}
+
+/// Positive, persisted evidence that an installed durable core which is not
+/// this lifetime's registered receiver may be replaced (#4303, R9236). It
+/// reads only the persisted record and the core's own committed membership,
+/// never in-memory registrations a restart clears:
+/// - the record reserves THIS offer and is still preparing (the confirmation
+///   was not sent, so the vote cannot have moved here);
+/// - a plain adoption of a peer's lineage supersedes the old core (#4280),
+///   at reservation or for a non-voter;
+/// - no entry, for a core that is not a voter.
+///
+/// A record whose preparation ended (the vote may have moved or be moving
+/// to this core) refuses, as does any voter without a preparing intent.
+fn durable_core_disposable(
+    step: Step,
+    incumbent: Option<u64>,
+    offered: u64,
+    voter: bool,
+    record: RecordView,
+) -> bool {
+    match record {
+        RecordView::Reserved {
+            incumbent: node,
+            offered: epoch,
+            preparing,
+        } => preparing && (!voter || (epoch == offered && Some(node) == incumbent)),
+        RecordView::Adopted => step == Step::Reserve || !voter,
+        RecordView::NoEntry => !voter,
+        RecordView::Unreadable => false,
+    }
 }
 
 /// Whether the hand-off offered by `incumbent` at lineage epoch `offered` may
@@ -131,7 +201,9 @@ pub(crate) fn handoff_teardown_decision(
         // The full fence ordering: another promotion at the incumbent's own
         // epoch (e.g. this node's completed hand-off at (10, me)) beats an
         // epoch-10 offer from a different incumbent.
-        if epoch == offered.saturating_sub(1) && incumbent.is_some_and(|n| n != leader) {
+        if epoch == offered.saturating_sub(1)
+            && incumbent.is_some_and(|n| incumbent_loses(epoch, leader, n))
+        {
             return Err(Refusal::RegisterBeatsIncumbent);
         }
     }
@@ -150,6 +222,7 @@ pub(crate) fn handoff_teardown_decision(
         RecordView::Reserved {
             incumbent: node,
             offered: epoch,
+            ..
         } => {
             let same = epoch == offered && Some(node) == incumbent;
             if !same && step != Step::Reserve {
@@ -160,6 +233,11 @@ pub(crate) fn handoff_teardown_decision(
             same.then_some(epoch)
         }
     };
+    if let InstalledCore::Durable { voter } = v.installed
+        && !durable_core_disposable(step, incumbent, offered, voter, v.record)
+    {
+        return Err(Refusal::DurableCoreNotDisposable);
+    }
     if let InstalledCore::Receiver {
         incumbent: node,
         offered: epoch,
@@ -205,8 +283,9 @@ mod tests {
             record: RecordView::Reserved {
                 incumbent: 2,
                 offered: OFFER,
+                preparing: true,
             },
-            installed: InstalledCore::Other,
+            installed: InstalledCore::Durable { voter: true },
         }
     }
 
@@ -230,7 +309,21 @@ mod tests {
             register: Some((10, 2)),
             record_required: true,
             record: RecordView::NoEntry,
-            installed: InstalledCore::Other,
+            installed: InstalledCore::Volatile,
+        };
+        let reserved = |preparing| RecordView::Reserved {
+            incumbent: 2,
+            offered: OFFER,
+            preparing,
+        };
+        // After a restart every in-memory input is empty.
+        let restarted = |record, installed| TeardownView {
+            reserved: None,
+            seen_register: None,
+            register: None,
+            record_required: true,
+            record,
+            installed,
         };
         let rows: Vec<(&str, Step, TeardownView, Result<(), Refusal>)> = vec![
             (
@@ -284,6 +377,7 @@ mod tests {
                     record: RecordView::Reserved {
                         incumbent: 2,
                         offered: 13,
+                        preparing: true,
                     },
                     installed: newer_receiver,
                     ..current()
@@ -306,6 +400,7 @@ mod tests {
                     record: RecordView::Reserved {
                         incumbent: 2,
                         offered: 13,
+                        preparing: true,
                     },
                     ..current()
                 },
@@ -417,9 +512,20 @@ mod tests {
                 TeardownView {
                     record_required: false,
                     record: RecordView::NoEntry,
+                    installed: InstalledCore::Volatile,
                     ..current()
                 },
                 Ok(()),
+            ),
+            (
+                "no record required, but a durable voter is installed",
+                Teardown,
+                TeardownView {
+                    record_required: false,
+                    record: RecordView::NoEntry,
+                    ..current()
+                },
+                Err(Refusal::DurableCoreNotDisposable),
             ),
             (
                 "reserve: a first ACK, nothing reserved yet",
@@ -444,6 +550,7 @@ mod tests {
                     record: RecordView::Reserved {
                         incumbent: 2,
                         offered: OFFER,
+                        preparing: true,
                     },
                     installed: own_receiver,
                     ..fresh()
@@ -495,6 +602,135 @@ mod tests {
                     ..fresh()
                 },
                 Err(Refusal::RecordUnreadable),
+            ),
+            // R9236 item 2, both directions of the fence ordering at the
+            // incumbent's own epoch: the incumbent wins (lower id) or loses.
+            (
+                "reserve: the incumbent wins the fence tie at its epoch (2 < 3)",
+                Step::Reserve,
+                TeardownView {
+                    register: Some((OFFER - 1, 3)),
+                    seen_register: Some((OFFER - 1, 3)),
+                    ..fresh()
+                },
+                Ok(()),
+            ),
+            (
+                "teardown: the incumbent wins the fence tie at its epoch (2 < 3)",
+                Teardown,
+                TeardownView {
+                    register: Some((OFFER - 1, 3)),
+                    seen_register: Some((OFFER - 1, 3)),
+                    ..current()
+                },
+                Ok(()),
+            ),
+            (
+                "teardown: the register's lower node beats the incumbent at its epoch",
+                Teardown,
+                TeardownView {
+                    register: Some((OFFER - 1, ME)),
+                    seen_register: Some((OFFER - 1, ME)),
+                    ..current()
+                },
+                Err(Refusal::RegisterBeatsIncumbent),
+            ),
+            // R9236 item 1 and the restart sweep: every in-memory input empty
+            // (no reservation, no register, no receiver registration), the
+            // installed core classified only by persisted state.
+            (
+                "restart: completed voter, record retired, duplicate ACK reserves",
+                Step::Reserve,
+                restarted(RecordView::NoEntry, InstalledCore::Durable { voter: true }),
+                Err(Refusal::DurableCoreNotDisposable),
+            ),
+            (
+                "restart: voter after confirmation (record not preparing), duplicate ACK",
+                Step::Reserve,
+                restarted(reserved(false), InstalledCore::Durable { voter: true }),
+                Err(Refusal::DurableCoreNotDisposable),
+            ),
+            (
+                "restart: receiver after confirmation, vote may be moving to it",
+                Step::Reserve,
+                restarted(reserved(false), InstalledCore::Durable { voter: false }),
+                Err(Refusal::DurableCoreNotDisposable),
+            ),
+            (
+                "restart: a preparing intent for this offer, old-lineage voter",
+                Step::Reserve,
+                restarted(reserved(true), InstalledCore::Durable { voter: true }),
+                Ok(()),
+            ),
+            (
+                "restart: a preparing intent for another offer, voter",
+                Step::Reserve,
+                restarted(
+                    RecordView::Reserved {
+                        incumbent: 3,
+                        offered: OFFER,
+                        preparing: true,
+                    },
+                    InstalledCore::Durable { voter: true },
+                ),
+                Err(Refusal::DurableCoreNotDisposable),
+            ),
+            (
+                "restart: a durable non-voter with no record (an old observer)",
+                Step::Reserve,
+                restarted(RecordView::NoEntry, InstalledCore::Durable { voter: false }),
+                Ok(()),
+            ),
+            (
+                "restart: adopted peer lineage supersedes the old core (#4280)",
+                Step::Reserve,
+                restarted(RecordView::Adopted, InstalledCore::Durable { voter: true }),
+                Ok(()),
+            ),
+            (
+                "restart: volatile core, record retired",
+                Step::Reserve,
+                restarted(RecordView::NoEntry, InstalledCore::Volatile),
+                Ok(()),
+            ),
+            (
+                "restart: unreadable record",
+                Step::Reserve,
+                restarted(
+                    RecordView::Unreadable,
+                    InstalledCore::Durable { voter: false },
+                ),
+                Err(Refusal::RecordUnreadable),
+            ),
+            (
+                "restart: teardown without the in-memory reservation",
+                Teardown,
+                restarted(reserved(true), InstalledCore::Durable { voter: true }),
+                Err(Refusal::OfferNotReserved),
+            ),
+            (
+                "restart: confirm without the in-memory reservation",
+                Confirm,
+                restarted(reserved(true), InstalledCore::Durable { voter: true }),
+                Err(Refusal::OfferNotReserved),
+            ),
+            (
+                "teardown: a voter whose record finished preparing (vote moved)",
+                Teardown,
+                TeardownView {
+                    record: reserved(false),
+                    ..current()
+                },
+                Err(Refusal::DurableCoreNotDisposable),
+            ),
+            (
+                "confirm: a voter whose record finished preparing",
+                Confirm,
+                TeardownView {
+                    record: reserved(false),
+                    ..current()
+                },
+                Err(Refusal::DurableCoreNotDisposable),
             ),
         ];
         for (name, step, view, want) in rows {

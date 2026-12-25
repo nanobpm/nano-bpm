@@ -4105,6 +4105,121 @@ async fn a_handoff_target_survives_a_process_restart() {
     shutdown_cluster(&nodes, handles).await;
 }
 
+/// #4303 (R9236): the hand-off completes, the voter's process restarts (so
+/// its promotion register, reservation and receiver registration are all
+/// empty) and boot reopens its durable voting log; a delayed duplicate of
+/// the ACK then reaches the real handler. Without a receiver registration
+/// the voter used to count as a replaceable old-lineage core, so the
+/// duplicate reserved again and the rebuild deleted its member directory.
+/// The shared decision now needs persisted evidence that a durable core is
+/// disposable, so the voter, its member directory and its committed log
+/// stay intact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_duplicate_ack_after_a_voter_restart_keeps_its_log() {
+    let (nodes, _peers, handles) = boot_observer_cluster(ReplicationMode::LeaderDurable).await;
+    let node = &nodes[1];
+    let topology = node.engine.topology();
+    let p = (0..3u64)
+        .find(|p| topology.leader_of(*p) == topology.node_id)
+        .expect("an owned partition");
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(node, root.path());
+    let observer = u64::from(OBSERVER);
+    assert!(node.handle_promotion(p, 99, observer).await, "adopted");
+    node.handle_handoff_ack(p, 99, true, Some(observer)).await;
+    let receiver = node.raft_registry().get(p).expect("hand-off receiver");
+    assert!(receiver.has_durable_log());
+    let me = 1u64;
+    let mut members = std::collections::BTreeMap::new();
+    members.insert(me, openraft::BasicNode::new(String::new()));
+    receiver.initialize(members).await.expect("voting role");
+    assert!(
+        eventually(|| node.raft_registry().get(p).is_some_and(|r| {
+            let m = r.raft.metrics().borrow().clone();
+            m.membership_config
+                .membership()
+                .voter_ids()
+                .any(|v| v == me)
+                && crate::promoted_lineage_server::membership_provably_committed(
+                    m.membership_config.log_id().as_ref().map(|l| l.index),
+                    m.last_applied.as_ref().map(|l| l.index),
+                )
+        }))
+        .await
+    );
+    let committed = receiver
+        .raft
+        .metrics()
+        .borrow()
+        .last_applied
+        .expect("applied")
+        .index;
+    assert!(node.release_adoption_after_handoff(p).await, "retired");
+    for q in 0..3u64 {
+        if let Some(part) = node.raft_registry().get(q) {
+            part.raft.shutdown().await.ok();
+        }
+    }
+    drop(receiver);
+    let restarted = restart_process(node);
+    set_promotion_root(&restarted, root.path());
+    let engine = restarted
+        .engine
+        .local_for_partition(p)
+        .expect("owned engine")
+        .clone();
+    let transport = restarted.raft_transport_for_start().await;
+    let member_dir = crate::promoted_lineage::member_dir(root.path(), p);
+    let resumed = Arc::new(
+        crate::raft::RaftPartition::bootstrap_member(
+            me,
+            p,
+            engine,
+            transport,
+            Some(member_dir.clone()),
+            false,
+        )
+        .await
+        .expect("the restarted process reopens the durable log"),
+    );
+    restarted.raft_registry().insert(resumed.clone());
+    assert!(
+        eventually(|| resumed
+            .raft
+            .metrics()
+            .borrow()
+            .membership_config
+            .membership()
+            .voter_ids()
+            .any(|v| v == me))
+        .await,
+        "the restarted core is the voter"
+    );
+
+    // The delayed duplicate of the ACK, after the restart.
+    restarted
+        .handle_handoff_ack(p, 99, true, Some(observer))
+        .await;
+
+    assert!(
+        !crate::adopted_lineage::is_recorded(root.path(), p),
+        "no fresh intent marks the voter's directory for discard at boot"
+    );
+    let kept = restarted.raft_registry().get(p).expect("core");
+    assert!(Arc::ptr_eq(&kept, &resumed), "the voter is not retired");
+    assert!(member_dir.is_dir(), "the member directory is intact");
+    assert!(
+        kept.raft
+            .metrics()
+            .borrow()
+            .last_log_index
+            .is_some_and(|i| i >= committed),
+        "the committed log is intact"
+    );
+    resumed.raft.shutdown().await.ok();
+    shutdown_cluster(&nodes, handles).await;
+}
+
 /// #4303 review: a reserved hand-off target whose durable receiver shuts
 /// down BEFORE it holds the vote is rebuilt on a durable log in the member
 /// directory, and publishing it never deletes that directory (red before

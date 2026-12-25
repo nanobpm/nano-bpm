@@ -70,17 +70,15 @@ pub(crate) struct HandoffOffer {
 /// already holds an epoch at or past the offer: a delayed ACK from
 /// a former incumbent arriving after a newer hand-off finished would otherwise
 /// create a fresh intent whose rebuild deletes the current voter's log.
-/// Also refused when the register holds another node's promotion at the
-/// incumbent's own epoch: that promotion wins the fence ordering.
+/// Also refused when the register holds another promotion at the
+/// incumbent's own epoch that wins the full fence ordering
+/// ([`crate::fence::wins`]: the lower node id).
 pub(crate) fn handoff_ack_admissible(
     register: Option<(u64, u64)>,
     offered: u64,
     incumbent_node: Option<u64>,
 ) -> bool {
-    register.is_none_or(|(epoch, leader)| {
-        epoch < offered
-            && !(epoch == offered.saturating_sub(1) && incumbent_node.is_some_and(|n| n != leader))
-    })
+    crate::handoff_teardown_guard::register_admits(register, offered, incumbent_node)
 }
 
 impl ServerImpl {
@@ -125,6 +123,7 @@ impl ServerImpl {
                 Some(e) if e.handoff_reserved => RecordView::Reserved {
                     incumbent: e.leader,
                     offered: e.offered_handoff_epoch(),
+                    preparing: e.handoff_preparing,
                 },
                 Some(_) => RecordView::Adopted,
             },
@@ -135,7 +134,22 @@ impl ServerImpl {
                 let (incumbent, offered) = self.durable_handoff_receiver_binding(partition);
                 InstalledCore::Receiver { incumbent, offered }
             }
-            Some(_) => InstalledCore::Other,
+            Some(c) if c.has_durable_log() => {
+                // #4303 (R9236): the core's own committed membership, which
+                // a restart reloads from its durable log; unreadable (shut
+                // down) counts as a voter.
+                let me = u64::from(self.engine.topology().node_id);
+                let voter = c.is_shutdown()
+                    || c.raft
+                        .metrics()
+                        .borrow()
+                        .membership_config
+                        .membership()
+                        .voter_ids()
+                        .any(|v| v == me);
+                InstalledCore::Durable { voter }
+            }
+            Some(_) => InstalledCore::Volatile,
         };
         let view = TeardownView {
             reserved,
@@ -212,5 +226,9 @@ mod offer_currency_tests {
         // #4303 review: this node completed a hand-off at (10, 1); a delayed
         // epoch-10 ACK from node 3 loses the fence ordering.
         assert!(!handoff_ack_admissible(Some((10, 1)), 11, Some(3)));
+        // R9236: the full fence ordering. Register (10, 3): an epoch-10 ACK
+        // from node 1 wins the tie (1 < 3) and is admissible.
+        assert!(handoff_ack_admissible(Some((10, 3)), 11, Some(1)));
+        assert!(handoff_ack_admissible(Some((10, 3)), 11, Some(3)));
     }
 }
