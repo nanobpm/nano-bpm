@@ -97,15 +97,24 @@ impl ServerImpl {
     pub(crate) async fn read_scope(&self, family: ReadFamily) -> ReadScope {
         let caller = request_caller();
         let (rt, perm) = family.requirement();
-        self.identity_read(move |s| read_scope(s, &s.enforcement, caller.as_ref(), rt, perm))
-            .await
+        // The engine-actor turn is shared, not this route's query: the slow
+        // search line counts it as a wait (#4392).
+        nanobpmn_read_model::hold::waiting_for(
+            "the engine actor (read authorization)",
+            self.identity_read(move |s| read_scope(s, &s.enforcement, caller.as_ref(), rt, perm)),
+        )
+        .await
     }
 
     /// The user tasks the request's caller may read.
     pub(crate) async fn user_task_read_scope(&self) -> UserTaskReadScope {
         let caller = request_caller();
-        self.identity_read(move |s| user_task_read_scope(s, &s.enforcement, caller.as_ref()))
-            .await
+        // A shared engine-actor turn, like `read_scope`: a wait (#4392).
+        nanobpmn_read_model::hold::waiting_for(
+            "the engine actor (read authorization)",
+            self.identity_read(move |s| user_task_read_scope(s, &s.enforcement, caller.as_ref())),
+        )
+        .await
     }
 
     /// The BPMN process id of instance `instance_key`: from the local read
