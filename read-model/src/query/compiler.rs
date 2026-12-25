@@ -269,8 +269,9 @@ pub fn predicate_clauses(
                 .iter()
                 .filter(|g| g.field == f.name && g.applies(resource, predicates))
             {
-                clauses.push(g.sql(c, n));
-                params.extend(p.values.iter().cloned());
+                let (term, param) = g.term(c, &p.values);
+                clauses.push(term);
+                params.push(param);
             }
         }
     }

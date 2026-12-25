@@ -2666,6 +2666,51 @@ mod tests {
         assert!(none.is_empty(), "{none:?}");
     }
 
+    /// The prefix term binds a value list once more as a single parameter,
+    /// never once per value, so a large `value` `$in` stays under SQLite's
+    /// variable limit on the first page and on cursor pages (#4400 review).
+    #[test]
+    fn large_value_in_lists_stay_within_the_variable_limit() {
+        let s = ReadStore::open(None).unwrap();
+        let values: Vec<Value> = (0..17_000)
+            .map(|i| Value::Text(format!("\"v{i}\"")))
+            .collect();
+        for cursor in [
+            None,
+            Some(crate::query::Cursor {
+                sort_values: vec![],
+                key: 5,
+            }),
+        ] {
+            let spec = QuerySpec {
+                predicates: vec![Predicate::new("value", Op::In, values.clone())],
+                cursor,
+                limit: 10,
+                ..QuerySpec::default()
+            };
+            let q = crate::query::compiler::compile(&VARIABLES, &spec, None, 11).unwrap();
+            assert!(q.params.len() < values.len() + 8, "{}", q.params.len());
+            s.with_read_conn(|c| {
+                let mut stmt = c.prepare(&q.sql)?;
+                let n = stmt
+                    .query_map(rusqlite::params_from_iter(q.params.iter()), |_| Ok(()))?
+                    .count();
+                assert_eq!(n, 0);
+                Ok(())
+            })
+            .unwrap();
+            if spec.cursor.is_none() {
+                let plan = s
+                    .with_read_conn(|c| explain_spec(c, &VARIABLES, &spec))
+                    .unwrap();
+                assert!(
+                    plan_uses_index(&plan, "qx_variables_value_prefix"),
+                    "{plan:?}"
+                );
+            }
+        }
+    }
+
     /// Every field that suppresses the prefix term is a declared field that
     /// pushes `$eq`, so the exclusion can never name a field that drifted.
     #[test]

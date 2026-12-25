@@ -212,15 +212,28 @@ impl PrefixGuard {
         format!("substr({operand}, 1, {})", self.len)
     }
 
-    /// The prefix term for `n` bound values on `column` (`n > 0`).
-    pub fn sql(&self, column: &str, n: usize) -> String {
+    /// The prefix term for the bound `values` of an `$eq`/`$in` on `column`
+    /// (non-empty), and its one parameter. A list is bound once more as a
+    /// single JSON array, never once per value, so the term adds one
+    /// parameter whatever the list length and a large `$in` stays under
+    /// SQLite's variable limit (#4400 review).
+    pub fn term(&self, column: &str, values: &[Value]) -> (String, Value) {
         let lhs = self.expr(column);
-        let rhs = self.expr("?");
-        if n == 1 {
-            format!("{lhs} = {rhs}")
-        } else {
-            format!("{lhs} IN ({})", vec![rhs; n].join(", "))
+        if let [v] = values {
+            return (format!("{lhs} = {}", self.expr("?")), v.clone());
         }
+        let list: Vec<serde_json::Value> = values
+            .iter()
+            .map(|v| match v {
+                Value::Null => serde_json::Value::Null,
+                Value::Int(i) => serde_json::Value::from(*i),
+                Value::Text(t) => serde_json::Value::from(t.as_str()),
+            })
+            .collect();
+        (
+            format!("{lhs} IN (SELECT {} FROM json_each(?))", self.expr("value")),
+            Value::Text(serde_json::Value::Array(list).to_string()),
+        )
     }
 }
 
