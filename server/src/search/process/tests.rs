@@ -712,3 +712,16 @@ fn a_deep_unfiltered_offset_page_queues_for_scan_admission() {
         1_000_000
     ))));
 }
+
+/// A count-only page (`limit: 0`) fetches no rows and walks no offset, so even
+/// a deep `from` skips scan admission (#4392 review).
+#[test]
+fn a_count_only_unfiltered_page_skips_scan_admission_at_any_offset() {
+    let q = |from: usize| -> models::ProcessInstanceSearchQuery {
+        serde_json::from_value(serde_json::json!({"page": {"from": from, "limit": 0}})).unwrap()
+    };
+    assert!(unrestricted_instance_fallback_is_selective(Some(&q(0))));
+    assert!(unrestricted_instance_fallback_is_selective(Some(&q(
+        1_000_000
+    ))));
+}

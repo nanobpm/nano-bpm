@@ -107,11 +107,13 @@ pub const MAX_UNADMITTED_PAGE_ROWS: usize = 10_000;
 /// Whether an unrestricted search is served by the unfiltered key-ordered
 /// fast path (an indexed page plus the O(1) count) **and** its walk is
 /// bounded by [`MAX_UNADMITTED_PAGE_ROWS`], so it may skip scan admission.
-/// Derived from the fast path's own eligibility check (#4392), so the two
-/// cannot drift.
+/// A count-only window (`limit == 0`) fetches no rows and walks no offset,
+/// so it is bounded at any `from`. Derived from the fast path's own
+/// eligibility check (#4392), so the two cannot drift.
 pub fn is_bounded_unfiltered_store_page(body: Option<&models::ProcessInstanceSearchQuery>) -> bool {
-    unfiltered_store_window(body)
-        .is_some_and(|(_, offset, limit)| offset.saturating_add(limit) <= MAX_UNADMITTED_PAGE_ROWS)
+    unfiltered_store_window(body).is_some_and(|(_, offset, limit)| {
+        limit == 0 || offset.saturating_add(limit) <= MAX_UNADMITTED_PAGE_ROWS
+    })
 }
 
 /// The fast path's `(descending, offset, limit)`, or `None` when the request
