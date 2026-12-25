@@ -2284,6 +2284,11 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: load-testing/rust-worker
+      - name: Install mold linker
+        if: env.RUST_WORKER_CHANGED == 'true'
+        uses: ./.github/actions/build-tools
+        with:
+          mold: 'true'
       - name: Clippy rust-worker (--all-targets, deny warnings)
         if: env.RUST_WORKER_CHANGED == 'true'
         working-directory: load-testing/rust-worker
