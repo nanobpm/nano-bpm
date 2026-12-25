@@ -686,6 +686,27 @@ pub(crate) fn console_catalog(server: &ServerImpl, enabled: bool) -> Result<Valu
     }))
 }
 
+/// [`console_catalog`] for a request: the open tools read the whole-table
+/// subscriptions, so they resolve under scan admission on a blocking worker,
+/// never on a Tokio worker (#4392). `Err` when that worker failed or the
+/// tools could not be read.
+#[cfg_attr(
+    not(feature = "console"),
+    allow(
+        dead_code,
+        reason = "the console catalog is served by console builds only"
+    )
+)]
+pub(crate) async fn console_catalog_admitted(
+    server: &ServerImpl,
+    enabled: bool,
+) -> Result<Value, String> {
+    let server = server.clone();
+    crate::search::scan_blocking(move || console_catalog(&server, enabled))
+        .await
+        .map_err(|()| "Internal error: the tool catalog could not be read".to_string())?
+}
+
 /// `tools/list` provider: the current dynamic tools.
 fn list_tools(server: &ServerImpl) -> Result<Vec<Value>, String> {
     Ok(open_tools(server, None)?.iter().map(descriptor).collect())
@@ -934,6 +955,11 @@ mod tests {
         deploy_xml(&server, FIXTURE).await;
         let listed = wait_tools(&server, |t| t.len() == 1).await;
         let catalog = console_catalog(&server, true).unwrap();
+        // The served (admitted) path returns the same catalog (#4392).
+        assert_eq!(
+            console_catalog_admitted(&server, true).await,
+            Ok(catalog.clone())
+        );
         assert_eq!(catalog["enabled"], json!(true));
         let entries = catalog["tools"].as_array().unwrap();
         assert_eq!(entries.len(), 1);

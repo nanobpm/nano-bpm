@@ -44222,7 +44222,14 @@ async fn main() {
                     axum::routing::get(move || {
                         let srv = srv.clone();
                         async move {
-                            match mcp::processes_tools::console_catalog(&srv, mcp::mcp_enabled()) {
+                            // Scan admission on a blocking worker, never a
+                            // Tokio worker (#4392).
+                            match mcp::processes_tools::console_catalog_admitted(
+                                &srv,
+                                mcp::mcp_enabled(),
+                            )
+                            .await
+                            {
                                 Ok(catalog) => {
                                     axum::response::IntoResponse::into_response(axum::Json(catalog))
                                 }
