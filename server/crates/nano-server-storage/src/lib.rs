@@ -15,6 +15,7 @@
 //! `remote_sink` on `metrics`/`readstore`.
 
 pub mod basecopy;
+pub mod basecopy_transfer;
 pub mod caller_scope;
 pub mod coldspill;
 pub mod digest;
@@ -36,5 +37,6 @@ pub mod seglog;
 pub mod snapshot_health;
 pub mod snapstream;
 pub mod sqlite_space;
+pub mod standby_attach;
 pub mod varspill;
 pub mod varstore;

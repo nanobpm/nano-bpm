@@ -237,7 +237,7 @@ pub fn boot(args: &[String]) -> Result<Loaded, ConfigError> {
         has_probe_peers: standalone,
         auto_options,
         ..ClusterTlsContext::from_env(
-            !topology.is_single_node(),
+            !topology.is_single_node() || crate::standby::has_standby_peer(args),
             None,
             topology.node_id.to_string(),
         )
