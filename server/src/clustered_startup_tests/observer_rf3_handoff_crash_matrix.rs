@@ -217,11 +217,45 @@ async fn concurrent_promotions_host_one_receiver_that_completes_the_handoff() {
     let root = tempfile::tempdir().expect("tempdir");
     set_promotion_root(node, root.path());
     let observer = u64::from(OBSERVER);
-    let (a, b) = tokio::join!(
-        node.handle_promotion(p, 99, observer),
-        node.handle_promotion(p, 100, observer)
+    use std::future::Future;
+    use std::sync::atomic::Ordering::SeqCst;
+    use std::task::Poll;
+    let probe = node.rebuild_depth_probe.clone();
+    let original = node.raft_registry().get(p).expect("the boot core");
+    // Hold the rebuild lock so both promotions queue on it, then release:
+    // the probe proves the rebuilds never overlapped and none orphaned a
+    // live predecessor outside the registry.
+    let guard = node.partition_rebuild_lock(p).lock_owned().await;
+    let mut first_promo = Box::pin(node.handle_promotion(p, 99, observer));
+    let mut second_promo = Box::pin(node.handle_promotion(p, 100, observer));
+    let _ = std::future::poll_fn(|cx| {
+        Poll::Ready((
+            first_promo.as_mut().poll(cx).is_pending(),
+            second_promo.as_mut().poll(cx).is_pending(),
+        ))
+    })
+    .await;
+    assert_eq!(
+        probe.peak.load(SeqCst),
+        0,
+        "no promotion rebuilt while the rebuild lock is held"
     );
+    drop(guard);
+    let (a, b) = tokio::join!(first_promo, second_promo);
     assert!(a || b, "at least one promotion is adopted");
+    assert!(
+        probe.peak.load(SeqCst) <= 1,
+        "the rebuilds never overlapped"
+    );
+    assert_eq!(
+        probe.live_predecessors.load(SeqCst),
+        0,
+        "every rebuild shut down its predecessor"
+    );
+    assert!(
+        original.is_shutdown(),
+        "the boot core was retired, not orphaned"
+    );
     let pinned = node.receiver_adopted_for(p);
     assert!(pinned.is_some(), "exactly one adoption is pinned");
     let first = node.raft_registry().get(p).expect("one receiver");
@@ -235,6 +269,15 @@ async fn concurrent_promotions_host_one_receiver_that_completes_the_handoff() {
         .expect("the vote moved");
     let core = node.raft_registry().get(p).expect("core");
     assert!(!Arc::ptr_eq(&core, &first), "rebuilt on the durable log");
+    assert!(
+        first.is_shutdown(),
+        "the replaced receiver is not left live"
+    );
+    assert_eq!(
+        probe.live_predecessors.load(SeqCst),
+        0,
+        "no live core orphaned by the durable rebuild"
+    );
     assert!(core.has_durable_log(), "a durable voter");
     assert!(
         core.raft
