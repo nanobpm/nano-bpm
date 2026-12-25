@@ -47,6 +47,12 @@ const P: usize = 1;
 const OWNER: usize = 1;
 /// Acknowledged creates on [`P`] per phase.
 const CREATES_PER_PHASE: usize = 3;
+/// Leaderless supervisor passes (~500 ms each) before leader-durable
+/// auto-recovery may promote a survivor: ~60 s. The crash/restart phase must
+/// finish inside it ([`RESUME_BUDGET`]), so a promotion there is a defect,
+/// not a legitimate failover; the initial failover waits it out.
+const GRACE_TICKS: u32 = 120;
+const RESUME_BUDGET: Duration = Duration::from_secs(40);
 
 struct Member {
     port: u16,
@@ -104,6 +110,10 @@ impl Cluster {
             // voter, the other replicas are learners.
             .env("NANOBPMN_REPLICATION", "leader-durable")
             .env("NANOBPMN_RECLAIM_HANDOFF", "1")
+            .env(
+                "NANOBPMN_LEADER_DURABLE_GRACE_TICKS",
+                GRACE_TICKS.to_string(),
+            )
             // #2302: a multi-node topology refuses to start without a secret.
             .env("NANOBPMN_CLUSTER_SECRET", "e2e-cluster-secret")
             .env("NANOBPMN_CLUSTER_TLS", "off")
@@ -185,6 +195,7 @@ struct RaftView {
     term: i64,
     leader: i64,
     last_log: i64,
+    applied: i64,
 }
 
 fn raft_view(port: u16) -> Option<RaftView> {
@@ -203,6 +214,7 @@ fn raft_view(port: u16) -> Option<RaftView> {
             term: num("term")?,
             leader: num("leader")?,
             last_log: num("last_log")?,
+            applied: num("applied")?,
         })
     })
 }
@@ -228,10 +240,15 @@ fn wait_leads(c: &Cluster, leader: usize, what: &str) -> RaftView {
     out.unwrap()
 }
 
-/// Waits until every running member's log of [`P`] reaches the leader's.
-fn wait_caught_up(c: &Cluster, step: &str) {
+/// Waits until every running member has APPLIED [`P`] through `leader`'s
+/// current log index (promotion seeds from the applied replica engine, so an
+/// equal `last_log` alone could still hide an unapplied acknowledged create).
+fn wait_caught_up(c: &Cluster, leader: usize, step: &str) {
+    let target = raft_view(c.port(leader))
+        .expect("leader view before the catch-up")
+        .last_log;
     wait_for(
-        &format!("{step}: the learners to catch up"),
+        &format!("{step}: the learners to apply through index {target}"),
         Duration::from_secs(60),
         || {
             let views: Option<Vec<_>> = c
@@ -239,9 +256,43 @@ fn wait_caught_up(c: &Cluster, step: &str) {
                 .iter()
                 .map(|&id| raft_view(c.port(id)))
                 .collect();
-            views.is_some_and(|v| v.iter().all(|x| x.last_log == v[0].last_log))
+            views.is_some_and(|v| v.iter().all(|x| x.applied >= target))
         },
     );
+}
+
+/// Records every member other than [`OWNER`] seen in the `Leader` state of
+/// [`P`] while it runs, so no transient leader slips between two checks.
+struct LeaderWatch {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: std::thread::JoinHandle<Vec<(usize, RaftView)>>,
+}
+
+impl LeaderWatch {
+    fn start(ports: Vec<(usize, u16)>) -> Self {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stop.clone();
+        let handle = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            while !flag.load(std::sync::atomic::Ordering::SeqCst) {
+                for &(id, port) in &ports {
+                    if let Some(v) = raft_view(port)
+                        && v.leading
+                    {
+                        seen.push((id, v));
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            seen
+        });
+        Self { stop, handle }
+    }
+
+    fn finish(self) -> Vec<(usize, RaftView)> {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.handle.join().unwrap()
+    }
 }
 
 /// Waits until a surviving member leads [`P`] on every running member's view.
@@ -249,7 +300,7 @@ fn wait_failover(c: &Cluster) -> usize {
     let mut out = None;
     wait_for(
         "a survivor to take over the partition",
-        Duration::from_secs(90),
+        Duration::from_secs(u64::from(GRACE_TICKS) / 2 + 90),
         || {
             let views: Option<Vec<_>> = c
                 .running()
@@ -374,12 +425,26 @@ fn assert_visible_everywhere(c: &Cluster, step: &str, keys: &[u64]) {
     }
 }
 
-/// Exactly one member reports the `Leader` state for [`P`].
+/// Exactly one member reports the `Leader` state for [`P`]; every running
+/// member must answer (an unreadable view could hide a second leader).
 fn assert_single_leader(c: &Cluster, step: &str) {
-    let leading: Vec<usize> = c
-        .running()
-        .into_iter()
-        .filter(|&id| raft_view(c.port(id)).is_some_and(|v| v.leading))
+    let mut views = Vec::new();
+    wait_for(
+        &format!("{step}: a readable Raft view from every member"),
+        Duration::from_secs(30),
+        || {
+            let got: Option<Vec<_>> = c
+                .running()
+                .into_iter()
+                .map(|id| raft_view(c.port(id)).map(|v| (id, v)))
+                .collect();
+            got.map(|g| views = g).is_some()
+        },
+    );
+    let leading: Vec<usize> = views
+        .iter()
+        .filter(|(_, v)| v.leading)
+        .map(|&(id, _)| id)
         .collect();
     assert_eq!(
         leading,
@@ -403,7 +468,7 @@ fn a_killed_handoff_receiver_resumes_the_same_lineage_with_every_acknowledged_en
 
     // Leader-durable ships to learners asynchronously (ADR 0003): let them
     // catch up so the failover keeps the boot writes.
-    wait_caught_up(&c, "boot");
+    wait_caught_up(&c, OWNER, "boot");
 
     // 2. failover: the owner dies; the other member becomes the incumbent.
     c.kill(OWNER);
@@ -424,30 +489,31 @@ fn a_killed_handoff_receiver_resumes_the_same_lineage_with_every_acknowledged_en
 
     // 4. crash: SIGKILL the receiver as soon as it holds the vote and has
     // acknowledged writes, then restart it on the same data directory.
+    // The old incumbent gave its vote away: it must not resume the lineage
+    // (or form its own) while the receiver is down, rebooting or converging.
+    // Watch from before the kill until cluster-wide convergence.
+    let watch = LeaderWatch::start(
+        (0..NODES)
+            .filter(|&id| id != OWNER)
+            .map(|id| (id, c.port(id)))
+            .collect(),
+    );
+    let crashed_at = Instant::now();
     c.kill(OWNER);
     c.start(OWNER);
-    // The old incumbent gave its vote away: it must not resume the lineage
-    // (or form its own) while the receiver is down or rebooting.
-    let mut other_led = None;
-    wait_for(
-        "the killed receiver to resume its lineage",
-        Duration::from_secs(90),
-        || {
-            for id in (0..NODES).filter(|&id| id != OWNER) {
-                if let Some(v) = raft_view(c.port(id))
-                    && v.leading
-                {
-                    other_led = Some((id, v));
-                }
-            }
-            raft_view(c.port(OWNER)).is_some_and(|v| v.leading)
-        },
+    let resumed = wait_leads(&c, OWNER, "every member to see the resumed receiver");
+    let other_led = watch.finish();
+    assert!(
+        crashed_at.elapsed() < RESUME_BUDGET,
+        "the receiver took {:?} to resume, past the {RESUME_BUDGET:?} budget kept below \
+         the auto-recovery grace",
+        crashed_at.elapsed()
     );
     assert_eq!(
-        other_led, None,
+        other_led,
+        Vec::new(),
         "a member other than the receiver led partition {P} after the hand-off"
     );
-    let resumed = wait_leads(&c, OWNER, "every member to see the resumed receiver");
     c.assert_running();
     assert!(
         resumed.term >= before_crash.term,
