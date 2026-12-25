@@ -586,6 +586,25 @@ fn raft_batches(data: &Path, partition: u64) -> Vec<(u64, serde_json::Value)> {
         .collect()
 }
 
+/// The variant name of every replicated item in a `payload.Normal` batch
+/// (the externally-tagged key, or the bare string of a unit variant), and
+/// `"<empty batch>"` for a batch with no items (a leader's blank entry).
+fn batch_item_kinds(normal: &serde_json::Value) -> Vec<String> {
+    let mut kinds = Vec::new();
+    for item in normal["items"].as_array().into_iter().flatten() {
+        let kind = match item {
+            serde_json::Value::Object(o) => o.keys().next().cloned(),
+            serde_json::Value::String(s) => Some(s.clone()),
+            _ => None,
+        };
+        kinds.push(kind.unwrap_or_else(|| item.to_string()));
+    }
+    if kinds.is_empty() {
+        kinds.push(String::from("<empty batch>"));
+    }
+    kinds
+}
+
 /// Every replicated command in a member's Raft log, each carrying its batch's
 /// replicated fields (see [`LoggedItem::batch`]).
 fn raft_items(data: &Path, partition: u64) -> Vec<LoggedItem> {
@@ -1468,8 +1487,8 @@ fn shared_interval_classifies_starved_matching_and_differing_logs() {
 }
 
 /// #4452 (the #4445 cause, on purpose): a member that catches up by snapshot
-/// install while the peers purge eagerly holds no committed Raft entry, so a
-/// prefix check that only polls finds no shared committed interval (red), and
+/// install while the peers purge eagerly holds no committed Raft entry, so
+/// one read of the logs taken then shows no shared committed interval (red), and
 /// the check that commits fresh entries through it passes (green). Runs only
 /// this build, so it needs no previous release.
 #[test]
@@ -1502,29 +1521,49 @@ fn restarted_member_behind_purge_point_needs_fresh_entries_to_match_prefix() {
     wait_ready(&c, lagging);
     wait_caught_up(&c, lagging);
 
-    // The install purged the member's whole log through the snapshot: the
-    // old check's `node 2 or node 0 holds no committed batch` (#4445).
+    // Red, judged on ONE read of every member's on-disk log per partition,
+    // taken while node 2's log is empty: the install purged its whole log
+    // through the snapshot, so the old polling check finds no shared committed
+    // interval with any peer (the old check's `node 2 or node 0 holds no
+    // committed batch`, #4445). A single read never depends on the cluster
+    // committing nothing afterwards: the peers keep committing entries of
+    // their own (named below), which a polling window would pick up.
     for p in 0..PARTITIONS {
-        let held = raft_batches(&c.members[lagging].data, p);
+        let logs: Vec<std::collections::BTreeMap<u64, serde_json::Value>> = c
+            .members
+            .iter()
+            .map(|m| raft_batches(&m.data, p).into_iter().collect())
+            .collect();
         assert!(
-            held.is_empty(),
+            logs[lagging].is_empty(),
             "partition {p}: node {lagging} kept Raft entries {:?} after catching up by \
              snapshot install",
-            held.iter().map(|(i, _)| i).collect::<Vec<_>>()
+            logs[lagging].keys().collect::<Vec<_>>()
         );
+        for (other, theirs) in logs.iter().enumerate() {
+            if other != lagging {
+                assert_eq!(
+                    shared_interval(&logs[lagging], theirs),
+                    SharedInterval::Starved,
+                    "partition {p}: node {lagging} with an empty log shared a committed \
+                     interval with node {other}: the #4445 cause did not reproduce"
+                );
+            }
+        }
     }
 
-    // Red: without fresh entries the installed snapshot covers everything the
-    // peers committed, so the restarted member shares no interval with them.
-    let polled = restarted_matches_prefix(&c, lagging, None, Duration::from_secs(15));
-    let err = polled.expect_err(
-        "a member caught up by snapshot install already shared a committed interval: the \
-         #4445 cause did not reproduce",
-    );
-    assert!(
-        err.contains("no shared committed interval with node"),
-        "the polling check failed for another reason than an empty shared interval: {err}"
-    );
+    // Which entries reach the member after the install without any create
+    // through it: printed so the run log names them (#4465).
+    for p in 0..PARTITIONS {
+        let arrived: Vec<(u64, Vec<String>)> = raft_batches(&c.members[lagging].data, p)
+            .into_iter()
+            .map(|(i, normal)| (i, batch_item_kinds(&normal)))
+            .collect();
+        eprintln!(
+            "[upgrade] partition {p}: entries on node {lagging} after the install, \
+             before any create through it: {arrived:?}"
+        );
+    }
 
     // Green: committing fresh entries through the member gives every pair a
     // shared interval, which matches.
