@@ -85,8 +85,11 @@ async fn running_instances_survive_restart_delayed_recovery_and_rebuild_and_comp
 
     let mut running: std::collections::BTreeMap<u64, Vec<Key>> = Default::default();
     let mut completed = Vec::new();
-    for _ in 0..16 {
-        for (id, out) in [("waiting", true), ("instant", false)] {
+    // One type at a time, so round-robin placement puts both running and
+    // genuinely completed instances on every partition (a mixed shard is the
+    // one whose repair could wrongly reactivate a Completed row).
+    for (id, out) in [("waiting", true), ("instant", false)] {
+        for _ in 0..16 {
             let key = server
                 .create_for_stream(Some(id.into()), None, std::collections::BTreeMap::new())
                 .await
@@ -109,6 +112,14 @@ async fn running_instances_survive_restart_delayed_recovery_and_rebuild_and_comp
         panic!("running instances span two partitions: {running:?}");
     };
     let (r0, r1) = (running[&p0][0], running[&p1][0]);
+    for p in [p0, p1] {
+        assert!(
+            completed
+                .iter()
+                .any(|&k| nanobpmn_engine_core::partition_of(k) == p),
+            "partition {p} also holds a genuinely completed instance"
+        );
+    }
     let all_running: Vec<Key> = running.values().flatten().copied().collect();
     for &k in &all_running {
         eventually("running instance projects Active", || {
