@@ -194,6 +194,7 @@ mod tests {
             ops: &[Op::Eq],
             sortable: true,
         }],
+        prefix_guards: &[],
         seeds: &[],
         guards: &[],
     };
