@@ -133,8 +133,9 @@ pub(crate) struct ToolServer {
 /// A request-time tool source: the tool set is resolved from engine state on
 /// every `tools/list` / `tools/call` rather than fixed at mount time.
 pub(crate) struct DynamicTools {
-    /// The current dynamic tools as `tools/list` descriptors.
-    pub(crate) list: fn(&ServerImpl) -> Vec<Value>,
+    /// The current dynamic tools as `tools/list` descriptors, or why they
+    /// could not be read (never an empty list standing in for a failure).
+    pub(crate) list: fn(&ServerImpl) -> Result<Vec<Value>, String>,
     /// Execute a call against a dynamic tool name. Must return an `isError`
     /// result (never panic) for a name it does not resolve.
     pub(crate) call: for<'a> fn(&'a ServerImpl, String, Value) -> DispatchFuture<'a>,
@@ -146,12 +147,12 @@ impl ToolServer {
     }
 
     /// Build the `tools/list` result payload: dynamic tools (resolved now)
-    /// followed by the static ones.
-    fn tools_list(&self, server: &ServerImpl) -> Value {
-        let mut tools: Vec<Value> = self
-            .dynamic
-            .as_ref()
-            .map_or_else(Vec::new, |d| (d.list)(server));
+    /// followed by the static ones, or why the dynamic tools could not be read.
+    fn tools_list(&self, server: &ServerImpl) -> Result<Value, String> {
+        let mut tools: Vec<Value> = match self.dynamic.as_ref() {
+            Some(d) => (d.list)(server)?,
+            None => Vec::new(),
+        };
         tools.extend(self.tools.iter().map(|t| {
             let mut tool = json!({
                 "name": t.name,
@@ -164,7 +165,7 @@ impl ToolServer {
             }
             tool
         }));
-        json!({ "tools": tools })
+        Ok(json!({ "tools": tools }))
     }
 }
 
@@ -429,7 +430,11 @@ async fn handle_frame(server: &ServerImpl, srv: &ToolServer, frame: Value) -> Op
     Some(match env.method.as_str() {
         "initialize" => rpc_result(id, initialize_result()),
         "ping" => rpc_result(id, json!({})),
-        "tools/list" => rpc_result(id, srv.tools_list(server)),
+        "tools/list" => match srv.tools_list(server) {
+            Ok(list) => rpc_result(id, list),
+            // JSON-RPC internal error: the catalogue could not be read.
+            Err(msg) => rpc_error(id, -32603, &msg),
+        },
         "tools/call" => handle_tool_call(server, srv, id, env.params).await,
         other => rpc_error(id, -32601, &format!("Method not found: {other}")),
     })
@@ -666,7 +671,7 @@ mod tests {
     #[test]
     fn tools_list_returns_the_18_cluster_tools() {
         let srv = cluster_server();
-        let list = srv.tools_list(&ServerImpl::default());
+        let list = srv.tools_list(&ServerImpl::default()).unwrap();
         let tools = list["tools"].as_array().expect("tools is an array");
         assert_eq!(tools.len(), 18, "exactly 18 cluster tools");
 
@@ -713,7 +718,7 @@ mod tests {
         let expected = snapshot["tools"].as_array().expect("snapshot tools array");
 
         let srv = cluster_server();
-        let list = srv.tools_list(&ServerImpl::default());
+        let list = srv.tools_list(&ServerImpl::default()).unwrap();
         let actual = list["tools"].as_array().unwrap();
 
         assert_eq!(
