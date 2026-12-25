@@ -388,32 +388,60 @@ async fn outbox_manifest() -> Result<Manifest, (StatusCode, String)> {
 struct Hold {
     acked: u64,
     released: bool,
+    /// Which installed hold this is: a tail read started under one hold
+    /// releases only that one, never a newer attach's (#4455 review).
+    generation: u64,
 }
 
 static HOLD: std::sync::Mutex<Option<Hold>> = std::sync::Mutex::new(None);
+
+/// The source of hold generations (see [`Hold::generation`]).
+static HOLD_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn next_hold_generation() -> u64 {
+    HOLD_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Sets the hold for a finished base copy, atomically with checking that
 /// the hold in place (the pre-copy hold, or a reused copy's) was not released
 /// meanwhile. Returns `false`, leaving the release in place, when it was.
 fn finalize_copy_hold(acked: u64) -> bool {
-    finalize_hold(&mut HOLD.lock().unwrap_or_else(|e| e.into_inner()), acked)
+    finalize_hold(
+        &mut HOLD.lock().unwrap_or_else(|e| e.into_inner()),
+        acked,
+        next_hold_generation,
+    )
 }
 
-fn finalize_hold(hold: &mut Option<Hold>, acked: u64) -> bool {
+/// Keeps the generation of the hold in place (the copy's own pre-copy hold);
+/// a copy finalized with no hold in place gets a fresh one from `fresh`.
+fn finalize_hold(hold: &mut Option<Hold>, acked: u64, fresh: impl FnOnce() -> u64) -> bool {
     if hold.is_some_and(|h| h.released) {
         return false;
     }
+    let generation = hold.map_or_else(fresh, |h| h.generation);
     *hold = Some(Hold {
         acked,
         released: false,
+        generation,
     });
     true
 }
 
-/// Releases the current hold: its copy can no longer be tailed, so the next
-/// attach takes a new one instead of reusing it (#4455 review).
-fn release_hold() {
-    if let Some(h) = HOLD.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+/// Releases the hold of `generation`: its copy can no longer be tailed, so
+/// the next attach takes a new one instead of reusing it (#4455 review). A
+/// hold installed since (a newer attach) is left alone.
+fn release_hold(generation: u64) {
+    release_matching(
+        &mut HOLD.lock().unwrap_or_else(|e| e.into_inner()),
+        generation,
+    );
+}
+
+fn release_matching(hold: &mut Option<Hold>, generation: u64) {
+    if let Some(h) = hold.as_mut()
+        && h.generation == generation
+    {
         h.released = true;
     }
 }
@@ -435,6 +463,7 @@ fn install_pre_copy_hold() -> Option<Hold> {
         *hold = Some(Hold {
             acked: shard.exported_position() as u64,
             released: false,
+            generation: next_hold_generation(),
         });
     }
     previous
@@ -510,7 +539,7 @@ async fn tail(
     let shared = Arc::clone(&source.shared);
     let max = q.max.unwrap_or(TAIL_MAX).clamp(1, TAIL_MAX);
     let after = q.after;
-    let decision = {
+    let (decision, generation) = {
         let mut hold = HOLD.lock().unwrap_or_else(|e| e.into_inner());
         match hold.as_mut() {
             None => {
@@ -529,7 +558,7 @@ async fn tail(
                     tracing::warn!(after, held_bytes, "standby past the segment-hold budget");
                     return recopy(format!("{held_bytes} bytes behind, past the hold budget"));
                 }
-                d
+                (d, h.generation)
             }
         }
     };
@@ -554,7 +583,7 @@ async fn tail(
                 // Pruned clock coverage cannot come back: release the hold so
                 // the next attach regenerates the copy instead of handing out
                 // this one again (#4455 review).
-                release_hold();
+                release_hold(generation);
                 return Err(recopy_reply(format!(
                     "the projection times no longer cover position {after}"
                 )));
@@ -582,13 +611,27 @@ async fn tail(
                         records.extend(chunk);
                     }
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                        release_hold();
+                        release_hold(generation);
                         return Err(recopy_reply(e));
                     }
                     // A seal raced the read: read again.
                     Err(e) if e.kind() == io::ErrorKind::Interrupted && retries < 8 => {
                         retries += 1;
                         std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    // Still no segment holds a position below the active
+                    // segment once a seal had every chance to register: it was
+                    // compacted (e.g. after a source restart, with no sealed
+                    // segment left), which cannot come back (#4455 review).
+                    Err(e)
+                        if e.kind() == io::ErrorKind::Interrupted
+                            && from
+                                < shared
+                                    .active_start
+                                    .load(std::sync::atomic::Ordering::Acquire) =>
+                    {
+                        release_hold(generation);
+                        return Err(recopy_reply(e));
                     }
                     Err(e) => return Err(internal(&e)),
                 }
@@ -1312,24 +1355,50 @@ mod tests {
         let mut hold = Some(Hold {
             acked: 5,
             released: true,
+            generation: 1,
         });
-        assert!(!finalize_hold(&mut hold, 7));
+        assert!(!finalize_hold(&mut hold, 7, || 9));
         assert_eq!(
             hold,
             Some(Hold {
                 acked: 5,
-                released: true
+                released: true,
+                generation: 1,
             })
         );
         let mut none = None;
-        assert!(finalize_hold(&mut none, 7));
+        assert!(finalize_hold(&mut none, 7, || 9));
         assert_eq!(
             none,
             Some(Hold {
                 acked: 7,
-                released: false
+                released: false,
+                generation: 9,
             })
         );
+        // The copy's own pre-copy hold keeps its generation.
+        let mut pre = Some(Hold {
+            acked: 3,
+            released: false,
+            generation: 4,
+        });
+        assert!(finalize_hold(&mut pre, 7, || 9));
+        assert_eq!(pre.map(|h| h.generation), Some(4));
+    }
+
+    /// #4455 review: a slow tail read started under an older hold releases
+    /// only that hold, never the one a newer attach installed meanwhile.
+    #[test]
+    fn a_stale_tail_read_releases_only_its_own_hold() {
+        let mut hold = Some(Hold {
+            acked: 7,
+            released: false,
+            generation: 2,
+        });
+        release_matching(&mut hold, 1);
+        assert_eq!(hold.map(|h| h.released), Some(false));
+        release_matching(&mut hold, 2);
+        assert_eq!(hold.map(|h| h.released), Some(true));
     }
 
     #[test]

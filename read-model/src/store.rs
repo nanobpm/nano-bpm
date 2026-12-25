@@ -7237,11 +7237,25 @@ impl ReadStore {
             return Ok(());
         }
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        conn.execute(
-            "UPDATE meta SET v = v + ?1 WHERE k = 'exported_position'",
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        let cursor: i64 = tx.query_row(
+            "UPDATE meta SET v = v + ?1 WHERE k = 'exported_position' RETURNING v",
             params![n as i64],
+            |r| r.get(0),
         )?;
+        // #4455 review: the cursor moved without a batch time, so no recorded
+        // clock covers the skipped range. Re-anchor the clock coverage at the
+        // new cursor in the same transaction, so a tail from it (a base copy
+        // of an idle reseeded source) is covered and no tail can step across
+        // the untimed gap.
+        tx.execute("DELETE FROM export_clock", [])?;
+        tx.execute(
+            "INSERT INTO meta (k, v) VALUES (?1, ?2), (?3, 0) \
+             ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+            params![EXPORT_CLOCK_FLOOR_KEY, cursor, EXPORT_CLOCK_ROWS_KEY],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -25204,6 +25218,24 @@ mod definition_xml_tests {
                 batches: vec![(3, 200), (4, 300)]
             })
         );
+    }
+
+    /// #4455 review: an untimed cursor advance (the reseed's planted cursor)
+    /// re-anchors clock coverage at the new cursor, so an idle reseeded source
+    /// can be tailed from its cursor, and never across the untimed gap.
+    #[test]
+    fn advance_exported_anchors_clock_coverage_at_the_new_cursor() {
+        let store = ReadStore::open(None).unwrap();
+        store.advance_exported(500).unwrap();
+        let tail = store.export_clock_tail(500, 10).unwrap();
+        assert_eq!(
+            tail,
+            Some(crate::ExportClockTail {
+                exported: 500,
+                batches: Vec::new()
+            })
+        );
+        assert!(store.export_clock_tail(0, 10).unwrap().is_none());
     }
 
     /// #4331: `export_clock` keeps only the newest `EXPORT_CLOCK_KEEP` batches,
