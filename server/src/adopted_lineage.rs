@@ -369,6 +369,16 @@ pub(crate) fn reserve_adoption_for_handoff(
             return Err(std::io::Error::other("injected crash after the discard"));
         }
         entry.handoff_reserved = true;
+    } else if entry.offered_handoff_epoch() > epoch.saturating_add(1) {
+        // #4303 review: a delayed offer older than the one already reserved.
+        // Accepting it would downgrade the binding and make boot discard the
+        // newer offer's directory (whose vote may already have moved).
+        return Err(std::io::Error::other(format!(
+            "partition {p}: the hand-off offer {} from node {leader} is older than the reserved \
+             offer {}",
+            epoch.saturating_add(1),
+            entry.offered_handoff_epoch()
+        )));
     } else if entry.offered_handoff_epoch() != epoch.saturating_add(1) {
         // #4303 review: a changed offer on an already-reserved entry. The
         // member directory may still hold the PREVIOUS offer's seeded
@@ -435,9 +445,17 @@ fn record_handoff_intent(
 /// review): called right before the confirmation that moves the vote, once
 /// the competing core is retired and the target runs on the durable member
 /// directory. From here on boot resumes the directory as the transferred
-/// lineage. `Err`: the confirmation must not be sent. A no-op when there is
-/// no preparing entry.
-pub(crate) fn complete_handoff_preparation(root: &Path, me: u64, p: u64) -> std::io::Result<()> {
+/// lineage. `offer` is the `(incumbent, offered epoch)` the caller rebuilt
+/// its receiver for: an entry bound to any other offer (a concurrent
+/// reservation replaced it) is refused and keeps its preparation, so one
+/// offer's handler never clears another's (#4303 review). `Err`: the
+/// confirmation must not be sent. A no-op when there is no entry.
+pub(crate) fn complete_handoff_preparation(
+    root: &Path,
+    me: u64,
+    p: u64,
+    offer: (u64, u64),
+) -> std::io::Result<()> {
     let _guard = RECORD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some(mut record) = read_record(root).map_err(std::io::Error::other)? else {
         return Ok(());
@@ -449,13 +467,21 @@ pub(crate) fn complete_handoff_preparation(root: &Path, me: u64, p: u64) -> std:
             record.node
         )));
     }
-    let Some(entry) = record
-        .partitions
-        .iter_mut()
-        .find(|e| e.partition == p && e.handoff_preparing)
-    else {
+    let Some(entry) = record.partitions.iter_mut().find(|e| e.partition == p) else {
         return Ok(());
     };
+    let (leader, offered) = offer;
+    if entry.leader != leader || entry.offered_handoff_epoch() != offered {
+        return Err(std::io::Error::other(format!(
+            "partition {p}: the reserved hand-off is bound to node {}'s offer {}, not node \
+             {leader}'s offer {offered}",
+            entry.leader,
+            entry.offered_handoff_epoch()
+        )));
+    }
+    if !entry.handoff_preparing {
+        return Ok(());
+    }
     entry.handoff_preparing = false;
     let bytes = serde_json::to_vec_pretty(&record).map_err(std::io::Error::other)?;
     write_atomic(&record_path(root), &bytes)
@@ -974,8 +1000,8 @@ mod tests {
         let dir = member_dir(root.path(), 1);
         std::fs::create_dir_all(&dir).expect("old core");
         assert!(reserve_adoption_for_handoff(root.path(), 0, 1, (2, 10), keep).expect("intent"));
-        complete_handoff_preparation(root.path(), 0, 1).expect("complete");
-        assert!(complete_handoff_preparation(root.path(), 1, 1).is_err());
+        complete_handoff_preparation(root.path(), 0, 1, (2, 11)).expect("complete");
+        assert!(complete_handoff_preparation(root.path(), 1, 1, (2, 11)).is_err());
         let e = read_record(root.path())
             .expect("read")
             .and_then(|r| r.of(1));
@@ -988,7 +1014,35 @@ mod tests {
         );
         // No record: completing is a no-op.
         let root = tempfile::tempdir().expect("tempdir");
-        complete_handoff_preparation(root.path(), 0, 1).expect("noop");
+        complete_handoff_preparation(root.path(), 0, 1, (2, 11)).expect("noop");
+    }
+
+    /// #4303 review: a delayed offer below the reserved one is refused and
+    /// leaves the newer binding intact (13 -> 11 downgrade), and completing
+    /// the preparation for a stale offer neither succeeds nor clears the
+    /// newer offer's preparation.
+    #[test]
+    fn a_stale_offer_never_downgrades_or_completes_a_newer_reservation() {
+        let keep = Some(HandoffIntent { discard_old: false });
+        let root = tempfile::tempdir().expect("tempdir");
+        assert!(reserve_adoption_for_handoff(root.path(), 0, 1, (2, 10), keep).expect("11"));
+        assert!(reserve_adoption_for_handoff(root.path(), 0, 1, (2, 12), keep).expect("13"));
+        assert!(reserve_adoption_for_handoff(root.path(), 0, 1, (2, 10), keep).is_err());
+        let e = read_record(root.path())
+            .expect("read")
+            .and_then(|r| r.of(1));
+        assert!(e.is_some_and(|e| e.offered_handoff_epoch() == 13 && e.handoff_preparing));
+        assert!(complete_handoff_preparation(root.path(), 0, 1, (2, 11)).is_err());
+        assert!(complete_handoff_preparation(root.path(), 0, 1, (3, 13)).is_err());
+        let e = read_record(root.path())
+            .expect("read")
+            .and_then(|r| r.of(1));
+        assert!(e.is_some_and(|e| e.handoff_preparing), "13 still preparing");
+        complete_handoff_preparation(root.path(), 0, 1, (2, 13)).expect("13");
+        let e = read_record(root.path())
+            .expect("read")
+            .and_then(|r| r.of(1));
+        assert!(e.is_some_and(|e| !e.handoff_preparing));
     }
 
     /// #4280 review: a hand-off reservation keeps a durable fence (the

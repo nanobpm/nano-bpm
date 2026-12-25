@@ -910,12 +910,12 @@ impl ServerImpl {
     /// on the durable member directory. `false`: it could not be recorded
     /// durably, so the confirmation must not be sent (the incumbent keeps
     /// the vote). Without a data root there is nothing to record.
-    pub(crate) fn complete_handoff_preparation(&self, p: u64) -> bool {
+    pub(crate) fn complete_handoff_preparation(&self, p: u64, offer: (u64, u64)) -> bool {
         let Some(root) = self.observer_promotion_root() else {
             return true;
         };
         let me = u64::from(self.engine.topology().node_id);
-        match adopted_lineage::complete_handoff_preparation(&root, me, p) {
+        match adopted_lineage::complete_handoff_preparation(&root, me, p, offer) {
             Ok(()) => true,
             Err(e) => {
                 tracing::error!(

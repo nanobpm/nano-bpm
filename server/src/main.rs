@@ -27914,7 +27914,23 @@ impl ServerImpl {
         // transferred lineage. Recorded BEFORE the confirmation moves the vote.
         {
             let _rebuild_guard = self.partition_rebuild_lock(partition).lock_owned().await;
-            if !self.complete_handoff_preparation(partition) {
+            // Revalidate under the lock: a concurrent handler may have
+            // reserved a newer offer and reinstalled the receiver since the
+            // check above. Clear only this offer's preparation.
+            let offer = (incumbent, incumbent_epoch.saturating_add(1));
+            if member_dir.is_some()
+                && !self.raft.get(partition).is_some_and(|c| {
+                    self.is_durable_handoff_receiver_of(partition, &c, offer.0, offer.1)
+                })
+            {
+                tracing::warn!(
+                    partition,
+                    "hand-off: the installed receiver no longer matches this offer; not \
+                     confirming it (#4303)"
+                );
+                return;
+            }
+            if !self.complete_handoff_preparation(partition, offer) {
                 return;
             }
         }
