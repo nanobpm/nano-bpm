@@ -3037,6 +3037,13 @@ pub enum Event {
     CapabilitiesActivated {
         partition: u64,
         features: Vec<String>,
+        /// The logical instant (ms) of the command that recorded the latch,
+        /// the replicated clock reading every replica journals alike. The
+        /// usage ledger derives its coverage start from it when
+        /// `usage-metrics-v1` activates (#4426), so an idle partition gets
+        /// one too. Additive: `None` for a record written before the field.
+        #[cfg_attr(feature = "serde", serde(default))]
+        activated_at: Option<u64>,
     },
     /// A process-level message start subscription was opened at deploy time: a
     /// later [`Event::MessagePublished`] with a matching `message_name` creates a
