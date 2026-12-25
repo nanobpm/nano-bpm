@@ -623,6 +623,31 @@ pub(crate) fn fmt_promotion_error(
 }
 
 impl ServerImpl {
+    /// Binds `p`'s completed adoption to the receiver member `part` just
+    /// installed for it (#3773; see [`Self::adopted_receiver_live`]).
+    pub(crate) fn bind_adopted_receiver(&self, p: u64, part: &Arc<crate::raft::RaftPartition>) {
+        self.receiver_adopted_member
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(p, Arc::downgrade(part));
+    }
+
+    /// Whether the receiver member bound to `p`'s completed adoption is
+    /// still the registered, running core of `p` (#3773). `false` once it
+    /// shut down, was replaced, or no member was ever bound.
+    pub(crate) fn adopted_receiver_live(&self, p: u64) -> bool {
+        let bound = self
+            .receiver_adopted_member
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&p)
+            .and_then(std::sync::Weak::upgrade);
+        match (bound, self.raft.get(p)) {
+            (Some(bound), Some(cur)) => Arc::ptr_eq(&bound, &cur) && !cur.is_shutdown(),
+            _ => false,
+        }
+    }
+
     /// Persists this node's step-down to `leader_node`'s lineage of `p` at
     /// `epoch` (#3704), when [`adopted_lineage::must_persist`] says so.
     /// `false` when the record could not be written: the step-down must not
@@ -1114,6 +1139,10 @@ impl ServerImpl {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&p);
+        self.receiver_adopted_member
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&p);
     }
 
     /// The receiver lineages this node recorded before a restart (#3704).
@@ -1219,6 +1248,7 @@ impl ServerImpl {
             .promotion_epoch
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        self.bind_adopted_receiver(p, &part);
         self.raft.insert(part);
         if recovered_receiver_clears_mark(map.get(&p).copied(), epoch, leader) {
             self.promotion_adoption_pending
@@ -1412,6 +1442,11 @@ impl ServerImpl {
             self.pin_adoption_before_publish(p, observed, false);
         }
         self.hold_proposals_if_reserved(p, part);
+        // #3773: bind unconditionally. `install_raft_group` binds only when a
+        // pending adoption token matches `observed`; an announced adoption
+        // (`expected`) or one whose mark is already cleared has none, yet its
+        // receiver is still the member a duplicate announcement must find live.
+        self.bind_adopted_receiver(p, part);
         self.install_raft_group(p, part.clone(), observed);
         self.bind_unseeded_generation(p, part);
         if expected.is_some() {
@@ -1435,6 +1470,9 @@ impl ServerImpl {
         self.install_raft_group(p, part.clone(), observed);
         self.bind_unseeded_generation(p, part);
         if adopted_fresh {
+            // #3773: the fresh receiver of the adopted lineage is the member
+            // a duplicate announcement must find live.
+            self.bind_adopted_receiver(p, part);
             self.discard_adopted_voting_log(p);
         }
     }

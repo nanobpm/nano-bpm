@@ -1294,8 +1294,14 @@ impl apis::projects::Projects for ServerImpl {
                     // deps/gen internally, so a non-Urban builtin starter is a
                     // cheap no-op, and a flaky install/gen only logs a warning —
                     // it never fails the create the maker already succeeded at.
-                    let outcome =
-                        nano_server_console::projects::finalize_after_update(&project).await;
+                    let outcome = nano_server_console::projects::finalize_after_update(
+                        &project,
+                        nano_server_console::projects::DepsRefresh::Auto,
+                    )
+                    .await;
+                    if let Some(error) = &outcome.error {
+                        tracing::warn!(project = %project, error = %error, "post-create dependency install failed");
+                    }
                     for warning in &outcome.warnings {
                         tracing::warn!(project = %project, warning = %warning, "post-create refresh");
                     }
@@ -1545,11 +1551,18 @@ impl apis::projects::Projects for ServerImpl {
             Ok(Ok(mut plan)) => {
                 // On a clean apply, refresh the project (npm install + `urban gen`)
                 // so it runs without the maker manually re-installing deps and
-                // regenerating artifacts after a pack update. Best-effort: any
-                // problem is reported as a warning on the plan, not a failure.
+                // regenerating artifacts after a pack update. A failed install
+                // is reported as `postUpdate.ok: false` + `error` (the files are
+                // written but the app cannot boot, #4427); a failed gen is a
+                // warning.
                 if apply && plan.applied && plan.conflicts.is_empty() {
-                    plan.post_update =
-                        Some(nano_server_console::projects::finalize_after_update(&name).await);
+                    plan.post_update = Some(
+                        nano_server_console::projects::finalize_after_update(
+                            &name,
+                            plan.deps_refresh(),
+                        )
+                        .await,
+                    );
                 }
                 #[allow(
                     clippy::expect_used,

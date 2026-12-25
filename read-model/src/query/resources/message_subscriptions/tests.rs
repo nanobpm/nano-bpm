@@ -522,6 +522,61 @@ fn seed_start_subscriptions(c: &Connection) -> Result<(), ReadModelError> {
 }
 
 #[test]
+fn tool_start_subscriptions_read_only_named_tools_under_the_budget() {
+    let store = ReadStore::open(None).unwrap();
+    store
+        .with_read_conn(|c| {
+            seed_start_subscriptions(c)?;
+            // NULL (the seed) and empty tool names are not tools.
+            for (message, tool) in [("start0", "a"), ("start1", ""), ("start3", "b")] {
+                c.execute(
+                    "UPDATE message_start_subscriptions SET tool_name = ?1 WHERE message_name = ?2",
+                    rusqlite::params![tool, message],
+                )?;
+            }
+            let mut got: Vec<Option<String>> = tool_start_subscriptions(c, None, 2)?
+                .into_iter()
+                .map(|r| r.tool_name)
+                .collect();
+            got.sort();
+            assert_eq!(got, [Some("a".to_string()), Some("b".to_string())]);
+            assert!(matches!(
+                tool_start_subscriptions(c, None, 1),
+                Err(ReadModelError::RowBudgetExceeded { budget: 1 })
+            ));
+            // A named read admits only that tool, so other tools never spend
+            // its budget.
+            let named = tool_start_subscriptions(c, Some("b"), 1)?;
+            assert_eq!(named.len(), 1);
+            assert_eq!(named[0].tool_name.as_deref(), Some("b"));
+            assert!(tool_start_subscriptions(c, Some("zz"), 1)?.is_empty());
+            assert!(tool_start_subscriptions(c, Some(""), 1)?.is_empty());
+            // Both forms seek the partial tool-name index, never the table.
+            for (sql, want) in [
+                (
+                    "EXPLAIN QUERY PLAN SELECT * FROM message_start_subscriptions \
+                     WHERE tool_name <> '' LIMIT 1",
+                    "USING INDEX idx_message_start_subscriptions_tool",
+                ),
+                (
+                    "EXPLAIN QUERY PLAN SELECT * FROM message_start_subscriptions \
+                     WHERE tool_name <> '' AND tool_name = 'b' LIMIT 1",
+                    "SEARCH message_start_subscriptions USING INDEX \
+                     idx_message_start_subscriptions_tool (tool_name=?)",
+                ),
+            ] {
+                let plan: Vec<String> = c
+                    .prepare(sql)?
+                    .query_map([], |r| r.get::<_, String>(3))?
+                    .collect::<Result<_, _>>()?;
+                assert!(plan.iter().any(|p| p.contains(want)), "{plan:?}");
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
 fn start_subscriptions_push_the_message_name_and_honour_the_budget() {
     let store = ReadStore::open(None).unwrap();
     store

@@ -14,7 +14,6 @@ use nanobpmn_read_model::{
 
 /// The read-model queries the shared search/get pipelines need.
 pub trait ReadSource {
-    fn process_instances(&self) -> Vec<ProcessInstanceRow>;
     fn process_instance(&self, key: Key) -> Option<ProcessInstanceRow>;
     /// Total number of process instances (unfiltered). Never waits for the
     /// writer: while it is busy this is the last committed export's count (#4392).
@@ -23,15 +22,13 @@ pub trait ReadSource {
     fn newest_process_instances(&self, offset: usize, limit: usize) -> Vec<ProcessInstanceRow>;
     /// Unfiltered oldest-first (`key ASC`) page, bounded in the store (#3103).
     fn oldest_process_instances(&self, offset: usize, limit: usize) -> Vec<ProcessInstanceRow>;
-    /// Keys of every instance whose derived state is `Suspended` (bulk).
-    fn suspended_process_instance_keys(&self) -> Vec<Key>;
-    fn element_instances(&self) -> Vec<ElementInstanceRow>;
-    fn jobs(&self) -> Vec<JobRow>;
-    fn incidents(&self) -> Vec<IncidentRow>;
-    fn user_tasks(&self) -> Vec<UserTaskRow>;
+    /// The subset of `keys` whose instance's derived state is `Suspended`.
+    fn suspended_among(&self, keys: &[Key]) -> Vec<Key>;
     fn variables_matching(&self, pushdown: &VariablePushdown) -> Vec<VariableRow>;
     /// Indexed candidate rows for a search (#1890): a superset of the rows the
-    /// spec matcher admits, narrowed by `pushdown`'s equality predicates.
+    /// spec matcher admits, narrowed by `pushdown`'s equality predicates. The
+    /// default (empty) pushdown admits every row; there is deliberately no
+    /// separate full-table method (#4311).
     fn process_instances_matching(&self, pushdown: &RowPushdown) -> Vec<ProcessInstanceRow>;
     fn element_instances_matching(&self, pushdown: &RowPushdown) -> Vec<ElementInstanceRow>;
     fn jobs_matching(&self, pushdown: &RowPushdown) -> Vec<JobRow>;
@@ -67,10 +64,6 @@ pub trait ReadSource {
 macro_rules! impl_read_source {
     ($ty:ty, |$s:ident| $inner:expr) => {
         impl $crate::source::ReadSource for $ty {
-            fn process_instances(&self) -> Vec<$crate::readstore::ProcessInstanceRow> {
-                let $s = self;
-                $inner.process_instances()
-            }
             fn process_instance(&self, key: u64) -> Option<$crate::readstore::ProcessInstanceRow> {
                 let $s = self;
                 $inner.process_instance(key)
@@ -95,25 +88,9 @@ macro_rules! impl_read_source {
                 let $s = self;
                 $inner.oldest_process_instances(offset, limit)
             }
-            fn suspended_process_instance_keys(&self) -> Vec<u64> {
+            fn suspended_among(&self, keys: &[u64]) -> Vec<u64> {
                 let $s = self;
-                $inner.suspended_process_instance_keys()
-            }
-            fn element_instances(&self) -> Vec<$crate::readstore::ElementInstanceRow> {
-                let $s = self;
-                $inner.element_instances()
-            }
-            fn jobs(&self) -> Vec<$crate::readstore::JobRow> {
-                let $s = self;
-                $inner.jobs()
-            }
-            fn incidents(&self) -> Vec<$crate::readstore::IncidentRow> {
-                let $s = self;
-                $inner.incidents()
-            }
-            fn user_tasks(&self) -> Vec<$crate::readstore::UserTaskRow> {
-                let $s = self;
-                $inner.user_tasks()
+                $inner.suspended_among(keys)
             }
             fn variables_matching(
                 &self,

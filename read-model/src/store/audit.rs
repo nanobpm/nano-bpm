@@ -44,6 +44,25 @@ const AUDIT_COLS: &str = "key, operation_type, entity_type, category, result, ac
      decision_definition_id, decision_evaluation_key, deployment_key, resource_key, \
      entity_description";
 
+/// The audit entries of the shard-local `keys` on `conn`, in `keys` order; a
+/// key without an entry is skipped (#4311). Phase 2 of a query-layer read of
+/// [`crate::query::resources::remaining::AUDIT_LOGS`].
+pub fn fetch_audit_logs(
+    conn: &rusqlite::Connection,
+    keys: &[i64],
+) -> rusqlite::Result<Vec<AuditLogRow>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {AUDIT_COLS} FROM audit_logs WHERE key = ?1"
+    ))?;
+    let mut out = Vec::with_capacity(keys.len());
+    for &k in keys {
+        if let Some(row) = stmt.query_row([k], map_audit).optional()? {
+            out.push(row);
+        }
+    }
+    Ok(out)
+}
+
 fn opt_key(r: &rusqlite::Row, i: usize) -> rusqlite::Result<Option<Key>> {
     Ok(r.get::<_, Option<i64>>(i)?.map(|k| k as Key))
 }

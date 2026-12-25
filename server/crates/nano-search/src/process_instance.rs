@@ -144,10 +144,10 @@ fn process_instance_candidates<S: ReadSource + ?Sized>(
     store: &S,
     filter: Option<&models::ProcessInstanceFilter>,
 ) -> Vec<readstore::ProcessInstanceRow> {
-    match filter {
-        Some(f) => store.process_instances_matching(&crate::pushdown::process_instance_pushdown(f)),
-        None => store.process_instances(),
-    }
+    let pushdown = filter
+        .map(crate::pushdown::process_instance_pushdown)
+        .unwrap_or_default();
+    store.process_instances_matching(&pushdown)
 }
 
 /// The rows of `instances` matched by `filter` (all of them when `None`), in
@@ -435,10 +435,12 @@ impl InstanceCrossEntityIndex {
         filters: &[&models::ProcessInstanceFilter],
         store: &S,
     ) -> CrossEntitySources {
+        let all = readstore::RowPushdown::default();
         CrossEntitySources {
-            element_instances: Self::needs_elements_any(filters).then(|| store.element_instances()),
-            jobs: Self::needs_jobs_any(filters).then(|| store.jobs()),
-            incidents: Self::needs_incidents_any(filters).then(|| store.incidents()),
+            element_instances: Self::needs_elements_any(filters)
+                .then(|| store.element_instances_matching(&all)),
+            jobs: Self::needs_jobs_any(filters).then(|| store.jobs_matching(&all)),
+            incidents: Self::needs_incidents_any(filters).then(|| store.incidents_matching(&all)),
         }
     }
 }
@@ -1466,9 +1468,6 @@ mod scan_guard_tests {
     }
 
     impl ReadSource for Counting<'_> {
-        fn process_instances(&self) -> Vec<nanobpmn_read_model::ProcessInstanceRow> {
-            self.n(self.inner.process_instances())
-        }
         fn process_instance(&self, key: Key) -> Option<nanobpmn_read_model::ProcessInstanceRow> {
             self.inner.process_instance(key)
         }
@@ -1489,20 +1488,8 @@ mod scan_guard_tests {
         ) -> Vec<nanobpmn_read_model::ProcessInstanceRow> {
             self.n(self.inner.oldest_process_instances(offset, limit))
         }
-        fn suspended_process_instance_keys(&self) -> Vec<Key> {
-            self.inner.suspended_process_instance_keys()
-        }
-        fn element_instances(&self) -> Vec<nanobpmn_read_model::ElementInstanceRow> {
-            self.n(self.inner.element_instances())
-        }
-        fn jobs(&self) -> Vec<nanobpmn_read_model::JobRow> {
-            self.n(self.inner.jobs())
-        }
-        fn incidents(&self) -> Vec<nanobpmn_read_model::IncidentRow> {
-            self.n(self.inner.incidents())
-        }
-        fn user_tasks(&self) -> Vec<nanobpmn_read_model::UserTaskRow> {
-            self.n(self.inner.user_tasks())
+        fn suspended_among(&self, keys: &[Key]) -> Vec<Key> {
+            self.inner.suspended_among(keys)
         }
         fn variables_matching(
             &self,
