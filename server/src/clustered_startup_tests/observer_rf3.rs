@@ -4981,3 +4981,6 @@ async fn a_handoff_after_a_timed_out_retirement_completes_on_retry() {
 
 #[path = "observer_rf3_handoff_crash_matrix.rs"]
 mod handoff_crash_matrix;
+
+#[path = "observer_rf3_handoff_incumbent_crash_matrix.rs"]
+mod handoff_incumbent_crash_matrix;
