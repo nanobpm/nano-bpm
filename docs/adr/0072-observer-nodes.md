@@ -252,10 +252,20 @@ never promotes itself.
     adoption installed meanwhile keeps its sender fence. Otherwise voting stays with the promoted lineage until the operator
     re-forms the cluster (https://github.com/nanobpm/nano-bpm/issues/4104).
   - **One promotion at a time, per observer.** A node-wide guard serializes requests on one
-    observer, and each partition is staged under its own rebuild lock. There is no single lock
-    held across every partition from staging to publish, and nothing coordinates two observers:
-    the operator must promote one observer only, with a generation higher than any earlier one
-    (https://github.com/nanobpm/nano-bpm/issues/3772).
+    observer, and each partition is staged under its own rebuild lock. Nothing coordinates two
+    observers: the operator must promote one observer only, with a generation higher than any
+    earlier one.
+  - **Publish is one step** (https://github.com/nanobpm/nano-bpm/issues/3772). With the rebuild
+    lock of every partition held (taken in ascending order), publish checks that each staged
+    member is still installed, still running and still holds its reservation, commits the marker,
+    projects the partitions and releases their proposals. If any check fails, the whole promotion
+    is refused. A rollback also decides under those locks and rebuilds only the partitions whose
+    register still holds this promotion's reservation, so a newer lineage adopted meanwhile is
+    preserved. An announcement that arrives during publish waits and is judged afterwards.
+    A staged partition declines an automatic hand-off request, as a published one does.
+  - **Staged members commit nothing.** The proposal hold is enforced where every proposal enters
+    a partition's log, so internal proposers (the orphan quarantine) are refused as well; an
+    orphan report made while staged is proposed after publish.
   - **Authentication.** The command is protected by the shared route authentication only; restrict
     who can reach the observer's admin routes.
 - **Test.** `clustered_startup_tests::observer_rf3::manual_observer_promotion_recovers_every_partition_after_losing_all_voters`:
