@@ -38,5 +38,6 @@ pub mod snapshot_health;
 pub mod snapstream;
 pub mod sqlite_space;
 pub mod standby_attach;
+pub mod standby_tail;
 pub mod varspill;
 pub mod varstore;
