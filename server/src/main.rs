@@ -81,6 +81,10 @@ mod mcp;
 mod optional_body_guard;
 mod promoted_lineage;
 mod promoted_lineage_server;
+mod promoted_projection;
+use promoted_projection::{
+    PromotedGauge, PromotedProjections, apply_inflight, retire_terminal_keys,
+};
 #[cfg(feature = "console")]
 mod provisioning;
 mod publication_gate;
@@ -2746,6 +2750,9 @@ pub struct ServerImpl {
     /// completed promotion's report, so a repeated request returns it instead
     /// of rebuilding live lineages at a reused epoch.
     observer_promotion: Arc<tokio::sync::Mutex<Option<CompletedObserverPromotion>>>,
+    /// The read-model projections of partitions this node leads through a
+    /// manual promotion (#3732).
+    promoted: Arc<PromotedProjections>,
     /// Partitions a manual observer promotion (#3590) has promoted LOCALLY but
     /// not yet published (phase 1 of the all-or-nothing promotion). Hidden
     /// from solicit answers and learner reconciliation, so no peer learns of
@@ -3692,6 +3699,7 @@ impl ServerImpl {
             replication_mode,
             promotion_epoch: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             observer_promotion: Arc::new(tokio::sync::Mutex::new(None)),
+            promoted: Arc::new(PromotedProjections::default()),
             staged_observer_lineages: Arc::new(std::sync::Mutex::new(
                 std::collections::BTreeSet::new(),
             )),
@@ -5787,6 +5795,7 @@ fn build_server(
             server.engine.clone(),
             server.instances_changed.clone(),
             server.inflight.clone(),
+            None,
             server.activity.clone(),
             if server.engine.topology().has_remote_replicas() {
                 Some(server.pending_retirements.clone())
@@ -5796,6 +5805,7 @@ fn build_server(
             signals,
             boot_pause_revision,
             suffix_reader,
+            None,
             #[cfg(feature = "console")]
             server.trace_store.clone(),
         );
@@ -5936,66 +5946,6 @@ fn build_server_in_memory(journals: Vec<Journal>, topology: cluster::Topology) -
     let owned: Vec<u64> = journals.iter().map(|j| j.partition_id()).collect();
     let store = Arc::new(ReadModel::in_memory_partitions(&owned));
     build_server(journals, store, topology)
-}
-
-/// Retires exported terminal instance keys: buffers them for the RF>1
-/// follower retirement digest and evicts their hot engine state on the
-/// partition that minted each key. Shared by the steady-state exporter and the
-/// boot-tail redelivery (#2634), so a terminal in the recovered tail is reaped
-/// exactly like one in a live batch.
-fn retire_terminal_keys(
-    completed: Vec<u64>,
-    retirements: Option<&RetirementBuffer>,
-    engine: &Partitions,
-) {
-    if completed.is_empty() {
-        return;
-    }
-    // Under RF>1, buffer the same terminal keys for broadcast to
-    // this partition's followers (the retirement digest). Leader-local
-    // completion + this exporter eviction never enter the raft log, so
-    // a follower replica would otherwise pile them up as never-reaped
-    // `Active` shells. Grouped by minting partition (a batch may span
-    // the shard's owned partitions); the ~500 ms tick drains + sends.
-    if let Some(buf) = retirements {
-        let mut buf = buf.lock().unwrap_or_else(|e| e.into_inner());
-        for &key in &completed {
-            buf.entry(nanobpmn_engine_core::partition_of(key))
-                .or_default()
-                .push(key);
-        }
-    }
-    // Reclaim hot state for the whole batch; no per-batch
-    // shrink_to_fit (reallocating every map needlessly throttles
-    // command throughput — capacity is reused by new instances).
-    // Each instance lives on the partition that minted its key, so
-    // route the eviction there. Fire-and-forget: the exporter has
-    // no reply to wait for.
-    if let Some(only) = engine.all().first().filter(|_| engine.is_single()) {
-        only.spawn_job(move |journal| {
-            journal.evict_instances(&completed);
-        });
-    } else {
-        let mut by_partition: std::collections::HashMap<usize, Vec<u64>> =
-            std::collections::HashMap::new();
-        for key in completed {
-            by_partition
-                .entry(nanobpmn_engine_core::partition_of(key) as usize)
-                .or_default()
-                .push(key);
-        }
-        for (idx, keys) in by_partition {
-            // Route by GLOBAL partition id: `all()` is the compacted
-            // slice of owned handles, so it cannot be indexed by id.
-            // A completed instance is always owned locally (it came
-            // from this node's read-store export), so this resolves.
-            if let Some(handle) = engine.local_for_partition(idx as u64) {
-                handle.spawn_job(move |journal| {
-                    journal.evict_instances(&keys);
-                });
-            }
-        }
-    }
 }
 
 /// How boot seeds the in-flight gauge for an exporter mode (#2634).
@@ -6283,11 +6233,13 @@ fn spawn_exporter(
     engine: Partitions,
     instances_changed: Arc<tokio::sync::Notify>,
     inflight: Arc<AtomicUsize>,
+    inflight_fence: Option<Arc<PromotedGauge>>,
     activity: Arc<AtomicU64>,
     retirements: Option<RetirementBuffer>,
     signals: Arc<nano_server_storage::readstore::ExportSignals>,
     boot_pause_revision: u64,
     suffix_reader: Option<exporting_gate::ChunkReader>,
+    promoted_engine: Option<(u64, DeepthiHandle)>,
     #[cfg(feature = "console")] trace_store: Arc<nano_trace_store::TraceStore>,
 ) {
     // Read-model history retention (per shard): how many terminal
@@ -6322,13 +6274,18 @@ fn spawn_exporter(
                 let boot = redeliver_boot_tail(partition, None, tail, store.as_ref());
                 let delta = boot_inflight_delta(apply_boot_delta, boot.inflight_delta);
                 if delta != 0 {
-                    inflight_saturating_add_signed(&inflight, delta);
+                    apply_inflight(&inflight, inflight_fence.as_deref(), delta);
                 }
                 store.outcome_published();
                 if !boot.terminal_keys.is_empty() {
                     instances_changed.notify_waiters();
                     *since_prune += boot.terminal_keys.len();
-                    retire_terminal_keys(boot.terminal_keys, retirements.as_ref(), &engine);
+                    retire_terminal_keys(
+                        boot.terminal_keys,
+                        retirements.as_ref(),
+                        &engine,
+                        promoted_engine.as_ref(),
+                    );
                 }
             };
             // #3430 review: a pending adoption's phase applies at its fence
@@ -6419,7 +6376,7 @@ fn spawn_exporter(
                     // export delta and the orphan sweep use, before any later
                     // event's delta.
                     if reseed_delta != 0 {
-                        inflight_saturating_add_signed(&inflight, reseed_delta);
+                        apply_inflight(&inflight, inflight_fence.as_deref(), reseed_delta);
                     }
                     // The reconcile committed: its durable restart marker is
                     // no longer needed once the sink acknowledged its fence
@@ -6569,7 +6526,7 @@ fn spawn_exporter(
                 // — both writers compose without losing an update, and it still
                 // saturates at zero defensively.
                 if delta != 0 {
-                    inflight_saturating_add_signed(&inflight, delta);
+                    apply_inflight(&inflight, inflight_fence.as_deref(), delta);
                 }
                 // #2634 review: the batch's +1s are now in the gauge, so the
                 // reconcile sweep may consider (and decrement) its keys.
@@ -6579,7 +6536,12 @@ fn spawn_exporter(
                 // state. notify_waiters() is a no-op when nobody is waiting.
                 instances_changed.notify_waiters();
                 since_prune += completed.len();
-                retire_terminal_keys(completed, retirements.as_ref(), &engine);
+                retire_terminal_keys(
+                    completed,
+                    retirements.as_ref(),
+                    &engine,
+                    promoted_engine.as_ref(),
+                );
                 // History retention: for the count-capped `Fixed` policy this
                 // runs inline (low volume, small cap, cheap). The disk-pressure
                 // `Adaptive` policy is pruned by a dedicated per-shard thread
@@ -11858,6 +11820,12 @@ impl ServerImpl {
                 },
             });
         }
+        // #3732: a local miss on a promoted partition asks its engine.
+        if result.is_none()
+            && let Some(resp) = self.promoted_instance_miss(key, &visible).await
+        {
+            return Ok(resp);
+        }
         match result {
             Some(instance) if !visible.admits(&instance.process_id) => Ok(forbidden()),
             Some(instance) => Ok(Resp::Status200_TheProcessInstanceIsSuccessfullyReturned(
@@ -15582,10 +15550,18 @@ impl ServerImpl {
     /// re-elected (#2130). A follower owner keeps projecting the committed
     /// entries it applies, so its read model stays current; while the owner
     /// is down the forward fails rather than claiming the instance is absent.
+    /// The one exception is a manually promoted observer (#3732), which
+    /// projects every partition it leads into its own shard
+    /// ([`Self::projects_promoted_partition`]).
     /// Callers consult this only AFTER missing their local store, so `None`
     /// yields a genuine 404 from local state. With Raft off this is exactly
     /// `remote_owner_of` either way.
     pub(crate) fn read_route(&self, key: u64) -> Option<u32> {
+        // A manually promoted observer projects the partitions it leads
+        // (#3732): the lost static owners cannot answer for them.
+        if self.projects_promoted_partition(partition_of(key)) {
+            return None;
+        }
         self.remote_owner_of(key)
     }
 
@@ -27064,6 +27040,15 @@ impl ServerImpl {
             if !self.observer_promotion_live(&prev.report) {
                 *done = None;
             } else if prev.generation == generation {
+                // #3732 review: a repeat retries any projection a transient
+                // failure left pending (a no-op for projected partitions).
+                let parts: Vec<u64> = prev
+                    .report
+                    .iter()
+                    .filter(|r| r.promoted)
+                    .map(|r| r.partition)
+                    .collect();
+                self.project_promoted_partitions(&parts).await;
                 return Ok(prev.report.clone());
             } else {
                 return Err(ObserverPromotionError::AlreadyPromoted {
@@ -27243,6 +27228,10 @@ impl ServerImpl {
         // #4280 review: the marker committed; only now retire the adoptions.
         self.retire_adoptions_after_promotion_commit(&promoted_parts)
             .await;
+        // #3732: project every promoted partition locally before it accepts
+        // a write, so recovered and new instances are readable here.
+        let promoted: Vec<u64> = promoted_parts.iter().map(|(p, _, _)| *p).collect();
+        self.project_promoted_partitions(&promoted).await;
         // Phase 2: every partition is promoted. Publish them (unstage), then
         // announce each and re-add the members as learners, then fence
         // returning voters.
@@ -30477,14 +30466,16 @@ impl ServerImpl {
                  (terminal never exported, e.g. dropped by an adopted snapshot)"
             );
         }
-        let reconciled =
-            self.store
-                .reconcile_orphaned_active_scoped(&sqlite_candidates, &live, &collected);
+        let (promoted_reconciled, static_reconciled) =
+            self.reconcile_orphans_split(sqlite_candidates, &live, &collected);
+        let reconciled = promoted_reconciled.saturating_add(static_reconciled);
         if reconciled > 0 {
             let adjusts = !self.inflight_remote_owned.load(Ordering::Relaxed);
             inflight_saturating_add_signed(
                 &self.inflight,
-                reconcile_inflight_delta(adjusts, reconciled),
+                // Promoted retirements already went through their gauge
+                // fences in `reconcile_orphans_split` (#3732 review).
+                reconcile_inflight_delta(adjusts, static_reconciled),
             );
             tracing::info!(
                 reconciled,
