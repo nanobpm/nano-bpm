@@ -32,8 +32,8 @@ use nanobpmn_engine_core::Engine;
 use sha2::{Digest, Sha256};
 
 use crate::basecopy::{
-    ArchiveBinding, BaseCopyError, IN_PROGRESS_NAME, MANIFEST_NAME, Manifest, ManifestFile,
-    RECOVERING_NAME, recover_base_copy, startup_check, verify_base_copy,
+    ADOPTING_NAME, ArchiveBinding, BaseCopyError, IN_PROGRESS_NAME, MANIFEST_NAME, Manifest,
+    ManifestFile, RECOVERING_NAME, recover_base_copy, startup_check, verify_base_copy,
 };
 use crate::seglog::SegRecovery;
 
@@ -162,7 +162,7 @@ pub fn pull_base_copy(
                 // Cut off between the marker and the pull state: still ours.
                 clear_payload(dest)?;
                 start(dest, &remote)?;
-            } else if !dest.join(MANIFEST_NAME).is_file()
+            } else if adoption_started(dest)
                 && let Some(recorded) = read_recovering(dest)?
             {
                 // Pulled and adopted, then cut off during recovery or the
@@ -408,6 +408,13 @@ fn finish(dest: &Path, manifest: &Manifest) -> Result<(), PullError> {
     Ok(())
 }
 
+/// Whether a start already began adopting the copy at `dest`: it retired the
+/// manifest, or wrote the adoption marker (which [`verify_base_copy`] refuses
+/// as unlisted, so such a copy resumes through [`startup_check`] instead).
+fn adoption_started(dest: &Path) -> bool {
+    !dest.join(MANIFEST_NAME).is_file() || dest.join(ADOPTING_NAME).is_file()
+}
+
 fn read_recovering(dest: &Path) -> Result<Option<Manifest>, PullError> {
     match fs::read(dest.join(RECOVERING_NAME)) {
         Ok(raw) => serde_json::from_slice(&raw)
@@ -424,7 +431,7 @@ pub fn recover_pulled_copy(
     dest: &Path,
     archive: Option<&ArchiveBinding>,
 ) -> io::Result<(Engine, SegRecovery, Manifest)> {
-    if dest.join(MANIFEST_NAME).is_file() {
+    if !adoption_started(dest) {
         return recover_base_copy(dest, archive);
     }
     let manifest = match read_recovering(dest) {

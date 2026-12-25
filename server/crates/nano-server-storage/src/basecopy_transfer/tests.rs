@@ -342,3 +342,26 @@ fn an_attach_cut_off_during_recovery_resumes() {
         Err(PullError::DestinationNotEmpty(_))
     ));
 }
+
+#[test]
+fn an_attach_cut_off_after_the_adoption_marker_resumes() {
+    let (_node, outbox, manifest) = source_copy("pull-adopting");
+    let dest = temp_dir("pull-adopting-dest");
+    pull_base_copy(&mut DirSource::new(&outbox), &dest, &PullOptions::default()).unwrap();
+    // Killed after startup_check wrote the adoption marker, before it
+    // retired the manifest: both files are present.
+    fs::write(
+        dest.join(ADOPTING_NAME),
+        b"{\"source_history_archive_id\":7}",
+    )
+    .unwrap();
+    assert!(dest.join(MANIFEST_NAME).exists());
+    let again =
+        pull_base_copy(&mut DirSource::new(&outbox), &dest, &PullOptions::default()).unwrap();
+    assert_eq!(again.manifest, manifest);
+    assert_eq!(again.transferred, 0);
+    let (_, _, resumed) = recover_pulled_copy(&dest, None).unwrap();
+    assert_eq!(resumed, manifest);
+    assert!(!dest.join(ADOPTING_NAME).exists());
+    assert!(!dest.join(MANIFEST_NAME).exists());
+}

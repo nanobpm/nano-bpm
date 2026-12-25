@@ -410,28 +410,76 @@ fn an_interrupted_pull_resumes_without_corruption() {
 
 /// A missing or wrong secret, a source without a secret, a newer source and
 /// mismatched settings are each refused, with a message naming the reason,
-/// before anything is written.
+/// before anything is written. The HTTP secret gate is exercised with cluster
+/// TLS off on both sides: under the default auto mTLS a missing secret fails
+/// at boot and a wrong one at the TLS handshake, which the auto-mTLS cases
+/// below pin separately.
 #[test]
 fn bad_attaches_are_refused_with_a_clear_error() {
     let scratch = Scratch::new("refuse");
     let data = scratch.0.join("source");
     let outbox = scratch.0.join("outbox");
     std::fs::create_dir_all(&data).unwrap();
-    let source = Source::boot(&data, &outbox, &[]);
-    let url = source.standby_url.clone();
     let dest = scratch.0.join("standby");
+    const TLS_OFF: (&str, &str) = ("NANOBPMN_CLUSTER_TLS", "off");
     type Case<'a> = (&'a str, Vec<(&'a str, &'a str)>, &'a str);
-    let cases: Vec<Case> = vec![
+
+    // The HTTP secret gate, over plaintext.
+    let plain = Source::boot(&data, &outbox, &[TLS_OFF]);
+    let secret_cases: Vec<Case> = vec![
         (
             "no secret",
-            vec![("NANOBPMN_CLUSTER_SECRET", "")],
+            vec![TLS_OFF, ("NANOBPMN_CLUSTER_SECRET", "")],
             "missing or wrong cluster secret",
         ),
         (
             "wrong secret",
-            vec![("NANOBPMN_CLUSTER_SECRET", "not-the-secret-0123456789")],
+            vec![
+                TLS_OFF,
+                ("NANOBPMN_CLUSTER_SECRET", "not-the-secret-0123456789"),
+            ],
             "missing or wrong cluster secret",
         ),
+    ];
+    for (name, env, want) in secret_cases {
+        let (code, _, stderr) = run(standby(&plain.standby_url, &dest, &[], &env));
+        assert_ne!(code, 0, "{name} is refused");
+        assert!(stderr.contains(want), "{name}: {stderr}");
+        assert!(!dest.exists(), "{name}: nothing written");
+    }
+    drop(plain);
+
+    let source = Source::boot(&data, &outbox, &[]);
+    let url = source.standby_url.clone();
+    // Under auto mTLS: no secret fails at boot, a wrong one at the handshake.
+    let (code, _, stderr) = run(standby(
+        &url,
+        &dest,
+        &[],
+        &[("NANOBPMN_CLUSTER_SECRET", "")],
+    ));
+    assert_ne!(code, 0, "auto mTLS without a secret is refused");
+    assert!(stderr.contains("NANOBPMN_CLUSTER_SECRET"), "{stderr}");
+    assert!(
+        !dest.exists(),
+        "auto mTLS without a secret: nothing written"
+    );
+    let (code, _, stderr) = run(standby(
+        &url,
+        &dest,
+        &[],
+        &[("NANOBPMN_CLUSTER_SECRET", "not-the-secret-0123456789")],
+    ));
+    assert_ne!(
+        code, 0,
+        "auto mTLS with a wrong secret is refused: {stderr}"
+    );
+    assert!(
+        !dest.exists(),
+        "auto mTLS with a wrong secret: nothing written"
+    );
+
+    let cases: Vec<Case> = vec![
         (
             "partitions",
             vec![("NANOBPMN_PARTITIONS", "2")],
@@ -469,8 +517,9 @@ fn bad_attaches_are_refused_with_a_clear_error() {
     drop(newer);
 
     // A source with no secret configured refuses every attach.
-    let open = Source::boot(&data, &outbox, &[("NANOBPMN_CLUSTER_SECRET", "")]);
-    let (code, _, stderr) = run(standby(&open.standby_url, &dest, &[], &[]));
+    // (Plaintext: under auto mTLS such a source could not boot at all.)
+    let open = Source::boot(&data, &outbox, &[TLS_OFF, ("NANOBPMN_CLUSTER_SECRET", "")]);
+    let (code, _, stderr) = run(standby(&open.standby_url, &dest, &[], &[TLS_OFF]));
     assert_ne!(code, 0);
     assert!(
         stderr.contains("the source has no cluster secret"),
