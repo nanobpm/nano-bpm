@@ -1281,6 +1281,13 @@ pub const PAIR_COST_RATCHET: &[(&str, usize, &str)] = &[
         9,
         "https://github.com/nanobpm/nano-bpm/issues/4290",
     ),
+    // instance+value, scope+value and name+value: the value prefix index
+    // (#4363) serves one predicate, not both, so these pairs still scan.
+    (
+        "variables",
+        3,
+        "https://github.com/nanobpm/nano-bpm/issues/4363",
+    ),
 ];
 
 #[cfg(test)]
