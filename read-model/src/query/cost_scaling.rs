@@ -627,6 +627,29 @@ fn shape_plan(
         Op::Lte => vec![lo(MATCHING)],
         _ => values,
     };
+    // A prefix-guarded field (#4363) is indexed on its first `len`
+    // characters only: every row shares that prefix, so the measured work is
+    // the collision scan a prefix seek still owes before its LIMIT.
+    let (matching, non_matching, values) =
+        match resource.prefix_guards.iter().find(|g| g.field == f.name) {
+            Some(g) => {
+                let pad = "p".repeat(usize::try_from(g.len).unwrap_or(0));
+                let cell = |c: Cell| match c {
+                    Cell::Text(t) => Cell::Text(format!("{pad}{t}")),
+                    c => c,
+                };
+                let value = |v: Value| match v {
+                    Value::Text(t) => Value::Text(format!("{pad}{t}")),
+                    v => v,
+                };
+                (
+                    matching.into_iter().map(cell).collect(),
+                    non_matching.into_iter().map(cell).collect(),
+                    values.into_iter().map(value).collect(),
+                )
+            }
+            None => (matching, non_matching, values),
+        };
     Ok(Plan {
         matching,
         non_matching,

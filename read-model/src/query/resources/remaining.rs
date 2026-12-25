@@ -1322,12 +1322,13 @@ pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[
         "https://github.com/nanobpm/nano-bpm/issues/4290",
     ),
     // A `value` sort orders with a temporary sort under the search's row
-    // budget: only a `value` prefix is indexed, for equality (#4363). `$neq`/`$notIn` on the key fields and
+    // budget, and a `value` `$eq`/`$in` seeks only the indexed prefix and tests
+    // rows sharing it in full (#4363). `$neq`/`$notIn` on the key fields and
     // `name` (#4364) match nearly every row: each walks the requested order
     // under the same budget.
     (
         "variables",
-        35,
+        40,
         "https://github.com/nanobpm/nano-bpm/issues/4363",
     ),
 ];
@@ -1335,6 +1336,18 @@ pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[
 /// This family's entries of the cost-scaling allow-list (#3982); see
 /// [`Family::cost_gaps`](super::Family::cost_gaps).
 pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[
+    crate::query::cost_scaling::CostGap {
+        resource: "variables",
+        shape: "filter value Eq",
+        reason: "only a `value` prefix is indexed: rows sharing the prefix are tested in full before the LIMIT, under the search's row budget",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4363",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "variables",
+        shape: "filter value In",
+        reason: "only a `value` prefix is indexed: rows sharing the prefix are tested in full before the LIMIT, under the search's row budget",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4363",
+    },
     crate::query::cost_scaling::CostGap {
         resource: "variables",
         shape: "filter variableKey Neq",
