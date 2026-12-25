@@ -135,6 +135,9 @@ pub fn pull_base_copy(
     opts: &PullOptions,
 ) -> Result<PullReport, PullError> {
     fs::create_dir_all(dest)?;
+    // The copy holds process data: owner-only, as a local base copy is,
+    // before any byte is written (a resumed pull included).
+    make_private(dest)?;
     let remote = source.manifest()?;
     for f in &remote.files {
         if !safe_relative(&f.path) {
@@ -145,14 +148,34 @@ pub fn pull_base_copy(
         Some(local) if local == remote => {}
         Some(_) => {
             // The source took a new copy: the partial one is at another B.
-            clear_dir(dest)?;
+            // The marker and pull state stay throughout, so a kill mid-way
+            // leaves a fenced, resumable directory.
+            clear_payload(dest)?;
             start(dest, &remote)?;
         }
         None => {
-            if fs::read_dir(dest)?.next().is_some() {
+            if dest.join(IN_PROGRESS_NAME).is_file() {
+                // Cut off between the marker and the pull state: still ours.
+                clear_payload(dest)?;
+                start(dest, &remote)?;
+            } else if dest.join(MANIFEST_NAME).is_file() {
+                // A finished pull (cut off before the caller recovered it):
+                // the same copy when it verifies and matches the source.
+                match verify_base_copy(dest) {
+                    Ok(manifest) if manifest == remote => {
+                        return Ok(PullReport {
+                            manifest,
+                            transferred: 0,
+                            resumed_files: 0,
+                        });
+                    }
+                    _ => return Err(PullError::DestinationNotEmpty(dest.to_path_buf())),
+                }
+            } else if fs::read_dir(dest)?.next().is_some() {
                 return Err(PullError::DestinationNotEmpty(dest.to_path_buf()));
+            } else {
+                start(dest, &remote)?;
             }
-            start(dest, &remote)?;
         }
     }
     let mut throttle = Throttle::new(opts.rate_bytes_per_sec);
@@ -163,6 +186,7 @@ pub fn pull_base_copy(
         if let Ok(meta) = fs::metadata(&target)
             && meta.is_file()
             && meta.len() == file.bytes
+            && sha256_file(&target)? == file.sha256
         {
             // Renamed into place only after its checksum matched.
             continue;
@@ -376,9 +400,33 @@ fn write_atomic(dir: &Path, name: &str, raw: &[u8]) -> io::Result<()> {
     sync_dir(dir)
 }
 
-fn clear_dir(dir: &Path) -> io::Result<()> {
+fn sha256_file(path: &Path) -> io::Result<String> {
+    let mut hasher = Sha256::new();
+    io::copy(&mut File::open(path)?, &mut HashWriter(&mut hasher))?;
+    Ok(hex(&hasher.finalize()))
+}
+
+fn make_private(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Ok(())
+    }
+}
+
+/// Removes everything but the in-progress marker and the pull state.
+fn clear_payload(dir: &Path) -> io::Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
+        let name = entry.file_name();
+        if name == IN_PROGRESS_NAME || name == PULL_STATE_NAME {
+            continue;
+        }
         if entry.file_type()?.is_dir() {
             fs::remove_dir_all(entry.path())?;
         } else {

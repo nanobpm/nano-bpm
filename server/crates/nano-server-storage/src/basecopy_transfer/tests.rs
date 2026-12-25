@@ -253,3 +253,65 @@ fn an_outbox_copy_verifies_again_after_it_was_served() {
         .collect();
     assert_eq!(verify_base_copy(&outbox).unwrap(), manifest, "{names:?}");
 }
+
+#[cfg(unix)]
+#[test]
+fn a_pulled_copy_is_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_node, outbox, _) = source_copy("pull-private");
+    let dest = temp_dir("pull-private-dest");
+    fs::set_permissions(&dest, fs::Permissions::from_mode(0o755)).unwrap();
+    pull_base_copy(&mut DirSource::new(&outbox), &dest, &PullOptions::default()).unwrap();
+    let mode = fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o700);
+}
+
+#[test]
+fn a_completed_file_corrupted_at_the_same_size_is_fetched_again() {
+    let (_node, outbox, manifest) = source_copy("pull-same-size");
+    let dest = temp_dir("pull-same-size-dest");
+    // Cut off after the first file has been renamed into place.
+    let first = &manifest.files[0];
+    let mut flaky = Flaky {
+        inner: DirSource::new(&outbox),
+        budget: first.bytes + 1,
+        corrupt: None,
+    };
+    assert!(pull_base_copy(&mut flaky, &dest, &PullOptions::default()).is_err());
+    let target = dest.join(&first.path);
+    let mut bytes = fs::read(&target).unwrap();
+    bytes[0] ^= 0xff;
+    fs::write(&target, &bytes).unwrap();
+    pull_base_copy(&mut DirSource::new(&outbox), &dest, &PullOptions::default()).unwrap();
+}
+
+#[test]
+fn a_pull_cut_off_after_the_marker_alone_resumes() {
+    let (_node, outbox, _) = source_copy("pull-marker-only");
+    let dest = temp_dir("pull-marker-only-dest");
+    File::create(dest.join(IN_PROGRESS_NAME)).unwrap();
+    pull_base_copy(&mut DirSource::new(&outbox), &dest, &PullOptions::default()).unwrap();
+}
+
+#[test]
+fn a_finished_pull_is_accepted_again() {
+    let (_node, outbox, manifest) = source_copy("pull-finished");
+    let dest = temp_dir("pull-finished-dest");
+    pull_base_copy(&mut DirSource::new(&outbox), &dest, &PullOptions::default()).unwrap();
+    let again =
+        pull_base_copy(&mut DirSource::new(&outbox), &dest, &PullOptions::default()).unwrap();
+    assert_eq!(again.manifest, manifest);
+    assert_eq!(again.transferred, 0);
+}
+
+#[test]
+fn replacing_a_changed_copy_keeps_the_marker_and_state() {
+    let dest = temp_dir("pull-clear-payload");
+    File::create(dest.join(IN_PROGRESS_NAME)).unwrap();
+    File::create(dest.join(PULL_STATE_NAME)).unwrap();
+    fs::write(dest.join("journal-0"), b"x").unwrap();
+    clear_payload(&dest).unwrap();
+    assert!(dest.join(IN_PROGRESS_NAME).exists());
+    assert!(dest.join(PULL_STATE_NAME).exists());
+    assert!(!dest.join("journal-0").exists());
+}

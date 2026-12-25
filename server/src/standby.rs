@@ -128,9 +128,9 @@ pub(crate) fn plan_source(
         let data = basecopy::parent_dir(journal);
         let data = data.canonicalize().unwrap_or_else(|_| data.to_path_buf());
         let out = outbox.canonicalize().unwrap_or_else(|_| outbox.clone());
-        if out.starts_with(&data) {
+        if out.starts_with(&data) || data.starts_with(&out) {
             return Err(format!(
-                "{OUTBOX_ENV}={} is inside the data directory {}",
+                "{OUTBOX_ENV}={} overlaps the data directory {}",
                 outbox.display(),
                 data.display()
             ));
@@ -227,7 +227,11 @@ async fn outbox_manifest() -> Result<Manifest, (StatusCode, String)> {
     let manifest = match existing {
         Some(m) => m,
         None => {
-            // A cut-off or stale outbox copy: take a new one.
+            // A cut-off or stale outbox copy: take a new one. Only a
+            // directory positively identified as a base copy is cleared.
+            if let Err(msg) = outbox_clearable(&outbox) {
+                return Err((StatusCode::INTERNAL_SERVER_ERROR, msg));
+            }
             if outbox.exists()
                 && let Err(e) = std::fs::remove_dir_all(&outbox)
             {
@@ -241,6 +245,27 @@ async fn outbox_manifest() -> Result<Manifest, (StatusCode, String)> {
     };
     *verified = Some(manifest.clone());
     Ok(manifest)
+}
+
+/// Whether `outbox` may be deleted to take a new copy: absent, empty, or
+/// holding a base copy (its manifest or in-progress marker). Anything else
+/// is refused, so a misconfigured outbox never deletes foreign data.
+pub(crate) fn outbox_clearable(outbox: &Path) -> Result<(), String> {
+    let mut entries = match std::fs::read_dir(outbox) {
+        Ok(e) => e,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("cannot read {}: {e}\n", outbox.display())),
+    };
+    if entries.next().is_none()
+        || outbox.join(basecopy::MANIFEST_NAME).is_file()
+        || outbox.join(basecopy::IN_PROGRESS_NAME).is_file()
+    {
+        return Ok(());
+    }
+    Err(format!(
+        "{} is not empty and holds no base copy; refusing to clear it\n",
+        outbox.display()
+    ))
 }
 
 #[derive(serde::Deserialize)]
@@ -365,7 +390,7 @@ struct Remote {
 
 impl Remote {
     fn new(base: String) -> Result<Self, String> {
-        let mut builder = reqwest::Client::builder();
+        let mut builder = nano_tls::reqwest_client_builder();
         let mut base = base;
         let tls = nano_server_net::cluster_tls::ClusterTls::effective();
         if let Some(cfg) = tls.client_config().map_err(|e| e.to_string())? {
@@ -456,15 +481,27 @@ async fn attach_and_pull(args: AttachArgs) -> Result<u64, String> {
         // (read-model migrations included), while the source keeps serving.
         let archive =
             crate::base_copy_trigger::archive_binding(crate::archive_target_from_env().as_ref());
-        let (_engine, recovery, manifest) = basecopy::recover_base_copy(&dest, archive.as_ref())
+        let (engine, recovery, manifest) = basecopy::recover_base_copy(&dest, archive.as_ref())
             .map_err(|e| PullError::Io(io::Error::other(format!("recovering the copy: {e}"))))?;
-        nanobpmn_read_model::ReadStore::open(Some(&dest.join("read-model.sqlite"))).map_err(
-            |e| {
+        let store = nanobpmn_read_model::ReadStore::open(Some(&dest.join("read-model.sqlite")))
+            .map_err(|e| {
                 PullError::Io(io::Error::other(format!(
                     "opening the copied read model: {e}"
                 )))
-            },
-        )?;
+            })?;
+        // The engine-dependent backfills a read-model upgrade leaves pending
+        // (the same ones normal recovery runs; both are idempotent).
+        let backfill = |e: rusqlite::Error| {
+            PullError::Io(io::Error::other(format!(
+                "backfilling the copied read model: {e}"
+            )))
+        };
+        store
+            .backfill_retained_definition_versions(engine.state())
+            .map_err(backfill)?;
+        store
+            .backfill_pending_event_waits(engine.state())
+            .map_err(backfill)?;
         Ok::<u64, PullError>(recovery.total_events.min(manifest.base_position))
     })
     .await

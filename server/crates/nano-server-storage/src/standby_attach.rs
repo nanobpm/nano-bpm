@@ -124,11 +124,24 @@ impl std::error::Error for AttachRefusal {}
 
 /// Parses `major.minor.patch[-suffix]` into a comparable triple.
 pub fn parse_release(release: &str) -> Option<(u64, u64, u64)> {
-    let core = release
-        .trim()
-        .trim_start_matches('v')
-        .split(['-', '+'])
-        .next()?;
+    parse_version(release).map(|v| v.core)
+}
+
+/// A release with its prerelease identifiers (build metadata dropped).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReleaseVersion {
+    pub core: (u64, u64, u64),
+    pub pre: Vec<String>,
+}
+
+/// Parses `major.minor.patch[-pre][+build]`.
+pub fn parse_version(release: &str) -> Option<ReleaseVersion> {
+    let r = release.trim().trim_start_matches('v');
+    let r = r.split('+').next()?;
+    let (core, pre) = match r.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (r, None),
+    };
     let mut parts = core.split('.');
     let major = parts.next()?.parse().ok()?;
     let minor = parts.next()?.parse().ok()?;
@@ -136,7 +149,47 @@ pub fn parse_release(release: &str) -> Option<(u64, u64, u64)> {
     if parts.next().is_some() {
         return None;
     }
-    Some((major, minor, patch))
+    let pre = match pre {
+        None => Vec::new(),
+        Some(p) => {
+            let ids: Vec<String> = p.split('.').map(str::to_string).collect();
+            if ids.iter().any(String::is_empty) {
+                return None;
+            }
+            ids
+        }
+    };
+    Some(ReleaseVersion {
+        core: (major, minor, patch),
+        pre,
+    })
+}
+
+/// Semantic-version precedence (a prerelease sorts before its release).
+pub fn compare_versions(a: &ReleaseVersion, b: &ReleaseVersion) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match a.core.cmp(&b.core) {
+        Ordering::Equal => {}
+        o => return o,
+    }
+    match (a.pre.is_empty(), b.pre.is_empty()) {
+        (true, true) => return Ordering::Equal,
+        (true, false) => return Ordering::Greater,
+        (false, true) => return Ordering::Less,
+        _ => {}
+    }
+    for (x, y) in a.pre.iter().zip(&b.pre) {
+        let o = match (x.parse::<u64>(), y.parse::<u64>()) {
+            (Ok(m), Ok(n)) => m.cmp(&n),
+            (Ok(_), Err(_)) => Ordering::Less,
+            (Err(_), Ok(_)) => Ordering::Greater,
+            _ => x.cmp(y),
+        };
+        if o != Ordering::Equal {
+            return o;
+        }
+    }
+    a.pre.len().cmp(&b.pre.len())
 }
 
 /// Decides whether `standby` may follow `source` (see the module doc).
@@ -147,11 +200,11 @@ pub fn check_attach(source: &AttachInfo, standby: &AttachInfo) -> Result<(), Att
             standby: standby.protocol,
         });
     }
-    let s = parse_release(&source.release)
+    let s = parse_version(&source.release)
         .ok_or_else(|| AttachRefusal::UnparsableRelease(source.release.clone()))?;
-    let t = parse_release(&standby.release)
+    let t = parse_version(&standby.release)
         .ok_or_else(|| AttachRefusal::UnparsableRelease(standby.release.clone()))?;
-    if s > t {
+    if compare_versions(&s, &t) == std::cmp::Ordering::Greater {
         return Err(AttachRefusal::SourceNewer {
             source: source.release.clone(),
             standby: standby.release.clone(),
@@ -306,6 +359,26 @@ mod tests {
         assert_eq!(parse_release("1.2.3-rc.1+meta"), Some((1, 2, 3)));
         assert_eq!(parse_release("1.2"), None);
         assert_eq!(parse_release("1.2.3.4"), None);
+    }
+
+    #[test]
+    fn prerelease_precedence_refuses_newer_source() {
+        use std::cmp::Ordering::*;
+        let v = |s: &str| parse_version(s).expect("version");
+        assert_eq!(compare_versions(&v("0.29.0"), &v("0.29.0-rc.1")), Greater);
+        assert_eq!(
+            compare_versions(&v("0.29.0-rc.2"), &v("0.29.0-rc.1")),
+            Greater
+        );
+        assert_eq!(
+            compare_versions(&v("0.29.0-rc.10"), &v("0.29.0-rc.9")),
+            Greater
+        );
+        assert_eq!(
+            compare_versions(&v("1.0.0-alpha"), &v("1.0.0-alpha.1")),
+            Less
+        );
+        assert_eq!(compare_versions(&v("1.0.0+a"), &v("1.0.0+b")), Equal);
         assert!(matches!(
             check_attach(
                 &AttachInfo {
