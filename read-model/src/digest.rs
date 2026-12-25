@@ -212,6 +212,9 @@ pub const UNGATED_REPAIRS: &[UngatedRepair] = &[
 pub fn is_bookkeeping_table(name: &str) -> bool {
     name == "meta"
         || name == "reseed_business_ids"
+        // #4467: the terminal-archive capture queue is per-store progress,
+        // not projected history.
+        || name == "terminal_capture"
         || name.starts_with("sqlite_")
         || name.starts_with("__")
 }
