@@ -23,7 +23,15 @@
 //! standby is told to take a new base copy ([`RECOPY_REQUIRED`]). The source
 //! never blocks a write for a standby.
 //!
-//! The deciding parts ([`decide_hold`], [`split_batches`]) are pure kernels
+//! **Documents (#4454).** Changes of a `local` document store are not
+//! journaled. The source records each one with the journal position it was
+//! made at ([`DocumentChange`]) and holds its content until the standby
+//! acknowledged it, under the same byte budget. A response carries the
+//! changes up to the position its records end at ([`select_documents`]), and
+//! the standby applies them before those records.
+//!
+//! The deciding parts ([`decide_hold`], [`split_batches`],
+//! [`select_documents`]) are pure kernels
 //! over plain slices; the collectors ([`hold_inputs`]) gather them.
 
 use std::fs;
@@ -56,8 +64,8 @@ pub fn hold_budget_from_env() -> u64 {
 pub struct TailBatch {
     /// The source's journal head (events durably written).
     pub head: u64,
-    /// Bytes of the source's journal after the standby's position: the lag
-    /// in bytes, and what the hold keeps.
+    /// Bytes of the source's journal and documents after the standby's
+    /// position: the lag in bytes, and what the hold keeps.
     pub lag_bytes: u64,
     /// The export batches the records form, in order: `(end_position,
     /// now_ms)`. The first starts right after the requested position.
@@ -65,6 +73,43 @@ pub struct TailBatch {
     /// The journal records, one JSON line each (the source's journal
     /// encoding), so the standby decodes them with its own build.
     pub records: Vec<String>,
+    /// The document changes to apply before the records; `None` when the
+    /// source keeps no `local` document store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub documents: Option<DocumentBatch>,
+}
+
+/// The most document changes one tail response carries.
+pub const DOCUMENTS_MAX: usize = 256;
+
+/// The document changes of one tail response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentBatch {
+    /// The source's newest document change.
+    pub head: u64,
+    /// The changes right after the requested one, in order.
+    pub changes: Vec<DocumentChange>,
+}
+
+/// One change of the source's document store.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentChange {
+    /// Its number: consecutive within one source process.
+    pub seq: u64,
+    /// The source's journal head when the change was made.
+    pub at: u64,
+    pub id: String,
+    /// The document stored under `id`, or `None` when it was removed.
+    pub put: Option<DocumentPut>,
+}
+
+/// A stored document; its content is fetched by the change's number.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentPut {
+    /// The metadata file, byte for byte.
+    pub meta: String,
+    /// The size of the content.
+    pub bytes: u64,
 }
 
 /// Why the standby stops the tail.
@@ -157,6 +202,39 @@ pub fn split_batches(after: u64, ends: &[u64], n: usize) -> Option<Vec<(usize, u
     Some(out)
 }
 
+/// Selects what one tail response carries: how many of the export batches
+/// that end at `ends`, and how many of the document changes made at
+/// `positions` (ascending, all after the standby's own change). The changes
+/// are those at or below the end of the selected batches, so the standby's
+/// documents and events are at one position. When more than `max` are due,
+/// batches are held back until the rest was delivered: an event is never
+/// sent before a document it may refer to. Pure and total.
+pub fn select_documents(after: u64, ends: &[u64], positions: &[u64], max: usize) -> (usize, usize) {
+    let mut due = 0;
+    while positions.get(due).is_some_and(|p| *p <= after) {
+        due += 1;
+    }
+    if due > max {
+        return (0, max);
+    }
+    let mut selected = (0, due);
+    let mut i = 0;
+    while i < ends.len() {
+        let end = ends.get(i).copied().unwrap_or(0);
+        while positions.get(due).is_some_and(|p| *p <= end) {
+            due += 1;
+        }
+        i += 1;
+        if due > max {
+            // The first batch alone needs more than one response: send what
+            // fits of its documents, and no event yet.
+            return if selected.0 == 0 { (0, max) } else { selected };
+        }
+        selected = (i, due);
+    }
+    selected
+}
+
 /// The source's decision for a standby at `acked`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HoldDecision {
@@ -224,10 +302,17 @@ pub fn hold_inputs(shared: &SegShared) -> (Vec<u64>, Vec<u64>, u64) {
     (ends, bytes, active)
 }
 
-/// [`decide_hold`] over the live log.
-pub fn decide_hold_now(shared: &SegShared, acked: u64, budget: u64) -> HoldDecision {
+/// [`decide_hold`] over the live log and the `document_bytes` held for the
+/// standby (#4454): one budget for both.
+pub fn decide_hold_now(
+    shared: &SegShared,
+    acked: u64,
+    document_bytes: u64,
+    budget: u64,
+) -> HoldDecision {
     let (ends, bytes, active) = hold_inputs(shared);
-    decide_hold(acked, &ends, &bytes, active, budget)
+    let unsegmented = active.saturating_add(document_bytes);
+    decide_hold(acked, &ends, &bytes, unsegmented, budget)
 }
 
 /// Appends `records` to the standby's own journal and makes them durable
@@ -291,5 +376,28 @@ mod kani_proofs {
             assert!(r[0].0 == 0 && r[2].1 == n);
             assert!(r[0].1 == r[1].0 && r[1].1 == r[2].0);
         }
+    }
+    /// `select_documents` never panics or passes its limits, never selects a
+    /// batch before a document change due at its end, and always progresses.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn select_documents_never_sends_an_event_before_its_documents() {
+        let ends: [u64; 2] = kani::any();
+        let at: [u64; 3] = kani::any();
+        let after: u64 = kani::any();
+        let max: usize = kani::any();
+        kani::assume(after < ends[0] && ends[0] < ends[1]);
+        kani::assume(at[0] <= at[1] && at[1] <= at[2]);
+        kani::assume(max > 0);
+        let (batches, docs) = select_documents(after, &ends, &at, max);
+        assert!(batches <= 2 && docs <= 3 && docs <= max);
+        assert!(batches > 0 || docs > 0);
+        if batches > 0 {
+            let end = ends[batches - 1];
+            assert!(docs == 3 || at[docs] > end);
+            assert!(docs == 0 || at[docs - 1] <= end);
+        }
+        kani::cover!(batches == 0, "every event waits for documents");
+        kani::cover!(batches == 1 && docs > 0, "one batch waits for documents");
     }
 }
