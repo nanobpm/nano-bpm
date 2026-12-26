@@ -70,6 +70,7 @@ mod consumers;
 mod decision_instance_filter_date_tests;
 mod definition_catalogue;
 mod deploy_leader_probe;
+mod document_tail;
 mod documents;
 mod engine_forbidden;
 mod handoff_requester;

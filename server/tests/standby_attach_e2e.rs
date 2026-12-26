@@ -12,7 +12,8 @@
 //! journal, engine state and history equal the source's at the same
 //! position, a restart resumes without a gap or a repeat, and a standby
 //! behind the segment-hold budget is told to take a new base copy while the
-//! source's journal stays bounded.
+//! source's journal stays bounded. The same holds for the documents of a
+//! `local` document store (#4454).
 
 #![allow(
     clippy::unwrap_used,
@@ -880,4 +881,193 @@ fn a_source_restarted_on_another_directory_refuses_the_old_standby() {
     assert_eq!(code, 3, "told to take a new base copy: {stderr}");
     assert!(stderr.contains("different source journal"), "{stderr}");
     assert_eq!(journal_bytes(&old), before, "nothing appended");
+}
+
+/// Uploads `content` as document `id` (#4454).
+fn upload(port: u16, id: &str, content: &str) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream.set_read_timeout(Some(BUDGET)).unwrap();
+    let body = format!(
+        "--XX\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{id}.txt\"\r\n\
+         Content-Type: text/plain\r\n\r\n{content}\r\n--XX--\r\n"
+    );
+    let req = format!(
+        "POST /v2/documents?documentId={id} HTTP/1.1\r\nHost: localhost\r\n\
+         Content-Type: multipart/form-data; boundary=XX\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).unwrap();
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).unwrap();
+    assert!(raw.starts_with("HTTP/1.1 201"), "upload {id}: {raw}");
+}
+
+fn delete_document(port: u16, id: &str) {
+    let (status, body) =
+        request(port, "DELETE", &format!("/v2/documents/{id}"), None).expect("delete");
+    assert!((200..300).contains(&status), "delete {id}: {status} {body}");
+}
+
+/// Every document file in a store directory.
+fn documents(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+        .map(|e| {
+            (
+                e.file_name().to_string_lossy().into_owned(),
+                std::fs::read(e.path()).unwrap(),
+            )
+        })
+        .collect()
+}
+
+fn document_source(scratch: &Scratch, extra: &[(&str, &str)]) -> (Source, PathBuf) {
+    let data = scratch.0.join("source");
+    let store = scratch.0.join("documents");
+    std::fs::create_dir_all(&data).unwrap();
+    let mut env = vec![
+        ("NANOBPM_DOCUMENT_STORE", "local"),
+        ("NANOBPM_DOCUMENT_STORE_PATH", store.to_str().unwrap()),
+    ];
+    env.extend_from_slice(extra);
+    let source = Source::boot(&data, &scratch.0.join("outbox"), &env);
+    (source, store)
+}
+
+/// #4454: with uploads, deletions and same-id replacements going on before,
+/// during and after the base copy, and a follower killed in between, the
+/// standby ends with exactly the source's documents.
+#[test]
+fn a_following_standby_holds_the_source_documents_under_load() {
+    let scratch = Scratch::new("documents");
+    let (source, store) = document_source(&scratch, &[]);
+    let port = source.port;
+    load(port, 10, 5);
+    for i in 0..20 {
+        upload(port, &format!("early-{i}"), &format!("early {i}"));
+    }
+
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer = {
+        let stop = std::sync::Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let mut n = 0;
+            while !stop.load(Ordering::SeqCst) {
+                upload(port, &format!("added-{n}"), &format!("added {n}"));
+                if n > 0 {
+                    delete_document(port, "replaced");
+                }
+                upload(port, "replaced", &format!("version {n}"));
+                if n < 20 {
+                    delete_document(port, &format!("early-{n}"));
+                }
+                if n % 3 == 0 {
+                    delete_document(port, &format!("added-{n}"));
+                }
+                load(port, 1, 1);
+                n += 1;
+            }
+            n
+        })
+    };
+    let dest = scratch.0.join("standby");
+    let (code, _, stderr) = run(standby(&source.standby_url, &dest, &[], &[]));
+    assert_eq!(code, 0, "standby attach: {stderr}");
+    let mut follower = follow(&source.standby_url, &dest, &[], &[])
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    // Larger than one response of the document route.
+    upload(port, "large", &"large ".repeat(1_500_000));
+    std::thread::sleep(Duration::from_millis(500));
+    follower.kill().unwrap();
+    let _ = follower.wait();
+    std::thread::sleep(Duration::from_millis(500));
+    stop.store(true, Ordering::SeqCst);
+    let rounds = writer.join().unwrap();
+    assert!(rounds > 3, "load during the attach: {rounds} rounds");
+
+    let (code, stdout, stderr) = run(follow(
+        &source.standby_url,
+        &dest,
+        &["--until-caught-up"],
+        &[],
+    ));
+    assert_eq!(code, 0, "standby follow: {stderr}");
+    let last = stdout
+        .lines()
+        .rev()
+        .find(|l| l.starts_with("STANDBY_LAG "))
+        .expect("lag reported");
+    assert!(
+        last.contains(" events=0 ") && last.ends_with(" documents=0"),
+        "caught up: {last}"
+    );
+    let (ours, theirs) = (
+        documents(&basecopy::documents_dir(&dest)),
+        documents(&store),
+    );
+    assert_eq!(
+        ours.keys().collect::<Vec<_>>(),
+        theirs.keys().collect::<Vec<_>>(),
+        "the same documents"
+    );
+    assert!(ours == theirs, "the same contents and metadata");
+    assert!(theirs.contains_key("large.bin") && theirs.contains_key("replaced.bin"));
+    assert!(!theirs.contains_key("added-0.bin"));
+}
+
+/// #4454: documents alone take a standby past the hold budget. The source
+/// then frees what it held, and a new attach works.
+#[test]
+fn documents_past_the_hold_budget_need_a_new_base_copy() {
+    let scratch = Scratch::new("documents-recopy");
+    let (source, store) = document_source(&scratch, &[("NANOBPMN_STANDBY_HOLD_BYTES", "262144")]);
+    upload(source.port, "first", "first");
+    let dest = scratch.0.join("standby");
+    let (code, _, stderr) = run(standby(&source.standby_url, &dest, &[], &[]));
+    assert_eq!(code, 0, "standby attach: {stderr}");
+    let held = || {
+        std::fs::read_dir(&store)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".standby-tail-")
+            })
+            .count()
+    };
+    assert_eq!(held(), 1, "the change log only: the copy's links are gone");
+    for i in 0..5 {
+        upload(source.port, "big", &"b".repeat(100_000 + i));
+        delete_document(source.port, "big");
+    }
+    let started = Instant::now();
+    while held() > 0 {
+        assert!(started.elapsed() < BUDGET, "held documents were not freed");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let (code, _, stderr) = run(follow(
+        &source.standby_url,
+        &dest,
+        &["--until-caught-up"],
+        &[],
+    ));
+    assert_eq!(code, 3, "told to take a new base copy: {stderr}");
+
+    let again = scratch.0.join("standby-again");
+    let (code, _, stderr) = run(standby(&source.standby_url, &again, &[], &[]));
+    assert_eq!(code, 0, "attach after the release: {stderr}");
+    let (code, _, stderr) = run(follow(
+        &source.standby_url,
+        &again,
+        &["--until-caught-up"],
+        &[],
+    ));
+    assert_eq!(code, 0, "follow after a fresh copy: {stderr}");
+    assert!(documents(&basecopy::documents_dir(&again)) == documents(&store));
 }

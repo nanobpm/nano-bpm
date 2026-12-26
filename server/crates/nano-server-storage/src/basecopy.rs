@@ -95,6 +95,15 @@ pub const RECOVERING_NAME: &str = "base-copy.recovering.json";
 /// copy holds it at `external/history-archive`.
 pub const HISTORY_ARCHIVE_LABEL: &str = "history-archive";
 
+/// The label of the `local` document store in the copy: its documents are at
+/// `external/documents` (#4454), in the store's own file layout.
+pub const DOCUMENTS_LABEL: &str = "documents";
+
+/// The document directory of the copy (and so of the standby) at `dir`.
+pub fn documents_dir(dir: &Path) -> PathBuf {
+    dir.join("external").join(DOCUMENTS_LABEL)
+}
+
 /// The manifest format version this build writes and reads.
 pub const MANIFEST_VERSION: u32 = 1;
 
@@ -275,7 +284,40 @@ pub struct Manifest {
     /// without one.
     #[serde(default)]
     pub read_model_digest: Option<history_digest::CopyDigest>,
+    /// The number of the last document change the copy's documents hold
+    /// (#4454): the standby asks for the changes after it. `None` when the
+    /// source keeps no `local` document store.
+    #[serde(default)]
+    pub documents_seq: Option<u64>,
     pub files: Vec<ManifestFile>,
+}
+
+/// Brings the pinned documents to their state at the base position `B`, and
+/// returns the number of the last change they hold.
+pub type SettleDocuments = std::sync::Arc<dyn Fn(u64) -> io::Result<u64> + Send + Sync>;
+
+/// The `local` document store as the copy captures it (#4454). Document
+/// writes are not journaled, so the caller pins the store (hard links in a
+/// directory of its own) before the barrier and records every change since.
+#[derive(Clone)]
+pub struct DocumentsSource {
+    /// The live store. Never read here: it may lie in the journal directory,
+    /// where it is not moved with the journal.
+    pub store: PathBuf,
+    /// The pinned documents: a flat directory of regular files that nothing
+    /// but `settle` changes until the copy is done.
+    pub pinned: PathBuf,
+    /// Called under the barrier once `B` is known. May run more than once.
+    pub settle: SettleDocuments,
+}
+
+impl std::fmt::Debug for DocumentsSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DocumentsSource")
+            .field("store", &self.store)
+            .field("pinned", &self.pinned)
+            .finish_non_exhaustive()
+    }
 }
 
 /// What the copy reads besides the journal directory. The caller passes the
@@ -295,6 +337,8 @@ pub struct BaseCopySources {
     /// [`HISTORY_ARCHIVE_LABEL`] (recorded in the manifest), `None` when no
     /// archive directory is copied.
     pub history_archive_id: Option<u64>,
+    /// The `local` document store, `None` when documents are in memory.
+    pub documents: Option<DocumentsSource>,
     /// The most a store's WAL may grow while the copy pins it; past it the copy
     /// aborts (0 = [`DEFAULT_WAL_BUDGET_BYTES`]).
     pub wal_budget_bytes: u64,
@@ -393,6 +437,10 @@ pub fn create_base_copy(
     // leave no directory behind inside a source.
     let mut read_dirs = vec![shared.dir.clone()];
     read_dirs.extend(sources.external.iter().map(|(_, d)| d.clone()));
+    if let Some(docs) = &sources.documents {
+        read_dirs.push(docs.store.clone());
+        read_dirs.push(docs.pinned.clone());
+    }
     reject_nested_dest(dest, &read_dirs)?;
     if dest.exists() && fs::read_dir(dest)?.next().is_some() {
         return Err(io::Error::new(
@@ -646,6 +694,10 @@ struct Pinned {
     active: PinnedFile,
     small: Vec<(String, Vec<u8>)>,
     external: Vec<PinnedFile>,
+    /// The pinned documents at `B`: path and name in the copy. Opened one at
+    /// a time while copying (the store may hold more files than handles).
+    documents: Vec<(PathBuf, String)>,
+    documents_seq: Option<u64>,
 }
 
 /// Pins the copy's state. Runs under the barrier: keep it to opening handles.
@@ -673,6 +725,7 @@ fn pin(shared: &SegShared, sources: &BaseCopySources) -> io::Result<Pinned> {
         .external
         .iter()
         .map(|(_, d)| d)
+        .chain(sources.documents.iter().map(|d| &d.store))
         .filter(|d| d.parent().is_some_and(|p| same_dir(p, src)))
         .filter_map(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()))
         .collect();
@@ -788,6 +841,19 @@ fn pin(shared: &SegShared, sources: &BaseCopySources) -> io::Result<Pinned> {
         pin_tree(dir, &format!("external/{label}"), &mut external)?;
     }
 
+    // 6. The documents, brought to `B`.
+    let mut documents = Vec::new();
+    let mut documents_seq = None;
+    if let Some(docs) = &sources.documents {
+        documents_seq = Some((docs.settle)(base)?);
+        for entry in fs::read_dir(&docs.pinned)? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            documents.push((entry.path(), format!("external/{DOCUMENTS_LABEL}/{name}")));
+        }
+        documents.sort();
+    }
+
     Ok(Pinned {
         base,
         covered,
@@ -801,6 +867,8 @@ fn pin(shared: &SegShared, sources: &BaseCopySources) -> io::Result<Pinned> {
         active,
         small,
         external,
+        documents,
+        documents_seq,
     })
 }
 
@@ -861,6 +929,8 @@ fn write(
         active,
         small,
         external,
+        documents,
+        documents_seq,
     } = pinned;
     let budget = match sources.wal_budget_bytes {
         0 => DEFAULT_WAL_BUDGET_BYTES,
@@ -927,6 +997,12 @@ fn write(
     for file in external {
         files.push(copy_pinned(file, dest)?);
     }
+    if sources.documents.is_some() {
+        fs::create_dir_all(documents_dir(dest))?;
+    }
+    for (path, name) in documents {
+        files.push(copy_pinned(PinnedFile::open(&path, name)?, dest)?);
+    }
     // Make every created directory entry durable before the manifest
     // publishes the copy: each directory under `external/`, then `dest`'s
     // own parent (a newly created destination).
@@ -943,6 +1019,7 @@ fn write(
         read_model_position: base,
         source_history_archive_id: sources.history_archive_id,
         read_model_digest: Some(read_model_digest),
+        documents_seq,
         files,
     };
     write_manifest(dest, &manifest)?;

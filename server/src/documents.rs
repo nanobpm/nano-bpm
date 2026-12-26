@@ -47,6 +47,7 @@ use nanobpmn_document_store::{MAX_DOCUMENT_ID_LEN, content_hash};
 use nanobpmn_document_store::{link_scheme, link_url_for};
 use nanobpmn_engine_core::ProblemKind;
 
+use crate::document_tail::{self, DocumentTail, HeldDir, document_files, remove_if_present};
 use crate::{ServerImpl, problem, rejection};
 
 /// Store id of the local-filesystem backend.
@@ -219,6 +220,16 @@ fn bad_request(e: &DocumentError) -> models::ProblemDetail {
 pub struct DocumentStore {
     config: DocumentConfig,
     memory: Mutex<MemoryDocuments>,
+    /// The `local` store's changes, recorded while a standby is held (#4454).
+    tail: DocumentTail,
+}
+
+/// The documents linked for a base copy ([`DocumentStore::pin_for_copy`]).
+pub(crate) struct PinnedDocuments {
+    pub(crate) store: PathBuf,
+    pub(crate) held: HeldDir,
+    /// The change the links follow: every later one is in the change log.
+    pub(crate) from: u64,
 }
 
 /// Name of the `local` store's lock file. It starts with `.`, which no
@@ -238,7 +249,82 @@ impl DocumentStore {
         Ok(Self {
             config,
             memory: Mutex::new(MemoryDocuments::default()),
+            tail: DocumentTail::default(),
         })
+    }
+
+    /// The directory of the `local` store.
+    pub(crate) fn local_dir(&self) -> Option<&Path> {
+        match &self.config.backend {
+            Backend::InMemory => None,
+            Backend::Local(dir) => Some(dir),
+        }
+    }
+
+    /// The change log of the `local` store; `None` for the in-memory one,
+    /// whose documents do not outlive the process and are not copied.
+    pub(crate) fn tail(&self) -> Option<&DocumentTail> {
+        self.local_dir().map(|_| &self.tail)
+    }
+
+    /// Records a change made under the exclusive lock; see [`Self::changed`].
+    fn record(&self, id: &str, stored: Option<(&[u8], &Path)>) -> bool {
+        self.tail.record(id, stored)
+    }
+
+    /// After the lock is released: a recorded change counts against the
+    /// standby's hold budget, which may end the hold.
+    fn changed(&self, recorded: bool) {
+        if recorded {
+            crate::standby::check_hold();
+        }
+    }
+
+    /// Starts recording changes, then links every document of the `local`
+    /// store into a private directory: no content is read, and uploads go on
+    /// between any two documents. The links are the documents at `from` plus
+    /// some of the changes since, which a replay of the log settles.
+    pub(crate) fn pin_for_copy(
+        &self,
+        position: document_tail::Position,
+    ) -> Result<Option<PinnedDocuments>, DocumentError> {
+        let Some(dir) = self.local_dir() else {
+            return Ok(None);
+        };
+        let (from, held) = {
+            let _lock = Self::lock_local(dir, true)?;
+            (
+                self.tail.start(dir, position).map_err(Self::io)?,
+                HeldDir::create(dir).map_err(Self::io)?,
+            )
+        };
+        let files = held.files();
+        for entry in std::fs::read_dir(dir).map_err(Self::io)? {
+            let path = entry.map_err(Self::io)?.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if validate_document_id(id).is_err() {
+                continue;
+            }
+            let (bin, json) = document_files(dir, id);
+            let (to_bin, to_json) = document_files(&files, id);
+            // Content and metadata of one document together; deleted since
+            // the listing is fine (the log has it).
+            let _lock = Self::lock_local(dir, false)?;
+            if json.exists() && bin.exists() {
+                document_tail::link_or_copy(&bin, &to_bin).map_err(Self::io)?;
+                document_tail::link_or_copy(&json, &to_json).map_err(Self::io)?;
+            }
+        }
+        Ok(Some(PinnedDocuments {
+            store: dir.to_path_buf(),
+            held,
+            from,
+        }))
     }
 
     pub fn store_id(&self) -> &'static str {
@@ -255,13 +341,6 @@ impl DocumentStore {
             Some(s) if s.is_empty() || s == self.store_id() => Ok(()),
             Some(s) => Err(DocumentError::StoreNotFound(s.to_string())),
         }
-    }
-
-    fn paths(dir: &Path, id: &str) -> (PathBuf, PathBuf) {
-        (
-            dir.join(format!("{id}.bin")),
-            dir.join(format!("{id}.json")),
-        )
     }
 
     /// Takes the `local` store's directory-wide lock: exclusive for writers
@@ -307,8 +386,8 @@ impl DocumentStore {
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(doc, now),
             Backend::Local(dir) => {
-                let _lock = Self::lock_local(dir, true)?;
-                let (bin, json) = Self::paths(dir, &doc.id);
+                let lock = Self::lock_local(dir, true)?;
+                let (bin, json) = document_files(dir, &doc.id);
                 match self.read_local_meta(&json) {
                     Ok(Some(existing)) if !existing.expired(now) => {
                         return Err(DocumentError::AlreadyExists(doc.id));
@@ -321,6 +400,9 @@ impl DocumentStore {
                 let encoded = serde_json::to_vec(&doc.meta).map_err(Self::io)?;
                 publish_local(&bin, &json, &doc.content, &encoded, write_atomic)
                     .map_err(Self::io)?;
+                let recorded = self.record(&doc.id, Some((&encoded, &bin)));
+                drop(lock);
+                self.changed(recorded);
                 Ok((doc.id, doc.meta))
             }
         }
@@ -380,7 +462,7 @@ impl DocumentStore {
                 .lookup(id, expected_hash, now, with_content),
             Backend::Local(dir) => {
                 let _lock = Self::lock_local(dir, false)?;
-                let (bin, json) = Self::paths(dir, id);
+                let (bin, json) = document_files(dir, id);
                 let Some(meta) = self.read_local_meta(&json)? else {
                     return Err(not_found());
                 };
@@ -411,8 +493,8 @@ impl DocumentStore {
                 .unwrap_or_else(|e| e.into_inner())
                 .delete(id, now),
             Backend::Local(dir) => {
-                let _lock = Self::lock_local(dir, true)?;
-                let (bin, json) = Self::paths(dir, id);
+                let lock = Self::lock_local(dir, true)?;
+                let (bin, json) = document_files(dir, id);
                 let meta = self.read_local_meta(&json)?;
                 // Removing the metadata is what deletes the document (it is
                 // the visibility marker), so its failure is the request's.
@@ -426,6 +508,9 @@ impl DocumentStore {
                         "document store: could not remove deleted content; the next sweep retries"
                     );
                 }
+                let recorded = meta.is_some() && self.record(id, None);
+                drop(lock);
+                self.changed(recorded);
                 match meta {
                     Some(m) if !m.expired(now) => Ok(()),
                     _ => Err(DocumentError::NotFound(id.to_string())),
@@ -470,6 +555,15 @@ impl DocumentStore {
                         }
                         continue;
                     }
+                    if document_tail::is_held_dir(&path) {
+                        // Files held for a standby by a process that ended.
+                        if let Ok(_lock) = Self::lock_local(dir, true)
+                            && document_tail::remove_stale(&path)
+                        {
+                            removed += 1;
+                        }
+                        continue;
+                    }
                     let ext = path.extension().and_then(|e| e.to_str());
                     if ext != Some("json") && ext != Some("bin") {
                         continue;
@@ -483,14 +577,15 @@ impl DocumentStore {
                     // One short exclusive lock per entry, never across the
                     // whole sweep, so the store stays responsive. Re-read under
                     // the lock: another node may have replaced the document.
-                    let _lock = match Self::lock_local(dir, true) {
+                    let lock = match Self::lock_local(dir, true) {
                         Ok(lock) => lock,
                         Err(e) => {
                             tracing::warn!(id, error = %e.detail(), "document store: sweep could not lock the store; retrying next sweep");
                             continue;
                         }
                     };
-                    let (bin, json) = Self::paths(dir, id);
+                    let (bin, json) = document_files(dir, id);
+                    let mut recorded = false;
                     let target = if ext == Some("bin") {
                         // Content whose metadata is gone: a delete (or sweep)
                         // whose content removal failed. Remove the orphan.
@@ -507,6 +602,7 @@ impl DocumentStore {
                             tracing::warn!(id, error = %e, "document store: could not remove expired metadata; retrying next sweep");
                             continue;
                         }
+                        recorded = self.record(id, None);
                         &bin
                     };
                     match remove_if_present(target) {
@@ -517,6 +613,8 @@ impl DocumentStore {
                             "document store: could not remove document content; retrying next sweep"
                         ),
                     }
+                    drop(lock);
+                    self.changed(recorded);
                 }
                 removed
             }
@@ -612,13 +710,6 @@ fn publish_local(
     })
 }
 
-fn remove_if_present(path: &Path) -> std::io::Result<()> {
-    match std::fs::remove_file(path) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Process-wide store
 // ---------------------------------------------------------------------------
@@ -633,6 +724,7 @@ pub fn store() -> &'static DocumentStore {
     STORE.get_or_init(|| DocumentStore {
         config: DocumentConfig::in_memory(),
         memory: Mutex::new(MemoryDocuments::default()),
+        tail: DocumentTail::default(),
     })
 }
 

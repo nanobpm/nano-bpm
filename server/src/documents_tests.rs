@@ -1046,7 +1046,7 @@ fn metadata_lookup_applies_the_get_checks() {
     let s = local_store(dir.path());
     let now = Utc::now();
     s.create(doc(Some("m"), b"x"), now).unwrap();
-    std::fs::remove_file(DocumentStore::paths(dir.path(), "m").0).unwrap();
+    std::fs::remove_file(document_files(dir.path(), "m").0).unwrap();
     assert!(matches!(
         s.metadata("m", None, now),
         Err(DocumentError::NotFound(_))
@@ -1354,4 +1354,227 @@ fn a_restarted_store_sweeps_staging_files_and_keeps_documents() {
     restarted.sweep(now);
     assert!(!tmp.exists());
     assert_eq!(restarted.get("keep.txt", None, now).unwrap().1, b"kept");
+}
+
+// -- the standby's change log (#4454) ----------------------------------------
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// The documents of a store directory: every document file, no other.
+fn document_dir(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+        .map(|e| {
+            (
+                e.file_name().to_string_lossy().into_owned(),
+                std::fs::read(e.path()).unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// A journal head the test moves.
+fn journal_at(head: &Arc<AtomicU64>) -> document_tail::Position {
+    let head = Arc::clone(head);
+    Arc::new(move || head.load(Ordering::SeqCst))
+}
+
+fn put(store: &DocumentStore, id: &str, content: &[u8]) {
+    store.create(doc(Some(id), content), Utc::now()).unwrap();
+}
+
+/// Applies the changes after `from` as the standby does.
+fn follow_into(tail: &DocumentTail, dir: &Path, from: u64) -> u64 {
+    let (_, changes) = tail.changes_after(from, usize::MAX).unwrap();
+    let mut last = from;
+    for c in &changes {
+        assert_eq!(c.seq, last + 1, "no gap, no repeat");
+        let content = match &c.put {
+            Some(_) => {
+                let mut buf = Vec::new();
+                std::io::Read::read_to_end(&mut tail.open_content(c.seq).unwrap(), &mut buf)
+                    .unwrap();
+                buf
+            }
+            None => Vec::new(),
+        };
+        // Twice: a follower killed before it recorded the change repeats it.
+        document_tail::apply(dir, c, &content).unwrap();
+        document_tail::apply(dir, c, &content).unwrap();
+        last = c.seq;
+    }
+    last
+}
+
+#[test]
+fn a_copy_holds_the_documents_at_its_position_and_the_tail_the_rest() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = local_store(tmp.path());
+    let head = Arc::new(AtomicU64::new(10));
+    put(&store, "kept", b"kept");
+    put(&store, "deleted", b"deleted");
+    put(&store, "replaced", b"old");
+    let pinned = store.pin_for_copy(journal_at(&head)).unwrap().unwrap();
+    // While the copy runs, up to its position 12 ...
+    store.delete("deleted", Utc::now()).unwrap();
+    store.delete("replaced", Utc::now()).unwrap();
+    put(&store, "replaced", b"new");
+    head.store(12, Ordering::SeqCst);
+    put(&store, "added", b"added");
+    let at_b = document_dir(tmp.path());
+    // ... and after it.
+    head.store(13, Ordering::SeqCst);
+    store.delete("replaced", Utc::now()).unwrap();
+    put(&store, "replaced", b"newest");
+    store.delete("added", Utc::now()).unwrap();
+    put(&store, "late", b"");
+
+    let files = pinned.held.files();
+    let tail = store.tail().unwrap();
+    let seq = tail.replay_onto(&files, pinned.from, 12).unwrap();
+    assert_eq!(document_dir(&files), at_b, "the documents at B");
+    assert_eq!(seq, pinned.from + 4);
+    // Settling writes to the links only, never through them.
+    assert_eq!(
+        store.get("replaced", None, Utc::now()).unwrap().1,
+        b"newest"
+    );
+
+    tail.acknowledge(seq);
+    assert!(tail.covers(seq) && !tail.covers(seq - 1));
+    let last = follow_into(tail, &files, seq);
+    assert_eq!(document_dir(&files), document_dir(tmp.path()));
+    tail.acknowledge(last);
+    assert_eq!(tail.held_bytes(), 0);
+    assert!(tail.covers(last));
+    assert_eq!(tail.changes_after(last, 9).unwrap(), (last, vec![]));
+}
+
+/// The documents linked for a copy already hold changes the log replays: the
+/// replay ends at the same documents whichever of them the links have.
+#[test]
+fn a_copy_that_links_a_change_and_replays_it_ends_at_the_same_documents() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = local_store(tmp.path());
+    let head = Arc::new(AtomicU64::new(1));
+    let from = store
+        .tail()
+        .unwrap()
+        .start(tmp.path(), journal_at(&head))
+        .unwrap();
+    put(&store, "a", b"1");
+    store.delete("a", Utc::now()).unwrap();
+    put(&store, "a", b"2");
+    put(&store, "b", b"b");
+    store.delete("b", Utc::now()).unwrap();
+    // The log is already running, so this links the state after them.
+    let pinned = store.pin_for_copy(journal_at(&head)).unwrap().unwrap();
+    let files = pinned.held.files();
+    store.tail().unwrap().replay_onto(&files, from, 1).unwrap();
+    assert_eq!(document_dir(&files), document_dir(tmp.path()));
+}
+
+#[test]
+fn an_expiry_sweep_reaches_the_change_log() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = local_store(tmp.path());
+    let now = Utc::now();
+    let mut expiring = doc(Some("expiring"), b"x");
+    expiring.expires_at = Some(now + TimeDelta::seconds(60));
+    store.create(expiring, now).unwrap();
+    let pinned = store
+        .pin_for_copy(journal_at(&Arc::default()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(store.sweep(now + TimeDelta::seconds(61)), 1);
+    let (_, changes) = store.tail().unwrap().changes_after(pinned.from, 9).unwrap();
+    assert_eq!(changes.len(), 1);
+    assert_eq!(
+        (changes[0].id.as_str(), &changes[0].put),
+        ("expiring", &None)
+    );
+}
+
+#[test]
+fn held_documents_are_counted_until_the_hold_ends() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = local_store(tmp.path());
+    let tail = store.tail().unwrap();
+    put(&store, "before", b"not recorded");
+    assert_eq!(tail.held_bytes(), 0);
+    let from = tail.start(tmp.path(), journal_at(&Arc::default())).unwrap();
+    put(&store, "big", &[7; 5000]);
+    store.delete("big", Utc::now()).unwrap();
+    // The deleted document's content is still held, and counted.
+    assert!(tail.held_bytes() > 5000);
+    assert_eq!(
+        tail.open_content(from + 1)
+            .unwrap()
+            .metadata()
+            .unwrap()
+            .len(),
+        5000
+    );
+    tail.end();
+    assert_eq!(tail.held_bytes(), 0);
+    assert!(!tail.covers(from) && tail.changes_after(from, 1).is_none());
+    // A log started again does not take up where the ended one stopped.
+    let again = tail.start(tmp.path(), journal_at(&Arc::default())).unwrap();
+    assert!(again > from && !tail.covers(from));
+}
+
+/// A change that cannot be held never fails the client's write; the log is
+/// given up instead of leaving a gap.
+#[test]
+fn a_change_that_cannot_be_held_gives_the_log_up() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = local_store(tmp.path());
+    let tail = store.tail().unwrap();
+    let from = tail.start(tmp.path(), journal_at(&Arc::default())).unwrap();
+    for e in std::fs::read_dir(tmp.path()).unwrap().flatten() {
+        if document_tail::is_held_dir(&e.path()) {
+            std::fs::remove_dir_all(e.path()).unwrap();
+        }
+    }
+    put(&store, "a", b"a");
+    assert_eq!(store.get("a", None, Utc::now()).unwrap().1, b"a");
+    assert_eq!(tail.held_bytes(), u64::MAX, "past every budget");
+    assert!(!tail.covers(from));
+    assert!(tail.replay_onto(tmp.path(), from, 0).is_err());
+}
+
+#[test]
+fn a_sweep_removes_held_files_only_once_their_process_ended() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = local_store(tmp.path());
+    let held = HeldDir::create(tmp.path()).unwrap();
+    // As a killed process leaves it: no lock on the owner file.
+    let stale = tmp.path().join(".standby-tail-stale");
+    std::fs::create_dir_all(stale.join("files")).unwrap();
+    std::fs::write(stale.join("owner.lock"), b"").unwrap();
+    assert_eq!(store.sweep(Utc::now()), 1);
+    assert!(!stale.exists());
+    assert!(held.files().exists());
+}
+
+/// A corrupt or foreign change never reaches the standby's documents.
+#[test]
+fn a_standby_refuses_a_change_that_does_not_verify() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (src, dst) = (tmp.path().join("src"), tmp.path().join("dst"));
+    std::fs::create_dir_all(&dst).unwrap();
+    let store = local_store(&src);
+    let tail = store.tail().unwrap();
+    let from = tail.start(&src, journal_at(&Arc::default())).unwrap();
+    put(&store, "a", b"good");
+    let (_, changes) = tail.changes_after(from, 1).unwrap();
+    assert!(document_tail::apply(&dst, &changes[0], b"evil").is_err());
+    let mut outside = changes[0].clone();
+    outside.id = "../a".into();
+    assert!(document_tail::apply(&dst, &outside, b"good").is_err());
+    assert!(document_dir(&dst).is_empty() && !tmp.path().join("a.bin").exists());
 }

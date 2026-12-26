@@ -75,17 +75,9 @@ pub(crate) struct Query {
     dest: String,
 }
 
-/// The copy's sources: the paths the running node uses (#4329 review).
-/// A `local` document store is refused until the copy captures it: a copy
-/// without it would lose every attachment.
+/// The copy's sources: the paths the running node uses (#4329 review), but
+/// for the documents, which [`take`] pins (#4454).
 fn sources(shard: &nanobpmn_read_model::ReadStore) -> Result<BaseCopySources, String> {
-    if std::env::var("NANOBPM_DOCUMENT_STORE").is_ok_and(|v| v.trim().eq_ignore_ascii_case("local"))
-    {
-        return Err(
-            "base copy refused: NANOBPM_DOCUMENT_STORE=local is not captured by the copy yet\n"
-                .into(),
-        );
-    }
     let Some(read_model) = shard.path() else {
         return Err("base copy refused: the read model is in memory\n".into());
     };
@@ -121,11 +113,12 @@ fn sources(shard: &nanobpmn_read_model::ReadStore) -> Result<BaseCopySources, St
 /// model, SQLite stores, external directories), run before anything is
 /// cleared so a refusal can never come after a deletion (#4330 review).
 /// Errs when no source is registered, no shard exists, or [`sources`]
-/// refuses (e.g. a `local` document store): the caller must not clear.
+/// refuses (e.g. an in-memory read model): the caller must not clear.
 pub(crate) fn cleanup_preflight() -> Result<Vec<PathBuf>, (axum::http::StatusCode, String)> {
     let (source, shard) = registered()?;
     let sources = sources(&shard).map_err(|msg| (axum::http::StatusCode::CONFLICT, msg))?;
     let mut paths = protected_paths(&source.shared.dir, &sources);
+    paths.extend(crate::documents::store().local_dir().map(Path::to_path_buf));
     paths.extend(live_roots());
     Ok(paths)
 }
@@ -234,6 +227,16 @@ pub(crate) async fn route(
     }
 }
 
+/// Ends the recording of document changes on drop, however the copy ended
+/// (a cancelled request included), unless a standby is held.
+struct EndUnheldDocuments;
+
+impl Drop for EndUnheldDocuments {
+    fn drop(&mut self) {
+        crate::standby::end_unheld_documents();
+    }
+}
+
 /// Writes a base copy of this node into `dest` (the debug route above, and
 /// the standby source's outbox, #4330).
 pub(crate) async fn take(
@@ -241,24 +244,66 @@ pub(crate) async fn take(
 ) -> Result<basecopy::Manifest, (axum::http::StatusCode, String)> {
     use axum::http::StatusCode;
     let (source, shard) = registered()?;
-    let sources = sources(&shard).map_err(|msg| (StatusCode::CONFLICT, msg))?;
+    let mut sources = sources(&shard).map_err(|msg| (StatusCode::CONFLICT, msg))?;
     let started = Instant::now();
+    let internal = |e: &dyn std::fmt::Display| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("base copy: {e}\n"),
+        )
+    };
+    // Recording document changes outlives this copy only for a standby.
+    let _unheld = EndUnheldDocuments;
+    let journal = Arc::clone(&source.shared);
+    let position = move || {
+        journal
+            .total_events
+            .load(std::sync::atomic::Ordering::Acquire)
+    };
+    let head = position.clone();
+    let pinned = tokio::task::spawn_blocking(move || {
+        crate::documents::store().pin_for_copy(Arc::new(position))
+    })
+    .await
+    .map_err(|e| internal(&e))?
+    .map_err(|e| internal(&e.detail()))?;
+    // The links may hold changes made up to now, so the copy's position must
+    // not be below it.
+    let documents_at = if pinned.is_some() { head() } else { 0 };
+    // Kept until the copy is done.
+    let mut held = None;
+    if let Some(p) = pinned {
+        let (files, from) = (p.held.files(), p.from);
+        let onto = files.clone();
+        sources.documents = Some(basecopy::DocumentsSource {
+            store: p.store,
+            pinned: files,
+            settle: Arc::new(move |base| match crate::documents::store().tail() {
+                Some(tail) => tail.replay_onto(&onto, from, base),
+                None => Err(std::io::Error::other("no local document store")),
+            }),
+        });
+        held = Some(p.held);
+    }
     // No checkpoint, seal or compaction while the copy pins the journal.
     let permit = source.shared.checkpoint_permit().await;
     // The copy's read model must cover the newest snapshot (R >= C).
     let covered = basecopy::latest_snapshot_covered(&source.shared.dir)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}\n")))?;
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}\n")))?
+        .max(documents_at);
     while (shard.exported_position() as u64) < covered {
         if started.elapsed() > EXPORT_WAIT {
             return Err((
                 StatusCode::SERVICE_UNAVAILABLE,
-                "the read model has not projected the newest snapshot yet\n".into(),
+                "the read model has not projected the newest snapshot and document changes yet\n"
+                    .into(),
             ));
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let shared = Arc::clone(&source.shared);
     let result = tokio::task::spawn_blocking(move || {
+        let _held = held;
         let read_model = sources.read_model.clone();
         basecopy::create_base_copy(&shared, permit, &shard, &dest, &sources, &|s| {
             stage(&read_model, s)
