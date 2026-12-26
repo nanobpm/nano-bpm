@@ -226,9 +226,10 @@ pub enum StandbyAction {
     /// Try to lead (through [`decide_takeover`]).
     Lead,
     /// The operator rolls back: durably give the lead up, only while the
-    /// journal still ends at `F` (`no_writes`).
+    /// journal still ends at `F` and no job was handed out (`no_writes`).
     Release {
-        /// Nothing was journaled after the fence position.
+        /// Nothing was journaled after the fence position, and no soft lock,
+        /// which the journal does not show, was given.
         no_writes: bool,
     },
     /// It saw the source serve again (aborted go-live): back to tailing.

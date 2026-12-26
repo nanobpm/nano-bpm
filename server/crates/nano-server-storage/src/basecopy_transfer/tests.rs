@@ -432,6 +432,7 @@ fn serving_an_attached_standby_invalidates_the_attachment() {
         &crate::handover::Record::Leading {
             ticket,
             source_unreachable: false,
+            activated: false,
         },
     )
     .unwrap();

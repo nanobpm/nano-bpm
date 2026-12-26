@@ -26,6 +26,7 @@ use nano_server_runtime::takeover::{
     source_step, standby_step,
 };
 use nano_server_storage::handover::{self, Record, Ticket};
+use nano_server_storage::journal::Commit;
 use nano_server_storage::seglog;
 
 use super::*;
@@ -40,7 +41,7 @@ const NEW_LEADER_HEADER: &str = "x-nano-new-leader";
 const DRAIN_TIMEOUT_ENV: &str = "NANOBPMN_STANDBY_DRAIN_TIMEOUT_MS";
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 /// Test hook (honoured only with `NANOBPMN_DEBUG_BASE_COPY=1`): the process
-/// is killed at the named point.
+/// is killed at the named point, or its journal stalls there.
 const CRASH_ENV: &str = "NANOBPMN_DEBUG_HANDOVER_CRASH";
 
 /// Lets the fence reply leave before the source restarts itself.
@@ -48,8 +49,12 @@ const RESTART_DELAY: Duration = Duration::from_millis(300);
 /// How long the standby asks for the fence before it gives up for this run.
 const FENCE_WAIT: Duration = Duration::from_secs(30);
 
+fn hooked(at: &str) -> bool {
+    crate::base_copy_trigger::enabled() && std::env::var(CRASH_ENV).is_ok_and(|v| v == at)
+}
+
 fn crash_point(at: &str) {
-    if crate::base_copy_trigger::enabled() && std::env::var(CRASH_ENV).is_ok_and(|v| v == at) {
+    if hooked(at) {
         eprintln!("nanobpm: {CRASH_ENV}={at}");
         #[cfg(unix)]
         // SAFETY: signals this process only; no memory is involved.
@@ -203,7 +208,7 @@ async fn drain(req: DrainRequest) -> Result<Ticket, Refusal> {
         ));
     }
     let attempt = uuid::Uuid::new_v4().simple().to_string();
-    {
+    let commit = {
         let mut state = DRAIN.lock().await;
         if state.in_doubt {
             return Err(unavailable(
@@ -233,6 +238,14 @@ async fn drain(req: DrainRequest) -> Result<Ticket, Refusal> {
                 return Err(unavailable("the engine stopped"));
             }
         };
+        let commit = if hooked("source-journal-stalls") {
+            let (never, ack) = tokio::sync::oneshot::channel();
+            std::mem::forget(never);
+            commit.detach();
+            Commit::from_ack(ack)
+        } else {
+            commit
+        };
         let timer = attempt.clone();
         tokio::spawn(async move {
             tokio::time::sleep(drain_timeout()).await;
@@ -240,10 +253,14 @@ async fn drain(req: DrainRequest) -> Result<Ticket, Refusal> {
                 tracing::warn!("the go-live was not fenced in time; this source serves again");
             }
         });
-        if !commit.wait_durable().await {
-            resume(&mut state).await;
-            return Err(unavailable("the journal could not be made durable"));
-        }
+        commit
+    };
+    // Without the lock, so the timer can end this drain while the journal's
+    // writer stalls.
+    let durable = tokio::time::timeout(drain_timeout(), commit.wait_durable()).await;
+    if !matches!(durable, Ok(true)) {
+        abort(&attempt).await;
+        return Err(unavailable("the journal could not be made durable"));
     }
     crash_point("source-draining");
     // Nothing is written from here on, so this is the end of the journal.
@@ -361,21 +378,31 @@ fn restart_fenced() -> ! {
     std::process::exit(75);
 }
 
+/// Locks `dir` and reads its fence under the lock: a `rollback-resume` may have
+/// lifted the one seen before. `None`, with the lock released, when it did.
+fn lock_fenced(dir: &Path) -> io::Result<Option<(std::fs::File, Ticket, String)>> {
+    let lock = basecopy_transfer::lock_data_dir(dir)?;
+    Ok(match handover::load(dir)? {
+        Some(Record::Fenced { ticket, new_leader }) => Some((lock, ticket, new_leader)),
+        _ => None,
+    })
+}
+
 /// Serves as a fenced node, and returns `true` at shutdown, when one of the
 /// data directories was handed over. `false`: this is not a fenced node.
 pub(crate) async fn serve_if_fenced(
     dirs: &[PathBuf],
     public_tls: Option<Arc<nano_server_net::public_tls::ServerConfigTls>>,
 ) -> bool {
-    let fenced = dirs.iter().find_map(|dir| match handover::load(dir) {
-        Ok(Some(Record::Fenced { ticket, new_leader })) => Some((dir, ticket, new_leader)),
-        _ => None, // An unreadable record is refused with the serving lock.
-    });
-    let Some((dir, ticket, new_leader)) = fenced else {
+    // An unreadable record is refused with the serving lock.
+    let is_fenced = |dir: &&PathBuf| matches!(handover::load(dir), Ok(Some(Record::Fenced { .. })));
+    let Some(dir) = dirs.iter().find(is_fenced) else {
         return false;
     };
-    let _lock =
-        basecopy_transfer::lock_data_dir(dir).unwrap_or_else(|e| refuse_boot(&e.to_string()));
+    let fenced = lock_fenced(dir).unwrap_or_else(|e| refuse_boot(&e.to_string()));
+    let Some((_lock, ticket, new_leader)) = fenced else {
+        return false;
+    };
     if let Err(e) = serve_fenced(ticket, new_leader, public_tls).await {
         refuse_boot(&e);
     }
@@ -767,6 +794,7 @@ fn lead(dir: &Path, ticket: Ticket, source_unreachable: bool) -> Result<(), Stop
         &Record::Leading {
             ticket: ticket.clone(),
             source_unreachable,
+            activated: false,
         },
     )
     .map_err(failed)?;
@@ -975,16 +1003,24 @@ fn release(dir: &Path, proof: &Path) -> Result<(), Stop> {
         Some(Record::Leading {
             ticket,
             source_unreachable: false,
+            activated,
         }) => {
             let (_, recovery) = seglog::recover(dir).map_err(failed)?;
-            let no_writes = recovery.total_events == ticket.position;
+            let written = recovery.total_events.saturating_sub(ticket.position);
+            let no_writes = recovery.total_events == ticket.position && !activated;
             let next = standby_phase(record.as_ref())
                 .map(|p| standby_step(p, StandbyAction::Release { no_writes }, 1));
             if next != Some(StandbyPhase::RolledBack) {
-                return Err(failed(format!(
-                    "this node wrote {} events since it took over; going back would lose them",
-                    recovery.total_events.saturating_sub(ticket.position)
-                )));
+                return Err(failed(if written == 0 && *activated {
+                    "this node handed out jobs since it took over; after going back the source \
+                     would hand them out again"
+                        .to_string()
+                } else {
+                    format!(
+                        "this node wrote {written} events since it took over; going back would \
+                         lose them"
+                    )
+                }));
             }
             let released = Record::RolledBack {
                 ticket: ticket.clone(),
@@ -1067,6 +1103,29 @@ mod tests {
         ] {
             assert!(parse_handover(&args(bad)).is_err(), "{bad}");
         }
+    }
+
+    /// A `rollback-resume` between the first look at the record and the lock.
+    #[test]
+    fn a_lifted_fence_is_seen_under_the_lock() {
+        let dir = std::env::temp_dir().join(format!("nanobpmn-fence-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ticket = Ticket {
+            attempt: "a".into(),
+            position: 7,
+            standby_id: "s".into(),
+        };
+        let fenced = Record::Fenced {
+            ticket: ticket.clone(),
+            new_leader: "http://new.example.com".into(),
+        };
+        handover::store(&dir, &fenced).unwrap();
+        assert!(lock_fenced(&dir).unwrap().is_some());
+        handover::store(&dir, &Record::Resumed { ticket }).unwrap();
+        assert!(lock_fenced(&dir).unwrap().is_none());
+        // The lock is free again for the ordinary start.
+        assert!(basecopy_transfer::lock_data_dir_for_serving(&dir).is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]

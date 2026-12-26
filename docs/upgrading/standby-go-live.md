@@ -4,7 +4,7 @@ A standby copies a running single node, follows it, and takes over with a short 
 design is [ADR 0074](../adr/0074-standby-catch-up-and-planned-go-live.md).
 
 **Before an upgrade, know the way back.** Going back is free until the new node writes its first
-event. After that, a newer release cannot hand over to an older one: the only way back is a restore
+event or hands out its first job. After that, a newer release cannot hand over to an older one: the only way back is a restore
 from backup, which loses the writes since the switch.
 
 ## Before you start
@@ -55,13 +55,13 @@ comes back would lead too.** Events the standby had not received are lost.
 
 ## Go back before the first write
 
-The new node counts any event as a write, including a timer. Stop it and run on its host:
+The new node counts any event as a write, including a timer, and any job it handed out. Stop it and run on its host:
 
 ```bash
 nanobpm-gateway-rest-server standby rollback-release --data-dir <dir> --proof release.json
 ```
 
-It refuses if the node has written anything. Stop the old source, copy `release.json` to its host, run
+It refuses if the node has written anything or handed out a job. Stop the old source, copy `release.json` to its host, run
 the next command there, and start it:
 
 ```bash

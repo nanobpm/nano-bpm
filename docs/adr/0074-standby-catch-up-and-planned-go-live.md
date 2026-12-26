@@ -375,8 +375,9 @@ behind the shared kernel, so there is one implementation and two triggers, not t
   `fenced`), verify its journal end is still `F`, then clear the old source's fence with the explicit
   command and restart it as leader. I4 designed it as two
   commands. `standby rollback-release` runs on the stopped new node: under the data-directory lock it
-  checks that the journal still ends at `F`, durably records `rolled_back` (final: that directory
-  never leads again) and writes the release file. `standby rollback-resume` runs on the stopped old
+  checks that the journal still ends at `F` and that no job was handed out (a soft lock is not
+  journaled, so the first one is noted in `handover.json` before the job leaves), durably records
+  `rolled_back` (final: that directory never leads again) and writes the release file. `standby rollback-resume` runs on the stopped old
   source and lifts the fence only when the release names the same handover. A crash before the
   release is durable leaves the new node leading. A crash after it leaves no node leading, and
   running the two commands again ends with the old source leading. Both steps are in the takeover

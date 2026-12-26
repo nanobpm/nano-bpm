@@ -315,18 +315,31 @@ mod tests {
         let mut standby = engine_with(3);
         let grants = source.activate_jobs("work", "w", 2, 60_000, T0 + 100);
         assert_eq!(grants.len(), 2);
+        // Both sides hold the journaled extension of the first lock.
+        for engine in [&mut source, &mut standby] {
+            let extend = Command::UpdateJobTimeout {
+                job_key: grants[0].key,
+                lease_token: None,
+                timeout: 90_000,
+            };
+            let extended = engine.apply_command_at(extend, T0 + 200);
+            assert_eq!(
+                extended.is_ok(),
+                engine.state().jobs[&grants[0].key].activated
+            );
+        }
         assert_eq!(
             handover_digest(source.state()).unwrap(),
             handover_digest(standby.state()).unwrap()
         );
         let events = source.soft_activation_events();
-        assert_eq!(events.len(), 2);
+        assert_eq!(events.len(), 3, "two grants, one extension");
         standby.apply_replayed_events(events);
         for g in &grants {
             let (a, b) = (&source.state().jobs[&g.key], &standby.state().jobs[&g.key]);
             assert_eq!(
-                (a.state, a.deadline, &a.worker),
-                (b.state, b.deadline, &b.worker)
+                (a.state, a.deadline, a.activation_timeout, &a.worker),
+                (b.state, b.deadline, b.activation_timeout, &b.worker)
             );
         }
         // A completed job is a real difference.

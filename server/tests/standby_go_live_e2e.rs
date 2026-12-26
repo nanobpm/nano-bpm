@@ -16,12 +16,13 @@ non-#[test] helper fns in tests/*.rs"
 )]
 
 mod common;
+mod server_guard;
 
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -29,6 +30,7 @@ use std::time::{Duration, Instant};
 use nano_server_storage::handover::{self, Record};
 use nano_server_storage::seglog;
 use nanobpmn_engine_core::Event;
+use server_guard::ServerGuard;
 
 const BUDGET: Duration = Duration::from_secs(60);
 const SECRET: &str = "go-live-e2e-secret-0123456789abcdef";
@@ -133,13 +135,14 @@ fn run(mut command: Command) -> (i32, String, String) {
 /// A server process. A source that fences itself restarts in place and
 /// reports its port again.
 struct Node {
-    child: Child,
+    /// `None` once killed.
+    child: Option<ServerGuard>,
     ports: std::sync::mpsc::Receiver<u16>,
     port: u16,
 }
 
 impl Node {
-    fn spawn(data: &Path, env: &[(&str, &str)]) -> Child {
+    fn spawn(data: &Path, env: &[(&str, &str)]) -> ServerGuard {
         let mut command = common::server_command();
         command
             .env("NANOBPMN_JOURNAL", data.join("journal.jsonl"))
@@ -148,12 +151,12 @@ impl Node {
             .env("NANOBPMN_HISTORY_RESERVE_MB", "0")
             .env("NANOBPMN_CLUSTER_SECRET", SECRET)
             .envs(env.iter().copied());
-        command.spawn().expect("spawn the server")
+        ServerGuard::new(command.spawn().expect("spawn the server"))
     }
 
     fn boot(data: &Path, env: &[(&str, &str)]) -> Self {
         let mut child = Self::spawn(data, env);
-        let mut out = BufReader::new(child.stdout.take().unwrap());
+        let mut out = BufReader::new(child.child_mut().stdout.take().unwrap());
         let (tx, ports) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut line = String::new();
@@ -165,7 +168,11 @@ impl Node {
             }
         });
         let port = ports.recv_timeout(BUDGET).expect("the server listens");
-        let node = Self { child, ports, port };
+        let node = Self {
+            child: Some(child),
+            ports,
+            port,
+        };
         until("the server answers", || {
             request(node.port, "GET", "/v2/topology", "").is_some_and(|(s, _)| s != 404)
         });
@@ -178,26 +185,14 @@ impl Node {
     }
 
     fn kill(&mut self) {
-        // SAFETY: the child leads its own process group (common::server_command).
-        unsafe {
-            libc::kill(-(self.child.id() as i32), libc::SIGKILL);
-        }
-        let _ = self.child.wait();
+        self.child = None;
     }
 
     /// Waits for a node that kills itself at a crash point.
     fn died(&mut self) {
         until("the crash point is reached", || {
-            self.child.try_wait().unwrap().is_some()
+            self.child.as_mut().unwrap().exited().is_some()
         });
-    }
-}
-
-impl Drop for Node {
-    fn drop(&mut self) {
-        if self.child.try_wait().ok().flatten().is_none() {
-            self.kill();
-        }
     }
 }
 
@@ -308,10 +303,8 @@ fn is_fenced(port: u16) {
 /// The server does not start on `dir`, and says why.
 fn refuses_to_serve(dir: &Path) {
     let mut child = Node::spawn(dir, &[]);
-    until("the server refuses to start", || {
-        child.try_wait().unwrap().is_some()
-    });
-    assert_eq!(child.wait().unwrap().code(), Some(2));
+    until("the server refuses to start", || child.exited().is_some());
+    assert_eq!(child.exited().unwrap().code(), Some(2));
 }
 
 /// Under load: no acknowledged write is lost, jobs handed out before the
@@ -343,7 +336,17 @@ fn a_go_live_under_load_moves_everything_once() {
             })
         })
         .collect();
-    let (code, out, err) = pair.go_live(&[]);
+    // The writers never let up, and on a slow machine they outrun the standby.
+    // So the lag may not decide when the drain starts, only how long it takes.
+    let args = [
+        "--new-leader",
+        LEADER,
+        "--ready-ms",
+        "50",
+        "--max-lag-events",
+        "100000000",
+    ];
+    let (code, out, err) = run(pair.command("go-live", &args, &[]));
     stop.store(true, Ordering::Relaxed);
     for w in writers {
         acked.extend(w.join().unwrap());
@@ -536,9 +539,9 @@ fn two_nodes_never_share_an_archive() {
     let first = Node::boot(&one, &env);
     let mut second = Node::spawn(&two, &env);
     until("the second node refuses to start", || {
-        second.try_wait().unwrap().is_some()
+        second.exited().is_some()
     });
-    assert_eq!(second.wait().unwrap().code(), Some(2));
+    assert_eq!(second.exited().unwrap().code(), Some(2));
     drop(first);
     Node::boot(&two, &env);
 }
@@ -777,6 +780,54 @@ fn a_rollback_after_a_write_is_refused() {
     assert_eq!(code, 1, "{err}");
     assert!(err.contains("would lose"), "{err}");
     assert_eq!(pair.leaders(), (false, true));
+}
+
+/// A soft job lock is not in the journal, yet its worker holds the job: the
+/// old source would hand the job out again. So it rules the rollback out too.
+#[test]
+fn a_rollback_after_only_an_activation_is_refused() {
+    let pair = Pair::new("rollback-lock");
+    let source = pair.source(&[]);
+    create_n(source.port, 2);
+    pair.attach();
+    let (code, _, err) = pair.go_live(&[]);
+    assert_eq!(code, 0, "{err}");
+    let mut leader = Node::boot(&pair.standby_dir(), &[]);
+    assert_eq!(activate(leader.port, 1, 600_000).len(), 1);
+    leader.kill();
+    let fence = match pair.record(&pair.standby_dir()) {
+        Some(Record::Leading { ticket, .. }) => ticket.position,
+        other => panic!("{other:?}"),
+    };
+    let (_, end) = seglog::recover(&pair.standby_dir()).unwrap();
+    assert_eq!(end.total_events, fence, "the lock itself is not journaled");
+    let mut command = Command::new(common::server_bin());
+    command
+        .args(["standby", "rollback-release", "--data-dir"])
+        .arg(pair.standby_dir())
+        .arg("--proof")
+        .arg(pair.root.join("release.json"));
+    let (code, _, err) = run(command);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("handed out jobs"), "{err}");
+    assert_eq!(pair.leaders(), (false, true));
+}
+
+/// A journal writer that never acknowledges the drain's barrier does not keep
+/// the source paused past the drain timeout.
+#[test]
+fn a_stalled_journal_does_not_outlast_the_drain_timeout() {
+    let pair = Pair::new("stalled");
+    let source = pair.source(&[
+        (CRASH, "source-journal-stalls"),
+        ("NANOBPMN_STANDBY_DRAIN_TIMEOUT_MS", "1000"),
+    ]);
+    create_n(source.port, 1);
+    pair.attach();
+    let (code, _, err) = pair.go_live(&[]);
+    assert_eq!(code, 1, "{err}");
+    until("the source serves again", || create(source.port).is_some());
+    assert_eq!(pair.leaders(), (true, false));
 }
 
 /// Refused at the attach already, and by the drain itself before anything is

@@ -50,6 +50,10 @@ pub enum Record {
         ticket: Ticket,
         /// The operator confirmed the source is stopped; no fence was proved.
         source_unreachable: bool,
+        /// It handed out a job under a soft lock, which the journal does not
+        /// show: a rollback would let the source hand it out again.
+        #[serde(default)]
+        activated: bool,
     },
     /// Former standby: gave the lead back before it wrote anything.
     RolledBack { ticket: Ticket },
@@ -112,6 +116,27 @@ pub fn load(dir: &Path) -> io::Result<Option<Record>> {
 pub fn store(dir: &Path, record: &Record) -> io::Result<()> {
     let raw = serde_json::to_vec_pretty(record).map_err(io::Error::other)?;
     write_atomic(dir, HANDOVER_NAME, &raw)
+}
+
+/// Durably notes on a leader after a go-live that it hands out jobs under
+/// soft locks, which are not journaled. A no-op on any other directory.
+pub fn note_activation(dir: &Path) -> io::Result<()> {
+    if let Some(Record::Leading {
+        ticket,
+        source_unreachable,
+        activated: false,
+    }) = load(dir)?
+    {
+        store(
+            dir,
+            &Record::Leading {
+                ticket,
+                source_unreachable,
+                activated: true,
+            },
+        )?;
+    }
+    Ok(())
 }
 
 /// The writer lock's file name in a history archive directory.
@@ -206,6 +231,7 @@ mod tests {
                 Record::Leading {
                     ticket: t(),
                     source_unreachable: false,
+                    activated: false,
                 },
                 true,
             ),
