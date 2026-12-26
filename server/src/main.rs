@@ -41737,24 +41737,7 @@ fn orphan_sweep_interval(raw: Option<&str>) -> std::time::Duration {
 }
 
 #[cfg(test)]
-mod orphan_sweep_interval_tests {
-    use std::time::Duration;
-
-    use super::{ORPHAN_SWEEP_INTERVAL, orphan_sweep_interval};
-
-    #[test]
-    fn parses_and_defaults() {
-        assert_eq!(orphan_sweep_interval(None), ORPHAN_SWEEP_INTERVAL);
-        assert_eq!(orphan_sweep_interval(Some("")), ORPHAN_SWEEP_INTERVAL);
-        assert_eq!(orphan_sweep_interval(Some("abc")), ORPHAN_SWEEP_INTERVAL);
-        assert_eq!(orphan_sweep_interval(Some("0")), ORPHAN_SWEEP_INTERVAL);
-        assert_eq!(orphan_sweep_interval(Some("5")), Duration::from_millis(100));
-        assert_eq!(
-            orphan_sweep_interval(Some(" 500 ")),
-            Duration::from_millis(500)
-        );
-    }
-}
+mod orphan_sweep_interval_tests;
 
 const OBSERVER_RECONCILE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(2000);
 
