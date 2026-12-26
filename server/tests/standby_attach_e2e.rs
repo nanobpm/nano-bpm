@@ -355,9 +355,11 @@ fn a_standby_attaches_to_a_loaded_source_and_holds_its_state_at_b() {
     );
 }
 
-/// Killing the standby, the source, or the connection (the source going
-/// away) mid-copy, then running again, resumes the pull and ends with a
-/// copy that verifies and recovers.
+/// Killing the standby mid-copy, then running again, resumes the same copy.
+/// Killing the source (and so the connection) mid-copy fails the pull; the
+/// restarted source holds nothing for the old copy, so it takes a new one
+/// rather than reuse the outbox (#4455 review). Both end with a copy that
+/// recovers and matches the source's.
 #[test]
 fn an_interrupted_pull_resumes_without_corruption() {
     let scratch = Scratch::new("resume");
@@ -399,11 +401,41 @@ fn an_interrupted_pull_resumes_without_corruption() {
         Err(basecopy::BaseCopyError::Incomplete)
     ));
 
-    // 2. Kill the source mid-copy (the standby's connection drops).
+    let matches_outbox = |dest: &Path, stdout: &str| {
+        let (_, recovery) = seglog::recover(dest).unwrap();
+        assert_eq!(recovery.total_events, base_position(stdout));
+        assert_eq!(
+            dump(&dest.join("read-model.sqlite")),
+            dump(&outbox.join("read-model.sqlite"))
+        );
+    };
+
+    // 2. Run it again: only what was not on disk yet moves.
+    let (code, stdout, stderr) = run(standby(&source.standby_url, &dest, &[], &[]));
+    assert_eq!(code, 0, "resumed standby attach: {stderr}");
+    let manifest = basecopy::verify_base_copy(&outbox).unwrap();
+    let total: u64 = manifest.files.iter().map(|f| f.bytes).sum();
+    let moved: u64 = stderr
+        .split_once("pulled (")
+        .and_then(|(_, r)| r.split_whitespace().next())
+        .and_then(|n| n.parse().ok())
+        .expect("bytes moved reported");
+    assert!(
+        moved < total,
+        "resumed: {moved} of {total} bytes moved: {stderr}"
+    );
+    matches_outbox(&dest, &stdout);
+
+    // 3. Kill the source mid-copy (the standby's connection drops).
+    let dest = scratch.0.join("standby-source-killed");
     let child = standby(&source.standby_url, &dest, &slow, &[])
         .spawn()
         .unwrap();
-    std::thread::sleep(Duration::from_millis(500));
+    let started = Instant::now();
+    while !partial(&dest) {
+        assert!(started.elapsed() < BUDGET, "the second pull started");
+        std::thread::sleep(Duration::from_millis(10));
+    }
     source.kill();
     let out = child.wait_with_output().unwrap();
     assert_ne!(
@@ -416,30 +448,20 @@ fn an_interrupted_pull_resumes_without_corruption() {
         Err(basecopy::BaseCopyError::Incomplete)
     ));
 
-    // 3. Restart the source on the same data and outbox; the pull resumes
-    //    the same copy and finishes.
+    // 4. Restart the source on the same data and outbox: it regenerates the
+    //    copy, and the pull over the old partial files ends with the new one.
+    let written = || {
+        std::fs::metadata(outbox.join(basecopy::MANIFEST_NAME))
+            .and_then(|m| m.modified())
+            .unwrap()
+    };
+    let old_copy = written();
     let source = Source::boot(&data, &outbox, &[]);
     let (code, stdout, stderr) = run(standby(&source.standby_url, &dest, &[], &[]));
-    assert_eq!(code, 0, "resumed standby attach: {stderr}");
-    // Only what was not on disk yet moved: the pull resumed the same copy.
-    let manifest = basecopy::verify_base_copy(&outbox).unwrap();
-    let total: u64 = manifest.files.iter().map(|f| f.bytes).sum();
-    let moved: u64 = stderr
-        .split_once("pulled (")
-        .and_then(|(_, r)| r.split_whitespace().next())
-        .and_then(|n| n.parse().ok())
-        .expect("bytes moved reported");
-    assert!(
-        moved < total,
-        "resumed: {moved} of {total} bytes moved: {stderr}"
-    );
-    let b = base_position(&stdout);
-    let (_, recovery) = seglog::recover(&dest).unwrap();
-    assert_eq!(recovery.total_events, b);
-    assert_eq!(
-        dump(&dest.join("read-model.sqlite")),
-        dump(&outbox.join("read-model.sqlite"))
-    );
+    assert_eq!(code, 0, "standby attach after a source restart: {stderr}");
+    assert_ne!(written(), old_copy, "a restarted source takes a new copy");
+    basecopy::verify_base_copy(&outbox).unwrap();
+    matches_outbox(&dest, &stdout);
 }
 
 /// A missing or wrong secret, a source without a secret, a newer source and

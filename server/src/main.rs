@@ -3567,11 +3567,10 @@ impl ServerImpl {
         // follower reclaims hot RAM exactly like its leader.
         let mut spill_config: Option<SpillConfig> = None;
         if var_cfg.is_some() || cold_cfg.is_some() {
-            let path = var_cfg.as_ref().and_then(|(p, _)| p.clone()).or_else(|| {
-                resolve_data_paths()
-                    .1
-                    .map(|db| db.with_file_name("var-spill.sqlite"))
-            });
+            let path = var_cfg
+                .as_ref()
+                .and_then(|(p, _)| p.clone())
+                .or_else(|| resolve_data_paths().1.map(|db| var_spill_path(&db)));
             let location = path
                 .as_deref()
                 .map(|p| format!(", store {}", p.display()))
@@ -9688,7 +9687,7 @@ fn spill_from_env() -> Option<(Option<PathBuf>, VarSpillCfg)> {
     if !on {
         return None;
     }
-    let path = db.map(|db| db.with_file_name("var-spill.sqlite"));
+    let path = db.map(|db| var_spill_path(&db));
     let cfg = if adaptive {
         let high = std::env::var("NANOBPMN_VAR_SPILL_MB")
             .ok()
@@ -42766,18 +42765,20 @@ async fn main() {
     // `standby follow` (or another node) on any of them is refused, including
     // a read-model directory split from the journal's by `NANOBPMN_READ_DB`
     // (#4455 review).
-    let _data_dir_locks: Vec<std::fs::File> =
-        serving_lock_dirs(journal_path.as_deref(), db_path.as_deref())
-            .iter()
-            .map(|dir| {
-                nano_server_storage::basecopy_transfer::lock_data_dir_for_serving(dir)
-                    .unwrap_or_else(|e| {
-                        tracing::error!("refusing to start: {e}");
-                        eprintln!("nanobpm: refusing to start: {e}");
-                        std::process::exit(2);
-                    })
-            })
-            .collect();
+    let _data_dir_locks: Vec<std::fs::File> = serving_lock_dirs(
+        journal_path.as_deref(),
+        db_path.as_deref(),
+        partition_count_from_env() as u64,
+    )
+    .iter()
+    .map(|dir| {
+        nano_server_storage::basecopy_transfer::lock_data_dir_for_serving(dir).unwrap_or_else(|e| {
+            tracing::error!("refusing to start: {e}");
+            eprintln!("nanobpm: refusing to start: {e}");
+            std::process::exit(2);
+        })
+    })
+    .collect();
     // Validated under the lock, so a concurrent `standby attach` cannot
     // start a pull here between the check and the lock (#4455 review).
     base_copy_trigger::check_restored_copies(journal_path.as_deref(), db_path.as_deref());
@@ -42817,11 +42818,7 @@ async fn main() {
             let varstore: Option<Arc<varstore::VarStore>> = if varstore::lean_snapshot_enabled()
                 && seglog::segmented_enabled()
             {
-                let dir = journal_path
-                    .parent()
-                    .map(std::path::Path::to_path_buf)
-                    .unwrap_or_else(|| std::path::PathBuf::from("."));
-                let path = dir.join("var-store.sqlite");
+                let path = var_store_path(&journal_path);
                 match varstore::VarStore::open(Some(&path)) {
                     Ok(vs) => {
                         base_copy_trigger::pin_store("var-store.sqlite", &path);
@@ -45564,11 +45561,44 @@ fn resolve_data_paths() -> (Option<PathBuf>, Option<PathBuf>) {
     }
 }
 
-/// The distinct directories a serving node must lock: the journal's and the
-/// read-model database's (they differ when `NANOBPMN_READ_DB` points
-/// elsewhere). An in-memory run (no journal) locks nothing. Duplicates are
-/// removed so one directory is locked once.
-fn serving_lock_dirs(journal: Option<&Path>, db: Option<&Path>) -> Vec<PathBuf> {
+/// The variable spill store beside the read-model database `db`.
+fn var_spill_path(db: &Path) -> PathBuf {
+    db.with_file_name("var-spill.sqlite")
+}
+
+/// The lean-snapshot variable store beside the journal.
+fn var_store_path(journal: &Path) -> PathBuf {
+    journal.with_file_name("var-store.sqlite")
+}
+
+/// Every top-level journal and store file a serving node may open for
+/// writing, built with the same helpers the open sites use. A new store file
+/// beside the journal or the database belongs in this list, so
+/// [`serving_lock_dirs`] covers it. All partitions are listed, owned or not:
+/// ownership is not resolved yet when the locks are taken.
+fn serving_store_files(journal: &Path, db: Option<&Path>, partitions: u64) -> Vec<PathBuf> {
+    let mut files = vec![
+        journal.to_path_buf(),
+        journal.with_file_name(seglog::ACTIVE_NAME),
+        var_store_path(journal),
+    ];
+    if let Some(db) = db {
+        let shards = std::iter::once(db.to_path_buf())
+            .chain((0..partitions).filter_map(|p| shard_db_path(Some(db), p, false)));
+        for shard in shards {
+            files.push(ReadStore::terminal_archive_path(&shard));
+            files.push(shard);
+        }
+        files.push(var_spill_path(db));
+    }
+    files
+}
+
+/// The distinct directories a serving node must lock: those of every file in
+/// [`serving_store_files`] (the journal's and the read-model database's differ
+/// when `NANOBPMN_READ_DB` points elsewhere). An in-memory run (no journal)
+/// locks nothing. Duplicates are removed so one directory is locked once.
+fn serving_lock_dirs(journal: Option<&Path>, db: Option<&Path>, partitions: u64) -> Vec<PathBuf> {
     let Some(journal) = journal else {
         return Vec::new();
     };
@@ -45585,9 +45615,10 @@ fn serving_lock_dirs(journal: Option<&Path>, db: Option<&Path>) -> Vec<PathBuf> 
     };
     let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let mut dirs: Vec<PathBuf> = Vec::new();
-    for file in std::iter::once(journal).chain(db) {
-        for d in [parent(file), parent(&resolve_file_symlinks(file))] {
-            if !dirs.iter().any(|x| canon(x) == canon(&d)) {
+    let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    for file in serving_store_files(journal, db, partitions) {
+        for d in [parent(&file), parent(&resolve_file_symlinks(&file))] {
+            if seen.insert(canon(&d)) {
                 dirs.push(d);
             }
         }
