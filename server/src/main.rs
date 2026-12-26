@@ -112,6 +112,7 @@ mod secrets;
 mod security_gate;
 mod security_mapping;
 mod sequence_flows_read;
+mod serving_lock_dirs;
 mod stub_impls;
 
 // Cross-crate peer-uplink integration tests. `peer` moved into
@@ -224,6 +225,7 @@ use crate::journal::{Commit, ExportBatch, Journal, SharedWriter};
 use crate::partition::Partitions;
 use crate::read_authz::ReadFamily;
 use crate::readstore::{ExportOutcome, ProjectionSink, ReadModel, ReadStore};
+use crate::serving_lock_dirs::{serving_lock_dirs, var_spill_path, var_store_path};
 
 /// Default long-poll window (ms) when a client passes `requestTimeout` 0.
 const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 5_000;
@@ -3567,11 +3569,10 @@ impl ServerImpl {
         // follower reclaims hot RAM exactly like its leader.
         let mut spill_config: Option<SpillConfig> = None;
         if var_cfg.is_some() || cold_cfg.is_some() {
-            let path = var_cfg.as_ref().and_then(|(p, _)| p.clone()).or_else(|| {
-                resolve_data_paths()
-                    .1
-                    .map(|db| db.with_file_name("var-spill.sqlite"))
-            });
+            let path = var_cfg
+                .as_ref()
+                .and_then(|(p, _)| p.clone())
+                .or_else(|| resolve_data_paths().1.map(|db| var_spill_path(&db)));
             let location = path
                 .as_deref()
                 .map(|p| format!(", store {}", p.display()))
@@ -9688,7 +9689,7 @@ fn spill_from_env() -> Option<(Option<PathBuf>, VarSpillCfg)> {
     if !on {
         return None;
     }
-    let path = db.map(|db| db.with_file_name("var-spill.sqlite"));
+    let path = db.map(|db| var_spill_path(&db));
     let cfg = if adaptive {
         let high = std::env::var("NANOBPMN_VAR_SPILL_MB")
             .ok()
@@ -42659,6 +42660,26 @@ async fn main() {
     memory::enable_background_thread();
     // Resolve where the journal (durable event log) and read-model database live.
     let (journal_path, db_path) = resolve_data_paths();
+    // Every data directory is exclusive for the whole process: a running
+    // `standby follow` (or another node) on any of them is refused, including
+    // a read-model directory split from the journal's by `NANOBPMN_READ_DB`
+    // (#4455 review).
+    let _data_dir_locks: Vec<std::fs::File> = serving_lock_dirs(
+        journal_path.as_deref(),
+        db_path.as_deref(),
+        partition_count_from_env() as u64,
+    )
+    .iter()
+    .map(|dir| {
+        nano_server_storage::basecopy_transfer::lock_data_dir_for_serving(dir).unwrap_or_else(|e| {
+            tracing::error!("refusing to start: {e}");
+            eprintln!("nanobpm: refusing to start: {e}");
+            std::process::exit(2);
+        })
+    })
+    .collect();
+    // Validated under the lock, so a concurrent `standby attach` cannot
+    // start a pull here between the check and the lock (#4455 review).
     base_copy_trigger::check_restored_copies(journal_path.as_deref(), db_path.as_deref());
     // A standby source (#4330) opens the internal listener on a single node.
     let standby_source =
@@ -42696,11 +42717,7 @@ async fn main() {
             let varstore: Option<Arc<varstore::VarStore>> = if varstore::lean_snapshot_enabled()
                 && seglog::segmented_enabled()
             {
-                let dir = journal_path
-                    .parent()
-                    .map(std::path::Path::to_path_buf)
-                    .unwrap_or_else(|| std::path::PathBuf::from("."));
-                let path = dir.join("var-store.sqlite");
+                let path = var_store_path(&journal_path);
                 match varstore::VarStore::open(Some(&path)) {
                     Ok(vs) => {
                         base_copy_trigger::pin_store("var-store.sqlite", &path);
@@ -43188,7 +43205,11 @@ async fn main() {
                         // Never delete a segment the read model has not yet
                         // projected: bound compaction by the exporter watermark
                         // as well as the snapshot.
-                        let watermark = covered.min(store.compaction_watermark());
+                        // ...and by a standby's segment hold (#4331), which
+                        // releases itself past its byte budget.
+                        let watermark = covered
+                            .min(store.compaction_watermark())
+                            .min(standby::compaction_floor(&shared));
                         // Compaction archives (decodes + deflates) whole sealed
                         // segments: blocking file I/O that can run for minutes
                         // under a large backlog, so it runs on the blocking pool,
@@ -47800,3 +47821,6 @@ mod exporting_phase_error_tests;
 // Per-family search handlers (ADR 0073). Declared last so every
 // `macro_rules!` above is in textual scope for the moved handlers.
 mod search;
+
+#[cfg(test)]
+mod serving_lock_dirs_tests;

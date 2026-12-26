@@ -2819,6 +2819,45 @@ pub fn read_partition_chunk(
     from: u64,
     to: u64,
 ) -> io::Result<Vec<Event>> {
+    let tagged = shared.partitions();
+    read_chunk_with(shared, partition, from, to, |path, tail| {
+        if tagged == 0 {
+            read_segment_with(path, tail, decode_journal_event).map(|(events, _)| events)
+        } else {
+            read_segment_events_tagged_with(path, tagged, tail)
+                .map(|t| only_partition(t, partition))
+        }
+    })
+}
+
+/// [`read_partition_chunk`] of the single-partition log, as whole journal
+/// records (event plus `operationReference`), for the standby tail (ADR 0074
+/// section 3, #4331): the standby journals what the source journaled.
+pub fn read_records_chunk(
+    shared: &SegShared,
+    from: u64,
+    to: u64,
+) -> io::Result<Vec<nanobpmn_engine_core::Record>> {
+    if shared.partitions() != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "the record tail reads the single-partition log only",
+        ));
+    }
+    read_chunk_with(shared, 0, from, to, |path, tail| {
+        read_segment_with(path, tail, decode_record_json).map(|(records, _)| records)
+    })
+}
+
+/// The one chunk reader behind [`read_partition_chunk`] and
+/// [`read_records_chunk`]: `read` decodes one segment file.
+fn read_chunk_with<T>(
+    shared: &SegShared,
+    partition: u64,
+    from: u64,
+    to: u64,
+    read: impl Fn(&Path, TailPolicy) -> io::Result<Vec<T>>,
+) -> io::Result<Vec<T>> {
     if from >= to {
         return Ok(Vec::new());
     }
@@ -2833,14 +2872,6 @@ pub fn read_partition_chunk(
             io::ErrorKind::InvalidInput,
             format!("partition {partition} is not tracked by this log"),
         ));
-    };
-    let read = |path: &Path, tail: TailPolicy| -> io::Result<Vec<Event>> {
-        if single {
-            read_segment_with(path, tail, decode_journal_event).map(|(events, _)| events)
-        } else {
-            read_segment_events_tagged_with(path, num_partitions, tail)
-                .map(|tagged| only_partition(tagged, partition))
-        }
     };
     let active_start_now = || {
         if single {
@@ -2897,7 +2928,7 @@ pub fn read_partition_chunk(
     }
     let skip = usize::try_from(from - seg_start).unwrap_or(usize::MAX);
     let take = usize::try_from(to - from).unwrap_or(usize::MAX);
-    let chunk: Vec<Event> = events.into_iter().skip(skip).take(take).collect();
+    let chunk: Vec<T> = events.into_iter().skip(skip).take(take).collect();
     if chunk.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::Interrupted,

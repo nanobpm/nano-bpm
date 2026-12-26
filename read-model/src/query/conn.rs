@@ -107,6 +107,7 @@ impl ReadPool {
         )?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         super::step_budget::install(&mut conn)?;
+        crate::backend::size_statement_cache(&conn);
         Ok(conn)
     }
 

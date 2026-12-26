@@ -2,6 +2,8 @@ use std::collections::BTreeSet;
 
 /// #3133: identity replication across failover and snapshot recovery.
 mod identity_replication;
+/// #4497: a gap in the durable log is never applied across.
+mod log_gap;
 
 use nanobpmn_engine_core::ProcessBuilder;
 
@@ -9310,6 +9312,149 @@ async fn retire_drains_in_flight_work_and_fails_closed_past_the_bound() {
         tokio::time::timeout(std::time::Duration::from_secs(5), engine.lifecycle_shared())
             .await
             .expect("fan-out proceeds after the swap");
+}
+
+/// #4497 (review): the chunk writes of a snapshot being received run on the
+/// inbound RPC's task, outside the engine lifecycle lock. A crash must wait for
+/// a chunk write already under way and refuse every later one, so nothing
+/// writes into the durable directory after `crash` returns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_crash_drains_a_paused_snapshot_chunk_write_and_refuses_later_ones() {
+    use tokio::io::AsyncWriteExt;
+
+    let raft_dir = unique_log_dir("4497-receive-crash");
+    let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+    let member =
+        RaftPartition::bootstrap_single_durable(0, 0, "n0".to_string(), engine.clone(), &raft_dir)
+            .await
+            .expect("boot a durable member");
+
+    // A real first chunk through openraft's receive path: the stream stays
+    // open (`done: false`) and its handle outlives the RPC.
+    let chunk = |offset: u64, data: &[u8]| openraft::raft::InstallSnapshotRequest {
+        vote: Vote::new_committed(99, 9),
+        meta: SnapshotMeta {
+            last_log_id: None,
+            last_membership: StoredMembership::default(),
+            snapshot_id: "4497".into(),
+        },
+        offset,
+        data: data.to_vec(),
+        done: false,
+    };
+    member
+        .raft
+        .install_snapshot(chunk(0, b"first"))
+        .await
+        .expect("the first chunk is received");
+    let incoming = std::fs::read_dir(member.snapshot_dir())
+        .expect("snapshot dir")
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.to_string_lossy().contains("incoming-"))
+        .expect("the receive opened its incoming file");
+    // The chunk is acknowledged before it lands; pausing the gate ahead of it
+    // would park the next RPC on it.
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while std::fs::read(&incoming).expect("read the partial") != b"first" {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the first chunk lands");
+    // A handle a paused RPC task still holds across the crash.
+    let held_path = member.snapshot_dir().join("incoming-held.tmp");
+    let mut held = SnapshotFile::receiving(
+        std::fs::File::create(&held_path).expect("create the held body"),
+        held_path.clone(),
+        InFlightSnapshot::register(&Arc::default(), &held_path),
+        member.receive_gate(),
+    );
+    held.write_all(b"live").await.expect("a live member writes");
+    held.flush().await.expect("a live member writes");
+
+    // Pause a chunk write inside the member's gate; the RPC's next chunk is
+    // acknowledged and queues behind it.
+    let (entered_tx, entered) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let gate = member.receive_gate();
+    let paused = std::thread::spawn(move || {
+        gate.write(|| {
+            entered_tx.send(()).expect("signal");
+            released.recv().expect("release");
+            Ok(())
+        })
+    });
+    entered.recv().expect("the write is under way");
+    member
+        .raft
+        .install_snapshot(chunk(5, b"second"))
+        .await
+        .expect("the second chunk is acknowledged");
+
+    let member = Arc::new(member);
+    let crash = tokio::spawn({
+        let member = Arc::clone(&member);
+        async move { member.crash().await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(
+        !crash.is_finished(),
+        "crash must wait for the chunk write already under way"
+    );
+    release.send(()).expect("release the paused write");
+    paused.join().expect("join").expect("a started write lands");
+    crash.await.expect("join").expect("a joined crash");
+
+    // The queued chunk either landed before the crash returned or never will.
+    let at_crash = std::fs::read(&incoming).expect("read the partial");
+    assert!(
+        at_crash == b"first" || at_crash == b"firstsecond",
+        "{at_crash:?}"
+    );
+    // The resumed RPC's handle can no longer write.
+    let resumed = async {
+        held.write_all(b"late").await?;
+        held.flush().await
+    };
+    assert!(resumed.await.is_err(), "a late chunk write is refused");
+    assert_eq!(std::fs::read(&held_path).expect("read"), b"live");
+    assert_eq!(std::fs::read(&incoming).expect("read"), at_crash);
+
+    drop(member);
+    shutdown_engine(engine).await;
+    let _ = std::fs::remove_dir_all(&raft_dir);
+}
+
+/// The receive body honours the seek/overwrite contract openraft's chunked
+/// receive relies on, including a write larger than one gated chunk.
+#[tokio::test]
+async fn a_received_body_writes_at_the_sought_offset() {
+    use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+
+    let dir = unique_log_dir("4497-gated-body");
+    std::fs::create_dir_all(&dir).expect("dir");
+    let path = dir.join("incoming-1.tmp");
+    let mut body = SnapshotFile::receiving(
+        std::fs::File::create(&path).expect("create"),
+        path.clone(),
+        InFlightSnapshot::register(&Arc::default(), &path),
+        Arc::default(),
+    );
+    let mut expected: Vec<u8> = (0..5 * 1024 * 1024_u32).map(|i| (i % 251) as u8).collect();
+    body.write_all(&expected).await.expect("write");
+    // A re-sent chunk at an earlier offset, with the last write outstanding.
+    assert_eq!(
+        body.seek(std::io::SeekFrom::Start(7)).await.expect("seek"),
+        7
+    );
+    body.write_all(b"again").await.expect("rewrite");
+    expected[7..12].copy_from_slice(b"again");
+    // No flush: `into_parts` itself waits for the acknowledged write.
+    let (file, _, _in_flight) = body.into_parts().await.expect("into parts");
+    drop(file);
+    assert!(std::fs::read(&path).expect("read") == expected);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// #1473 (review): `begin_receiving_snapshot` holds the member's

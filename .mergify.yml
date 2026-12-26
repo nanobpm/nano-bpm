@@ -194,8 +194,8 @@ merge_protections:
           - check-skipped=console (typecheck + test)
       # Intermittent-test age gate (#2531): report-only (passes) unless the
       # repo variable INTERMITTENT_GATE_ENFORCE=true, when it fails while an
-      # open `intermittent-test` issue is older than 3 days (a PR closing it
-      # is exempt). Never change-gated; skipped only on push to main.
+      # open `intermittent-test` issue is older than 3 days, counted from its
+      # creation or latest reopen (a PR closing it is exempt). Never change-gated; skipped only on push to main.
       - or:
           - check-success=intermittent-tests (age gate)
           - check-skipped=intermittent-tests (age gate)

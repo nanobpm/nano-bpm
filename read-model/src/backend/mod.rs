@@ -47,3 +47,24 @@ pub(crate) mod wasm;
 pub(crate) use native::{open_connection, wal_autocheckpoint_pages};
 #[cfg(all(feature = "wasm", not(feature = "native")))]
 pub(crate) use wasm::{open_connection, wal_autocheckpoint_pages};
+
+/// Statements each read-model connection keeps prepared (#4515).
+///
+/// Every query and projection write goes through rusqlite's per-connection
+/// LRU statement cache (`prepare_cached`). rusqlite's default holds 16
+/// statements, while one export cycles through far more distinct statements
+/// than that, so the LRU evicted each one just before it was needed again and
+/// every event re-compiled its SQL: adding one statement to the hot path
+/// halved the projection's throughput, and under steady load the export
+/// backlog (and search visibility lag) grew without bound. The capacity sits
+/// well above the number of distinct cached statements in the crate, so the
+/// steady state compiles nothing; `statement_cache_tests` fails if it stops
+/// doing so.
+pub(crate) const STATEMENT_CACHE_CAPACITY: usize = 512;
+
+/// Sizes `conn`'s statement cache to [`STATEMENT_CACHE_CAPACITY`]. Every
+/// long-lived connection the read model opens calls it, so none falls back to
+/// rusqlite's default.
+pub(crate) fn size_statement_cache(conn: &rusqlite::Connection) {
+    conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
+}

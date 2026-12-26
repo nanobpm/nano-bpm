@@ -40,6 +40,8 @@ mod cold_jobs_latency_tests;
 mod cold_jobs_tests;
 mod export_window;
 mod open_waits;
+#[cfg(test)]
+mod statement_cache_tests;
 pub use audit::{AuditLogRow, fetch_audit_logs};
 #[cfg(test)]
 mod shared_wait_tests;
@@ -54,7 +56,7 @@ pub use open_waits::{
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 55;
+const SCHEMA_VERSION: i64 = 56;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -256,6 +258,29 @@ const COVERAGE_BOUNDARY_PENDING: i64 = -1;
 const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
     "message_start_subscriptions_backfill_pending";
 
+/// How many export batches `export_clock` keeps (#4331): the newest ones, so
+/// the table stays bounded on every node, standby source or not.
+#[cfg(not(test))]
+const EXPORT_CLOCK_KEEP: i64 = 262_144;
+#[cfg(test)]
+const EXPORT_CLOCK_KEEP: i64 = 4;
+/// How far past [`EXPORT_CLOCK_KEEP`] the table may grow before it is pruned
+/// back, so pruning is amortized: one ordered walk of `EXPORT_CLOCK_SLACK`
+/// rows every `EXPORT_CLOCK_SLACK` batches, never a walk of the retained
+/// window on every export (#4455 review).
+#[cfg(not(test))]
+const EXPORT_CLOCK_SLACK: i64 = 4_096;
+#[cfg(test)]
+const EXPORT_CLOCK_SLACK: i64 = 2;
+/// `meta` key: the journal position from which `export_clock` has continuous
+/// coverage (#4455 review). A tail may start only here or at a recorded batch
+/// end above it. Set to the preserved cursor when an older store is upgraded
+/// (no times were recorded before it) and raised as pruning drops old batches.
+const EXPORT_CLOCK_FLOOR_KEY: &str = "export_clock_floor";
+/// `meta` key: the number of rows in `export_clock`, kept so pruning needs no
+/// count scan.
+const EXPORT_CLOCK_ROWS_KEY: &str = "export_clock_rows";
+
 /// The content fingerprint of [`SCHEMA`] as of the current [`SCHEMA_VERSION`].
 ///
 /// This is **only** a CI/test drift assertion — the guard test
@@ -264,7 +289,7 @@ const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = -6447326217333441400;
+const SCHEMA_FINGERPRINT: i64 = -6088030316736198431;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -507,6 +532,14 @@ CREATE TABLE incidents (
     sweep_resolved         INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL);
+-- The projection time of each export batch (ADR 0074 section 3, #4331): the
+-- batch ending at journal position `end_position` was projected with
+-- `now_ms`. A standby source sends it with the tail, so the standby projects
+-- the same events with the same time. Pruned below the compaction floor.
+CREATE TABLE export_clock (
+    end_position INTEGER PRIMARY KEY,
+    now_ms       INTEGER NOT NULL
+);
 -- A ProcessDefinitionSuspensionChanged projected BEFORE its definition's
 -- ProcessDeployed (a live transition overtaking a peer's startup seed, #2177).
 -- Retained under the same position/revision guard and merged into
@@ -1409,6 +1442,12 @@ fn create_fresh_schema(conn: &Connection) -> rusqlite::Result<()> {
          ON CONFLICT(k) DO UPDATE SET v = excluded.v",
         [],
     )?;
+    // #4331: a fresh store has clock coverage from position 0.
+    conn.execute(
+        "INSERT INTO meta (k, v) VALUES (?1, 0), (?2, 0) \
+         ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+        params![EXPORT_CLOCK_FLOOR_KEY, EXPORT_CLOCK_ROWS_KEY],
+    )?;
     // #2715: a store created with the tombstone table covers every archived
     // record. Explicit, so an absent marker can mean "unknown" (fail closed).
     conn.execute(
@@ -1780,6 +1819,24 @@ fn archive_correlation_upsert(cols: &str, select: &str, source: &str) -> String 
 /// v5: #3241 (`sequence_flow_ids_taken`).
 const TERMINAL_ARCHIVE_BACKFILL_VERSION: i64 = 5;
 
+/// #4331: an upgraded store recorded no batch times before now, so its clock
+/// coverage starts at its preserved cursor (the boundary anchor a base copy
+/// of an idle upgraded source tails from). Idempotent: it only fills absent
+/// keys, so it runs both before the schema version is published and on every
+/// current-version open (#4455 review: an interrupted upgrade).
+fn ensure_export_clock_meta(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO meta (k, v) \
+         SELECT ?1, v FROM meta WHERE k = 'exported_position'",
+        params![EXPORT_CLOCK_FLOOR_KEY],
+    )?;
+    conn.execute(
+        "INSERT OR IGNORE INTO meta (k, v) SELECT ?1, COUNT(*) FROM export_clock",
+        params![EXPORT_CLOCK_ROWS_KEY],
+    )?;
+    Ok(())
+}
+
 /// Ends a `BEGIN IMMEDIATE` transaction: COMMIT on `Ok`, ROLLBACK on any
 /// error — including a failed COMMIT (e.g. `SQLITE_BUSY`/IO on an attached
 /// archive), which otherwise leaves the shared connection inside an open
@@ -1898,6 +1955,78 @@ fn attach_archive(conn: &Connection, archive: &Path) -> rusqlite::Result<()> {
     tuned
 }
 
+/// The connection an open store's exports capture terminal instances through
+/// (#4515): the read-model file with the terminal archive attached for as long
+/// as the connection lives.
+///
+/// `ATTACH` and `DETACH` expire every prepared statement of the connection
+/// they run on. Capturing on the projection's own connection attached the
+/// archive once per hold, so each export re-compiled every projection and
+/// capture statement, re-read the archive's schema and hot pages and rebuilt
+/// its WAL index: a fixed cost per batch, which lets the projection fall
+/// behind under a steady load of small batches.
+///
+/// Closing it never checkpoints: a hold discards it (after an error, or when
+/// the archive file was replaced) under the shard write lock, where copying
+/// back an archive WAL of any size would stall the projection. Only
+/// [`CaptureSlot`]'s drop, with no lock held by anyone, allows that.
+struct CaptureConnection {
+    conn: Connection,
+    /// The archive file attached to `conn` ([`file_identity`]).
+    archive: Option<(u64, u64)>,
+}
+
+impl CaptureConnection {
+    fn open(path: &Path, archive: &Path) -> rusqlite::Result<Self> {
+        use rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE as NO_CKPT;
+        let conn = backend::open_connection(Some(path))?;
+        conn.set_db_config(NO_CKPT, true)?;
+        attach_archive(&conn, archive)?;
+        Ok(Self {
+            conn,
+            archive: file_identity(archive),
+        })
+    }
+
+    /// Whether the file at `archive` is still the attached one. A store whose
+    /// archive was replaced must reopen it: rows written to the old file would
+    /// be lost.
+    fn is_current(&self, archive: &Path) -> bool {
+        self.archive.is_some() && self.archive == file_identity(archive)
+    }
+}
+
+/// The store's [`CaptureConnection`], `None` until the first capture and after
+/// a failed one.
+struct CaptureSlot(HeldMutex<Option<CaptureConnection>>);
+
+impl Drop for CaptureSlot {
+    /// The store is closing: let its capture connection checkpoint the archive
+    /// and remove its `-wal`/`-shm` files, as any last connection does.
+    fn drop(&mut self) {
+        use rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE as NO_CKPT;
+        if let Some(c) = &*self.0.lock().unwrap_or_else(|e| e.into_inner()) {
+            let _ = c.conn.set_db_config(NO_CKPT, false);
+        }
+    }
+}
+
+/// The identity of the file at `path`, `None` when it cannot be read.
+fn file_identity(path: &Path) -> Option<(u64, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Some((meta.dev(), meta.ino()))
+    }
+    // Elsewhere an open database file cannot be replaced.
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        Some((0, 0))
+    }
+}
+
 /// Detaches the archive [`attach_archive`] attached, without checkpointing its
 /// WAL (closing a database's last connection otherwise does), and restores the
 /// connection's auto-checkpoint threshold. Best-effort: the next attach fails
@@ -1922,6 +2051,8 @@ fn detach_archive(conn: &Connection) {
 struct ArchiveCheckpointer<'a> {
     archive: &'a Path,
     conn: Option<Connection>,
+    /// Whether the last checkpoint left no frame to copy.
+    copied_all: bool,
 }
 
 impl<'a> ArchiveCheckpointer<'a> {
@@ -1929,6 +2060,7 @@ impl<'a> ArchiveCheckpointer<'a> {
         Self {
             archive,
             conn: None,
+            copied_all: false,
         }
     }
 
@@ -1949,7 +2081,42 @@ impl<'a> ArchiveCheckpointer<'a> {
         }
     }
 
+    /// [`Self::run`], but only once the archive's WAL has grown to the size at
+    /// which a read-model WAL is checkpointed anyway
+    /// ([`backend::wal_autocheckpoint_pages`]). Every copy-back costs two
+    /// fsyncs and rewrites the same hot index pages, so doing it after each
+    /// export batch made small batches pay a fixed I/O price per batch
+    /// (#4515). The archived commits are durable in the WAL (`FULL`) either
+    /// way, and the WAL stays bounded by the threshold.
+    fn run_when_grown(&mut self) {
+        let bytes = u64::try_from(backend::wal_autocheckpoint_pages())
+            .unwrap_or(0)
+            .saturating_mul(4096);
+        self.run_when_grown_to(bytes);
+    }
+
+    /// [`Self::run_when_grown`] with a threshold of `bytes`.
+    fn run_when_grown_to(&mut self, bytes: u64) {
+        let mut wal = self.archive.as_os_str().to_owned();
+        wal.push("-wal");
+        if std::fs::metadata(&wal).map_or(0, |m| m.len()) < bytes {
+            return;
+        }
+        self.run();
+        // A fully copied WAL keeps its file size while another connection has
+        // it open, which would trip the gate on every later pass: shrink it.
+        // Nothing is left to copy, so this only holds the writer lock for the
+        // truncation, and it gives up at once when anything else holds it.
+        #[cfg(feature = "native")]
+        if self.copied_all
+            && let Some(conn) = &self.conn
+        {
+            truncate_wal_fail_fast(conn);
+        }
+    }
+
     fn checkpoint(&mut self) -> rusqlite::Result<()> {
+        self.copied_all = false;
         use rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE as NO_CKPT;
         let conn = match self.conn.take() {
             Some(c) => c,
@@ -1966,6 +2133,7 @@ impl<'a> ArchiveCheckpointer<'a> {
                 Ok((r.get(1)?, r.get(2)?))
             })?;
         conn.set_db_config(NO_CKPT, frames != copied)?;
+        self.copied_all = frames == copied;
         self.conn = Some(conn);
         Ok(())
     }
@@ -2000,7 +2168,7 @@ fn shared_column_list(
     table: &str,
 ) -> rusqlite::Result<String> {
     let columns_of = |schema: &str| -> rusqlite::Result<Vec<String>> {
-        let mut stmt = conn.prepare(&format!(
+        let mut stmt = conn.prepare_cached(&format!(
             "PRAGMA {schema}.table_info(\"{}\")",
             table.replace('"', "\"\"")
         ))?;
@@ -4222,7 +4390,9 @@ fn backfill_terminal_rows(conn: &Connection) -> rusqlite::Result<()> {
     discard_abandoned_capture_rows(
         conn,
         "terminal_archive",
-        &format!("SELECT key FROM main.process_instances WHERE {terminal}"),
+        // Correlated with the mark `m`: a primary-key seek per mark, not a
+        // scan of every terminal instance.
+        &format!("SELECT key FROM main.process_instances WHERE key = m.key AND {terminal}"),
         &[],
         usize::MAX,
     )?;
@@ -4710,16 +4880,41 @@ fn capture_terminal_hold(
     if !terminal_captures_pending(conn)? {
         return Ok(CaptureHold::default());
     }
+    attach_archive(conn, archive)?;
+    let held = capture_attached_hold(conn, max_rows);
+    detach_archive(conn);
+    held
+}
+
+/// [`capture_terminal_hold`] on a connection that already has the archive
+/// attached ([`attach_archive`], which also turned auto-checkpointing off, so
+/// neither commit below copies a WAL back under the projection locks).
+fn capture_attached_hold(conn: &Connection, max_rows: usize) -> rusqlite::Result<CaptureHold> {
+    if !table_exists(conn, "terminal_capture")? || !terminal_captures_pending(conn)? {
+        return Ok(CaptureHold::default());
+    }
     let terminal_sql = format!(
         "SELECT 1 FROM main.process_instances WHERE key = ?1 AND {}",
         evictable_terminal_predicate("state")
     );
-    attach_archive(conn, archive)?;
     // (key, new stage or None = forget the row, new cursor)
     let mut progress: Vec<(i64, Option<i64>, Option<i64>)> = Vec::new();
     // Keys whose queued parent retraction this hold carried out.
     let mut retracted: Vec<i64> = Vec::new();
     let mut rows = 0usize;
+    // Each table's shared column list, read once per hold: a `PRAGMA
+    // table_info` per captured instance expired the connection's prepared
+    // statements, so every statement of the hold re-compiled per instance
+    // and the capture cost grew with the batch (#4515).
+    let mut columns: std::collections::BTreeMap<&str, String> = std::collections::BTreeMap::new();
+    let mut cols_of = |conn: &Connection, table: &'static str| -> rusqlite::Result<String> {
+        if let Some(c) = columns.get(table) {
+            return Ok(c.clone());
+        }
+        let c = shared_column_list(conn, "main", "terminal_archive", table)?;
+        columns.insert(table, c.clone());
+        Ok(c)
+    };
     let copied = (|| -> rusqlite::Result<i64> {
         // The progress is only valid in the epoch it was made in.
         let epoch = sync_capture_epoch(conn)?;
@@ -4835,20 +5030,14 @@ fn capture_terminal_hold(
                         break;
                     }
                     if stage == TERMINAL_CAPTURE_PARENT_STAGE {
-                        let cols = shared_column_list(
-                            conn,
-                            "main",
-                            "terminal_archive",
-                            "process_instances",
-                        )?;
-                        rows += conn.execute(
-                            &format!(
+                        let cols = cols_of(conn, "process_instances")?;
+                        rows += conn
+                            .prepare_cached(&format!(
                                 "INSERT OR REPLACE INTO terminal_archive.process_instances \
                                  ({cols}) SELECT {cols} FROM main.process_instances \
                                  WHERE key = ?1"
-                            ),
-                            params![key],
-                        )?;
+                            ))?
+                            .execute(params![key])?;
                         conn.prepare_cached(&format!(
                             "DELETE FROM terminal_archive.{CAPTURE_INCOMPLETE} WHERE key = ?1"
                         ))?
@@ -4867,27 +5056,66 @@ fn capture_terminal_hold(
                         continue;
                     };
                     let limit = max_rows.saturating_sub(rows).max(1);
-                    // `rowid` is signed: the first page has no lower bound
-                    // (`>= i64::MIN`), later pages seek past the last one.
-                    let (op, from) = match cursor {
-                        None => (">=", i64::MIN),
-                        Some(c) => (">", c),
+                    // The first page has no lower bound, later pages seek past
+                    // the last one. `?2` stays bound either way, so both
+                    // shapes take the same parameters. The first page leaves
+                    // the bound out rather than binding `i64::MIN`: SQLite
+                    // re-prepares a rowid range on a bound value every run,
+                    // and the first page is the one every instance takes
+                    // (#4515).
+                    let (lower, from) = match cursor {
+                        None => ("?2 IS NOT NULL", 0),
+                        Some(c) => ("rowid > ?2", c),
                     };
-                    let (n, last): (i64, Option<i64>) = conn.query_row(
+                    // The rows left to copy, bounded-stepped through a statement SQLite
+                    // keeps prepared. A page cut by a bound `LIMIT ?` or
+                    // ordered by `ORDER BY` with a bound parameter is
+                    // re-prepared on every run, defeating the statement cache
+                    // (#4515), so the common case (the rest fits the budget)
+                    // uses neither: it copies every remaining row at once.
+                    // Stepped, not `COUNT(*)`: at most `limit + 1` rows are
+                    // visited, so an oversized history is not rescanned in
+                    // full by every hold (quadratic in its size).
+                    let remaining = rowids_page(
+                        conn,
                         &format!(
-                            "SELECT COUNT(*), MAX(rowid) FROM (SELECT rowid FROM main.{table} \
-                             WHERE instance_key = ?1 AND rowid {op} ?2 ORDER BY rowid LIMIT ?3)"
+                            "SELECT rowid FROM main.{table} WHERE instance_key = ?1 AND {lower}"
                         ),
-                        params![key, from, limit as i64],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )?;
-                    let Some(last) = last else {
+                        params![key, from],
+                        limit.saturating_add(1),
+                    )?
+                    .len();
+                    if remaining == 0 {
                         stage += 1;
                         cursor = None;
                         continue;
+                    }
+                    let fits = remaining <= limit;
+                    let (n, last, upper) = if fits {
+                        (remaining, 0, "?3 IS NOT NULL")
+                    } else {
+                        // An instance history larger than the hold's budget:
+                        // cut the page by stepping an ordered cursor. Only
+                        // oversized instances take this path, at most once
+                        // per hold.
+                        let page = rowids_page(
+                            conn,
+                            &format!(
+                                "SELECT rowid FROM main.{table} \
+                                 WHERE instance_key = ?1 AND {lower} ORDER BY rowid"
+                            ),
+                            params![key, from],
+                            limit,
+                        )?;
+                        let Some(&last) = page.last() else {
+                            stage += 1;
+                            cursor = None;
+                            continue;
+                        };
+                        (page.len(), last, "rowid <= ?3")
                     };
-                    let cols = shared_column_list(conn, "main", "terminal_archive", table)?;
-                    let range = format!("instance_key = ?1 AND rowid {op} ?2 AND rowid <= ?3");
+                    let cols = cols_of(conn, table)?;
+                    let range = format!("instance_key = ?1 AND {lower} AND {upper}");
                     let sql = if *table == "correlated_message_subscriptions" {
                         // Keep an archived history row's `rowid` (see
                         // [`archive_correlation_upsert`]).
@@ -4905,9 +5133,10 @@ fn capture_terminal_hold(
                              SELECT {cols} FROM main.{table} WHERE {range}"
                         )
                     };
-                    conn.execute(&sql, params![key, from, last])?;
-                    rows = rows.saturating_add(n.max(0) as usize);
-                    if (n.max(0) as usize) < limit {
+                    conn.prepare_cached(&sql)?
+                        .execute(params![key, from, last])?;
+                    rows = rows.saturating_add(n);
+                    if fits {
                         stage += 1;
                         cursor = None;
                     } else {
@@ -4920,46 +5149,36 @@ fn capture_terminal_hold(
         })();
         commit_or_rollback(conn, body)
     })();
-    detach_archive(conn);
     let epoch = copied?;
     if !progress.is_empty() {
         // #4467 review: this small commit runs under the projection locks, so
-        // it must not copy back the main WAL inline; the next commit with the
-        // threshold restored does that, as for any projection commit.
-        conn.pragma_update(None, "wal_autocheckpoint", 0)?;
-        let committed = (|| -> rusqlite::Result<()> {
-            conn.execute_batch("BEGIN IMMEDIATE")?;
-            let body = (|| -> rusqlite::Result<()> {
-                let mut update = conn.prepare_cached(
-                    "UPDATE main.terminal_capture SET stage = ?2, cursor = ?3, epoch = ?4 \
+        // it must not copy back the main WAL inline (auto-checkpointing is off
+        // while the archive is attached); the projection's next commit does.
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let body = (|| -> rusqlite::Result<()> {
+            let mut update = conn.prepare_cached(
+                "UPDATE main.terminal_capture SET stage = ?2, cursor = ?3, epoch = ?4 \
                  WHERE key = ?1",
-                )?;
-                let mut forget =
-                    conn.prepare_cached("DELETE FROM main.terminal_capture WHERE key = ?1")?;
-                for &(key, stage, cursor) in &progress {
-                    match stage {
-                        Some(stage) => update.execute(params![key, stage, cursor, epoch])?,
-                        None => forget.execute(params![key])?,
-                    };
-                }
-                for &key in &retracted {
-                    conn.prepare_cached("DELETE FROM main.meta WHERE k = ?1")?
-                        .execute(params![format!("{ARCHIVE_PARENT_RETRACTION_PREFIX}{key}")])?;
-                }
-                if let Some(&(last, _, _)) = progress.last() {
-                    conn.prepare_cached("INSERT OR REPLACE INTO main.meta (k, v) VALUES (?1, ?2)")?
-                        .execute(params![TERMINAL_CAPTURE_ROTOR_KEY, last])?;
-                }
-                Ok(())
-            })();
-            commit_or_rollback(conn, body)
+            )?;
+            let mut forget =
+                conn.prepare_cached("DELETE FROM main.terminal_capture WHERE key = ?1")?;
+            for &(key, stage, cursor) in &progress {
+                match stage {
+                    Some(stage) => update.execute(params![key, stage, cursor, epoch])?,
+                    None => forget.execute(params![key])?,
+                };
+            }
+            for &key in &retracted {
+                conn.prepare_cached("DELETE FROM main.meta WHERE k = ?1")?
+                    .execute(params![format!("{ARCHIVE_PARENT_RETRACTION_PREFIX}{key}")])?;
+            }
+            if let Some(&(last, _, _)) = progress.last() {
+                conn.prepare_cached("INSERT OR REPLACE INTO main.meta (k, v) VALUES (?1, ?2)")?
+                    .execute(params![TERMINAL_CAPTURE_ROTOR_KEY, last])?;
+            }
+            Ok(())
         })();
-        conn.pragma_update(
-            None,
-            "wal_autocheckpoint",
-            backend::wal_autocheckpoint_pages(),
-        )?;
-        committed?;
+        commit_or_rollback(conn, body)?;
     }
     Ok(CaptureHold {
         rows,
@@ -5019,12 +5238,48 @@ fn archived_independently(table: &str) -> bool {
     table == "correlated_message_subscriptions"
 }
 
+/// The most rowids [`discard_abandoned_capture_rows`] holds in memory at once,
+/// whatever its caller's total limit (the bulk copies pass none).
+const DISCARD_CHUNK_ROWS: usize = TERMINAL_CAPTURE_HOLD_ROWS;
+
+#[cfg(test)]
+thread_local! {
+    /// The longest page [`rowids_page`] built on this thread.
+    static LARGEST_ROWIDS_PAGE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The first `limit` rowids `sql` yields. The page is cut by stepping the
+/// cursor, never by a bound `LIMIT ?`, which makes SQLite re-prepare the
+/// statement on every run and so defeats the statement cache (#4515).
+fn rowids_page(
+    conn: &Connection,
+    sql: &str,
+    params: &[&dyn rusqlite::ToSql],
+    limit: usize,
+) -> rusqlite::Result<Vec<i64>> {
+    let mut stmt = conn.prepare_cached(sql)?;
+    let mut rows = stmt.query(params)?;
+    let mut page = Vec::new();
+    while page.len() < limit {
+        let Some(row) = rows.next()? else { break };
+        page.push(row.get(0)?);
+    }
+    #[cfg(test)]
+    LARGEST_ROWIDS_PAGE.with(|m| m.set(m.get().max(page.len())));
+    Ok(page)
+}
+
 /// Deletes, at most `limit` rows, the dependent archive rows an abandoned
 /// first capture left behind (#4467 review): rows of keys selected by
 /// `keys_sql` that are marked [`CAPTURE_INCOMPLETE`] while `schema` lacks
 /// their instance row. A stale mark under an archived parent never deletes a
 /// complete history. Correlation rows are archived independently of the
 /// instance and stay. Returns the number of rows deleted.
+///
+/// The rows go in chunks of [`DISCARD_CHUNK_ROWS`], so memory stays bounded
+/// even without a `limit`. The abandoned captures are walked once, however
+/// many chunks their rows take. A `keys_sql` selecting from a large table is
+/// correlated with the mark `m.key`, so it is a seek per mark.
 fn discard_abandoned_capture_rows(
     conn: &Connection,
     schema: &str,
@@ -5032,30 +5287,60 @@ fn discard_abandoned_capture_rows(
     params: &[&dyn rusqlite::ToSql],
     limit: usize,
 ) -> rusqlite::Result<usize> {
+    discard_abandoned_in_chunks(conn, schema, keys_sql, params, limit, DISCARD_CHUNK_ROWS)
+}
+
+/// [`discard_abandoned_capture_rows`] with an explicit chunk size.
+fn discard_abandoned_in_chunks(
+    conn: &Connection,
+    schema: &str,
+    keys_sql: &str,
+    params: &[&dyn rusqlite::ToSql],
+    limit: usize,
+    chunk_rows: usize,
+) -> rusqlite::Result<usize> {
     if capture_incomplete_filter(conn, schema, "instance_key")?.is_empty() {
         return Ok(0);
     }
+    // One pass over the abandoned captures: the cursor visits each key once
+    // and stays open across the deletes, which never touch a table it reads.
+    let mut keys = conn.prepare_cached(&format!(
+        "SELECT m.key FROM {schema}.{CAPTURE_INCOMPLETE} m WHERE m.key IN ({keys_sql}) \
+         AND NOT EXISTS (SELECT 1 FROM {schema}.process_instances p WHERE p.key = m.key)"
+    ))?;
+    // No bound `LIMIT ?` (SQLite re-prepares such a statement on every run,
+    // #4515): each chunk of doomed rowids is read through a cached cursor,
+    // then deleted one by one through a cached statement.
+    let tables: Vec<(String, String)> = TERMINAL_ARCHIVE_DEP_TABLES
+        .into_iter()
+        .filter(|table| !archived_independently(table))
+        .map(|table| {
+            (
+                format!("SELECT rowid FROM {schema}.{table} WHERE instance_key = ?1"),
+                format!("DELETE FROM {schema}.{table} WHERE rowid = ?1"),
+            )
+        })
+        .collect();
     let mut deleted = 0usize;
-    for table in TERMINAL_ARCHIVE_DEP_TABLES {
-        if table == "correlated_message_subscriptions" {
-            continue;
+    let mut keys = keys.query(params)?;
+    while let Some(row) = keys.next()? {
+        let key: i64 = row.get(0)?;
+        for (select, delete) in &tables {
+            loop {
+                let chunk = limit.saturating_sub(deleted).min(chunk_rows);
+                if chunk == 0 {
+                    return Ok(deleted);
+                }
+                let doomed = rowids_page(conn, select, params![key], chunk)?;
+                let mut delete = conn.prepare_cached(delete)?;
+                for rowid in &doomed {
+                    deleted = deleted.saturating_add(delete.execute(params![rowid])?);
+                }
+                if doomed.len() < chunk {
+                    break;
+                }
+            }
         }
-        let left = limit.saturating_sub(deleted);
-        if left == 0 {
-            break;
-        }
-        let n = conn.execute(
-            &format!(
-                "DELETE FROM {schema}.{table} WHERE rowid IN (SELECT rowid FROM \
-                 {schema}.{table} WHERE instance_key IN \
-                 (SELECT m.key FROM {schema}.{CAPTURE_INCOMPLETE} m WHERE m.key IN ({keys_sql}) AND NOT EXISTS \
-                 (SELECT 1 FROM {schema}.process_instances p WHERE p.key = m.key)) \
-                 LIMIT {})",
-                i64::try_from(left).unwrap_or(i64::MAX)
-            ),
-            params,
-        )?;
-        deleted = deleted.saturating_add(n);
     }
     Ok(deleted)
 }
@@ -5069,11 +5354,10 @@ fn capture_incomplete_filter(
     column: &str,
 ) -> rusqlite::Result<String> {
     let exists = conn
-        .query_row(
-            &format!("SELECT 1 FROM {schema}.sqlite_master WHERE type = 'table' AND name = ?1"),
-            params![CAPTURE_INCOMPLETE],
-            |_| Ok(()),
-        )
+        .prepare_cached(&format!(
+            "SELECT 1 FROM {schema}.sqlite_master WHERE type = 'table' AND name = ?1"
+        ))?
+        .query_row(params![CAPTURE_INCOMPLETE], |_| Ok(()))
         .optional()?
         .is_some();
     Ok(if exists {
@@ -5159,8 +5443,9 @@ fn mint_capture_epoch() -> i64 {
 
 /// Runs up to `max_holds` capture holds on `archive`, each through `hold`
 /// (which takes and releases the locks itself), stopping once nothing is
-/// pending, and checkpoints the archive's WAL between and after them. The
-/// caller holds neither lock. Returns whether capture work is left.
+/// pending, and checkpoints the archive's WAL between and after them once it
+/// has grown ([`ArchiveCheckpointer::run_when_grown`]; always when `max_holds`
+/// is 0). The caller holds neither lock. Returns whether capture work is left.
 fn drain_terminal_captures_with(
     archive: &Path,
     max_holds: usize,
@@ -5169,7 +5454,7 @@ fn drain_terminal_captures_with(
     let mut checkpointer = ArchiveCheckpointer::new(archive);
     for _ in 0..max_holds {
         let held = hold();
-        checkpointer.run();
+        checkpointer.run_when_grown();
         if !held?.pending {
             return Ok(false);
         }
@@ -7273,6 +7558,10 @@ pub struct ReadStore {
     /// them queue behind each other and never take a reader an indexed search
     /// needs. `None` for an in-memory store.
     pub(crate) scan_pool: Option<crate::query::conn::ReadPool>,
+    /// The connection terminal captures run on ([`CaptureConnection`]), opened
+    /// by the first capture. Lock order: write lock, then this; never taken
+    /// while holding `conn`.
+    capture_conn: CaptureSlot,
     pub(crate) conn: HeldMutex<Connection>,
     /// In-process write-coordination lock shared by the two independent SQLite
     /// writers on this shard's WAL file: the exporter (`export`, on `conn`) and
@@ -7331,6 +7620,57 @@ pub struct ReadStore {
     /// no path), which SQLite reports with an empty file name. Captured once
     /// so opening the search connection never takes the shared `conn` mutex.
     search_file: Option<String>,
+}
+
+/// [`ReadStore::export_clock_tail`]'s snapshot (#4331).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportClockTail {
+    /// The store's exported cursor at the snapshot.
+    pub exported: u64,
+    /// `(end_position, now_ms)` of the batches after the requested position.
+    pub batches: Vec<(u64, u64)>,
+}
+
+/// Counts `inserted` new `export_clock` rows and, once the table holds more
+/// than `EXPORT_CLOCK_KEEP + EXPORT_CLOCK_SLACK` rows, drops the oldest down
+/// to `EXPORT_CLOCK_KEEP` and raises the coverage floor to the oldest kept
+/// batch end (#4331, #4455 review). Amortized: the ordered walk covers only
+/// the rows being dropped.
+fn prune_export_clock(tx: &rusqlite::Transaction<'_>, inserted: i64) -> rusqlite::Result<()> {
+    let rows: i64 = tx.query_row(
+        "INSERT INTO meta (k, v) VALUES (?1, ?2) \
+         ON CONFLICT(k) DO UPDATE SET v = v + excluded.v RETURNING v",
+        params![EXPORT_CLOCK_ROWS_KEY, inserted],
+        |r| r.get(0),
+    )?;
+    if rows <= EXPORT_CLOCK_KEEP + EXPORT_CLOCK_SLACK {
+        return Ok(());
+    }
+    let drop = rows - EXPORT_CLOCK_KEEP;
+    // The oldest kept end: the first row after the `drop` oldest.
+    let Some(new_floor) = tx
+        .query_row(
+            "SELECT end_position FROM export_clock ORDER BY end_position LIMIT 1 OFFSET ?1",
+            params![drop],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?
+    else {
+        return Ok(());
+    };
+    let deleted = tx.execute(
+        "DELETE FROM export_clock WHERE end_position < ?1",
+        params![new_floor],
+    )? as i64;
+    tx.execute(
+        "UPDATE meta SET v = MAX(v, ?2) WHERE k = ?1",
+        params![EXPORT_CLOCK_FLOOR_KEY, new_floor],
+    )?;
+    tx.execute(
+        "UPDATE meta SET v = v - ?2 WHERE k = ?1",
+        params![EXPORT_CLOCK_ROWS_KEY, deleted],
+    )?;
+    Ok(())
 }
 
 /// Result of projecting a batch of events into the read model.
@@ -7414,6 +7754,7 @@ impl ReadStore {
             path: path.map(|p| p.to_path_buf()),
             archive_path,
             search_conn: HeldMutex::new("agent search connection", None),
+            capture_conn: CaptureSlot(HeldMutex::new("terminal capture connection", None)),
             read_pool: search_file.clone().map(|file| {
                 crate::query::conn::ReadPool::new(file, crate::query::conn::read_pool_size())
             }),
@@ -7708,6 +8049,9 @@ impl ReadStore {
             // a run crashed mid-restore; mint their keys on every open (an
             // index probe for `decision_instance_key = 0`, a no-op normally).
             assign_decision_instance_keys(conn)?;
+            // #4455 review: an upgrade interrupted after publishing the
+            // version must still get its clock metadata.
+            ensure_export_clock_meta(conn)?;
             return Ok(());
         }
         // Older (or legacy fingerprint-only) database: migrate forward without
@@ -7922,6 +8266,13 @@ impl ReadStore {
         if stored_version.is_none_or(|v| v < PROCESS_DEFINITION_IS_LATEST_SCHEMA_VERSION) {
             refresh_all_process_latest(conn)?;
         }
+        conn.execute(
+            "INSERT OR IGNORE INTO meta (k, v) VALUES ('exported_position', 0)",
+            [],
+        )?;
+        // Before the version is published, so an interrupted upgrade never
+        // leaves a current-version store without clock metadata (#4455 review).
+        ensure_export_clock_meta(conn)?;
         let new_version = stored_version.map_or(SCHEMA_VERSION, |v| v.max(SCHEMA_VERSION));
         conn.execute(
             "INSERT INTO meta (k, v) VALUES ('schema_version', ?1) \
@@ -7937,6 +8288,7 @@ impl ReadStore {
             "INSERT OR IGNORE INTO meta (k, v) VALUES ('exported_position', 0)",
             [],
         )?;
+        ensure_export_clock_meta(conn)?;
         Ok(())
     }
 
@@ -7952,6 +8304,105 @@ impl ReadStore {
             )
             .unwrap_or(0);
         v.max(0) as usize
+    }
+
+    /// The recorded export batches ending after journal position `after`, in
+    /// order, as `(end_position, now_ms)`: each batch covers the positions
+    /// after the previous batch's end through its own (ADR 0074 section 3,
+    /// #4331). At most `limit` batches. A standby source sends them with the
+    /// tail so the standby projects each batch with the source's time.
+    pub fn export_clock_after(
+        &self,
+        after: u64,
+        limit: usize,
+    ) -> rusqlite::Result<Vec<(u64, u64)>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare_cached(
+            "SELECT end_position, now_ms FROM export_clock \
+             WHERE end_position > ?1 ORDER BY end_position LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                i64::try_from(after).unwrap_or(i64::MAX),
+                i64::try_from(limit).unwrap_or(i64::MAX)
+            ],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?.max(0) as u64,
+                    r.get::<_, i64>(1)?.max(0) as u64,
+                ))
+            },
+        )?;
+        rows.collect()
+    }
+
+    /// The projection time of the latest export batch ending at or before
+    /// `pos` (#4331), if any batch is recorded there.
+    pub fn export_clock_at_or_before(&self, pos: u64) -> rusqlite::Result<Option<u64>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.query_row(
+            "SELECT now_ms FROM export_clock WHERE end_position <= ?1 \
+             ORDER BY end_position DESC LIMIT 1",
+            params![pos as i64],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+        .map(|v| v.map(|n| n.max(0) as u64))
+    }
+
+    /// One consistent snapshot for a standby tail from `after` (#4331, #4455
+    /// review): `None` when the clocks no longer cover `after` (it is below the
+    /// coverage floor, or neither the floor nor a recorded batch end), else
+    /// the exported cursor and at most `limit` batches ending after `after`.
+    /// Read in one transaction under the connection lock, so a concurrent
+    /// export cannot prune the batches between the check and the read.
+    pub fn export_clock_tail(
+        &self,
+        after: u64,
+        limit: usize,
+    ) -> rusqlite::Result<Option<ExportClockTail>> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        let meta = |k: &str| -> rusqlite::Result<u64> {
+            Ok(tx
+                .query_row("SELECT v FROM meta WHERE k = ?1", params![k], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .optional()?
+                .unwrap_or(0)
+                .max(0) as u64)
+        };
+        let floor = meta(EXPORT_CLOCK_FLOOR_KEY)?;
+        let exported = meta("exported_position")?;
+        let after_i = i64::try_from(after).unwrap_or(i64::MAX);
+        let covered = after == floor
+            || (after > floor
+                && tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM export_clock WHERE end_position = ?1)",
+                    params![after_i],
+                    |r| r.get::<_, bool>(0),
+                )?);
+        if !covered {
+            return Ok(None);
+        }
+        let batches = {
+            let mut stmt = tx.prepare_cached(
+                "SELECT end_position, now_ms FROM export_clock \
+                 WHERE end_position > ?1 ORDER BY end_position LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(
+                params![after_i, i64::try_from(limit).unwrap_or(i64::MAX)],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?.max(0) as u64,
+                        r.get::<_, i64>(1)?.max(0) as u64,
+                    ))
+                },
+            )?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        tx.commit()?;
+        Ok(Some(ExportClockTail { exported, batches }))
     }
 
     /// The exporting phase this shard's exporter last recorded (#3276), and
@@ -8182,11 +8633,25 @@ impl ReadStore {
             return Ok(());
         }
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        conn.execute(
-            "UPDATE meta SET v = v + ?1 WHERE k = 'exported_position'",
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        let cursor: i64 = tx.query_row(
+            "UPDATE meta SET v = v + ?1 WHERE k = 'exported_position' RETURNING v",
             params![n as i64],
+            |r| r.get(0),
         )?;
+        // #4455 review: the cursor moved without a batch time, so no recorded
+        // clock covers the skipped range. Re-anchor the clock coverage at the
+        // new cursor in the same transaction, so a tail from it (a base copy
+        // of an idle reseeded source) is covered and no tail can step across
+        // the untimed gap.
+        tx.execute("DELETE FROM export_clock", [])?;
+        tx.execute(
+            "INSERT INTO meta (k, v) VALUES (?1, ?2), (?3, 0) \
+             ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+            params![EXPORT_CLOCK_FLOOR_KEY, cursor, EXPORT_CLOCK_ROWS_KEY],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -8278,8 +8743,10 @@ impl ReadStore {
     }
 
     /// Runs up to `max_holds` bounded terminal-capture holds (#4467), taking
-    /// and releasing the write lock and the connection around each one, so a
-    /// large instance history never holds them for longer than one hold.
+    /// and releasing the write lock around each one, so a large instance
+    /// history never holds it for longer than one hold. The holds run on their
+    /// own connection ([`CaptureConnection`], #4515), so they neither block
+    /// readers of `conn` nor expire the projection's prepared statements.
     /// Returns whether capture work is left. A no-op without an archive.
     pub fn drain_terminal_captures(&self, max_holds: usize) -> rusqlite::Result<bool> {
         let Some(archive) = self.archive_path.as_deref() else {
@@ -8287,8 +8754,29 @@ impl ReadStore {
         };
         drain_terminal_captures_with(archive, max_holds, || {
             let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-            capture_terminal_hold(&conn, archive, TERMINAL_CAPTURE_HOLD_ROWS)
+            // A `file:` URI may name a database only `conn` can see
+            // ([`search_file_for`]): capture on `conn` itself then.
+            let Some(path) = self.path.as_deref().filter(|_| self.search_file.is_some()) else {
+                let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+                return capture_terminal_hold(&conn, archive, TERMINAL_CAPTURE_HOLD_ROWS);
+            };
+            let mut slot = self
+                .capture_conn
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let current = slot.take().filter(|c| c.is_current(archive));
+            let capture = match current {
+                Some(c) => c,
+                None => CaptureConnection::open(path, archive)?,
+            };
+            let held = capture_attached_hold(&capture.conn, TERMINAL_CAPTURE_HOLD_ROWS);
+            // Keep the connection only while it is known good: after an error
+            // the next hold starts from a fresh one.
+            if held.is_ok() {
+                *slot = Some(capture);
+            }
+            held
         })
     }
 
@@ -8459,7 +8947,7 @@ impl ReadStore {
         // position — the cursor before this batch plus its offset. Read inside
         // the same transaction that advances the cursor, so it is exact.
         let base: i64 = tx
-            .query_row(
+            .cquery_row(
                 "SELECT v FROM meta WHERE k = 'exported_position'",
                 [],
                 |r| r.get(0),
@@ -8559,6 +9047,18 @@ impl ReadStore {
             "UPDATE meta SET v = v + ?1 WHERE k = 'exported_position'",
             params![events.len() as i64],
         )?;
+        // #4331: the batch's projection time at the cursor it ends at, for a
+        // standby tail. An overlap that moved no cursor keeps the first time.
+        if !events.is_empty() {
+            let inserted = tx.execute(
+                "INSERT OR IGNORE INTO export_clock (end_position, now_ms) \
+                 SELECT v, ?1 FROM meta WHERE k = 'exported_position'",
+                params![now as i64],
+            )?;
+            if inserted > 0 {
+                prune_export_clock(&tx, inserted as i64)?;
+            }
+        }
         tx.commit()?;
         Ok((terminal_keys, inflight_delta))
     }
@@ -9164,6 +9664,17 @@ impl ReadStore {
         &self,
         state: &nanobpmn_engine_core::State,
     ) -> rusqlite::Result<bool> {
+        self.backfill_pending_event_waits_at(state, now_ms())
+    }
+
+    /// [`Self::backfill_pending_event_waits`], stamping rows with `now`
+    /// instead of this node's clock: a standby passes the source's
+    /// projection time, so its history carries the source's dates (#4331).
+    pub fn backfill_pending_event_waits_at(
+        &self,
+        state: &nanobpmn_engine_core::State,
+        now: u64,
+    ) -> rusqlite::Result<bool> {
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction()?;
@@ -9191,7 +9702,7 @@ impl ReadStore {
             .optional()?
             .is_some();
         if start_pending {
-            project_message_start_subscriptions_from_state(&tx, state, now_ms())?;
+            project_message_start_subscriptions_from_state(&tx, state, now)?;
             tx.execute(
                 "DELETE FROM meta WHERE k = ?1",
                 params![MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY],
@@ -9542,6 +10053,7 @@ impl ReadStore {
         };
         let conn = Connection::open(path)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        backend::size_statement_cache(&conn);
         // The same threshold as the main connection, which [`detach_archive`]
         // restores.
         conn.pragma_update(
@@ -15268,7 +15780,7 @@ fn project_message_start_subscriptions_from_state(
 ) -> rusqlite::Result<()> {
     // Seeded rows reflect every event below the cursor: that is their floor.
     let cursor: i64 = tx
-        .query_row(
+        .cquery_row(
             "SELECT v FROM meta WHERE k = 'exported_position'",
             [],
             |r| r.get(0),
@@ -15561,7 +16073,7 @@ fn job_event_is_stale(
         return Ok(true);
     }
     let last: Option<i64> = tx
-        .query_row(
+        .cquery_row(
             "SELECT last_event_position FROM jobs WHERE key = ?1",
             params![job_key as i64],
             |r| r.get(0),
@@ -15886,7 +16398,7 @@ fn project_message_correlation(
         // record a row with an empty message name / correlation key that
         // would silently corrupt `searchCorrelatedMessageSubscriptions`.
         let captured: Option<(String, String, bool, Option<String>)> = tx
-            .query_row(
+            .cquery_row(
                 "SELECT message_name, correlation_key, non_interrupting, business_id \
                  FROM message_subscriptions WHERE subscription_key = ?1",
                 params![subscription_key as i64],
@@ -16380,7 +16892,7 @@ fn terminal_transition_key(
     // so it is a genuine transition for archive capture and engine
     // retirement (#3707 review). The gauge delta is unaffected.
     let row: Option<(i64, i64)> = tx
-        .query_row(
+        .cquery_row(
             "SELECT state, sweep_retired FROM process_instances WHERE key = ?1",
             params![instance_key as i64],
             |r| Ok((r.get(0)?, r.get(1)?)),
@@ -16438,7 +16950,7 @@ fn project_event(
                 )?;
                 // Below the snapshot replay floor: already in the adopted
                 // buffer, so re-staging would duplicate its tokens.
-                let floor: i64 = tx.query_row(
+                let floor: i64 = tx.cquery_row(
                     "SELECT floor FROM staged_signal_generation WHERE subscription = ?1",
                     params![*subscription_key as i64],
                     |r| r.get(0),
@@ -16590,7 +17102,7 @@ fn project_event(
             let (def_key, version): (String, i32) = if *process_definition_key != 0 {
                 (process_definition_key.to_string(), *version)
             } else {
-                tx.query_row(
+                tx.cquery_row(
                     "SELECT key, version FROM process_definitions WHERE process_id = ?1 \
                      ORDER BY version DESC LIMIT 1",
                     params![process_id],
@@ -17167,7 +17679,7 @@ fn project_event(
             ..
         } => {
             let captured: Option<PacedCapture> = tx
-                .query_row(
+                .cquery_row(
                     "SELECT instance_key, element_instance_key, element_id, message_name, \
                      correlation_key, business_id, business_id_captured \
                      FROM paced_message_correlations \
@@ -17581,7 +18093,7 @@ fn project_event(
             // write below is `WHERE key = ?1`, so that stays a clean no-op rather
             // than an error that would roll back the whole export batch.
             let apply_transition = tx
-                .query_row(
+                .cquery_row(
                     "SELECT 1 FROM jobs WHERE key = ?1",
                     params![*job_key as i64],
                     |_| Ok(()),
@@ -18576,7 +19088,7 @@ fn project_event(
             let target_key_str = target_process_definition_key.to_string();
             let target_key_i = *target_process_definition_key as i64;
             let target_version: i32 = tx
-                .query_row(
+                .cquery_row(
                     "SELECT version FROM process_definitions WHERE key = ?1",
                     params![target_key_i],
                     |r| r.get::<_, i32>(0),
@@ -18686,7 +19198,7 @@ fn project_event(
                 }
                 let t = tmp(target_id);
                 let (t_name, t_type): (Option<String>, String) = tx
-                    .query_row(
+                    .cquery_row(
                         "SELECT element_name, element_type FROM definition_elements \
                          WHERE process_definition_key = ?1 AND element_id = ?2",
                         params![target_key_i, target_id],
@@ -19918,6 +20430,7 @@ impl ReadStore {
                     | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )?;
             conn.busy_timeout(std::time::Duration::from_secs(5))?;
+            backend::size_statement_cache(&conn);
             *slot = Some(conn);
         }
         Ok(AgentSearchGuard::Own(slot))
@@ -26222,6 +26735,159 @@ mod definition_xml_tests {
     /// with this process's clock, so a standby projecting a transferred batch
     /// writes the dates the source wrote. The thread clock is pinned to a
     /// different value to prove no site falls back to it.
+    /// #4331: every export batch records the time it was projected with at the
+    /// position it ends at, and an overlapping re-ship keeps the first time.
+    #[test]
+    fn export_clock_records_each_batch_time_at_its_end() {
+        let store = ReadStore::open(None).unwrap();
+        assert!(store.export_clock_tail(0, 1).unwrap().is_some());
+        store
+            .export_at_time(Some(0), &[&created_event(1), &created_event(2)], 100)
+            .unwrap();
+        store
+            .export_at_time(Some(2), &[&created_event(3)], 200)
+            .unwrap();
+        // Overlap: positions 2..3 re-shipped later, with another time.
+        store
+            .export_at_time(Some(1), &[&created_event(2), &created_event(3)], 999)
+            .unwrap();
+        store
+            .export_at_time(
+                Some(3),
+                &[&Event::ProcessInstanceCompleted { instance_key: 1 }],
+                300,
+            )
+            .unwrap();
+        assert_eq!(
+            store.export_clock_after(0, 10).unwrap(),
+            vec![(2, 100), (3, 200), (4, 300)]
+        );
+        assert_eq!(store.export_clock_after(2, 1).unwrap(), vec![(3, 200)]);
+        assert!(store.export_clock_tail(3, 1).unwrap().is_some());
+        assert!(store.export_clock_tail(1, 1).unwrap().is_none());
+        assert_eq!(
+            store.export_clock_tail(2, 10).unwrap(),
+            Some(super::ExportClockTail {
+                exported: 4,
+                batches: vec![(3, 200), (4, 300)]
+            })
+        );
+    }
+
+    /// #4455 review: an untimed cursor advance (the reseed's planted cursor)
+    /// re-anchors clock coverage at the new cursor, so an idle reseeded source
+    /// can be tailed from its cursor, and never across the untimed gap.
+    #[test]
+    fn advance_exported_anchors_clock_coverage_at_the_new_cursor() {
+        let store = ReadStore::open(None).unwrap();
+        store.advance_exported(500).unwrap();
+        let tail = store.export_clock_tail(500, 10).unwrap();
+        assert_eq!(
+            tail,
+            Some(crate::ExportClockTail {
+                exported: 500,
+                batches: Vec::new()
+            })
+        );
+        assert!(store.export_clock_tail(0, 10).unwrap().is_none());
+    }
+
+    /// #4331: `export_clock` keeps only the newest `EXPORT_CLOCK_KEEP` batches,
+    /// so it stays bounded; an older position loses its boundary.
+    #[test]
+    fn export_clock_is_bounded() {
+        let store = ReadStore::open(None).unwrap();
+        for i in 0..10u64 {
+            store
+                .export_at_time(Some(i), &[&created_event(i + 1)], 1_000 + i)
+                .unwrap();
+        }
+        let kept = store.export_clock_after(0, 100).unwrap();
+        assert!(kept.len() as i64 >= super::EXPORT_CLOCK_KEEP);
+        assert!(kept.len() as i64 <= super::EXPORT_CLOCK_KEEP + super::EXPORT_CLOCK_SLACK);
+        assert_eq!(kept.last(), Some(&(10, 1_009)));
+        assert!(store.export_clock_tail(2, 1).unwrap().is_none());
+        // #4455 review: position 0 lost its clock coverage with the pruned
+        // batches, so a copy at 0 must be retaken rather than tail with the
+        // first kept batch's later time.
+        assert!(store.export_clock_tail(0, 1).unwrap().is_none());
+        // The oldest kept batch end is the new coverage floor.
+        let (first, _) = kept[0];
+        assert!(store.export_clock_tail(first, 1).unwrap().is_some());
+    }
+
+    /// #4455 review: a store upgraded from before `export_clock` existed
+    /// (v55) keeps its cursor; the clock coverage starts there, so a base
+    /// copy of an idle upgraded source can tail from that cursor.
+    #[test]
+    fn upgraded_store_anchors_clock_coverage_at_its_cursor() {
+        let path = std::env::temp_dir().join(format!(
+            "nanobpm-export-clock-upgrade-{}.sqlite",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            store
+                .export_at_time(Some(0), &[&created_event(1), &created_event(2)], 100)
+                .unwrap();
+            // Simulate the v55 shape: no clock table, no coverage keys.
+            let conn = store.conn.lock().unwrap();
+            conn.execute_batch(
+                "DROP TABLE export_clock; \
+                 DELETE FROM meta WHERE k IN ('export_clock_floor', 'export_clock_rows'); \
+                 UPDATE meta SET v = 55 WHERE k = 'schema_version';",
+            )
+            .unwrap();
+        }
+        let store = ReadStore::open(Some(&path)).unwrap();
+        assert_eq!(store.exported_position(), 2);
+        assert_eq!(
+            store.export_clock_tail(2, 10).unwrap(),
+            Some(super::ExportClockTail {
+                exported: 2,
+                batches: vec![]
+            })
+        );
+        assert!(store.export_clock_tail(0, 10).unwrap().is_none());
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// #4455 review: an upgrade interrupted after it published the current
+    /// schema version but before it wrote the clock metadata must still
+    /// anchor coverage at the cursor on the next (fast-path) open.
+    #[test]
+    fn interrupted_upgrade_still_anchors_clock_coverage() {
+        let path = std::env::temp_dir().join(format!(
+            "nanobpm-export-clock-interrupted-{}.sqlite",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            store
+                .export_at_time(Some(0), &[&created_event(1), &created_event(2)], 100)
+                .unwrap();
+            let conn = store.conn.lock().unwrap();
+            conn.execute_batch(
+                "DELETE FROM export_clock; \
+                 DELETE FROM meta WHERE k IN ('export_clock_floor', 'export_clock_rows');",
+            )
+            .unwrap();
+        }
+        let store = ReadStore::open(Some(&path)).unwrap();
+        assert_eq!(
+            store.export_clock_tail(2, 10).unwrap(),
+            Some(super::ExportClockTail {
+                exported: 2,
+                batches: vec![]
+            })
+        );
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
     #[test]
     fn export_at_time_stamps_the_supplied_batch_time_not_the_clock() {
         const LOCAL: u64 = 1_111_111_111_111;
@@ -26838,10 +27504,26 @@ mod definition_xml_tests {
                 tool_properties: std::collections::BTreeMap::new(),
             },
         );
-        assert!(store.backfill_pending_event_waits(&state).unwrap());
+        // Stamped with the supplied (source) time, not this node's clock.
+        assert!(
+            store
+                .backfill_pending_event_waits_at(&state, 4_242)
+                .unwrap()
+        );
         let rows = store.message_start_subscriptions();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].tool_name.as_deref(), Some("tool"));
+        let created: i64 = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT created_at_ms FROM message_start_subscriptions",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(created, 4_242);
         // The flag is cleared: the backfill runs once.
         assert!(!store.backfill_pending_event_waits(&state).unwrap());
         drop(store);
@@ -45048,6 +45730,141 @@ mod terminal_capture_tests {
         );
     }
 
+    /// #4515 review: the bulk copies (reseed and one-time backfill) discard
+    /// without a row limit, but never hold more than one chunk of the
+    /// abandoned rowids in memory, however large the abandoned history is.
+    #[test]
+    fn an_unlimited_discard_is_chunked() {
+        let _no_auto = NoAutoHolds::new();
+        let extra = 2 * super::DISCARD_CHUNK_ROWS as i64 + 5;
+        for backfill in [false, true] {
+            let d = dir(&format!("discard-chunks-{backfill}"));
+            let store = completed_large(&d.0.join("read-model.sqlite"));
+            hold(&store);
+            reset_partial_capture(&store);
+            let archive = store.archive_path.clone().unwrap();
+            {
+                let a = rusqlite::Connection::open(&archive).unwrap();
+                a.execute(
+                    "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1) \
+                     INSERT INTO variables (instance_key, scope_key, name, value, \
+                     process_definition_id, process_definition_key) \
+                     SELECT 10, 10, 'gone' || i, '1', 'p', '1' FROM n",
+                    [extra],
+                )
+                .unwrap();
+            }
+            assert!(archived_vars(&store) > extra, "precondition");
+            super::LARGEST_ROWIDS_PAGE.with(|m| m.set(0));
+            if backfill {
+                store
+                    .conn
+                    .lock()
+                    .unwrap()
+                    .execute(
+                        "DELETE FROM meta WHERE k = 'terminal_archive_backfilled'",
+                        [],
+                    )
+                    .unwrap();
+                store.backfill_terminal_archive();
+            } else {
+                let conn = store.conn.lock().unwrap();
+                super::copy_terminal_to_archive(&conn, &archive, &[10]).unwrap();
+            }
+            assert_eq!(
+                super::LARGEST_ROWIDS_PAGE.with(std::cell::Cell::get),
+                super::DISCARD_CHUNK_ROWS,
+                "backfill: {backfill}"
+            );
+            assert_eq!(archived_parent(&store), 1);
+            assert_eq!(
+                archived_vars(&store),
+                VARS - 1,
+                "an abandoned row was published (backfill: {backfill})"
+            );
+        }
+    }
+
+    /// #4515 review: an unlimited discard visits each abandoned capture once,
+    /// not once per deleted chunk. Counted in SQLite VM steps, which do not
+    /// depend on the machine: twice the abandoned captures (each with one
+    /// row) must cost about twice the steps, not quadratically more.
+    #[test]
+    fn an_unlimited_discard_is_linear_in_the_abandoned_captures() {
+        const CHUNK: usize = 32;
+        let _no_auto = NoAutoHolds::new();
+        let steps = |backfill: bool, keys: i64| -> u64 {
+            let d = dir(&format!("discard-linear-{backfill}-{keys}"));
+            let store = completed_large(&d.0.join("read-model.sqlite"));
+            hold(&store);
+            let archive = store.archive_path.clone().unwrap();
+            let mut conn = store.conn.lock().unwrap();
+            super::attach_archive(&conn, &archive).unwrap();
+            let seq = "WITH RECURSIVE n(i) AS \
+                       (SELECT 1000 UNION ALL SELECT i + 1 FROM n WHERE i < 999 + ?1)";
+            for sql in [
+                "INSERT INTO terminal_archive.capture_incomplete (key) SELECT i FROM n",
+                "INSERT INTO terminal_archive.variables (instance_key, scope_key, name, value, \
+                 process_definition_id, process_definition_key) \
+                 SELECT i, i, 'gone', '1', 'p', '1' FROM n",
+            ] {
+                conn.execute(&format!("{seq} {sql}"), [keys]).unwrap();
+            }
+            conn.execute_batch(
+                "CREATE TEMP TABLE _terminal_copy(key INTEGER PRIMARY KEY); \
+                 INSERT INTO _terminal_copy SELECT key FROM terminal_archive.capture_incomplete;",
+            )
+            .unwrap();
+            // Both callers' key queries: a plain set, and one correlated with
+            // the mark.
+            let keys_sql = if backfill {
+                "SELECT key FROM _terminal_copy WHERE key = m.key"
+            } else {
+                "SELECT key FROM _terminal_copy"
+            };
+            let count = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let seen = count.clone();
+            conn.progress_handler(
+                100,
+                Some(move || {
+                    seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    false
+                }),
+            )
+            .unwrap();
+            conn.execute_batch("BEGIN").unwrap();
+            super::discard_abandoned_in_chunks(
+                &conn,
+                "terminal_archive",
+                keys_sql,
+                &[],
+                usize::MAX,
+                CHUNK,
+            )
+            .unwrap();
+            conn.execute_batch("COMMIT").unwrap();
+            conn.progress_handler(0, None::<fn() -> bool>).unwrap();
+            let left: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM terminal_archive.variables WHERE name = 'gone'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(left, 0, "abandoned rows were kept");
+            super::detach_archive(&conn);
+            count.load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let base = 32 * CHUNK as i64;
+        for backfill in [false, true] {
+            let (one, two) = (steps(backfill, base), steps(backfill, 2 * base));
+            assert!(
+                two * 10 <= one * 25,
+                "backfill: {backfill}: {base} captures took {one} step units, twice as many {two}"
+            );
+        }
+    }
+
     /// #4467 review: a stale mark under an archived parent (an older binary
     /// finished the capture without clearing it) never makes a re-capture
     /// delete the complete archived history.
@@ -45748,6 +46565,126 @@ mod terminal_capture_tests {
             let store = ReadStore::open(Some(&path)).unwrap();
             assert!(!hold(&store).pending, "{tag}: not repaired");
         }
+    }
+
+    /// The archive's WAL is copied back only once it has grown, and is then
+    /// emptied although the capture connection keeps the archive open: a WAL
+    /// that kept its size would be checkpointed on every later export (#4515).
+    #[test]
+    fn a_grown_archive_wal_is_checkpointed_and_emptied() {
+        let d = dir("grown-wal");
+        let store = completed_large(&d.0.join("read-model.sqlite"));
+        while store.drain_terminal_captures(8).unwrap() {}
+        assert!(store.capture_conn.0.lock().unwrap().is_some());
+        let archive = store.archive_path.clone().unwrap();
+        let mut wal = archive.clone().into_os_string();
+        wal.push("-wal");
+        let wal_len = || std::fs::metadata(&wal).unwrap().len();
+        let before = wal_len();
+        assert!(before > 0, "the captures left nothing in the WAL");
+        super::ArchiveCheckpointer::new(&archive).run_when_grown_to(before + 1);
+        assert_eq!(wal_len(), before, "checkpointed below the threshold");
+        super::ArchiveCheckpointer::new(&archive).run_when_grown_to(before);
+        assert_eq!(wal_len(), 0, "the grown WAL was not emptied");
+        assert_eq!(archived_vars(&store), VARS);
+    }
+
+    /// The long-lived capture connection follows the archive file: after the
+    /// file is replaced, captures go to the new one (#4515).
+    #[cfg(unix)]
+    #[test]
+    fn captures_follow_a_replaced_archive_file() {
+        let d = dir("replaced");
+        let store = completed_large(&d.0.join("read-model.sqlite"));
+        while store.drain_terminal_captures(8).unwrap() {}
+        assert_eq!(archived_parent(&store), 1);
+        let archive = store.archive_path.clone().unwrap();
+        // An operator restores a copy of the archive over the live file.
+        store.drain_terminal_captures(0).unwrap();
+        let copy = d.0.join("restored.sqlite");
+        std::fs::copy(&archive, &copy).unwrap();
+        for suffix in ["-wal", "-shm"] {
+            let mut f = archive.clone().into_os_string();
+            f.push(suffix);
+            let _ = std::fs::remove_file(f);
+        }
+        std::fs::rename(&copy, &archive).unwrap();
+        store
+            .export(&[
+                &created(30),
+                &Event::ProcessInstanceCompleted { instance_key: 30 },
+            ])
+            .unwrap();
+        while store.drain_terminal_captures(8).unwrap() {}
+        assert_eq!(
+            archived(
+                &store,
+                "SELECT COUNT(*) FROM process_instances WHERE key = 30"
+            ),
+            1
+        );
+    }
+
+    /// The capture connection closes before `conn`, so a clean shutdown still
+    /// leaves no WAL file of either database behind.
+    #[test]
+    fn dropping_a_store_after_a_capture_removes_the_wal_files() {
+        let d = dir("drop-wal");
+        let store = completed_large(&d.0.join("read-model.sqlite"));
+        while store.drain_terminal_captures(8).unwrap() {}
+        drop(store);
+        let left: Vec<_> = std::fs::read_dir(&d.0)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.ends_with("-wal") || n.ends_with("-shm"))
+            .collect();
+        assert!(left.is_empty(), "left behind: {left:?}");
+    }
+
+    /// A failed hold discards the capture connection under the write lock.
+    /// That closes the archive's last connection, which must not copy the
+    /// archive's accumulated WAL back there (#4515).
+    #[test]
+    fn discarding_a_failed_capture_connection_never_checkpoints_the_archive() {
+        let d = dir("failed-hold");
+        let store = completed_large(&d.0.join("read-model.sqlite"));
+        while store.drain_terminal_captures(8).unwrap() {}
+        let archive = store.archive_path.clone().unwrap();
+        let mut wal = archive.clone().into_os_string();
+        wal.push("-wal");
+        assert!(std::fs::metadata(&wal).unwrap().len() > 0, "no WAL frames");
+        let before = std::fs::read(&archive).unwrap();
+        store
+            .capture_conn
+            .0
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .conn
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_hold BEFORE UPDATE ON main.terminal_capture \
+                 BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+            )
+            .unwrap();
+        store
+            .export(&[
+                &created(30),
+                &Event::ProcessInstanceCompleted { instance_key: 30 },
+            ])
+            .unwrap();
+        assert!(
+            store.capture_conn.0.lock().unwrap().is_none(),
+            "the injected failure did not discard the connection"
+        );
+        assert!(
+            std::fs::read(&archive).unwrap() == before,
+            "closing the failed connection checkpointed the archive"
+        );
+        // Nothing is lost: the next holds finish the capture.
+        while store.drain_terminal_captures(8).unwrap() {}
+        assert_eq!(archived_vars(&store), VARS);
+        assert_eq!(stage(&store, 30), Some(TERMINAL_CAPTURE_DONE));
     }
 
     /// A hold (its commits and its `DETACH`) never copies the archive's WAL

@@ -440,10 +440,16 @@ fn killing_the_source_during_a_copy_leaves_it_valid() {
 }
 
 /// Every file under `dir` with its length, sorted.
+/// Every data file under `dir` with its size. The empty data-directory lock
+/// file is left out: a node takes that lock before it validates the directory
+/// (and so before it refuses it), and creating the lock changes no data.
 fn listing(dir: &Path) -> Vec<(PathBuf, u64)> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir(dir).unwrap() {
         let entry = entry.unwrap();
+        if entry.file_name() == nano_server_storage::basecopy_transfer::DATA_DIR_LOCK_NAME {
+            continue;
+        }
         let meta = entry.metadata().unwrap();
         if meta.is_dir() {
             out.extend(listing(&entry.path()));
