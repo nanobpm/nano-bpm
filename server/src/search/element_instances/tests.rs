@@ -461,3 +461,20 @@ async fn an_active_search_reads_the_active_rows_and_reports_its_cost() {
         }
     }
 }
+
+/// An `ACTIVE` search filtered by `incidentKey` still narrows the fallback to
+/// the state index: the fallback has no incident-key pushdown, so suppressing
+/// the state there would read the whole completed history.
+#[test]
+fn fallback_pushes_state_with_an_incident_key() {
+    let f: models::ElementInstanceFilter =
+        serde_json::from_value(serde_json::json!({"state": "ACTIVE", "incidentKey": "7"})).unwrap();
+    assert_eq!(
+        fallback_pushdown(Some(&f)).element_states,
+        Some(vec![nanobpmn_read_model::ElementInstanceState::Active])
+    );
+    let pinned: models::ElementInstanceFilter =
+        serde_json::from_value(serde_json::json!({"state": "ACTIVE", "processInstanceKey": "7"}))
+            .unwrap();
+    assert_eq!(fallback_pushdown(Some(&pinned)).element_states, None);
+}

@@ -267,12 +267,11 @@ impl ServerImpl {
             let (page, stats) = match read {
                 Ok(read) => read,
                 Err(e) => {
-                    // The fallback reports its own read; the slow line also
-                    // carries the count already paid for. The abandoned page
-                    // walk returns no statistics, so it is not included.
-                    if let Some(recorder) = hold::current() {
-                        recorder.add_stats(&cost);
-                    }
+                    // The fallback reports its own read; the count already
+                    // paid for is reported here, to the metrics and the slow
+                    // line alike. The abandoned page walk returns no
+                    // statistics, so it is not included.
+                    super::observe_query("searchElementInstances", &cost, started.elapsed());
                     return Err(e);
                 }
             };
@@ -779,6 +778,14 @@ fn pins_a_key(f: &models::ElementInstanceFilter) -> bool {
     f.element_instance_key.is_some() || f.process_instance_key.is_some() || f.incident_key.is_some()
 }
 
+/// Whether the fallback pushes a key equality that beats a state seek: only
+/// the keys [`fallback_pushdown`] actually narrows to. `incidentKey` is not
+/// one, so it must not suppress the state pushdown there (the read would
+/// otherwise walk the whole completed history).
+fn fallback_pins_a_key(f: &models::ElementInstanceFilter) -> bool {
+    f.element_instance_key.is_some() || f.process_instance_key.is_some()
+}
+
 /// The one state to seek through an index (#4485), or `None` to leave `state`
 /// to the matcher. SQLite prefers a state index to the other filters' and to
 /// one that yields the sort order, which pays off only when the state is rare:
@@ -931,7 +938,7 @@ fn fallback_pushdown(filter: Option<&models::ElementInstanceFilter>) -> readstor
         // Only without `COMPLETED`, which can be most of the table: a scan in
         // key order then beats an index walk with a lookup per row (#4485).
         element_states: admitted_states(f).filter(|states| {
-            !pins_a_key(f)
+            !fallback_pins_a_key(f)
                 && !states.contains(&nanobpmn_read_model::ElementInstanceState::Completed)
         }),
     }
