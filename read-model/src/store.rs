@@ -4225,7 +4225,7 @@ fn backfill_terminal_rows(conn: &Connection) -> rusqlite::Result<()> {
         conn,
         "terminal_archive",
         // Correlated with the mark `m`: a primary-key seek per mark, not a
-        // scan of every terminal instance per deleted chunk.
+        // scan of every terminal instance.
         &format!("SELECT key FROM main.process_instances WHERE key = m.key AND {terminal}"),
         &[],
         usize::MAX,
@@ -5109,8 +5109,9 @@ fn rowids_page(
 /// instance and stay. Returns the number of rows deleted.
 ///
 /// The rows go in chunks of [`DISCARD_CHUNK_ROWS`], so memory stays bounded
-/// even without a `limit`. `keys_sql` runs once per chunk: a caller selecting
-/// from a large table correlates it with the mark `m.key` to keep it a seek.
+/// even without a `limit`. The abandoned captures are walked once, however
+/// many chunks their rows take. A `keys_sql` selecting from a large table is
+/// correlated with the mark `m.key`, so it is a seek per mark.
 fn discard_abandoned_capture_rows(
     conn: &Connection,
     schema: &str,
@@ -5118,35 +5119,58 @@ fn discard_abandoned_capture_rows(
     params: &[&dyn rusqlite::ToSql],
     limit: usize,
 ) -> rusqlite::Result<usize> {
+    discard_abandoned_in_chunks(conn, schema, keys_sql, params, limit, DISCARD_CHUNK_ROWS)
+}
+
+/// [`discard_abandoned_capture_rows`] with an explicit chunk size.
+fn discard_abandoned_in_chunks(
+    conn: &Connection,
+    schema: &str,
+    keys_sql: &str,
+    params: &[&dyn rusqlite::ToSql],
+    limit: usize,
+    chunk_rows: usize,
+) -> rusqlite::Result<usize> {
     if capture_incomplete_filter(conn, schema, "instance_key")?.is_empty() {
         return Ok(0);
     }
+    // One pass over the abandoned captures: the cursor visits each key once
+    // and stays open across the deletes, which never touch a table it reads.
+    let mut keys = conn.prepare_cached(&format!(
+        "SELECT m.key FROM {schema}.{CAPTURE_INCOMPLETE} m WHERE m.key IN ({keys_sql}) \
+         AND NOT EXISTS (SELECT 1 FROM {schema}.process_instances p WHERE p.key = m.key)"
+    ))?;
+    // No bound `LIMIT ?` (SQLite re-prepares such a statement on every run,
+    // #4515): each chunk of doomed rowids is read through a cached cursor,
+    // then deleted one by one through a cached statement.
+    let tables: Vec<(String, String)> = TERMINAL_ARCHIVE_DEP_TABLES
+        .into_iter()
+        .filter(|table| !archived_independently(table))
+        .map(|table| {
+            (
+                format!("SELECT rowid FROM {schema}.{table} WHERE instance_key = ?1"),
+                format!("DELETE FROM {schema}.{table} WHERE rowid = ?1"),
+            )
+        })
+        .collect();
     let mut deleted = 0usize;
-    for table in TERMINAL_ARCHIVE_DEP_TABLES {
-        if table == "correlated_message_subscriptions" {
-            continue;
-        }
-        // No bound `LIMIT ?` (SQLite re-prepares such a statement on every
-        // run, #4515): each chunk of doomed rowids is read through a cached
-        // cursor, then deleted one by one through a cached statement.
-        let select = format!(
-            "SELECT rowid FROM {schema}.{table} WHERE instance_key IN \
-             (SELECT m.key FROM {schema}.{CAPTURE_INCOMPLETE} m WHERE m.key IN ({keys_sql}) AND NOT EXISTS \
-             (SELECT 1 FROM {schema}.process_instances p WHERE p.key = m.key))"
-        );
-        let delete = format!("DELETE FROM {schema}.{table} WHERE rowid = ?1");
-        loop {
-            let chunk = limit.saturating_sub(deleted).min(DISCARD_CHUNK_ROWS);
-            if chunk == 0 {
-                return Ok(deleted);
-            }
-            let doomed = rowids_page(conn, &select, params, chunk)?;
-            let mut delete = conn.prepare_cached(&delete)?;
-            for rowid in &doomed {
-                deleted = deleted.saturating_add(delete.execute(params![rowid])?);
-            }
-            if doomed.len() < chunk {
-                break;
+    let mut keys = keys.query(params)?;
+    while let Some(row) = keys.next()? {
+        let key: i64 = row.get(0)?;
+        for (select, delete) in &tables {
+            loop {
+                let chunk = limit.saturating_sub(deleted).min(chunk_rows);
+                if chunk == 0 {
+                    return Ok(deleted);
+                }
+                let doomed = rowids_page(conn, select, params![key], chunk)?;
+                let mut delete = conn.prepare_cached(delete)?;
+                for rowid in &doomed {
+                    deleted = deleted.saturating_add(delete.execute(params![rowid])?);
+                }
+                if doomed.len() < chunk {
+                    break;
+                }
             }
         }
     }
@@ -45193,6 +45217,86 @@ mod terminal_capture_tests {
                 archived_vars(&store),
                 VARS - 1,
                 "an abandoned row was published (backfill: {backfill})"
+            );
+        }
+    }
+
+    /// #4515 review: an unlimited discard visits each abandoned capture once,
+    /// not once per deleted chunk. Counted in SQLite VM steps, which do not
+    /// depend on the machine: twice the abandoned captures (each with one
+    /// row) must cost about twice the steps, not quadratically more.
+    #[test]
+    fn an_unlimited_discard_is_linear_in_the_abandoned_captures() {
+        const CHUNK: usize = 32;
+        let _no_auto = NoAutoHolds::new();
+        let steps = |backfill: bool, keys: i64| -> u64 {
+            let d = dir(&format!("discard-linear-{backfill}-{keys}"));
+            let store = completed_large(&d.0.join("read-model.sqlite"));
+            hold(&store);
+            let archive = store.archive_path.clone().unwrap();
+            let mut conn = store.conn.lock().unwrap();
+            super::attach_archive(&conn, &archive).unwrap();
+            let seq = "WITH RECURSIVE n(i) AS \
+                       (SELECT 1000 UNION ALL SELECT i + 1 FROM n WHERE i < 999 + ?1)";
+            for sql in [
+                "INSERT INTO terminal_archive.capture_incomplete (key) SELECT i FROM n",
+                "INSERT INTO terminal_archive.variables (instance_key, scope_key, name, value, \
+                 process_definition_id, process_definition_key) \
+                 SELECT i, i, 'gone', '1', 'p', '1' FROM n",
+            ] {
+                conn.execute(&format!("{seq} {sql}"), [keys]).unwrap();
+            }
+            conn.execute_batch(
+                "CREATE TEMP TABLE _terminal_copy(key INTEGER PRIMARY KEY); \
+                 INSERT INTO _terminal_copy SELECT key FROM terminal_archive.capture_incomplete;",
+            )
+            .unwrap();
+            // Both callers' key queries: a plain set, and one correlated with
+            // the mark.
+            let keys_sql = if backfill {
+                "SELECT key FROM _terminal_copy WHERE key = m.key"
+            } else {
+                "SELECT key FROM _terminal_copy"
+            };
+            let count = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let seen = count.clone();
+            conn.progress_handler(
+                100,
+                Some(move || {
+                    seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    false
+                }),
+            )
+            .unwrap();
+            conn.execute_batch("BEGIN").unwrap();
+            super::discard_abandoned_in_chunks(
+                &conn,
+                "terminal_archive",
+                keys_sql,
+                &[],
+                usize::MAX,
+                CHUNK,
+            )
+            .unwrap();
+            conn.execute_batch("COMMIT").unwrap();
+            conn.progress_handler(0, None::<fn() -> bool>).unwrap();
+            let left: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM terminal_archive.variables WHERE name = 'gone'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(left, 0, "abandoned rows were kept");
+            super::detach_archive(&conn);
+            count.load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let base = 32 * CHUNK as i64;
+        for backfill in [false, true] {
+            let (one, two) = (steps(backfill, base), steps(backfill, 2 * base));
+            assert!(
+                two * 10 <= one * 25,
+                "backfill: {backfill}: {base} captures took {one} step units, twice as many {two}"
             );
         }
     }
