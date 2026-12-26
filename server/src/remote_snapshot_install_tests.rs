@@ -54,6 +54,104 @@ async fn projected(handle: &DeepthiHandle) {
         .expect("the exporter released the fence");
 }
 
+/// Replaces the partition's exporter with one that writes to `sink`.
+async fn rewire_exporter(
+    server: &ServerImpl,
+    handle: &DeepthiHandle,
+    sink: Arc<dyn readstore::ProjectionSink>,
+    queued: Arc<AtomicU64>,
+) {
+    let (tx, rx) = mpsc::channel::<ExportBatch>();
+    let gauge = queued.clone();
+    handle.with(move |j| j.set_exporter(tx, gauge)).await;
+    spawn_live_exporter(server, sink, queued, rx);
+}
+
+fn spawn_live_exporter(
+    server: &ServerImpl,
+    sink: Arc<dyn readstore::ProjectionSink>,
+    queued: Arc<AtomicU64>,
+    rx: mpsc::Receiver<ExportBatch>,
+) {
+    spawn_exporter(
+        PARTITION,
+        Vec::new(),
+        Vec::new(),
+        false,
+        rx,
+        sink,
+        queued,
+        ShardRetention::Off,
+        server.engine.clone(),
+        server.instances_changed.clone(),
+        server.inflight.clone(),
+        None,
+        server.activity.clone(),
+        None,
+        Default::default(),
+        0,
+        None,
+        None,
+        #[cfg(feature = "console")]
+        server.trace_store.clone(),
+    );
+}
+
+/// Reports, when a batch with events is published, whether that batch's fence
+/// was still unreleased.
+struct FenceProbe {
+    fence: std::sync::Mutex<tokio::sync::oneshot::Receiver<()>>,
+    exported: AtomicBool,
+    held_until_published: tokio::sync::mpsc::UnboundedSender<bool>,
+}
+
+impl readstore::ProjectionSink for FenceProbe {
+    fn export_at(
+        &self,
+        _base: Option<u64>,
+        events: &[&Event],
+    ) -> anyhow::Result<readstore::ExportOutcome> {
+        if !events.is_empty() {
+            self.exported.store(true, Ordering::Relaxed);
+        }
+        Ok(readstore::ExportOutcome {
+            terminal_keys: Vec::new(),
+            inflight_delta: 0,
+        })
+    }
+
+    fn outcome_published(&self) {
+        if self.exported.swap(false, Ordering::Relaxed) {
+            let released = self.fence.lock().unwrap().try_recv().is_ok();
+            let _ = self.held_until_published.send(!released);
+        }
+    }
+}
+
+/// A projection fence that shares a batch with the events it trails is
+/// released only after that batch's in-flight delta is in the gauge. Released
+/// earlier, its waiter could read a backlog without those events.
+#[tokio::test]
+async fn a_projection_fence_is_released_after_the_backlog_is_updated() {
+    let server = crate::subscription_placement_tests::single_node_multi_partition();
+    let queued = Arc::new(AtomicU64::new(0));
+    // Queue events and fence before the exporter starts, so it drains them as
+    // one batch.
+    let (tx, rx) = mpsc::channel::<ExportBatch>();
+    let mut journal = Journal::in_memory_partition(PARTITION);
+    journal.set_exporter(tx, queued.clone());
+    shared_prefix(&mut journal);
+    let fence = journal.projection_fence().expect("an exporter is wired");
+    let (report, mut held) = tokio::sync::mpsc::unbounded_channel();
+    let probe = FenceProbe {
+        fence: std::sync::Mutex::new(fence),
+        exported: AtomicBool::new(false),
+        held_until_published: report,
+    };
+    spawn_live_exporter(&server, Arc::new(probe), queued, rx);
+    assert_eq!(held.recv().await, Some(true));
+}
+
 #[tokio::test]
 async fn instances_adopted_from_a_snapshot_install_are_in_the_active_backlog() {
     let server = crate::subscription_placement_tests::single_node_multi_partition();
@@ -73,31 +171,7 @@ async fn instances_adopted_from_a_snapshot_install_are_in_the_active_backlog() {
         .unwrap()
         .push((sink.index_handle(), Some(queued.clone())));
     server.inflight_remote_owned.store(true, Ordering::Relaxed);
-    let (tx, rx) = mpsc::channel::<ExportBatch>();
-    let gauge = queued.clone();
-    handle.with(move |j| j.set_exporter(tx, gauge)).await;
-    spawn_exporter(
-        PARTITION,
-        Vec::new(),
-        Vec::new(),
-        false,
-        rx,
-        Arc::new(sink),
-        queued,
-        ShardRetention::Off,
-        server.engine.clone(),
-        server.instances_changed.clone(),
-        server.inflight.clone(),
-        None,
-        server.activity.clone(),
-        None,
-        Default::default(),
-        0,
-        None,
-        None,
-        #[cfg(feature = "console")]
-        server.trace_store.clone(),
-    );
+    rewire_exporter(&server, &handle, Arc::new(sink), queued).await;
     let backlog = || server.inflight.load(Ordering::Relaxed);
 
     let (_, cancelled) = handle.with(shared_prefix).await;

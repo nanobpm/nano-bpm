@@ -6577,11 +6577,6 @@ fn spawn_exporter(
                 if batch_bytes > 0 {
                     queued.fetch_sub(batch_bytes, Ordering::Relaxed);
                 }
-                // Projection fences (#2395): every batch queued ahead of a
-                // fence on this channel is now projected, so release its waiter.
-                for fence in fences {
-                    let _ = fence.send(());
-                }
                 if profile {
                     p_export += before_export.elapsed();
                     p_events += refs.len() as u64;
@@ -6600,6 +6595,11 @@ fn spawn_exporter(
                 // #2634 review: the batch's +1s are now in the gauge, so the
                 // reconcile sweep may consider (and decrement) its keys.
                 store.outcome_published();
+                // Projection fences (#2395): every batch queued ahead of a fence is
+                // now projected and in the gauge (#4499), so release its waiter.
+                for fence in fences {
+                    let _ = fence.send(());
+                }
                 // The read store now reflects this batch; wake any
                 // `awaitCompletion` requests so they can observe a terminal
                 // state. notify_waiters() is a no-op when nobody is waiting.
